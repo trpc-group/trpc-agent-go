@@ -10,6 +10,7 @@ replace (
 	trpc.group/trpc-go/trpc-agent-go/model/gemini => ../model/gemini
 	trpc.group/trpc-go/trpc-agent-go/model/ollama => ../model/ollama
 	trpc.group/trpc-go/trpc-agent-go/model/provider => ../model/provider
+	trpc.group/trpc-go/trpc-agent-go/server/acp => ../server/acp
 	trpc.group/trpc-go/trpc-agent-go/tool/openapi => ../tool/openapi
 	trpc.group/trpc-go/trpc-agent-go/tool/wikipedia => ../tool/wikipedia
 )
@@ -28,6 +29,7 @@ require (
 	trpc.group/trpc-go/trpc-agent-go v1.12.0
 	trpc.group/trpc-go/trpc-agent-go/codeexecutor/jupyter v1.1.2-0.20260108033914-7a20241f1ad5
 	trpc.group/trpc-go/trpc-agent-go/evaluation v1.1.2-0.20260108033914-7a20241f1ad5
+	trpc.group/trpc-go/trpc-agent-go/server/acp v1.12.0
 	trpc.group/trpc-go/trpc-agent-go/tool/openapi v1.1.2-0.20260108033914-7a20241f1ad5
 	trpc.group/trpc-go/trpc-agent-go/tool/wikipedia v1.1.2-0.20260108033914-7a20241f1ad5
 	trpc.group/trpc-go/trpc-mcp-go v0.0.10
@@ -46,6 +48,7 @@ require (
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/coder/acp-go-sdk v0.13.5 // indirect
 	github.com/creack/pty v1.1.24 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0 // indirect
 	github.com/felixge/httpsnoop v1.0.4 // indirect
