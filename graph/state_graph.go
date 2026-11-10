@@ -1672,8 +1672,20 @@ func (r *llmRunner) executeModel(
 	request.Messages = toolcall.SanitizeMessagesWithTools(ctx, request.Messages, request.Tools)
 	applyInvocationRequestOverrides(request, callInvocation, nodeID)
 	if callModel != nil && providerdata.MessagesHaveData(request.Messages) {
-		if err := providerdata.ValidateHistory(request.Messages, callModel); err != nil {
-			return nil, err
+		// Session histories persist native records across turns. A record the
+		// selected model cannot replay natively degrades to ordinary history
+		// instead of failing the whole node, so one native-capable turn never
+		// poisons the graph for every other model.
+		var degraded int
+		request.Messages, degraded = providerdata.DegradeHistory(
+			request.Messages, callModel,
+		)
+		if degraded > 0 {
+			log.WarnfContext(
+				ctx,
+				"Degrading %d native provider record(s) from another model for node %s; replaying them as ordinary history",
+				degraded, nodeID,
+			)
 		}
 	}
 	invocationID, sessionID, appName, userID, eventChan := extractExecutionContext(state)
@@ -2297,11 +2309,21 @@ func generateModelStream(
 		span.SetStatus(codes.Error, err.Error())
 		return modelResponseStream{}, err
 	}
-	if request != nil && providerdata.MessagesHaveData(request.Messages) {
-		if err := providerdata.ValidateHistory(request.Messages, llmModel); err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-			return modelResponseStream{}, err
+	if llmModel != nil && request != nil && providerdata.MessagesHaveData(request.Messages) {
+		// Session histories persist native records across turns. Keep this
+		// degradation check here as well as in executeModel to protect runModel
+		// callers that bypass executeModel and messages added by BeforeModel
+		// callbacks.
+		var degraded int
+		request.Messages, degraded = providerdata.DegradeHistory(
+			request.Messages, llmModel,
+		)
+		if degraded > 0 {
+			log.WarnfContext(
+				ctx,
+				"Degrading %d native provider record(s) from another model; replaying them as ordinary history",
+				degraded,
+			)
 		}
 	}
 	if err := ctx.Err(); err != nil {

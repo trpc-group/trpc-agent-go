@@ -298,3 +298,28 @@ func TestProviderActionSourceCapturedBeforeEventPublication(t *testing.T) {
 	require.NotEmpty(t, evt.ID)
 	require.Equal(t, evt.ID, <-result)
 }
+
+func TestGenerateContentSeq_DegradesForeignNativeHistory(t *testing.T) {
+	foreign := model.NewAssistantMessage("projected answer")
+	foreign.ReasoningContent = "hidden reasoning"
+	foreign.ProviderData = &model.ProviderData{
+		Protocol: "other.protocol",
+		Model:    "other-model",
+		Payload:  json.RawMessage(`[{"type":"message"}]`),
+	}
+	source := []model.Message{model.NewUserMessage("hi"), foreign}
+	req := &model.Request{Messages: source}
+	llm := &resumeActionModel{}
+	inv := agent.NewInvocation(
+		agent.WithInvocationAgent(&mockAgentWithTools{name: "agent-degrade"}),
+		agent.WithInvocationModel(llm),
+	)
+	f := &Flow{}
+	seq, err := f.generateContentSeq(context.Background(), inv, req, llm)
+	require.NoError(t, err)
+	require.NotNil(t, seq)
+	require.Nil(t, req.Messages[1].ProviderData, "foreign native record degrades at request boundary")
+	require.Empty(t, req.Messages[1].ReasoningContent)
+	require.Equal(t, "projected answer", req.Messages[1].Content)
+	require.NotNil(t, source[1].ProviderData, "source slice is not mutated")
+}

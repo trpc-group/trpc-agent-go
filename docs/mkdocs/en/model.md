@@ -2478,6 +2478,9 @@ must both include support for Responses history projection.
 - **Runner with an LLMAgent.** With `agent.WithResume(true)`, the agent checks
   the producing protocol and model name before executing a pending native tool
   call. Selecting a different model at this point fails before tool execution.
+  On ordinary requests, records from a protocol the selected model cannot replay
+  natively or through `model.ProviderHistoryConsumer` degrade to ordinary
+  history with a warning.
 - **Graph.** Resuming a checkpoint from before a tools node runs that node
   before the next LLM node selects its model. Once the results are checkpointed,
   resuming the latest checkpoint after a model error reuses those results.

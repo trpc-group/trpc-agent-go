@@ -149,6 +149,8 @@ type Info struct {
 	// ProviderDataProtocol identifies the protocol of provider data consumed by this
 	// model natively. Adapters may also implement ProviderHistoryConsumer to
 	// replay completed history. Otherwise native history must match both this
-	// protocol and Name. Wrappers must forward this value in Info.
+	// protocol and Name; at request boundaries, records the selected model
+	// cannot replay are degraded to ordinary history with a warning. Wrappers
+	// must forward this value in Info.
 	ProviderDataProtocol string `json:"ProviderDataProtocol,omitempty"`
 }

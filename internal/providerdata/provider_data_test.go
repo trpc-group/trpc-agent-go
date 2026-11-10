@@ -166,6 +166,135 @@ func TestValidateHistoryRequiresProducerForUndeclaredProtocols(t *testing.T) {
 	require.False(t, CandidatesSupportHistory(nil, "other"))
 }
 
+func TestDegradeMessagesFor(t *testing.T) {
+	legacy := []model.Message{model.NewUserMessage("q"), model.NewAssistantMessage("a")}
+	kept, degraded := DegradeMessagesFor(legacy, model.Info{Name: "legacy"})
+	require.Zero(t, degraded, "legacy histories never degrade")
+	require.Equal(t, legacy, kept)
+
+	matching := nativeMessage(t)
+	matching.ReasoningContent = "chain"
+	out, degraded := DegradeMessagesFor(
+		[]model.Message{model.NewUserMessage("q"), matching},
+		nativeInfo,
+	)
+	require.Zero(t, degraded, "matching records replay natively")
+	require.NotNil(t, out[1].ProviderData)
+	require.Equal(t, "chain", out[1].ReasoningContent)
+
+	foreign := nativeMessage(t)
+	foreign.Content = "summary"
+	foreign.ReasoningContent = "chain"
+	foreign.ReasoningSignature = "sig"
+	foreign.ToolCalls = []model.ToolCall{{ID: "call_1"}}
+	source := []model.Message{model.NewUserMessage("q"), foreign}
+	out, degraded = DegradeMessagesFor(source, model.Info{Name: "other-model"})
+	require.Equal(t, 1, degraded)
+	require.Nil(t, out[1].ProviderData, "foreign record degrades to ordinary history")
+	require.Empty(t, out[1].ReasoningContent)
+	require.Empty(t, out[1].ReasoningSignature)
+	require.Equal(t, "summary", out[1].Content, "projected text survives")
+	require.Len(t, out[1].ToolCalls, 1, "projected tool calls survive")
+	require.NotNil(t, source[1].ProviderData, "input slice is never mutated")
+	require.Equal(t, "chain", source[1].ReasoningContent)
+
+	corrupt := nativeMessage(t)
+	corrupt.ProviderData.Payload = json.RawMessage(`{`)
+	out, degraded = DegradeMessagesFor([]model.Message{corrupt}, nativeInfo)
+	require.Equal(t, 1, degraded, "corrupt records degrade instead of failing the call")
+	require.Nil(t, out[0].ProviderData)
+
+	misroled := model.NewUserMessage("q")
+	misroled.ProviderData = &model.ProviderData{
+		Protocol: nativeInfo.ProviderDataProtocol,
+		Model:    nativeInfo.Name,
+		Payload:  json.RawMessage(`[]`),
+	}
+	out, degraded = DegradeMessagesFor([]model.Message{misroled}, nativeInfo)
+	require.Equal(t, 1, degraded, "records off assistant messages degrade")
+	require.Nil(t, out[0].ProviderData)
+
+	shared := []model.Message{nativeMessage(t), nativeMessage(t)}
+	out, degraded = DegradeMessagesFor(shared, model.Info{Name: "other-model"})
+	require.Equal(t, 2, degraded)
+	require.Nil(t, out[0].ProviderData)
+	require.Nil(t, out[1].ProviderData)
+	require.NotNil(t, shared[0].ProviderData, "shared state stays intact")
+}
+
+func TestDegradeHistory(t *testing.T) {
+	message := nativeMessage(t)
+	message.ReasoningContent = "chain"
+	out, degraded := DegradeHistory([]model.Message{message}, nil)
+	require.Zero(t, degraded)
+	require.NotNil(t, out[0].ProviderData)
+
+	consumer := historyConsumer{infoModel{info: model.Info{Name: "another-model"}}}
+	out, degraded = DegradeHistory([]model.Message{message}, consumer)
+	require.Zero(t, degraded, "ProviderHistoryConsumer keeps supported protocol records")
+	require.NotNil(t, out[0].ProviderData)
+	require.Equal(t, "chain", out[0].ReasoningContent)
+
+	undeclared := nativeMessage(t)
+	undeclared.ProviderData.Protocol = "other.protocol"
+	undeclared.ReasoningContent = "chain"
+	out, degraded = DegradeHistory([]model.Message{undeclared}, consumer)
+	require.Equal(t, 1, degraded, "undeclared protocol from another producer degrades")
+	require.Nil(t, out[0].ProviderData)
+	require.Empty(t, out[0].ReasoningContent)
+
+	plain := infoModel{info: model.Info{Name: "plain-model"}}
+	out, degraded = DegradeHistory([]model.Message{message}, plain)
+	require.Equal(t, 1, degraded, "non-consumer model degrades foreign records")
+	require.Nil(t, out[0].ProviderData)
+
+	actionReq := model.NewAssistantMessage("")
+	actionReq.ProviderData = &model.ProviderData{
+		Protocol: nativeInfo.ProviderDataProtocol,
+		Model:    nativeInfo.Name,
+		Payload:  json.RawMessage(`[{"type":"tool_search_call","call_id":"search-1"},{"type":"tool_search_call","call_id":"search-2"}]`),
+	}
+	actionRes := model.NewToolMessage("search-1", "tool_search", "non-empty action summary")
+	actionRes.ProviderData = &model.ProviderData{
+		Protocol: nativeInfo.ProviderDataProtocol,
+		Model:    nativeInfo.Name,
+		Payload:  json.RawMessage(`[{"type":"tool_search_output","call_id":"search-1","tools":[]}]`),
+	}
+	plainActionRes := model.NewToolMessage("search-2", "tool_search", "plain paired result")
+	ordinaryCall := nativeMessage(t)
+	ordinaryCall.Content = ""
+	ordinaryCall.ToolCalls = []model.ToolCall{{ID: "call-1"}}
+	ordinaryCall.ProviderData = &model.ProviderData{
+		Protocol: nativeInfo.ProviderDataProtocol,
+		Model:    nativeInfo.Name,
+		Payload:  json.RawMessage(`[{"type":"tool_search_call","call_id":"search-3"},{"type":"function_call","call_id":"call-1"}]`),
+	}
+	mixedActionRes := model.NewToolMessage("search-3", "tool_search", "mixed action result")
+	ordinaryRes := model.NewToolMessage("call-1", "lookup", "120")
+	withActions := []model.Message{
+		model.NewUserMessage("find tool"),
+		actionReq,
+		actionRes,
+		plainActionRes,
+		ordinaryCall,
+		mixedActionRes,
+		ordinaryRes,
+		message,
+	}
+	out, degraded = DegradeHistory(withActions, plain)
+	require.Equal(t, 4, degraded)
+	require.Len(t, out, 4, "dropped action turns and their paired results are omitted while ordinary tool pairs survive")
+	require.Equal(t, model.RoleUser, out[0].Role)
+	require.Equal(t, model.RoleAssistant, out[1].Role)
+	require.Len(t, out[1].ToolCalls, 1)
+	require.Equal(t, "call-1", out[1].ToolCalls[0].ID)
+	require.Equal(t, model.RoleTool, out[2].Role)
+	require.Equal(t, "call-1", out[2].ToolID)
+	require.Equal(t, "120", out[2].Content)
+	require.Equal(t, "answer", out[3].Content)
+	require.Nil(t, out[3].ProviderData)
+}
+
 func TestValidateResponse(t *testing.T) {
 	require.False(t, ResponseHasData(nil))
 	require.NoError(t, ValidateResponse(nil, nativeInfo))
