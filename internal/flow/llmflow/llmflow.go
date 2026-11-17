@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/tooljournal"
+
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -1295,6 +1297,7 @@ func (p *streamingResponseProcessor) process(
 		return false
 	}
 	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
+	postprocessCtx = tooljournal.WithSource(postprocessCtx, llmResponseEvent.ID)
 	p.flow.postprocessWithLatencySpans(
 		postprocessCtx,
 		eventInvocation,
