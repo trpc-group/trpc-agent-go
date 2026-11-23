@@ -5,7 +5,7 @@ go 1.21
 replace trpc.group/trpc-go/trpc-agent-go => ../..
 
 require (
-	github.com/coder/acp-go-sdk v0.13.5
+	github.com/coder/acp-go-sdk v0.15.0
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.11.1
 	trpc.group/trpc-go/trpc-agent-go v1.12.0

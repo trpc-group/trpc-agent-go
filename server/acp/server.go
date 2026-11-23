@@ -501,7 +501,7 @@ func (a *protocolAgent) Prompt(
 	if err != nil {
 		if runCtx.Err() != nil {
 			a.stopPrompt(requestID, cancel)
-			return canceledPromptResponse(request.MessageId), nil
+			return canceledPromptResponse(), nil
 		}
 		return acpsdk.PromptResponse{}, err
 	}
@@ -512,13 +512,13 @@ func (a *protocolAgent) Prompt(
 		case <-runCtx.Done():
 			a.stopPrompt(requestID, cancel)
 			drainEvents(events)
-			return canceledPromptResponse(request.MessageId), nil
+			return canceledPromptResponse(), nil
 		case event, ok := <-events:
 			if !ok {
 				if runCtx.Err() != nil {
-					return canceledPromptResponse(request.MessageId), nil
+					return canceledPromptResponse(), nil
 				}
-				return turn.response(request.MessageId), nil
+				return turn.response(), nil
 			}
 			updates, err := turn.translate(runCtx, event)
 			if err != nil {
@@ -534,7 +534,7 @@ func (a *protocolAgent) Prompt(
 					if runCtx.Err() != nil {
 						a.stopPrompt(requestID, cancel)
 						drainEvents(events)
-						return canceledPromptResponse(request.MessageId), nil
+						return canceledPromptResponse(), nil
 					}
 					a.stopPrompt(requestID, cancel)
 					drainEvents(events)
@@ -553,10 +553,9 @@ func drainEvents(events <-chan *event.Event) {
 	}
 }
 
-func canceledPromptResponse(messageID *string) acpsdk.PromptResponse {
+func canceledPromptResponse() acpsdk.PromptResponse {
 	return acpsdk.PromptResponse{
-		StopReason:    acpsdk.StopReasonCancelled,
-		UserMessageId: messageID,
+		StopReason: acpsdk.StopReasonCancelled,
 	}
 }
 
@@ -625,17 +624,31 @@ func (a *protocolAgent) beginPrompt(
 			map[string]any{"sessionId": "session is closed"},
 		)
 	}
-	if session.requestID != "" {
-		session.mu.Unlock()
-		return acpsdk.NewInvalidParams(
-			map[string]any{"sessionId": "prompt already in progress"},
-		)
-	}
+	previousCancel := session.cancel
+	previousRequestID := session.requestID
 	session.cancel = cancel
 	session.requestID = requestID
 	session.promptDone = make(chan struct{})
 	session.toolCallIDs = toolCallIDs
 	session.mu.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+	if previousRequestID != "" && a.server.managedRunner != nil {
+		a.server.managedRunner.Cancel(previousRequestID)
+	}
+	if previousRequestID != "" {
+		log.DebugContext(
+			context.Background(),
+			"Replaced active ACP prompt",
+			"session_id",
+			session.id,
+			"previous_request_id",
+			previousRequestID,
+			"request_id",
+			requestID,
+		)
+	}
 	return nil
 }
 
@@ -837,6 +850,15 @@ func (*protocolAgent) ListSessions(
 ) (acpsdk.ListSessionsResponse, error) {
 	return acpsdk.ListSessionsResponse{}, acpsdk.NewMethodNotFound(
 		acpsdk.AgentMethodSessionList,
+	)
+}
+
+func (*protocolAgent) DeleteSession(
+	context.Context,
+	acpsdk.DeleteSessionRequest,
+) (acpsdk.DeleteSessionResponse, error) {
+	return acpsdk.DeleteSessionResponse{}, acpsdk.NewMethodNotFound(
+		acpsdk.AgentMethodSessionDelete,
 	)
 }
 
