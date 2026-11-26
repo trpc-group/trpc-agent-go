@@ -27,6 +27,7 @@ func TestACPHelperProcess(t *testing.T) {
 	}
 	fmt.Fprintln(os.Stderr, "acp helper stderr")
 	mode := os.Getenv("ACP_HELPER_MODE")
+	echoMeta := os.Getenv("ACP_HELPER_ECHO_META") == "1"
 	if mode == "hang_initialize" {
 		time.Sleep(time.Hour)
 		os.Exit(0)
@@ -76,6 +77,13 @@ func TestACPHelperProcess(t *testing.T) {
 			if mode == "bad_protocol" {
 				response.ProtocolVersion = supportedProtocolVersion + 1
 			}
+			if echoMeta {
+				response.Meta = map[string]any{
+					"request":             params.Meta,
+					"client_capabilities": params.ClientCapabilities.Meta,
+					"auth_capabilities":   params.ClientCapabilities.Auth.Meta,
+				}
+			}
 			writeHelperResult(request.ID, response)
 			initialized = true
 			switch mode {
@@ -87,6 +95,8 @@ func TestACPHelperProcess(t *testing.T) {
 				os.Exit(0)
 			}
 		case acpsdk.AgentMethodSessionNew:
+			var params acpsdk.NewSessionRequest
+			_ = json.Unmarshal(request.Params, &params)
 			if !initialized {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))
 				continue
@@ -101,6 +111,7 @@ func TestACPHelperProcess(t *testing.T) {
 			writeHelperResult(request.ID, acpsdk.NewSessionResponse{
 				SessionId:     sessionID,
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
+				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionClose:
 			if !initialized {
@@ -114,7 +125,9 @@ func TestACPHelperProcess(t *testing.T) {
 			var params acpsdk.CloseSessionRequest
 			_ = json.Unmarshal(request.Params, &params)
 			delete(sessions, params.SessionId)
-			writeHelperResult(request.ID, acpsdk.CloseSessionResponse{})
+			writeHelperResult(request.ID, acpsdk.CloseSessionResponse{
+				Meta: helperEchoResponseMeta(echoMeta, params.Meta),
+			})
 		case acpsdk.AgentMethodSessionPrompt:
 			var params acpsdk.PromptRequest
 			if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -152,6 +165,7 @@ func TestACPHelperProcess(t *testing.T) {
 			helperWritePromptUpdates(params.SessionId, mode)
 			writeHelperResult(request.ID, acpsdk.PromptResponse{
 				StopReason: acpsdk.StopReasonEndTurn,
+				Meta:       helperEchoResponseMeta(echoMeta, params.Meta),
 				Usage: &acpsdk.Usage{
 					InputTokens:  3,
 					OutputTokens: 5,
@@ -190,6 +204,7 @@ func TestACPHelperProcess(t *testing.T) {
 			sessions[params.SessionId] = struct{}{}
 			writeHelperResult(request.ID, acpsdk.ResumeSessionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
+				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionLoad:
 			if mode == "resume_both_success" {
@@ -216,6 +231,7 @@ func TestACPHelperProcess(t *testing.T) {
 			sessions[params.SessionId] = struct{}{}
 			writeHelperResult(request.ID, acpsdk.LoadSessionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
+				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionSetConfigOption:
 			if mode == "set_config_error" {
@@ -248,6 +264,7 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			writeHelperResult(request.ID, acpsdk.SetSessionConfigOptionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
+				Meta:          helperEchoResponseMeta(echoMeta, sessionConfigRequestMeta(params)),
 			})
 		case acpsdk.AgentMethodAuthenticate:
 			authCalls++
@@ -272,7 +289,9 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			authenticated = true
-			writeHelperResult(request.ID, acpsdk.AuthenticateResponse{})
+			writeHelperResult(request.ID, acpsdk.AuthenticateResponse{
+				Meta: helperEchoResponseMeta(echoMeta, params.Meta),
+			})
 		default:
 			writeHelperError(request.ID, acpsdk.NewMethodNotFound(request.Method))
 		}
@@ -386,6 +405,24 @@ func writeHelperError(id json.RawMessage, requestErr *acpsdk.RequestError) {
 func helperAuthData() map[string]any {
 	return map[string]any{
 		"loginUrl": "https://example.test/login",
+	}
+}
+
+func helperEchoResponseMeta(enabled bool, meta map[string]any) map[string]any {
+	if !enabled {
+		return nil
+	}
+	return meta
+}
+
+func sessionConfigRequestMeta(request acpsdk.SetSessionConfigOptionRequest) map[string]any {
+	switch {
+	case request.ValueId != nil:
+		return request.ValueId.Meta
+	case request.Boolean != nil:
+		return request.Boolean.Meta
+	default:
+		return nil
 	}
 }
 

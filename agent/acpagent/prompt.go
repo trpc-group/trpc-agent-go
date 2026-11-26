@@ -100,6 +100,18 @@ func (a *ACPAgent) runPrompt(
 		cancel()
 	}()
 
+	call := metaCallFromInvocation(invocation)
+	call.acpSessionID = string(session.id)
+	meta, err := a.connections.providerMeta(
+		turnCtx,
+		call,
+		MetaOperationSessionPrompt,
+		MetaTargetRequest,
+	)
+	if err != nil {
+		a.emitTerminalError(eventCtx, invocation, session, out, err)
+		return
+	}
 	promptResult := make(chan struct {
 		response acpsdk.PromptResponse
 		err      error
@@ -108,6 +120,7 @@ func (a *ACPAgent) runPrompt(
 		response, err := session.process.connection.Prompt(turnCtx, acpsdk.PromptRequest{
 			SessionId: session.id,
 			Prompt:    content,
+			Meta:      meta,
 		})
 		promptResult <- struct {
 			response acpsdk.PromptResponse
@@ -175,6 +188,13 @@ func (a *ACPAgent) runPrompt(
 						a.emitTerminalError(eventCtx, invocation, session, out, terminalErr)
 						return
 					}
+					a.connections.observerMeta(
+						eventCtx,
+						call,
+						MetaOperationSessionPrompt,
+						MetaSourceResponse,
+						result.response.Meta,
+					)
 					final := translator.finalEvent(result.response)
 					if err := a.emitEvent(eventCtx, invocation, session, out, final); err != nil {
 						return

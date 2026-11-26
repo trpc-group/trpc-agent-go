@@ -17,8 +17,10 @@ import (
 
 // protocolClient implements ACP client callbacks.
 type protocolClient struct {
-	activeTurns *activeTurnRegistry
-	sessions    *acpSessionStore
+	activeTurns  *activeTurnRegistry
+	sessions     *acpSessionStore
+	metaProvider MetaProvider
+	metaObserver MetaObserver
 }
 
 var _ acpsdk.Client = (*protocolClient)(nil)
@@ -43,13 +45,36 @@ func (c *protocolClient) RequestPermission(
 	ctx context.Context,
 	request acpsdk.RequestPermissionRequest,
 ) (acpsdk.RequestPermissionResponse, error) {
-	return c.checkPermission(ctx, request), nil
+	return c.checkPermission(ctx, request)
 }
 
 func (c *protocolClient) SessionUpdate(
 	ctx context.Context,
 	notification acpsdk.SessionNotification,
 ) error {
+	call := metaCall{}
+	if c.sessions != nil {
+		if binding := c.sessions.lookupByID(notification.SessionId); binding != nil {
+			call = metaCallForKey(binding.key)
+		}
+	}
+	if c.activeTurns != nil {
+		turn, ok := c.activeTurns.get(notification.SessionId)
+		if ok &&
+			turn != nil &&
+			turn.invocation != nil {
+			call.invocationID = turn.invocation.InvocationID
+		}
+	}
+	call.acpSessionID = string(notification.SessionId)
+	deliverMeta(
+		ctx,
+		c.metaObserver,
+		call,
+		MetaOperationSessionUpdate,
+		MetaSourceNotification,
+		notification.Meta,
+	)
 	if update := notification.Update.ConfigOptionUpdate; update != nil && c.sessions != nil {
 		binding := c.sessions.lookupByID(notification.SessionId)
 		if binding != nil {

@@ -35,6 +35,8 @@ type AuthMethod struct {
 	Description string
 	// Type identifies how the method is executed.
 	Type AuthMethodType
+	// Meta contains method-specific opaque metadata advertised by the agent.
+	Meta map[string]any
 }
 
 // AuthChallenge describes an authentication selection required by an ACP operation.
@@ -50,6 +52,9 @@ type AuthSelection struct {
 	// MethodID is the advertised authentication method identifier.
 	MethodID string
 	// Meta contains method-specific opaque parameters for authenticate.
+	//
+	// Meta is merged with MetaProvider output. Meta takes precedence when both
+	// provide the same top-level key.
 	Meta map[string]any
 }
 

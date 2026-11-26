@@ -446,11 +446,23 @@ func (a *ACPAgent) setSessionConfigOption(
 	}
 
 	request := acpsdk.SetSessionConfigOptionRequest{}
+	call := metaCallForKey(key)
+	call.acpSessionID = string(binding.id)
+	meta, err := a.connections.providerMeta(
+		ctx,
+		call,
+		MetaOperationSessionConfigOption,
+		MetaTargetRequest,
+	)
+	if err != nil {
+		return err
+	}
 	if kind == sessionConfigOptionKindSelect {
 		request.ValueId = &acpsdk.SetSessionConfigOptionValueId{
 			SessionId: binding.id,
 			ConfigId:  acpsdk.SessionConfigId(configID),
 			Value:     acpsdk.SessionConfigValueId(selectValue),
+			Meta:      meta,
 		}
 	} else {
 		request.Boolean = &acpsdk.SetSessionConfigOptionBoolean{
@@ -458,12 +470,20 @@ func (a *ACPAgent) setSessionConfigOption(
 			ConfigId:  acpsdk.SessionConfigId(configID),
 			Type:      "boolean",
 			Value:     booleanValue,
+			Meta:      meta,
 		}
 	}
 	response, err := binding.process.connection.SetSessionConfigOption(ctx, request)
 	if err != nil {
 		return fmt.Errorf("acpagent: set session config option: %w", err)
 	}
+	a.connections.observerMeta(
+		ctx,
+		call,
+		MetaOperationSessionConfigOption,
+		MetaSourceResponse,
+		response.Meta,
+	)
 	binding.replaceSessionConfig(response.ConfigOptions)
 	infoContext(
 		ctx,
@@ -482,7 +502,9 @@ func (a *ACPAgent) ensureConfigSessionBinding(
 	ctx context.Context,
 	binding *acpSession,
 ) (*acpSession, func(), error) {
-	process, err := a.connections.connect(ctx)
+	call := metaCallForKey(binding.key)
+	call.acpSessionID = string(binding.id)
+	process, err := a.connections.connectWithMeta(ctx, call)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -490,7 +512,7 @@ func (a *ACPAgent) ensureConfigSessionBinding(
 		return binding, func() {}, nil
 	}
 
-	supported, config, err := a.restoreACPSession(ctx, process, binding.id)
+	supported, config, err := a.restoreACPSession(ctx, process, binding.id, call)
 	if err != nil {
 		if isUnknownSessionError(err) {
 			a.sessions.remove(binding.key, binding)

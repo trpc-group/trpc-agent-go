@@ -44,6 +44,22 @@ func (m *connectionManager) withSessionAuthentication(
 	operation sessionAcquisitionOperation,
 	run func(context.Context) error,
 ) error {
+	return m.withSessionAuthenticationWithMeta(
+		ctx,
+		process,
+		operation,
+		metaCall{},
+		run,
+	)
+}
+
+func (m *connectionManager) withSessionAuthenticationWithMeta(
+	ctx context.Context,
+	process *processConnection,
+	operation sessionAcquisitionOperation,
+	call metaCall,
+	run func(context.Context) error,
+) error {
 	if !operation.valid() {
 		return errSessionAuthOperation
 	}
@@ -101,7 +117,7 @@ func (m *connectionManager) withSessionAuthentication(
 		Operation: required.Operation,
 		Methods:   append([]AuthMethod(nil), required.Methods...),
 	}
-	if err := m.authenticate(ctx, process, challenge); err != nil {
+	if err := m.authenticateWithMeta(ctx, process, challenge, call); err != nil {
 		return err
 	}
 
@@ -133,13 +149,22 @@ func (m *connectionManager) authenticate(
 	process *processConnection,
 	challenge AuthChallenge,
 ) error {
+	return m.authenticateWithMeta(ctx, process, challenge, metaCall{})
+}
+
+func (m *connectionManager) authenticateWithMeta(
+	ctx context.Context,
+	process *processConnection,
+	challenge AuthChallenge,
+	call metaCall,
+) error {
 	authCtx, cancel := mergeContexts(ctx, process.ctx)
 	defer cancel()
 	if err := authCtx.Err(); err != nil {
 		return err
 	}
 	result := process.authGroup.DoChan(authSingleflightKey, func() (any, error) {
-		return nil, m.performAgentAuthentication(authCtx, process, challenge)
+		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, challenge, call)
 	})
 	select {
 	case <-authCtx.Done():
@@ -153,6 +178,15 @@ func (m *connectionManager) performAgentAuthentication(
 	ctx context.Context,
 	process *processConnection,
 	challenge AuthChallenge,
+) error {
+	return m.performAgentAuthenticationWithMeta(ctx, process, challenge, metaCall{})
+}
+
+func (m *connectionManager) performAgentAuthenticationWithMeta(
+	ctx context.Context,
+	process *processConnection,
+	challenge AuthChallenge,
+	call metaCall,
 ) error {
 	selection, err := m.authSelector.SelectAuthMethod(ctx, challenge)
 	if err != nil {
@@ -199,9 +233,18 @@ func (m *connectionManager) performAgentAuthentication(
 	)
 	switch method.Type {
 	case AuthMethodTypeAgent:
-		_, err := process.connection.Authenticate(ctx, acpsdk.AuthenticateRequest{
+		providerMeta, err := m.providerMeta(
+			ctx,
+			call,
+			MetaOperationAuthenticate,
+			MetaTargetRequest,
+		)
+		if err != nil {
+			return err
+		}
+		response, err := process.connection.Authenticate(ctx, acpsdk.AuthenticateRequest{
 			MethodId: acpsdk.AuthMethodId(selection.MethodID),
-			Meta:     selection.Meta,
+			Meta:     mergeMeta(providerMeta, selection.Meta),
 		})
 		if err != nil {
 			err = fmt.Errorf("acpagent: authenticate: %w", err)
@@ -217,6 +260,13 @@ func (m *connectionManager) performAgentAuthentication(
 			)
 			return err
 		}
+		m.observerMeta(
+			ctx,
+			call,
+			MetaOperationAuthenticate,
+			MetaSourceResponse,
+			response.Meta,
+		)
 		infoContext(
 			ctx,
 			"acpagent: agent authentication completed",
@@ -282,6 +332,7 @@ func advertisedAuthMethods(rawMethods []acpsdk.AuthMethod) []AuthMethod {
 				Name:        raw.Agent.Name,
 				Description: stringValue(raw.Agent.Description),
 				Type:        AuthMethodTypeAgent,
+				Meta:        cloneMeta(raw.Agent.Meta),
 			})
 		case raw.Terminal != nil:
 			methods = append(methods, AuthMethod{
@@ -289,6 +340,7 @@ func advertisedAuthMethods(rawMethods []acpsdk.AuthMethod) []AuthMethod {
 				Name:        raw.Terminal.Name,
 				Description: stringValue(raw.Terminal.Description),
 				Type:        AuthMethodTypeTerminal,
+				Meta:        cloneMeta(raw.Terminal.Meta),
 			})
 		}
 	}

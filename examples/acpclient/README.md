@@ -1,54 +1,70 @@
 # ACP Client Example
 
-This example runs an external ACP v1 coding agent through
-`agent/acpagent` and exposes it as a regular `agent.Agent`.
+This example runs an external ACP v1 coding agent through `agent/acpagent` and
+exposes it as a regular `agent.Agent`. It demonstrates explicit process
+configuration, Agent Auth selection, multiple prompts in one framework Session,
+`CloseSession`, `IdleTimeout` process recycling, and `stderr` forwarding.
 
-It demonstrates:
+## Agent examples
 
-- explicit ACP agent process configuration
-- Agent Auth method selection
-- multiple prompts in one framework Session
-- `CloseSession` for the mapped ACP Session
-- shared process recycling through `IdleTimeout`
-- forwarding the external agent's `stderr` for local diagnostics
+Each dedicated example keeps its agent's launch command and documents its own
+installation, authentication, and provider requirements. Run it from
+`examples/acpclient`.
 
-## Requirements
+| Agent | Run | Details |
+| --- | --- | --- |
+| Claude | `go run ./claude` | [claude/README.md](./claude/README.md) |
+| Codex CLI | `go run ./codex` | [codex/README.md](./codex/README.md) |
+| Cursor | `go run ./cursor` | [cursor/README.md](./cursor/README.md) |
+| Gemini CLI | `go run ./gemini` | [gemini/README.md](./gemini/README.md) |
+| Hermes Agent | `go run ./hermes` | [hermes/README.md](./hermes/README.md) |
+| OpenCode | `go run ./opencode` | [opencode/README.md](./opencode/README.md) |
+| Pi | `go run ./pi` | [pi/README.md](./pi/README.md) |
 
-Install an ACP-compatible agent executable. The selected executable must speak
-ACP v1 over newline-delimited JSON-RPC on stdio.
+The launch commands follow the
+[ACP agents directory](https://agentclientprotocol.com/get-started/agents) and
+[ACP Registry](https://github.com/agentclientprotocol/registry); see each README
+for the exact command used.
 
-## Run
+## Generic entry
 
-The default command is `codex-acp`:
+The generic entry defaults to `codex-acp`, which must be installed and on
+`PATH`:
 
 ```bash
+npm install -g @agentclientprotocol/codex-acp
 cd examples/acpclient
 go run .
 ```
 
-Use another ACP agent by overriding the command and adding arguments:
+Use another agent by overriding the command:
 
 ```bash
-go run . \
-  -command /path/to/agent \
-  -arg=--acp
+go run . -command /path/to/agent -arg=--acp
 ```
 
-Useful interactive commands:
+The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
 
-- `/close-session`: call `CloseSession` for the current framework Session
-- `/exit`: close the process and exit
+## Interactive commands
+
+- `/close-session`: call `CloseSession` for the current framework Session. This
+  requires the agent to advertise the `session/close` capability; when it does
+  not, the example prints a `CloseSession failed` error and keeps running.
+- `/exit`: close the process and exit.
 
 ## Flags
 
-| Flag | Description | Default |
-| --- | --- | --- |
-| `-command` | ACP agent executable | `codex-acp` |
-| `-arg` | Agent argument; may be repeated | empty |
-| `-work-dir` | Absolute or relative ACP working directory | `.` |
-| `-user-id` | Framework user ID | `demo-user` |
-| `-session-id` | Framework Session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared process after this idle duration | `5m` |
+Dedicated examples do not accept `-command`; they always use their own agent
+command and accept extra arguments through `-arg`.
+
+| Flag | Description | Generic default | Dedicated default |
+| --- | --- | --- | --- |
+| `-command` | ACP agent executable | `codex-acp` | not available |
+| `-arg` | Agent argument; may be repeated | empty | empty |
+| `-work-dir` | ACP working directory | `.` | `.` |
+| `-user-id` | Framework user ID | `demo-user` | `demo-user` |
+| `-session-id` | Framework Session ID | generated UUID | generated UUID |
+| `-idle-timeout` | Recycle the shared process after this idle duration; `0` disables | `5m` | `0` |
 
 ## Behavior
 
@@ -60,8 +76,37 @@ Useful interactive commands:
 - The example selects the first advertised Agent Auth method. Provider-specific
   authentication parameters such as API keys must be supplied through
   `AuthSelection.Meta` by a real application.
-- Terminal Auth is not configured in this example. The client therefore
-  advertises `auth.terminal=false`.
+- Terminal Auth is not configured in this example, so the client advertises
+  `auth.terminal=false`.
 - The example forwards the external agent's raw `stderr` to the example
   process's `stderr`. Library users that do not set a writer get line-oriented
   forwarding through the framework log.
+- External agents may request permission before running tools. When the current
+  run has no `ToolPermissionPolicy`, `acpagent` fails closed: it selects
+  `reject_once` when the agent offers that option and cancels the request
+  otherwise. The generic entry configures an allow-all policy so the example can
+  run without interactive approval prompts. Production applications should
+  decide per tool and arguments and return allow, deny, or ask as appropriate.
+
+## ACP metadata
+
+`acpagent.WithMetaProvider` attaches business-defined `_meta` to outbound ACP
+messages. The provider is called immediately before each applicable operation
+and receives the operation, target, framework session, invocation, and ACP
+session identifiers.
+
+One `initialize` request invokes the provider once for each target:
+
+- `MetaTargetRequest`
+- `MetaTargetClientCapabilities`
+- `MetaTargetAuthCapabilities`
+
+Session creation, load, resume, prompt, close, session config updates, and
+client permission responses invoke the provider once for their request or
+response target. Authentication requests merge provider metadata with
+`AuthSelection.Meta`; selection metadata takes precedence for top-level key
+conflicts.
+
+`acpagent.WithMetaObserver` receives optional metadata returned by the agent.
+Observation is best effort and does not change the protocol response. Keep
+credentials and other sensitive metadata out of framework logs.

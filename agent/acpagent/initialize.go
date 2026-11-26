@@ -49,6 +49,7 @@ func newInitializeRequest(terminalAuth bool) acpsdk.InitializeRequest {
 func (m *connectionManager) initialize(
 	ctx context.Context,
 	process *processConnection,
+	call metaCall,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -63,9 +64,40 @@ func (m *connectionManager) initialize(
 			"terminal_auth", m.terminalAuth,
 		)...,
 	)
+	request := newInitializeRequest(m.terminalAuth)
+	requestMeta, err := m.providerMeta(
+		ctx,
+		call,
+		MetaOperationInitialize,
+		MetaTargetRequest,
+	)
+	if err != nil {
+		return err
+	}
+	clientCapabilitiesMeta, err := m.providerMeta(
+		ctx,
+		call,
+		MetaOperationInitialize,
+		MetaTargetClientCapabilities,
+	)
+	if err != nil {
+		return err
+	}
+	authCapabilitiesMeta, err := m.providerMeta(
+		ctx,
+		call,
+		MetaOperationInitialize,
+		MetaTargetAuthCapabilities,
+	)
+	if err != nil {
+		return err
+	}
+	request.Meta = requestMeta
+	request.ClientCapabilities.Meta = clientCapabilitiesMeta
+	request.ClientCapabilities.Auth.Meta = authCapabilitiesMeta
 	response, err := process.connection.Initialize(
 		ctx,
-		newInitializeRequest(m.terminalAuth),
+		request,
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -93,6 +125,13 @@ func (m *connectionManager) initialize(
 		)
 		return err
 	}
+	m.observerMeta(
+		ctx,
+		call,
+		MetaOperationInitialize,
+		MetaSourceResponse,
+		response.Meta,
+	)
 	process.agentDescriptor = captureACPAgentDescriptor(response)
 	agentName := ""
 	agentVersion := ""
