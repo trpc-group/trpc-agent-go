@@ -26,11 +26,47 @@ const permissionMetaToolName = "trpc_agent.tool_name"
 func (c *protocolClient) checkPermission(
 	ctx context.Context,
 	request acpsdk.RequestPermissionRequest,
-) acpsdk.RequestPermissionResponse {
+) (acpsdk.RequestPermissionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	turn, ok := c.activeTurns.get(request.SessionId)
+	call := metaCall{}
+	if c.sessions != nil {
+		if binding := c.sessions.lookupByID(request.SessionId); binding != nil {
+			call = metaCallForKey(binding.key)
+		}
+	}
+	call.acpSessionID = string(request.SessionId)
+	var turn *activeTurn
+	ok := false
+	if c.activeTurns != nil {
+		turn, ok = c.activeTurns.get(request.SessionId)
+	}
+	if ok && turn != nil && turn.invocation != nil {
+		call.invocationID = turn.invocation.InvocationID
+	}
+	deliverMeta(
+		ctx,
+		c.metaObserver,
+		call,
+		MetaOperationPermission,
+		MetaSourcePermission,
+		request.Meta,
+	)
+	finish := func(
+		response acpsdk.RequestPermissionResponse,
+	) (acpsdk.RequestPermissionResponse, error) {
+		meta, err := resolveMeta(
+			ctx,
+			c.metaProvider,
+			call.request(MetaOperationPermission, MetaTargetResponse),
+		)
+		if err != nil {
+			return acpsdk.RequestPermissionResponse{}, err
+		}
+		response.Meta = meta
+		return response, nil
+	}
 	if !ok || turn == nil || turn.invocation == nil {
 		warnContext(
 			ctx,
@@ -38,7 +74,7 @@ func (c *protocolClient) checkPermission(
 			"session_id", string(request.SessionId),
 			"tool_call_id", string(request.ToolCall.ToolCallId),
 		)
-		return cancelledPermissionResponse()
+		return finish(cancelledPermissionResponse())
 	}
 	if turn.ctx != nil && turn.ctx.Err() != nil {
 		debugContext(
@@ -48,7 +84,7 @@ func (c *protocolClient) checkPermission(
 			"invocation_id", turn.invocation.InvocationID,
 			"tool_call_id", string(request.ToolCall.ToolCallId),
 		)
-		return cancelledPermissionResponse()
+		return finish(cancelledPermissionResponse())
 	}
 	policy := turn.invocation.RunOptions.ToolPermissionPolicy
 	if policy == nil {
@@ -59,7 +95,7 @@ func (c *protocolClient) checkPermission(
 			"invocation_id", turn.invocation.InvocationID,
 			"tool_call_id", string(request.ToolCall.ToolCallId),
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	}
 	permissionRequest, err := permissionRequestFromACP(request.ToolCall)
 	if err != nil {
@@ -71,7 +107,7 @@ func (c *protocolClient) checkPermission(
 			"tool_call_id", string(request.ToolCall.ToolCallId),
 			"error", err,
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	}
 	permissionFields := []any{
 		"session_id", string(request.SessionId),
@@ -89,7 +125,7 @@ func (c *protocolClient) checkPermission(
 			"acpagent: permission check canceled",
 			append(permissionFields, "error", policyCtx.Err())...,
 		)
-		return cancelledPermissionResponse()
+		return finish(cancelledPermissionResponse())
 	}
 	decision, err := policy.CheckToolPermission(policyCtx, permissionRequest)
 	if policyCtx.Err() != nil {
@@ -98,7 +134,7 @@ func (c *protocolClient) checkPermission(
 			"acpagent: permission check canceled",
 			append(permissionFields, "error", policyCtx.Err())...,
 		)
-		return cancelledPermissionResponse()
+		return finish(cancelledPermissionResponse())
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -107,14 +143,14 @@ func (c *protocolClient) checkPermission(
 				"acpagent: permission check canceled",
 				append(permissionFields, "error", err)...,
 			)
-			return cancelledPermissionResponse()
+			return finish(cancelledPermissionResponse())
 		}
 		warnContext(
 			ctx,
 			"acpagent: permission policy failed",
 			append(permissionFields, "error", err)...,
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	}
 	decision, err = tool.NormalizePermissionDecision(decision)
 	if err != nil {
@@ -123,7 +159,7 @@ func (c *protocolClient) checkPermission(
 			"acpagent: permission decision is invalid",
 			append(permissionFields, "error", err)...,
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	}
 	switch decision.Action {
 	case tool.PermissionActionAllow:
@@ -132,24 +168,24 @@ func (c *protocolClient) checkPermission(
 			"acpagent: tool permission allowed",
 			append(permissionFields, "decision", decision.Action)...,
 		)
-		return selectedPermissionResponse(
+		return finish(selectedPermissionResponse(
 			request.Options,
 			acpsdk.PermissionOptionKindAllowOnce,
-		)
+		))
 	case tool.PermissionActionDeny, tool.PermissionActionAsk:
 		infoContext(
 			ctx,
 			"acpagent: tool permission denied",
 			append(permissionFields, "decision", decision.Action)...,
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	default:
 		infoContext(
 			ctx,
 			"acpagent: tool permission denied",
 			append(permissionFields, "decision", decision.Action)...,
 		)
-		return rejectedPermissionResponse(request.Options)
+		return finish(rejectedPermissionResponse(request.Options))
 	}
 }
 

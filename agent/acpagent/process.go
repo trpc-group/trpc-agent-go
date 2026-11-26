@@ -63,6 +63,8 @@ type connectionManager struct {
 	sessions     *acpSessionStore
 	authSelector AuthMethodSelector
 	terminalAuth bool
+	metaProvider MetaProvider
+	metaObserver MetaObserver
 	idleTimeout  time.Duration
 
 	mu         sync.Mutex
@@ -88,6 +90,8 @@ func newConnectionManager(
 	sessions *acpSessionStore,
 	authSelector AuthMethodSelector,
 	terminalAuth bool,
+	metaProvider MetaProvider,
+	metaObserver MetaObserver,
 ) *connectionManager {
 	return &connectionManager{
 		config:       config,
@@ -97,11 +101,20 @@ func newConnectionManager(
 		sessions:     sessions,
 		authSelector: authSelector,
 		terminalAuth: terminalAuth,
+		metaProvider: metaProvider,
+		metaObserver: metaObserver,
 		idleTimeout:  config.IdleTimeout,
 	}
 }
 
 func (m *connectionManager) connect(ctx context.Context) (*processConnection, error) {
+	return m.connectWithMeta(ctx, metaCall{})
+}
+
+func (m *connectionManager) connectWithMeta(
+	ctx context.Context,
+	call metaCall,
+) (*processConnection, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
@@ -135,7 +148,7 @@ func (m *connectionManager) connect(ctx context.Context) (*processConnection, er
 		m.mu.Unlock()
 		return nil, err
 	}
-	if err := m.initialize(ctx, process); err != nil {
+	if err := m.initialize(ctx, process, call); err != nil {
 		m.stopStartedProcess(process)
 		m.mu.Lock()
 		m.state = lifecycleStopped
@@ -217,8 +230,10 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 		stdin: stdin,
 		connection: acpsdk.NewClientSideConnection(
 			&protocolClient{
-				activeTurns: m.activeTurns,
-				sessions:    m.sessions,
+				activeTurns:  m.activeTurns,
+				sessions:     m.sessions,
+				metaProvider: m.metaProvider,
+				metaObserver: m.metaObserver,
 			},
 			stdin,
 			stdout,

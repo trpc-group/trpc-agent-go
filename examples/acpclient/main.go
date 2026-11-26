@@ -30,7 +30,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-const appName = "acp-client-example"
+const (
+	appName              = "acp-client-example"
+	exampleMetaNamespace = "trpc_agent_example"
+)
 
 type repeatedArgs []string
 
@@ -76,6 +79,8 @@ func main() {
 		acpagent.WithIdleTimeout(*idleTimeout),
 		acpagent.WithStderrWriter(os.Stderr),
 		acpagent.WithAuthMethodSelectorFunc(selectAgentAuth),
+		acpagent.WithMetaProviderFunc(provideExampleMeta),
+		acpagent.WithMetaObserverFunc(observeExampleMeta),
 	)
 	if err != nil {
 		log.Fatalf("create ACP agent: %v", err)
@@ -133,6 +138,32 @@ func selectAgentAuth(
 	return acpagent.AuthSelection{}, fmt.Errorf(
 		"no agent authentication method is available for %s",
 		challenge.Operation,
+	)
+}
+
+func provideExampleMeta(
+	_ context.Context,
+	request acpagent.MetaRequest,
+) (map[string]any, error) {
+	meta := map[string]any{
+		"operation": string(request.Operation),
+		"target":    string(request.Target),
+	}
+	if request.SessionKey != nil {
+		meta["session_id"] = request.SessionKey.SessionID
+	}
+	return map[string]any{exampleMetaNamespace: meta}, nil
+}
+
+func observeExampleMeta(_ context.Context, meta acpagent.InboundMeta) {
+	if len(meta.Meta) == 0 {
+		return
+	}
+	log.Printf(
+		"ACP metadata: operation=%s source=%s keys=%d",
+		meta.Operation,
+		meta.Source,
+		len(meta.Meta),
 	)
 }
 

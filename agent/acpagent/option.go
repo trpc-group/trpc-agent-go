@@ -26,6 +26,8 @@ type options struct {
 	idleTimeout         time.Duration
 	authMethodSelector  AuthMethodSelector
 	terminalAuthHandler TerminalAuthHandler
+	metaProvider        MetaProvider
+	metaObserver        MetaObserver
 	stderr              io.Writer
 }
 
@@ -105,6 +107,55 @@ func WithAuthMethodSelectorFunc(selector AuthMethodSelectorFunc) Option {
 func WithTerminalAuthHandler(handler TerminalAuthHandler) Option {
 	return func(options *options) {
 		options.terminalAuthHandler = handler
+	}
+}
+
+// WithMetaProvider sets the provider used to attach metadata to outbound ACP
+// requests and responses.
+//
+// The provider is called immediately before each applicable ACP message is
+// sent, including authenticate. For authenticate, AuthSelection.Meta overrides
+// provider metadata on top-level key conflicts. A nil provider leaves all
+// framework-defined metadata unchanged.
+//
+// Initialization metadata applies once per process connection. Use separate
+// ACPAgent instances when different business identities require different
+// initialization capabilities or gateway authentication.
+func WithMetaProvider(provider MetaProvider) Option {
+	return func(options *options) {
+		options.metaProvider = provider
+	}
+}
+
+// WithMetaProviderFunc adapts fn into a metadata provider.
+func WithMetaProviderFunc(provider MetaProviderFunc) Option {
+	return func(options *options) {
+		if provider == nil {
+			options.metaProvider = nil
+			return
+		}
+		options.metaProvider = provider
+	}
+}
+
+// WithMetaObserver sets the observer for metadata returned by the ACP agent.
+//
+// Observation is best effort and cannot change the protocol response. A nil
+// observer disables metadata observation.
+func WithMetaObserver(observer MetaObserver) Option {
+	return func(options *options) {
+		options.metaObserver = observer
+	}
+}
+
+// WithMetaObserverFunc adapts fn into a metadata observer.
+func WithMetaObserverFunc(observer MetaObserverFunc) Option {
+	return func(options *options) {
+		if observer == nil {
+			options.metaObserver = nil
+			return
+		}
+		options.metaObserver = observer
 	}
 }
 

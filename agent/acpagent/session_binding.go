@@ -113,7 +113,8 @@ func (a *ACPAgent) acquireSession(
 	}
 	releaseActivity := a.connections.beginActivity()
 	defer releaseActivity()
-	process, err := a.connections.connect(ctx)
+	call := metaCallFromInvocation(invocation)
+	process, err := a.connections.connectWithMeta(ctx, call)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +179,14 @@ func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 		return err
 	}
 	defer binding.releasePrompt()
-	if err := closeACPSession(ctx, binding.process, binding.id); err != nil {
+	call := metaCallForKey(key)
+	if err := closeACPSession(
+		ctx,
+		a.connections,
+		binding.process,
+		binding.id,
+		call,
+	); err != nil {
 		if errors.Is(err, errSessionCloseUnsupported) {
 			debugContext(ctx, "acpagent: session close is not supported", acpSessionLogFields(binding)...)
 		} else {
@@ -197,6 +205,7 @@ func (a *ACPAgent) acquireSessionOnce(
 	process *processConnection,
 	key session.Key,
 ) (*acpSession, error) {
+	call := metaCallFromInvocation(invocation)
 	createdAt := invocation.Session.CreatedAt
 	existing := a.sessions.lookup(key)
 	sessionIDHint := acpsdk.SessionId("")
@@ -208,7 +217,7 @@ func (a *ACPAgent) acquireSessionOnce(
 				"acpagent: replacing ACP session binding",
 				append(acpSessionLogFields(existing), "agent", a.config.Name)...,
 			)
-			if err := a.closeReplacedSession(process, existing); err != nil {
+			if err := a.closeReplacedSession(ctx, process, existing, call); err != nil {
 				return nil, err
 			}
 			a.sessions.remove(key, existing)
@@ -253,7 +262,7 @@ func (a *ACPAgent) acquireSessionOnce(
 				"acp_session_id", string(sessionID),
 			)...,
 		)
-		supported, config, err := a.restoreACPSession(ctx, process, sessionID)
+		supported, config, err := a.restoreACPSession(ctx, process, sessionID, call)
 		if err != nil {
 			if isUnknownSessionError(err) {
 				warnContext(
@@ -300,15 +309,26 @@ func (a *ACPAgent) acquireSessionOnce(
 			processLogFields(process)...,
 		)...,
 	)
-	err := a.connections.withSessionAuthentication(
+	err := a.connections.withSessionAuthenticationWithMeta(
 		ctx,
 		process,
 		sessionAcquisitionNew,
+		call,
 		func(callCtx context.Context) error {
+			meta, metaErr := a.connections.providerMeta(
+				callCtx,
+				call,
+				MetaOperationSessionNew,
+				MetaTargetRequest,
+			)
+			if metaErr != nil {
+				return metaErr
+			}
 			var callErr error
 			response, callErr = process.connection.NewSession(callCtx, acpsdk.NewSessionRequest{
 				Cwd:        a.config.WorkDir,
 				McpServers: []acpsdk.McpServer{},
+				Meta:       meta,
 			})
 			return callErr
 		},
@@ -316,11 +336,26 @@ func (a *ACPAgent) acquireSessionOnce(
 	if err != nil {
 		return nil, err
 	}
+	responseCall := call
+	responseCall.acpSessionID = string(response.SessionId)
+	a.connections.observerMeta(
+		ctx,
+		responseCall,
+		MetaOperationSessionNew,
+		MetaSourceResponse,
+		response.Meta,
+	)
 
 	state := a.sessionState(response.SessionId, process)
 	if err := invocation.SessionService.UpdateSessionState(ctx, key, state); err != nil {
 		persistErr := fmt.Errorf("acpagent: persist ACP session state: %w", err)
-		closeErr := closeACPSessionWithTimeout(process, response.SessionId)
+		closeErr := closeACPSessionWithTimeout(
+			ctx,
+			responseCall,
+			a.connections,
+			process,
+			response.SessionId,
+		)
 		errorContext(
 			ctx,
 			"acpagent: persist ACP session state failed",
@@ -357,7 +392,9 @@ func (a *ACPAgent) restoreACPSession(
 	ctx context.Context,
 	process *processConnection,
 	sessionID acpsdk.SessionId,
+	call metaCall,
 ) (bool, sessionConfiguration, error) {
+	call.acpSessionID = string(sessionID)
 	if process.agentDescriptor.agentCapabilities.SessionCapabilities.Resume != nil {
 		debugContext(
 			ctx,
@@ -369,20 +406,38 @@ func (a *ACPAgent) restoreACPSession(
 			)...,
 		)
 		var config sessionConfiguration
-		err := a.connections.withSessionAuthentication(
+		err := a.connections.withSessionAuthenticationWithMeta(
 			ctx,
 			process,
 			sessionAcquisitionResume,
+			call,
 			func(callCtx context.Context) error {
+				meta, metaErr := a.connections.providerMeta(
+					callCtx,
+					call,
+					MetaOperationSessionResume,
+					MetaTargetRequest,
+				)
+				if metaErr != nil {
+					return metaErr
+				}
 				response, err := process.connection.ResumeSession(
 					callCtx,
 					acpsdk.ResumeSessionRequest{
 						SessionId:  sessionID,
 						Cwd:        a.config.WorkDir,
 						McpServers: []acpsdk.McpServer{},
+						Meta:       meta,
 					},
 				)
 				if err == nil {
+					a.connections.observerMeta(
+						ctx,
+						call,
+						MetaOperationSessionResume,
+						MetaSourceResponse,
+						response.Meta,
+					)
 					config = newSessionConfiguration(response.ConfigOptions)
 					infoContext(
 						ctx,
@@ -410,20 +465,38 @@ func (a *ACPAgent) restoreACPSession(
 			)...,
 		)
 		var config sessionConfiguration
-		err := a.connections.withSessionAuthentication(
+		err := a.connections.withSessionAuthenticationWithMeta(
 			ctx,
 			process,
 			sessionAcquisitionLoad,
+			call,
 			func(callCtx context.Context) error {
+				meta, metaErr := a.connections.providerMeta(
+					callCtx,
+					call,
+					MetaOperationSessionLoad,
+					MetaTargetRequest,
+				)
+				if metaErr != nil {
+					return metaErr
+				}
 				response, err := process.connection.LoadSession(
 					callCtx,
 					acpsdk.LoadSessionRequest{
 						SessionId:  sessionID,
 						Cwd:        a.config.WorkDir,
 						McpServers: []acpsdk.McpServer{},
+						Meta:       meta,
 					},
 				)
 				if err == nil {
+					a.connections.observerMeta(
+						ctx,
+						call,
+						MetaOperationSessionLoad,
+						MetaSourceResponse,
+						response.Meta,
+					)
 					config = newSessionConfiguration(response.ConfigOptions)
 					infoContext(
 						ctx,
@@ -488,13 +561,15 @@ func (a *ACPAgent) clearPersistedSessionID(
 }
 
 func (a *ACPAgent) closeReplacedSession(
+	ctx context.Context,
 	current *processConnection,
 	old *acpSession,
+	call metaCall,
 ) error {
 	if old == nil || old.process == nil || old.process != current {
 		return nil
 	}
-	err := closeACPSessionWithTimeout(old.process, old.id)
+	err := closeACPSessionWithTimeout(ctx, call, a.connections, old.process, old.id)
 	if errors.Is(err, errSessionCloseUnsupported) {
 		return nil
 	}
@@ -638,18 +713,26 @@ func (s *acpSession) releasePrompt() {
 }
 
 func closeACPSessionWithTimeout(
+	ctx context.Context,
+	call metaCall,
+	connections *connectionManager,
 	process *processConnection,
 	sessionID acpsdk.SessionId,
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultSessionCloseTimeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSessionCloseTimeout)
 	defer cancel()
-	return closeACPSession(ctx, process, sessionID)
+	return closeACPSession(ctx, connections, process, sessionID, call)
 }
 
 func closeACPSession(
 	ctx context.Context,
+	connections *connectionManager,
 	process *processConnection,
 	sessionID acpsdk.SessionId,
+	call metaCall,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -675,8 +758,19 @@ func closeACPSession(
 		)
 		return errSessionCloseUnsupported
 	}
-	_, err := process.connection.CloseSession(ctx, acpsdk.CloseSessionRequest{
+	call.acpSessionID = string(sessionID)
+	meta, err := connections.providerMeta(
+		ctx,
+		call,
+		MetaOperationSessionClose,
+		MetaTargetRequest,
+	)
+	if err != nil {
+		return err
+	}
+	response, err := process.connection.CloseSession(ctx, acpsdk.CloseSessionRequest{
 		SessionId: sessionID,
+		Meta:      meta,
 	})
 	if isUnknownSessionError(err) {
 		debugContext(
@@ -692,6 +786,13 @@ func closeACPSession(
 	if err != nil {
 		return fmt.Errorf("acpagent: close ACP session: %w", err)
 	}
+	connections.observerMeta(
+		ctx,
+		call,
+		MetaOperationSessionClose,
+		MetaSourceResponse,
+		response.Meta,
+	)
 	return nil
 }
 
