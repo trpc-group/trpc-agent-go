@@ -494,8 +494,12 @@ func TestClientWriteTextFilePermissionCancelled(t *testing.T) {
 	connection.queuePermission("")
 	cancelled := false
 	session.mu.Lock()
-	session.cancel = func() {
-		cancelled = true
+	session.activePrompt = &promptExecution{
+		cancel: func() {
+			cancelled = true
+		},
+		done:        make(chan struct{}),
+		toolCallIDs: session.toolCallIDs,
 	}
 	session.mu.Unlock()
 	session.toolCallIDs.resolve(

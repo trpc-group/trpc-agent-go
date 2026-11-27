@@ -29,9 +29,11 @@ func TestShutdownClosesTimedOutSessionsInParallel(t *testing.T) {
 	releaseClose := make(chan struct{})
 	for _, name := range []string{"first", "second"} {
 		protocolAgent.sessions[name] = &sessionState{
-			id:         name,
-			requestID:  "request-" + name,
-			promptDone: make(chan struct{}),
+			id: name,
+			activePrompt: &promptExecution{
+				requestID: "request-" + name,
+				done:      make(chan struct{}),
+			},
 			toolSets: []tool.ToolSet{&blockingToolSet{
 				name:         name,
 				closeStarted: closeStarted,
@@ -71,9 +73,11 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 	closeStarted := make(chan string, 1)
 	releaseClose := make(chan struct{})
 	session := &sessionState{
-		id:         "close-session",
-		requestID:  "request-close-session",
-		promptDone: make(chan struct{}),
+		id: "close-session",
+		activePrompt: &promptExecution{
+			requestID: "request-close-session",
+			done:      make(chan struct{}),
+		},
 		toolSets: []tool.ToolSet{&blockingToolSet{
 			name:         "close-session",
 			closeStarted: closeStarted,

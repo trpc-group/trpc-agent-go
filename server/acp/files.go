@@ -506,12 +506,7 @@ func (t *clientWriteTextFileTool) CheckPermission(
 			"provider_tool_call_id",
 			request.ToolCallID,
 		)
-		t.session.mu.Lock()
-		cancel := t.session.cancel
-		t.session.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
+		t.session.cancelActivePrompt()
 		return tool.PermissionDecision{}, context.Canceled
 	}
 	if response.Outcome.Selected == nil {

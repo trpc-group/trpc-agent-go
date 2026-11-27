@@ -8,6 +8,10 @@
 //
 
 // Package acp exposes a runner through Agent Client Protocol (ACP) v1.
+//
+// A newer prompt replaces an active prompt only after the active prompt stops.
+// If it does not stop in time, the newer prompt receives a JSON-RPC internal
+// error with data.reason "previous_prompt_still_stopping".
 package acp
 
 import (
@@ -35,9 +39,14 @@ const (
 	defaultImplementationVersion = "dev"
 	defaultUserID                = "acp"
 	defaultShutdownTimeout       = 5 * time.Second
+	defaultPromptDrainTimeout    = time.Second
+	defaultPromptStopTimeout     = 2 * time.Second
 )
 
-var errPromptCanceledBeforeStart = errors.New("prompt canceled before start")
+var (
+	errPromptCanceledBeforeStart = errors.New("prompt canceled before start")
+	errPromptDrainTimedOut       = errors.New("prompt event drain timed out")
+)
 
 // Session describes an ACP session when run options are resolved.
 type Session struct {
@@ -237,14 +246,16 @@ func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) e
 }
 
 type protocolAgent struct {
-	server          *Server
-	connection      clientConnection
-	sessions        map[string]*sessionState
-	clientFileMu    sync.RWMutex
-	clientFileRead  bool
-	clientFileWrite bool
-	shuttingDown    bool
-	mu              sync.Mutex
+	server             *Server
+	connection         clientConnection
+	sessions           map[string]*sessionState
+	clientFileMu       sync.RWMutex
+	clientFileRead     bool
+	clientFileWrite    bool
+	promptDrainTimeout time.Duration
+	promptStopTimeout  time.Duration
+	shuttingDown       bool
+	mu                 sync.Mutex
 }
 
 type clientConnection interface {
@@ -254,17 +265,25 @@ type clientConnection interface {
 	SessionUpdate(context.Context, acpsdk.SessionNotification) error
 }
 
+type promptExecution struct {
+	requestID   string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	toolCallIDs *toolCallIDMapper
+	// stopErr is set before done is closed when cancellation cannot finish cleanly.
+	stopErr error
+}
+
 type sessionState struct {
 	id           string
 	cwd          string
 	tools        []tool.Tool
 	toolSets     []tool.ToolSet
-	cancel       context.CancelFunc
-	requestID    string
-	promptDone   chan struct{}
 	toolCallIDs  *toolCallIDMapper
 	writeAllowed bool
 	closed       bool
+	activePrompt *promptExecution
+	promptMu     sync.Mutex
 	mu           sync.Mutex
 
 	nextToolCallID atomic.Uint64
@@ -272,8 +291,10 @@ type sessionState struct {
 
 func newProtocolAgent(server *Server) *protocolAgent {
 	return &protocolAgent{
-		server:   server,
-		sessions: make(map[string]*sessionState),
+		server:             server,
+		sessions:           make(map[string]*sessionState),
+		promptDrainTimeout: defaultPromptDrainTimeout,
+		promptStopTimeout:  defaultPromptStopTimeout,
 	}
 }
 
@@ -483,7 +504,13 @@ func (a *protocolAgent) Prompt(
 	requestID := uuid.NewString()
 	runCtx, cancel := context.WithCancel(ctx)
 	toolCallIDs := newToolCallIDMapper(session.allocateToolCallID)
-	if err := a.beginPrompt(runCtx, session, requestID, cancel, toolCallIDs); err != nil {
+	prompt := &promptExecution{
+		requestID:   requestID,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		toolCallIDs: toolCallIDs,
+	}
+	if err := a.beginPrompt(runCtx, session, prompt); err != nil {
 		cancel()
 		if errors.Is(err, errPromptCanceledBeforeStart) {
 			log.DebugContext(
@@ -520,8 +547,8 @@ func (a *protocolAgent) Prompt(
 		"content_block_count",
 		len(request.Prompt),
 	)
-	defer cancel()
 	defer func() {
+		cancel()
 		if err != nil {
 			log.ErrorContext(
 				ctx,
@@ -545,7 +572,7 @@ func (a *protocolAgent) Prompt(
 				response.StopReason,
 			)
 		}
-		a.finishPrompt(ctx, session, requestID)
+		a.finishPrompt(ctx, session, prompt)
 	}()
 
 	runOptions := append([]agent.RunOption(nil), a.server.runOptions...)
@@ -566,7 +593,7 @@ func (a *protocolAgent) Prompt(
 	)
 	if err != nil {
 		if runCtx.Err() != nil {
-			a.stopPrompt(requestID, cancel)
+			a.stopPrompt(prompt)
 			return canceledPromptResponse(), nil
 		}
 		return acpsdk.PromptResponse{}, err
@@ -576,8 +603,8 @@ func (a *protocolAgent) Prompt(
 	for {
 		select {
 		case <-runCtx.Done():
-			a.stopPrompt(requestID, cancel)
-			drainEvents(events)
+			a.stopPrompt(prompt)
+			a.drainPromptEvents(prompt, events)
 			return canceledPromptResponse(), nil
 		case event, ok := <-events:
 			if !ok {
@@ -590,8 +617,7 @@ func (a *protocolAgent) Prompt(
 			if err != nil {
 				return a.handlePromptTerminalError(
 					runCtx,
-					requestID,
-					cancel,
+					prompt,
 					events,
 					err,
 				)
@@ -602,12 +628,12 @@ func (a *protocolAgent) Prompt(
 					Update:    update,
 				}); err != nil {
 					if runCtx.Err() != nil {
-						a.stopPrompt(requestID, cancel)
-						drainEvents(events)
+						a.stopPrompt(prompt)
+						a.drainPromptEvents(prompt, events)
 						return canceledPromptResponse(), nil
 					}
-					a.stopPrompt(requestID, cancel)
-					drainEvents(events)
+					a.stopPrompt(prompt)
+					a.drainPromptEvents(prompt, events)
 					return acpsdk.PromptResponse{}, err
 				}
 			}
@@ -615,24 +641,50 @@ func (a *protocolAgent) Prompt(
 	}
 }
 
-func drainEvents(events <-chan *event.Event) {
-	if events == nil {
-		return
+func (a *protocolAgent) drainPromptEvents(
+	prompt *promptExecution,
+	events <-chan *event.Event,
+) {
+	if err := drainEvents(events, a.promptDrainTimeout); err != nil {
+		prompt.stopErr = err
+		log.WarnContext(
+			context.Background(),
+			"Timed out draining ACP prompt events",
+			"request_id",
+			prompt.requestID,
+			"timeout",
+			a.promptDrainTimeout,
+		)
 	}
-	for range events {
+}
+
+func drainEvents(events <-chan *event.Event, timeout time.Duration) error {
+	if events == nil {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				return nil
+			}
+		case <-timer.C:
+			return errPromptDrainTimedOut
+		}
 	}
 }
 
 func (a *protocolAgent) handlePromptTerminalError(
 	runCtx context.Context,
-	requestID string,
-	cancel context.CancelFunc,
+	prompt *promptExecution,
 	events <-chan *event.Event,
 	promptErr error,
 ) (acpsdk.PromptResponse, error) {
 	canceled := runCtx.Err() != nil
-	a.stopPrompt(requestID, cancel)
-	drainEvents(events)
+	a.stopPrompt(prompt)
+	a.drainPromptEvents(prompt, events)
 	if canceled {
 		return canceledPromptResponse(), nil
 	}
@@ -700,10 +752,11 @@ func (a *protocolAgent) getSession(sessionID string) (*sessionState, error) {
 func (a *protocolAgent) beginPrompt(
 	runCtx context.Context,
 	session *sessionState,
-	requestID string,
-	cancel context.CancelFunc,
-	toolCallIDs *toolCallIDMapper,
+	prompt *promptExecution,
 ) error {
+	session.promptMu.Lock()
+	defer session.promptMu.Unlock()
+
 	session.mu.Lock()
 	if session.closed {
 		session.mu.Unlock()
@@ -715,49 +768,84 @@ func (a *protocolAgent) beginPrompt(
 		session.mu.Unlock()
 		return errPromptCanceledBeforeStart
 	}
-	previousCancel := session.cancel
-	previousRequestID := session.requestID
-	session.cancel = cancel
-	session.requestID = requestID
-	session.promptDone = make(chan struct{})
-	session.toolCallIDs = toolCallIDs
+	previous := session.activePrompt
+	if previous == nil {
+		session.activePrompt = prompt
+		session.mu.Unlock()
+		return nil
+	}
 	session.mu.Unlock()
-	if previousCancel != nil {
-		previousCancel()
+
+	if err := a.waitForPreviousPrompt(runCtx, session, previous, prompt); err != nil {
+		return err
 	}
-	if previousRequestID != "" && a.server.managedRunner != nil {
-		a.server.managedRunner.Cancel(previousRequestID)
-	}
-	if previousRequestID != "" {
-		log.DebugContext(
-			context.Background(),
-			"Replaced active ACP prompt",
-			"session_id",
-			session.id,
-			"previous_request_id",
-			previousRequestID,
-			"request_id",
-			requestID,
+
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed {
+		return acpsdk.NewInvalidParams(
+			map[string]any{"sessionId": "session is closed"},
 		)
 	}
+	if runCtx.Err() != nil {
+		return errPromptCanceledBeforeStart
+	}
+	if session.activePrompt != nil {
+		return previousPromptStillStoppingError(session.id)
+	}
+	session.activePrompt = prompt
 	return nil
+}
+
+func (a *protocolAgent) waitForPreviousPrompt(
+	ctx context.Context,
+	session *sessionState,
+	previous *promptExecution,
+	next *promptExecution,
+) error {
+	a.stopPrompt(previous)
+	log.DebugContext(
+		context.Background(),
+		"Replacing active ACP prompt",
+		"session_id",
+		session.id,
+		"previous_request_id",
+		previous.requestID,
+		"request_id",
+		next.requestID,
+	)
+	timer := time.NewTimer(a.promptStopTimeout)
+	defer timer.Stop()
+	select {
+	case <-previous.done:
+		if previous.stopErr != nil {
+			return previousPromptStillStoppingError(session.id)
+		}
+		return nil
+	case <-ctx.Done():
+		return errPromptCanceledBeforeStart
+	case <-timer.C:
+		return previousPromptStillStoppingError(session.id)
+	}
+}
+
+func previousPromptStillStoppingError(sessionID string) error {
+	return acpsdk.NewInternalError(map[string]any{
+		"reason":    "previous_prompt_still_stopping",
+		"sessionId": sessionID,
+	})
 }
 
 func (a *protocolAgent) finishPrompt(
 	ctx context.Context,
 	session *sessionState,
-	requestID string,
+	prompt *promptExecution,
 ) {
 	session.mu.Lock()
-	if session.requestID == requestID {
-		session.cancel = nil
-		session.requestID = ""
-		session.toolCallIDs = nil
-		if session.promptDone != nil {
-			close(session.promptDone)
-			session.promptDone = nil
-		}
+	if session.activePrompt == prompt {
+		session.activePrompt = nil
 	}
+	close(prompt.done)
 	session.mu.Unlock()
 	log.DebugContext(
 		ctx,
@@ -765,7 +853,7 @@ func (a *protocolAgent) finishPrompt(
 		"session_id",
 		session.id,
 		"request_id",
-		requestID,
+		prompt.requestID,
 	)
 }
 
@@ -779,7 +867,19 @@ func (s *sessionState) allocateToolCallID() acpsdk.ToolCallId {
 func (s *sessionState) currentToolCallIDMapper() *toolCallIDMapper {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.activePrompt != nil {
+		return s.activePrompt.toolCallIDs
+	}
 	return s.toolCallIDs
+}
+
+func (s *sessionState) cancelActivePrompt() {
+	s.mu.Lock()
+	prompt := s.activePrompt
+	s.mu.Unlock()
+	if prompt != nil && prompt.cancel != nil {
+		prompt.cancel()
+	}
 }
 
 func (a *protocolAgent) cancelPrompt(
@@ -787,32 +887,33 @@ func (a *protocolAgent) cancelPrompt(
 	session *sessionState,
 ) {
 	session.mu.Lock()
-	cancel := session.cancel
-	requestID := session.requestID
+	prompt := session.activePrompt
 	session.mu.Unlock()
+	if prompt == nil {
+		return
+	}
 	log.DebugContext(
 		ctx,
 		"Canceling ACP prompt",
 		"session_id",
 		session.id,
 		"request_id",
-		requestID,
+		prompt.requestID,
 	)
-	if cancel != nil {
-		cancel()
-	}
-	if requestID != "" && a.server.managedRunner != nil {
-		a.server.managedRunner.Cancel(requestID)
-	}
+	a.stopPrompt(prompt)
 }
 
 func (a *protocolAgent) stopPrompt(
-	requestID string,
-	cancel context.CancelFunc,
+	prompt *promptExecution,
 ) {
-	cancel()
+	if prompt == nil {
+		return
+	}
+	if prompt.cancel != nil {
+		prompt.cancel()
+	}
 	if a.server.managedRunner != nil {
-		a.server.managedRunner.Cancel(requestID)
+		a.server.managedRunner.Cancel(prompt.requestID)
 	}
 }
 
@@ -831,17 +932,13 @@ func (a *protocolAgent) closeSessionWithTimeout(
 func (a *protocolAgent) stopSession(session *sessionState) <-chan struct{} {
 	session.mu.Lock()
 	session.closed = true
-	cancel := session.cancel
-	requestID := session.requestID
-	promptDone := session.promptDone
+	prompt := session.activePrompt
 	session.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if prompt == nil {
+		return nil
 	}
-	if requestID != "" && a.server.managedRunner != nil {
-		a.server.managedRunner.Cancel(requestID)
-	}
-	return promptDone
+	a.stopPrompt(prompt)
+	return prompt.done
 }
 
 func waitForPromptAndCloseResources(
