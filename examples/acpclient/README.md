@@ -73,7 +73,7 @@ command and accept extra arguments through `-arg`.
 - If the ACP process exits or is recycled by `IdleTimeout`, the next prompt
   restores the Session using `session/resume`, `session/load`, or `session/new`
   according to the capabilities advertised by the Agent.
-- The example selects the first advertised Agent Auth method. Provider-specific
+- The generic entry selects the first advertised Agent Auth method. Provider-specific
   authentication parameters such as API keys must be supplied through
   `AuthSelection.Meta` by a real application.
 - Terminal Auth is not configured in this example, so the client advertises
@@ -106,6 +106,13 @@ client permission responses invoke the provider once for their request or
 response target. Authentication requests merge provider metadata with
 `AuthSelection.Meta`; selection metadata takes precedence for top-level key
 conflicts.
+
+The [Codex example](./codex/README.md#custom-gateway-authentication-through-_meta)
+shows this mechanism with a self-hosted gateway: it advertises support through
+`clientCapabilities.auth._meta` and supplies custom authentication headers
+through `authenticate._meta.gateway`. Its README also covers codex-acp's ChatGPT
+and API key authentication methods and using credentials obtained by logging in
+locally first.
 
 `acpagent.WithMetaObserver` receives optional metadata returned by the agent.
 Observation is best effort and does not change the protocol response. Keep

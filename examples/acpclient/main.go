@@ -23,11 +23,13 @@ import (
 
 	"github.com/google/uuid"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 const (
@@ -174,7 +176,13 @@ func runOnce(
 	sessionID string,
 	prompt string,
 ) error {
-	events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage(prompt))
+	events, err := r.Run(
+		ctx,
+		userID,
+		sessionID,
+		model.NewUserMessage(prompt),
+		agent.WithToolPermissionPolicyFunc(allowAllToolPermissions),
+	)
 	if err != nil {
 		return err
 	}
@@ -192,6 +200,13 @@ func runOnce(
 		}
 	}
 	return nil
+}
+
+func allowAllToolPermissions(
+	_ context.Context,
+	_ *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	return tool.AllowPermission(), nil
 }
 
 func printToolCall(evt *event.Event) {
