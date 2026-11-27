@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	clientReadTextFileToolName  = "acp_read_text_file"
-	clientWriteTextFileToolName = "acp_write_text_file"
+	clientReadTextFileToolName  = "trpc_acp_read_text_file"
+	clientWriteTextFileToolName = "trpc_acp_write_text_file"
 
 	defaultClientFileReadLine  = 1
 	defaultClientFileReadLimit = 2000

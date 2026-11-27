@@ -174,6 +174,21 @@ func TestValidateMCPToolNamesDetectsCrossServerCollisions(t *testing.T) {
 	assert.Contains(t, err.Error(), "conflict after server prefixing")
 }
 
+func TestValidateSessionToolNamesDetectsACPToolCollisions(t *testing.T) {
+	err := validateSessionToolNames([]tool.Tool{
+		namedDeclarationTool{name: clientWriteTextFileToolName},
+		namedDeclarationTool{name: clientWriteTextFileToolName},
+	})
+	require.Error(t, err)
+	var requestError *acpsdk.RequestError
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+	assert.Equal(t, map[string]any{
+		"toolName": clientWriteTextFileToolName,
+		"reason":   "ACP session tool names must be unique",
+	}, requestError.Data)
+}
+
 type namedDeclarationTool struct {
 	name string
 }

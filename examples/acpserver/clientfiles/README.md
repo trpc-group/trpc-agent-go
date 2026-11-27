@@ -15,7 +15,7 @@ examples/acpserver/clientfiles/
 
 The client creates a fresh run directory with `input.txt`, passes that absolute
 path as `session/new.cwd`, and asks the agent to copy the file with
-`acp_read_text_file` and `acp_write_text_file`. The write tool requests
+`trpc_acp_read_text_file` and `trpc_acp_write_text_file`. The write tool requests
 permission first; the example client approves it once and verifies the resulting
 `copied.txt`. When no `-workspace` is supplied, the temporary run directory is
 removed after verification.

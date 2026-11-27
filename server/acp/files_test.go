@@ -27,6 +27,11 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
+func TestClientFileToolNamesUseTRPCAgentPrefix(t *testing.T) {
+	assert.Equal(t, "trpc_acp_read_text_file", clientReadTextFileToolName)
+	assert.Equal(t, "trpc_acp_write_text_file", clientWriteTextFileToolName)
+}
+
 func TestClientFileToolsRequireEnabledOptionsAndCapabilities(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -140,6 +140,27 @@ func validateMCPToolNames(
 	return nil
 }
 
+func validateSessionToolNames(tools []tool.Tool) error {
+	used := make(map[string]struct{}, len(tools))
+	for _, candidate := range tools {
+		if candidate == nil {
+			continue
+		}
+		declaration := candidate.Declaration()
+		if declaration == nil || declaration.Name == "" {
+			continue
+		}
+		if _, exists := used[declaration.Name]; exists {
+			return acpsdk.NewInvalidParams(map[string]any{
+				"toolName": declaration.Name,
+				"reason":   "ACP session tool names must be unique",
+			})
+		}
+		used[declaration.Name] = struct{}{}
+	}
+	return nil
+}
+
 func validateMCPServer(
 	server acpsdk.McpServer,
 	usedNames map[string]struct{},

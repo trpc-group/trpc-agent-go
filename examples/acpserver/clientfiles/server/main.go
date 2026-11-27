@@ -47,7 +47,8 @@ func run() error {
 		llmagent.WithDescription("An ACP assistant using client file tools"),
 		llmagent.WithInstruction(
 			"You are an ACP client filesystem example. When asked to read or write "+
-				"a file, use acp_read_text_file and acp_write_text_file. Paths are "+
+				"a file, use trpc_acp_read_text_file and "+
+				"trpc_acp_write_text_file. Paths are "+
 				"relative to the session workspace described by the tools. Never "+
 				"claim a file operation succeeded without using the corresponding tool.",
 		),

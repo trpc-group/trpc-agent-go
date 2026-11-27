@@ -409,6 +409,19 @@ func (a *protocolAgent) NewSession(
 	}
 	session.toolCallIDs = newToolCallIDMapper(session.allocateToolCallID)
 	session.tools = append(session.tools, a.newClientFileTools(session)...)
+	if err := validateSessionToolNames(session.tools); err != nil {
+		log.WarnContext(
+			ctx,
+			"Rejected ACP session with conflicting tool names",
+			"session_id",
+			sessionID,
+			"error",
+			err,
+		)
+		closeMCPServers(ctx, toolSets)
+		a.server.releaseSessionID(sessionID)
+		return acpsdk.NewSessionResponse{}, err
+	}
 	a.mu.Lock()
 	if a.shuttingDown {
 		a.mu.Unlock()

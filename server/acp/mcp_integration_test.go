@@ -290,6 +290,55 @@ func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {
 	requireProcessExited(t, readPIDFile(t, secondPIDFile))
 }
 
+func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
+	skipRealMCPProcessTestUnderRace(t)
+	server, err := New(
+		&testRunner{},
+		WithClientFileWriteEnabled(true),
+		withSessionIDGenerator(func() string { return "mcp-acp-tool-collision" }),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	t.Cleanup(protocolAgent.shutdown)
+	_, err = protocolAgent.Initialize(
+		context.Background(),
+		acpsdk.InitializeRequest{
+			ProtocolVersion: acpsdk.ProtocolVersionNumber,
+			ClientCapabilities: acpsdk.ClientCapabilities{
+				Fs: acpsdk.FileSystemCapabilities{
+					WriteTextFile: true,
+				},
+			},
+		},
+	)
+	require.NoError(t, err)
+	pidFile := filepath.Join(t.TempDir(), "server.pid")
+
+	_, err = protocolAgent.NewSession(
+		context.Background(),
+		acpsdk.NewSessionRequest{
+			Cwd: "/workspace",
+			McpServers: []acpsdk.McpServer{
+				testStdioMCPServerWithTool(
+					"trpc_acp",
+					"value",
+					pidFile,
+					"write_text_file",
+				),
+			},
+		},
+	)
+	require.ErrorContains(t, err, "ACP session tool names must be unique")
+	var requestError *acpsdk.RequestError
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+	assert.Empty(t, protocolAgent.sessions)
+	server.sessionMu.Lock()
+	assert.Empty(t, server.activeSessionIDs)
+	server.sessionMu.Unlock()
+	requireProcessExited(t, readPIDFile(t, pidFile))
+}
+
 func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
 	skipRealMCPProcessTestUnderRace(t)
 	nextSessionID := 0
