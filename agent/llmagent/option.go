@@ -408,9 +408,11 @@ type Options struct {
 	// processor.DefaultContextCompactionOversizedToolResultMaxTokens (8192).
 	ContextCompactionOversizedToolResultMaxTokens int
 	// ContextCompactionTokenCounter estimates request and tool-result size for
-	// context compaction. Compaction thresholds are compared against this
-	// estimate, not provider-reported usage tokens. When nil,
-	// SimpleTokenCounter is used.
+	// context compaction and model-visible request size for automatic summary
+	// checks. Thresholds use these estimates, not provider-reported usage tokens.
+	// When nil, request estimates use the current process default configured by
+	// summary.SetTokenCounter (SimpleTokenCounter unless overridden), while
+	// tool-result compaction uses its independent SimpleTokenCounter default.
 	ContextCompactionTokenCounter model.TokenCounter
 	// ToolResultCompactionConfig declares tool-name based compaction rules.
 	ToolResultCompactionConfig *ToolResultCompactionConfig
@@ -833,12 +835,14 @@ func WithMaxToolIterations(limit int) Option {
 }
 
 // WithLLMCallLimitFinalization uses the last call allowed by WithMaxLLMCalls
-// to request one tool-free final model response. The finalization call counts
-// toward the configured limit. An empty instruction uses the framework
+// to request a final model response with tool calls disabled. The finalization
+// call counts toward the configured limit. An empty instruction uses the framework
 // default. This option has no effect when the LLM call limit is not positive.
 // The instruction is appended as a transient tail user message for the final
-// model request; it is not emitted or persisted as a user event. Before-model
-// callbacks observe the tool-free finalization request.
+// model request; it is not emitted or persisted as a user event. By default,
+// BeforeModel callbacks see a final request without tool definitions. Configure
+// openai.WithPreserveToolsWhenDisabled to keep the definitions for a compatible
+// OpenAI model.
 //
 // When this option is not set, exceeding MaxLLMCalls preserves the default
 // terminal StopError behavior.
@@ -848,8 +852,8 @@ func WithLLMCallLimitFinalization(instruction string) Option {
 	}
 }
 
-// WithToolIterationLimitFinalization requests one tool-free final model
-// response after the last fully framework-executed iteration allowed by
+// WithToolIterationLimitFinalization requests a final model response with tool
+// calls disabled after the last fully framework-executed iteration allowed by
 // WithMaxToolIterations, when normal flow can continue to another LLM call.
 // The finalization call counts toward MaxLLMCalls when that limit is configured,
 // and is not attempted if that budget is exhausted.
@@ -860,8 +864,10 @@ func WithLLMCallLimitFinalization(instruction string) Option {
 // instruction uses the framework default. This option has no effect when the
 // tool iteration limit is not positive.
 // The instruction is appended as a transient tail user message for the final
-// model request; it is not emitted or persisted as a user event. Before-model
-// callbacks observe the tool-free finalization request.
+// model request; it is not emitted or persisted as a user event. By default,
+// BeforeModel callbacks see a final request without tool definitions. Configure
+// openai.WithPreserveToolsWhenDisabled to keep the definitions for a compatible
+// OpenAI model.
 //
 // When this option is not set, exceeding MaxToolIterations preserves the
 // default terminal flow_error behavior.
@@ -1875,6 +1881,8 @@ func WithContextCompactionOversizedToolResultMaxTokens(tokens int) Option {
 // budgets use the counter's estimated token count, not provider-reported usage
 // tokens. For SimpleTokenCounter, WithApproxRunesPerToken is runes per token
 // (estimated tokens = counted runes / value).
+// The counter also takes precedence over summary.SetTokenCounter for
+// model-visible request estimates used by automatic summary checks.
 func WithContextCompactionTokenCounter(counter model.TokenCounter) Option {
 	return func(opts *Options) {
 		if counter != nil {
@@ -1926,6 +1934,10 @@ func WithPreserveForeignMessages(preserve bool) Option {
 
 // WithEventMessageProjector rewrites one event-derived message before
 // it is appended to the model request.
+// For messages carrying ProviderData, editing display fields does not change
+// the native input sent to the model. The projector may explicitly replace or
+// clear ProviderData; its payload and producer identity are checked before use.
+// Clearing it from an unfinished native tool round may prevent continuation.
 func WithEventMessageProjector(
 	projector EventMessageProjector,
 ) Option {
@@ -2007,6 +2019,9 @@ func WithMessageBranchFilterMode(mode string) Option {
 // multi-turn conversations. This is particularly important for DeepSeek models
 // where ordinary previous-turn reasoning_content may be omitted, but tool-call
 // reasoning_content must be replayed in later turns.
+//
+// This option changes message reasoning fields, not a native ProviderData payload.
+// A native adapter may therefore still send reasoning retained in ProviderData.
 //
 // Available modes:
 //   - ReasoningContentModeDiscardPreviousTurns: Discard reasoning_content from
