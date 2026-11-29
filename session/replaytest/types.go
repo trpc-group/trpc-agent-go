@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -193,6 +194,9 @@ type Case struct {
 	// InitialState is copied before the session is created. Its session-scoped
 	// keys follow the same rules as StateInput.Values.
 	InitialState session.StateMap
+	// ExpectedMemoryTexts, when non-nil, checks the complete final memory catalog
+	// by text and multiplicity, independent of backend ordering and physical IDs.
+	ExpectedMemoryTexts []string
 	// Requires selects both the operations and snapshot domains exercised by the
 	// case. It must include CapabilitySession and every capability implied by Steps.
 	Requires []Capability
@@ -298,12 +302,30 @@ type Step struct {
 	EventPage *EventPageInput
 	// Expiration is populated only for session-expiration observation steps.
 	Expiration *ExpirationInput
+	// Expect checks the object returned by this explicit reload before later steps run.
+	Expect *ReloadExpectation
 	// Concurrent contains two or more ordered branches populated only for
 	// concurrent steps. Event branches use their stable execution paths for
 	// causal comparison, independently of event filter keys. Other write kinds
 	// require the matching domain-specific concurrent capability. A concurrent
 	// step contains one write domain only.
 	Concurrent [][]Step
+}
+
+// ReloadExpectation describes observable session data at a named reload step.
+type ReloadExpectation struct {
+	// Messages, when non-nil, requires the exact ordered text transcript.
+	Messages []ExpectedMessage
+	// State contains session keys that must exist and have the specified values.
+	State session.StateMap
+}
+
+// ExpectedMessage identifies an event and its first response choice's message text.
+type ExpectedMessage struct {
+	LogicalID string
+	Text      string
+	// Role, when set, requires the message to have this speaker role.
+	Role model.Role
 }
 
 // EventInput appends an event under a stable logical identity. Physical event

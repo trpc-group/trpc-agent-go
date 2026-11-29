@@ -315,3 +315,27 @@ func mustMemoryFingerprint(t *testing.T, value CanonicalMap) string {
 	requireContractOK(t, err)
 	return fingerprint
 }
+
+func TestReportJSONPreservesUnicodeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire string
+		valid      bool
+	}{
+		{"lone high", `"\ud800"`, false},
+		{"lone low", `"\udc00"`, false},
+		{"valid pair", `"\ud83d\ude00"`, true},
+		{"literal escape", `"\\ud800"`, true},
+		{"replacement character", `"\ufffd"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, err := range []error{
+				json.Unmarshal([]byte(`{"reference":`+tc.wire+`}`), &Report{}),
+				json.Unmarshal([]byte(`{"actual":`+tc.wire+`}`), &Diff{}),
+			} {
+				if (err == nil) != tc.valid {
+					t.Errorf("valid=%t, err=%v", tc.valid, err)
+				}
+			}
+		})
+	}
+}

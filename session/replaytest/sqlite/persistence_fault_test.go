@@ -231,7 +231,7 @@ func TestSQLitePersistenceFaultsReachReport(t *testing.T) {
 		diffs    []expectedPersistenceDiff
 	}{
 		{
-			name: "event content", kind: persistenceFaultEventContent, caseName: "single_turn_text",
+			name: "event content", kind: persistenceFaultEventContent, caseName: "multi_turn_order",
 			diffs: []expectedPersistenceDiff{{path: "/events/0/choices/0/message/content", eventIndex: &zero}},
 		},
 		{

@@ -581,25 +581,21 @@ func normalizeStatePreserving(
 				}
 			}
 		}
-		if value == nil {
-			output[key] = CanonicalMap{"kind": "nil"}
-			continue
-		}
-		var decoded any
-		if decodeLosslessJSON(value, &decoded) {
-			raw, _ := json.Marshal(decoded)
-			output[key] = CanonicalMap{
-				"kind": "json",
-				"json": string(raw),
-			}
-			continue
-		}
-		output[key] = CanonicalMap{
-			"kind":   "bytes",
-			"base64": base64.StdEncoding.EncodeToString(value),
-		}
+		output[key] = normalizedStateValue(value)
 	}
 	return output
+}
+
+func normalizedStateValue(value []byte) CanonicalMap {
+	if value == nil {
+		return CanonicalMap{"kind": "nil"}
+	}
+	var decoded any
+	if decodeLosslessJSON(value, &decoded) {
+		raw, _ := json.Marshal(decoded)
+		return CanonicalMap{"kind": "json", "json": string(raw)}
+	}
+	return CanonicalMap{"kind": "bytes", "base64": base64.StdEncoding.EncodeToString(value)}
 }
 
 func validateStateMapOutput(owner string, state session.StateMap) error {

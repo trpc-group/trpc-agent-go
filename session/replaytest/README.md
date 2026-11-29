@@ -116,7 +116,11 @@ durable effect.
 
 `Step.FailBeforeWrite` explicitly injects a pre-commit error on the initial
 attempt and requires a recovery mode. An idempotent retry then calls the actual
-backend. The public memory recovery case declares this fault in its steps, so
+backend even if an earlier write already established the desired value. In verify-only
+mode, the injected pre-commit failure remains unconfirmed. For an ordinary
+ambiguous State or Memory write, read-back establishes the final state and
+cannot attribute an identical pre-existing value to a particular invocation.
+The public memory recovery case declares this fault in its steps, so
 every adapter exercises the same retry path; case names only identify workloads.
 
 Concurrent event branches require `EventOrderCausal` and use stable internal
@@ -154,6 +158,23 @@ active replay lifecycle part of the lightweight InMemory/SQLite baseline. A
 Session returned by create, reload, recovery, isolation probing, or final
 snapshot must match the requested app, user, and session IDs; a mismatch is an
 execution failure rather than comparison evidence.
+
+### Explicit read checkpoints
+
+An explicit reload step can provide `Expect: &ReloadExpectation{...}`. It
+checks the Session returned by that read before another operation can hide a
+transient discrepancy. A non-nil Messages slice specifies the ordered logical
+IDs and first-choice message text. Set Role to check who sent a message.
+State checks only the named session keys.
+The single-turn and reload-continuity cases declare independent expectations,
+so identical corrupt replies from all compared backends still fail. A failed
+checkpoint is reported as a backend execution failure with the step name;
+other completed snapshots remain eligible for field-level comparison.
+Memory retry and concurrent memory cases also declare `Case.ExpectedMemoryTexts`.
+A non-nil list checks the final catalog by text and multiplicity in any order.
+An empty list requires an empty catalog. The check uses the snapshot read.
+For State, read-after-write verification uses the same per-value equivalence
+as snapshot normalization, including nil, lossless JSON, and opaque bytes.
 
 ## Run
 
@@ -203,6 +224,17 @@ and allowed diff counts. `Report.Validate` rejects omitted pairs, unaccounted
 backends, and pair counters that disagree with the diff list. This is
 structural integrity for runner-generated reports, not a signature or proof of
 authenticity for JSON supplied by an untrusted party.
+
+Use `report.RequirePassedCases("single_turn_text", "session_reload_continuity")`
+when these are mandatory integration cases. It checks report integrity, global
+blocking failures, and that each named case passed with a completed comparison.
+For an adapter-specific matrix also check exactly which remaining capabilities
+were unsupported, as in the SQLite integration test.
+
+To measure comparison time and allocations separately from backend I/O, run
+`go test ./session/replaytest -run '^$' -bench BenchmarkSnapshotComparison -benchmem`.
+The benchmark varies transcript length, number of compared backends, and how
+many events differ. Each iteration checks that the expected diffs were found.
 
 ## Additional backends
 

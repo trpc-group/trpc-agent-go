@@ -218,9 +218,16 @@ func validateConsensusPairs(
 			wantPairs,
 		)
 	}
+	pairCounts := indexPairDiffs(diffs, ComparisonConsensus)
 	seenPairs := make(map[consensusPairKey]struct{}, len(result.Pairs))
-	for _, pair := range result.Pairs {
-		key, err := validateConsensusPair(caseName, pair, diffs, seenBackends, seenPairs)
+	for i, pair := range result.Pairs {
+		if i > 0 {
+			prev := result.Pairs[i-1]
+			if prev.BackendA > pair.BackendA || (prev.BackendA == pair.BackendA && prev.BackendB > pair.BackendB) {
+				return nil, fmt.Errorf("replaytest: case %q consensus pairs are not sorted", caseName)
+			}
+		}
+		key, err := validateConsensusPair(caseName, pair, pairCounts, seenBackends, seenPairs)
 		if err != nil {
 			return nil, err
 		}
@@ -232,7 +239,7 @@ func validateConsensusPairs(
 func validateConsensusPair(
 	caseName string,
 	pair PairComparison,
-	diffs []Diff,
+	pairCounts map[consensusPairKey]pairDiffCounts,
 	seenBackends map[string]struct{},
 	seenPairs map[consensusPairKey]struct{},
 ) (consensusPairKey, error) {
@@ -260,25 +267,11 @@ func validateConsensusPair(
 	if _, exists := seenPairs[key]; exists {
 		return key, fmt.Errorf("replaytest: case %q consensus repeats pair %q/%q", caseName, pair.BackendA, pair.BackendB)
 	}
-	blocking, allowed := countPairDiffs(diffs, key)
-	if blocking != pair.BlockingDiffs || allowed != pair.AllowedDiffs {
+	counts := pairCounts[key]
+	if counts.blocking != pair.BlockingDiffs || counts.allowed != pair.AllowedDiffs {
 		return key, fmt.Errorf("replaytest: case %q consensus pair counters do not add up", caseName)
 	}
 	return key, nil
-}
-
-func countPairDiffs(diffs []Diff, key consensusPairKey) (blocking, allowed int) {
-	for _, diff := range diffs {
-		if diff.BackendA != key.backendA || diff.BackendB != key.backendB {
-			continue
-		}
-		if diff.Allowed {
-			allowed++
-		} else {
-			blocking++
-		}
-	}
-	return blocking, allowed
 }
 
 func validateConsensusEvidence(

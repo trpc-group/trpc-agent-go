@@ -122,6 +122,9 @@ func decodeReportJSON(raw []byte, limit int, output any) error {
 		}
 		return fmt.Errorf("replaytest: decode report JSON trailing data: %w", err)
 	}
+	if !validJSONSurrogatePairs(raw) {
+		return fmt.Errorf("replaytest: report JSON contains an unpaired UTF-16 surrogate escape")
+	}
 	return nil
 }
 

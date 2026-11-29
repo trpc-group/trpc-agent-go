@@ -101,10 +101,16 @@ func sessionReloadCase() Case {
 		Steps: []Step{
 			messageStep("reload-user", "reload-user", 1, "user", model.RoleUser, "start", ""),
 			stateStep("reload-state-initial", StateScopeSession, session.StateMap{"phase": []byte(`1`)}, nil),
-			{Name: "reload-after-first-turn", Kind: StepReloadSession},
+			{Name: "reload-after-first-turn", Kind: StepReloadSession, Expect: &ReloadExpectation{
+				Messages: []ExpectedMessage{{LogicalID: "reload-user", Text: "start", Role: model.RoleUser}},
+				State:    session.StateMap{"phase": []byte("1")},
+			}},
 			messageStep("reload-assistant", "reload-assistant", 2, "assistant", model.RoleAssistant, "continued", ""),
 			stateStep("reload-state-advanced", StateScopeSession, session.StateMap{"phase": []byte(`2`)}, nil),
-			{Name: "reload-after-second-turn", Kind: StepReloadSession},
+			{Name: "reload-after-second-turn", Kind: StepReloadSession, Expect: &ReloadExpectation{
+				Messages: []ExpectedMessage{{LogicalID: "reload-user", Text: "start", Role: model.RoleUser}, {LogicalID: "reload-assistant", Text: "continued", Role: model.RoleAssistant}},
+				State:    session.StateMap{"phase": []byte("2")},
+			}},
 		},
 	}
 }
@@ -117,6 +123,9 @@ func singleTurnCase() Case {
 		Steps: []Step{
 			messageStep("append-user", "single-user", 1, "user", model.RoleUser, "hello", ""),
 			messageStep("append-assistant", "single-assistant", 2, "assistant", model.RoleAssistant, "hello back", ""),
+			{Name: "check-transcript", Kind: StepReloadSession, Expect: &ReloadExpectation{
+				Messages: []ExpectedMessage{{LogicalID: "single-user", Text: "hello", Role: model.RoleUser}, {LogicalID: "single-assistant", Text: "hello back", Role: model.RoleAssistant}},
+			}},
 		},
 	}
 }
@@ -281,9 +290,10 @@ func memoryRetryRecoveryCase() Case {
 		},
 	}
 	return Case{
-		Name:        "memory_retry_recovery",
-		Description: "recovering from a pre-commit failure and repeating the memory write produces one durable entry",
-		Requires:    []Capability{CapabilitySession, CapabilityMemory},
+		Name:                "memory_retry_recovery",
+		ExpectedMemoryTexts: []string{retryable.Memory},
+		Description:         "recovering from a pre-commit failure and repeating the memory write produces one durable entry",
+		Requires:            []Capability{CapabilitySession, CapabilityMemory},
 		Steps: []Step{
 			{
 				Name: "initial-memory-write", Kind: StepAddMemory, Memory: retryable,
@@ -498,8 +508,9 @@ func concurrentStateCase() Case {
 
 func concurrentMemoryCase() Case {
 	return Case{
-		Name:        "concurrent_memory_writes",
-		Description: "distinct memories remain durable across concurrent idempotent writes",
+		Name:                "concurrent_memory_writes",
+		ExpectedMemoryTexts: []string{"left memory", "right memory"},
+		Description:         "distinct memories remain durable across concurrent idempotent writes",
 		Requires: []Capability{
 			CapabilitySession,
 			CapabilityMemory,

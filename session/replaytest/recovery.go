@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -268,7 +269,7 @@ func (e *execution) stateWriteMatches(
 			continue
 		}
 		actual, ok := state[key]
-		if !ok || !equalNullableBytes(actual, want) {
+		if !ok || !equivalentStateValue(actual, want) {
 			return false, nil
 		}
 	}
@@ -278,6 +279,17 @@ func (e *execution) stateWriteMatches(
 		}
 	}
 	return true, ctx.Err()
+}
+
+// Equivalent JSON state values may have different key order after storage.
+func equivalentStateValue(left, right []byte) bool {
+	if equalNullableBytes(left, right) {
+		return true
+	}
+	if len(left) > maxReplayStateValueSize || len(right) > maxReplayStateValueSize {
+		return false
+	}
+	return reflect.DeepEqual(normalizedStateValue(left), normalizedStateValue(right))
 }
 
 func equalNullableBytes(left, right []byte) bool {
@@ -296,10 +308,8 @@ func (e *execution) memoryWriteMatches(
 	ctx context.Context,
 	input *MemoryInput,
 ) (bool, error) {
-	entries, err := e.services.Memory.ReadMemories(ctx, memory.UserKey{
-		AppName: e.key.AppName,
-		UserID:  e.key.UserID,
-	}, 0)
+	key := memory.UserKey{AppName: e.key.AppName, UserID: e.key.UserID}
+	entries, err := e.services.Memory.ReadMemories(ctx, key, 0)
 	if err != nil {
 		return false, err
 	}
@@ -308,6 +318,9 @@ func (e *execution) memoryWriteMatches(
 	}
 	if _, _, err := normalizeMemoryCatalog(entries); err != nil {
 		return false, fmt.Errorf("validate recovery memory catalog: %w", err)
+	}
+	if err := validateMemoryOwnership(entries, key, "recovery memory catalog"); err != nil {
+		return false, err
 	}
 	for _, entry := range entries {
 		if memoryEntryMatchesInput(entry, input, e.key.AppName, e.key.UserID) {

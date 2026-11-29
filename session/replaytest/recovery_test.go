@@ -460,6 +460,23 @@ func TestRecoveryRejectsWrongMemoryOwnership(t *testing.T) {
 	}
 }
 
+func TestRecoveryRejectsTransientMixedOwnerCatalog(t *testing.T) {
+	var service *committedErrorMemoryService
+	backend := committedErrorBackend(nil, func(s *committedErrorMemoryService) {
+		service = s
+		s.failAfterAddMemory = true
+		s.mixOwnerOnce = true
+	})
+	_, err := Replay(context.Background(), Case{
+		Name:     "mixed-recovery-catalog",
+		Requires: []Capability{CapabilitySession, CapabilityMemory},
+		Steps:    []Step{{Name: "remember", Kind: StepAddMemory, Recovery: RecoveryRetryIdempotent, Memory: &MemoryInput{Memory: "own entry"}}},
+	}, backend)
+	if !errors.Is(err, ErrUncertainCommit) || !strings.Contains(err.Error(), "belongs to") || service.addMemoryCalls != 1 {
+		t.Fatalf("writes=%d, error=%v", service.addMemoryCalls, err)
+	}
+}
+
 func TestRecoveryRejectsAmbiguousMemoryEvidence(t *testing.T) {
 	backend := committedErrorBackend(nil, func(service *committedErrorMemoryService) {
 		service.failAfterAddMemory = true
@@ -929,6 +946,7 @@ type committedErrorMemoryService struct {
 	failBeforeAddMemory    bool
 	failAfterAddMemory     bool
 	returnDuplicateEntries bool
+	mixOwnerOnce           bool
 	returnWrongOwnership   bool
 	addMemoryCalls         int
 }
@@ -939,6 +957,13 @@ func (s *committedErrorMemoryService) ReadMemories(
 	limit int,
 ) ([]*memory.Entry, error) {
 	entries, err := s.Service.ReadMemories(ctx, userKey, limit)
+	if err == nil && s.mixOwnerOnce && len(entries) > 0 {
+		s.mixOwnerOnce = false
+		foreign := cloneMemoryEntries(entries[:1])[0]
+		foreign.ID += "-foreign"
+		foreign.UserID += "-foreign"
+		return append(entries, foreign), nil
+	}
 	if err != nil || (!s.returnWrongOwnership && !s.returnDuplicateEntries) {
 		return entries, err
 	}
@@ -1005,4 +1030,82 @@ func committedErrorBackend(
 		return services, nil
 	}
 	return backend
+}
+
+func TestInjectedFailureWithExistingMemory(t *testing.T) {
+	for _, mode := range []RecoveryMode{RecoveryVerify, RecoveryRetryIdempotent} {
+		t.Run(string(mode), func(t *testing.T) {
+			var svc *committedErrorMemoryService
+			b := committedErrorBackend(nil, func(s *committedErrorMemoryService) { svc = s })
+			input := &MemoryInput{Memory: "existing value"}
+			_, err := Replay(context.Background(), Case{Name: "preexisting", Requires: []Capability{CapabilitySession, CapabilityMemory}, Steps: []Step{
+				{Name: "seed", Kind: StepAddMemory, Memory: input},
+				{Name: "repeat", Kind: StepAddMemory, Memory: input, Recovery: mode, FailBeforeWrite: true},
+			}}, b)
+			if mode == RecoveryVerify {
+				if !errors.Is(err, ErrUncertainCommit) || svc.addMemoryCalls != 1 {
+					t.Fatalf("calls=%d err=%v", svc.addMemoryCalls, err)
+				}
+				return
+			}
+			if err != nil || svc.addMemoryCalls != 2 {
+				t.Fatalf("calls=%d err=%v", svc.addMemoryCalls, err)
+			}
+		})
+	}
+}
+
+type discardMemoryWrite struct{ memory.Service }
+
+func (discardMemoryWrite) AddMemory(context.Context, memory.UserKey, string, []string, ...memory.AddOption) error {
+	return nil
+}
+func TestMemoryRecoveryCaseDetectsAcknowledgedDataLoss(t *testing.T) {
+	for _, mode := range []ComparisonMode{ComparisonReference, ComparisonConsensus} {
+		a, b := InMemoryBackend(), InMemoryBackend()
+		b.Name = "shadow"
+		backends := []Backend{a, b}
+		for i := range backends {
+			open := backends[i].Open
+			backends[i].Open = func(ctx context.Context, name string) (*Services, error) {
+				s, err := open(ctx, name)
+				if err == nil {
+					s.Memory = discardMemoryWrite{s.Memory}
+				}
+				return s, err
+			}
+		}
+		report, err := (Runner{Mode: mode}).Run(context.Background(), []Case{memoryRetryRecoveryCase()}, backends)
+		if err != nil || report.FailedCases != 1 || report.BlockingDiffs != 2 {
+			t.Fatalf("mode=%s failed=%d blocking=%d err=%v", mode, report.FailedCases, report.BlockingDiffs, err)
+		}
+	}
+}
+
+func TestFinalMemoryTextContract(t *testing.T) {
+	base := Case{Name: "memory-text-contract", Requires: []Capability{CapabilitySession, CapabilityMemory}, Steps: []Step{
+		{Name: "a", Kind: StepAddMemory, Memory: &MemoryInput{Memory: "alpha"}},
+		{Name: "b", Kind: StepAddMemory, Memory: &MemoryInput{Memory: "beta"}},
+	}}
+	for _, tc := range []struct {
+		name     string
+		expected []string
+		valid    bool
+	}{
+		{"undeclared", nil, true}, {"unordered", []string{"beta", "alpha"}, true}, {"empty", []string{}, false}, {"same count wrong multiplicity", []string{"alpha", "alpha"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.ExpectedMemoryTexts = tc.expected
+			_, err := Replay(context.Background(), c, InMemoryBackend())
+			if (err == nil) != tc.valid {
+				t.Fatalf("expected valid=%t, err=%v", tc.valid, err)
+			}
+		})
+	}
+	c := singleTurnCase()
+	c.ExpectedMemoryTexts = []string{}
+	if err := validateCase(c); err == nil {
+		t.Error("accepted memory expectation without memory capability")
+	}
 }

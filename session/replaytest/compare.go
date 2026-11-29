@@ -12,10 +12,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	pathpkg "path"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1035,6 +1037,38 @@ func (r Report) IsClean() bool {
 	return r.Validate() == nil && r.BlockingDiffs == 0 && r.FailedCases == 0
 }
 
+// RequirePassedCases checks that a clean report contains an actual passing
+// comparison for each named case. Other cases may be explicitly unsupported.
+func (r Report) RequirePassedCases(names ...string) error {
+	if len(names) == 0 {
+		return fmt.Errorf("replaytest: name at least one required case")
+	}
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if r.BlockingDiffs != 0 || r.FailedCases != 0 {
+		return fmt.Errorf("replaytest: report has %d blocking differences across %d failed cases", r.BlockingDiffs, r.FailedCases)
+	}
+	results := make(map[string]CaseResult, len(r.Cases))
+	for _, result := range r.Cases {
+		results[result.Name] = result
+	}
+	for _, name := range names {
+		result, ok := results[name]
+		if !ok {
+			return fmt.Errorf("replaytest: required case %q is missing", name)
+		}
+		if result.Status != StatusPassed {
+			return fmt.Errorf("replaytest: required case %q has status %q", name, result.Status)
+		}
+		compared := result.Reference != nil && len(result.Reference.Pairs) > 0 || result.Consensus != nil && len(result.Consensus.Pairs) > 0
+		if !compared {
+			return fmt.Errorf("replaytest: required case %q has no compared backend pair", name)
+		}
+	}
+	return nil
+}
+
 // Validate checks report metadata, resource limits, status and diff accounting,
 // locator and exclusion evidence, and the completeness of the selected
 // comparison matrix. Validation is structural and is not a cryptographic
@@ -1201,6 +1235,9 @@ func validateCaseResult(
 	if err := validateCaseComparison(mode, reference, result, backendNames); err != nil {
 		return 0, 0, err
 	}
+	if err := validateAgreementEvidence(result); err != nil {
+		return 0, 0, err
+	}
 	expectedStatus := expectedCaseStatus(blocking, hasCapabilityEvidence)
 	if result.Status != expectedStatus {
 		return 0, 0, fmt.Errorf(
@@ -1211,6 +1248,36 @@ func validateCaseResult(
 		)
 	}
 	return blocking, allowed, nil
+}
+
+// Structural validation has already established which comparison manifest exists.
+func validateAgreementEvidence(result CaseResult) error {
+	evidence := result.LocatorEvidence
+	if evidence == nil {
+		return nil
+	}
+	var pairs []PairComparison
+	if result.Reference != nil {
+		pairs = result.Reference.Pairs
+	} else {
+		pairs = result.Consensus.Pairs
+	}
+	for _, pair := range pairs {
+		if pair.BlockingDiffs != 0 || pair.AllowedDiffs != 0 {
+			continue
+		}
+		a, aKnown := evidence.MemoryIDs[pair.BackendA]
+		b, bKnown := evidence.MemoryIDs[pair.BackendB]
+		if aKnown && bKnown && !slices.Equal(a, b) {
+			return fmt.Errorf("replaytest: case %q zero-diff pair %q/%q has different memory catalogs", result.Name, pair.BackendA, pair.BackendB)
+		}
+		left, leftKnown := evidence.MemorySearchIDs[pair.BackendA]
+		right, rightKnown := evidence.MemorySearchIDs[pair.BackendB]
+		if leftKnown && rightKnown && !maps.EqualFunc(left, right, slices.Equal[[]string]) {
+			return fmt.Errorf("replaytest: case %q zero-diff pair %q/%q has different search results", result.Name, pair.BackendA, pair.BackendB)
+		}
+	}
+	return nil
 }
 
 func validateCaseDiffs(result CaseResult, backendNames map[string]struct{}) (bool, error) {
@@ -1891,6 +1958,7 @@ func validateReferenceResult(
 			wantPairs,
 		)
 	}
+	pairCounts := indexPairDiffs(result.Diffs, ComparisonReference)
 	seenPairs := make(map[consensusPairKey]struct{}, len(result.Reference.Pairs))
 	var previous consensusPairKey
 	for index, pair := range result.Reference.Pairs {
@@ -1926,8 +1994,8 @@ func validateReferenceResult(
 		if _, exists := seenPairs[key]; exists {
 			return fmt.Errorf("replaytest: reference case %q repeats pair %q/%q", result.Name, pair.BackendA, pair.BackendB)
 		}
-		blocking, allowed := countReferencePairDiffs(result.Diffs, key)
-		if blocking != pair.BlockingDiffs || allowed != pair.AllowedDiffs {
+		counts := pairCounts[key]
+		if counts.blocking != pair.BlockingDiffs || counts.allowed != pair.AllowedDiffs {
 			return fmt.Errorf("replaytest: reference case %q pair counters do not add up", result.Name)
 		}
 		seenPairs[key] = struct{}{}
@@ -1973,25 +2041,31 @@ func validateReferenceBackends(
 	return seen, nil
 }
 
-func countReferencePairDiffs(diffs []Diff, key consensusPairKey) (blocking, allowed int) {
-	for _, diff := range diffs {
-		if diff.Exclusion != nil {
+type pairDiffCounts struct{ blocking, allowed int }
+
+// Both report modes store pairs in lexical order. Reference diffs keep the
+// reference on the left, even when its name sorts last.
+func indexPairDiffs(diffs []Diff, mode ComparisonMode) map[consensusPairKey]pairDiffCounts {
+	result := make(map[consensusPairKey]pairDiffCounts)
+	for i := range diffs {
+		diff := &diffs[i]
+		if mode == ComparisonReference && diff.Exclusion != nil {
 			continue
 		}
-		backendA, backendB := diff.BackendA, diff.BackendB
-		if backendA > backendB {
-			backendA, backendB = backendB, backendA
+		a, b := diff.BackendA, diff.BackendB
+		if mode == ComparisonReference && a > b {
+			a, b = b, a
 		}
-		if backendA != key.backendA || backendB != key.backendB {
-			continue
-		}
+		key := consensusPairKey{backendA: a, backendB: b}
+		counts := result[key]
 		if diff.Allowed {
-			allowed++
+			counts.allowed++
 		} else {
-			blocking++
+			counts.blocking++
 		}
+		result[key] = counts
 	}
-	return blocking, allowed
+	return result
 }
 
 func validateReferenceDiffs(result CaseResult, reference string) error {

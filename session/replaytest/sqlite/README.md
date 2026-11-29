@@ -28,3 +28,15 @@ scenario continues through replay, normalization, comparison, `Report.Validate`,
 the temporary database root is empty after cleanup. This is evidence for those
 eight classes only; the 21-case package fault matrix remains normalized
 Snapshot/Compare mutation coverage.
+
+TestSharedDatabaseIsolationAfterReopen writes two users with the same session
+ID and matching memory search terms to the same pair of SQLite files. It closes
+both services and database handles, opens the existing files, and checks session
+state, memory listing, and search results independently for both users.
+
+The process-death test uses the SQLite driver commit hook to stop a writer
+inside AddMemory before COMMIT, or waits for AddMemory to return after COMMIT.
+The parent kills the child in each position before acknowledging the write.
+Both recovery policies check the first read from their independent connection,
+the number of write attempts, and the successful replay's final catalog.
+Run it alone with `go test -run '^TestSQLiteRecoveryAcrossWriterProcessDeath$' -count=3`.

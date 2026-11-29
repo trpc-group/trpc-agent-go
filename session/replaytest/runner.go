@@ -769,8 +769,7 @@ func replayWithServices(
 	snapshot, err = exec.snapshot(
 		ctx,
 		backendName,
-		replayCase.Name,
-		replayCase.EventOrder,
+		replayCase,
 		buildCausalOrderPlan(replayCase.Steps),
 	)
 	if err != nil {
@@ -825,7 +824,8 @@ func (e *execution) runStep(ctx context.Context, step Step) error {
 			fmt.Errorf("verify uncertain commit: %w", verifyErr),
 		)
 	}
-	if committed {
+	// A matching value can predate a deliberately skipped write.
+	if committed && !step.FailBeforeWrite {
 		return nil
 	}
 	if step.Recovery == RecoveryRetryIdempotent {
@@ -873,7 +873,10 @@ func (e *execution) runStepOnce(ctx context.Context, step Step) error {
 	case StepAppendTrack:
 		return e.appendTrack(ctx, step.Track)
 	case StepReloadSession:
-		return e.reload(ctx)
+		if err := e.reload(ctx); err != nil {
+			return err
+		}
+		return step.Expect.check(e.session)
 	case StepGetEventPage:
 		return e.getEventPage(ctx, step.Name, step.EventPage)
 	case StepObserveSessionExpiration:
@@ -1799,8 +1802,7 @@ func validateConcurrentSession(sess *session.Session) error {
 func (e *execution) snapshot(
 	ctx context.Context,
 	backendName string,
-	caseName string,
-	eventOrder EventOrderMode,
+	replayCase Case,
 	eventOrderPlan *causalOrderPlan,
 ) (Snapshot, error) {
 	var sess *session.Session
@@ -1863,13 +1865,16 @@ func (e *execution) snapshot(
 			return Snapshot{}, err
 		}
 	}
+	if err := checkMemoryTexts(memories, replayCase.ExpectedMemoryTexts); err != nil {
+		return Snapshot{}, err
+	}
 	if err := validateMemorySearchReferences(memories, e.memorySearches, memoryKey); err != nil {
 		return Snapshot{}, err
 	}
 	return normalizeSnapshot(
 		backendName,
-		caseName,
-		eventOrder,
+		replayCase.Name,
+		replayCase.EventOrder,
 		eventOrderPlan,
 		e.required,
 		e.eventStateKeys,
@@ -1884,6 +1889,30 @@ func (e *execution) snapshot(
 			expirationChecks:       e.expirationChecks,
 		},
 	)
+}
+
+func checkMemoryTexts(entries []*memory.Entry, expected []string) error {
+	if expected == nil {
+		return nil
+	}
+	if len(entries) != len(expected) {
+		return fmt.Errorf("final memory catalog has %d entries, expected %d", len(entries), len(expected))
+	}
+	remaining := make(map[string]int, len(expected))
+	for _, text := range expected {
+		remaining[text]++
+	}
+	for i, entry := range entries {
+		if entry == nil || entry.Memory == nil {
+			return fmt.Errorf("final memory catalog entry %d has no content", i)
+		}
+		text := entry.Memory.Memory
+		if len(text) > maxReplayMemorySize || remaining[text] == 0 {
+			return fmt.Errorf("final memory catalog entry %d has unexpected text or multiplicity", i)
+		}
+		remaining[text]--
+	}
+	return nil
 }
 
 func validateMemoryOwnership(
@@ -2331,6 +2360,22 @@ func validateCaseCapabilities(replayCase Case) error {
 		declared[capability] = true
 	}
 	used := Capabilities{CapabilitySession: true}
+	if replayCase.ExpectedMemoryTexts != nil {
+		used[CapabilityMemory] = true
+		if len(replayCase.ExpectedMemoryTexts) > maxReplayMemories {
+			return errors.New("too many expected memory texts")
+		}
+		total := 0
+		for _, text := range replayCase.ExpectedMemoryTexts {
+			if err := validateBoundedUTF8String("expected memory text", text, maxReplayMemorySize); err != nil {
+				return err
+			}
+			if total > maxReplayMemoryTotalSize-len(text) {
+				return errors.New("expected memory texts exceed total size limit")
+			}
+			total += len(text)
+		}
+	}
 	if len(replayCase.InitialState) > 0 {
 		used[CapabilitySessionState] = true
 	}
@@ -2351,6 +2396,9 @@ func validateCaseCapabilities(replayCase Case) error {
 }
 
 func collectStepCapabilities(step Step, capabilities Capabilities) {
+	if step.Expect != nil && len(step.Expect.State) > 0 {
+		capabilities[CapabilitySessionState] = true
+	}
 	switch step.Kind {
 	case StepAppendEvent:
 		if len(step.Event.Event.StateDelta) > 0 {
@@ -2452,6 +2500,14 @@ func validateStep(step Step) error {
 	}
 	if err := validateRecoveryMode(step); err != nil {
 		return err
+	}
+	if step.Expect != nil {
+		if step.Kind != StepReloadSession {
+			return fmt.Errorf("step %q: expectations require a reload", step.Name)
+		}
+		if err := step.Expect.validate(step.Name); err != nil {
+			return err
+		}
 	}
 	payloads := stepPayloadCount(step)
 	wantPayloads := 1
