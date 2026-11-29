@@ -10,10 +10,12 @@ package replaytest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -167,5 +169,62 @@ func TestPassingCaseRequiresConsistentLocatorCatalogs(t *testing.T) {
 				t.Errorf("%s accepted a clean pair with contradictory %s evidence", mode, kind)
 			}
 		}
+	}
+}
+
+func TestInvalidReloadExpectationsFailBeforeBackendOpen(t *testing.T) {
+	bad := string([]byte{0xff})
+	tests := []struct {
+		name     string
+		expected ReloadExpectation
+		want     string
+	}{
+		{"no checks", ReloadExpectation{}, "empty reload expectation"},
+		{"missing logical ID", ReloadExpectation{Messages: []ExpectedMessage{{Text: "hello"}}}, "unique and non-empty"},
+		{"duplicate logical ID", ReloadExpectation{Messages: []ExpectedMessage{{LogicalID: "a"}, {LogicalID: "a"}}}, "unique and non-empty"},
+		{"invalid ID encoding", ReloadExpectation{Messages: []ExpectedMessage{{LogicalID: bad}}}, "expected logical ID"},
+		{"invalid text encoding", ReloadExpectation{Messages: []ExpectedMessage{{LogicalID: "a", Text: bad}}}, "expected message text"},
+		{"invalid role encoding", ReloadExpectation{Messages: []ExpectedMessage{{LogicalID: "a", Role: model.Role(bad)}}}, "expected message role"},
+		{"too many messages", ReloadExpectation{Messages: make([]ExpectedMessage, maxReplayEvents+1)}, "too many expected messages"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := InMemoryBackend()
+			b.Open = func(context.Context, string) (*Services, error) {
+				t.Fatal("opened backend for invalid case")
+				return nil, nil
+			}
+			c := Case{Name: "checkpoint", Requires: []Capability{CapabilitySession}, Steps: []Step{{Name: "read", Kind: StepReloadSession, Expect: &tc.expected}}}
+			if _, err := Replay(context.Background(), c, b); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v; want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReloadRequiresCorrectIdentityAndStateAtReadBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*session.Session)
+		want   string
+	}{
+		{"logical identity", func(s *session.Session) { delete(s.Events[0].Extensions, logicalEventIDExtension) }, "logical ID"},
+		{"invalid extension", func(s *session.Session) { s.Events[0].Extensions[logicalEventIDExtension] = json.RawMessage("false") }, "reloaded event 0"},
+		{"stale state", func(s *session.Session) { s.SetState("phase", []byte("0")) }, "state differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := InMemoryBackend()
+			open := backend.Open
+			backend.Open = func(ctx context.Context, name string) (*Services, error) {
+				s, err := open(ctx, name)
+				if err == nil {
+					s.Session = &reloadDrift{Service: s.Session, mutate: tc.mutate}
+				}
+				return s, err
+			}
+			if _, err := Replay(context.Background(), sessionReloadCase(), backend); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v; want %q", err, tc.want)
+			}
+		})
 	}
 }
