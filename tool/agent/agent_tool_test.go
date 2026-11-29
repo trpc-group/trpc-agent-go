@@ -5780,6 +5780,7 @@ func TestTool_ChildInvocationOptions_ClearsInheritedToolRunOptions(t *testing.T)
 			ExternalToolNames:    map[string]bool{"parent_external": true},
 			ToolExecutionFilter:  executionFilter,
 			ToolPermissionPolicy: permissionPolicy,
+			Resume:               true,
 		}),
 	)
 	opts := agentTool.childInvocationOptions(
@@ -5794,6 +5795,7 @@ func TestTool_ChildInvocationOptions_ClearsInheritedToolRunOptions(t *testing.T)
 	require.Nil(t, childInv.RunOptions.AdditionalTools)
 	require.Nil(t, childInv.RunOptions.ExternalTools)
 	require.Nil(t, childInv.RunOptions.ExternalToolNames)
+	require.False(t, childInv.RunOptions.Resume)
 	require.Equal(t, "parent-model", childInv.RunOptions.ModelName)
 	require.Equal(t, map[string]any{"room_id": "r1"}, childInv.RunOptions.RuntimeState)
 	require.NotNil(t, childInv.RunOptions.ToolExecutionFilter)
