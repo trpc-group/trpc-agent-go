@@ -24,11 +24,12 @@ import (
 )
 
 type recoveryWitness struct {
-	eventCount       int
-	eventMatchCount  int
-	eventFingerprint string
-	trackEvent       *session.TrackEvent
-	trackCount       int
+	summaryAlreadyMatched bool
+	eventCount            int
+	eventMatchCount       int
+	eventFingerprint      string
+	trackEvent            *session.TrackEvent
+	trackCount            int
 }
 
 func (e *execution) loadRecoverySession(ctx context.Context) (*session.Session, error) {
@@ -82,6 +83,11 @@ func (e *execution) captureRecoveryWitness(
 			if err != nil {
 				return witness, err
 			}
+		case StepCreateSummary:
+			witness.summaryAlreadyMatched, err = summaryMatches(sess, step.Summary)
+			if err != nil {
+				return witness, err
+			}
 		case StepAppendTrack:
 			witness.trackEvent = prepareTrackEvent(e.session, step.Track)
 			witness.trackCount, err = countMatchingTrackEvents(sess, witness.trackEvent)
@@ -118,7 +124,18 @@ func (e *execution) verifyRecoveredCommit(
 	case StepAddMemory:
 		return e.memoryWriteMatches(ctx, step.Memory)
 	case StepCreateSummary:
-		return false, errors.New("summary recovery has no portable expected value")
+		if step.Summary == nil || step.Summary.Expected == nil {
+			return false, errors.New("summary recovery has no portable expected value")
+		}
+		if witness.summaryAlreadyMatched {
+			return false, nil
+		}
+		sess, err := e.loadRecoverySession(ctx)
+		if err != nil {
+			return false, err
+		}
+		e.session = sess
+		return summaryMatches(sess, step.Summary)
 	case StepAppendTrack:
 		sess, err := e.loadRecoverySession(ctx)
 		if err != nil {
@@ -130,6 +147,26 @@ func (e *execution) verifyRecoveredCommit(
 	default:
 		return false, fmt.Errorf("recovery is unsupported for step kind %q", step.Kind)
 	}
+}
+
+// Reuse the same identity and boundary checks as the final diff: a matching
+// text under another filter, owner or cutoff cannot confirm a lost response.
+func summaryMatches(sess *session.Session, input *SummaryInput) (bool, error) {
+	events, err := snapshotSessionEvents(sess)
+	if err != nil {
+		return false, err
+	}
+	_, _, ids, err := normalizeEvents(events, EventOrderGlobal, nil, sess.CreatedAt)
+	if err != nil {
+		return false, err
+	}
+	summaries, err := normalizeSummaries(sess, events, ids)
+	if err != nil {
+		return false, err
+	}
+	summary := summaries[input.FilterKey]
+	boundary, ok := summary["boundary"].(CanonicalMap)
+	return ok && summary["text"] == input.Expected.Text && boundary["last_event_id"] == input.Expected.LastLogicalEventID, nil
 }
 
 func countRecoveryEvents(

@@ -92,6 +92,37 @@ func TestRecoveryVerifiesCommittedWrites(t *testing.T) {
 	}
 }
 
+func TestSummaryRecoveryRequiresANewMatchingPersistedBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, anchor        string
+		repeat, before, uncertain bool
+	}{
+		{"committed", "summary[user:user:hello]", "user", false, false, false},
+		{"wrong content", "other", "user", false, false, true},
+		{"wrong cutoff", "summary[user:user:hello]", "other", false, false, true},
+		{"already present", "summary[user:user:hello]", "user", true, false, true},
+		{"before commit", "summary[user:user:hello]", "user", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := Step{Name: "summary", Kind: StepCreateSummary, Recovery: RecoveryVerify, FailBeforeWrite: tc.before, Summary: &SummaryInput{Force: true, Expected: &SummaryExpectation{Text: tc.text, LastLogicalEventID: tc.anchor}}}
+			steps := []Step{messageStep("user", "user", 1, "user", model.RoleUser, "hello", "")}
+			if tc.repeat {
+				steps = append(steps, Step{Name: "seed", Kind: StepCreateSummary, Recovery: RecoveryVerify, Summary: step.Summary})
+			}
+			steps = append(steps, step)
+			service := committedErrorBackend(func(s *committedErrorSessionService) { s.failAfterCreateSummary = true; s.ackFirstSummary = tc.repeat }, nil)
+			_, err := Replay(context.Background(), Case{Name: "summary-witness", Requires: []Capability{CapabilitySession, CapabilitySummary}, Steps: steps}, service)
+			if tc.uncertain {
+				if !errors.Is(err, ErrUncertainCommit) {
+					t.Fatalf("want uncertain commit, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestRecoveryRejectsUnverifiableSummary(t *testing.T) {
 	step := Step{
 		Name:     "summary",
@@ -766,6 +797,7 @@ type committedErrorSessionService struct {
 	failBeforeUpdateSessionState bool
 	failAfterUpdateSessionState  bool
 	failAfterCreateSummary       bool
+	ackFirstSummary              bool
 	failAfterAppendTrack         bool
 	failGetSessionCall           int
 	getSessionCalls              int
@@ -913,6 +945,10 @@ func (s *committedErrorSessionService) CreateSessionSummary(
 ) error {
 	if err := s.Service.CreateSessionSummary(ctx, sess, filterKey, force); err != nil {
 		return err
+	}
+	if s.ackFirstSummary {
+		s.ackFirstSummary = false
+		return nil
 	}
 	if s.failAfterCreateSummary {
 		s.failAfterCreateSummary = false

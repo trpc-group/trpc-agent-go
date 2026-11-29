@@ -235,6 +235,14 @@ func TestSQLitePersistenceFaultsReachReport(t *testing.T) {
 			diffs: []expectedPersistenceDiff{{path: "/events/0/choices/0/message/content", eventIndex: &zero}},
 		},
 		{
+			name: "tool transcript", kind: persistenceFaultEventContent, caseName: "tool_call_roundtrip",
+			diffs: []expectedPersistenceDiff{{path: "/events/0/choices/0/message/content", eventIndex: &zero}},
+		},
+		{
+			name: "retained tail without its summary", kind: persistenceFaultSummaryMissing, caseName: "summary_retained_tail",
+			diffs: []expectedPersistenceDiff{{path: "/summaries/", summaryFilterKey: &fullSummary}},
+		},
+		{
 			name: "session state", kind: persistenceFaultSessionState,
 			custom: &replaytest.Case{
 				Name: "sqlite_session_state_fault",

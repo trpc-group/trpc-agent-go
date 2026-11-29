@@ -418,8 +418,18 @@ type SummaryInput struct {
 	// FilterKey selects a branch; an empty value selects the full session. A
 	// non-empty value must be valid UTF-8.
 	FilterKey string
+	// Expected, when set, checks the persisted summary text and cutoff event.
+	// RecoveryVerify requires this witness to distinguish a committed write
+	// from an old summary under the same key.
+	Expected *SummaryExpectation
 	// Force is passed to the session summary service unchanged.
 	Force bool
+}
+
+// SummaryExpectation identifies the requested content and final covered event.
+type SummaryExpectation struct {
+	Text               string
+	LastLogicalEventID string
 }
 
 // TrackInput appends one observation event.

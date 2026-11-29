@@ -250,8 +250,8 @@ func (s *Service) CreateSession(
 	// Insert session state (ClickHouse INSERT)
 	err = s.chClient.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s (app_name, user_id, session_id, state, extra_data, created_at, updated_at, expires_at) 
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, s.tableSessionStates),
-		key.AppName, key.UserID, key.SessionID, string(sessBytes), "{}", sessState.CreatedAt, sessState.UpdatedAt, expiresAt,
+			VALUES (?, ?, ?, ?, ?, fromUnixTimestamp64Micro(?), fromUnixTimestamp64Micro(?), ?)`, s.tableSessionStates),
+		key.AppName, key.UserID, key.SessionID, string(sessBytes), "{}", sessState.CreatedAt.UnixMicro(), sessState.UpdatedAt.UnixMicro(), expiresAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create session failed: %w", err)
@@ -555,8 +555,8 @@ func (s *Service) UpdateSessionState(ctx context.Context, key session.Key, state
 
 	err = s.chClient.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s (app_name, user_id, session_id, state, extra_data, created_at, updated_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, s.tableSessionStates),
-		key.AppName, key.UserID, key.SessionID, string(updatedStateBytes), "{}", sessState.CreatedAt, now, expiresAt)
+			VALUES (?, ?, ?, ?, ?, fromUnixTimestamp64Micro(?), fromUnixTimestamp64Micro(?), ?)`, s.tableSessionStates),
+		key.AppName, key.UserID, key.SessionID, string(updatedStateBytes), "{}", sessState.CreatedAt.UnixMicro(), now.UnixMicro(), expiresAt)
 
 	if err != nil {
 		return fmt.Errorf("clickhouse session service update session state failed: %w", err)
