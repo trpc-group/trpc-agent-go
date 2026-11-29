@@ -1,3 +1,10 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+// Copyright (C) 2026 Tencent.  All rights reserved.
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
 // Package toolsearch provides handlers for client-executed Responses tool search.
 package toolsearch
 
@@ -17,8 +24,9 @@ import (
 
 // NewDecision selects up to five deferred tools using one predicate per candidate.
 // Answered candidates with probability at least 0.5 are returned in descending
-// order, preserving candidate order on ties. An entirely unanswered batch fails
-// the search so that a resumable run may retry it.
+// order, preserving candidate order on ties. A refused candidate is skipped if another candidate matches.
+// An incomplete or truncated evaluation returns an error, including when a
+// refusal makes an otherwise empty result inconclusive.
 func NewDecision(d decision.Decider) (responses.ToolSearchHandler, error) {
 	if d == nil {
 		return nil, errors.New("decision tool search: nil decider")
@@ -73,25 +81,35 @@ func NewDecision(d decision.Decider) (responses.ToolSearchHandler, error) {
 			probability float64
 		}
 		var hits []hit
-		answered := false
-		if resp != nil {
-			for i, q := range questions {
-				a := resp.Answers[q.ID]
-				if a.Status != decision.Answered {
-					continue
-				}
+		if resp == nil {
+			return nil, errors.New("decision tool search: nil response")
+		}
+		if resp.Usage.Truncated != nil && *resp.Usage.Truncated {
+			return nil, errors.New("decision tool search: candidate evidence was truncated")
+		}
+		refused := false
+		for i, q := range questions {
+			a, ok := resp.Answers[q.ID]
+			if !ok {
+				return nil, fmt.Errorf("decision tool search: missing answer for %s", q.ID)
+			}
+			switch a.Status {
+			case decision.Refused:
+				refused = true
+				continue
+			case decision.Answered:
 				if a.Probability == nil || math.IsNaN(*a.Probability) || *a.Probability < 0 || *a.Probability > 1 {
 					return nil, fmt.Errorf("decision tool search: invalid probability for %s", q.ID)
 				}
-				answered = true
 				if *a.Probability >= 0.5 {
-					index := indices[i]
-					hits = append(hits, hit{req.Candidates[index], *a.Probability})
+					hits = append(hits, hit{req.Candidates[indices[i]], *a.Probability})
 				}
+			default:
+				return nil, fmt.Errorf("decision tool search: candidate %s has answer status %q", q.ID, a.Status)
 			}
 		}
-		if !answered {
-			return nil, errors.New("decision tool search: no answered predicates")
+		if refused && len(hits) == 0 {
+			return nil, errors.New("decision tool search: no matches and at least one refused predicate")
 		}
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].probability > hits[j].probability })
 		var entries []responses.ToolSearchEntry
