@@ -339,6 +339,36 @@ func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
 	requireProcessExited(t, readPIDFile(t, pidFile))
 }
 
+func TestCanceledNewSessionClosesPreparedMCPServers(t *testing.T) {
+	skipRealMCPProcessTestUnderRace(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server, err := New(
+		&testRunner{},
+		withSessionIDGenerator(func() string {
+			cancel()
+			return "mcp-canceled-session"
+		}),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	pidFile := filepath.Join(t.TempDir(), "server.pid")
+
+	_, err = protocolAgent.NewSession(
+		ctx,
+		acpsdk.NewSessionRequest{
+			Cwd: t.TempDir(),
+			McpServers: []acpsdk.McpServer{
+				testStdioMCPServer("Canceled", "value", pidFile),
+			},
+		},
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, protocolAgent.sessions)
+	assert.Zero(t, activeSessionIDCount(server))
+	requireProcessExited(t, readPIDFile(t, pidFile))
+}
+
 func TestMCPCallToolUsesPromptContextInsteadOfInitTimeout(t *testing.T) {
 	skipRealMCPProcessTestUnderRace(t)
 	tools, toolSets, err := initializeMCPServersWithTimeout(

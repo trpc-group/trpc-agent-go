@@ -435,6 +435,18 @@ func (a *protocolAgent) NewSession(
 		)
 		return acpsdk.NewSessionResponse{}, protocolShuttingDownError()
 	}
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
+		a.server.releaseSessionID(sessionID)
+		log.DebugContext(
+			ctx,
+			"Rejected ACP session because the request was canceled",
+			"session_id",
+			sessionID,
+		)
+		return acpsdk.NewSessionResponse{}, err
+	}
 	a.sessions[sessionID] = session
 	a.mu.Unlock()
 	log.DebugContext(

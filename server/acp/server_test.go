@@ -1051,6 +1051,28 @@ func TestServerShutdownReleasesSessionIDs(t *testing.T) {
 	assert.Zero(t, activeSessionIDCount(server))
 }
 
+func TestNewSessionDoesNotPublishCanceledSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server, err := New(
+		&testRunner{},
+		withSessionIDGenerator(func() string {
+			cancel()
+			return "canceled-session"
+		}),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+
+	_, err = protocolAgent.NewSession(
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, protocolAgent.sessions)
+	assert.Zero(t, activeSessionIDCount(server))
+}
+
 func activeSessionIDCount(server *Server) int {
 	server.sessionMu.Lock()
 	defer server.sessionMu.Unlock()
