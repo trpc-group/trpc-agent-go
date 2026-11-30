@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"trpc.group/trpc-go/trpc-agent-go/decision"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -29,6 +31,7 @@ func (f decideFunc) Decide(c context.Context, r decision.Request) (*decision.Res
 type named string
 
 func (n named) Declaration() *tool.Declaration { return &tool.Declaration{Name: string(n)} }
+
 func TestDecisionSearch(t *testing.T) {
 	p := 0.8
 	answers := map[string]decision.Answer{"1": {Status: decision.Answered, Probability: &p}, "2": {Status: decision.Refused}}
@@ -72,6 +75,54 @@ func TestDecisionSearch(t *testing.T) {
 	}
 }
 
+type describedTool tool.Declaration
+
+func (t *describedTool) Declaration() *tool.Declaration { return (*tool.Declaration)(t) }
+
+func TestDecisionCandidateEvidence(t *testing.T) {
+	billing := responses.ToolSearchEntry{
+		Namespace: "billing", NamespaceDescription: "Billing tools.", Name: "lookup",
+		Tool: &describedTool{
+			Name: "billing_lookup", Description: "Look up an invoice.",
+			InputSchema: &tool.Schema{Type: "object"},
+		},
+	}
+	orders := responses.ToolSearchEntry{
+		Namespace: "orders", NamespaceDescription: "Order tools.",
+		Tool: &describedTool{Name: "lookup", Description: "Look up an order."},
+	}
+	req := &responses.ToolSearchRequest{
+		Query: "find an order", Candidates: []responses.ToolSearchEntry{{}, billing, orders},
+	}
+	d := decideFunc(func(_ context.Context, r decision.Request) (*decision.Response, error) {
+		require.Empty(t, r.Input.Text)
+		require.JSONEq(t, `{
+			"Query": "find an order",
+			"Tools": [
+				{"ID":"1","Namespace":"billing","NamespaceDescription":"Billing tools.","Name":"lookup","Description":"Look up an invoice."},
+				{"ID":"2","Namespace":"orders","NamespaceDescription":"Order tools.","Name":"lookup","Description":"Look up an order."}
+			]
+		}`, string(r.Input.JSON))
+		require.Len(t, r.Questions, 2)
+		for i, id := range []string{"1", "2"} {
+			require.Equal(t, id, r.Questions[i].ID)
+			require.Equal(t, decision.Predicate, r.Questions[i].Kind)
+			// The instructions refer to the same ID in the shared evidence.
+			require.Contains(t, r.Questions[i].Instructions, "tool ID "+id+" ")
+		}
+		billingScore, orderScore := 0.6, 0.9
+		return &decision.Response{Answers: map[string]decision.Answer{
+			"1": {Status: decision.Answered, Probability: &billingScore},
+			"2": {Status: decision.Answered, Probability: &orderScore},
+		}}, nil
+	})
+	h, err := NewDecision(d)
+	require.NoError(t, err)
+	got, err := h(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, []responses.ToolSearchEntry{orders, billing}, got)
+}
+
 func TestDecisionRanking(t *testing.T) {
 	req := &responses.ToolSearchRequest{Query: "lookup"}
 	probabilities := []float64{0.5, 0.49, 1, 0.7, 1, 0.8, 0.5, 0}
@@ -94,6 +145,7 @@ func TestDecisionRanking(t *testing.T) {
 	}{
 		{"default", nil, []string{"2", "4", "5", "3", "0", "6"}},
 		{"limit", []DecisionOption{WithDecisionMaxResults(5)}, []string{"2", "4", "5", "3", "0"}},
+		{"limit above match count", []DecisionOption{WithDecisionMaxResults(8)}, []string{"2", "4", "5", "3", "0", "6"}},
 		{"lower threshold", []DecisionOption{WithDecisionMinProbability(0.49)}, []string{"2", "4", "5", "3", "0", "6", "1"}},
 		{"all answered", []DecisionOption{WithDecisionMinProbability(0)}, []string{"2", "4", "5", "3", "0", "6", "1", "7"}},
 		{"pure top k", []DecisionOption{WithDecisionMinProbability(0), WithDecisionMaxResults(7)}, []string{"2", "4", "5", "3", "0", "6", "1"}},

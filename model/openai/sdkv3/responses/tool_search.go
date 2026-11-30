@@ -341,17 +341,23 @@ type toolEntry struct {
 // and tools without a declaration.
 func toolEntries(ctx context.Context, tools map[string]tool.Tool) ([]toolEntry, map[string]bool) {
 	keys := make([]string, 0, len(tools))
-	for key, t := range tools {
-		if t != nil && t.Declaration() != nil {
-			keys = append(keys, key)
-		}
+	for key := range tools {
+		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	entries := make([]toolEntry, 0, len(keys))
 	namespaced := make(map[string]bool)
 	for _, key := range keys {
 		t := tools[key]
-		e := toolEntry{key: key, tool: t, decl: t.Declaration(), deferred: tool.ShouldDefer(ctx, t)}
+		// A deferral or ToolSet wrapper can hide a typed nil tool.
+		if isNilTool(t) || isNilTool(itool.ResolveSemantic(t)) {
+			continue
+		}
+		decl := t.Declaration()
+		if decl == nil {
+			continue
+		}
+		e := toolEntry{key: key, tool: t, decl: decl, deferred: tool.ShouldDefer(ctx, t)}
 		e.namespace, e.name, e.description, e.member = itool.ToolSetMember(t)
 		if e.member && e.deferred {
 			namespaced[e.namespace] = true
@@ -359,6 +365,11 @@ func toolEntries(ctx context.Context, tools map[string]tool.Tool) ([]toolEntry, 
 		entries = append(entries, e)
 	}
 	return entries, namespaced
+}
+
+func isNilTool(t tool.Tool) bool {
+	value := reflect.ValueOf(t)
+	return !value.IsValid() || (value.Kind() == reflect.Pointer && value.IsNil())
 }
 
 type namespaceGroup struct {
@@ -394,6 +405,13 @@ func newToolPlanner(client bool, loaded map[wireFunction]bool, size int) *toolPl
 }
 
 func (p *toolPlanner) addTopLevel(e toolEntry) error {
+	name := e.decl.Name
+	if name == "" {
+		return fmt.Errorf("openai/responses: tool %q has no function name", e.key)
+	}
+	if other, ok := p.plan.flat[name]; ok {
+		return fmt.Errorf("openai/responses: tools %q and %q have the same top-level function name %q", other, e.key, name)
+	}
 	fn, err := functionToolParam(e.decl)
 	if err != nil {
 		return err
@@ -413,6 +431,9 @@ func (p *toolPlanner) addTopLevel(e toolEntry) error {
 }
 
 func (p *toolPlanner) addNamespaced(e toolEntry) error {
+	if e.name == "" {
+		return fmt.Errorf("openai/responses: tool %q in namespace %q has no function name", e.key, e.namespace)
+	}
 	function := wireFunction{namespace: e.namespace, name: e.name}
 	if other, ok := p.plan.functions[function]; ok {
 		return fmt.Errorf("openai/responses: tools %q and %q are both %q in namespace %q", other, e.key, e.name, e.namespace)
@@ -894,8 +915,7 @@ func (m *Model) toolSearchOutputMessage(
 	selectedKeys := make(map[string]wireFunction)
 	actions := providerdata.ActionToolsFromContext(ctx)
 	for _, entry := range entries {
-		value := reflect.ValueOf(entry.Tool)
-		if !value.IsValid() || (value.Kind() == reflect.Pointer && value.IsNil()) {
+		if isNilTool(entry.Tool) {
 			return model.Message{}, errors.New("search returned a nil tool")
 		}
 		decl := entry.Tool.Declaration()

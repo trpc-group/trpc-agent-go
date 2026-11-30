@@ -191,6 +191,83 @@ func TestToolSearchRejectsNamespaceFunctionNameConflicts(t *testing.T) {
 	require.Zero(t, calls.Load(), "the conflict is rejected before the request is sent")
 }
 
+func TestClientToolSearchRejectsInvalidRegisteredToolNames(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tools map[string]tool.Tool
+		want  string
+	}{
+		{
+			name:  "unnamed top-level tool",
+			tools: map[string]tool.Tool{"unnamed": deferred.Tool(searchTestTool{})},
+			want:  `tool "unnamed" has no function name`,
+		},
+		{
+			name: "unnamed namespace member",
+			tools: agentTools(t, nil, deferred.ToolSet(searchTestToolSet{
+				name: "catalog", tools: []tool.Tool{searchTestTool{}},
+			})),
+			want: `tool "catalog_" in namespace "catalog" has no function name`,
+		},
+		{
+			name: "duplicate top-level names",
+			tools: map[string]tool.Tool{
+				"first":  deferred.Tool(searchTestTool{name: "lookup"}),
+				"second": deferred.Tool(searchTestTool{name: "lookup"}),
+			},
+			want: `tools "first" and "second" have the same top-level function name "lookup"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := rejectingServer(t)
+			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL),
+				WithClientToolSearch(func(_ context.Context, req *ToolSearchRequest) ([]ToolSearchEntry, error) {
+					return req.Candidates, nil
+				}))
+			_, err := m.GenerateContent(context.Background(), &model.Request{
+				Messages: []model.Message{model.NewUserMessage("find an order")},
+				Tools:    tc.tools,
+			})
+			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, calls.Load(), "invalid registration should fail before the model request")
+		})
+	}
+}
+
+func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
+	var missing *searchTestTool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, clientSearchOutput)
+	}))
+	defer srv.Close()
+	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL),
+		WithClientToolSearch(func(_ context.Context, req *ToolSearchRequest) ([]ToolSearchEntry, error) {
+			require.Len(t, req.Candidates, 1)
+			require.Equal(t, "lookup", req.Candidates[0].Name)
+			return req.Candidates, nil
+		}))
+	request := &model.Request{
+		Messages: []model.Message{model.NewUserMessage("find an order")},
+		Tools: map[string]tool.Tool{
+			"lookup":  deferred.Tool(searchTestTool{name: "lookup"}),
+			"missing": missing,
+			"wrapped": deferred.Tool(missing),
+		},
+	}
+	var ch <-chan *model.Response
+	var err error
+	require.NotPanics(t, func() { ch, err = m.GenerateContent(context.Background(), request) })
+	require.NoError(t, err)
+	got := collect(t, ch)
+	require.Len(t, got, 1)
+	require.Nil(t, got[0].Error)
+	messages, err := m.CompleteProviderActions(context.Background(), request, got[0])
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.JSONEq(t, `{"loaded_tools":["lookup"]}`, messages[0].Content)
+}
+
 func TestToolSearchMapsNamespacedCallsToRequestTools(t *testing.T) {
 	tools := agentTools(t,
 		[]tool.Tool{deferred.Tool(searchTestTool{name: "shipping_eta"})},

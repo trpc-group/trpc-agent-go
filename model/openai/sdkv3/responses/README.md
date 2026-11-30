@@ -250,30 +250,11 @@ is `lookup_invoice` even if the registered tool is named `billing_lookup_invoice
 A new entry can omit `Name` to use the tool's declaration name. An empty
 `Namespace` declares a top-level function.
 
-To search with a `decision.Decider`, use `responses/toolsearch.NewDecision`.
-By default the handler returns all answered candidates with probability ≥ 0.5,
-in descending probability order. Ties keep their candidate order. A broad
-query can load many tool definitions. For example, to load at most five
-matches per search with a custom threshold:
+Tool search planning skips nil registered tools and rejects empty function
+names or duplicate model-facing identities before the request is sent.
 
-```go
-// decider implements decision.Decider.
-handler, err := toolsearch.NewDecision(decider,
-    toolsearch.WithDecisionMinProbability(0.6),
-    toolsearch.WithDecisionMaxResults(5),
-)
-if err != nil {
-    return err
-}
-llm := responses.New(modelName, responses.WithClientToolSearch(handler))
-```
-
-Both options apply after evaluation. Setting the minimum to zero includes
-zero-probability answers, so pairing it with a limit selects the highest-ranked
-answered candidates even when their scores are low.
-
-This handler returns matching invoice candidates or loads an external tool
-when the local catalog has no match.
+The following handler returns matching invoice candidates or loads an external
+tool when the local catalog has no match.
 
 ```go
 import (
@@ -329,10 +310,11 @@ asking the model to search again. If that tool is now registered as deferred
 under the same namespace and name, the handler can select it from
 `Candidates`. Later searches use this latest selection.
 
-The candidate list stays local. With its default prompt and a fixed tool
+Client search passes the candidate list to the handler. The Responses API
+receives deferred tool definitions through the search output, which appends
+them to the input history. With its default prompt and a fixed tool
 configuration, LLMAgent includes its tool guidance from the first request,
-even with an entirely external catalog. Search results append tool definitions
-to the input history.
+even with an entirely external catalog.
 
 When using `GenerateContent` directly, check `IsFinalResponse()` for completion.
 A pending client search has `Done == false`. Its choice has a nil `FinishReason`
@@ -415,6 +397,35 @@ candidate vectors. Create a new handler to clear the cache or change embedders.
 An empty result loads no tools. Embedding failures follow the client search
 error and resume path described above. Supply your own `ToolSearchHandler`
 to use an external catalog or a different ranking strategy.
+
+### Decision-backed client search
+
+Use `responses/toolsearch.NewDecision` to rank the request's registered
+candidates with a `decision.Decider`. Before filtering, the handler passes the
+query and each evaluated candidate's name, description, namespace, and
+namespace description to the decider. A remote decider receives this metadata
+even for candidates that are never loaded. The decision request omits tool
+parameter schemas.
+
+By default, the handler returns all answered candidates with probability ≥ 0.5,
+in descending probability order. Ties keep their candidate order. For a
+custom threshold and a limit of five matches per search:
+
+```go
+// decider implements decision.Decider.
+handler, err := toolsearch.NewDecision(decider,
+    toolsearch.WithDecisionMinProbability(0.6),
+    toolsearch.WithDecisionMaxResults(5),
+)
+if err != nil {
+    return err
+}
+llm := responses.New(modelName, responses.WithClientToolSearch(handler))
+```
+
+Both options apply after evaluation. Setting the minimum to zero includes
+zero-probability answers, so pairing it with a limit selects the highest-ranked
+answered candidates even when their scores are low.
 
 ### Tool search boundaries
 
