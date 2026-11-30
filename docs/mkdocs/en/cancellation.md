@@ -154,13 +154,14 @@ The framework runs the following finalization sequence:
    error message (`Error: tool call not executed: context deadline exceeded`, with no
    `StateDelta`) for B and every remaining unstarted call in the batch. Synthesizing
    these messages does **not** invoke B, run its `AfterTool` or post-tool-result hooks,
-   collect its `StateDelta`, or schedule a retry. In `ExecutionTrace`, all
+   collect its `StateDelta`, or schedule a retry. In LLMFlow `ExecutionTrace`, all
    admission-rejected unstarted calls consistently record the fixed
    `Error: tool call not executed: ...` prefix (with arguments and output omitted, and
    preserved rather than overwritten as a generic execution failure when rewriting
    fails), distinguishing them from executed failures while preserving timeout vs.
-   cancellation causes. Calls that already started and returned a cancellation error
-   keep their ordinary execution-error behavior.
+   cancellation causes (Graph keeps its own pre-execution trace recording). Calls that
+   already started and returned a cancellation error keep their ordinary
+   execution-error behavior.
 3. **Run normal `AfterToolMessages` rewriting**: pass the merged event (A's result
    plus synthesized error messages for unstarted calls) through `AfterToolMessages` on
    the original batch context, keeping the same hook-context semantics as all other

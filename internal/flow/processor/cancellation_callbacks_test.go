@@ -285,3 +285,101 @@ func TestCancellationDispatch_LiveContextCallbackTimeoutDoesNotAbortBatch(t *tes
 		}
 	}
 }
+
+func TestCancellationDispatch_BeforeToolMultiCallbackErrorUsesEffectiveContext(t *testing.T) {
+	for _, source := range []string{"before_tool", "plugin_before_tool"} {
+		t.Run(source+"/detached_then_rpc_timeout", func(t *testing.T) {
+			parent, expire := context.WithCancel(context.Background())
+			defer expire()
+			ctx := controlledDeadlineContext{parent}
+			rpcErr := fmt.Errorf("policy rpc: %w", context.DeadlineExceeded)
+
+			var callbacks *tool.Callbacks
+			var invOpts []agent.InvocationOptions
+			if source == "before_tool" {
+				callbacks = tool.NewCallbacks().
+					RegisterBeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						return &tool.BeforeToolResult{Context: context.WithoutCancel(cbCtx)}, nil
+					}).
+					RegisterBeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						expire()
+						require.NoError(t, cbCtx.Err())
+						return nil, rpcErr
+					})
+			} else {
+				mgr := plugin.MustNewManager(&hookPlugin{name: "detach-then-rpc-err", reg: func(r *plugin.Registry) {
+					r.BeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						return &tool.BeforeToolResult{Context: context.WithoutCancel(cbCtx)}, nil
+					})
+					r.BeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						expire()
+						require.NoError(t, cbCtx.Err())
+						return nil, rpcErr
+					})
+				}})
+				invOpts = append(invOpts, agent.WithInvocationPlugins(mgr))
+			}
+
+			p := NewFunctionCallResponseProcessor(false, callbacks)
+			tools := map[string]tool.Tool{
+				"A": &mockCallableTool{declaration: &tool.Declaration{Name: "A"}},
+			}
+			exec, err := p.executeToolCall(
+				ctx,
+				agent.NewInvocation(invOpts...),
+				model.ToolCall{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A"}},
+				tools,
+				0,
+				nil,
+			)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.True(t, exec.shouldIgnoreError, "RPC timeout on a detached live effective context must remain ignorable")
+			require.False(t, isToolAdmissionError(err))
+		})
+
+		t.Run(source+"/child_canceled_then_error", func(t *testing.T) {
+			ctx := context.Background()
+			var callbacks *tool.Callbacks
+			var invOpts []agent.InvocationOptions
+			if source == "before_tool" {
+				callbacks = tool.NewCallbacks().
+					RegisterBeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						child, stop := context.WithCancel(cbCtx)
+						stop()
+						return &tool.BeforeToolResult{Context: child}, nil
+					}).
+					RegisterBeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						return nil, cbCtx.Err()
+					})
+			} else {
+				mgr := plugin.MustNewManager(&hookPlugin{name: "child-cancel-then-err", reg: func(r *plugin.Registry) {
+					r.BeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						child, stop := context.WithCancel(cbCtx)
+						stop()
+						return &tool.BeforeToolResult{Context: child}, nil
+					})
+					r.BeforeTool(func(cbCtx context.Context, _ *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						return nil, cbCtx.Err()
+					})
+				}})
+				invOpts = append(invOpts, agent.WithInvocationPlugins(mgr))
+			}
+
+			p := NewFunctionCallResponseProcessor(false, callbacks)
+			tools := map[string]tool.Tool{
+				"A": &mockCallableTool{declaration: &tool.Declaration{Name: "A"}},
+			}
+			exec, err := p.executeToolCall(
+				ctx,
+				agent.NewInvocation(invOpts...),
+				model.ToolCall{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A"}},
+				tools,
+				0,
+				nil,
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, exec.shouldIgnoreError, "cancellation of callback-replaced effective context must be treated as admission rejection")
+			require.True(t, isToolAdmissionError(err))
+		})
+	}
+}

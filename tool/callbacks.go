@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/util"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 )
 
@@ -482,6 +483,7 @@ func (c *Callbacks) RunBeforeTool(
 	ctx context.Context,
 	args *BeforeToolArgs,
 ) (*BeforeToolResult, error) {
+	tracker := util.CallbackContextTrackerFromContext(ctx)
 	var acc BeforeToolResult
 	var hasResult bool
 	var firstErr error
@@ -490,10 +492,15 @@ func (c *Callbacks) RunBeforeTool(
 		result, err := c.runBeforeToolCallback(ctx, cb, args)
 
 		if c.handleCallbackError(err, &firstErr) {
+			if result != nil && result.Context != nil {
+				tracker.Set(result.Context)
+			}
 			return result, err
 		}
 
-		if c.processBeforeToolResult(result, &ctx, args, &acc, &hasResult) {
+		stop := c.processBeforeToolResult(result, &ctx, args, &acc, &hasResult)
+		tracker.Set(acc.Context)
+		if stop {
 			out := acc
 			if c.continueOnError && firstErr != nil {
 				return &out, firstErr

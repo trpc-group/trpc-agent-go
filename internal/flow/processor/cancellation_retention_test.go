@@ -354,3 +354,113 @@ func TestCancellationRetention_ExplicitCancelSkipsFinalizationAndRedactsTrace(t 
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "private-A")
 }
+
+func TestCancellationRetention_ParallelCancelSkipsFinalizationAndRedactsTrace(t *testing.T) {
+	for _, mode := range []string{"explicit_cancel", "child_cancel", "child_deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			inv, traceCtx := newExecutionTraceProcessorInvocation(t)
+			ctx, cancel := context.WithCancel(traceCtx)
+			defer cancel()
+
+			afterMsgHooks := 0
+			inv.Plugins = plugin.MustNewManager(afterToolMessagesTestPlugin{hook: func(_ context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+				afterMsgHooks++
+				return nil, nil
+			}})
+
+			aDone := make(chan struct{})
+			first := &statefulFunctionTool[struct{}, string]{
+				FunctionTool: function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+					defer close(aDone)
+					if mode == "explicit_cancel" {
+						cancel()
+					}
+					return "private-A-output", nil
+				}, function.WithName("A")),
+			}
+			secondCalls := 0
+			second := &mockCallableTool{
+				declaration: &tool.Declaration{Name: "B"},
+				callFn: func(context.Context, []byte) (any, error) {
+					secondCalls++
+					return "unexpected", nil
+				},
+			}
+			callbacks := tool.NewCallbacks().RegisterBeforeTool(func(cbCtx context.Context, args *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+				if args.ToolName != "B" {
+					return nil, nil
+				}
+				<-aDone
+				switch mode {
+				case "child_cancel":
+					child, stop := context.WithCancel(cbCtx)
+					stop()
+					return &tool.BeforeToolResult{Context: child}, nil
+				case "child_deadline":
+					child, stop := context.WithDeadline(cbCtx, time.Now().Add(-time.Second))
+					stop()
+					return &tool.BeforeToolResult{Context: child}, nil
+				default:
+					return nil, nil
+				}
+			})
+
+			postHooks := 0
+			proc := NewFunctionCallResponseProcessor(
+				true,
+				callbacks,
+				WithPostToolResultHook(func(context.Context, *agent.Invocation, *event.Event) {
+					postHooks++
+				}),
+			)
+			calls := []model.ToolCall{
+				{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A", Arguments: []byte(`{"secret":"private-A-arg"}`)}},
+				{ID: "call-B", Function: model.FunctionDefinitionParam{Name: "B", Arguments: []byte(`{"secret":"private-B-arg"}`)}},
+			}
+			merged, err := proc.handleFunctionCalls(
+				ctx,
+				inv,
+				newToolCallResponseWithCalls(calls),
+				map[string]tool.Tool{"A": first, "B": second},
+				make(chan *event.Event, 4),
+			)
+			expectedErr := context.Canceled
+			expectedMarker := ErrorToolCallNotExecutedCanceled
+			if mode == "child_deadline" {
+				expectedErr = context.DeadlineExceeded
+				expectedMarker = ErrorToolCallNotExecutedDeadlineExceeded
+			}
+			require.ErrorIs(t, err, expectedErr)
+			require.Nil(t, merged)
+			require.Zero(t, secondCalls)
+			require.Zero(t, afterMsgHooks)
+			require.Zero(t, first.stateDeltaCalls)
+			require.Zero(t, postHooks)
+
+			trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
+			require.Len(t, trace.Steps, 1)
+			byID := make(map[string]atrace.Tool, len(trace.Steps[0].Tools))
+			for _, rec := range trace.Steps[0].Tools {
+				require.Nil(t, rec.Arguments)
+				require.Nil(t, rec.Result)
+				byID[rec.ID] = rec
+			}
+			if recA, ok := byID["call-A"]; ok {
+				require.Equal(t, "A", recA.Name)
+				require.Empty(t, recA.Error)
+			}
+			if mode != "explicit_cancel" {
+				recB, ok := byID["call-B"]
+				require.True(t, ok, "unstarted sibling B must preserve not-executed marker in trace")
+				require.Equal(t, "B", recB.Name)
+				require.Equal(t, expectedMarker, recB.Error)
+			} else if recB, ok := byID["call-B"]; ok {
+				require.Equal(t, "B", recB.Name)
+				require.Equal(t, expectedMarker, recB.Error)
+			}
+			encoded, err := json.Marshal(trace)
+			require.NoError(t, err)
+			require.NotContains(t, string(encoded), "private-")
+		})
+	}
+}

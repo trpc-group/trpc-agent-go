@@ -38,6 +38,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolcall"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolretry"
 	itrace "trpc.group/trpc-go/trpc-agent-go/internal/trace"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -224,6 +225,18 @@ func toolTraceError(err error) string {
 func isDeadlineAdmissionCancellation(ctx context.Context, err error) bool {
 	return isToolAdmissionError(err) &&
 		errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func isParallelCancellationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := agent.AsStopError(err); ok {
+		return false
+	}
+	return isToolAdmissionError(err) ||
+		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded)
 }
 
@@ -913,29 +926,9 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 
 	// If parallel tools are enabled AND multiple tool calls, execute concurrently
 	if p.enableParallelTools && len(toolCalls) > 1 {
-		mergedEvent, toolResults, err := p.executeToolCallsInParallel(
-			ctx,
-			invocation,
-			llmResponse,
-			toolCalls,
-			tools,
-			eventChan,
+		return p.handleParallelFunctionCalls(
+			ctx, invocation, req, llmResponse, toolCalls, tools, eventChan,
 		)
-		if err != nil {
-			recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
-			return mergedEvent, err
-		}
-		if err := p.applyAfterToolMessagesHooks(
-			ctx,
-			invocation,
-			req,
-			llmResponse,
-			mergedEvent,
-		); err != nil {
-			return nil, err
-		}
-		recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
-		return mergedEvent, nil
 	}
 
 	toolResults := make([]toolResult, 0, len(toolCalls))
@@ -996,6 +989,44 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 	}
 	recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
 	return mergedEvent, callErr
+}
+
+func (p *FunctionCallResponseProcessor) handleParallelFunctionCalls(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	llmResponse *model.Response,
+	toolCalls []model.ToolCall,
+	tools map[string]tool.Tool,
+	eventChan chan<- *event.Event,
+) (*event.Event, error) {
+	mergedEvent, toolResults, err := p.executeToolCallsInParallel(
+		ctx,
+		invocation,
+		llmResponse,
+		toolCalls,
+		tools,
+		eventChan,
+	)
+	if err != nil {
+		if isParallelCancellationError(err) {
+			recordExecutionTraceToolResultsWithoutOutput(ctx, invocation, toolResults)
+			return nil, err
+		}
+		recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
+		return mergedEvent, err
+	}
+	if err := p.applyAfterToolMessagesHooks(
+		ctx,
+		invocation,
+		req,
+		llmResponse,
+		mergedEvent,
+	); err != nil {
+		return nil, err
+	}
+	recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
+	return mergedEvent, nil
 }
 
 func hasCompletedToolEvent(results []toolResult) bool {
@@ -1930,6 +1961,11 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallel(
 	// the collector's view because it carries the causal failure (the
 	// collector typically just sees ctx.Done()).
 	err := firstNonNilErr(wait(), drainErr)
+	if isParallelCancellationError(err) {
+		// Parallel cancellation discards the batch event; do not finalize
+		// StateDelta or run post-tool-result hooks for an abandoned round.
+		return nil, toolResults, err
+	}
 
 	toolCallResponsesEvents := p.attachStateDeltaToToolResults(
 		ctx,
@@ -3475,6 +3511,28 @@ func (p *FunctionCallResponseProcessor) collectParallelToolResults(
 	}
 }
 
+func runBeforeToolCallbackChain(
+	ctx context.Context,
+	callbacks *tool.Callbacks,
+	args *tool.BeforeToolArgs,
+) (context.Context, *tool.BeforeToolResult, error) {
+	if callbacks == nil || len(callbacks.BeforeTool) == 0 {
+		return ctx, nil, nil
+	}
+	trackedCtx, tracker := util.TrackCallbackContext(ctx)
+	result, err := callbacks.RunBeforeTool(trackedCtx, args)
+	if err != nil {
+		if effCtx := tracker.Effective(); effCtx != nil {
+			ctx = effCtx
+		}
+		return ctx, result, err
+	}
+	if result != nil && result.Context != nil {
+		ctx = result.Context
+	}
+	return ctx, result, nil
+}
+
 func (p *FunctionCallResponseProcessor) runBeforeToolPluginCallbacks(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -3496,7 +3554,7 @@ func (p *FunctionCallResponseProcessor) runBeforeToolPluginCallbacks(
 		Declaration: toolDeclaration,
 		Arguments:   toolCall.Function.Arguments,
 	}
-	result, err := callbacks.RunBeforeTool(ctx, args)
+	ctx, result, err := runBeforeToolCallbackChain(ctx, callbacks, args)
 	if err != nil {
 		log.ErrorfContext(
 			ctx,
@@ -3506,9 +3564,6 @@ func (p *FunctionCallResponseProcessor) runBeforeToolPluginCallbacks(
 		)
 		return ctx, toolCall, nil,
 			fmt.Errorf("tool callback error: %w", err)
-	}
-	if result != nil && result.Context != nil {
-		ctx = result.Context
 	}
 	if result != nil && result.CustomResult != nil {
 		if result.SkipStateDelta {
@@ -3537,7 +3592,7 @@ func (p *FunctionCallResponseProcessor) runBeforeToolCallbacks(
 		Declaration: toolDeclaration,
 		Arguments:   toolCall.Function.Arguments,
 	}
-	result, err := p.toolCallbacks.RunBeforeTool(ctx, args)
+	ctx, result, err := runBeforeToolCallbackChain(ctx, p.toolCallbacks, args)
 	if err != nil {
 		log.ErrorfContext(
 			ctx,
@@ -3547,10 +3602,6 @@ func (p *FunctionCallResponseProcessor) runBeforeToolCallbacks(
 		)
 		return ctx, toolCall, nil,
 			fmt.Errorf("tool callback error: %w", err)
-	}
-
-	if result != nil && result.Context != nil {
-		ctx = result.Context
 	}
 	if result != nil && result.CustomResult != nil {
 		if result.SkipStateDelta {
