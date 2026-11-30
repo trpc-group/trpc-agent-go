@@ -1,22 +1,211 @@
-# Cancellation and context propagation
+# Cancellation and Context Propagation
 
-tRPC-Agent-Go uses Go's `context.Context` to signal that work should stop.
-Cancellation is cooperative: the framework, model adapters, tools, and application
-code must observe the context passed to them. Calling `cancel()` does not kill a
-goroutine, undo an external write, or prove that a remote model stopped computing.
+## Overview and Design Principles
 
-This page describes cancellation controls, dispatch checks, and callback context
-replacement. A tool or model call is rejected when its effective context is
-already cancelled at a framework dispatch boundary. This changes the earlier
-no-retry tool path, which could call a tool with an already-cancelled context.
+tRPC-Agent-Go uses Go's standard `context.Context` to signal that work should stop.
+Cancellation is **cooperative**: the framework, model adapters, tools, and application
+callbacks all observe the context passed to them. Calling `cancel()` signals that new
+work should not start and in-flight work should wind down; it does not forcibly kill
+goroutines or automatically roll back completed external writes.
 
-## Requesting cancellation
+In practice, four stages are independent:
 
-Pass a cancellable context to `Runner.Run`, and call its cancel function when the
-user requests a stop. Keep consuming events until the channel closes; merely
-leaving the reader loop does not request cancellation and may block producers.
-In this example, `r` is an existing `runner.Runner` and the stop request happens
-immediately after starting the run:
+1. **Cancellation requested**: the caller invokes `cancel()`, calls
+   `ManagedRunner.Cancel(requestID)`, or reaches a context deadline.
+2. **Public output closed**: the event channel returned by `Runner.Run` closes.
+3. **Underlying work finished**: model streams, tool calls, or background I/O actually exit.
+4. **Result durably persisted**: the session store confirms appending the event.
+
+None of the first three stages alone proves that any subsequent stage has finished.
+Around this reality, the framework's cancellation design follows three principles:
+
+- **Reject before admission**: once the effective context is already cancelled, reject
+  new model or tool dispatch before it starts so unnecessary work and side effects are
+  avoided.
+- **Preserve cleanup after start**: once a tool or model call has started, keep the
+  existing callback chain and error-handling semantics intact.
+- **Single context authority**: the effective context passed to an operation governs its
+  dispatch. Explicit context replacement by callbacks is respected without keeping an
+  earlier context as a hidden extra veto.
+
+!!! note "Behavior change"
+    At framework dispatch boundaries, an already-cancelled effective context rejects
+    tool or model execution. This changes the earlier no-retry tool path, which could
+    previously invoke a tool with an already-cancelled context.
+
+---
+
+## Core Rules
+
+The cancellation and context-propagation contract comes down to four rules:
+
+1. **The effective context controls subsequent dispatch**
+   A non-nil `BeforeModelResult.Context` or `BeforeToolResult.Context` replaces the
+   context for subsequent operations along that callback/execution path; a nil `Context`
+   leaves it unchanged. Other callback results with a `Context` field follow their
+   documented scope. Replacing a context only affects that downstream path and does not
+   rewrite contexts already held by callers, sibling tasks, or the outer Runner.
+2. **Admission checkpoints reject already-cancelled work**
+   The framework checks the current effective context before admitting work, after
+   waiting for a concurrency slot (releasing acquired capacity if dispatch stops), after
+   callbacks and permission checks, and immediately before invoking a model/tool adapter
+   or starting a new retry attempt. LLMFlow (model and tool) and Graph paths follow the
+   same rule.
+3. **`AfterTool` is bounded by whether the first attempt started**
+   `AfterTool` is not a general `finally` hook paired with `BeforeTool`. If cancellation
+   rejects a call before its first attempt starts, `AfterTool` does not run. Once an
+   attempt starts, cancellation during execution, stream consumption, or retry waiting
+   preserves the existing `AfterTool` callback chain.
+4. **Batch deadlines and explicit cancellation finalize differently**
+   Explicit cancellation (`context.Canceled`) stops new dispatch without enabling a
+   persistence fallback. On the LLMFlow sequential merged-result path, when the **batch
+   context itself** reaches `context.DeadlineExceeded` and rejects a later tool before
+   it starts, completed results are retained alongside `not_executed` status messages
+   for unstarted calls, passed through `AfterToolMessages`, and submitted to bounded
+   best-effort persistence.
+
+---
+
+## How the Mechanisms Work
+
+### Dispatch Admission Checkpoints
+
+The framework checks the effective context at these boundaries:
+
+| Checkpoint | Cancellation behavior |
+| --- | --- |
+| Before admitting work or running before callbacks | Check the incoming context and reject immediately if already cancelled. |
+| After acquiring or waiting for a concurrency slot | Check the current context; if cancelled, release capacity immediately and stop dispatch. |
+| After before callbacks and permission checks, before execution | Check the current effective context, including any explicit callback replacement. |
+| Before invoking a model/tool adapter or starting a retry attempt | Recheck after extension/capability preparation; reject if the effective context is cancelled. |
+
+These checks do not make cancellation atomic with external I/O, and they do not promise
+that callbacks run once admission has already failed.
+
+### Effects of Replacing a Context in Callbacks
+
+Returning a replacement context from a callback directly controls cancellation
+propagation and value lookup (following Go's [context package](https://pkg.go.dev/context)
+semantics):
+
+| Context returned by callback | Inherits input cancellation/deadline? | Retains input context values? |
+| --- | --- | --- |
+| `ctx` or `nil` (no replacement) | Yes | Yes |
+| `context.WithValue(ctx, key, value)` | Yes | Yes (with the selected key added or overridden) |
+| Child from `context.WithCancel(ctx)` | Yes (also independently cancellable) | Yes |
+| Child from `context.WithTimeout(ctx, d)` | Yes (cannot extend an earlier parent deadline) | Yes |
+| `context.Background()` / `context.TODO()` | No | No |
+| `context.WithoutCancel(ctx)` | No (the parent deadline is also removed) | Yes |
+
+Keep two caveats in mind when detaching from the incoming context:
+
+- **Metadata loss**: returning `Background` or `TODO` discards request-scoped tracing,
+  invocation, tool-call ID, and other framework values carried by the input. Some paths
+  restore specific values, but there is no general guarantee that all metadata is
+  restored.
+- **Lifecycle ownership**: `WithoutCancel` preserves value lookup while removing
+  cancellation and deadlines (its `Done` channel is `nil` until a new cancellable child
+  is created). Detaching affects only work that receives the new context. The outer
+  Runner can still observe its own cancellation and close public output; do not infer
+  that it will keep waiting for, collecting, or persisting detached work. The
+  application owns timeouts, cleanup, result handling, and background goroutines for
+  detached operations.
+
+### Tool Callback Lifecycle (`BeforeTool` / `AfterTool`)
+
+Whether `AfterTool` runs depends on where cancellation occurs:
+
+```mermaid
+flowchart LR
+    A["Tool dispatch entry"] -->|"ctx cancelled / queued cancel"| X1["Return cancellation error (skip BeforeTool and AfterTool)"]
+    A --> B["BeforeTool and permission checks"]
+    B -->|"Callback error / custom result / denied"| X2["Existing early return (no paired AfterTool guarantee)"]
+    B --> C{"Effective ctx check"}
+    C -->|"Cancelled before first attempt"| X3["Admission rejected (skip AfterTool)"]
+    C -->|"Live"| D["First tool attempt starts"]
+    D -->|"Success / error / execution, stream, or retry cancelled"| E["Continue AfterTool callback chain"]
+```
+
+| Situation | `AfterTool` behavior |
+| --- | --- |
+| Cancelled before admission, while queued for concurrency capacity, or after before callbacks/permission checks but before the first tool attempt | Return the cancellation error without entering `AfterTool`. |
+| Before callback returns an error or custom result, or permission check denies/fails | Preserve existing early return; no paired `AfterTool` guarantee. |
+| First tool attempt started and then returned an error (including cancellation), or cancellation stopped stream consumption or later retries | Continue the existing `AfterTool` callback chain with the result and error. |
+
+Keep in mind:
+
+- Plugin overrides and callback errors can still short-circuit the `AfterTool` chain.
+- The error value alone cannot distinguish pre-start rejection from a tool returning the
+  same cancellation error after starting.
+- Reaching `AfterTool` does not imply successful execution; inspect its result and error
+  before performing success-dependent work.
+
+### Retaining Completed Results on Sequential Batch Deadlines
+
+On the **LLMFlow sequential merged-result path**, suppose the model requests tools A and
+B in one turn: A finishes, and then the batch context itself reaches
+`context.DeadlineExceeded`, rejecting B before its first attempt.
+
+The framework runs the following finalization sequence:
+
+1. **Keep completed results**: retain A's result, `StateDelta`, and native provider
+   payloads (such as Responses continuation data).
+2. **Represent unstarted calls explicitly**: append a framework-generated tool message
+   for B and every remaining unstarted call in the batch:
+   ```json
+   {"status":"not_executed","reason":"deadline_exceeded"}
+   ```
+   Generating these messages does **not** invoke B, run its `AfterTool`, collect its
+   `StateDelta`, or schedule a retry. Calls that already started and returned a
+   cancellation error keep their ordinary error-result behavior instead of this status.
+   The status describes only this batch, not earlier invocations of the same tool.
+3. **Run `AfterToolMessages` rewriting**: pass the complete retained batch (A's result
+   plus `not_executed` messages) through `AfterToolMessages` using a value-preserving
+   context with a fresh **one-second timeout**, ensuring application rewriting/redaction
+   still runs.
+4. **Bounded persistence and failure safeguards**:
+   - If rewriting succeeds, persistence runs through the existing bounded-timeout
+     fallback (best-effort; persistence itself can fail). When persisted, the next model
+     request can use A's rewritten result and see that B did not run, with every tool
+     call paired to a tool message.
+   - If `AfterToolMessages` fails, raw unapproved messages are **not** persisted, and
+     execution trace records for completed tools retain only identity and
+     success/failure metadata (omitting arguments, output, and raw error text).
+
+Comparison across related termination cases:
+
+| Scenario | Blocks remaining unstarted calls | Runs `AfterToolMessages` | Batch `StateDelta` & persistence fallback | ExecutionTrace for prior completed tools |
+| --- | --- | --- | --- | --- |
+| Batch deadline (`DeadlineExceeded`, sequential merged-result path, ≥1 completed tool) | Yes | Yes (fresh 1s context) | Bounded best-effort persistence if rewrite succeeds; skipped on rewrite error | Rewritten output on success; metadata-only on rewrite failure |
+| Explicit batch cancellation (`context.Canceled`) | Yes | No | No (no batch `StateDelta`, no emit/persist of merged result) | Identity and success/failure metadata only (arguments, output, raw error omitted) |
+| Callback child-context cancel/deadline (batch context still live) | Yes (ends invocation) | No | No | Identity and success/failure metadata only (arguments, output, raw error omitted) |
+| Callback-local I/O timeout while effective context stays live | No (ordinary tool error for that call) | Normal batch flow | Normal batch flow | Normal tool error trace |
+
+Additional contract notes:
+
+- **Internal error vs. public event stream**: internal handlers preserve the underlying
+  cancellation cause, but `FunctionCallResponseProcessor.ProcessResponse` does not
+  return a Go error to public callers. The public event stream may contain an error
+  event with the error text rather than a Go `context.Canceled` or
+  `context.DeadlineExceeded` sentinel, and delivery of that event is not guaranteed
+  after the context ends.
+- **Per-call tool result publication**: eligible when the per-call option is enabled,
+  there is more than one tool call, there is no deferred or external call, and no called
+  `LongRunner` returns `LongRunning() == true`. When eligible, both sequential and
+  parallel execution publish results individually with separate round handling;
+  otherwise the merged-result path runs.
+- **Graph scope**: these LLMFlow deadline-retention rules do not establish Graph
+  checkpoint or Resume guarantees.
+
+---
+
+## Common Patterns and Examples
+
+### 1. Request cancellation and drain the event channel
+
+Pass a cancellable context to `Runner.Run`, call `cancel()` when stopping, and **keep
+reading from `events` until the channel closes** (exiting the reader loop alone does not
+request cancellation and may block producers):
 
 ```go
 ctx, cancel := context.WithCancel(context.Background())
@@ -27,83 +216,25 @@ if err != nil {
     return err
 }
 
+// Request cancellation when the caller wants to stop.
 cancel()
 for range events {
     // Drain events until the public output channel closes.
 }
 ```
 
-For request-ID control, pass `agent.WithRequestID(requestID)` to `Run` and use
-`runner.ManagedRunner.Cancel(requestID)`. Its boolean result indicates whether a
-registered cancel function was found and invoked; it does not acknowledge tool
-completion or durable storage. An expired deadline also cancels its context,
-with `context.DeadlineExceeded` instead of `context.Canceled`.
-
-See [Runner](runner.md) for request-ID control and
+For request-ID control, pass `agent.WithRequestID(requestID)` to `Run` and call
+`runner.ManagedRunner.Cancel(requestID)`. Its boolean return indicates only whether a
+registered cancel function was found and invoked—not that tools have exited or results
+have been persisted. An expired deadline also cancels the context with
+`context.DeadlineExceeded`. See [Runner](runner.md) for request-ID control and
 [AG-UI cancellation](agui/cancel.md) for the server route.
 
-## Which context controls subsequent work?
+### 2. Propagate request metadata while preserving cancellation
 
-The effective context is the context currently passed to an operation. A
-non-nil `BeforeModelResult.Context` or `BeforeToolResult.Context` replaces the
-context for subsequent operations in that callback/execution path. A nil Context
-leaves it unchanged. Other callback results with a Context field follow their
-documented scope; replacing one does not rewrite contexts already held by callers,
-sibling operations, or the outer Runner.
-
-Dispatch uses the following context:
-
-| Boundary | Cancellation check |
-| --- | --- |
-| Before admitting work or running callbacks | Check the incoming context. |
-| After waiting for a concurrency slot | Check the current context; release acquired capacity if dispatch stops. |
-| After callbacks and permission checks, when proceeding to execution | Check the current effective context, including an explicit callback replacement. |
-| Before a tool/model call or a new attempt | Reject work if its effective context is already cancelled. |
-
-Do not save an earlier `dispatchCtx` solely to give it an additional cancellation
-veto after a callback has replaced the effective context. This preserves callback
-replacement semantics. It does not make cancellation checks atomic with external
-I/O, and it does not promise that callbacks run when admission has already failed.
-This rule applies to model and tool dispatch, including Graph paths.
-
-Under this contract, when a callback cancels its input and returns no replacement,
-the next call is rejected. A child derived from that input is also cancelled. An
-explicitly detached replacement may allow the affected downstream call to proceed.
-That is an application decision, not restoration of the original context.
-
-## Effects of replacing a context
-
-| Callback returns | Inherits input cancellation/deadline? | Retains input values? |
-| --- | --- | --- |
-| `ctx` or no replacement | Yes | Yes |
-| `context.WithValue(ctx, key, value)` | Yes | Yes, with the selected key added or overridden |
-| Child from `context.WithCancel(ctx)` | Yes; also has its own cancel function | Yes |
-| Child from `context.WithTimeout(ctx, duration)` | Yes; cannot extend an earlier parent deadline | Yes |
-| `context.Background()` or `context.TODO()` | No | No |
-| `context.WithoutCancel(ctx)` | No; the parent deadline is also removed | Yes |
-
-These are Go context semantics; see the [context package documentation](https://pkg.go.dev/context).
-
-Returning Background/TODO can discard request-scoped tracing, invocation, tool-call,
-and other framework values carried by the input. Some paths restore specific
-values, but there is no general guarantee that all discarded metadata is restored.
-WithoutCancel preserves value lookup, but removes cancellation and the deadline;
-its Done channel is nil until a new cancellable child is created.
-
-An explicitly detached context affects only work that receives it. The outer
-Runner can still observe its own cancellation and close output. Do not infer that
-it will keep waiting, collect the detached work's result, or persist that result.
-The application owns the detached work's timeout, cleanup, result handling, and
-any background goroutines. Retained context values do not by themselves establish
-a valid background execution lifecycle.
-
-## Recommended callback patterns
-
-### Preserve cancellation when adding request information
-
-Derive from the callback's input. Use an application-specific key type and keep
-values request-scoped. The following registrations assume the `context`, `model`,
-and `tool` packages are imported:
+Derive from the callback's input `ctx` using an application-defined key type for
+request-scoped values. If no context change is needed, return `nil, nil` to keep the
+incoming context:
 
 ```go
 type requestTagKey struct{}
@@ -125,15 +256,14 @@ toolCallbacks := tool.NewCallbacks().RegisterBeforeTool(
 )
 ```
 
-Pass these registrations through `llmagent.WithModelCallbacks(modelCallbacks)` and
-`llmagent.WithToolCallbacks(toolCallbacks)`. If no context changes are needed,
-return `nil, nil` to keep the incoming context.
+Attach these via `llmagent.WithModelCallbacks(modelCallbacks)` and
+`llmagent.WithToolCallbacks(toolCallbacks)`.
 
-### Bound callback-local work without shortening downstream lifetime
+### 3. Bound callback-local I/O without shortening downstream lifetime
 
-If only a callback's permission lookup or other I/O needs a shorter timeout, use
-a child context for that work and keep the incoming context for the actual call.
-Here `check` is an application function of type `func(context.Context) error`:
+When only a callback's permission check or external lookup needs a shorter timeout,
+create a child context scoped to that call and leave the incoming context unchanged for
+the actual tool call:
 
 ```go
 toolCallbacks.RegisterBeforeTool(
@@ -149,20 +279,17 @@ toolCallbacks.RegisterBeforeTool(
 )
 ```
 
-Do **not** return `checkCtx` as the result's Context while also deferring its
-cancel function in this callback: the defer runs when the callback returns, so
-the downstream tool/model would receive an already-cancelled context. A timeout
-that must span later execution needs an owner whose lifetime includes that
-execution. Prefer setting it around the run or inside the operation that owns
-the work. Do not rely on a paired After callback running on every error or
-short-circuit path.
+!!! warning "Do not return a child context whose cancel is deferred in the callback"
+    Never return `checkCtx` in `BeforeToolResult.Context` while also calling
+    `defer cancel()` in the same callback: the defer fires as soon as the callback
+    returns, handing downstream execution an already-cancelled context. A timeout that
+    must span later execution needs an owner whose lifetime covers that execution.
 
-### Keep cancellation for ordinary work; detach only bounded cleanup
+### 4. Keep cancellation on ordinary work; detach only bounded cleanup
 
-A lock unlock or another local release usually needs no context. Cleanup that
-performs I/O after cancellation may need a separate bounded context. Keep that
-context local to cleanup instead of returning it to the ordinary execution chain.
-Here `cleanup` is an application function of type `func(context.Context) error`:
+Local releases such as unlocking a mutex rarely need a context. Cleanup that must
+perform I/O after cancellation can use `context.WithoutCancel(ctx)` with a short timeout
+strictly inside cleanup, without returning that detached context to the normal chain:
 
 ```go
 toolCallbacks.RegisterAfterTool(
@@ -178,33 +305,18 @@ toolCallbacks.RegisterAfterTool(
 )
 ```
 
-AfterTool is not a general `finally` paired with BeforeTool. Cancellation handling
-preserves the distinction between rejecting a call and completing a call:
+!!! note "Resource cleanup ownership"
+    This pattern applies only when execution reaches `AfterTool`. Release callback-local
+    resources with `defer` inside the same callback, and normally acquire/release
+    per-call resources inside the tool or a wrapper that owns the call. Do not acquire a
+    resource in `BeforeTool` assuming `AfterTool` will always release it; if a resource
+    must span callbacks, its owner must handle every early-return path too. Choose how
+    to report or absorb cleanup errors according to application policy.
 
-| Situation | AfterTool behavior |
-| --- | --- |
-| Cancelled before admission, while queued, or after before callbacks/permission checks but before the first tool attempt | Return the cancellation error without entering after-tool callbacks. |
-| Before callback returns an error/custom result, or permission checking denies/fails | Preserve the existing early return; no paired AfterTool guarantee. |
-| A tool attempt started and then returned an error, including cancellation, or cancellation stopped later retries/stream consumption | Continue the existing after-tool callback chain with the result/error. |
+### 5. Let an entire run outlive parent cancellation
 
-Existing plugin overrides and callback errors can still short-circuit that chain.
-The error value alone cannot distinguish cancellation before invocation from a
-tool returning the same error after starting. AfterTool does not imply successful
-execution; inspect its result and error before performing success-dependent work.
-
-The example above applies only when AfterTool is reached. Release callback-local
-resources with a `defer` in that callback. Resources needed throughout a tool call
-should normally be acquired and released inside the tool or a wrapper that owns
-the call, using `defer` there. Do not acquire a resource in BeforeTool and assume
-AfterTool will always release it. If a resource must span callbacks, its owner
-must cover every early return as well. The example propagates a cleanup error
-through the callback API; choose the application's error-reporting policy
-explicitly.
-
-## Letting an entire run outlive parent cancellation
-
-When the entire run should continue after an HTTP request disconnects, use the
-existing Runner-level option rather than replacing a context inside one callback:
+When an entire run should continue after an HTTP connection drops, use the standard
+Runner options instead of replacing the context inside a single callback:
 
 ```go
 events, err := r.Run(
@@ -215,86 +327,46 @@ events, err := r.Run(
 )
 ```
 
-Runner detaches parent cancellation but reapplies the earlier of the original
-parent deadline and MaxRunDuration. Explicit ManagedRunner.Cancel still cancels
-the registered execution context. Keep an owner consuming the run's events.
-These controls reach downstream work that retains their context lineage; a later
-callback can explicitly detach that lineage again under the selected contract.
+Runner detaches from parent cancellation while applying the earlier of the original
+parent deadline and `MaxRunDuration`. Explicit `ManagedRunner.Cancel` still cancels the
+registered run context, and a consumer must continue draining `events`. These controls
+propagate along derived child contexts unless a downstream callback explicitly breaks
+that chain.
 
-## What cancellation does and does not establish
+---
 
-Distinguish these events: cancellation requested, public output closed, work
-actually finished, and results acknowledged by storage. None of the first three
-alone proves all the later events. The observation, persistence, and safe Resume
-features discussed in #2757 are separate draft changes, not implied guarantees
-of context cancellation.
+## Boundaries and Tool Author Guidelines
 
-For LLMFlow sequential tool batches using the merged-result path, when the
-batch context itself reaches `context.DeadlineExceeded` and that deadline
-rejects a later call before execution, already-completed results can use the
-existing bounded persistence fallback. A deadline only in a callback-provided child
-context does not qualify while the batch context is still live. This is a
-storage attempt, not successful delivery to the public event stream. Retained
-messages pass through `AfterToolMessages` before persistence. For this deadline
-finalization, the hook receives a context that preserves values and has a fresh
-one-second timeout; the append has its own bounded timeout. If message rewriting
-fails, the raw messages are not persisted, and completed tool trace records
-keep only identity and success/failure metadata, without arguments or output.
-Persistence can also fail.
+- **What cancellation does not guarantee**:
+  - Already-running non-cooperative code may continue executing.
+  - Cancelling a model stream closes local output but does not prove remote inference or
+    billing stopped immediately.
+  - Replacing a context does not authorize replaying a previous tool call whose outcome
+    is unknown.
+- **Guidelines for tool authors**:
+  - Check `ctx.Err()` on the effective context before performing side effects.
+  - Pass `ctx` to HTTP, RPC, database, and other I/O calls, and select on `ctx.Done()`
+    during long waits.
+  - Use idempotency keys or an outcome query before retrying external writes.
 
-For example, if A completes and the deadline blocks B, the retained batch
-contains A's result and a framework-generated tool message for B:
+!!! note "Optional live-provider validation (for contributors)"
+    Normal tests do not call paid providers. To opt in against an OpenAI-compatible
+    endpoint, set `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL_NAME`, then run:
 
-```json
-{"status":"not_executed","reason":"deadline_exceeded"}
-```
+    ```sh
+    TRPC_CANCEL_LIVE=1 go test ./runner -run '^TestCancellationLive_' -v -count=1 -timeout=5m
+    ```
 
-The same status is added for each remaining call that never starts. These
-messages pass through `AfterToolMessages` together with A's result, so the
-application's rewriting still applies. If persisted, the next model request
-can use A's result and see that B did not execute in this batch, with each tool
-call paired to a tool message. Native provider payloads are preserved.
-Generating a status does not invoke B, run its `AfterTool`, collect its state
-changes, or schedule a retry. A tool that already started and returned a
-cancellation error retains its ordinary error-result behavior instead of this
-status. This representation describes this batch, not the outcome of an
-earlier invocation of the same tool.
+    The probes use only a local counter as a tool side effect to verify that a cancelled
+    effective context blocks tool and `AfterTool` execution and that cancelling a model
+    stream closes output. They do not prove remote termination, rollback, or billing
+    behavior. Keep credentials out of test logs.
 
-Explicit cancellation does not enable that fallback: when a later call is
-rejected, the accumulated merged result is neither published nor persisted by
-this path. The internal handler preserves the cancellation error, but
-`ProcessResponse` does not return a Go error to the public caller. The public
-event stream may contain an error event with the error text, rather than a Go
-`context.Canceled` or `context.DeadlineExceeded` sentinel value. Delivery of that
-event is not guaranteed after the context ends.
+---
 
-Per-call publication requires the per-call result option to be enabled, more
-than one tool call, no deferred or external call, and no called `LongRunner`
-whose `LongRunning()` returns `true`. When eligible, both parallel and sequential
-execution publish results individually as they complete and use separate round
-handling. Otherwise the merged-result path runs. These LLMFlow persistence rules
-do not establish Graph checkpoint or Resume guarantees.
+## Related Documentation
 
-Tools should check the effective context before side effects, pass it to HTTP,
-database, and other I/O APIs, and observe Done in long waits. Already-running
-non-cooperative code may continue. External writes may require idempotency keys
-or an outcome query before retrying. A cancelled model stream does not prove
-remote inference or billing stopped. Replacing a context also does not authorize
-replaying a tool whose previous outcome is unknown.
-
-See [Callbacks](callbacks.md), [Runner](runner.md), and
-[Error handling](error-handling.md) for the surrounding APIs.
-
-## Optional live validation
-
-Normal tests do not call a paid provider. Set `OPENAI_BASE_URL`, `OPENAI_API_KEY`,
-and `MODEL_NAME` for an OpenAI-compatible endpoint, then explicitly opt in:
-
-```sh
-TRPC_CANCEL_LIVE=1 go test ./runner -run '^TestCancellationLive_' -v -count=1 -timeout=5m
-```
-
-The probes use only a local counter as a tool side effect. They check that a
-cancelled effective context prevents the tool and AfterTool from running, and
-that cancelling a streamed response closes output. They do not prove remote
-termination, rollback, or billing behavior. Keep credentials out of test logs.
+- [Callbacks](callbacks.md)
+- [Runner](runner.md)
+- [Error Handling](error-handling.md)
+- [AG-UI Cancellation Route](agui/cancel.md)
