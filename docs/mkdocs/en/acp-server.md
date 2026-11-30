@@ -99,9 +99,13 @@ Additional directories are not supported. The server uses the session ID for
 Runner session continuity and uses `cwd` for client file path validation and
 request-scoped run options.
 
-Closing a session stops its active prompt and releases resources owned by that
-session, including session-scoped MCP processes. Closing the ACP connection
-closes all remaining sessions.
+Closing a session asks its active prompt to stop and releases resources owned
+by that session, including session-scoped MCP processes. Those waits are
+bounded. If stopping the prompt or closing an MCP process blocks past the
+limit, `session/close` still returns successfully and the remaining cleanup
+continues in the background. A successful response does not mean the MCP
+process has exited. Closing the ACP connection applies the same bounded
+cleanup to every remaining session.
 
 ### Prompt Lifecycle
 
@@ -114,8 +118,10 @@ During the run, the adapter emits ACP updates for:
 - optional reasoning or thought content
 - tool-call start and progress updates
 - tool-call results
-- token usage
-- the final stop reason
+
+The final `session/prompt` response carries `StopReason` and `Usage`. The
+adapter accumulates usage while translating events and does not emit either
+value as a `session/update`.
 
 Each ACP session allows one active prompt. If a new prompt arrives while an
 earlier prompt is active, the server asks the earlier prompt to stop and waits
@@ -139,7 +145,9 @@ that do not depend on the ACP session.
 
 `WithRunOptionsFunc` runs for each prompt and receives the current `Session`.
 It is suitable for passing `Session.CWD` into a request-scoped coding agent,
-agent factory, or runtime state:
+agent factory, or runtime state. Prompt admission is serialized per session,
+not per server, so two sessions can call the same function concurrently.
+Synchronize any shared state, such as an agent cache keyed by `Session.CWD`.
 
 ```go
 server, err := acpserver.New(
@@ -202,6 +210,10 @@ For each supported server, the ACP server:
 - initializes the MCP client and discovers its tools
 - injects the tools into every prompt in that session
 - closes the MCP process when the session or ACP connection closes
+
+The close wait is bounded. `session/close`, and connection shutdown, can
+return successfully while a blocked MCP close continues in the background. A
+successful close does not mean the process has exited.
 
 Server names are normalized and must be unique within a session. Tool names
 are exposed through the normalized server prefix. For example, an MCP server

@@ -92,8 +92,10 @@ ACP 客户端在 `session/new` 中提供的 `cwd` 必须是绝对路径。当前
 目录。服务端使用 session ID 保持 Runner 会话连续性，并使用 `cwd` 校验客户端
 文件路径和生成请求级 Runner 选项。
 
-关闭会话会停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP
-进程。关闭 ACP 连接会关闭所有剩余会话。
+关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级
+MCP 进程。这些等待都有上限。如果停止 prompt 或关闭 MCP 进程超过上限，
+`session/close` 仍会成功返回，剩余清理在后台继续。成功响应不表示 MCP
+进程已经退出。关闭 ACP 连接时，剩余会话使用同样的有界清理。
 
 ### Prompt Lifecycle
 
@@ -106,8 +108,9 @@ link，不支持 image、audio 和 embedded resource。
 - 可选的 reasoning 或 thought 内容
 - tool call 启动和进度更新
 - tool call 结果
-- token usage
-- 最终 stop reason
+
+最终的 `session/prompt` 响应携带 `StopReason` 和 `Usage`。适配层在转换事件时
+累加用量，不会把这两项作为 `session/update` 发送。
 
 每个 ACP 会话同时只有一个活动 prompt。新 prompt 到达时，服务端会请求现有
 prompt 停止并等待其事件流结束。如果现有 prompt 未能在限定时间内停止，新
@@ -127,7 +130,9 @@ prompt 会收到内部错误，`data.reason` 为
 
 `WithRunOptionsFunc` 会在每次 prompt 时执行，并接收当前 `Session`。可以使用
 该能力将 `Session.CWD` 传给请求级 coding agent、agent factory 或 runtime
-state：
+state。prompt 准入按会话串行，而不是按整个服务端串行，因此两个会话可能同时
+调用同一个函数。回调如果持有共享状态，例如以 `Session.CWD` 为键的 Agent
+缓存，必须自行同步。
 
 ```go
 server, err := acpserver.New(
@@ -185,6 +190,9 @@ stdio MCP server。
 - 初始化 MCP 客户端并发现工具
 - 将工具注入该会话的每次 prompt
 - 在会话或 ACP 连接关闭时关闭 MCP 进程
+
+关闭等待有上限。MCP 关闭阻塞时，`session/close` 和连接关闭都可以先成功
+返回，清理在后台继续。成功关闭不表示进程已经退出。
 
 Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的
 server 前缀暴露。例如，名为 `demo` 的 MCP server 提供 `greet` 工具时，
