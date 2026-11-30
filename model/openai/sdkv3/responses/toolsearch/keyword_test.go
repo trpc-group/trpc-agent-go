@@ -84,6 +84,43 @@ func TestKeywordToolSearchPreservesEntriesAndVisibleIdentity(t *testing.T) {
 	require.Same(t, crm, candidates[1].Tool)
 }
 
+func TestKeywordToolSearchMatchesNamespaceWords(t *testing.T) {
+	handler := NewKeyword()
+	for _, namespace := range []string{"customer_records", "customerRecords", "customer-records"} {
+		candidate := responses.ToolSearchEntry{
+			Namespace: namespace,
+			Name:      "lookup",
+			Tool:      keywordTool("internal_lookup", "Fetch an entry."),
+		}
+		decoy := responses.ToolSearchEntry{
+			Namespace:            "billing",
+			NamespaceDescription: "Customer records.",
+			Name:                 "lookup",
+			Tool:                 keywordTool("internal_billing", "Fetch an entry."),
+		}
+		for _, query := range []string{"records", "customer records", namespace, "+" + namespace, "+records lookup"} {
+			t.Run(namespace+"/"+query, func(t *testing.T) {
+				got, err := handler(context.Background(), &responses.ToolSearchRequest{
+					Query: query, Candidates: []responses.ToolSearchEntry{decoy, candidate},
+				})
+				require.NoError(t, err)
+				require.Equal(t, []responses.ToolSearchEntry{candidate}, got)
+			})
+		}
+	}
+}
+
+func TestKeywordToolSearchRanksNamespaceMatchesBelowToolNameMatches(t *testing.T) {
+	candidates := []responses.ToolSearchEntry{
+		{Namespace: "records", Name: "lookup_history", Tool: keywordTool("internal_history", "")},
+		{Namespace: "customer_records", Name: "lookup", Tool: keywordTool("internal_lookup", "")},
+		{Name: "list_records", Tool: keywordTool("internal_list", "")},
+	}
+	got, err := NewKeyword()(context.Background(), &responses.ToolSearchRequest{Query: "records", Candidates: candidates})
+	require.NoError(t, err)
+	require.Equal(t, []responses.ToolSearchEntry{candidates[2], candidates[1], candidates[0]}, got)
+}
+
 func TestKeywordToolSearchRankAndNameFallback(t *testing.T) {
 	candidates := []responses.ToolSearchEntry{
 		{Name: "report_detail", Tool: keywordTool("internal_detail", "Load data.")},

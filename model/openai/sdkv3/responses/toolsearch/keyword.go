@@ -45,10 +45,12 @@ func WithKeywordMaxResults(limit int) KeywordOption {
 // the handler returns positive-scoring matches up to the result limit, which
 // defaults to 5.
 //
-// Matching is lexical, with common English filler words ignored. An empty
-// query, a nil request, or a query with no matches returns no tools. Candidates
-// without a tool declaration are skipped. Nil options are ignored. The handler
-// can be shared by concurrent runs and returns the context error if canceled.
+// Matching is lexical, with common English filler words ignored. Namespaces
+// match by full name or by words separated by underscores or camelCase
+// transitions. An empty query, a nil request, or a query with no matches returns
+// no tools. Candidates without a tool declaration are skipped. Nil options
+// are ignored. The handler can be shared by concurrent runs and returns the
+// context error if canceled.
 func NewKeyword(opts ...KeywordOption) responses.ToolSearchHandler {
 	o := keywordSearchOptions{maxResults: defaultKeywordMaxResults}
 	for _, opt := range opts {
@@ -121,8 +123,8 @@ func searchKeywordCandidates(
 			continue
 		}
 		candidate := candidates[item.index]
-		// Namespace names can match directly. Their descriptions only boost matches.
-		doc := lexical.NewDocument(item.name, item.description+" "+candidate.Namespace)
+		description := keywordSearchDescription(item.description, candidate.Namespace)
+		doc := lexical.NewDocument(item.name, description)
 		score := 1 // All exact matches start with the same positive score.
 		if !hasExact {
 			score = prepared.Score(&doc)
@@ -148,6 +150,35 @@ func searchKeywordCandidates(
 		return nil, err
 	}
 	return result, nil
+}
+
+// keywordSearchDescription keeps namespace matches at description weight and
+// preserves full-name queries alongside the same identifier boundaries as tool
+// names.
+func keywordSearchDescription(description, namespace string) string {
+	if namespace == "" {
+		return description
+	}
+	var words strings.Builder
+	start := 0
+	for i, ch := range namespace {
+		camelBoundary := i > 0 && ch >= 'A' && ch <= 'Z' &&
+			namespace[i-1] >= 'a' && namespace[i-1] <= 'z'
+		if ch != '_' && !camelBoundary {
+			continue
+		}
+		words.WriteString(namespace[start:i])
+		words.WriteByte(' ')
+		start = i
+		if ch == '_' {
+			start++
+		}
+	}
+	if words.Len() == 0 {
+		return description + " " + namespace
+	}
+	words.WriteString(namespace[start:])
+	return description + " " + namespace + " " + words.String()
 }
 
 func keywordNamespaceScore(candidate responses.ToolSearchEntry, terms []lexical.Term) int {

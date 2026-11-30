@@ -207,7 +207,8 @@ its name with an empty namespace. Direct
 ### Client-executed search
 
 The built-in keyword handler searches the current request's deferred candidates
-by model-facing name, namespace, and tool description. It shares lexical
+by model-facing name, namespace, and tool description. For example, `records`
+matches both `customer_records` and `customerRecords`. It shares lexical
 scoring with `plugin/toolsearch`. An exact name match limits the results to
 that name. Otherwise, the handler ranks positive-scoring matches and returns
 up to five by default. Set a lower limit to load fewer tool definitions per
