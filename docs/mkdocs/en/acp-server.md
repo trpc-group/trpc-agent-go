@@ -49,8 +49,13 @@ if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil &&
 caller still owns the input/output transport and the Runner, so close both when
 they are no longer needed.
 
-Standard output carries the ACP protocol. Do not write application logs or
-other text to standard output. Send diagnostics to standard error instead.
+When `Serve` writes the JSON-RPC stream to standard output, framework logs must
+not use that stream. `log.Default` and `log.ContextDefault` write to standard
+output unless replaced. `Initialize` can warn before its response when a client
+file tool is enabled and the client does not advertise the matching capability.
+That warning uses the framework logger and would be parsed as JSON-RPC. Assign
+both loggers to a logger that writes to standard error before calling `Serve`.
+Do not write application logs or other text to standard output either.
 
 For runnable examples, see:
 

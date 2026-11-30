@@ -46,8 +46,11 @@ if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil &&
 `Server.Serve` 会阻塞，直到对端断开连接或 `ctx` 被取消。输入输出 transport
 和 Runner 的生命周期仍由调用方管理，不再使用时需要分别关闭。
 
-标准输出承载 ACP 协议数据，不能向标准输出打印应用日志或其他文本。诊断日志
-应写入标准错误。
+当 `Serve` 把 JSON-RPC 流写到标准输出时，框架日志不能使用同一条流。
+`log.Default` 和 `log.ContextDefault` 默认写入标准输出。服务端启用了客户端
+文件工具、而客户端未声明对应能力时，`Initialize` 会在响应之前发出告警。这条
+告警走框架 logger，会被按 JSON-RPC 解析。调用 `Serve` 之前，把这两个 logger
+换成写入标准错误的 logger。应用日志和其他文本同样不能写入标准输出。
 
 完整可运行示例参见：
 

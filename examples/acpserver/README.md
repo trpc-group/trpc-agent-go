@@ -28,7 +28,9 @@ go -C /absolute/path/to/trpc-agent-go/examples/acpserver run .
 ```
 
 Do not print application logs to standard output because it carries the ACP
-protocol. Send diagnostics to standard error.
+protocol. Send diagnostics to standard error. This example replaces
+`log.Default` and `log.ContextDefault`, which write to standard output by
+default, with a logger that writes to standard error.
 
 The feature examples in `mcp/` and `clientfiles/` also use standard input and
 output for the ACP connection. Their README files show the recommended

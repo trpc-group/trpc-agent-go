@@ -231,6 +231,14 @@ func (r *connectionReadyReader) Read(buffer []byte) (int, error) {
 
 // Serve connects an ACP client and blocks until the peer disconnects or ctx is
 // canceled. Callers remain responsible for closing their transport.
+//
+// When output is the process standard output, framework logs must not use that
+// stream. log.Default and log.ContextDefault write to os.Stdout unless the
+// caller replaces them. Assign both to a logger that writes to os.Stderr
+// before calling Serve. Initialize may warn before its response when a client
+// file tool is enabled and the client does not advertise the matching
+// capability. That warning uses the framework logger and would otherwise share
+// the JSON-RPC stream.
 func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) error {
 	connection, err := s.connect(input, output)
 	if err != nil {
