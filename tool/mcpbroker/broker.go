@@ -150,8 +150,8 @@ type ClientOptionsProvider func(context.Context, *ClientOptionsRequest) (*Client
 
 // ClientOptionsRequest is the broker-side context passed to ClientOptionsProvider before creating
 // the underlying MCP client. Config is a defensive clone of the final ConnectionConfig for this
-// call (see cloneConnectionConfig); mutations to Config (including its Headers map and Args slice)
-// do not propagate back to the broker or the actual request.
+// call (see cloneConnectionConfig); mutations to Config (including its Headers and Env maps and
+// Args slice) do not propagate back to the broker or the actual request.
 type ClientOptionsRequest struct {
 	Selector   string
 	ServerName string

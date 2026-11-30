@@ -1352,6 +1352,7 @@ broker := mcpbroker.New(
             Transport:   "stdio",
             Command:     "go",
             Args:        []string{"run", "./stdio_server/main.go"},
+            Env:         map[string]string{"API_KEY": "your-api-key"},
             Timeout:     10 * time.Second,
             Description: "Project management, documentation, and calendar tools.",
         },
