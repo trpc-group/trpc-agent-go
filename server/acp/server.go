@@ -258,9 +258,12 @@ func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) e
 }
 
 type protocolAgent struct {
-	server             *Server
-	connection         clientConnection
-	sessions           map[string]*sessionState
+	server     *Server
+	connection clientConnection
+	sessions   map[string]*sessionState
+	// closingSessions tracks sessions removed for an explicit close until their
+	// prompt is stopped and their MCP resources are closed.
+	closingSessions    map[string]chan struct{}
 	clientFileMu       sync.RWMutex
 	clientFileRead     bool
 	clientFileWrite    bool
@@ -309,6 +312,7 @@ func newProtocolAgent(server *Server) *protocolAgent {
 	return &protocolAgent{
 		server:             server,
 		sessions:           make(map[string]*sessionState),
+		closingSessions:    make(map[string]chan struct{}),
 		promptDrainTimeout: defaultPromptDrainTimeout,
 		promptStopTimeout:  defaultPromptStopTimeout,
 		mcpSetupCtx:        setupCtx,
@@ -807,20 +811,41 @@ func (a *protocolAgent) CloseSession(
 ) (acpsdk.CloseSessionResponse, error) {
 	sessionID := string(request.SessionId)
 	log.DebugContext(ctx, "Received ACP session close request", "session_id", sessionID)
-	a.mu.Lock()
-	session, ok := a.sessions[sessionID]
-	if ok {
-		delete(a.sessions, sessionID)
-	}
-	a.mu.Unlock()
-	if !ok {
+	session, finish := a.takeSessionForClose(sessionID)
+	if session == nil {
 		log.DebugContext(ctx, "ACP session already closed", "session_id", sessionID)
 		return acpsdk.CloseSessionResponse{}, nil
 	}
+	defer finish()
 	a.closeSession(session)
 	a.server.releaseSessionID(sessionID)
 	log.DebugContext(ctx, "ACP session closed", "session_id", sessionID)
 	return acpsdk.CloseSessionResponse{}, nil
+}
+
+// takeSessionForClose removes a session and records that its cleanup is still
+// in progress. Shutdown waits for finish. finish is called after the prompt
+// stop and MCP close complete, and it is safe to call at most once.
+func (a *protocolAgent) takeSessionForClose(sessionID string) (*sessionState, func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	session, ok := a.sessions[sessionID]
+	if !ok {
+		return nil, nil
+	}
+	delete(a.sessions, sessionID)
+	done := make(chan struct{})
+	a.closingSessions[sessionID] = done
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			a.mu.Lock()
+			delete(a.closingSessions, sessionID)
+			a.mu.Unlock()
+			close(done)
+		})
+	}
+	return session, finish
 }
 
 func (a *protocolAgent) getSession(sessionID string) (*sessionState, error) {
@@ -1086,6 +1111,10 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 	for _, session := range a.sessions {
 		sessions = append(sessions, session)
 	}
+	closing := make([]<-chan struct{}, 0, len(a.closingSessions))
+	for _, done := range a.closingSessions {
+		closing = append(closing, done)
+	}
 	a.sessions = make(map[string]*sessionState)
 	a.mu.Unlock()
 	// Cancel MCP setup before waiting. In-flight initialization observes this
@@ -1096,6 +1125,8 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		"Shutting down ACP connection",
 		"session_count",
 		len(sessions),
+		"closing_session_count",
+		len(closing),
 		"timeout",
 		timeout,
 	)
@@ -1111,6 +1142,13 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		defer waitGroup.Done()
 		a.mcpSetupWG.Wait()
 	}()
+	for _, done := range closing {
+		waitGroup.Add(1)
+		go func(done <-chan struct{}) {
+			defer waitGroup.Done()
+			<-done
+		}(done)
+	}
 	for index, session := range sessions {
 		waitGroup.Add(1)
 		go func(session *sessionState, promptDone <-chan struct{}, deadline time.Time) {

@@ -166,6 +166,68 @@ func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
 	assert.Empty(t, server.activeSessionIDs)
 }
 
+func TestShutdownWaitsForExplicitSessionClose(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	closeStarted := make(chan string, 2)
+	releaseClose := make(chan struct{})
+	releaseClosing := closeOnCleanup(t, releaseClose)
+	const sessionID = "explicit-close"
+	protocolAgent.sessions[sessionID] = &sessionState{
+		id: sessionID,
+		toolSets: []tool.ToolSet{&blockingToolSet{
+			name:         sessionID,
+			closeStarted: closeStarted,
+			releaseClose: releaseClose,
+		}},
+	}
+
+	closeResult := make(chan error, 1)
+	go func() {
+		_, closeErr := protocolAgent.CloseSession(
+			context.Background(),
+			acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)},
+		)
+		closeResult <- closeErr
+	}()
+
+	select {
+	case name := <-closeStarted:
+		assert.Equal(t, sessionID, name)
+	case <-time.After(time.Second):
+		t.Fatal("explicit session close did not start")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		protocolAgent.shutdownWithTimeout(time.Second)
+	}()
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdown returned while explicit session close was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseClosing()
+	select {
+	case closeErr := <-closeResult:
+		require.NoError(t, closeErr)
+	case <-time.After(time.Second):
+		t.Fatal("explicit session close did not finish")
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after explicit session close")
+	}
+	select {
+	case <-closeStarted:
+		t.Fatal("shutdown closed a session that was already closing")
+	default:
+	}
+}
+
 func TestShutdownCancelsAndWaitsForInFlightMCPSetup(t *testing.T) {
 	server, err := New(&testRunner{})
 	require.NoError(t, err)
