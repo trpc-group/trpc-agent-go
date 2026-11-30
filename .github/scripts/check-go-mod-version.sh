@@ -112,6 +112,11 @@ is_pseudo_version() {
   grep -Eq "${pseudo_regex}" <<< "$1"
 }
 
+pseudo_version_revision() {
+  local version="${1%%+*}"
+  printf '%s\n' "${version##*-}"
+}
+
 validate_pseudo_version_patterns() {
   local version
   for version in \
@@ -121,6 +126,10 @@ validate_pseudo_version_patterns() {
     "v1.13.0-beta.2.0.20261130074642-c84cfa8dc92d+incompatible"; do
     if ! is_pseudo_version "${version}"; then
       echo "::error::Pseudo-version pattern rejected valid version '${version}'."
+      return 1
+    fi
+    if [[ "$(pseudo_version_revision "${version}")" != "c84cfa8dc92d" ]]; then
+      echo "::error::Pseudo-version revision extraction failed for '${version}'."
       return 1
     fi
   done
@@ -278,7 +287,7 @@ for go_mod in "${go_mod_files[@]}"; do
     version_ok=false
 
     if echo "${dep_ver}" | grep -Eq "${pseudo_regex}"; then
-      commit="${dep_ver##*-}"
+      commit="$(pseudo_version_revision "${dep_ver}")"
       if git cat-file -e "${commit}^{commit}" >/dev/null 2>&1; then
         version_ok=true
       else
