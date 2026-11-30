@@ -380,33 +380,39 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 	// Option two: emit error event, maybe the LLM can correct this error and also need to wait for notice completion.
 	// maybe the Option two is better.
 	// Allow users to intervene in error handling through callbacks.
+	finalizeInvocationAfterFunctionCalls(
+		invocation,
+		functioncallResponseEvent,
+		deferred,
+		err,
+	)
+}
+
+func shouldEndInvocationOnToolError(err error) bool {
 	if _, ok := agent.AsStopError(err); ok {
-		invocation.EndInvocation = true
-		return
+		return true
 	}
 	var rejected *toolAdmissionError
-	if errors.As(err, &rejected) {
+	return errors.As(err, &rejected)
+}
+
+func finalizeInvocationAfterFunctionCalls(
+	invocation *agent.Invocation,
+	ev *event.Event,
+	deferred bool,
+	err error,
+) {
+	if shouldEndInvocationOnToolError(err) || deferred {
 		invocation.EndInvocation = true
 		return
 	}
-
-	if deferred {
-		invocation.EndInvocation = true
-	}
-
-	if err != nil || functioncallResponseEvent == nil {
+	if err != nil || ev == nil || invocation.EndInvocation {
 		return
 	}
-
-	if invocation.EndInvocation {
-		return
-	}
-
 	// If the tool indicates skipping outer summarization, mark the invocation to end
 	// after this tool response so the flow does not perform an extra LLM call.
-	if functioncallResponseEvent.Actions != nil && functioncallResponseEvent.Actions.SkipSummarization {
+	if ev.Actions != nil && ev.Actions.SkipSummarization {
 		invocation.EndInvocation = true
-		return
 	}
 }
 

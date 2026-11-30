@@ -6077,6 +6077,101 @@ func agentToolCallKey(index int, toolCall model.ToolCall) string {
 	return fmt.Sprintf("%d:%s:%s", index, toolCall.Function.Name, toolCall.ID)
 }
 
+// admitGraphToolCall resolves the tool, acquires optional concurrency capacity,
+// and rejects already-canceled contexts before tool execution starts.
+func admitGraphToolCall(
+	ctx context.Context,
+	config singleToolCallConfig,
+	originalInvocation *agent.Invocation,
+	traceStepID string,
+) (tool.Tool, func(), error) {
+	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
+	t := config.Tools[name]
+	if t == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recordGraphToolAdmissionCancellation(
+				ctx, config, originalInvocation, traceStepID, err,
+			)
+		}
+		err := fmt.Errorf("tool %s not found", name)
+		config.Span.SetAttributes(attribute.String("trpc.go.agent.error", err.Error()))
+		recordGraphToolExecutionTrace(
+			ctx,
+			originalInvocation,
+			traceStepID,
+			config.TraceRecorder,
+			config.ToolCallIndex,
+			name,
+			id,
+			config.ToolCall.Function.Arguments,
+			nil,
+			nil,
+			err,
+		)
+		return nil, nil, err
+	}
+	release := func() {}
+	if config.Concurrency != nil {
+		var err error
+		release, err = config.Concurrency.Acquire(ctx, name)
+		if err != nil {
+			traceErr := fmt.Errorf(
+				"wait for tool %s concurrency: %w",
+				name,
+				err,
+			)
+			recordGraphToolExecutionTrace(
+				ctx,
+				originalInvocation,
+				traceStepID,
+				config.TraceRecorder,
+				config.ToolCallIndex,
+				name,
+				id,
+				config.ToolCall.Function.Arguments,
+				nil,
+				nil,
+				traceErr,
+			)
+			return nil, nil, traceErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, recordGraphToolAdmissionCancellation(
+			ctx, config, originalInvocation, traceStepID, err,
+		)
+	}
+	return t, release, nil
+}
+
+func recordGraphToolAdmissionCancellation(
+	ctx context.Context,
+	config singleToolCallConfig,
+	originalInvocation *agent.Invocation,
+	traceStepID string,
+	err error,
+) error {
+	if config.Span != nil {
+		config.Span.RecordError(err)
+		config.Span.SetStatus(codes.Error, err.Error())
+	}
+	recordGraphToolExecutionTrace(
+		ctx,
+		originalInvocation,
+		traceStepID,
+		config.TraceRecorder,
+		config.ToolCallIndex,
+		config.ToolCall.Function.Name,
+		config.ToolCall.ID,
+		config.ToolCall.Function.Arguments,
+		nil,
+		nil,
+		err,
+	)
+	return err
+}
+
 // singleToolCallConfig contains configuration for executing a single tool call.
 type singleToolCallConfig struct {
 	ToolCall           model.ToolCall
@@ -6098,76 +6193,11 @@ type singleToolCallConfig struct {
 func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (model.Message, error) {
 	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
 	originalInvocation, traceStepID := graphToolTraceContext(ctx, config.State)
-	recordAdmissionCancellation := func(err error) (model.Message, error) {
-		if config.Span != nil {
-			config.Span.RecordError(err)
-			config.Span.SetStatus(codes.Error, err.Error())
-		}
-		recordGraphToolExecutionTrace(
-			ctx,
-			originalInvocation,
-			traceStepID,
-			config.TraceRecorder,
-			config.ToolCallIndex,
-			name,
-			id,
-			config.ToolCall.Function.Arguments,
-			nil,
-			nil,
-			err,
-		)
+	t, release, err := admitGraphToolCall(ctx, config, originalInvocation, traceStepID)
+	if err != nil {
 		return model.Message{}, err
 	}
-	t := config.Tools[name]
-	if t == nil {
-		if err := ctx.Err(); err != nil {
-			return recordAdmissionCancellation(err)
-		}
-		err := fmt.Errorf("tool %s not found", name)
-		config.Span.SetAttributes(attribute.String("trpc.go.agent.error", err.Error()))
-		recordGraphToolExecutionTrace(
-			ctx,
-			originalInvocation,
-			traceStepID,
-			config.TraceRecorder,
-			config.ToolCallIndex,
-			name,
-			id,
-			config.ToolCall.Function.Arguments,
-			nil,
-			nil,
-			err,
-		)
-		return model.Message{}, err
-	}
-	if config.Concurrency != nil {
-		release, err := config.Concurrency.Acquire(ctx, name)
-		if err != nil {
-			traceErr := fmt.Errorf(
-				"wait for tool %s concurrency: %w",
-				name,
-				err,
-			)
-			recordGraphToolExecutionTrace(
-				ctx,
-				originalInvocation,
-				traceStepID,
-				config.TraceRecorder,
-				config.ToolCallIndex,
-				name,
-				id,
-				config.ToolCall.Function.Arguments,
-				nil,
-				nil,
-				traceErr,
-			)
-			return model.Message{}, traceErr
-		}
-		defer release()
-	}
-	if err := ctx.Err(); err != nil {
-		return recordAdmissionCancellation(err)
-	}
+	defer release()
 
 	startTime := time.Now()
 
