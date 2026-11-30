@@ -1192,7 +1192,7 @@ mcpToolSet := mcp.NewMCPToolSet(
 )
 ```
 
-`Env` is applied only to the stdio child process and is not added to `Args`.
+The stdio child process inherits the current process environment. Entries in `Env` are merged on top and override inherited variables with the same name, so setting `Env` does not clear inherited variables such as `PATH`. `Env` is not added to `Args`.
 
 #### 2. SSE Transport
 

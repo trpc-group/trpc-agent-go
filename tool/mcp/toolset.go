@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -77,6 +78,10 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+
+	// Env is read when the stdio client is created lazily and on reconnect.
+	// Keep it isolated from concurrent mutations by the caller.
+	cfg.connectionConfig.Env = maps.Clone(cfg.connectionConfig.Env)
 
 	// Set default client info if not provided
 	if cfg.connectionConfig.ClientInfo.Name == "" {

@@ -28,6 +28,7 @@ func TestSTDIOConnectionConfigEnv(t *testing.T) {
 
 	envName := fmt.Sprintf("TRPC_AGENT_MCP_TEST_ENV_%d", time.Now().UnixNano())
 	envValue := "forwarded-to-child"
+	t.Setenv(envName, "inherited-parent-value")
 	toolSet := mcp.NewMCPToolSet(mcp.ConnectionConfig{
 		Transport: "stdio",
 		Command:   "go",

@@ -70,16 +70,44 @@ func TestConnectionConfigEnvJSON(t *testing.T) {
 		t.Fatalf("got env %#v, want TOKEN=secret", env)
 	}
 
-	data, err = json.Marshal(ConnectionConfig{})
-	if err != nil {
-		t.Fatalf("marshal empty connection config: %v", err)
+	var roundTripped ConnectionConfig
+	if err := json.Unmarshal(data, &roundTripped); err != nil {
+		t.Fatalf("unmarshal connection config: %v", err)
 	}
-	var emptyDecoded map[string]any
-	if err := json.Unmarshal(data, &emptyDecoded); err != nil {
-		t.Fatalf("unmarshal empty connection config: %v", err)
+	if roundTripped.Env["TOKEN"] != "secret" {
+		t.Fatalf("got round-tripped env %#v, want TOKEN=secret", roundTripped.Env)
 	}
-	if _, ok := emptyDecoded["env"]; ok {
-		t.Fatalf("expected empty env to be omitted, got %s", data)
+
+	for name, cfg := range map[string]ConnectionConfig{
+		"nil":   {},
+		"empty": {Env: map[string]string{}},
+	} {
+		data, err = json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal %s connection config: %v", name, err)
+		}
+		var omitted map[string]any
+		if err := json.Unmarshal(data, &omitted); err != nil {
+			t.Fatalf("unmarshal %s connection config: %v", name, err)
+		}
+		if _, ok := omitted["env"]; ok {
+			t.Fatalf("expected %s env to be omitted, got %s", name, data)
+		}
+	}
+}
+
+func TestNewMCPToolSet_ClonesEnv(t *testing.T) {
+	sourceEnv := map[string]string{"TOKEN": "configured"}
+	toolSet := NewMCPToolSet(ConnectionConfig{Env: sourceEnv})
+	defer toolSet.Close()
+
+	sourceEnv["TOKEN"] = "mutated-source"
+	if got := toolSet.config.connectionConfig.Env["TOKEN"]; got != "configured" {
+		t.Fatalf("got toolset env %q, want configured", got)
+	}
+	toolSet.config.connectionConfig.Env["TOKEN"] = "mutated-toolset"
+	if got := sourceEnv["TOKEN"]; got != "mutated-source" {
+		t.Fatalf("got source env %q, want mutated-source", got)
 	}
 }
 

@@ -1124,7 +1124,7 @@ if err := mcpToolSet.Init(ctx); err != nil {
 }
 ```
 
-`Env` 只用于 stdio 子进程环境变量，不会写入 `Args`。
+stdio 子进程会继承当前进程环境变量，`Env` 会在此基础上叠加并覆盖同名变量，因此设置 `Env` 不会清空 `PATH` 等继承变量。`Env` 不会写入 `Args`。
 
 #### 2. SSE 传输
 
