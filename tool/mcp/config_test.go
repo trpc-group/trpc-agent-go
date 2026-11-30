@@ -10,6 +10,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -47,6 +48,38 @@ func TestValidateTransport(t *testing.T) {
 				t.Fatalf("got transport %s want %s", got, tt.wantTransport)
 			}
 		})
+	}
+}
+
+func TestConnectionConfigEnvJSON(t *testing.T) {
+	data, err := json.Marshal(ConnectionConfig{
+		Env: map[string]string{"TOKEN": "secret"},
+	})
+	if err != nil {
+		t.Fatalf("marshal connection config: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal connection config: %v", err)
+	}
+	env, ok := decoded["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected env object, got %#v", decoded["env"])
+	}
+	if env["TOKEN"] != "secret" {
+		t.Fatalf("got env %#v, want TOKEN=secret", env)
+	}
+
+	data, err = json.Marshal(ConnectionConfig{})
+	if err != nil {
+		t.Fatalf("marshal empty connection config: %v", err)
+	}
+	var emptyDecoded map[string]any
+	if err := json.Unmarshal(data, &emptyDecoded); err != nil {
+		t.Fatalf("unmarshal empty connection config: %v", err)
+	}
+	if _, ok := emptyDecoded["env"]; ok {
+		t.Fatalf("expected empty env to be omitted, got %s", data)
 	}
 }
 
