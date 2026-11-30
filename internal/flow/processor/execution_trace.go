@@ -39,7 +39,9 @@ func recordExecutionTraceToolResults(
 
 // recordExecutionTraceToolResultsWithoutOutput preserves execution metadata
 // when no approved message rewrite is available. Neither arguments nor tool
-// output (including error text) are copied into the trace on this path.
+// output (including raw execution error text) are copied into the trace on this
+// path; unstarted admission rejections keep their fixed framework not-executed
+// marker so trace consumers can distinguish them from executed tool failures.
 func recordExecutionTraceToolResultsWithoutOutput(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -48,13 +50,18 @@ func recordExecutionTraceToolResultsWithoutOutput(
 	if invocation == nil || !invocation.RunOptions.ExecutionTraceEnabled {
 		return
 	}
-	tools := executionTraceToolsFromResults(results, nil)
-	for i := range tools {
-		tools[i].Arguments = nil
-		tools[i].Result = nil
-		if tools[i].Error != "" {
-			tools[i].Error = "tool failed (output omitted)"
+	tools := make([]atrace.Tool, 0, len(results))
+	for _, result := range results {
+		recordedTool, ok := executionTraceToolFromResult(result, nil)
+		if !ok {
+			continue
 		}
+		recordedTool.Arguments = nil
+		recordedTool.Result = nil
+		if recordedTool.Error != "" && !result.unstarted {
+			recordedTool.Error = "tool failed (output omitted)"
+		}
+		tools = append(tools, recordedTool)
 	}
 	recordExecutionTraceTools(ctx, invocation, tools)
 }
@@ -107,9 +114,6 @@ func executionTraceToolFromResult(
 	result toolResult,
 	finalMessages map[string]executionTraceToolMessage,
 ) (atrace.Tool, bool) {
-	if result.unstarted {
-		return atrace.Tool{}, false
-	}
 	original, ok := executionTraceFirstToolMessage(result.event)
 	if !ok {
 		return atrace.Tool{}, false
@@ -123,6 +127,13 @@ func executionTraceToolFromResult(
 	}
 	if message.name == "" {
 		message.name = result.toolName
+	}
+	if result.unstarted {
+		return atrace.Tool{
+			ID:    message.id,
+			Name:  message.name,
+			Error: result.traceError,
+		}, true
 	}
 	recordedTool := tracecapture.NewToolRecord(tracecapture.ToolRecordInput{
 		ID:            message.id,

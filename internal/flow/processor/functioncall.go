@@ -60,9 +60,15 @@ const (
 	ErrorMarshalResult = "Error: failed to marshal result"
 	// ErrorFormatResult is the error message for failed to format result.
 	ErrorFormatResult = "Error: failed to format tool result"
+	// ErrorToolCallNotExecuted is the error message prefix for tool calls
+	// rejected before starting execution.
+	ErrorToolCallNotExecuted = "Error: tool call not executed"
 	// ErrorToolCallNotExecutedDeadlineExceeded is the synthesized tool error
 	// message for sequential calls rejected before starting due to a batch deadline.
-	ErrorToolCallNotExecutedDeadlineExceeded = "tool call not executed: context deadline exceeded"
+	ErrorToolCallNotExecutedDeadlineExceeded = ErrorToolCallNotExecuted + ": context deadline exceeded"
+	// ErrorToolCallNotExecutedCanceled is the trace error message for calls
+	// rejected before starting due to context cancellation.
+	ErrorToolCallNotExecutedCanceled = ErrorToolCallNotExecuted + ": context canceled"
 )
 
 const (
@@ -140,9 +146,10 @@ type toolResult struct {
 	toolArgs   []byte
 	toolName   string
 	traceError string
-	// unstarted marks synthesized results paired with calls rejected before
-	// execution started, so hooks and execution traces do not treat them as
-	// executed or failed tool runs.
+	// unstarted marks calls rejected before execution started (including
+	// synthesized deadline placeholders), so post-tool-result hooks skip them
+	// and execution traces preserve their fixed not-executed marker without
+	// copying arguments/output or rewriting them to a generic execution failure.
 	unstarted bool
 }
 
@@ -192,9 +199,30 @@ func admissionErrorForContext(ctx context.Context, err error) error {
 	return admissionError(err)
 }
 
-func isDeadlineAdmissionCancellation(ctx context.Context, err error) bool {
+func isToolAdmissionError(err error) bool {
 	var rejected *toolAdmissionError
-	return errors.As(err, &rejected) &&
+	return errors.As(err, &rejected)
+}
+
+func toolTraceError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if !isToolAdmissionError(err) {
+		return err.Error()
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorToolCallNotExecutedDeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return ErrorToolCallNotExecutedCanceled
+	default:
+		return ErrorToolCallNotExecuted + ": " + err.Error()
+	}
+}
+
+func isDeadlineAdmissionCancellation(ctx context.Context, err error) bool {
+	return isToolAdmissionError(err) &&
 		errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 		errors.Is(err, context.DeadlineExceeded)
 }
@@ -984,7 +1012,8 @@ func hasCompletedToolEvent(results []toolResult) bool {
 // tools, callbacks, state-delta providers, or post-tool-result hooks, so the
 // batch can flow through the normal merge, AfterToolMessages, and
 // deadline-persistence path. Synthesized entries are marked unstarted so
-// execution traces do not record them as failed tool executions.
+// execution traces record them with ErrorToolCallNotExecutedDeadlineExceeded
+// and no arguments/output, matching all other admission-rejected calls.
 func (p *FunctionCallResponseProcessor) appendUnstartedDeadlineToolResults(
 	toolResults []toolResult,
 	invocation *agent.Invocation,
@@ -1705,10 +1734,10 @@ func (p *FunctionCallResponseProcessor) executeSingleToolCallSequentialResult(
 	ctx = execution.ctx
 	choices := execution.choices
 	modifiedArgs := execution.modifiedArgs
-	traceError := ""
+	traceError := toolTraceError(err)
+	unstarted := isToolAdmissionError(err)
 	var returnErr error
 	if err != nil {
-		traceError = err.Error()
 		choice := p.createErrorChoice(index, toolCall.ID, err.Error())
 		choices = []model.Choice{*choice}
 		if !execution.shouldIgnoreError {
@@ -1796,6 +1825,7 @@ func (p *FunctionCallResponseProcessor) executeSingleToolCallSequentialResult(
 		toolArgs:   modifiedArgs,
 		toolName:   toolCall.Function.Name,
 		traceError: traceError,
+		unstarted:  unstarted,
 	}, returnErr
 }
 
@@ -2132,7 +2162,8 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 			stateDelta: stateDelta,
 			toolArgs:   modifiedArgs,
 			toolName:   tc.Function.Name,
-			traceError: err.Error(),
+			traceError: toolTraceError(err),
+			unstarted:  isToolAdmissionError(err),
 		})
 		// Return the critical error so the errgroup cancels siblings.
 		// Ignorable errors return nil here and travel only via toolResult.err.

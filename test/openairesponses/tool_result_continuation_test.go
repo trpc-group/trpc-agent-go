@@ -263,7 +263,7 @@ func TestToolResultNativeDeadlineRetainsCompletedAndUnstartedCallsAfterSQLiteReo
 		}
 		return nil, nil
 	})
-	const notExecuted = "tool call not executed: context deadline exceeded"
+	const notExecuted = "Error: tool call not executed: context deadline exceeded"
 	p := &toolResultNativePlugin{
 		name: "deadline-retention-fixture",
 		afterToolMessages: func(ctx context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {

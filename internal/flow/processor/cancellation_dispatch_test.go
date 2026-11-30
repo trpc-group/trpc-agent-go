@@ -139,9 +139,16 @@ func TestCancellationDispatch_PersistsCompletedSequentialResult(t *testing.T) {
 			executionTrace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
 			require.NotNil(t, executionTrace)
 			require.Len(t, executionTrace.Steps, 1)
-			require.Len(t, executionTrace.Steps[0].Tools, 1)
+			require.Len(t, executionTrace.Steps[0].Tools, 3)
 			require.Equal(t, "call-first", executionTrace.Steps[0].Tools[0].ID)
 			require.Equal(t, "committed", executionTrace.Steps[0].Tools[0].Result)
+			for i, id := range []string{"call-second", "call-third"} {
+				unstarted := executionTrace.Steps[0].Tools[i+1]
+				require.Equal(t, id, unstarted.ID)
+				require.Nil(t, unstarted.Arguments)
+				require.Nil(t, unstarted.Result)
+				require.Equal(t, ErrorToolCallNotExecutedDeadlineExceeded, unstarted.Error)
+			}
 		})
 	}
 }
@@ -205,7 +212,13 @@ func TestCancellationDispatch_ChildContextPreservesCompletedTrace(t *testing.T) 
 			require.Empty(t, trace.Steps[0].Tools[0].Error)
 			require.Nil(t, trace.Steps[0].Tools[0].Result)
 			require.Equal(t, "call-second", trace.Steps[0].Tools[1].ID)
-			require.Contains(t, trace.Steps[0].Tools[1].Error, cause.Error())
+			require.Nil(t, trace.Steps[0].Tools[1].Arguments)
+			require.Nil(t, trace.Steps[0].Tools[1].Result)
+			if cause == context.Canceled {
+				require.Equal(t, ErrorToolCallNotExecutedCanceled, trace.Steps[0].Tools[1].Error)
+			} else {
+				require.Equal(t, ErrorToolCallNotExecutedDeadlineExceeded, trace.Steps[0].Tools[1].Error)
+			}
 		})
 	}
 }
