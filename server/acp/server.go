@@ -843,6 +843,10 @@ func (a *protocolAgent) waitForPreviousPrompt(
 	previous *promptExecution,
 	next *promptExecution,
 ) error {
+	// Start the deadline before cancellation. ManagedRunner.Cancel runs in the
+	// background and must not delay this timer.
+	timer := time.NewTimer(a.promptStopTimeout)
+	defer timer.Stop()
 	a.stopPrompt(previous)
 	log.DebugContext(
 		context.Background(),
@@ -854,8 +858,6 @@ func (a *protocolAgent) waitForPreviousPrompt(
 		"request_id",
 		next.requestID,
 	)
-	timer := time.NewTimer(a.promptStopTimeout)
-	defer timer.Stop()
 	select {
 	case <-previous.done:
 		if previous.stopErr != nil {
@@ -952,9 +954,21 @@ func (a *protocolAgent) stopPrompt(
 	if prompt.cancel != nil {
 		prompt.cancel()
 	}
-	if a.server.managedRunner != nil {
-		a.server.managedRunner.Cancel(prompt.requestID)
+	a.cancelManagedRun(prompt)
+}
+
+// cancelManagedRun requests ManagedRunner.Cancel without waiting for it.
+// Cancel has no deadline. A custom runner can block until its run ends, which
+// would otherwise prevent prompt replacement and session shutdown from
+// starting their timers. The background call keeps those existing deadlines
+// in force. Each stop still requests cancellation; only the wait is skipped.
+func (a *protocolAgent) cancelManagedRun(prompt *promptExecution) {
+	managed := a.server.managedRunner
+	if managed == nil {
+		return
 	}
+	requestID := prompt.requestID
+	go managed.Cancel(requestID)
 }
 
 func (a *protocolAgent) closeSession(session *sessionState) {
@@ -965,8 +979,9 @@ func (a *protocolAgent) closeSessionWithTimeout(
 	session *sessionState,
 	timeout time.Duration,
 ) {
+	deadline := time.Now().Add(timeout)
 	promptDone := a.stopSession(session)
-	waitForPromptAndCloseResources(session, promptDone, timeout)
+	waitForPromptAndCloseResources(session, promptDone, deadline, timeout)
 }
 
 func (a *protocolAgent) stopSession(session *sessionState) <-chan struct{} {
@@ -984,10 +999,11 @@ func (a *protocolAgent) stopSession(session *sessionState) <-chan struct{} {
 func waitForPromptAndCloseResources(
 	session *sessionState,
 	promptDone <-chan struct{},
+	deadline time.Time,
 	timeout time.Duration,
 ) {
 	if promptDone != nil {
-		timer := time.NewTimer(timeout)
+		timer := time.NewTimer(time.Until(deadline))
 		select {
 		case <-promptDone:
 			timer.Stop()
@@ -1035,21 +1051,24 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		timeout,
 	)
 	promptDone := make([]<-chan struct{}, len(sessions))
+	deadlines := make([]time.Time, len(sessions))
 	for index, session := range sessions {
+		deadlines[index] = time.Now().Add(timeout)
 		promptDone[index] = a.stopSession(session)
 	}
 	var waitGroup sync.WaitGroup
 	for index, session := range sessions {
 		waitGroup.Add(1)
-		go func(session *sessionState, promptDone <-chan struct{}) {
+		go func(session *sessionState, promptDone <-chan struct{}, deadline time.Time) {
 			defer waitGroup.Done()
 			defer a.server.releaseSessionID(session.id)
 			waitForPromptAndCloseResources(
 				session,
 				promptDone,
+				deadline,
 				timeout,
 			)
-		}(session, promptDone[index])
+		}(session, promptDone[index], deadlines[index])
 	}
 	waitGroup.Wait()
 	log.DebugContext(context.Background(), "ACP connection shutdown completed")

@@ -11,6 +11,7 @@ package acp
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -162,6 +164,212 @@ func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
 	server.sessionMu.Lock()
 	defer server.sessionMu.Unlock()
 	assert.Empty(t, server.activeSessionIDs)
+}
+
+func TestWaitForPreviousPromptBoundsBlockingManagedCancel(t *testing.T) {
+	releaseCancel := make(chan struct{})
+	closeOnCleanup(t, releaseCancel)
+	cancelStarted := make(chan struct{})
+	managed := &blockingCancelRunner{
+		started: cancelStarted,
+		release: releaseCancel,
+	}
+	server, err := New(managed)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	protocolAgent.promptStopTimeout = 20 * time.Millisecond
+	promptCanceled := make(chan struct{})
+	previous := &promptExecution{
+		requestID: "previous-request",
+		done:      make(chan struct{}),
+		cancel: func() {
+			close(promptCanceled)
+		},
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- protocolAgent.waitForPreviousPrompt(
+			context.Background(),
+			&sessionState{id: "session-blocking-cancel"},
+			previous,
+			&promptExecution{requestID: "next-request"},
+		)
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-result:
+	case <-time.After(time.Second):
+		t.Fatal("prompt replacement blocked on ManagedRunner.Cancel")
+	}
+	var requestError *acpsdk.RequestError
+	require.ErrorAs(t, waitErr, &requestError)
+	assert.Equal(t, -32603, requestError.Code)
+	assert.Equal(t, map[string]any{
+		"reason":    "previous_prompt_still_stopping",
+		"sessionId": "session-blocking-cancel",
+	}, requestError.Data)
+	select {
+	case <-promptCanceled:
+	default:
+		t.Fatal("prompt context was not canceled")
+	}
+	select {
+	case <-cancelStarted:
+	case <-time.After(time.Second):
+		t.Fatal("managed cancel did not start")
+	}
+	assert.Equal(t, []string{"previous-request"}, managed.requestIDs())
+}
+
+func TestWaitForPreviousPromptFinishesWhenManagedCancelReturns(t *testing.T) {
+	releaseCancel := make(chan struct{})
+	close(releaseCancel)
+	cancelStarted := make(chan struct{})
+	managed := &blockingCancelRunner{
+		started: cancelStarted,
+		release: releaseCancel,
+	}
+	server, err := New(managed)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	protocolAgent.promptStopTimeout = time.Second
+	done := make(chan struct{})
+	previous := &promptExecution{
+		requestID: "previous-request",
+		done:      done,
+		cancel: func() {
+			close(done)
+		},
+	}
+
+	err = protocolAgent.waitForPreviousPrompt(
+		context.Background(),
+		&sessionState{id: "session-cancel-returns"},
+		previous,
+		&promptExecution{requestID: "next-request"},
+	)
+	require.NoError(t, err)
+	select {
+	case <-cancelStarted:
+	case <-time.After(time.Second):
+		t.Fatal("managed cancel did not start")
+	}
+	assert.Equal(t, []string{"previous-request"}, managed.requestIDs())
+}
+
+func TestCloseSessionBoundsBlockingManagedCancel(t *testing.T) {
+	releaseCancel := make(chan struct{})
+	closeOnCleanup(t, releaseCancel)
+	cancelStarted := make(chan struct{})
+	managed := &blockingCancelRunner{
+		started: cancelStarted,
+		release: releaseCancel,
+	}
+	server, err := New(managed)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	closeStarted := make(chan string, 1)
+	releaseClose := make(chan struct{})
+	releaseClosing := closeOnCleanup(t, releaseClose)
+	session := &sessionState{
+		id: "blocking-cancel",
+		activePrompt: &promptExecution{
+			requestID: "request-blocking-cancel",
+			done:      make(chan struct{}),
+			cancel:    func() {},
+		},
+		toolSets: []tool.ToolSet{&blockingToolSet{
+			name:         "blocking-cancel",
+			closeStarted: closeStarted,
+			releaseClose: releaseClose,
+		}},
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		protocolAgent.closeSessionWithTimeout(session, 20*time.Millisecond)
+	}()
+
+	select {
+	case name := <-closeStarted:
+		assert.Equal(t, "blocking-cancel", name)
+	case <-time.After(time.Second):
+		t.Fatal("session close blocked on ManagedRunner.Cancel")
+	}
+	select {
+	case <-cancelStarted:
+	case <-time.After(time.Second):
+		t.Fatal("managed cancel did not start")
+	}
+	assert.Equal(t, []string{"request-blocking-cancel"}, managed.requestIDs())
+	releaseClosing()
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("session close did not finish")
+	}
+}
+
+func TestStopPromptRequestsManagedCancelOnEveryStop(t *testing.T) {
+	releaseCancel := make(chan struct{})
+	closeOnCleanup(t, releaseCancel)
+	cancelStarted := make(chan struct{}, 2)
+	managed := &blockingCancelRunner{
+		started: cancelStarted,
+		release: releaseCancel,
+	}
+	server, err := New(managed)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	prompt := &promptExecution{
+		requestID: "request-repeat",
+		cancel:    func() {},
+	}
+
+	protocolAgent.stopPrompt(prompt)
+	protocolAgent.stopPrompt(prompt)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-cancelStarted:
+		case <-time.After(time.Second):
+			t.Fatal("managed cancel did not start")
+		}
+	}
+	assert.Equal(t, []string{"request-repeat", "request-repeat"}, managed.requestIDs())
+}
+
+type blockingCancelRunner struct {
+	testRunner
+	started chan struct{}
+	release <-chan struct{}
+
+	mu       sync.Mutex
+	requests []string
+}
+
+func (r *blockingCancelRunner) Cancel(requestID string) bool {
+	r.mu.Lock()
+	r.requests = append(r.requests, requestID)
+	r.mu.Unlock()
+	if r.started != nil {
+		r.started <- struct{}{}
+	}
+	<-r.release
+	return true
+}
+
+func (*blockingCancelRunner) RunStatus(string) (runner.RunStatus, bool) {
+	return runner.RunStatus{}, false
+}
+
+func (r *blockingCancelRunner) requestIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.requests...)
 }
 
 type blockingToolSet struct {
