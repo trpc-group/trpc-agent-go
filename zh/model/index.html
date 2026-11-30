@@ -9330,6 +9330,7 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
 在目标模型上设置 <code>responses.WithCrossModelReasoningPolicy(responses.CrossModelReasoningPolicyOmitEncryptedContent)</code> 后，每次请求都会省略其他配置模型的历史推理项中的 <code>encrypted_content</code>，会话仍保留原始记录。目标服务收到的推理项仍包含原有的 ID 和摘要。如果目标服务需要按 ID 查找该项，而生成该项时使用了默认的 <code>store=false</code>，请求仍可能返回 HTTP 400。
 切到内置 Chat Completions 适配器时，本次请求携带可见历史，并按 <code>call_id</code> 匹配工具调用和结果。
 原生正文与可见正文一致时，URL 引用中尚未出现的链接会作为普通文本附在本次请求中。回调改写正文后，使用改写后的内容；清空纯文本回复时，Chat 也会省略该回复的引用。切回 Responses 后仍可使用会话中保存的原生记录。Chat 跳过已配对的原生工具搜索调用和结果，保留普通函数调用及结果。Chat 会发送当前请求过滤后允许使用的工具，包括注册为延迟加载的工具。只有旧搜索结果里才有的工具不会加入 Chat 工具列表。切回 Responses 时会重放保存的搜索记录；后续调用已过期的临时工具时，需要重新搜索。</p>
+<p>原生 Gemini 适配器也能接续已完成的 Responses 历史。可见文本、工具调用和结果转换成 Gemini 的内容格式，并行结果按调用 ID 配对，再按调用顺序发送。切换到 Gemini 时，Responses 历史中的工具结果仅支持文本。与 Chat 一样，Gemini 略去已完成的工具搜索，只暴露当前请求允许的工具。无论从 Gemini 新会话开始还是切换模型，若 SDK 会改变工具结果对象中的数值，适配器将原始 JSON 文本放入 <code>output</code> 字符串。工具调用参数若会损失数值精度，请求仍在本地报错。根模块和 Gemini 模块都需要使用支持 Responses 历史转换的版本。</p>
 <ul>
 <li><strong>Runner 运行 LLMAgent 时</strong>，<code>agent.WithResume(true)</code> 会在执行挂起的原生工具调用前核对产生该调用的协议和模型名。此时换模型会在工具执行前报错。</li>
 <li><strong>Graph 从 checkpoint 恢复时</strong>，如果中断点在工具节点前，Graph 会先执行工具，随后由下一个 LLM 节点选择模型。
@@ -10834,7 +10835,7 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年11月27日 02:03:25 UTC">2026-11-27 02:03:25</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年11月30日 07:34:41 UTC">2026-11-30 07:34:41</span>
   </span>
 
     
