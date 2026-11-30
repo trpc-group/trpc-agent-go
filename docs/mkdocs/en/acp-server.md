@@ -118,6 +118,15 @@ for its event stream to finish. If it does not stop in time, the new prompt
 receives an internal error with `data.reason` set to
 `previous_prompt_still_stopping`.
 
+!!! warning "Close the session after `previous_prompt_still_stopping`"
+
+    This error means the server could not confirm that the previous prompt's
+    event stream stopped. The session is no longer guaranteed safe for another
+    prompt, even though the server does not permanently block future requests.
+    The ACP client must close this session and create a new one before
+    continuing the conversation. Reusing the session may overlap Runner
+    executions or corrupt turn state.
+
 ## Run Options
 
 `WithRunOptions` applies static options to every prompt. Use it for options

@@ -32,7 +32,65 @@ func withSessionIDGenerator(generator func() string) Option {
 	}
 }
 
+const asyncTestTimeout = 5 * time.Second
+
+type promptResult struct {
+	response acpsdk.PromptResponse
+	err      error
+}
+
+func waitForPromptStart[T any](
+	t *testing.T,
+	started <-chan struct{},
+	result <-chan T,
+	promptName string,
+) {
+	t.Helper()
+	select {
+	case <-started:
+	case got, ok := <-result:
+		if !ok {
+			t.Fatalf("%s result channel closed before prompt start", promptName)
+		}
+		t.Fatalf("%s returned before prompt start: %+v", promptName, got)
+	case <-time.After(asyncTestTimeout):
+		t.Fatalf("%s did not start", promptName)
+	}
+}
+
+func receiveWithTimeout[T any](
+	t *testing.T,
+	values <-chan T,
+	description string,
+) T {
+	t.Helper()
+	select {
+	case value, ok := <-values:
+		if !ok {
+			t.Fatalf("%s channel closed unexpectedly", description)
+		}
+		return value
+	case <-time.After(asyncTestTimeout):
+		t.Fatalf("timed out waiting for %s", description)
+	}
+	var zero T
+	return zero
+}
+
+func closeOnCleanup[T any](t *testing.T, values chan T) func() {
+	t.Helper()
+	var once sync.Once
+	closeValues := func() {
+		once.Do(func() {
+			close(values)
+		})
+	}
+	t.Cleanup(closeValues)
+	return closeValues
+}
+
 func TestServerPromptOverACP(t *testing.T) {
+	workspace := t.TempDir()
 	fakeRunner := &testRunner{
 		run: func(_ context.Context) <-chan *event.Event {
 			finishReason := "stop"
@@ -101,7 +159,7 @@ func TestServerPromptOverACP(t *testing.T) {
 	assert.False(t, initializeResponse.AgentCapabilities.McpCapabilities.Sse)
 
 	session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        "/workspace",
+		Cwd:        workspace,
 		McpServers: []acpsdk.McpServer{},
 	})
 	require.NoError(t, err)
@@ -121,7 +179,7 @@ func TestServerPromptOverACP(t *testing.T) {
 	assert.Equal(t, "session-1", call.sessionID)
 	assert.Equal(t, "hi", call.message.Content)
 	assert.NotEmpty(t, call.options.RequestID)
-	assert.Equal(t, "/workspace", call.options.RuntimeState["cwd"])
+	assert.Equal(t, workspace, call.options.RuntimeState["cwd"])
 
 	updates := client.allUpdates()
 	require.Len(t, updates, 1)
@@ -209,7 +267,7 @@ func TestServerPromptReassignsReusedProviderToolCallID(t *testing.T) {
 	ctx := context.Background()
 	_, err = protocolAgent.NewSession(
 		ctx,
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 
@@ -256,15 +314,11 @@ func TestServerCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        "/workspace",
+		Cwd:        t.TempDir(),
 		McpServers: []acpsdk.McpServer{},
 	})
 	require.NoError(t, err)
 
-	type promptResult struct {
-		response acpsdk.PromptResponse
-		err      error
-	}
 	result := make(chan promptResult, 1)
 	go func() {
 		response, promptErr := clientConnection.Prompt(ctx, acpsdk.PromptRequest{
@@ -273,11 +327,7 @@ func TestServerCancellation(t *testing.T) {
 		})
 		result <- promptResult{response: response, err: promptErr}
 	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("runner did not start")
-	}
+	waitForPromptStart(t, started, result, "prompt")
 	require.NoError(t, clientConnection.Cancel(ctx, acpsdk.CancelNotification{
 		SessionId: session.SessionId,
 	}))
@@ -287,13 +337,9 @@ func TestServerCancellation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("runner context was not canceled")
 	}
-	select {
-	case got := <-result:
-		require.NoError(t, got.err)
-		assert.Equal(t, acpsdk.StopReasonCancelled, got.response.StopReason)
-	case <-ctx.Done():
-		t.Fatal("prompt did not return")
-	}
+	got := receiveWithTimeout(t, result, "canceled prompt result")
+	require.NoError(t, got.err)
+	assert.Equal(t, acpsdk.StopReasonCancelled, got.response.StopReason)
 	select {
 	case <-producerFinished:
 	case <-ctx.Done():
@@ -400,15 +446,11 @@ func TestServeCleansUpOnExit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
-				Cwd:        "/workspace",
+				Cwd:        t.TempDir(),
 				McpServers: []acpsdk.McpServer{},
 			})
 			require.NoError(t, err)
 
-			type promptResult struct {
-				response acpsdk.PromptResponse
-				err      error
-			}
 			promptDone := make(chan promptResult, 1)
 			go func() {
 				response, promptErr := clientConnection.Prompt(ctx, acpsdk.PromptRequest{
@@ -417,11 +459,7 @@ func TestServeCleansUpOnExit(t *testing.T) {
 				})
 				promptDone <- promptResult{response: response, err: promptErr}
 			}()
-			select {
-			case <-started:
-			case <-ctx.Done():
-				t.Fatal("runner did not start")
-			}
+			waitForPromptStart(t, started, promptDone, "prompt")
 
 			if test.disconnect {
 				require.NoError(t, clientTransport.Close())
@@ -444,16 +482,14 @@ func TestServeCleansUpOnExit(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("Serve did not return")
 			}
-			select {
-			case <-promptDone:
-			case <-ctx.Done():
-				t.Fatal("prompt did not return")
-			}
+			_ = receiveWithTimeout(t, promptDone, "prompt result")
 		})
 	}
 }
 
 func TestProtocolAgentNewerPromptReplacesActivePrompt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
 	started := make(chan struct{})
 	firstCanceled := make(chan struct{})
 	var first sync.Once
@@ -484,32 +520,26 @@ func TestProtocolAgentNewerPromptReplacesActivePrompt(t *testing.T) {
 	require.NoError(t, err)
 	protocolAgent := newProtocolAgent(server)
 	session, err := protocolAgent.NewSession(
-		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 
-	firstResult := make(chan struct {
-		response acpsdk.PromptResponse
-		err      error
-	}, 1)
+	firstResult := make(chan promptResult, 1)
 	go func() {
 		response, promptErr := protocolAgent.Prompt(
-			context.Background(),
+			ctx,
 			acpsdk.PromptRequest{
 				SessionId: session.SessionId,
 				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("first")},
 			},
 		)
-		firstResult <- struct {
-			response acpsdk.PromptResponse
-			err      error
-		}{response: response, err: promptErr}
+		firstResult <- promptResult{response: response, err: promptErr}
 	}()
-	<-started
+	waitForPromptStart(t, started, firstResult, "first prompt")
 
 	second, err := protocolAgent.Prompt(
-		context.Background(),
+		ctx,
 		acpsdk.PromptRequest{
 			SessionId: session.SessionId,
 			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("second")},
@@ -522,21 +552,20 @@ func TestProtocolAgentNewerPromptReplacesActivePrompt(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("previous prompt was not canceled")
 	}
-	select {
-	case first := <-firstResult:
-		require.NoError(t, first.err)
-		assert.Equal(t, acpsdk.StopReasonCancelled, first.response.StopReason)
-	case <-time.After(time.Second):
-		t.Fatal("previous prompt did not return")
-	}
+	firstPrompt := receiveWithTimeout(t, firstResult, "first prompt result")
+	require.NoError(t, firstPrompt.err)
+	assert.Equal(t, acpsdk.StopReasonCancelled, firstPrompt.response.StopReason)
 	assert.Equal(t, 2, runner.callCount())
 }
 
 func TestProtocolAgentNewerPromptWaitsForPreviousPrompt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
 	firstStarted := make(chan struct{})
 	firstCanceled := make(chan struct{})
 	secondStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	releaseFirstPrompt := closeOnCleanup(t, releaseFirst)
 	var first sync.Once
 	runner := &testRunner{
 		run: func(ctx context.Context) <-chan *event.Event {
@@ -567,15 +596,15 @@ func TestProtocolAgentNewerPromptWaitsForPreviousPrompt(t *testing.T) {
 	require.NoError(t, err)
 	protocolAgent := newProtocolAgent(server)
 	session, err := protocolAgent.NewSession(
-		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 
 	firstResult := make(chan error, 1)
 	go func() {
 		_, promptErr := protocolAgent.Prompt(
-			context.Background(),
+			ctx,
 			acpsdk.PromptRequest{
 				SessionId: session.SessionId,
 				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("first")},
@@ -583,12 +612,12 @@ func TestProtocolAgentNewerPromptWaitsForPreviousPrompt(t *testing.T) {
 		)
 		firstResult <- promptErr
 	}()
-	<-firstStarted
+	waitForPromptStart(t, firstStarted, firstResult, "first prompt")
 
 	secondResult := make(chan error, 1)
 	go func() {
 		_, promptErr := protocolAgent.Prompt(
-			context.Background(),
+			ctx,
 			acpsdk.PromptRequest{
 				SessionId: session.SessionId,
 				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("second")},
@@ -604,12 +633,14 @@ func TestProtocolAgentNewerPromptWaitsForPreviousPrompt(t *testing.T) {
 	select {
 	case <-secondStarted:
 		t.Fatal("new prompt started before previous prompt finished")
+	case err := <-secondResult:
+		t.Fatalf("new prompt returned before previous prompt finished: %v", err)
 	default:
 	}
 
-	close(releaseFirst)
-	require.NoError(t, <-firstResult)
-	require.NoError(t, <-secondResult)
+	releaseFirstPrompt()
+	require.NoError(t, receiveWithTimeout(t, firstResult, "first prompt result"))
+	require.NoError(t, receiveWithTimeout(t, secondResult, "second prompt result"))
 	select {
 	case <-secondStarted:
 	case <-time.After(time.Second):
@@ -619,6 +650,8 @@ func TestProtocolAgentNewerPromptWaitsForPreviousPrompt(t *testing.T) {
 }
 
 func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
 	firstStarted := make(chan struct{})
 	events := make(chan *event.Event)
 	runner := &testRunner{
@@ -636,32 +669,26 @@ func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testi
 	protocolAgent.promptDrainTimeout = 10 * time.Millisecond
 	protocolAgent.promptStopTimeout = 50 * time.Millisecond
 	session, err := protocolAgent.NewSession(
-		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 
-	firstResult := make(chan struct {
-		response acpsdk.PromptResponse
-		err      error
-	}, 1)
+	firstResult := make(chan promptResult, 1)
 	go func() {
 		response, promptErr := protocolAgent.Prompt(
-			context.Background(),
+			ctx,
 			acpsdk.PromptRequest{
 				SessionId: session.SessionId,
 				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("first")},
 			},
 		)
-		firstResult <- struct {
-			response acpsdk.PromptResponse
-			err      error
-		}{response: response, err: promptErr}
+		firstResult <- promptResult{response: response, err: promptErr}
 	}()
-	<-firstStarted
+	waitForPromptStart(t, firstStarted, firstResult, "first prompt")
 
 	_, err = protocolAgent.Prompt(
-		context.Background(),
+		ctx,
 		acpsdk.PromptRequest{
 			SessionId: session.SessionId,
 			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("second")},
@@ -675,13 +702,9 @@ func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testi
 		"sessionId": "session-drain-timeout",
 	}, requestError.Data)
 
-	select {
-	case first := <-firstResult:
-		require.NoError(t, first.err)
-		assert.Equal(t, acpsdk.StopReasonCancelled, first.response.StopReason)
-	case <-time.After(time.Second):
-		t.Fatal("previous prompt did not return")
-	}
+	first := receiveWithTimeout(t, firstResult, "first prompt result")
+	require.NoError(t, first.err)
+	assert.Equal(t, acpsdk.StopReasonCancelled, first.response.StopReason)
 	assert.Equal(t, 1, runner.callCount())
 }
 
@@ -727,7 +750,7 @@ func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
 	})
 	require.NoError(t, err)
 	session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        "/workspace",
+		Cwd:        t.TempDir(),
 		McpServers: []acpsdk.McpServer{},
 	})
 	require.NoError(t, err)
@@ -740,11 +763,7 @@ func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
 		})
 		firstResult <- promptErr
 	}()
-	select {
-	case <-firstStarted:
-	case <-ctx.Done():
-		t.Fatal("first prompt did not start")
-	}
+	waitForPromptStart(t, firstStarted, firstResult, "first prompt")
 
 	_, err = clientConnection.Prompt(ctx, acpsdk.PromptRequest{
 		SessionId: session.SessionId,
@@ -757,7 +776,7 @@ func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
 		"reason":    "previous_prompt_still_stopping",
 		"sessionId": "session-wire-drain-timeout",
 	}, requestError.Data)
-	require.NoError(t, <-firstResult)
+	require.NoError(t, receiveWithTimeout(t, firstResult, "first prompt result"))
 }
 
 func TestProtocolAgentCanceledPromptDoesNotReplaceActivePrompt(t *testing.T) {
@@ -770,7 +789,7 @@ func TestProtocolAgentCanceledPromptDoesNotReplaceActivePrompt(t *testing.T) {
 	protocolAgent := newProtocolAgent(server)
 	session, err := protocolAgent.NewSession(
 		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 	sessionState := protocolAgent.sessions[string(session.SessionId)]
@@ -896,30 +915,20 @@ func TestServerNewerPromptReplacesActivePrompt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        "/workspace",
+		Cwd:        t.TempDir(),
 		McpServers: []acpsdk.McpServer{},
 	})
 	require.NoError(t, err)
 
-	firstResult := make(chan struct {
-		response acpsdk.PromptResponse
-		err      error
-	}, 1)
+	firstResult := make(chan promptResult, 1)
 	go func() {
 		response, promptErr := clientConnection.Prompt(context.Background(), acpsdk.PromptRequest{
 			SessionId: session.SessionId,
 			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("first")},
 		})
-		firstResult <- struct {
-			response acpsdk.PromptResponse
-			err      error
-		}{response: response, err: promptErr}
+		firstResult <- promptResult{response: response, err: promptErr}
 	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("first prompt did not start")
-	}
+	waitForPromptStart(t, started, firstResult, "first prompt")
 
 	second, err := clientConnection.Prompt(ctx, acpsdk.PromptRequest{
 		SessionId: session.SessionId,
@@ -932,17 +941,14 @@ func TestServerNewerPromptReplacesActivePrompt(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("previous prompt was not canceled")
 	}
-	select {
-	case result := <-firstResult:
-		require.NoError(t, result.err)
-		assert.Equal(t, acpsdk.StopReasonCancelled, result.response.StopReason)
-	case <-ctx.Done():
-		t.Fatal("previous prompt did not complete")
-	}
+	result := receiveWithTimeout(t, firstResult, "first prompt result")
+	require.NoError(t, result.err)
+	assert.Equal(t, acpsdk.StopReasonCancelled, result.response.StopReason)
 	assert.Equal(t, 2, runner.callCount())
 }
 
 func TestServerSessionIDsAreUniqueAcrossActiveConnections(t *testing.T) {
+	workspace := t.TempDir()
 	server, err := New(
 		&testRunner{},
 		withSessionIDGenerator(func() string { return "shared-session" }),
@@ -964,7 +970,7 @@ func TestServerSessionIDsAreUniqueAcrossActiveConnections(t *testing.T) {
 			<-start
 			response, newSessionErr := a.NewSession(
 				context.Background(),
-				acpsdk.NewSessionRequest{Cwd: "/workspace"},
+				acpsdk.NewSessionRequest{Cwd: workspace},
 			)
 			results <- result{agent: a, response: response, err: newSessionErr}
 		}(agentInstance)
@@ -996,7 +1002,7 @@ func TestServerSessionIDsAreUniqueAcrossActiveConnections(t *testing.T) {
 	reuseAgent := newProtocolAgent(server)
 	reused, err := reuseAgent.NewSession(
 		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: workspace},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, succeeded.response.SessionId, reused.SessionId)
@@ -1017,11 +1023,12 @@ func TestServerSessionIDActiveSetStaysBounded(t *testing.T) {
 	require.NoError(t, err)
 	agentInstance := newProtocolAgent(server)
 	ctx := context.Background()
+	workspace := t.TempDir()
 
 	for i := 0; i < 100; i++ {
 		response, newSessionErr := agentInstance.NewSession(
 			ctx,
-			acpsdk.NewSessionRequest{Cwd: "/workspace"},
+			acpsdk.NewSessionRequest{Cwd: workspace},
 		)
 		require.NoError(t, newSessionErr)
 		_, closeErr := agentInstance.CloseSession(
@@ -1042,7 +1049,7 @@ func TestServerShutdownReleasesSessionIDs(t *testing.T) {
 	agentInstance := newProtocolAgent(server)
 	_, err = agentInstance.NewSession(
 		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 	require.Equal(t, 1, activeSessionIDCount(server))
@@ -1135,29 +1142,30 @@ func TestProtocolAgentSessionValidation(t *testing.T) {
 	require.NoError(t, err)
 	protocolAgent := newProtocolAgent(server)
 	ctx := context.Background()
+	workspace := t.TempDir()
 
 	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: "relative"})
 	assert.ErrorContains(t, err, "absolute path")
 	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:        "/workspace",
+		Cwd:        workspace,
 		McpServers: []acpsdk.McpServer{{}},
 	})
 	assert.ErrorContains(t, err, "only stdio MCP servers are supported")
 	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd:                   "/workspace",
+		Cwd:                   workspace,
 		AdditionalDirectories: []string{"/other"},
 	})
 	assert.ErrorContains(t, err, "additional directories")
-	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: "/workspace"})
+	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: workspace})
 	assert.ErrorContains(t, err, "empty session ID")
 
 	response, err := protocolAgent.NewSession(
 		ctx,
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: workspace},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, acpsdk.SessionId("session-1"), response.SessionId)
-	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: "/workspace"})
+	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: workspace})
 	assert.ErrorContains(t, err, "duplicate session ID")
 
 	_, err = protocolAgent.CloseSession(ctx, acpsdk.CloseSessionRequest{
@@ -1179,7 +1187,7 @@ func TestProtocolAgentCloseSessionIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	session, err := protocolAgent.NewSession(
 		ctx,
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 

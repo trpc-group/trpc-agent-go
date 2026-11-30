@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"testing"
 	"time"
 
@@ -124,7 +123,7 @@ func TestMCPPromptUsesStdioToolsAndEnvironment(t *testing.T) {
 	session, err := protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd: "/workspace",
+			Cwd: t.TempDir(),
 			McpServers: []acpsdk.McpServer{
 				testStdioMCPServer("Demo Server", "session-value", pidFile),
 			},
@@ -208,7 +207,7 @@ func TestMCPMultipleServersUsePrefixedIsolatedTools(t *testing.T) {
 	session, err := protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd: "/workspace",
+			Cwd: t.TempDir(),
 			McpServers: []acpsdk.McpServer{
 				testStdioMCPServer("Alpha", "alpha-value", alphaPIDFile),
 				testStdioMCPServer("Beta Server", "beta-value", betaPIDFile),
@@ -274,7 +273,7 @@ func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {
 	_, err = protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd: "/workspace",
+			Cwd: t.TempDir(),
 			McpServers: []acpsdk.McpServer{
 				testStdioMCPServerWithTool("foo_bar", "first", firstPIDFile, "baz"),
 				testStdioMCPServerWithTool("foo", "second", secondPIDFile, "bar_baz"),
@@ -317,7 +316,7 @@ func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
 	_, err = protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd: "/workspace",
+			Cwd: t.TempDir(),
 			McpServers: []acpsdk.McpServer{
 				testStdioMCPServerWithTool(
 					"trpc_acp",
@@ -386,9 +385,21 @@ func TestMCPCallToolUsesPromptContextInsteadOfInitTimeout(t *testing.T) {
 	callCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, err = blocking.(tool.CallableTool).Call(callCtx, []byte(`{}`))
-	require.Error(t, err)
-	assert.GreaterOrEqual(t, time.Since(started), 500*time.Millisecond)
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := blocking.(tool.CallableTool).Call(callCtx, []byte(`{}`))
+		callDone <- callErr
+	}()
+	select {
+	case err = <-callDone:
+		require.Error(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		elapsed := time.Since(started)
+		assert.GreaterOrEqual(t, elapsed, 500*time.Millisecond)
+		assert.Less(t, elapsed, 2*time.Second)
+	case <-time.After(2 * time.Second):
+		t.Fatal("MCP tool call did not return after its context deadline")
+	}
 }
 
 func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
@@ -408,7 +419,7 @@ func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
 	first, err := protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd:        "/workspace",
+			Cwd:        t.TempDir(),
 			McpServers: []acpsdk.McpServer{testStdioMCPServer("Shared", "first", firstPIDFile)},
 		},
 	)
@@ -417,7 +428,7 @@ func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
 	second, err := protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd:        "/workspace",
+			Cwd:        t.TempDir(),
 			McpServers: []acpsdk.McpServer{testStdioMCPServer("Shared", "second", secondPIDFile)},
 		},
 	)
@@ -473,7 +484,7 @@ func TestMCPInitializationFailureCleansUpAndDoesNotUseSessionID(t *testing.T) {
 	_, err = protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd: "/workspace",
+			Cwd: t.TempDir(),
 			McpServers: []acpsdk.McpServer{
 				testStdioMCPServer("First", "first", pidFile),
 				failing,
@@ -489,7 +500,7 @@ func TestMCPInitializationFailureCleansUpAndDoesNotUseSessionID(t *testing.T) {
 
 	session, err := protocolAgent.NewSession(
 		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, acpsdk.SessionId("mcp-after-failure"), session.SessionId)
@@ -510,7 +521,7 @@ func TestMCPNewSessionRejectedDuringShutdownSkipsToolsetInitialization(t *testin
 	_, err = protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd:        "/workspace",
+			Cwd:        t.TempDir(),
 			McpServers: []acpsdk.McpServer{testStdioMCPServer("Shutdown", "value", pidFile)},
 		},
 	)
@@ -541,7 +552,7 @@ func TestMCPPromptCancellationCancelsToolCall(t *testing.T) {
 	session, err := protocolAgent.NewSession(
 		context.Background(),
 		acpsdk.NewSessionRequest{
-			Cwd:        "/workspace",
+			Cwd:        t.TempDir(),
 			McpServers: []acpsdk.McpServer{blockingServer},
 		},
 	)
@@ -713,12 +724,15 @@ func readPIDFile(t *testing.T, path string) int {
 
 func requireProcessExited(t *testing.T, pid int) {
 	t.Helper()
+	if !processExitCheckSupported() {
+		t.Skip("process exit signal check is not supported on this platform")
+	}
 	require.Eventually(t, func() bool {
 		process, err := os.FindProcess(pid)
 		if err != nil {
 			return true
 		}
-		return process.Signal(syscall.Signal(0)) != nil
+		return processHasExited(process)
 	}, 5*time.Second, 20*time.Millisecond, "expected process %d to exit", pid)
 }
 

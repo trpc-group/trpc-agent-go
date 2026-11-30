@@ -111,6 +111,13 @@ prompt 停止并等待其事件流结束。如果现有 prompt 未能在限定�
 prompt 会收到内部错误，`data.reason` 为
 `previous_prompt_still_stopping`。
 
+!!! warning "收到 `previous_prompt_still_stopping` 后必须关闭会话"
+
+    该错误表示服务端无法确认上一个 prompt 的事件流已经停止。即使服务端不会
+    永久阻止后续请求，该会话也不再保证可以安全地继续使用。ACP 客户端必须
+    关闭当前会话，并在继续对话前创建新会话。复用该会话可能导致 Runner 执行
+    重叠或轮次状态损坏。
+
 ## Run Options
 
 `WithRunOptions` 为每个 prompt 应用静态选项，适合与具体 ACP 会话无关的配置。

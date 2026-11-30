@@ -27,6 +27,7 @@ func TestShutdownClosesTimedOutSessionsInParallel(t *testing.T) {
 	protocolAgent := newProtocolAgent(server)
 	closeStarted := make(chan string, 2)
 	releaseClose := make(chan struct{})
+	releaseClosing := closeOnCleanup(t, releaseClose)
 	for _, name := range []string{"first", "second"} {
 		protocolAgent.sessions[name] = &sessionState{
 			id: name,
@@ -43,25 +44,26 @@ func TestShutdownClosesTimedOutSessionsInParallel(t *testing.T) {
 	}
 
 	shutdownDone := make(chan struct{})
+	shutdownTimeout := time.Second
 	go func() {
 		defer close(shutdownDone)
-		protocolAgent.shutdownWithTimeout(10 * time.Millisecond)
+		protocolAgent.shutdownWithTimeout(shutdownTimeout)
 	}()
 
 	started := make(map[string]bool)
-	for index := 0; index < 2; index++ {
-		select {
-		case name := <-closeStarted:
-			started[name] = true
-		case <-time.After(time.Second):
-			t.Fatal("shutdown did not start closing sessions in parallel")
-		}
+	first := receiveWithTimeout(t, closeStarted, "first session MCP close")
+	started[first] = true
+	select {
+	case second := <-closeStarted:
+		started[second] = true
+	case <-time.After(shutdownTimeout / 2):
+		t.Fatal("shutdown started closing sessions serially")
 	}
 	assert.Equal(t, map[string]bool{"first": true, "second": true}, started)
-	close(releaseClose)
+	releaseClosing()
 	select {
 	case <-shutdownDone:
-	case <-time.After(time.Second):
+	case <-time.After(asyncTestTimeout):
 		t.Fatal("shutdown did not finish")
 	}
 }
@@ -72,6 +74,7 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 	protocolAgent := newProtocolAgent(server)
 	closeStarted := make(chan string, 1)
 	releaseClose := make(chan struct{})
+	releaseClosing := closeOnCleanup(t, releaseClose)
 	session := &sessionState{
 		id: "close-session",
 		activePrompt: &promptExecution{
@@ -97,7 +100,7 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("session close did not force MCP close after timeout")
 	}
-	close(releaseClose)
+	releaseClosing()
 	select {
 	case <-closeDone:
 	case <-time.After(time.Second):
@@ -111,9 +114,7 @@ func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
 	protocolAgent := newProtocolAgent(server)
 	closeStarted := make(chan string, 1)
 	releaseClose := make(chan struct{})
-	t.Cleanup(func() {
-		close(releaseClose)
-	})
+	releaseClosing := closeOnCleanup(t, releaseClose)
 	session := &sessionState{
 		id: "stuck-close",
 		toolSets: []tool.ToolSet{&blockingToolSet{
@@ -140,6 +141,7 @@ func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("session close waited indefinitely for MCP close")
 	}
+	releaseClosing()
 }
 
 func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
@@ -153,7 +155,7 @@ func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
 
 	_, err = protocolAgent.NewSession(
 		context.Background(),
-		acpsdk.NewSessionRequest{Cwd: "/workspace"},
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
 	require.ErrorContains(t, err, "shutting down")
 	assert.Empty(t, protocolAgent.sessions)
