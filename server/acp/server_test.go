@@ -301,6 +301,56 @@ func TestServerCancellation(t *testing.T) {
 	}
 }
 
+func TestPromptOverridesDetachedCancelOption(t *testing.T) {
+	testCases := []struct {
+		name    string
+		options []Option
+	}{
+		{
+			name: "static run options",
+			options: []Option{
+				WithRunOptions(agent.WithDetachedCancel(true)),
+			},
+		},
+		{
+			name: "session run options",
+			options: []Option{
+				WithRunOptionsFunc(func(Session) []agent.RunOption {
+					return []agent.RunOption{agent.WithDetachedCancel(true)}
+				}),
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			runner := &testRunner{}
+			options := append([]Option(nil), testCase.options...)
+			options = append(options, withSessionIDGenerator(func() string {
+				return "session-detached"
+			}))
+			server, err := New(runner, options...)
+			require.NoError(t, err)
+
+			protocolAgent := newProtocolAgent(server)
+			protocolAgent.connection = &testClient{}
+			ctx := context.Background()
+			session, err := protocolAgent.NewSession(
+				ctx,
+				acpsdk.NewSessionRequest{Cwd: t.TempDir()},
+			)
+			require.NoError(t, err)
+
+			_, err = protocolAgent.Prompt(ctx, acpsdk.PromptRequest{
+				SessionId: session.SessionId,
+				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("hello")},
+			})
+			require.NoError(t, err)
+			assert.False(t, runner.lastCall().options.DetachedCancel)
+		})
+	}
+}
+
 func TestServeCleansUpOnExit(t *testing.T) {
 	tests := []struct {
 		name       string

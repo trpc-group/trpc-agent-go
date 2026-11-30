@@ -597,6 +597,9 @@ func (a *protocolAgent) Prompt(
 	}
 	runOptions = append(runOptions, agent.WithAdditionalTools(session.tools))
 	runOptions = append(runOptions, agent.WithRequestID(requestID))
+	// ACP owns prompt cancellation. Keep the run attached to the prompt context
+	// so cancellation remains effective before the runner registers the request.
+	runOptions = append(runOptions, agent.WithDetachedCancel(false))
 	events, err := a.server.runner.Run(
 		runCtx,
 		a.server.userID,

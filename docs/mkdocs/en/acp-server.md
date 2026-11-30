@@ -1,0 +1,246 @@
+# ACP Server Guide
+
+Agent Client Protocol (ACP) defines how an editor or other agent client starts
+an agent process, creates sessions, sends prompts, receives streaming updates,
+and cancels active work.
+
+`server/acp` exposes an existing `runner.Runner` as an ACP v1 agent over
+line-delimited JSON-RPC on standard input and output. The server translates
+prompt content into a Runner message, converts Runner events into ACP session
+updates, and manages session-scoped MCP processes and optional client file
+tools.
+
+## Quick Start
+
+Assuming you already have an agent, expose it through ACP as follows:
+
+```go
+import (
+    "context"
+    "errors"
+    "os"
+    "os/signal"
+
+    "trpc.group/trpc-go/trpc-agent-go/runner"
+    acpserver "trpc.group/trpc-go/trpc-agent-go/server/acp"
+)
+
+ag := newAgent()
+r := runner.NewRunner("acp-example", ag)
+defer r.Close()
+
+server, err := acpserver.New(
+    r,
+    acpserver.WithImplementation("my-agent", "1.0.0"),
+)
+if err != nil {
+    log.Fatalf("create ACP server failed: %v", err)
+}
+
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil &&
+    !errors.Is(err, context.Canceled) {
+    log.Fatalf("serve ACP connection failed: %v", err)
+}
+```
+
+`Server.Serve` blocks until the peer disconnects or `ctx` is canceled. The
+caller still owns the input/output transport and the Runner, so close both when
+they are no longer needed.
+
+Standard output carries the ACP protocol. Do not write application logs or
+other text to standard output. Send diagnostics to standard error instead.
+
+For runnable examples, see:
+
+- [Basic ACP server](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver)
+- [Session-scoped stdio MCP](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
+- [ACP client file tools](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles)
+
+## Core Concepts
+
+### Server
+
+`acpserver.New` wraps a `runner.Runner` and accepts options that configure the
+ACP connection:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `WithUserID` | `acp` | Runner user ID shared by sessions on this server. |
+| `WithImplementation` | `trpc-agent-go` and `dev` | Agent name and version returned during ACP initialization. |
+| `WithRunOptions` | None | Static Runner options applied to every prompt. |
+| `WithRunOptionsFunc` | None | Function that derives Runner options from the current ACP session. |
+| `WithReasoningContentEnabled` | `false` | Emit model reasoning as ACP thought updates. |
+| `WithClientFileReadEnabled` | `false` | Expose the ACP client text-file read tool when the client supports it. |
+| `WithClientFileWriteEnabled` | `false` | Expose the ACP client text-file write tool when the client supports it. |
+
+The server does not close the Runner. The application that creates the Runner
+remains responsible for calling `Runner.Close`.
+
+### Session
+
+Each ACP session has an ID and an absolute working directory:
+
+```go
+type Session struct {
+    ID  string
+    CWD string
+}
+```
+
+The `cwd` supplied by the ACP client in `session/new` must be an absolute path.
+Additional directories are not supported. The server uses the session ID for
+Runner session continuity and uses `cwd` for client file path validation and
+request-scoped run options.
+
+Closing a session stops its active prompt and releases resources owned by that
+session, including session-scoped MCP processes. Closing the ACP connection
+closes all remaining sessions.
+
+### Prompt Lifecycle
+
+An ACP prompt is converted into a Runner run. Text blocks and resource links
+are supported. Image, audio, and embedded resource content is rejected.
+
+During the run, the adapter emits ACP updates for:
+
+- streamed assistant text
+- optional reasoning or thought content
+- tool-call start and progress updates
+- tool-call results
+- token usage
+- the final stop reason
+
+Each ACP session allows one active prompt. If a new prompt arrives while an
+earlier prompt is active, the server asks the earlier prompt to stop and waits
+for its event stream to finish. If it does not stop in time, the new prompt
+receives an internal error with `data.reason` set to
+`previous_prompt_still_stopping`.
+
+## Run Options
+
+`WithRunOptions` applies static options to every prompt. Use it for options
+that do not depend on the ACP session.
+
+`WithRunOptionsFunc` runs for each prompt and receives the current `Session`.
+It is suitable for passing `Session.CWD` into a request-scoped coding agent,
+agent factory, or runtime state:
+
+```go
+server, err := acpserver.New(
+    r,
+    acpserver.WithRunOptionsFunc(func(session acpserver.Session) []agent.RunOption {
+        return []agent.RunOption{
+            agent.WithRuntimeState(map[string]any{
+                "workspace": session.CWD,
+            }),
+        }
+    }),
+)
+```
+
+Run options supplied by the application and options returned by
+`WithRunOptionsFunc` are applied before ACP's reserved request options.
+
+Session MCP tools and ACP client file tools are attached as additional Runner
+tools. If one of these tools has the same name as a tool already exposed by
+the selected agent, the existing agent tool takes precedence. The session tool
+collision check cannot detect tools that belong only to the selected agent,
+because the agent is selected inside the Runner.
+
+## Prompt Cancellation
+
+ACP cancellation is part of the prompt lifecycle. When a client cancels a
+prompt, the server cancels the corresponding Runner request and also asks
+`runner.ManagedRunner` to cancel it by request ID when that capability is
+available.
+
+!!! warning "ACP prompt cancellation is always attached"
+
+    Prompts served through `server/acp` do not support detached cancellation.
+    The adapter overrides `agent.WithDetachedCancel(true)` configured through
+    `WithRunOptions` or `WithRunOptionsFunc`.
+
+    This is intentional. The runner does not register a request ID until part
+    of its initial setup has completed. A detached run can therefore ignore a
+    prompt cancellation that arrives during setup, allowing messages to be
+    persisted or execution to start after the client has already canceled the
+    prompt. Keeping the run attached to the ACP request context makes
+    cancellation effective both before and after Runner registration.
+
+    Use detached cancellation only for direct Runner calls or other
+    integrations whose cancellation contract permits background execution.
+
+## Session MCP Servers
+
+An ACP client can pass session-scoped MCP server definitions in `session/new`.
+The adapter supports stdio MCP servers only.
+
+For each supported server, the ACP server:
+
+- starts a separate MCP process for the session
+- forwards configured environment variables
+- initializes the MCP client and discovers its tools
+- injects the tools into every prompt in that session
+- closes the MCP process when the session or ACP connection closes
+
+Server names are normalized and must be unique within a session. Tool names
+are exposed through the normalized server prefix. For example, an MCP server
+named `demo` with a `greet` tool exposes `demo_greet` to the model.
+
+Tool names must also be unique across all session MCP servers and ACP client
+file tools. A collision rejects session creation and closes any MCP servers
+that were already started.
+
+HTTP, SSE, and ACP-based MCP transports are not supported.
+
+## Client File Tools
+
+ACP client file tools are disabled by default. Enable the capabilities that
+the application is prepared to expose:
+
+```go
+server, err := acpserver.New(
+    r,
+    acpserver.WithClientFileReadEnabled(true),
+    acpserver.WithClientFileWriteEnabled(true),
+)
+```
+
+The server must enable a capability and the ACP client must also advertise the
+corresponding filesystem capability during `initialize`. If only one side
+enables or advertises a capability, the corresponding tool is not exposed.
+
+The optional tools are:
+
+| Tool | ACP capability | Description |
+| --- | --- | --- |
+| `trpc_acp_read_text_file` | `fs/read_text_file` | Read a text file through the ACP client. |
+| `trpc_acp_write_text_file` | `fs/write_text_file` | Write a text file through the ACP client after permission approval. |
+
+File paths must be relative to the session workspace or absolute paths inside
+it. The adapter performs lexical containment checks and rejects paths outside
+the workspace. The client is still responsible for resolving symbolic links
+and enforcing its own filesystem boundary when opening files.
+
+Reads use 1-based line ranges, default to `line=1` and `limit=2000`, require
+positive values, and cap `limit` at 10,000. Clients should also bound the
+response size to stay within ACP message limits.
+
+Writes request ACP permission before calling the client. A client can allow a
+single write or allow writes for the rest of the session. A canceled permission
+request cancels the active prompt.
+
+## Limitations
+
+The current adapter does not support:
+
+- session load, list, delete, or resume operations
+- terminal callbacks
+- image, audio, embedded resource, or additional directory content
+- HTTP, SSE, or ACP-based MCP servers
+- authentication, logout, session mode, or session config methods
+
+The adapter focuses on ACP v1 stdio connections and core session and prompt
+lifecycle operations.
