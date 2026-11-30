@@ -143,6 +143,19 @@ validate_pseudo_version_patterns() {
       return 1
     fi
   done
+
+  local revision timestamp version
+  revision="$(git rev-parse --short=12 HEAD)"
+  timestamp="$(date -u +%Y%m%d%H%M%S)"
+  version="v1.13.0-beta.2.0.${timestamp}-${revision}+incompatible"
+  if ! is_pseudo_version "${version}"; then
+    echo "::error::Pseudo-version pattern rejected valid version '${version}'."
+    return 1
+  fi
+  if ! git cat-file -e "$(pseudo_version_revision "${version}")^{commit}" >/dev/null 2>&1; then
+    echo "::error::Pseudo-version revision extraction failed for '${version}'."
+    return 1
+  fi
 }
 
 if ! validate_pseudo_version_patterns; then
