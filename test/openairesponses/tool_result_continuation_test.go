@@ -14,6 +14,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -262,12 +263,12 @@ func TestToolResultNativeDeadlineRetainsCompletedAndUnstartedCallsAfterSQLiteReo
 		}
 		return nil, nil
 	})
-	const notExecuted = `{"status":"not_executed","reason":"deadline_exceeded"}`
+	const notExecuted = "tool call not executed: context deadline exceeded"
 	p := &toolResultNativePlugin{
 		name: "deadline-retention-fixture",
 		afterToolMessages: func(ctx context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
-			if ctx.Err() != nil || len(args.ToolResultMessages) != 2 {
-				return nil, fmt.Errorf("expected both messages on a live finalization context")
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) || len(args.ToolResultMessages) != 2 {
+				return nil, fmt.Errorf("expected both messages on the expired batch context (err=%v, len=%d)", ctx.Err(), len(args.ToolResultMessages))
 			}
 			msgs := append([]model.Message(nil), args.ToolResultMessages...)
 			if msgs[0].ToolID != "call_a" || msgs[0].Content != "7" || msgs[1].ToolID != "call_b" || msgs[1].Content != notExecuted {

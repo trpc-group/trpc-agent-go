@@ -47,13 +47,11 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 					ctx = parent
 				}
 				hooks := 0
+				const notExecutedErr = "tool call not executed: context deadline exceeded"
 				mgr := plugin.MustNewManager(afterToolMessagesTestPlugin{hook: func(hookCtx context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
 					hooks++
-					if timing != "attempted" {
-						require.NoError(t, hookCtx.Err())
-						_, bounded := hookCtx.Deadline()
-						require.True(t, bounded)
-					}
+					// AfterToolMessages runs on the original batch context across all paths.
+					require.ErrorIs(t, hookCtx.Err(), context.DeadlineExceeded)
 					if rewriteFails {
 						return nil, errors.New("redaction unavailable")
 					}
@@ -64,7 +62,7 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 							msgs[i].Content = "display-A"
 						}
 						if msgs[i].ToolID == "call-B" && timing != "attempted" {
-							require.JSONEq(t, `{"status":"not_executed","reason":"deadline_exceeded"}`, msgs[i].Content)
+							require.Equal(t, notExecutedErr, msgs[i].Content)
 						}
 					}
 					return &plugin.AfterToolMessagesResult{ToolResultMessages: msgs}, nil
@@ -170,9 +168,9 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 				require.Equal(t, []string{"call-A", "call-B"}, saved.GetToolResultIDs())
 				if timing == "attempted" {
 					require.Contains(t, saved.Choices[1].Message.Content, context.DeadlineExceeded.Error())
-					require.NotContains(t, saved.Choices[1].Message.Content, "not_executed")
+					require.NotContains(t, saved.Choices[1].Message.Content, "tool call not executed:")
 				} else {
-					require.JSONEq(t, `{"status":"not_executed","reason":"deadline_exceeded"}`, saved.Choices[1].Message.Content)
+					require.Equal(t, notExecutedErr, saved.Choices[1].Message.Content)
 				}
 				require.Equal(t, "display-A", saved.Choices[0].Message.Content)
 				require.Equal(t, []byte(`"A"`), saved.StateDelta["completed"])

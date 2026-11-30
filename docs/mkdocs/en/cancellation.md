@@ -60,9 +60,9 @@ The cancellation and context-propagation contract comes down to four rules:
    Explicit cancellation (`context.Canceled`) stops new dispatch without enabling a
    persistence fallback. On the LLMFlow sequential merged-result path, when the **batch
    context itself** reaches `context.DeadlineExceeded` and rejects a later tool before
-   it starts, completed results are retained alongside `not_executed` status messages
-   for unstarted calls, passed through `AfterToolMessages`, and submitted to bounded
-   best-effort persistence.
+   it starts, completed results are retained alongside synthesized error messages for
+   unstarted calls and flow through the normal `AfterToolMessages` and bounded
+   deadline-persistence fallback path.
 
 ---
 
@@ -150,33 +150,31 @@ The framework runs the following finalization sequence:
 
 1. **Keep completed results**: retain A's result, `StateDelta`, and native provider
    payloads (such as Responses continuation data).
-2. **Represent unstarted calls explicitly**: append a framework-generated tool message
-   for B and every remaining unstarted call in the batch:
-   ```json
-   {"status":"not_executed","reason":"deadline_exceeded"}
-   ```
-   Generating these messages does **not** invoke B, run its `AfterTool`, collect its
+2. **Synthesize ordinary error messages for unstarted calls**: append an ordinary tool
+   error message (for example, `tool call not executed: context deadline exceeded`,
+   with no `StateDelta`) for B and every remaining unstarted call in the batch.
+   Synthesizing these messages does **not** invoke B, run its `AfterTool`, collect its
    `StateDelta`, or schedule a retry. Calls that already started and returned a
-   cancellation error keep their ordinary error-result behavior instead of this status.
-   The status describes only this batch, not earlier invocations of the same tool.
-3. **Run `AfterToolMessages` rewriting**: pass the complete retained batch (A's result
-   plus `not_executed` messages) through `AfterToolMessages` using a value-preserving
-   context with a fresh **one-second timeout**, ensuring application rewriting/redaction
-   still runs.
+   cancellation error keep their ordinary execution-error behavior.
+3. **Run normal `AfterToolMessages` rewriting**: pass the merged event (A's result
+   plus synthesized error messages for unstarted calls) through `AfterToolMessages` on
+   the original batch context, keeping the same hook-context semantics as all other
+   `AfterToolMessages` call sites.
 4. **Bounded persistence and failure safeguards**:
    - If rewriting succeeds, persistence runs through the existing bounded-timeout
-     fallback (best-effort; persistence itself can fail). When persisted, the next model
-     request can use A's rewritten result and see that B did not run, with every tool
-     call paired to a tool message.
-   - If `AfterToolMessages` fails, raw unapproved messages are **not** persisted, and
-     execution trace records for completed tools retain only identity and
-     success/failure metadata (omitting arguments, output, and raw error text).
+     fallback (a single bounded finalization budget; best-effort, as persistence itself
+     can fail). When persisted, the next model request can use A's rewritten result and
+     see why B did not execute, with every tool call paired to a tool message.
+   - If `AfterToolMessages` fails (including hooks that reject an expired context), raw
+     unapproved messages are **not** persisted, and execution trace records for
+     completed tools retain only identity and success/failure metadata (omitting
+     arguments, output, and raw error text).
 
 Comparison across related termination cases:
 
 | Scenario | Blocks remaining unstarted calls | Runs `AfterToolMessages` | Batch `StateDelta` & persistence fallback | ExecutionTrace for prior completed tools |
 | --- | --- | --- | --- | --- |
-| Batch deadline (`DeadlineExceeded`, sequential merged-result path, ≥1 completed tool) | Yes | Yes (fresh 1s context) | Bounded best-effort persistence if rewrite succeeds; skipped on rewrite error | Rewritten output on success; metadata-only on rewrite failure |
+| Batch deadline (`DeadlineExceeded`, sequential merged-result path, ≥1 completed tool) | Yes | Yes (original batch ctx) | Bounded best-effort persistence if rewrite succeeds; skipped on rewrite error | Rewritten output on success; metadata-only on rewrite failure |
 | Explicit batch cancellation (`context.Canceled`) | Yes | No | No (no batch `StateDelta`, no emit/persist of merged result) | Identity and success/failure metadata only (arguments, output, raw error omitted) |
 | Callback child-context cancel/deadline (batch context still live) | Yes (ends invocation) | No | No | Identity and success/failure metadata only (arguments, output, raw error omitted) |
 | Callback-local I/O timeout while effective context stays live | No (ordinary tool error for that call) | Normal batch flow | Normal batch flow | Normal tool error trace |

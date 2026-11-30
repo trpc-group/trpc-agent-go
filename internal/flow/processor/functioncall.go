@@ -905,13 +905,12 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 
 	toolResults := make([]toolResult, 0, len(toolCalls))
 	var callErr error
-	var rejectedResult toolResult
 	for i, tc := range toolCalls {
 		result, err := p.executeSingleToolCallSequentialResult(
 			ctx, invocation, llmResponse, tools, eventChan, i, tc,
 		)
 		if err != nil {
-			if !isDeadlineAdmissionCancellation(ctx, err) || len(toolResults) == 0 {
+			if !isDeadlineAdmissionCancellation(ctx, err) || !hasCompletedToolEvent(toolResults) {
 				// Explicit batch cancellation and callback child-context cancellation
 				// do not enable deadline retention or batch state finalization.
 				// Preserve prior execution metadata without unrewritten output.
@@ -920,7 +919,9 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 				return nil, err
 			}
 			callErr = err
-			rejectedResult = result
+			toolResults = p.appendUnstartedDeadlineToolResults(
+				toolResults, invocation, llmResponse, toolCalls, i,
+			)
 			break
 		}
 		toolResults = append(toolResults, result)
@@ -930,10 +931,6 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 		invocation,
 		toolResults,
 	)
-	if callErr != nil && len(toolCallResponsesEvents) == 0 {
-		recordExecutionTraceToolResult(ctx, invocation, rejectedResult)
-		return nil, callErr
-	}
 
 	if len(toolCallResponsesEvents) == 0 && invocation != nil {
 		for _, tc := range toolCalls {
@@ -948,20 +945,6 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 		ctx, invocation, llmResponse, tools, toolCalls, toolResults,
 		toolCallResponsesEvents,
 	)
-	if callErr != nil {
-		if err := p.rewriteRetainedToolMessages(
-			ctx, invocation, req, llmResponse, mergedEvent,
-			toolCalls, len(toolResults),
-		); err != nil {
-			// Neither history nor the trace may retain unapproved output.
-			recordExecutionTraceToolResultsWithoutOutput(ctx, invocation, toolResults)
-			recordExecutionTraceToolResult(ctx, invocation, rejectedResult)
-			return nil, callErr
-		}
-		recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
-		recordExecutionTraceToolResult(ctx, invocation, rejectedResult)
-		return mergedEvent, callErr
-	}
 	if err := p.applyAfterToolMessagesHooks(
 		ctx,
 		invocation,
@@ -969,45 +952,57 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 		llmResponse,
 		mergedEvent,
 	); err != nil {
+		if callErr != nil {
+			// Neither history nor the trace may retain unapproved output.
+			recordExecutionTraceToolResultsWithoutOutput(ctx, invocation, toolResults)
+			return nil, callErr
+		}
 		return nil, err
 	}
 	recordExecutionTraceToolResults(ctx, invocation, toolResults, mergedEvent)
-	return mergedEvent, nil
+	return mergedEvent, callErr
 }
 
-// rewriteRetainedToolMessages applies the normal rewrite contract before the
-// deadline persistence fallback. Explicit cancellation has no such fallback.
-func (p *FunctionCallResponseProcessor) rewriteRetainedToolMessages(
-	ctx context.Context,
+func hasCompletedToolEvent(results []toolResult) bool {
+	for _, result := range results {
+		if result.event != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// appendUnstartedDeadlineToolResults synthesizes ordinary error tool results
+// for calls rejected before starting due to a batch deadline, without invoking
+// tools, callbacks, or state-delta providers, so the batch can flow through
+// the normal merge, AfterToolMessages, and deadline-persistence path.
+func (p *FunctionCallResponseProcessor) appendUnstartedDeadlineToolResults(
+	toolResults []toolResult,
 	invocation *agent.Invocation,
-	req *model.Request,
 	llmResponse *model.Response,
-	mergedEvent *event.Event,
 	toolCalls []model.ToolCall,
 	firstUnstarted int,
-) error {
-	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return errors.New("deadline retention requires deadline exceeded context")
-	}
-	// Pair every remaining call with a framework status so history keeps the
-	// completed results and tells the next model which calls never started.
-	// These messages do not run tool callbacks or collect tool state changes.
+) []toolResult {
+	errMsg := "tool call not executed: " + context.DeadlineExceeded.Error()
 	for i := firstUnstarted; i < len(toolCalls); i++ {
 		tc := toolCalls[i]
-		mergedEvent.Choices = append(mergedEvent.Choices, model.Choice{
-			Index: i,
-			Message: model.NewToolMessage(tc.ID, tc.Function.Name,
-				`{"status":"not_executed","reason":"deadline_exceeded"}`),
+		choice := p.createErrorChoice(i, tc.ID, errMsg)
+		choice.Message.ToolName = tc.Function.Name
+		toolEvent := newToolCallResponseEvent(
+			invocation,
+			llmResponse,
+			[]model.Choice{*choice},
+		)
+		annotateToolCallArgs(toolEvent, tc, tc.Function.Arguments)
+		toolResults = append(toolResults, toolResult{
+			index:      i,
+			event:      toolEvent,
+			toolArgs:   tc.Function.Arguments,
+			toolName:   tc.Function.Name,
+			traceError: errMsg,
 		})
 	}
-	// Bound finalization without admitting any further tool calls.
-	finalCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx), funcRespDeadlinePersistenceTimeout,
-	)
-	defer cancel()
-	return p.applyAfterToolMessagesHooks(
-		finalCtx, invocation, req, llmResponse, mergedEvent,
-	)
+	return toolResults
 }
 
 func (p *FunctionCallResponseProcessor) executeToolCallsSequentiallyAndEmitPerCallResultEvents(
