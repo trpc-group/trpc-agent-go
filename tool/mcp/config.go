@@ -64,6 +64,11 @@ type ConnectionConfig struct {
 	// STDIO configuration.
 	Command string   `json:"command,omitempty"`
 	Args    []string `json:"args,omitempty"`
+	// Env contains additional environment variables for a stdio MCP server.
+	// The child process inherits the current process environment, and entries
+	// in Env override inherited values with the same name. It is ignored for
+	// other transports.
+	Env map[string]string `json:"env,omitempty"`
 
 	// Common configuration.
 	Timeout time.Duration `json:"timeout,omitempty"`

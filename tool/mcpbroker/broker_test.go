@@ -212,6 +212,11 @@ func stdioServerDir(t *testing.T) string {
 	return filepath.Join(packageDir(t), "testdata", "stdio_server")
 }
 
+func envStdioServerDir(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(packageDir(t), "testdata", "env_server")
+}
+
 func TestListServers_ReturnsConfiguredServers(t *testing.T) {
 	broker := New(
 		WithServers(map[string]legacymcp.ConnectionConfig{
@@ -404,6 +409,42 @@ func TestNamedStdioServer_ListTools(t *testing.T) {
 	require.Equal(t, "add", output.Tools[0].Name)
 	require.Equal(t, "echo", output.Tools[1].Name)
 	require.Equal(t, "local_stdio.add", output.Tools[0].Selector)
+}
+
+func TestNamedStdioServer_ConnectionConfigEnv(t *testing.T) {
+	envName := fmt.Sprintf("TRPC_AGENT_MCPBROKER_TEST_ENV_%d", time.Now().UnixNano())
+	envValue := "broker-child-env"
+	configuredEnv := map[string]string{envName: envValue}
+	var sawEnv bool
+
+	broker := New(
+		WithServers(map[string]legacymcp.ConnectionConfig{
+			"env_stdio": {
+				Command: "go",
+				Args:    []string{"run", envStdioServerDir(t), envName},
+				Env:     configuredEnv,
+				Timeout: 10 * time.Second,
+			},
+		}),
+		WithClientOptionsProvider(func(_ context.Context, req *ClientOptionsRequest) (*ClientOptions, error) {
+			require.Equal(t, envValue, req.Config.Env[envName])
+			req.Config.Env[envName] = "mutated-by-callback"
+			sawEnv = true
+			return nil, nil
+		}),
+	)
+	configuredEnv[envName] = "mutated-after-new"
+
+	output, err := broker.callTool(context.Background(), callToolInput{
+		Selector:  "env_stdio.environment",
+		Arguments: map[string]any{},
+	})
+	require.NoError(t, err)
+	require.True(t, sawEnv)
+	require.Len(t, output.Content, 1)
+	textContent, ok := output.Content[0].(tmcp.TextContent)
+	require.True(t, ok)
+	require.Equal(t, envValue, textContent.Text)
 }
 
 func TestClientOptionsProvider_StdioMetadataAndDoesNotBreakStdio(t *testing.T) {
@@ -1832,6 +1873,47 @@ func TestNormalizeConnectionConfigValidation(t *testing.T) {
 	}, true)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "ad-hoc MCP only supports HTTP")
+}
+
+func TestNormalizeConnectionConfigEnv(t *testing.T) {
+	sourceEnv := map[string]string{"TOKEN": "configured"}
+	cfg, kind, err := normalizeConnectionConfig(legacymcp.ConnectionConfig{
+		Command: "go",
+		Env:     sourceEnv,
+	}, false)
+	require.NoError(t, err)
+	require.Equal(t, transportStdio, kind)
+	require.Equal(t, sourceEnv, cfg.Env)
+
+	sourceEnv["TOKEN"] = "mutated-source"
+	require.Equal(t, "configured", cfg.Env["TOKEN"])
+	cfg.Env["TOKEN"] = "mutated-normalized"
+	require.Equal(t, "mutated-source", sourceEnv["TOKEN"])
+
+	cfg, _, err = normalizeConnectionConfig(legacymcp.ConnectionConfig{
+		Command: "go",
+		Env:     map[string]string{},
+	}, false)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Env)
+	require.Empty(t, cfg.Env)
+
+	cfg, _, err = normalizeConnectionConfig(legacymcp.ConnectionConfig{
+		Command: "go",
+	}, false)
+	require.NoError(t, err)
+	require.Nil(t, cfg.Env)
+}
+
+func TestCloneConnectionConfigEnv(t *testing.T) {
+	sourceEnv := map[string]string{"TOKEN": "configured"}
+	cfg := cloneConnectionConfig(legacymcp.ConnectionConfig{Env: sourceEnv})
+	require.Equal(t, sourceEnv, cfg.Env)
+
+	sourceEnv["TOKEN"] = "mutated-source"
+	require.Equal(t, "configured", cfg.Env["TOKEN"])
+	cfg.Env["TOKEN"] = "mutated-clone"
+	require.Equal(t, "mutated-source", sourceEnv["TOKEN"])
 }
 
 func TestNormalizeNamedServerAllowsCustomScheme(t *testing.T) {
