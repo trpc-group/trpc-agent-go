@@ -153,9 +153,10 @@ The framework runs the following finalization sequence:
 2. **Synthesize ordinary error messages for unstarted calls**: append an ordinary tool
    error message (for example, `tool call not executed: context deadline exceeded`,
    with no `StateDelta`) for B and every remaining unstarted call in the batch.
-   Synthesizing these messages does **not** invoke B, run its `AfterTool`, collect its
-   `StateDelta`, or schedule a retry. Calls that already started and returned a
-   cancellation error keep their ordinary execution-error behavior.
+   Synthesizing these messages does **not** invoke B, run its `AfterTool` or
+   post-tool-result hooks, collect its `StateDelta`, schedule a retry, or record the
+   unstarted call as a failed execution in `ExecutionTrace`. Calls that already started
+   and returned a cancellation error keep their ordinary execution-error behavior.
 3. **Run normal `AfterToolMessages` rewriting**: pass the merged event (A's result
    plus synthesized error messages for unstarted calls) through `AfterToolMessages` on
    the original batch context, keeping the same hook-context semantics as all other

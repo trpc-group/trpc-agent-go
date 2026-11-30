@@ -107,8 +107,15 @@ func TestCancellationDispatch_PersistsCompletedSequentialResult(t *testing.T) {
 				{ID: "call-second", Function: model.FunctionDefinitionParam{Name: "second"}},
 				{ID: "call-third", Function: model.FunctionDefinitionParam{Name: "third"}},
 			}
+			var postHookToolIDs []string
 			eventChan := make(chan *event.Event, 4)
-			got, err := NewFunctionCallResponseProcessor(false, callbacks).handleFunctionCallsAndSendEvent(
+			got, err := NewFunctionCallResponseProcessor(
+				false,
+				callbacks,
+				WithPostToolResultHook(func(_ context.Context, _ *agent.Invocation, ev *event.Event) {
+					postHookToolIDs = append(postHookToolIDs, ev.GetToolResultIDs()...)
+				}),
+			).handleFunctionCallsAndSendEvent(
 				ctx, inv, newToolCallResponseWithCalls(calls), tools, eventChan,
 			)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -116,12 +123,13 @@ func TestCancellationDispatch_PersistsCompletedSequentialResult(t *testing.T) {
 			require.Equal(t, []string{"first"}, executed)
 			require.Equal(t, []string{"first"}, beforeTools)
 			require.Equal(t, []string{"first"}, afterTools)
+			require.Equal(t, []string{"call-first"}, postHookToolIDs)
 			require.Zero(t, third.stateDeltaCalls)
 			require.Len(t, persisted, 1)
 			require.Equal(t, []string{"call-first", "call-second", "call-third"}, persisted[0].GetToolResultIDs())
 			for i, choice := range persisted[0].Choices[1:] {
 				require.Equal(t, i+1, choice.Index)
-				require.Equal(t, "tool call not executed: context deadline exceeded", choice.Message.Content)
+				require.Equal(t, ErrorToolCallNotExecutedDeadlineExceeded, choice.Message.Content)
 			}
 			require.Contains(t, persisted[0].Choices[0].Message.Content, "committed")
 			require.Equal(t, []byte("first"), persisted[0].StateDelta["completed"])
@@ -131,13 +139,9 @@ func TestCancellationDispatch_PersistsCompletedSequentialResult(t *testing.T) {
 			executionTrace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
 			require.NotNil(t, executionTrace)
 			require.Len(t, executionTrace.Steps, 1)
-			require.Len(t, executionTrace.Steps[0].Tools, 3)
+			require.Len(t, executionTrace.Steps[0].Tools, 1)
 			require.Equal(t, "call-first", executionTrace.Steps[0].Tools[0].ID)
 			require.Equal(t, "committed", executionTrace.Steps[0].Tools[0].Result)
-			require.Equal(t, "call-second", executionTrace.Steps[0].Tools[1].ID)
-			require.Contains(t, executionTrace.Steps[0].Tools[1].Error, context.DeadlineExceeded.Error())
-			require.Equal(t, "call-third", executionTrace.Steps[0].Tools[2].ID)
-			require.Contains(t, executionTrace.Steps[0].Tools[2].Error, context.DeadlineExceeded.Error())
 		})
 	}
 }

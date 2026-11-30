@@ -107,6 +107,9 @@ func executionTraceToolFromResult(
 	result toolResult,
 	finalMessages map[string]executionTraceToolMessage,
 ) (atrace.Tool, bool) {
+	if result.unstarted {
+		return atrace.Tool{}, false
+	}
 	original, ok := executionTraceFirstToolMessage(result.event)
 	if !ok {
 		return atrace.Tool{}, false

@@ -60,6 +60,9 @@ const (
 	ErrorMarshalResult = "Error: failed to marshal result"
 	// ErrorFormatResult is the error message for failed to format result.
 	ErrorFormatResult = "Error: failed to format tool result"
+	// ErrorToolCallNotExecutedDeadlineExceeded is the synthesized tool error
+	// message for sequential calls rejected before starting due to a batch deadline.
+	ErrorToolCallNotExecutedDeadlineExceeded = "tool call not executed: context deadline exceeded"
 )
 
 const (
@@ -137,6 +140,10 @@ type toolResult struct {
 	toolArgs   []byte
 	toolName   string
 	traceError string
+	// unstarted marks synthesized results paired with calls rejected before
+	// execution started, so hooks and execution traces do not treat them as
+	// executed or failed tool runs.
+	unstarted bool
 }
 
 type toolRoundFinalization struct {
@@ -974,8 +981,10 @@ func hasCompletedToolEvent(results []toolResult) bool {
 
 // appendUnstartedDeadlineToolResults synthesizes ordinary error tool results
 // for calls rejected before starting due to a batch deadline, without invoking
-// tools, callbacks, or state-delta providers, so the batch can flow through
-// the normal merge, AfterToolMessages, and deadline-persistence path.
+// tools, callbacks, state-delta providers, or post-tool-result hooks, so the
+// batch can flow through the normal merge, AfterToolMessages, and
+// deadline-persistence path. Synthesized entries are marked unstarted so
+// execution traces do not record them as failed tool executions.
 func (p *FunctionCallResponseProcessor) appendUnstartedDeadlineToolResults(
 	toolResults []toolResult,
 	invocation *agent.Invocation,
@@ -983,10 +992,9 @@ func (p *FunctionCallResponseProcessor) appendUnstartedDeadlineToolResults(
 	toolCalls []model.ToolCall,
 	firstUnstarted int,
 ) []toolResult {
-	errMsg := "tool call not executed: " + context.DeadlineExceeded.Error()
 	for i := firstUnstarted; i < len(toolCalls); i++ {
 		tc := toolCalls[i]
-		choice := p.createErrorChoice(i, tc.ID, errMsg)
+		choice := p.createErrorChoice(i, tc.ID, ErrorToolCallNotExecutedDeadlineExceeded)
 		choice.Message.ToolName = tc.Function.Name
 		toolEvent := newToolCallResponseEvent(
 			invocation,
@@ -999,7 +1007,8 @@ func (p *FunctionCallResponseProcessor) appendUnstartedDeadlineToolResults(
 			event:      toolEvent,
 			toolArgs:   tc.Function.Arguments,
 			toolName:   tc.Function.Name,
-			traceError: errMsg,
+			traceError: ErrorToolCallNotExecutedDeadlineExceeded,
+			unstarted:  true,
 		})
 	}
 	return toolResults
@@ -2675,7 +2684,9 @@ func (p *FunctionCallResponseProcessor) attachStateDeltaToToolResults(
 				result.event,
 			)
 		}
-		p.runPostToolResultHooks(ctx, invocation, result.event)
+		if !result.unstarted {
+			p.runPostToolResultHooks(ctx, invocation, result.event)
+		}
 		if len(result.event.StateDelta) > 0 {
 			priorStateDelta = append(
 				priorStateDelta,

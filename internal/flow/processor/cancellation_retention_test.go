@@ -47,7 +47,6 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 					ctx = parent
 				}
 				hooks := 0
-				const notExecutedErr = "tool call not executed: context deadline exceeded"
 				mgr := plugin.MustNewManager(afterToolMessagesTestPlugin{hook: func(hookCtx context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
 					hooks++
 					// AfterToolMessages runs on the original batch context across all paths.
@@ -62,7 +61,7 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 							msgs[i].Content = "display-A"
 						}
 						if msgs[i].ToolID == "call-B" && timing != "attempted" {
-							require.Equal(t, notExecutedErr, msgs[i].Content)
+							require.Equal(t, ErrorToolCallNotExecutedDeadlineExceeded, msgs[i].Content)
 						}
 					}
 					return &plugin.AfterToolMessagesResult{ToolResultMessages: msgs}, nil
@@ -147,7 +146,7 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 						require.ErrorIs(t, err, context.DeadlineExceeded)
 						trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
 						require.Len(t, trace.Steps, 1)
-						require.Len(t, trace.Steps[0].Tools, 2)
+						require.Len(t, trace.Steps[0].Tools, 1)
 						require.Equal(t, "call-A", trace.Steps[0].Tools[0].ID)
 						require.Equal(t, "A", trace.Steps[0].Tools[0].Name)
 						require.Nil(t, trace.Steps[0].Tools[0].Result)
@@ -168,13 +167,18 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 				require.Equal(t, []string{"call-A", "call-B"}, saved.GetToolResultIDs())
 				if timing == "attempted" {
 					require.Contains(t, saved.Choices[1].Message.Content, context.DeadlineExceeded.Error())
-					require.NotContains(t, saved.Choices[1].Message.Content, "tool call not executed:")
+					require.NotEqual(t, ErrorToolCallNotExecutedDeadlineExceeded, saved.Choices[1].Message.Content)
 				} else {
-					require.Equal(t, notExecutedErr, saved.Choices[1].Message.Content)
+					require.Equal(t, ErrorToolCallNotExecutedDeadlineExceeded, saved.Choices[1].Message.Content)
 				}
 				require.Equal(t, "display-A", saved.Choices[0].Message.Content)
 				require.Equal(t, []byte(`"A"`), saved.StateDelta["completed"])
 				trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
+				if timing == "attempted" {
+					require.Len(t, trace.Steps[0].Tools, 2)
+				} else {
+					require.Len(t, trace.Steps[0].Tools, 1, "synthesized unstarted calls must not be recorded as failed tools in trace")
+				}
 				require.Equal(t, "display-A", trace.Steps[0].Tools[0].Result)
 				next := agent.NewInvocation(agent.WithInvocationAgent(&mockAgentWithTools{name: inv.AgentName}), agent.WithInvocationSession(reloaded), agent.WithInvocationMessage(model.NewUserMessage("continue")))
 				req := &model.Request{Tools: tools}
@@ -251,7 +255,7 @@ func TestCancellationRetention_RewriteFailureOmitsErrorOutputFromTrace(t *testin
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
 	require.Len(t, trace.Steps, 1)
-	require.Len(t, trace.Steps[0].Tools, 2)
+	require.Len(t, trace.Steps[0].Tools, 1)
 	completed := trace.Steps[0].Tools[0]
 	require.Equal(t, "call-A", completed.ID)
 	require.Equal(t, "A", completed.Name)

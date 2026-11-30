@@ -104,7 +104,7 @@ flowchart LR
 此时框架会执行以下收尾流程：
 
 1. **保留已完成结果**：保留 A 的输出、`StateDelta` 以及原生提供方载荷（例如 Responses 续接数据）。
-2. **为未启动调用合成错误消息**：为被拒绝的 B 及后续所有尚未开始的调用补充普通工具错误消息（如 `tool call not executed: context deadline exceeded`），不带 `StateDelta`。合成消息**不会**调用 B、触发 B 的 `AfterTool`、收集 B 的 `StateDelta` 或安排重试。已经开始执行后才返回取消错误的工具仍保留原有执行错误语义。
+2. **为未启动调用合成错误消息**：为被拒绝的 B 及后续所有尚未开始的调用补充普通工具错误消息（如 `tool call not executed: context deadline exceeded`），不带 `StateDelta`。合成消息**不会**调用 B、触发 B 的 `AfterTool` / 后置工具结果钩子、收集 B 的 `StateDelta`、安排重试，也不会在执行轨迹（ExecutionTrace）中把未启动调用误记为执行失败的工具。已经开始执行后才返回取消错误的工具仍保留原有执行错误语义。
 3. **沿用常规 `AfterToolMessages` 重写**：将完整合并事件（A 的结果 + B 等的合成错误消息）按常规路径传入 `AfterToolMessages`（传入原批次 `ctx`，与其他所有 `AfterToolMessages` 调用点保持一致的上下文语义）。
 4. **有界持久化与失败兜底**：
    - 若重写成功，框架通过现有的有界超时机制尝试持久化该合并事件（单份有界收尾预算，属于尽力而为的存储尝试，持久化本身仍可能失败）。持久化成功后，下一轮模型请求既能使用 A 的重写结果，也能看到 B 未执行的错误说明，且每个工具调用都有配对的工具消息。
