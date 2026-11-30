@@ -74,29 +74,70 @@ func TestDecisionSearch(t *testing.T) {
 
 func TestDecisionRanking(t *testing.T) {
 	req := &responses.ToolSearchRequest{Query: "lookup"}
-	probabilities := []float64{0.5, 0.49, 0.9, 0.7, 0.9, 0.8, 0.5}
+	probabilities := []float64{0.5, 0.49, 1, 0.7, 1, 0.8, 0.5, 0}
 	answers := make(map[string]decision.Answer)
 	for i := range probabilities {
 		id := strconv.Itoa(i)
 		req.Candidates = append(req.Candidates, responses.ToolSearchEntry{Name: id, Tool: named("lookup")})
 		answers[id] = decision.Answer{Status: decision.Answered, Probability: &probabilities[i]}
 	}
-	h, err := NewDecision(decideFunc(func(context.Context, decision.Request) (*decision.Response, error) {
+	d := decideFunc(func(_ context.Context, r decision.Request) (*decision.Response, error) {
+		if len(r.Questions) != len(probabilities) {
+			return nil, errors.New("expected one question per candidate")
+		}
 		return &decision.Response{Answers: answers}, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
+	})
+	for _, tc := range []struct {
+		name string
+		opts []DecisionOption
+		want []string
+	}{
+		{"default", nil, []string{"2", "4", "5", "3", "0", "6"}},
+		{"limit", []DecisionOption{WithDecisionMaxResults(5)}, []string{"2", "4", "5", "3", "0"}},
+		{"lower threshold", []DecisionOption{WithDecisionMinProbability(0.49)}, []string{"2", "4", "5", "3", "0", "6", "1"}},
+		{"all answered", []DecisionOption{WithDecisionMinProbability(0)}, []string{"2", "4", "5", "3", "0", "6", "1", "7"}},
+		{"pure top k", []DecisionOption{WithDecisionMinProbability(0), WithDecisionMaxResults(7)}, []string{"2", "4", "5", "3", "0", "6", "1"}},
+		{"only certain", []DecisionOption{WithDecisionMinProbability(1), WithDecisionMaxResults(5)}, []string{"2", "4"}},
+		{"last limit wins", []DecisionOption{WithDecisionMaxResults(4), WithDecisionMaxResults(1)}, []string{"2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := NewDecision(d, tc.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := h(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name)
+			}
+			if !slices.Equal(names, tc.want) {
+				t.Fatalf("got %v, want %v", names, tc.want)
+			}
+		})
 	}
-	entries, err := h(context.Background(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name)
-	}
-	if !slices.Equal(names, []string{"2", "4", "5", "3", "0"}) {
-		t.Fatalf("ranked candidates %v", names)
+}
+
+func TestDecisionInvalidOptions(t *testing.T) {
+	d := decideFunc(func(context.Context, decision.Request) (*decision.Response, error) {
+		t.Fatal("invalid options should fail at construction")
+		return nil, nil
+	})
+	for name, opt := range map[string]DecisionOption{
+		"nil":                  nil,
+		"negative limit":       WithDecisionMaxResults(-1),
+		"zero limit":           WithDecisionMaxResults(0),
+		"negative probability": WithDecisionMinProbability(-0.1),
+		"above one":            WithDecisionMinProbability(1.1),
+		"NaN":                  WithDecisionMinProbability(math.NaN()),
+		"positive infinity":    WithDecisionMinProbability(math.Inf(1)),
+		"negative infinity":    WithDecisionMinProbability(math.Inf(-1)),
+	} {
+		if h, err := NewDecision(d, opt); err == nil || h != nil {
+			t.Errorf("%s: expected a constructor error", name)
+		}
 	}
 }
 

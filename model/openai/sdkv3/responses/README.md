@@ -250,6 +250,28 @@ is `lookup_invoice` even if the registered tool is named `billing_lookup_invoice
 A new entry can omit `Name` to use the tool's declaration name. An empty
 `Namespace` declares a top-level function.
 
+To search with a `decision.Decider`, use `responses/toolsearch.NewDecision`.
+By default the handler returns all answered candidates with probability ≥ 0.5,
+in descending probability order. Ties keep their candidate order. A broad
+query can load many tool definitions. For example, to load at most five
+matches per search with a custom threshold:
+
+```go
+// decider implements decision.Decider.
+handler, err := toolsearch.NewDecision(decider,
+    toolsearch.WithDecisionMinProbability(0.6),
+    toolsearch.WithDecisionMaxResults(5),
+)
+if err != nil {
+    return err
+}
+llm := responses.New(modelName, responses.WithClientToolSearch(handler))
+```
+
+Both options apply after evaluation. Setting the minimum to zero includes
+zero-probability answers, so pairing it with a limit selects the highest-ranked
+answered candidates even when their scores are low.
+
 This handler returns matching invoice candidates or loads an external tool
 when the local catalog has no match.
 
