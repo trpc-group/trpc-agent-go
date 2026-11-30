@@ -18,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/toolcall"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -292,4 +294,77 @@ func TestCancellationDispatch_ModelPreparation(t *testing.T) {
 			require.Zero(t, iterModel.iterCalls)
 		})
 	}
+}
+
+func TestCancellationDispatch_ExecuteSingleToolCallRejectsCanceledContext(t *testing.T) {
+	t.Run("free_concurrency_limiter", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		limiter := toolcall.NewLimiter(tool.ConcurrencyConfig{MaxConcurrency: 1})
+		calls, afterCalls := 0, 0
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			calls++
+			return "ok", nil
+		}, function.WithName("limited"))
+		callbacks := tool.NewCallbacks().RegisterAfterTool(func(context.Context, *tool.AfterToolArgs) (*tool.AfterToolResult, error) {
+			afterCalls++
+			return nil, nil
+		})
+		events := make(chan *event.Event, 4)
+		_, err := executeSingleToolCall(ctx, singleToolCallConfig{
+			ToolCall:      model.ToolCall{ID: "call-1", Function: model.FunctionDefinitionParam{Name: "limited", Arguments: []byte(`{}`)}},
+			Tools:         map[string]tool.Tool{"limited": tl},
+			InvocationID:  "inv-1",
+			EventChan:     events,
+			Span:          trace.SpanFromContext(ctx),
+			ToolCallbacks: callbacks,
+			State:         State{},
+			Concurrency:   limiter,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, calls)
+		require.Zero(t, afterCalls)
+		require.Empty(t, events)
+		// Limiter capacity must remain available.
+		liveCtx, liveCancel := context.WithTimeout(context.Background(), time.Second)
+		defer liveCancel()
+		release, acquireErr := limiter.Acquire(liveCtx, "limited")
+		require.NoError(t, acquireErr)
+		release()
+	})
+
+	t.Run("unknown_tool", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := executeSingleToolCall(ctx, singleToolCallConfig{
+			ToolCall:     model.ToolCall{ID: "call-missing", Function: model.FunctionDefinitionParam{Name: "missing", Arguments: []byte(`{}`)}},
+			Tools:        map[string]tool.Tool{},
+			InvocationID: "inv-1",
+			Span:         trace.SpanFromContext(ctx),
+			State:        State{},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("without_limiter", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			calls++
+			return "ok", nil
+		}, function.WithName("write"))
+		events := make(chan *event.Event, 4)
+		_, err := executeSingleToolCall(ctx, singleToolCallConfig{
+			ToolCall:     model.ToolCall{ID: "call-write", Function: model.FunctionDefinitionParam{Name: "write", Arguments: []byte(`{}`)}},
+			Tools:        map[string]tool.Tool{"write": tl},
+			InvocationID: "inv-1",
+			EventChan:    events,
+			Span:         trace.SpanFromContext(ctx),
+			State:        State{},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, calls)
+		require.Empty(t, events)
+	})
 }

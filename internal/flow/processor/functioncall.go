@@ -174,10 +174,22 @@ func admissionError(err error) error {
 	return err
 }
 
-func isAdmissionCancellation(ctx context.Context, err error) bool {
-	var rejected *toolAdmissionError
+func admissionErrorForContext(ctx context.Context, err error) error {
+	if err == nil || ctx == nil {
+		return err
+	}
 	ctxErr := ctx.Err()
-	return errors.As(err, &rejected) && ctxErr != nil && errors.Is(err, ctxErr)
+	if ctxErr == nil || !errors.Is(err, ctxErr) {
+		return err
+	}
+	return admissionError(err)
+}
+
+func isDeadlineAdmissionCancellation(ctx context.Context, err error) bool {
+	var rejected *toolAdmissionError
+	return errors.As(err, &rejected) &&
+		errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 type toolCallExecution struct {
@@ -369,6 +381,11 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 	// maybe the Option two is better.
 	// Allow users to intervene in error handling through callbacks.
 	if _, ok := agent.AsStopError(err); ok {
+		invocation.EndInvocation = true
+		return
+	}
+	var rejected *toolAdmissionError
+	if errors.As(err, &rejected) {
 		invocation.EndInvocation = true
 		return
 	}
@@ -888,9 +905,10 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsWithRequest(
 			ctx, invocation, llmResponse, tools, eventChan, i, tc,
 		)
 		if err != nil {
-			if !isAdmissionCancellation(ctx, err) || len(toolResults) == 0 {
-				// A callback can cancel only its child context. Preserve prior
-				// execution metadata without enabling batch finalization.
+			if !isDeadlineAdmissionCancellation(ctx, err) || len(toolResults) == 0 {
+				// Explicit batch cancellation and callback child-context cancellation
+				// do not enable deadline retention or batch state finalization.
+				// Preserve prior execution metadata without unrewritten output.
 				recordExecutionTraceToolResultsWithoutOutput(ctx, invocation, toolResults)
 				recordExecutionTraceToolResult(ctx, invocation, result)
 				return nil, err
@@ -963,7 +981,7 @@ func (p *FunctionCallResponseProcessor) rewriteRetainedToolMessages(
 	firstUnstarted int,
 ) error {
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil
+		return errors.New("deadline retention requires deadline exceeded context")
 	}
 	// Pair every remaining call with a framework status so history keeps the
 	// completed results and tells the next model which calls never started.
@@ -2874,7 +2892,7 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	execution.modifiedArgs = toolCall.Function.Arguments
 	execution.shouldIgnoreError = shouldIgnoreError
 	if err != nil || tl == nil {
-		return execution, admissionError(err)
+		return execution, admissionErrorForContext(ctx, err)
 	}
 	release, err := acquireToolCapacity(ctx, toolCall.Function.Name)
 	if err != nil {
@@ -3661,7 +3679,7 @@ func (p *FunctionCallResponseProcessor) executeToolWithCallbacks(
 		toolDeclaration,
 	)
 	if err != nil {
-		return ctx, nil, toolCall.Function.Arguments, false, false, admissionError(err)
+		return ctx, nil, toolCall.Function.Arguments, false, false, admissionErrorForContext(ctx, err)
 	}
 	rememberExecutingToolArgs(ctx, toolCall.Function.Arguments)
 	if customResult != nil {
@@ -3679,7 +3697,7 @@ func (p *FunctionCallResponseProcessor) executeToolWithCallbacks(
 		toolDeclaration,
 	)
 	if err != nil {
-		return ctx, nil, toolCall.Function.Arguments, false, false, admissionError(err)
+		return ctx, nil, toolCall.Function.Arguments, false, false, admissionErrorForContext(ctx, err)
 	}
 	ctx = withStateDeltaSessionBaseline(ctx, invocation)
 	rememberExecutingToolArgs(ctx, toolCall.Function.Arguments)
@@ -3699,7 +3717,7 @@ func (p *FunctionCallResponseProcessor) executeToolWithCallbacks(
 		toolDeclaration,
 	)
 	if err != nil {
-		return ctx, nil, toolCall.Function.Arguments, false, false, admissionError(err)
+		return ctx, nil, toolCall.Function.Arguments, false, false, admissionErrorForContext(ctx, err)
 	}
 	if permissionResult != nil {
 		ctx = withSkippedToolStateDelta(ctx)

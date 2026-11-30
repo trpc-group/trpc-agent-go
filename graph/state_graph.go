@@ -6098,8 +6098,31 @@ type singleToolCallConfig struct {
 func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (model.Message, error) {
 	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
 	originalInvocation, traceStepID := graphToolTraceContext(ctx, config.State)
+	recordAdmissionCancellation := func(err error) (model.Message, error) {
+		if config.Span != nil {
+			config.Span.RecordError(err)
+			config.Span.SetStatus(codes.Error, err.Error())
+		}
+		recordGraphToolExecutionTrace(
+			ctx,
+			originalInvocation,
+			traceStepID,
+			config.TraceRecorder,
+			config.ToolCallIndex,
+			name,
+			id,
+			config.ToolCall.Function.Arguments,
+			nil,
+			nil,
+			err,
+		)
+		return model.Message{}, err
+	}
 	t := config.Tools[name]
 	if t == nil {
+		if err := ctx.Err(); err != nil {
+			return recordAdmissionCancellation(err)
+		}
 		err := fmt.Errorf("tool %s not found", name)
 		config.Span.SetAttributes(attribute.String("trpc.go.agent.error", err.Error()))
 		recordGraphToolExecutionTrace(
@@ -6141,6 +6164,9 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 			return model.Message{}, traceErr
 		}
 		defer release()
+	}
+	if err := ctx.Err(); err != nil {
+		return recordAdmissionCancellation(err)
 	}
 
 	startTime := time.Now()

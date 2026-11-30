@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
 func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
@@ -128,6 +129,19 @@ func TestCancellationRetention_RewritesBeforePersistence(t *testing.T) {
 				if timing == "explicit_cancel" {
 					require.ErrorIs(t, err, context.Canceled)
 					require.Len(t, reloaded.Events, 2)
+					trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
+					require.Len(t, trace.Steps, 1)
+					require.Len(t, trace.Steps[0].Tools, 2)
+					require.Equal(t, "call-A", trace.Steps[0].Tools[0].ID)
+					require.Equal(t, "A", trace.Steps[0].Tools[0].Name)
+					require.Nil(t, trace.Steps[0].Tools[0].Result)
+					require.Nil(t, trace.Steps[0].Tools[0].Arguments)
+					require.Empty(t, trace.Steps[0].Tools[0].Error)
+					require.Equal(t, "call-B", trace.Steps[0].Tools[1].ID)
+					require.Contains(t, trace.Steps[0].Tools[1].Error, context.Canceled.Error())
+					encoded, encodeErr := json.Marshal(trace)
+					require.NoError(t, encodeErr)
+					require.NotContains(t, string(encoded), "raw-A")
 					return
 				}
 				if rewriteFails {
@@ -249,4 +263,74 @@ func TestCancellationRetention_RewriteFailureOmitsErrorOutputFromTrace(t *testin
 	encoded, err := json.Marshal(trace)
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "private")
+}
+
+func TestCancellationRetention_ExplicitCancelSkipsFinalizationAndRedactsTrace(t *testing.T) {
+	inv, traceCtx := newExecutionTraceProcessorInvocation(t)
+	ctx, cancel := context.WithCancel(traceCtx)
+	defer cancel()
+
+	afterMsgHooks := 0
+	inv.Plugins = plugin.MustNewManager(afterToolMessagesTestPlugin{hook: func(_ context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		afterMsgHooks++
+		msgs := append([]model.Message(nil), args.ToolResultMessages...)
+		for i := range msgs {
+			msgs[i].Content = "redacted"
+		}
+		return &plugin.AfterToolMessagesResult{ToolResultMessages: msgs}, nil
+	}})
+
+	postHooks := 0
+	first := &statefulFunctionTool[struct{}, string]{
+		FunctionTool: function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			cancel()
+			return "private-A-output", nil
+		}, function.WithName("A")),
+	}
+	secondCalls := 0
+	second := &mockCallableTool{
+		declaration: &tool.Declaration{Name: "B"},
+		callFn: func(context.Context, []byte) (any, error) {
+			secondCalls++
+			return "unexpected", nil
+		},
+	}
+	calls := []model.ToolCall{
+		{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A", Arguments: []byte(`{"secret":"private-A-arg"}`)}},
+		{ID: "call-B", Function: model.FunctionDefinitionParam{Name: "B", Arguments: []byte(`{}`)}},
+	}
+	proc := NewFunctionCallResponseProcessor(
+		false,
+		nil,
+		WithPostToolResultHook(func(context.Context, *agent.Invocation, *event.Event) {
+			postHooks++
+		}),
+	)
+	merged, err := proc.handleFunctionCalls(
+		ctx,
+		inv,
+		newToolCallResponseWithCalls(calls),
+		map[string]tool.Tool{"A": first, "B": second},
+		make(chan *event.Event, 4),
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, merged)
+	require.Zero(t, secondCalls)
+	require.Zero(t, afterMsgHooks)
+	require.Zero(t, first.stateDeltaCalls)
+	require.Zero(t, postHooks)
+
+	trace := agent.BuildExecutionTrace(inv, atrace.TraceStatusFailed)
+	require.Len(t, trace.Steps, 1)
+	require.Len(t, trace.Steps[0].Tools, 2)
+	require.Equal(t, "call-A", trace.Steps[0].Tools[0].ID)
+	require.Equal(t, "A", trace.Steps[0].Tools[0].Name)
+	require.Nil(t, trace.Steps[0].Tools[0].Result)
+	require.Nil(t, trace.Steps[0].Tools[0].Arguments)
+	require.Empty(t, trace.Steps[0].Tools[0].Error)
+	require.Equal(t, "call-B", trace.Steps[0].Tools[1].ID)
+	require.Contains(t, trace.Steps[0].Tools[1].Error, context.Canceled.Error())
+	encoded, err := json.Marshal(trace)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "private-A")
 }

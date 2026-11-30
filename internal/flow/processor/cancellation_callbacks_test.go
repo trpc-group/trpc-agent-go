@@ -12,11 +12,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -189,4 +191,97 @@ func TestCancellationDispatch_StreamPreparation(t *testing.T) {
 	require.Equal(t, 1, tl.capabilityCalls)
 	require.Zero(t, tl.calls)
 	require.Zero(t, afterCalls)
+}
+
+func TestCancellationDispatch_LiveContextCallbackTimeoutDoesNotAbortBatch(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		for _, source := range []string{"before_tool", "plugin_before_tool", "permission"} {
+			t.Run(fmt.Sprintf("parallel=%t/%s", parallel, source), func(t *testing.T) {
+				ctx := context.Background()
+				rpcTimeoutErr := fmt.Errorf("policy service rpc: %w", context.DeadlineExceeded)
+				callbacks := tool.NewCallbacks()
+				var invOpts []agent.InvocationOptions
+				if source == "before_tool" {
+					callbacks.RegisterBeforeTool(func(_ context.Context, args *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						if args.ToolName == "A" {
+							return nil, rpcTimeoutErr
+						}
+						return nil, nil
+					})
+				}
+				if source == "plugin_before_tool" {
+					mgr := plugin.MustNewManager(&hookPlugin{name: "rpc-timeout", reg: func(r *plugin.Registry) {
+						r.BeforeTool(func(_ context.Context, args *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+							if args.ToolName == "A" {
+								return nil, rpcTimeoutErr
+							}
+							return nil, nil
+						})
+					}})
+					invOpts = append(invOpts, agent.WithInvocationPlugins(mgr))
+				}
+				if source == "permission" {
+					invOpts = append(invOpts, agent.WithInvocationRunOptions(agent.NewRunOptions(
+						agent.WithToolPermissionPolicyFunc(func(_ context.Context, req *tool.PermissionRequest) (tool.PermissionDecision, error) {
+							if req.ToolName == "A" {
+								return tool.PermissionDecision{}, rpcTimeoutErr
+							}
+							return tool.PermissionDecision{Action: tool.PermissionActionAllow}, nil
+						}),
+					)))
+				}
+				inv := agent.NewInvocation(invOpts...)
+				var aCalls, bCalls atomic.Int32
+				tools := map[string]tool.Tool{
+					"A": &mockCallableTool{
+						declaration: &tool.Declaration{Name: "A"},
+						callFn: func(context.Context, []byte) (any, error) {
+							aCalls.Add(1)
+							return "unexpected-A", nil
+						},
+					},
+					"B": &mockCallableTool{
+						declaration: &tool.Declaration{Name: "B"},
+						callFn: func(callCtx context.Context, _ []byte) (any, error) {
+							require.NoError(t, callCtx.Err())
+							bCalls.Add(1)
+							return "ok-B", nil
+						},
+					},
+				}
+				p := NewFunctionCallResponseProcessor(parallel, callbacks)
+				execA, errA := p.executeToolCall(
+					ctx,
+					inv,
+					model.ToolCall{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A"}},
+					tools,
+					0,
+					nil,
+				)
+				require.ErrorIs(t, errA, context.DeadlineExceeded)
+				require.True(t, execA.shouldIgnoreError, "live-context RPC timeout must remain an ignorable tool error")
+				var rejected *toolAdmissionError
+				require.False(t, errors.As(errA, &rejected))
+
+				calls := []model.ToolCall{
+					{ID: "call-A", Function: model.FunctionDefinitionParam{Name: "A", Arguments: []byte(`{}`)}},
+					{ID: "call-B", Function: model.FunctionDefinitionParam{Name: "B", Arguments: []byte(`{}`)}},
+				}
+				merged, err := p.handleFunctionCalls(
+					ctx,
+					inv,
+					newToolCallResponseWithCalls(calls),
+					tools,
+					make(chan *event.Event, 4),
+				)
+				require.NoError(t, err)
+				require.NotNil(t, merged)
+				require.Zero(t, aCalls.Load())
+				require.EqualValues(t, 1, bCalls.Load())
+				require.Equal(t, []string{"call-A", "call-B"}, merged.GetToolResultIDs())
+				require.Contains(t, merged.Choices[0].Message.Content, "policy service rpc")
+				require.Contains(t, merged.Choices[1].Message.Content, "ok-B")
+			})
+		}
+	}
 }
