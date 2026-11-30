@@ -267,6 +267,9 @@ type protocolAgent struct {
 	promptDrainTimeout time.Duration
 	promptStopTimeout  time.Duration
 	shuttingDown       bool
+	mcpSetupCtx        context.Context
+	mcpSetupCancel     context.CancelFunc
+	mcpSetupWG         sync.WaitGroup
 	mu                 sync.Mutex
 }
 
@@ -302,11 +305,14 @@ type sessionState struct {
 }
 
 func newProtocolAgent(server *Server) *protocolAgent {
+	setupCtx, setupCancel := context.WithCancel(context.Background())
 	return &protocolAgent{
 		server:             server,
 		sessions:           make(map[string]*sessionState),
 		promptDrainTimeout: defaultPromptDrainTimeout,
 		promptStopTimeout:  defaultPromptStopTimeout,
+		mcpSetupCtx:        setupCtx,
+		mcpSetupCancel:     setupCancel,
 	}
 }
 
@@ -393,7 +399,18 @@ func (a *protocolAgent) NewSession(
 		)
 		return acpsdk.NewSessionResponse{}, protocolShuttingDownError()
 	}
-	tools, toolSets, err := initializeMCPServers(ctx, request.McpServers)
+	setupCtx, finishSetup, err := a.beginMCPSetup(ctx)
+	if err != nil {
+		log.DebugContext(
+			ctx,
+			"Rejected ACP session because the connection is shutting down",
+			"cwd",
+			request.Cwd,
+		)
+		return acpsdk.NewSessionResponse{}, err
+	}
+	defer finishSetup()
+	tools, toolSets, err := initializeMCPServers(setupCtx, request.McpServers)
 	if err != nil {
 		log.DebugContext(
 			ctx,
@@ -480,6 +497,35 @@ func (a *protocolAgent) isShuttingDown() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.shuttingDown
+}
+
+// beginMCPSetup registers session MCP initialization with connection shutdown.
+// Shutdown cancels the returned context and waits until finish is called.
+// finish runs after NewSession performs the existing MCP cleanup, so a stdio
+// process cannot be started after Serve returns. finish is idempotent.
+func (a *protocolAgent) beginMCPSetup(
+	ctx context.Context,
+) (context.Context, func(), error) {
+	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return nil, nil, protocolShuttingDownError()
+	}
+	a.mcpSetupWG.Add(1)
+	parent := a.mcpSetupCtx
+	a.mu.Unlock()
+
+	setupCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(parent, cancel)
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			stop()
+			cancel()
+			a.mcpSetupWG.Done()
+		})
+	}
+	return setupCtx, finish, nil
 }
 
 func protocolShuttingDownError() error {
@@ -1042,6 +1088,9 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 	}
 	a.sessions = make(map[string]*sessionState)
 	a.mu.Unlock()
+	// Cancel MCP setup before waiting. In-flight initialization observes this
+	// context, and Serve does not return until those calls finish.
+	a.mcpSetupCancel()
 	log.DebugContext(
 		context.Background(),
 		"Shutting down ACP connection",
@@ -1057,6 +1106,11 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		promptDone[index] = a.stopSession(session)
 	}
 	var waitGroup sync.WaitGroup
+	waitGroup.Add(1)
+	go func() {
+		defer waitGroup.Done()
+		a.mcpSetupWG.Wait()
+	}()
 	for index, session := range sessions {
 		waitGroup.Add(1)
 		go func(session *sessionState, promptDone <-chan struct{}, deadline time.Time) {

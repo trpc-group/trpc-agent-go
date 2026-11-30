@@ -166,6 +166,68 @@ func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
 	assert.Empty(t, server.activeSessionIDs)
 }
 
+func TestShutdownCancelsAndWaitsForInFlightMCPSetup(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	setupCtx, finish, err := protocolAgent.beginMCPSetup(context.Background())
+	require.NoError(t, err)
+	release := make(chan struct{})
+	releaseSetup := closeOnCleanup(t, release)
+	canceled := make(chan struct{})
+	go func() {
+		<-setupCtx.Done()
+		close(canceled)
+		<-release
+		finish()
+	}()
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		protocolAgent.shutdownWithTimeout(time.Second)
+	}()
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not cancel in-flight MCP setup")
+	}
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdown returned before in-flight MCP setup finished")
+	default:
+	}
+	releaseSetup()
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after MCP setup returned")
+	}
+}
+
+func TestBeginMCPSetupRejectedAfterShutdown(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	protocolAgent.shutdownWithTimeout(time.Second)
+
+	_, finish, err := protocolAgent.beginMCPSetup(context.Background())
+	require.ErrorContains(t, err, "shutting down")
+	require.Nil(t, finish)
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		protocolAgent.shutdownWithTimeout(time.Second)
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown waited for MCP setup rejected after shutdown")
+	}
+}
+
 func TestWaitForPreviousPromptBoundsBlockingManagedCancel(t *testing.T) {
 	releaseCancel := make(chan struct{})
 	closeOnCleanup(t, releaseCancel)
