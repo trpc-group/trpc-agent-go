@@ -861,14 +861,16 @@ func TestHandlePromptTerminalErrorPreservesErrorWithoutCancel(t *testing.T) {
 	events := make(chan *event.Event)
 	close(events)
 	promptErr := errors.New("runner failed")
+	runCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	prompt := &promptExecution{
 		requestID: "request-failed",
-		cancel:    func() {},
+		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
 
 	_, err = protocolAgent.handlePromptTerminalError(
-		context.Background(),
+		runCtx,
 		prompt,
 		events,
 		promptErr,
