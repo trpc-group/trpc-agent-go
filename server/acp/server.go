@@ -88,6 +88,8 @@ func WithImplementation(name, version string) Option {
 }
 
 // WithRunOptions adds static options to every runner invocation.
+// Existing tools on the selected agent take precedence over session tools with
+// the same name.
 func WithRunOptions(runOptions ...agent.RunOption) Option {
 	return func(options *options) {
 		options.runOptions = append(options.runOptions, runOptions...)
@@ -96,6 +98,8 @@ func WithRunOptions(runOptions ...agent.RunOption) Option {
 
 // WithRunOptionsFunc sets a function that derives runner options from an ACP
 // session. It can use Session.CWD to configure a request-scoped coding agent.
+// Existing tools on the selected agent take precedence over session tools with
+// the same name.
 func WithRunOptionsFunc(runOptionsFunc RunOptionsFunc) Option {
 	return func(options *options) {
 		options.runOptionsFunc = runOptionsFunc

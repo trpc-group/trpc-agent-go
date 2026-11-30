@@ -152,11 +152,15 @@ server, err := acpserver.New(
 Run options supplied by the application and options returned by
 `WithRunOptionsFunc` are applied before ACP's reserved request options.
 
-Session MCP tools and ACP client file tools are attached as additional Runner
-tools. If one of these tools has the same name as a tool already exposed by
-the selected agent, the existing agent tool takes precedence. The session tool
-collision check cannot detect tools that belong only to the selected agent,
-because the agent is selected inside the Runner.
+!!! note "Session tool name precedence"
+
+    Session MCP tools and ACP client file tools are attached as additional
+    Runner tools. If one of these tools has the same name as a tool already
+    exposed by the selected agent, the existing agent tool takes precedence.
+
+    Session collision validation only covers tools provided by the session.
+    It cannot detect tools that belong only to the selected agent, because the
+    agent is selected inside the Runner.
 
 ## Prompt Cancellation
 

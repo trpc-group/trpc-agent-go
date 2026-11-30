@@ -142,9 +142,13 @@ server, err := acpserver.New(
 应用配置的 RunOption 和 `WithRunOptionsFunc` 返回的选项会先应用，ACP 保留的
 请求选项最后应用。
 
-会话 MCP 工具和 ACP 客户端文件工具作为 additional Runner tools 注入。如果
-这些工具与所选 Agent 已有的工具重名，已有 Agent 工具优先。会话工具重名检查
-无法发现仅属于所选 Agent 的工具，因为 Agent 是在 Runner 内选择的。
+!!! note "会话工具名称优先级"
+
+    会话 MCP 工具和 ACP 客户端文件工具作为 additional Runner tools 注入。
+    如果这些工具与所选 Agent 已有的工具重名，已有 Agent 工具优先。
+
+    会话工具重名检查只覆盖会话提供的工具，无法发现仅属于所选 Agent 的工具，
+    因为 Agent 是在 Runner 内选择的。
 
 ## Prompt 取消
 
