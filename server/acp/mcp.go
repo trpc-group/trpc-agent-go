@@ -12,6 +12,7 @@ package acp
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -22,7 +23,10 @@ import (
 	toolmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 )
 
-const defaultMCPTimeout = 30 * time.Second
+const (
+	defaultMCPInitTimeout  = 30 * time.Second
+	maxMCPTransportTimeout = 24 * time.Hour
+)
 
 type mcpServerConfig struct {
 	stdio *acpsdk.McpServerStdio
@@ -32,6 +36,14 @@ type mcpServerConfig struct {
 func initializeMCPServers(
 	ctx context.Context,
 	servers []acpsdk.McpServer,
+) ([]tool.Tool, []tool.ToolSet, error) {
+	return initializeMCPServersWithTimeout(ctx, servers, defaultMCPInitTimeout)
+}
+
+func initializeMCPServersWithTimeout(
+	ctx context.Context,
+	servers []acpsdk.McpServer,
+	timeout time.Duration,
 ) ([]tool.Tool, []tool.ToolSet, error) {
 	log.DebugContext(ctx, "Initializing ACP MCP servers", "server_count", len(servers))
 	configs := make([]mcpServerConfig, 0, len(servers))
@@ -63,12 +75,22 @@ func initializeMCPServers(
 				Command:   config.stdio.Command,
 				Args:      append([]string(nil), config.stdio.Args...),
 				Env:       mcpEnv(config.stdio.Env),
-				Timeout:   defaultMCPTimeout,
+				// trpc-mcp-go requires a positive stdio timeout. Initialization
+				// and listing are bounded by initCtx; tool calls are governed by
+				// the prompt context, with this value as a transport safety net.
+				Timeout: maxMCPTransportTimeout,
 			},
 			toolmcp.WithName(config.name),
 		)
 		toolSets = append(toolSets, toolSet)
-		if err := toolSet.Init(ctx); err != nil {
+		initCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := toolSet.Init(initCtx)
+		var serverTools []tool.Tool
+		if err == nil {
+			serverTools = internaltool.NewNamedToolSet(toolSet).Tools(initCtx)
+		}
+		cancel()
+		if err != nil {
 			log.WarnContext(
 				ctx,
 				"Failed to initialize ACP MCP server",
@@ -77,13 +99,12 @@ func initializeMCPServers(
 				"error",
 				err,
 			)
-			closeMCPServers(ctx, toolSets)
+			closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 			return nil, nil, acpsdk.NewInternalError(map[string]any{
 				"mcpServer": config.name,
 				"reason":    "failed to initialize stdio MCP server",
 			})
 		}
-		serverTools := internaltool.NewNamedToolSet(toolSet).Tools(ctx)
 		if err := validateMCPToolNames(config.name, serverTools, usedToolNames); err != nil {
 			log.WarnContext(
 				ctx,
@@ -93,7 +114,7 @@ func initializeMCPServers(
 				"error",
 				err,
 			)
-			closeMCPServers(ctx, toolSets)
+			closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 			return nil, nil, err
 		}
 		tools = append(tools, serverTools...)
@@ -246,24 +267,58 @@ func mcpEnv(env []acpsdk.EnvVariable) map[string]string {
 	return result
 }
 
-func closeMCPServers(ctx context.Context, toolSets []tool.ToolSet) {
-	for index := len(toolSets) - 1; index >= 0; index-- {
-		if err := toolSets[index].Close(); err != nil {
-			log.WarnContext(
+func closeMCPServers(
+	ctx context.Context,
+	toolSets []tool.ToolSet,
+	timeout time.Duration,
+) {
+	if len(toolSets) == 0 {
+		return
+	}
+	var waitGroup sync.WaitGroup
+	for _, toolSet := range toolSets {
+		waitGroup.Add(1)
+		go func(toolSet tool.ToolSet) {
+			defer waitGroup.Done()
+			if err := toolSet.Close(); err != nil {
+				log.WarnContext(
+					ctx,
+					"Failed to close ACP MCP server",
+					"mcp_server",
+					toolSet.Name(),
+					"error",
+					err,
+				)
+				return
+			}
+			log.DebugContext(
 				ctx,
-				"Failed to close ACP MCP server",
+				"Closed ACP MCP server",
 				"mcp_server",
-				toolSets[index].Name(),
-				"error",
-				err,
+				toolSet.Name(),
 			)
-			continue
-		}
-		log.DebugContext(
+		}(toolSet)
+	}
+	done := make(chan struct{})
+	go func() {
+		waitGroup.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		log.WarnContext(
 			ctx,
-			"Closed ACP MCP server",
-			"mcp_server",
-			toolSets[index].Name(),
+			"Timed out waiting for ACP MCP servers to close",
+			"timeout",
+			timeout,
+			"mcp_server_count",
+			len(toolSets),
+			"close_may_continue_in_background",
+			true,
 		)
 	}
 }

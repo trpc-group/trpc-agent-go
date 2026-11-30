@@ -105,6 +105,43 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 	}
 }
 
+func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	closeStarted := make(chan string, 1)
+	releaseClose := make(chan struct{})
+	t.Cleanup(func() {
+		close(releaseClose)
+	})
+	session := &sessionState{
+		id: "stuck-close",
+		toolSets: []tool.ToolSet{&blockingToolSet{
+			name:         "stuck-close",
+			closeStarted: closeStarted,
+			releaseClose: releaseClose,
+		}},
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		protocolAgent.closeSessionWithTimeout(session, 10*time.Millisecond)
+	}()
+
+	select {
+	case name := <-closeStarted:
+		assert.Equal(t, "stuck-close", name)
+	case <-time.After(time.Second):
+		t.Fatal("session close did not start closing MCP tools")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("session close waited indefinitely for MCP close")
+	}
+}
+
 func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
 	server, err := New(
 		&testRunner{},

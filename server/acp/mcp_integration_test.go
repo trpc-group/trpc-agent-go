@@ -339,6 +339,28 @@ func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
 	requireProcessExited(t, readPIDFile(t, pidFile))
 }
 
+func TestMCPCallToolUsesPromptContextInsteadOfInitTimeout(t *testing.T) {
+	skipRealMCPProcessTestUnderRace(t)
+	tools, toolSets, err := initializeMCPServersWithTimeout(
+		context.Background(),
+		[]acpsdk.McpServer{testStdioMCPServer("calltimeout", "value", "")},
+		300*time.Millisecond,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		closeMCPServers(context.Background(), toolSets, time.Second)
+	})
+	blocking := findTool(tools, "calltimeout_block")
+	require.NotNil(t, blocking)
+
+	callCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = blocking.(tool.CallableTool).Call(callCtx, []byte(`{}`))
+	require.Error(t, err)
+	assert.GreaterOrEqual(t, time.Since(started), 500*time.Millisecond)
+}
+
 func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
 	skipRealMCPProcessTestUnderRace(t)
 	nextSessionID := 0

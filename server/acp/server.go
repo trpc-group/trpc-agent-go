@@ -398,7 +398,7 @@ func (a *protocolAgent) NewSession(
 	sessionID, err := a.server.reserveSessionID()
 	if err != nil {
 		log.ErrorContext(ctx, "Failed to allocate ACP session ID", "error", err)
-		closeMCPServers(ctx, toolSets)
+		closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 		return acpsdk.NewSessionResponse{}, err
 	}
 	session := &sessionState{
@@ -418,14 +418,14 @@ func (a *protocolAgent) NewSession(
 			"error",
 			err,
 		)
-		closeMCPServers(ctx, toolSets)
+		closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 		a.server.releaseSessionID(sessionID)
 		return acpsdk.NewSessionResponse{}, err
 	}
 	a.mu.Lock()
 	if a.shuttingDown {
 		a.mu.Unlock()
-		closeMCPServers(ctx, toolSets)
+		closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 		a.server.releaseSessionID(sessionID)
 		log.DebugContext(
 			ctx,
@@ -975,7 +975,7 @@ func waitForPromptAndCloseResources(
 			)
 		}
 	}
-	closeMCPServers(context.Background(), session.toolSets)
+	closeMCPServers(context.Background(), session.toolSets, timeout)
 	log.DebugContext(
 		context.Background(),
 		"ACP session resources closed",
