@@ -35,10 +35,11 @@ func newTolerantEventStreamDecoder(rc io.ReadCloser) ssestream.Decoder {
 // as "data: : keep-alive" or "data: : OPENROUTER PROCESSING"; those events are
 // not chat chunks and should not terminate the stream.
 type tolerantEventStreamDecoder struct {
-	evt ssestream.Event
-	rc  io.ReadCloser
-	scn *bufio.Scanner
-	err error
+	evt      ssestream.Event
+	rc       io.ReadCloser
+	scn      *bufio.Scanner
+	err      error
+	seenLine bool
 }
 
 func (s *tolerantEventStreamDecoder) Next() bool {
@@ -51,6 +52,10 @@ func (s *tolerantEventStreamDecoder) Next() bool {
 
 	for s.scn.Scan() {
 		txt := s.scn.Bytes()
+		if !s.seenLine {
+			txt = bytes.TrimPrefix(txt, []byte("\uFEFF"))
+			s.seenLine = true
+		}
 
 		// Dispatch event on an empty line.
 		if len(txt) == 0 {

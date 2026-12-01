@@ -41,3 +41,16 @@ func TestTolerantEventStreamDecoderSkipsNonJSONAndTrimsPayload(t *testing.T) {
 	require.Equal(t, []byte(`{"ok":true}`), events[0].Data)
 	require.Equal(t, []byte("[DONE]"), events[1].Data)
 }
+
+func TestTolerantEventStreamDecoderPreservesFirstChunkAfterBOM(t *testing.T) {
+	body := "\uFEFFdata: {\"first\":true}\r\n\r\ndata: [DONE]\r\n\r\n"
+	decoder := newTolerantEventStreamDecoder(io.NopCloser(strings.NewReader(body)))
+	t.Cleanup(func() { require.NoError(t, decoder.Close()) })
+
+	var payloads []string
+	for decoder.Next() {
+		payloads = append(payloads, string(decoder.Event().Data))
+	}
+	require.NoError(t, decoder.Err())
+	require.Equal(t, []string{`{"first":true}`, "[DONE]"}, payloads)
+}
