@@ -17,6 +17,7 @@ installation, authentication, and provider requirements. Run it from
 | CodeBuddy Code | `go run ./codebuddy` | [codebuddy/README.md](./codebuddy/README.md) |
 | Codex CLI | `go run ./codex` | [codex/README.md](./codex/README.md) |
 | Cursor | `go run ./cursor` | [cursor/README.md](./cursor/README.md) |
+| DSH (DeepSeek Harness) | `go run ./dsh` | [dsh/README.md](./dsh/README.md) |
 | Gemini CLI | `go run ./gemini` | [gemini/README.md](./gemini/README.md) |
 | Hermes Agent | `go run ./hermes` | [hermes/README.md](./hermes/README.md) |
 | OpenCode | `go run ./opencode` | [opencode/README.md](./opencode/README.md) |
@@ -88,6 +89,37 @@ command and accept extra arguments through `-arg`.
   otherwise. The generic entry configures an allow-all policy so the example can
   run without interactive approval prompts. Production applications should
   decide per tool and arguments and return allow, deny, or ask as appropriate.
+
+### Tool permission policy
+
+ACP permission requests are checked against the current invocation's
+`agent.RunOptions.ToolPermissionPolicy`. Configure it on each `runner.Run`; it
+is not an `acpagent` constructor option:
+
+```go
+func permissionPolicy(
+    _ context.Context,
+    request *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+    if request.Metadata.Destructive {
+        return tool.DenyPermission("destructive tools require approval"), nil
+    }
+    return tool.AllowPermission(), nil
+}
+
+events, err := r.Run(
+    ctx,
+    userID,
+    sessionID,
+    model.NewUserMessage(prompt),
+    agent.WithToolPermissionPolicyFunc(permissionPolicy),
+)
+```
+
+The generic ACP entry and the DSH example use an allow-all policy so their
+runnable demos can exercise tools without an interactive approval UI. That is
+an example-only choice. Production applications should inspect the user, tool
+metadata, and arguments before returning allow, deny, or ask.
 
 ## ACP metadata
 
