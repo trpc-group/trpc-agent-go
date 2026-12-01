@@ -28,6 +28,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
@@ -36,6 +37,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
@@ -228,7 +230,14 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
 		// after an assistant tool_call response but before tools executed.
-		f.maybeResumePendingToolCalls(ctx, invocation, eventChan)
+		pendingResume := pendingToolCallResponse(invocation)
+		// Native records are resumed by selectModelAndResumeTools after the
+		// first model selection and provider data validation, before the model request.
+		// Records without ProviderData retain the existing resume timing here.
+		if !providerdata.ResponseHasData(pendingResume) {
+			f.resumePendingToolCalls(ctx, invocation, pendingResume, eventChan)
+			pendingResume = nil
+		}
 
 		firstIteration := true
 		for {
@@ -254,7 +263,8 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			}
 
 			// Run one step (one LLM call cycle).
-			lastEvent, err := f.runOneStep(ctx, invocation, eventChan)
+			lastEvent, err := f.runOneStepWithResume(ctx, invocation, eventChan, pendingResume)
+			pendingResume = nil
 			if err != nil {
 				runErr = err
 				steer.Close(invocation)
@@ -470,14 +480,120 @@ func flowEventWaitTimeout(ctx context.Context) time.Duration {
 	return eventCompletionTimeout
 }
 
-// maybeResumePendingToolCalls inspects the latest session events and, when
-// RunOptions.Resume is enabled, executes any pending tool calls before the
-// next LLM request. A pending tool call is defined as the latest persisted
-// event being an assistant response that contains tool calls but no tool
-// results after it.
-func (f *Flow) maybeResumePendingToolCalls(
+// pendingToolCallResponse retains the last-event boundary for ordinary tools.
+// Native calls and provider actions are validated against the first selected
+// model before execution. A provider action that failed stays unanswered
+// behind the error content Runner persisted for the failure, so that error
+// does not end the pending boundary.
+func pendingToolCallResponse(invocation *agent.Invocation) *model.Response {
+	if invocation == nil || !invocation.RunOptions.Resume || invocation.Session == nil {
+		return nil
+	}
+	invocation.Session.EventMu.RLock()
+	defer invocation.Session.EventMu.RUnlock()
+	events := invocation.Session.Events
+	if len(events) == 0 {
+		return nil
+	}
+	last := events[len(events)-1]
+	if last.Response != nil && !last.IsPartial && last.IsValidContent() &&
+		last.Response.IsToolCallResponse() {
+		return last.Response
+	}
+	if isProviderActionResponse(last.Response) && nativeResumeEventMatches(invocation, &last) {
+		return last.Response
+	}
+	return pendingProviderActionBeforeNativeResults(invocation, events)
+}
+
+// pendingProviderActionBeforeNativeResults recovers an unanswered provider
+// action when a previous run persisted only a prefix of its tool-result events.
+// It walks only the contiguous suffix for this agent and native provider.
+func pendingProviderActionBeforeNativeResults(
+	invocation *agent.Invocation,
+	events []event.Event,
+) *model.Response {
+	if invocation == nil || invocation.AgentName == "" || len(events) == 0 {
+		return nil
+	}
+	index := len(events) - 1
+	var protocol, modelName string
+	for ; index >= 0; index-- {
+		current := &events[index]
+		if !nativeResumeEventMatches(invocation, current) {
+			return nil
+		}
+		// Each failed attempt can append an error. None of those errors
+		// answers the pending action, including between partial results.
+		if errorcontent.IsSynthetic(current) {
+			continue
+		}
+		if current.Response == nil || current.IsPartial || !current.IsValidContent() {
+			return nil
+		}
+		if nativeRoleToolProviderData(current.Response, &protocol, &modelName) {
+			continue
+		}
+		if !isProviderActionResponse(current.Response) {
+			return nil
+		}
+		for _, choice := range current.Response.Choices {
+			data := choice.Message.ProviderData
+			if choice.Message.Role == model.RoleAssistant && data != nil &&
+				(protocol == "" || (data.Protocol == protocol && data.Model == modelName)) {
+				return current.Response
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+func isProviderActionResponse(response *model.Response) bool {
+	if !providerdata.ResponseRequestsActions(response) {
+		return false
+	}
+	for _, choice := range response.Choices {
+		if choice.Message.Role == model.RoleAssistant && choice.Message.ProviderData != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeRoleToolProviderData(response *model.Response, protocol, modelName *string) bool {
+	if response == nil || len(response.Choices) == 0 {
+		return false
+	}
+	for _, choice := range response.Choices {
+		message := choice.Message
+		if message.Role != model.RoleTool || strings.TrimSpace(message.ToolID) == "" || message.ProviderData == nil {
+			return false
+		}
+		if *protocol == "" {
+			*protocol = message.ProviderData.Protocol
+			*modelName = message.ProviderData.Model
+			continue
+		}
+		if *protocol != message.ProviderData.Protocol || *modelName != message.ProviderData.Model {
+			return false
+		}
+	}
+	return true
+}
+
+func nativeResumeEventMatches(invocation *agent.Invocation, evt *event.Event) bool {
+	if invocation == nil || evt == nil || invocation.AgentName == "" ||
+		evt.Author != invocation.AgentName {
+		return false
+	}
+	return evt.Filter(invocation.GetEventFilterKey())
+}
+
+func (f *Flow) resumePendingToolCalls(
 	ctx context.Context,
 	invocation *agent.Invocation,
+	lastResp *model.Response,
 	eventChan chan<- *event.Event,
 ) {
 	ctx, span, started := startLatencySpan(
@@ -492,41 +608,157 @@ func (f *Flow) maybeResumePendingToolCalls(
 		}
 		finishLatencySpan(span, started, nil)
 	}()
-	if invocation == nil || !invocation.RunOptions.Resume {
-		return
-	}
-	if invocation.Session == nil {
-		return
-	}
-
-	invocation.Session.EventMu.RLock()
-	events := invocation.Session.Events
-	var lastResp *model.Response
-	if len(events) > 0 {
-		last := events[len(events)-1]
-		if last.Response != nil && !last.IsPartial &&
-			last.IsValidContent() && last.Response.IsToolCallResponse() {
-			lastResp = last.Response
-		}
-	}
-	invocation.Session.EventMu.RUnlock()
-
 	if lastResp == nil {
 		return
 	}
 	resumed = true
+	if providerdata.ResponseRequestsActions(lastResp) && invocation.Session != nil {
+		invocation.Session.EventMu.RLock()
+		for i := len(invocation.Session.Events) - 1; i >= 0; i-- {
+			evt := &invocation.Session.Events[i]
+			if evt.Response == lastResp {
+				ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				break
+			}
+		}
+		invocation.Session.EventMu.RUnlock()
+	}
 
 	req := &model.Request{
 		Tools: make(map[string]tool.Tool),
 	}
 	f.populateRequestTools(ctx, invocation, req)
+	var round []model.Message
+	if providerdata.ResponseHasData(lastResp) {
+		round = f.populateResumeProviderDataHistory(invocation, req, lastResp)
+	}
 
 	for _, rp := range f.responseProcessors {
-		if toolRP, ok := rp.(*processor.FunctionCallResponseProcessor); ok {
-			toolRP.ProcessResponse(ctx, invocation, req, lastResp, eventChan)
-			break
+		switch resumeRP := rp.(type) {
+		case *processor.ProviderActionResponseProcessor:
+			resumeRP.CompleteRound(ctx, invocation, req, lastResp, round, eventChan)
+			if invocation.EndInvocation {
+				return
+			}
+		case *processor.FunctionCallResponseProcessor:
+			resumeRP.ProcessResponse(ctx, invocation, req, lastResp, eventChan)
+			return
 		}
 	}
+}
+
+// populateResumeProviderDataHistory keeps a pending native response's bindings
+// consistent with the history policy that produced the model request.
+// Only its history selection runs here; context injection, callbacks, and
+// request processors retain their normal execution timing after recovery.
+func (f *Flow) populateResumeProviderDataHistory(
+	invocation *agent.Invocation,
+	req *model.Request,
+	pending *model.Response,
+) []model.Message {
+	for _, requestProcessor := range f.requestProcessors {
+		contentProcessor, ok := requestProcessor.(*processor.ContentRequestProcessor)
+		if !ok {
+			continue
+		}
+		if invocation == nil || invocation.Session == nil {
+			return nil
+		}
+		// The pending response comes from the session in pendingToolCallResponse.
+		// Split one locked snapshot so later events cannot move the original
+		// model request's history window during recovery.
+		snapshot := invocation.Session.Clone()
+		view := invocation.View(agent.WithInvocationSession(snapshot))
+		events := snapshot.Events
+		for i := range events {
+			if events[i].Response != pending {
+				continue
+			}
+			// Resume uses a new invocation, but historical tail restoration
+			// must identify the invocation that produced this response.
+			view.InvocationID = events[i].InvocationID
+			view.RunOptions.RequestID = events[i].RequestID
+			snapshot.Events = events[i:]
+			suffix := persistedProviderDataHistory(view, nil)
+			snapshot.Events = events[:i]
+			req.Messages = contentProcessor.ProviderActionResumeHistory(view, req)
+			// The disjoint suffix contains the pending record and any results
+			// already saved from this round for action-level deduplication.
+			req.Messages = append(req.Messages, suffix...)
+			return suffix
+		}
+		// Preserve the prior fallback if a caller supplied a response that is
+		// not in the session snapshot.
+		req.Messages = persistedProviderDataHistory(view, nil)
+		return persistedProviderDataHistory(view, pending)
+	}
+	req.Messages = persistedProviderDataHistory(invocation, nil)
+	return persistedProviderDataHistory(invocation, pending)
+}
+
+// persistedProviderDataHistory supplies native records to a resumed provider
+// action completer without rebuilding or mutating the ordinary model context.
+// A non-nil pending response restricts it to that round's persisted suffix.
+func persistedProviderDataHistory(invocation *agent.Invocation, pending *model.Response) []model.Message {
+	if invocation == nil || invocation.Session == nil || invocation.AgentName == "" {
+		return nil
+	}
+	invocation.Session.EventMu.RLock()
+	defer invocation.Session.EventMu.RUnlock()
+
+	var messages []model.Message
+	started := pending == nil
+	for i := range invocation.Session.Events {
+		evt := &invocation.Session.Events[i]
+		if evt.Response == pending {
+			started = true
+		}
+		if !started {
+			continue
+		}
+		if evt.Response == nil || evt.IsPartial || !nativeResumeEventMatches(invocation, evt) {
+			continue
+		}
+		for _, choice := range evt.Response.Choices {
+			for _, message := range []model.Message{choice.Message, choice.Delta} {
+				if message.ProviderData == nil ||
+					(message.Role != model.RoleAssistant && message.Role != model.RoleTool) {
+					continue
+				}
+				messages = append(messages, message)
+			}
+		}
+	}
+	return messages
+}
+
+func (f *Flow) selectModelAndResumeTools(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	pending *model.Response,
+	eventChan chan<- *event.Event,
+) (model.Model, error) {
+	selected, err := f.selectModelForStep(ctx, invocation)
+	if err != nil {
+		return nil, err
+	}
+	if pending == nil {
+		return selected, nil
+	}
+	if err := agent.CheckContextCancelled(ctx); err != nil {
+		return nil, err
+	}
+	if selected == nil {
+		return nil, errors.New("native tool resume requires a model")
+	}
+	if err := providerdata.ValidateResponse(pending, selected.Info()); err != nil {
+		return nil, fmt.Errorf("cannot resume native tool calls: %w", err)
+	}
+	originalModel := invocation.Model
+	invocation.Model = selected
+	defer func() { invocation.Model = originalModel }()
+	f.resumePendingToolCalls(ctx, invocation, pending, eventChan)
+	return selected, agent.CheckContextCancelled(ctx)
 }
 
 func (f *Flow) maybeSyncSummaryIntraRun(
@@ -679,7 +911,24 @@ func (f *Flow) runOneStep(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	eventChan chan<- *event.Event,
+) (*event.Event, error) {
+	return f.runOneStepWithResume(ctx, invocation, eventChan, nil)
+}
+
+func (f *Flow) runOneStepWithResume(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	eventChan chan<- *event.Event,
+	pendingResume *model.Response,
 ) (lastEvent *event.Event, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.runModelStep(ctx, invocation, eventChan, pendingResume)
+}
+
+func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, eventChan chan<- *event.Event, pendingResume *model.Response) (lastEvent *event.Event, err error) {
+
 	ctx, stepSpan, stepStarted := startLatencySpan(
 		ctx,
 		invocation,
@@ -705,7 +954,7 @@ func (f *Flow) runOneStep(
 	llmRequest := &model.Request{
 		Tools: make(map[string]tool.Tool), // Initialize tools map
 	}
-	callModel, err := f.selectModelForStep(ctx, invocation)
+	callModel, err := f.selectModelAndResumeTools(ctx, invocation, pendingResume, eventChan)
 	if err != nil {
 		return nil, err
 	}
@@ -863,6 +1112,8 @@ type streamingResponseProcessor struct {
 	invocation              *agent.Invocation
 	observabilityInvocation *agent.Invocation
 	currentInvocation       *agent.Invocation
+	producerInfo            model.Info
+	producer                model.Model
 	llmRequest              *model.Request
 	eventChan               chan<- *event.Event
 	span                    oteltrace.Span
@@ -912,6 +1163,16 @@ func newStreamingResponseProcessor(
 		startedSpan:             startedSpan,
 		err:                     err,
 	}
+	// Capture the selected producer before callbacks can replace the invocation
+	// or its model. A response retains the identity of the actual model call.
+	producer := observabilityInvocation
+	if producer == nil || producer.Model == nil {
+		producer = invocation
+	}
+	if producer != nil && producer.Model != nil {
+		processor.producerInfo = producer.Model.Info()
+		processor.producer = producer.Model
+	}
 	if metricsInvocation != nil {
 		processor.timingInfo = responseUsageTimingInfo(currentInvocation)
 		processor.tracker = itelemetry.NewChatMetricsTracker(
@@ -960,6 +1221,11 @@ func (p *streamingResponseProcessor) process(
 		&p.partialUsageState,
 	)
 	eventInvocation := p.eventInvocation()
+	var nativeSnapshot providerdata.ResponseSnapshot
+	hasAfterCallbacks := p.flow.hasAfterModelCallbacks(p.currentInvocation)
+	if hasAfterCallbacks {
+		nativeSnapshot = providerdata.SnapshotResponse(response)
+	}
 	updatedCtx, customResp, cbErr := p.flow.handleAfterModelCallbacks(
 		p.ctx,
 		eventInvocation,
@@ -981,9 +1247,21 @@ func (p *streamingResponseProcessor) process(
 	)
 	p.updateMetricsState()
 	response = p.applyCallbackResponse(response, customResp, callbackTimingAttachment)
+	if hasAfterCallbacks {
+		if err := providerdata.ReprojectResponse(nativeSnapshot, response, p.producer, p.llmRequest); err != nil {
+			*p.err = err
+			responseErr = err
+			return false
+		}
+	}
 	responseusage.AttachTiming(response, p.timingInfo, &p.partialUsageState)
 	p.repairToolCallArguments(response)
 	p.repairToolCallTextAndStats(response)
+	if err := providerdata.ValidateResponse(response, p.producerInfo); err != nil {
+		*p.err = err
+		responseErr = err
+		return false
+	}
 	if err := validateCompletedToolCallNames(response); err != nil {
 		*p.err = err
 		responseErr = err
@@ -1002,7 +1280,7 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
-	llmResponseEvent := p.emitLLMResponse(
+	llmResponseEvent, sourceID := p.emitLLMResponse(
 		eventInvocation,
 		response,
 		traceDetails,
@@ -1016,8 +1294,9 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
+	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
 	p.flow.postprocessWithLatencySpans(
-		p.ctx,
+		postprocessCtx,
 		eventInvocation,
 		p.llmRequest,
 		response,
@@ -1143,7 +1422,9 @@ func (p *streamingResponseProcessor) repairToolCallTextAndStats(
 func (p *streamingResponseProcessor) repairToolCallText(
 	response *model.Response,
 ) bool {
-	if p.currentInvocation == nil {
+	// Callbacks can replace the context invocation without its finalization state.
+	if p.currentInvocation == nil || calllimit.Active(p.invocation) ||
+		calllimit.Active(p.currentInvocation) {
 		return false
 	}
 	if !isToolCallTextRepairEnabled(p.currentInvocation) {
@@ -1156,7 +1437,8 @@ func (p *streamingResponseProcessor) shouldBufferToolCallTextPartial(
 	response *model.Response,
 ) bool {
 	return response != nil && response.IsPartial &&
-		p.currentInvocation != nil &&
+		p.currentInvocation != nil && !calllimit.Active(p.invocation) &&
+		!calllimit.Active(p.currentInvocation) &&
 		isToolCallTextRepairEnabled(p.currentInvocation) &&
 		p.llmRequest != nil && len(p.llmRequest.Tools) > 0 &&
 		responseMayContainTextToolCall(response)
@@ -1168,7 +1450,7 @@ func responseMayContainTextToolCall(response *model.Response) bool {
 	}
 	for i := range response.Choices {
 		msg := &response.Choices[i].Message
-		if msg.Role != model.RoleAssistant {
+		if msg.Role != model.RoleAssistant || msg.ProviderData != nil {
 			continue
 		}
 		text, ok := repairableMessageText(msg)
@@ -1191,13 +1473,19 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	eventInvocation *agent.Invocation,
 	response *model.Response,
 	traceDetails bool,
-) *event.Event {
+) (*event.Event, string) {
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,
 		p.currentInvocation,
 		response,
 		p.llmRequest,
 	)
+	var sourceID string
+	if providerdata.ResponseRequestsActions(response) {
+		processor.MarkProviderActionSource(llmResponseEvent)
+		// Event consumers may edit extensions as soon as the event is published.
+		sourceID = processor.ProviderActionSource(llmResponseEvent)
+	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span
 	emitStarted := false
@@ -1211,7 +1499,7 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	}
 	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
 	finishLatencySpan(emitSpan, emitStarted, nil)
-	return llmResponseEvent
+	return llmResponseEvent, sourceID
 }
 
 func (p *streamingResponseProcessor) traceChat(
@@ -1236,6 +1524,17 @@ func (p *streamingResponseProcessor) traceChat(
 		EventID:          llmResponseEvent.ID,
 		TimeToFirstToken: ttfb,
 	})
+}
+
+func (f *Flow) hasAfterModelCallbacks(invocation *agent.Invocation) bool {
+	if f.modelCallbacks != nil && len(f.modelCallbacks.AfterModel) > 0 {
+		return true
+	}
+	if invocation == nil || invocation.Plugins == nil {
+		return false
+	}
+	callbacks := invocation.Plugins.ModelCallbacks()
+	return callbacks != nil && len(callbacks.AfterModel) > 0
 }
 
 // handleAfterModelCallbacks processes after model callbacks.
@@ -1344,7 +1643,9 @@ func (f *Flow) createLLMResponseEvent(
 		response,
 		optionsInvocation,
 	)
-	if len(response.Choices) > 0 && len(response.Choices[0].Message.ToolCalls) > 0 {
+	// The event invocation retains finalization state across callback replacement.
+	if !calllimit.Active(eventInvocation) && !calllimit.Active(optionsInvocation) &&
+		len(response.Choices) > 0 && len(response.Choices[0].Message.ToolCalls) > 0 {
 		llmResponseEvent.LongRunningToolIDs = collectLongRunningToolIDs(response.Choices[0].Message.ToolCalls, llmRequest.Tools)
 	}
 	return llmResponseEvent
@@ -2493,6 +2794,9 @@ func (f *Flow) callLLM(
 	llmRequest *model.Request,
 	callModel model.Model,
 ) (context.Context, model.Seq[*model.Response], bool, error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, false, err
+	}
 	ctx, span, started := startLatencySpan(
 		ctx,
 		invocation,
@@ -2547,7 +2851,7 @@ func (f *Flow) callLLM(
 		)
 	}
 	// Run before model callbacks if they exist.
-	ctx, customResp, err := f.runBeforeModelCallbacks(ctx, invocation, llmRequest)
+	ctx, customResp, err := f.runBeforeModelCallbacks(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		reportSummaryInjection(ctx, invocation, llmRequest)
 		return ctx, nil, false, err
@@ -2766,21 +3070,28 @@ func isCallLimitFinalizationMessage(
 		message.ReasoningSignature == ""
 }
 
-// enforceCallLimitFinalizationToolFree keeps finalization requests tool-free
-// across callback groups and retry callbacks. It is intentionally idempotent.
+// disabledToolPreserver is an optional, instance-specific model capability.
+// Wrappers must forward it to preserve framework request tool definitions.
+type disabledToolPreserver interface {
+	PreservesToolsWhenDisabled() bool
+}
+
+// enforceCallLimitFinalizationToolFree prevents tool use across callback groups
+// and retry callbacks. Models that disable tool choice keep normal request
+// processing; other models omit tool fields. It is idempotent.
 func enforceCallLimitFinalizationToolFree(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	req *model.Request,
+	preserveTools bool,
 ) context.Context {
 	if !calllimit.Active(invocation) {
 		return ctx
 	}
-	if req == nil {
-		return imodelrequest.WithToolsDisabled(ctx)
+	if req != nil && !preserveTools {
+		req.Tools = nil
+		imodelrequest.DeleteToolControlFields(req.ExtraFields)
 	}
-	req.Tools = nil
-	imodelrequest.DeleteToolControlFields(req.ExtraFields)
 	return imodelrequest.WithToolsDisabled(ctx)
 }
 
@@ -2917,11 +3228,15 @@ func (f *Flow) runBeforeModelCallbacks(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
+	callModel model.Model,
 ) (context.Context, *model.Response, error) {
+	capability, ok := callModel.(disabledToolPreserver)
+	preserveTools := ok && capability.PreservesToolsWhenDisabled()
 	ctx = enforceCallLimitFinalizationToolFree(
 		ctx,
 		invocation,
 		llmRequest,
+		preserveTools,
 	)
 	ctx, span, started := startLatencySpan(
 		ctx,
@@ -2948,7 +3263,7 @@ func (f *Flow) runBeforeModelCallbacks(
 		return ctx, nil, nil
 	}
 	callbackCtx := withInvocationContextIfMissing(ctx, invocation)
-	ctx, resp, err = runBeforeModelCallbacksWith(callbackCtx, invocation, llmRequest, pluginCallbacks)
+	ctx, resp, err = runBeforeModelCallbacksWith(callbackCtx, invocation, llmRequest, pluginCallbacks, preserveTools)
 	if err != nil {
 		log.ErrorfContext(ctx, "Before model plugin failed for agent %s: %v", invocation.AgentName, err)
 		return ctx, nil, err
@@ -2957,7 +3272,7 @@ func (f *Flow) runBeforeModelCallbacks(
 		return withInvocationContextIfMissing(ctx, invocation), resp, nil
 	}
 	ctx = withInvocationContextIfMissing(ctx, invocation)
-	newCtx, resp, err := runBeforeModelCallbacksWith(ctx, invocation, llmRequest, f.modelCallbacks)
+	newCtx, resp, err := runBeforeModelCallbacksWith(ctx, invocation, llmRequest, f.modelCallbacks, preserveTools)
 	if err != nil {
 		log.ErrorfContext(newCtx, "Before model callback failed for agent %s: %v", invocation.AgentName, err)
 	}
@@ -2988,11 +3303,12 @@ func runBeforeModelCallbacksWith(
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
 	callbacks *model.Callbacks,
+	preserveTools bool,
 ) (context.Context, *model.Response, error) {
 	if callbacks == nil {
 		return ctx, nil, nil
 	}
-	result, err := wrapBeforeModelCallbacksWithInvocation(callbacks, invocation).
+	result, err := wrapBeforeModelCallbacksWithInvocation(callbacks, invocation, preserveTools).
 		RunBeforeModel(ctx, &model.BeforeModelArgs{Request: llmRequest})
 	if err != nil {
 		return ctx, nil, err
@@ -3009,6 +3325,7 @@ func runBeforeModelCallbacksWith(
 func wrapBeforeModelCallbacksWithInvocation(
 	callbacks *model.Callbacks,
 	invocation *agent.Invocation,
+	preserveTools bool,
 ) *model.Callbacks {
 	if callbacks == nil || invocation == nil || len(callbacks.BeforeModel) == 0 {
 		return callbacks
@@ -3026,6 +3343,7 @@ func wrapBeforeModelCallbacksWithInvocation(
 				ctx,
 				invocation,
 				args.Request,
+				preserveTools,
 			)
 			result, err := callback(ctx, args)
 			if result != nil && result.Context != nil {
@@ -3038,6 +3356,7 @@ func wrapBeforeModelCallbacksWithInvocation(
 					resultCtx,
 					invocation,
 					args.Request,
+					preserveTools,
 				)
 				return &clonedResult, err
 			}
@@ -3045,6 +3364,7 @@ func wrapBeforeModelCallbacksWithInvocation(
 				ctx,
 				invocation,
 				args.Request,
+				preserveTools,
 			)
 			return result, err
 		}
@@ -3058,8 +3378,16 @@ func (f *Flow) generateContentSeq(
 	llmRequest *model.Request,
 	callModel model.Model,
 ) (model.Seq[*model.Response], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if llmRequest == nil || len(llmRequest.Messages) == 0 {
 		return nil, errors.New(errMsgNoLLMMessages)
+	}
+	if callModel != nil && providerdata.MessagesHaveData(llmRequest.Messages) {
+		if err := providerdata.ValidateHistory(llmRequest.Messages, callModel); err != nil {
+			return nil, err
+		}
 	}
 	ctx, span, started := startLatencySpan(
 		ctx,
@@ -3076,6 +3404,9 @@ func (f *Flow) generateContentSeq(
 		}
 		finishLatencySpan(span, started, err)
 	}()
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	if iterModel, ok := callModel.(model.IterModel); ok {
 		seq, genErr := iterModel.GenerateContentIter(ctx, llmRequest)
 		err = genErr
