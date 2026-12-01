@@ -34,6 +34,43 @@ func recordExecutionTraceToolResults(
 		return
 	}
 	tools := executionTraceToolsFromResults(results, finalEvent)
+	recordExecutionTraceTools(ctx, invocation, tools)
+}
+
+// recordExecutionTraceToolResultsWithoutOutput preserves execution metadata
+// when no approved message rewrite is available. Neither arguments nor tool
+// output (including raw execution error text) are copied into the trace on this
+// path; unstarted admission rejections keep their fixed framework not-executed
+// marker so trace consumers can distinguish them from executed tool failures.
+func recordExecutionTraceToolResultsWithoutOutput(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	results []toolResult,
+) {
+	if invocation == nil || !invocation.RunOptions.ExecutionTraceEnabled {
+		return
+	}
+	tools := make([]atrace.Tool, 0, len(results))
+	for _, result := range results {
+		recordedTool, ok := executionTraceToolFromResult(result, nil)
+		if !ok {
+			continue
+		}
+		recordedTool.Arguments = nil
+		recordedTool.Result = nil
+		if recordedTool.Error != "" && !result.unstarted {
+			recordedTool.Error = "tool failed (output omitted)"
+		}
+		tools = append(tools, recordedTool)
+	}
+	recordExecutionTraceTools(ctx, invocation, tools)
+}
+
+func recordExecutionTraceTools(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	tools []atrace.Tool,
+) {
 	if len(tools) == 0 {
 		return
 	}
@@ -90,6 +127,13 @@ func executionTraceToolFromResult(
 	}
 	if message.name == "" {
 		message.name = result.toolName
+	}
+	if result.unstarted {
+		return atrace.Tool{
+			ID:    message.id,
+			Name:  message.name,
+			Error: result.traceError,
+		}, true
 	}
 	recordedTool := tracecapture.NewToolRecord(tracecapture.ToolRecordInput{
 		ID:            message.id,
