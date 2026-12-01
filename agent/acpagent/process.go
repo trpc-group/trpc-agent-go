@@ -65,6 +65,7 @@ type connectionManager struct {
 	terminalAuth bool
 	metaProvider MetaProvider
 	metaObserver MetaObserver
+	extension    ExtensionMethodHandler
 	idleTimeout  time.Duration
 
 	mu         sync.Mutex
@@ -92,6 +93,7 @@ func newConnectionManager(
 	terminalAuth bool,
 	metaProvider MetaProvider,
 	metaObserver MetaObserver,
+	extension ExtensionMethodHandler,
 ) *connectionManager {
 	return &connectionManager{
 		config:       config,
@@ -103,6 +105,7 @@ func newConnectionManager(
 		terminalAuth: terminalAuth,
 		metaProvider: metaProvider,
 		metaObserver: metaObserver,
+		extension:    extension,
 		idleTimeout:  config.IdleTimeout,
 	}
 }
@@ -234,6 +237,7 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 				sessions:     m.sessions,
 				metaProvider: m.metaProvider,
 				metaObserver: m.metaObserver,
+				extension:    m.extension,
 			},
 			stdin,
 			stdout,

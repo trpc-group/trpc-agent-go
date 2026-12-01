@@ -86,6 +86,12 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			writeHelperResult(request.ID, response)
 			initialized = true
+			if mode == "extension_notification" {
+				writeHelperExtensionNotification(
+					"_helper.notification",
+					map[string]any{"value": "received"},
+				)
+			}
 			switch mode {
 			case "exit_after_init":
 				time.Sleep(100 * time.Millisecond)
@@ -502,5 +508,13 @@ func writeHelperNotification(sessionID acpsdk.SessionId, update acpsdk.SessionUp
 			SessionId: sessionID,
 			Update:    update,
 		},
+	})
+}
+
+func writeHelperExtensionNotification(method string, params any) {
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
 	})
 }
