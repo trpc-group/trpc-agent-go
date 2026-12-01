@@ -119,6 +119,18 @@ Output only these blocks.
 type hallucinationMessagesConstructor struct {
 }
 
+// Claim is a numbered statement extracted from an agent's final answer.
+type Claim struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// Prepared holds the evidence and claims used for hallucination evaluation.
+type Prepared struct {
+	Grounding string  `json:"grounding"`
+	Claims    []Claim `json:"claims"`
+}
+
 // New returns a messages constructor for hallucination evaluation.
 func New() messagesconstructor.MessagesConstructor {
 	return &hallucinationMessagesConstructor{}
@@ -127,35 +139,40 @@ func New() messagesconstructor.MessagesConstructor {
 // ConstructMessages builds judge prompts for hallucination evaluation.
 func (e *hallucinationMessagesConstructor) ConstructMessages(ctx context.Context, actuals, _ []*evalset.Invocation,
 	evalMetric *metric.EvalMetric) ([]model.Message, error) {
-	if len(actuals) == 0 {
-		return nil, fmt.Errorf("actuals is empty")
-	}
-	actual := actuals[len(actuals)-1]
-	groundingContext, err := buildValidationContext(actuals)
+	prepared, err := Prepare(ctx, actuals, evalMetric)
 	if err != nil {
-		return nil, fmt.Errorf("extract grounding context: %w", err)
-	}
-	data := hallucinationPromptData{
-		ValidationContext: groundingContext,
-		FinalResponse:     content.ExtractTextFromContent(actual.FinalResponse),
-	}
-	sentences, err := buildSegmentedSentences(ctx, data.FinalResponse, evalMetric)
-	if err != nil {
-		return nil, fmt.Errorf("build segmented sentences: %w", err)
+		return nil, err
 	}
 	var buf bytes.Buffer
 	if err := validatorPromptTemplate.Execute(&buf, hallucinationPromptData{
-		ValidationContext:  data.ValidationContext,
-		SegmentedSentences: sentences,
+		ValidationContext:  prepared.Grounding,
+		SegmentedSentences: formatSegmentedSentences(prepared.Claims),
 	}); err != nil {
 		return nil, fmt.Errorf("execute validator prompt template: %w", err)
 	}
-	return []model.Message{
-		{
-			Role:    model.RoleUser,
-			Content: buf.String(),
-		},
-	}, nil
+	return []model.Message{{Role: model.RoleUser, Content: buf.String()}}, nil
+}
+
+// Prepare extracts evidence and uses the configured judge to split the final
+// response into claims. This experimental entry point shares the preparation
+// used by the existing hallucination prompt.
+func Prepare(ctx context.Context, actuals []*evalset.Invocation, evalMetric *metric.EvalMetric) (Prepared, error) {
+	if len(actuals) == 0 {
+		return Prepared{}, fmt.Errorf("actuals is empty")
+	}
+	actual := actuals[len(actuals)-1]
+	if actual == nil {
+		return Prepared{}, fmt.Errorf("last actual is nil")
+	}
+	groundingContext, err := buildValidationContext(actuals)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("extract grounding context: %w", err)
+	}
+	claims, err := segmentClaims(ctx, content.ExtractTextFromContent(actual.FinalResponse), evalMetric)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("build segmented sentences: %w", err)
+	}
+	return Prepared{Grounding: groundingContext, Claims: claims}, nil
 }
 
 func buildValidationContext(actuals []*evalset.Invocation) (string, error) {
@@ -177,36 +194,52 @@ func buildValidationContext(actuals []*evalset.Invocation) (string, error) {
 }
 
 func buildSegmentedSentences(ctx context.Context, finalResponse string, evalMetric *metric.EvalMetric) (string, error) {
+	claims, err := segmentClaims(ctx, finalResponse, evalMetric)
+	if err != nil {
+		return "", err
+	}
+	return formatSegmentedSentences(claims), nil
+}
+
+func segmentClaims(ctx context.Context, finalResponse string, evalMetric *metric.EvalMetric) ([]Claim, error) {
 	var buf bytes.Buffer
 	if err := segmentationPromptTemplate.Execute(&buf, hallucinationPromptData{FinalResponse: finalResponse}); err != nil {
-		return "", fmt.Errorf("execute segmentation prompt template: %w", err)
+		return nil, fmt.Errorf("execute segmentation prompt template: %w", err)
 	}
 	response, err := judger.Judge(ctx, []model.Message{{
 		Role:    model.RoleUser,
 		Content: buf.String(),
 	}}, evalMetric)
 	if err != nil {
-		return "", fmt.Errorf("execute segmentation judge: %w", err)
+		return nil, fmt.Errorf("execute segmentation judge: %w", err)
 	}
 	if response == nil || len(response.Choices) == 0 {
-		return "", fmt.Errorf("segmentation response is empty")
+		return nil, fmt.Errorf("segmentation response is empty")
 	}
 	matches := sentenceRegex.FindAllStringSubmatch(response.Choices[0].Message.Content, -1)
 	if len(matches) == 0 {
-		return "", fmt.Errorf("no segmented sentences found in response")
+		return nil, fmt.Errorf("no segmented sentences found in response")
 	}
-	sentences := make([]string, 0, len(matches))
+	claims := make([]Claim, 0, len(matches))
 	for i, match := range matches {
 		sentence := strings.TrimSpace(match[1])
 		if sentence == "" {
 			continue
 		}
-		sentences = append(sentences, fmt.Sprintf("<sentence id=\"%d\">\n%s\n</sentence>", i+1, sentence))
+		claims = append(claims, Claim{ID: fmt.Sprintf("%d", i+1), Text: sentence})
 	}
-	if len(sentences) == 0 {
-		return "", fmt.Errorf("no non-empty segmented sentences found in response")
+	if len(claims) == 0 {
+		return nil, fmt.Errorf("no non-empty segmented sentences found in response")
 	}
-	return strings.Join(sentences, "\n"), nil
+	return claims, nil
+}
+
+func formatSegmentedSentences(claims []Claim) string {
+	sentences := make([]string, 0, len(claims))
+	for _, claim := range claims {
+		sentences = append(sentences, fmt.Sprintf("<sentence id=\"%s\">\n%s\n</sentence>", claim.ID, claim.Text))
+	}
+	return strings.Join(sentences, "\n")
 }
 
 type hallucinationPromptData struct {
