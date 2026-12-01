@@ -1995,8 +1995,9 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallel(
 }
 
 // startParallelToolCalls dispatches one worker per call and closes the result
-// channel after every worker exits. Callers drain the channel before waiting
-// for the group error.
+// channel after every worker exits and before wait() returns, so callers can
+// drain results while workers run and safely drain any remaining buffered
+// results after wait() completes.
 func (p *FunctionCallResponseProcessor) startParallelToolCalls(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -2088,7 +2089,10 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 	ctx = context.WithValue(ctx, executingToolArgsContextKey{}, &toolArgs)
 	// Publication belongs to the worker lifetime. A callback can replace the
 	// execution context without cancelling delivery of an already-built result
-	// or keeping publication alive after the worker is cancelled.
+	// or keeping publication alive after the worker is cancelled. Buffered
+	// resultChan sends from startParallelToolCalls always complete immediately
+	// in sendToolResult; preserveResultOnCancellation only prevents blocking
+	// sends on an unbuffered or full channel from aborting on cancellation.
 	resultCtx := ctx
 	sendResult := func(result toolResult) {
 		sendCtx := resultCtx
