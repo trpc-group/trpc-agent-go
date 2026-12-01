@@ -177,6 +177,98 @@ func TestDecideRefusalAndMissingAnswer(t *testing.T) {
 	require.Nil(t, resp.Usage.OutputTokens)
 }
 
+func TestDecideMapsOptionalProbabilities(t *testing.T) {
+	levels := []decision.Option{{ID: "low"}, {ID: "medium"}, {ID: "high"}}
+	req := decision.Request{
+		Input: decision.Input{Text: "A support ticket"},
+		Questions: []decision.Question{
+			{ID: "priority", Kind: decision.Choice, Instructions: "Choose a priority.", Options: levels},
+			{ID: "severity", Kind: decision.Score, Instructions: "Rate the severity.", Options: levels},
+		},
+	}
+	for _, tc := range []struct {
+		name, choiceFields, scoreFields string
+		want                            map[string]float64
+	}{
+		{name: "omitted"},
+		{name: "null", choiceFields: `,"probabilities":null`, scoreFields: `,"probabilities":null`},
+		{name: "empty", choiceFields: `,"probabilities":[]`, scoreFields: `,"probabilities":[]`},
+		{
+			name: "partial with an explicit zero",
+			choiceFields: `,"probabilities":[
+				{"value":"low","probability":0.75},{"value":"medium","probability":0}
+			]`,
+			scoreFields: `,"probabilities":[
+				{"value":0,"label":"low","probability":0.75},{"value":1,"label":"medium","probability":0}
+			]`,
+			want: map[string]float64{"low": 0.75, "medium": 0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"model":"gpt-6-luna","answers":[
+					{"name":"priority","type":"choice","choice":"low"`+tc.choiceFields+`},
+					{"name":"severity","type":"score","score":0.5`+tc.scoreFields+`}
+				]}`)
+			}))
+			defer server.Close()
+
+			resp, err := openAIClient(t, server, "/v1").Decide(context.Background(), req)
+			require.NoError(t, err)
+			priority, severity := resp.Answers["priority"], resp.Answers["severity"]
+			require.Equal(t, decision.Answered, priority.Status)
+			require.Equal(t, "low", priority.Choice)
+			require.Equal(t, tc.want, priority.Probabilities)
+			require.Equal(t, decision.Answered, severity.Status)
+			require.NotNil(t, severity.Score)
+			require.Equal(t, 0.5, *severity.Score)
+			require.Equal(t, tc.want, severity.Probabilities)
+		})
+	}
+}
+
+func TestDecidePreservesRoundedProbabilities(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"gpt-6-luna","answers":[
+			{"name":"severity","type":"score","score":1,"probabilities":[
+				{"value":0,"label":"low","probability":0.3333},
+				{"value":1,"label":"medium","probability":0.3333},
+				{"value":2,"label":"high","probability":0.3333}
+			]},
+			{"name":"priority","type":"choice","choice":"medium","probabilities":[
+				{"value":"low","probability":0.3333},
+				{"value":"medium","probability":0.3333},
+				{"value":"high","probability":0.3333}
+			]},
+			{"name":"shipping","type":"predicate","probability":0.8}
+		]}`)
+	}))
+	defer server.Close()
+
+	levels := []decision.Option{{ID: "low"}, {ID: "medium"}, {ID: "high"}}
+	req := predicateRequest("shipping")
+	req.Questions = append(req.Questions,
+		decision.Question{ID: "severity", Kind: decision.Score, Instructions: "Rate the severity.", Options: levels},
+		decision.Question{ID: "priority", Kind: decision.Choice, Instructions: "Choose a priority.", Options: levels},
+	)
+	resp, err := openAIClient(t, server, "/v1").Decide(context.Background(), req)
+	require.NoError(t, err)
+	want := map[string]float64{"low": 0.3333, "medium": 0.3333, "high": 0.3333}
+	severity, priority, shipping := resp.Answers["severity"], resp.Answers["priority"], resp.Answers["shipping"]
+	require.Equal(t, decision.Answered, severity.Status)
+	require.NotNil(t, severity.Score)
+	require.Equal(t, 1.0, *severity.Score)
+	require.Equal(t, want, severity.Probabilities)
+	require.Equal(t, decision.Answered, priority.Status)
+	require.Equal(t, "medium", priority.Choice)
+	require.Equal(t, want, priority.Probabilities)
+	require.Equal(t, decision.Answered, shipping.Status)
+	require.NotNil(t, shipping.Probability)
+	require.Equal(t, 0.8, *shipping.Probability)
+}
+
 func TestDecideRejectsMismatchedAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name, answers, wantError string

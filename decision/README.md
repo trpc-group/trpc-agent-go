@@ -49,6 +49,11 @@ go test ./decisions -run '^TestDecideAcrossBackends$' -v
   separately for each backend. Unreported usage and truncation fields remain
   unset. Laya-specific routing and confidence gate annotations are outside the
   common contract.
+- The OpenAI adapter preserves the reported score and per-option probabilities.
+  If no probabilities are reported, `Answer.Probabilities` is nil. In a partial
+  distribution, a missing entry differs from a reported zero. The adapter
+  validates individual values without checking that their sum is one or that
+  the reported score matches a weighted average of the reported probabilities.
 - An invalid request, transport error, or mismatched answer fails the call.
   Set an appropriate context deadline for your application.
 
