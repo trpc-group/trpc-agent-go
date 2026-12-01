@@ -11,6 +11,8 @@ package acpagent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 )
@@ -21,9 +23,35 @@ type protocolClient struct {
 	sessions     *acpSessionStore
 	metaProvider MetaProvider
 	metaObserver MetaObserver
+	extension    ExtensionMethodHandler
 }
 
 var _ acpsdk.Client = (*protocolClient)(nil)
+var _ acpsdk.ExtensionMethodHandler = (*protocolClient)(nil)
+
+// HandleExtensionMethod handles inbound ACP extension methods.
+func (c *protocolClient) HandleExtensionMethod(
+	ctx context.Context,
+	method string,
+	params json.RawMessage,
+) (any, error) {
+	if c.extension == nil {
+		return nil, acpsdk.NewMethodNotFound(method)
+	}
+	result, err := c.extension.HandleExtensionMethod(ctx, ExtensionMethodCall{
+		Method: method,
+		Params: append(json.RawMessage(nil), params...),
+	})
+	if errors.Is(err, ErrExtensionMethodNotHandled) {
+		debugContext(
+			ctx,
+			"acpagent: extension method not handled",
+			"method", method,
+		)
+		return nil, acpsdk.NewMethodNotFound(method)
+	}
+	return result, err
+}
 
 func (*protocolClient) ReadTextFile(
 	ctx context.Context,

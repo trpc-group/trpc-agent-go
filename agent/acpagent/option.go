@@ -28,6 +28,7 @@ type options struct {
 	terminalAuthHandler TerminalAuthHandler
 	metaProvider        MetaProvider
 	metaObserver        MetaObserver
+	extensionHandler    ExtensionMethodHandler
 	stderr              io.Writer
 }
 
@@ -171,5 +172,29 @@ func WithMetaObserverFunc(observer MetaObserverFunc) Option {
 func WithStderrWriter(writer io.Writer) Option {
 	return func(options *options) {
 		options.stderr = writer
+	}
+}
+
+// WithExtensionMethodHandler sets the handler for inbound ACP extension
+// methods.
+//
+// A nil handler responds to extension requests with MethodNotFound and ignores
+// extension notifications. The handler may be called concurrently.
+func WithExtensionMethodHandler(handler ExtensionMethodHandler) Option {
+	return func(options *options) {
+		options.extensionHandler = handler
+	}
+}
+
+// WithExtensionMethodHandlerFunc adapts fn into an ExtensionMethodHandler.
+//
+// A nil fn disables extension method handling.
+func WithExtensionMethodHandlerFunc(handler ExtensionMethodHandlerFunc) Option {
+	return func(options *options) {
+		if handler == nil {
+			options.extensionHandler = nil
+			return
+		}
+		options.extensionHandler = handler
 	}
 }

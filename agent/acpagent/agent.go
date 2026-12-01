@@ -90,6 +90,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 			options.terminalAuthHandler != nil,
 			options.metaProvider,
 			options.metaObserver,
+			options.extensionHandler,
 		),
 	}, nil
 }

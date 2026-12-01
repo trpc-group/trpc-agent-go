@@ -14,6 +14,7 @@ installation, authentication, and provider requirements. Run it from
 | Agent | Run | Details |
 | --- | --- | --- |
 | Claude | `go run ./claude` | [claude/README.md](./claude/README.md) |
+| CodeBuddy Code | `go run ./codebuddy` | [codebuddy/README.md](./codebuddy/README.md) |
 | Codex CLI | `go run ./codex` | [codex/README.md](./codex/README.md) |
 | Cursor | `go run ./cursor` | [cursor/README.md](./cursor/README.md) |
 | Gemini CLI | `go run ./gemini` | [gemini/README.md](./gemini/README.md) |
@@ -117,3 +118,19 @@ locally first.
 `acpagent.WithMetaObserver` receives optional metadata returned by the agent.
 Observation is best effort and does not change the protocol response. Keep
 credentials and other sensitive metadata out of framework logs.
+
+## ACP extension methods
+
+`acpagent.WithExtensionMethodHandler` handles ACP extension methods whose names
+begin with an underscore. The handler receives the method name and raw JSON
+parameters. It is used for both extension requests and notifications; the
+result is returned for requests and ignored for notifications.
+
+Return `acpagent.ErrExtensionMethodNotHandled` for methods the application does
+not support. Without a handler, extension requests continue to receive
+`MethodNotFound` and extension notifications are ignored.
+
+The [CodeBuddy example](./codebuddy/README.md#authentication-url-delivery) uses
+this mechanism to receive `_codebuddy.ai/authUrl`, print the interactive login
+URL in a headless environment, and leave the pending `authenticate` request
+active until login completes.
