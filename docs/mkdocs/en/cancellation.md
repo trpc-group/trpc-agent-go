@@ -56,13 +56,15 @@ The cancellation and context-propagation contract comes down to four rules:
    rejects a call before its first attempt starts, `AfterTool` does not run. Once an
    attempt starts, cancellation during execution, stream consumption, or retry waiting
    preserves the existing `AfterTool` callback chain.
-4. **Batch deadlines and explicit cancellation finalize differently**
-   Explicit cancellation (`context.Canceled`) stops new dispatch without enabling a
-   persistence fallback. On the LLMFlow sequential merged-result path, when the **batch
-   context itself** reaches `context.DeadlineExceeded` and rejects a later tool before
-   it starts, completed results are retained alongside synthesized error messages for
-   unstarted calls and flow through the normal `AfterToolMessages` and bounded
-   deadline-persistence fallback path.
+4. **Batch deadlines and explicit cancellation finalize differently on the merged-result path**
+   On the LLMFlow merged-result path, explicit cancellation (`context.Canceled`) stops
+   new dispatch without enabling the sequential merged-result persistence fallback. On
+   the sequential merged-result path, when the **batch context itself** reaches
+   `context.DeadlineExceeded` and rejects a later tool before it starts, completed
+   results are retained alongside synthesized error messages for unstarted calls and
+   flow through the normal `AfterToolMessages` and bounded deadline-persistence
+   fallback path. Per-call tool result publication keeps its existing terminal
+   round-event and state finalization behavior unchanged.
 
 ---
 
@@ -176,12 +178,12 @@ The framework runs the following finalization sequence:
      completed tools retain only identity and success/failure metadata (omitting
      arguments, output, and raw error text).
 
-Comparison across related termination cases:
+Comparison across related termination cases on the merged-result path:
 
-| Scenario | Blocks remaining unstarted calls | Runs `AfterToolMessages` | Batch `StateDelta` & persistence fallback | ExecutionTrace for prior completed tools |
+| Scenario (merged-result path) | Blocks remaining unstarted calls | Runs `AfterToolMessages` | Batch `StateDelta` & persistence fallback | ExecutionTrace for prior completed tools |
 | --- | --- | --- | --- | --- |
 | Batch deadline (`DeadlineExceeded`, sequential merged-result path, ≥1 completed tool) | Yes | Yes (original batch ctx) | Bounded best-effort persistence if rewrite succeeds; skipped on rewrite error | Rewritten output on success; metadata-only on rewrite failure |
-| Explicit batch cancellation (`context.Canceled`) | Yes | No | No (no batch `StateDelta`, no emit/persist of merged result) | Identity and success/failure metadata only (arguments, output, raw error omitted) |
+| Explicit batch cancellation (`context.Canceled`, merged-result path) | Yes | No | No (no batch `StateDelta`, no emit/persist of merged result) | Identity and success/failure metadata only (arguments, output, raw error omitted) |
 | Callback child-context cancel/deadline (batch context still live) | Yes (ends invocation) | No | No | Identity and success/failure metadata only (arguments, output, raw error omitted) |
 | Callback-local I/O timeout while effective context stays live | No (ordinary tool error for that call) | Normal batch flow | Normal batch flow | Normal tool error trace |
 
@@ -193,11 +195,14 @@ Additional contract notes:
   event with the error text rather than a Go `context.Canceled` or
   `context.DeadlineExceeded` sentinel, and delivery of that event is not guaranteed
   after the context ends.
-- **Per-call tool result publication**: eligible when the per-call option is enabled,
-  there is more than one tool call, there is no deferred or external call, and no called
-  `LongRunner` returns `LongRunning() == true`. When eligible, both sequential and
-  parallel execution publish results individually with separate round handling;
-  otherwise the merged-result path runs.
+- **Per-call tool result publication and existing finalization**: eligible when the
+  per-call option is enabled, there is more than one tool call, there is no deferred or
+  external call, and no called `LongRunner` returns `LongRunning() == true`. When
+  eligible, both sequential and parallel execution publish results individually and
+  retain their existing round-finalization behavior (including attempting to persist
+  the terminal error event carrying aggregated `StateDelta` for already-published tools
+  and the incomplete-round marker on cancellation); otherwise the merged-result path
+  runs.
 - **Graph scope**: these LLMFlow deadline-retention rules do not establish Graph
   checkpoint or Resume guarantees.
 
