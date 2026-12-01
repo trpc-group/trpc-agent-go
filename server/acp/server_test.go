@@ -781,6 +781,86 @@ func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testi
 	assert.ErrorContains(t, err, "unknown session")
 }
 
+func TestProtocolAgentPromptReplacementStopTimeoutMarksSessionUnusable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
+	runStarted := make(chan struct{})
+	releaseRun := make(chan struct{})
+	release := closeOnCleanup(t, releaseRun)
+	runner := &testRunner{
+		run: func(context.Context) <-chan *event.Event {
+			close(runStarted)
+			<-releaseRun
+			events := make(chan *event.Event)
+			close(events)
+			return events
+		},
+	}
+	server, err := New(
+		runner,
+		withSessionIDGenerator(func() string { return "session-stop-timeout" }),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	protocolAgent.promptStopTimeout = 20 * time.Millisecond
+	session, err := protocolAgent.NewSession(
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
+	)
+	require.NoError(t, err)
+
+	firstResult := make(chan promptResult, 1)
+	go func() {
+		response, promptErr := protocolAgent.Prompt(
+			ctx,
+			acpsdk.PromptRequest{
+				SessionId: session.SessionId,
+				Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("first")},
+			},
+		)
+		firstResult <- promptResult{response: response, err: promptErr}
+	}()
+	waitForPromptStart(t, runStarted, firstResult, "first prompt")
+
+	_, err = protocolAgent.Prompt(
+		ctx,
+		acpsdk.PromptRequest{
+			SessionId: session.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("second")},
+		},
+	)
+	var requestError *acpsdk.RequestError
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, map[string]any{
+		"reason":       "previous_prompt_still_stopping",
+		"sessionId":    "session-stop-timeout",
+		"sessionState": "unusable",
+		"action":       "close_session",
+	}, requestError.Data)
+
+	release()
+	first := receiveWithTimeout(t, firstResult, "first prompt result")
+	require.NoError(t, first.err)
+	assert.Equal(t, acpsdk.StopReasonCancelled, first.response.StopReason)
+
+	_, err = protocolAgent.Prompt(
+		ctx,
+		acpsdk.PromptRequest{
+			SessionId: session.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("third")},
+		},
+	)
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, map[string]any{
+		"reason":       "session_unusable",
+		"sessionId":    "session-stop-timeout",
+		"cause":        "previous_prompt_still_stopping",
+		"sessionState": "unusable",
+		"action":       "close_session",
+	}, requestError.Data)
+	assert.Equal(t, 1, runner.callCount())
+}
+
 func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
 	firstStarted := make(chan struct{})
 	events := make(chan *event.Event)

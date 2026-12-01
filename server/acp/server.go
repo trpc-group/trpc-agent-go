@@ -348,6 +348,20 @@ type sessionState struct {
 	nextToolCallID atomic.Uint64
 }
 
+// markUnusableLocked records that the session cannot accept another prompt.
+// The caller must hold s.mu.
+func (s *sessionState) markUnusableLocked() {
+	if s.unusableCause == "" {
+		s.unusableCause = errorReasonPreviousPromptStillStopping
+	}
+}
+
+func (s *sessionState) markUnusable() {
+	s.mu.Lock()
+	s.markUnusableLocked()
+	s.mu.Unlock()
+}
+
 func newProtocolAgent(server *Server) *protocolAgent {
 	setupCtx, setupCancel := context.WithCancel(context.Background())
 	return &protocolAgent{
@@ -984,6 +998,7 @@ func (a *protocolAgent) beginPrompt(
 		return errPromptCanceledBeforeStart
 	}
 	if session.activePrompt != nil {
+		session.markUnusableLocked()
 		return previousPromptStillStoppingError(session.id)
 	}
 	session.activePrompt = prompt
@@ -1014,12 +1029,14 @@ func (a *protocolAgent) waitForPreviousPrompt(
 	select {
 	case <-previous.done:
 		if previous.stopErr != nil {
+			session.markUnusable()
 			return previousPromptStillStoppingError(session.id)
 		}
 		return nil
 	case <-ctx.Done():
 		return errPromptCanceledBeforeStart
 	case <-timer.C:
+		session.markUnusable()
 		return previousPromptStillStoppingError(session.id)
 	}
 }
@@ -1050,7 +1067,7 @@ func (a *protocolAgent) finishPrompt(
 ) {
 	session.mu.Lock()
 	if errors.Is(prompt.stopErr, errPromptDrainTimedOut) {
-		session.unusableCause = errorReasonPreviousPromptStillStopping
+		session.markUnusableLocked()
 	}
 	if session.activePrompt == prompt {
 		session.activePrompt = nil
