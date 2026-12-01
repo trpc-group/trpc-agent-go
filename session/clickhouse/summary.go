@@ -104,8 +104,8 @@ func (s *Service) persistSessionSummary(
 	updatedAt := summaryUpdatedAt(summary, now)
 	err = s.chClient.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s (app_name, user_id, session_id, filter_key, summary, created_at, updated_at, version_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tableSessionSummaries),
-		key.AppName, key.UserID, key.SessionID, filterKey, string(summaryBytes), now, updatedAt, now, nil)
+			VALUES (?, ?, ?, ?, ?, fromUnixTimestamp64Micro(?), fromUnixTimestamp64Micro(?), fromUnixTimestamp64Nano(?), ?)`, s.tableSessionSummaries),
+		key.AppName, key.UserID, key.SessionID, filterKey, string(summaryBytes), now.UnixMicro(), updatedAt.UnixMicro(), now.UnixNano(), nil)
 
 	if err != nil {
 		return att.RecordWrite(fmt.Errorf("upsert summary failed: %w", err))
@@ -161,12 +161,12 @@ func (s *Service) getPersistedSummary(
 	if !rows.Next() {
 		return nil, nil
 	}
-	var summaryBytes []byte
-	if err := rows.Scan(&summaryBytes); err != nil {
+	var summaryJSON string
+	if err := rows.Scan(&summaryJSON); err != nil {
 		return nil, err
 	}
 	var sum session.Summary
-	if err := json.Unmarshal(summaryBytes, &sum); err != nil {
+	if err := json.Unmarshal([]byte(summaryJSON), &sum); err != nil {
 		return nil, err
 	}
 	return &sum, nil
@@ -291,12 +291,12 @@ func (s *Service) GetSessionSummaryText(
 	defer rows.Close()
 
 	if rows.Next() {
-		var summaryBytes []byte
-		if err := rows.Scan(&summaryBytes); err != nil {
+		var summaryJSON string
+		if err := rows.Scan(&summaryJSON); err != nil {
 			return "", false
 		}
 		var sum session.Summary
-		if err := json.Unmarshal(summaryBytes, &sum); err != nil {
+		if err := json.Unmarshal([]byte(summaryJSON), &sum); err != nil {
 			return "", false
 		}
 		summaryText = sum.Summary
@@ -318,12 +318,12 @@ func (s *Service) GetSessionSummaryText(
 		defer rows2.Close()
 
 		if rows2.Next() {
-			var summaryBytes []byte
-			if err := rows2.Scan(&summaryBytes); err != nil {
+			var summaryJSON string
+			if err := rows2.Scan(&summaryJSON); err != nil {
 				return "", false
 			}
 			var sum session.Summary
-			if err := json.Unmarshal(summaryBytes, &sum); err != nil {
+			if err := json.Unmarshal([]byte(summaryJSON), &sum); err != nil {
 				return "", false
 			}
 			summaryText = sum.Summary

@@ -501,7 +501,8 @@ return 1
 // ARGV[4] = track TTL override set (1 or 0)
 // ARGV[5] = updated tracks value (base64-encoded JSON array, to set as state.tracks)
 // ARGV[6] = track name
-// Returns: generated eventID (integer) on success, 0 if session not found.
+// ARGV[7] = track index observed before merging concurrent writers
+// Returns the event ID, zero for a missing session, or the conflicting index.
 var luaAppendTrackEvent = redis.NewScript(`
 local dataKey = KEYS[1]
 local idxKey = KEYS[2]
@@ -529,6 +530,16 @@ if not metaJSON then
     return 0
 end
 
+-- Check the index before any writes so a retry cannot duplicate this event.
+local meta = cjson.decode(metaJSON)
+if not meta.state or type(meta.state) ~= 'table' then
+    meta.state = {}
+end
+local current = meta.state['tracks'] or ''
+if current ~= tracksVal and current ~= ARGV[7] then
+    return current
+end
+
 -- Generate auto-increment ID via reserved "_seq" field in the data Hash
 local id = redis.call('HINCRBY', dataKey, '_seq', 1)
 
@@ -537,11 +548,6 @@ redis.call('HSET', dataKey, id, payload)
 redis.call('ZADD', idxKey, ts, id)
 redis.call('SADD', trackNamesKey, trackName)
 
--- Update session meta's state.tracks with the Go-provided value
-local meta = cjson.decode(metaJSON)
-if not meta.state or type(meta.state) ~= 'table' then
-    meta.state = {}
-end
 meta.state['tracks'] = tracksVal
 setPreserveTTL(metaKey, cjson.encode(meta))
 
