@@ -414,6 +414,54 @@ LLM 幻觉评估器对应的指标名称为 `llm_hallucinations`，属于 LLM Ju
 
 如果已经在代码中通过 `evaluation.WithJudgeRunner(...)` 注入裁判 Runner，则可以像完整示例那样将指标文件中的 `llmJudge` 保持为空对象。完整示例参见 [examples/evaluation/llm/hallucination](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/evaluation/llm/hallucination)。该示例同时提供正常场景与 `-force-hallucination` 故意失败场景，便于本地验证评估通过与失败两条链路。
 
+### Decision 幻觉评估器
+
+`hallucination.NewDecision` 创建一个使用 `decision.Decider` 的幻觉评估器，需要显式注册。它先使用配置的 LLM 裁判将最终回答拆成句子，再将同一轮的句子批量交给 Decider 判断。有依据和不需要事实依据的句子记 1 分；缺少依据、矛盾或存在争议的句子记 0 分，单轮分数是各句分数的平均值。
+
+注册评估器并提供 LLM 裁判 Runner：
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
+    "trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+func newDecisionEvaluation(appName string, agentRunner, judgeRunner runner.Runner,
+    decider decision.Decider) (evaluation.AgentEvaluator, error) {
+    e, err := hallucination.NewDecision(decider)
+    if err != nil {
+        return nil, err
+    }
+    reg := registry.New()
+    if err := reg.Register(e.Name(), e); err != nil {
+        return nil, err
+    }
+    return evaluation.New(appName, agentRunner,
+        evaluation.WithRegistry(reg),
+        evaluation.WithJudgeRunner(judgeRunner),
+    )
+}
+```
+
+提供裁判 Runner 时，指标配置可以使用空的 `llmJudge` 对象：
+
+```json
+[
+  {
+    "metricName": "decision_hallucinations",
+    "threshold": 0.8,
+    "criterion": {"llmJudge": {}}
+  }
+]
+```
+
+裁判采样数必须为 1。如果决策被拒绝或不可用、已知输入被截断，或出现不支持的内容部分，该轮标记为未评估；结果包含标签和原句，不包含模型生成的解释。
+
+本地评估服务目前只把选中该指标的轮次交给评估器，因此可能缺少未选中的更早轮次中的证据。需要跨轮评估时，应确保相关证据出现在选中轮次或其上下文消息中。
+
 ### LLM 成对比较评估器
 
 LLM 成对比较评估器对应的评估器名称为 `llm_verifier_pairwise`，属于 LLM Judge 类评估器。它用于比较实际侧与预期侧两份最终响应的质量，适合和 `bestofn.SelectionModePairwise` 配合，用于在线 Best-of-N 候选选择。

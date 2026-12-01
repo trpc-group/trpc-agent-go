@@ -19,7 +19,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalresult"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator"
-	preparation "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/operator/messagesconstructor/hallucination"
+	preparation "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/internal/hallucination"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/score"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/status"
@@ -32,9 +32,22 @@ type decisionEvaluator struct {
 	decider decision.Decider
 }
 
-// NewDecision constructs an experimental evaluator using a decider for claim
-// judgment. The configured judge still segments final answers. The evaluator
-// accepts a single sample and does not generate explanations for its labels.
+type decisionClaim struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+type decisionEvidence struct {
+	Grounding string          `json:"grounding"`
+	Claims    []decisionClaim `json:"claims"`
+}
+
+// NewDecision constructs an evaluator that uses a decider to judge claims.
+// The configured LLM judge still segments final answers and must use one sample.
+// Refused or unavailable judgments, known input truncation, and unsupported
+// content parts result in an invocation that is not evaluated. Results include
+// the label and claim text but do not contain model-generated explanations.
+// NewDecision returns an error when d is nil.
 func NewDecision(d decision.Decider) (evaluator.Evaluator, error) {
 	if d == nil {
 		return nil, fmt.Errorf("decider is nil")
@@ -128,7 +141,11 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 		result.Details.Reason = "segmented claims do not preserve the complete final response"
 		return result, nil
 	}
-	raw, err := json.Marshal(prepared)
+	payload := decisionEvidence{Grounding: prepared.Grounding, Claims: make([]decisionClaim, len(prepared.Claims))}
+	for i, claim := range prepared.Claims {
+		payload.Claims[i] = decisionClaim{ID: claim.ID, Text: claim.Text}
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal evidence and claims: %w", err)
 	}

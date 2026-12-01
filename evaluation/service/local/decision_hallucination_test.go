@@ -45,6 +45,7 @@ func (decisionServiceRunner) Close() error { return nil }
 
 type decisionServiceDecider struct {
 	allRefused bool
+	complete   bool
 }
 
 func (d decisionServiceDecider) Decide(_ context.Context, _ decision.Request) (*decision.Response, error) {
@@ -52,9 +53,48 @@ func (d decisionServiceDecider) Decide(_ context.Context, _ decision.Request) (*
 	if d.allRefused {
 		first = decision.Answer{Status: decision.Refused}
 	}
-	return &decision.Response{Answers: map[string]decision.Answer{
-		"1": first, "2": {Status: decision.Unavailable},
-	}}, nil
+	second := decision.Answer{Status: decision.Unavailable}
+	if d.complete {
+		second = decision.Answer{Status: decision.Answered, Choice: "contradictory"}
+	}
+	return &decision.Response{Answers: map[string]decision.Answer{"1": first, "2": second}}, nil
+}
+
+func TestDecisionHallucinationScoresReachLocalService(t *testing.T) {
+	ctx := context.Background()
+	mgr := evalsetinmemory.New()
+	_, err := mgr.Create(ctx, "app", "set")
+	require.NoError(t, err)
+	require.NoError(t, mgr.AddCase(ctx, "app", "set", makeEvalCase("app", "case", "prompt")))
+	ev, err := hallucination.NewDecision(decisionServiceDecider{complete: true})
+	require.NoError(t, err)
+	reg := registry.New()
+	require.NoError(t, reg.Register(ev.Name(), ev))
+	svc := newLocalService(t, &fakeRunner{}, mgr, reg, "session")
+	actual := makeActualInvocation("actual", "prompt", "First. Second.")
+	inference := makeInferenceResult("app", "set", "case", "session", []*evalset.Invocation{actual})
+	result, err := svc.Evaluate(ctx, &service.EvaluateRequest{
+		AppName: "app", EvalSetID: "set", InferenceResults: []*service.InferenceResult{inference},
+		EvaluateConfig: &service.EvaluateConfig{EvalMetrics: []*metric.EvalMetric{{
+			MetricName: "semantic-check", EvaluatorName: ev.Name(), Threshold: 0.8,
+			Criterion: &criterion.Criterion{LLMJudge: &criterionllm.LLMCriterion{
+				JudgeRunnerOptions: &criterionllm.JudgeRunnerOptions{Runner: decisionServiceRunner{}},
+			}},
+		}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.EvalCaseResults, 1)
+	caseResult := result.EvalCaseResults[0]
+	require.Empty(t, caseResult.ErrorMessage)
+	require.Len(t, caseResult.OverallEvalMetricResults, 1)
+	require.Equal(t, status.EvalStatusFailed, caseResult.OverallEvalMetricResults[0].EvalStatus)
+	require.InDelta(t, 0.5, caseResult.OverallEvalMetricResults[0].Score, 1e-9)
+	require.Len(t, caseResult.EvalMetricResultPerInvocation, 1)
+	perMetric := caseResult.EvalMetricResultPerInvocation[0].EvalMetricResults
+	require.Len(t, perMetric, 1)
+	require.Equal(t, status.EvalStatusFailed, perMetric[0].EvalStatus)
+	require.Len(t, perMetric[0].Details.RubricScores, 2)
+	require.Contains(t, perMetric[0].Details.RubricScores[1].Reason, "[contradictory]")
 }
 
 func TestDecisionHallucinationUnansweredResultsReachLocalService(t *testing.T) {

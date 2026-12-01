@@ -414,6 +414,54 @@ Example metric configuration using `judgeModel`:
 
 If you inject a judge runner with `evaluation.WithJudgeRunner(...)`, you can keep `llmJudge` as an empty object in the metric file, as shown in the full example. See [examples/evaluation/llm/hallucination](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/evaluation/llm/hallucination) for a complete runnable example. That example includes both a normal passing path and a `-force-hallucination` failing path for local validation.
 
+### Decision-backed Hallucination Evaluator
+
+`hallucination.NewDecision` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1; unsupported, contradictory, and disputed claims score 0. The invocation score is their average.
+
+Register the evaluator and supply an LLM judge Runner:
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
+    "trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+func newDecisionEvaluation(appName string, agentRunner, judgeRunner runner.Runner,
+    decider decision.Decider) (evaluation.AgentEvaluator, error) {
+    e, err := hallucination.NewDecision(decider)
+    if err != nil {
+        return nil, err
+    }
+    reg := registry.New()
+    if err := reg.Register(e.Name(), e); err != nil {
+        return nil, err
+    }
+    return evaluation.New(appName, agentRunner,
+        evaluation.WithRegistry(reg),
+        evaluation.WithJudgeRunner(judgeRunner),
+    )
+}
+```
+
+For a supplied judge Runner, a metric configuration can use an empty `llmJudge` object:
+
+```json
+[
+  {
+    "metricName": "decision_hallucinations",
+    "threshold": 0.8,
+    "criterion": {"llmJudge": {}}
+  }
+]
+```
+
+The judge must use one sample. Refused or unavailable decisions, known truncation, and unsupported content parts produce a not-evaluated result; labels do not include model-generated explanations.
+
+The local evaluation service passes only turns that select the metric to the evaluator. Evidence from an unselected earlier turn can therefore be missing. For cross-turn evaluation, ensure the relevant evidence is present in the selected turns or their context messages.
+
 ### LLM Pairwise Comparison Evaluator
 
 The LLM pairwise comparison evaluator uses the evaluator name `llm_verifier_pairwise` and belongs to the LLM Judge evaluator family. It compares the quality of two final responses on the actual side and expected side, and is suitable for use with `bestofn.SelectionModePairwise` in online Best-of-N candidate selection.

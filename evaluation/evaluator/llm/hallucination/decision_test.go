@@ -19,7 +19,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/decision"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
-	preparation "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/operator/messagesconstructor/hallucination"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric/criterion"
 	criterionllm "trpc.group/trpc-go/trpc-agent-go/evaluation/metric/criterion/llm"
@@ -102,10 +101,30 @@ func TestDecisionEvaluatorReusesPreparationAndBatchesClaims(t *testing.T) {
 	require.Equal(t, 1, runner.calls)
 	require.Len(t, d.requests, 1)
 	require.Len(t, d.requests[0].Questions, 3)
-	var prepared preparation.Prepared
+	var payload map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(d.requests[0].Input.JSON, &payload))
+	require.Len(t, payload, 2)
+	require.Contains(t, payload, "grounding")
+	require.Contains(t, payload, "claims")
+	var rawClaims []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(payload["claims"], &rawClaims))
+	require.Len(t, rawClaims, 3)
+	require.Len(t, rawClaims[0], 2)
+	require.Contains(t, rawClaims[0], "id")
+	require.Contains(t, rawClaims[0], "text")
+	var prepared struct {
+		Grounding string `json:"grounding"`
+		Claims    []struct {
+			ID   string `json:"id"`
+			Text string `json:"text"`
+		} `json:"claims"`
+	}
 	require.NoError(t, json.Unmarshal(d.requests[0].Input.JSON, &prepared))
 	require.Contains(t, prepared.Grounding, `"batteryHours": 18`)
 	require.Len(t, prepared.Claims, 3)
+	require.Equal(t, "AuroraPad X2 was released in 2024.", prepared.Claims[0].Text)
+	require.Equal(t, "Its battery lasts 24 hours.", prepared.Claims[1].Text)
+	require.Equal(t, "It has a two-year warranty.", prepared.Claims[2].Text)
 	for i, q := range d.requests[0].Questions {
 		require.Equal(t, prepared.Claims[i].ID, q.ID)
 		require.Equal(t, decision.Choice, q.Kind)
@@ -281,6 +300,90 @@ func TestDecisionEvaluatorValidatesConfigurationAndCancellation(t *testing.T) {
 	m.Criterion.LLMJudge.SampleParallelism = -1
 	_, err = ev.Evaluate(context.Background(), []*evalset.Invocation{demoInvocation()}, []*evalset.Invocation{{}}, m)
 	require.ErrorContains(t, err, "sample parallelism must be non-negative")
+}
+
+func TestDecisionEvaluatorRejectsInvalidInputs(t *testing.T) {
+	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
+		return nil, errors.New("unexpected call")
+	}}
+	ev, err := NewDecision(d)
+	require.NoError(t, err)
+	actual := demoInvocation()
+	judge := &segmentationRunner{output: segmentedDemo}
+
+	t.Run("missing criterion", func(t *testing.T) {
+		_, err := ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, []*evalset.Invocation{{}}, nil)
+		require.ErrorContains(t, err, "missing judge configuration")
+	})
+	t.Run("missing judge", func(t *testing.T) {
+		m := &metric.EvalMetric{Criterion: &criterion.Criterion{LLMJudge: &criterionllm.LLMCriterion{}}}
+		_, err := ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, []*evalset.Invocation{{}}, m)
+		require.ErrorContains(t, err, "missing judge for claim segmentation")
+	})
+	t.Run("unsupported judge model sample count", func(t *testing.T) {
+		two := 2
+		m := &metric.EvalMetric{Criterion: &criterion.Criterion{LLMJudge: &criterionllm.LLMCriterion{
+			JudgeModel: &criterionllm.JudgeModelOptions{NumSamples: &two},
+		}}}
+		_, err := ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, []*evalset.Invocation{{}}, m)
+		require.ErrorContains(t, err, "exactly one sample")
+	})
+	t.Run("mismatched invocations", func(t *testing.T) {
+		_, err := ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, nil, decisionMetric(judge))
+		require.ErrorContains(t, err, "count mismatch")
+	})
+	t.Run("nil invocation", func(t *testing.T) {
+		_, err := ev.Evaluate(context.Background(), []*evalset.Invocation{nil}, []*evalset.Invocation{{}},
+			decisionMetric(judge))
+		require.ErrorContains(t, err, "actual invocation 0 is nil")
+	})
+	require.Zero(t, judge.calls)
+	require.Empty(t, d.requests)
+}
+
+func TestDecisionEvaluatorAggregatesOnlyCompleteInvocationResults(t *testing.T) {
+	runner := &segmentationRunner{output: "<sentence>One.</sentence>"}
+	calls := 0
+	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
+		calls++
+		label := "supported"
+		if calls == 2 {
+			label = "contradictory"
+		}
+		return &decision.Response{Answers: map[string]decision.Answer{
+			"1": {Status: decision.Answered, Choice: label},
+		}}, nil
+	}}
+	ev, err := NewDecision(d)
+	require.NoError(t, err)
+	first, second := demoInvocation(), demoInvocation()
+	first.FinalResponse.Content, second.FinalResponse.Content = "One.", "One."
+	result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{first, second},
+		[]*evalset.Invocation{{}, {}}, decisionMetric(runner))
+	require.NoError(t, err)
+	require.Equal(t, 2, runner.calls)
+	require.Len(t, d.requests, 2)
+	require.Len(t, result.PerInvocationResults, 2)
+	require.Equal(t, status.EvalStatusPassed, result.PerInvocationResults[0].Status)
+	require.Equal(t, status.EvalStatusFailed, result.PerInvocationResults[1].Status)
+	require.Equal(t, status.EvalStatusFailed, result.OverallStatus)
+	require.InDelta(t, 0.5, result.OverallScore, 1e-9)
+}
+
+func TestDecisionEvaluatorDoesNotCallDeciderWhenEvidenceIsInvalid(t *testing.T) {
+	runner := &segmentationRunner{output: segmentedDemo}
+	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
+		return nil, errors.New("unexpected call")
+	}}
+	ev, err := NewDecision(d)
+	require.NoError(t, err)
+	actual := demoInvocation()
+	actual.Tools[0].Result = make(chan int)
+	_, err = ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, []*evalset.Invocation{{}},
+		decisionMetric(runner))
+	require.ErrorContains(t, err, "marshal tool product_catalog_lookup result")
+	require.Zero(t, runner.calls)
+	require.Empty(t, d.requests)
 }
 
 func TestDecisionEvaluatorRejectsIncompleteSegmentation(t *testing.T) {
