@@ -121,7 +121,7 @@ func (a *ACPAgent) acquireSession(
 	fields := append(sessionLogFields(key), processLogFields(process)...)
 	fields = append(fields, "agent", a.config.Name)
 	debugContext(ctx, "acpagent: acquiring ACP session", fields...)
-	flightKey := key.AppName + "\x00" + key.UserID + "\x00" + key.SessionID
+	flightKey := sessionFlightKey(key)
 	result := a.sessions.acquire.DoChan(flightKey, func() (any, error) {
 		return a.acquireSessionOnce(ctx, invocation, process, key)
 	})
@@ -142,6 +142,15 @@ func (a *ACPAgent) acquireSession(
 		}
 		return binding, nil
 	}
+}
+
+func sessionFlightKey(key session.Key) string {
+	return fmt.Sprintf(
+		"%d:%s%d:%s%d:%s",
+		len(key.AppName), key.AppName,
+		len(key.UserID), key.UserID,
+		len(key.SessionID), key.SessionID,
+	)
 }
 
 // CloseSession closes the ACP session mapped to key.
