@@ -48,6 +48,7 @@ const (
 var (
 	errPromptCanceledBeforeStart = errors.New("prompt canceled before start")
 	errPromptDrainTimedOut       = errors.New("prompt event drain timed out")
+	errSessionCloseTimedOut      = errors.New("session close timed out")
 )
 
 const (
@@ -270,8 +271,9 @@ type protocolAgent struct {
 	connection clientConnection
 	sessions   map[string]*sessionState
 	// closingSessions tracks sessions removed for an explicit close until their
-	// prompt is stopped and their MCP resources are closed.
-	closingSessions    map[string]chan struct{}
+	// prompt is stopped and their MCP resources are closed. Failed close states
+	// are retained so another close request cannot report a false success.
+	closingSessions    map[string]*sessionCloseState
 	clientFileMu       sync.RWMutex
 	clientFileRead     bool
 	clientFileWrite    bool
@@ -300,6 +302,11 @@ type promptExecution struct {
 	stopErr error
 }
 
+type sessionCloseState struct {
+	done chan struct{}
+	err  error
+}
+
 type sessionState struct {
 	id           string
 	cwd          string
@@ -323,7 +330,7 @@ func newProtocolAgent(server *Server) *protocolAgent {
 	return &protocolAgent{
 		server:             server,
 		sessions:           make(map[string]*sessionState),
-		closingSessions:    make(map[string]chan struct{}),
+		closingSessions:    make(map[string]*sessionCloseState),
 		promptDrainTimeout: defaultPromptDrainTimeout,
 		promptStopTimeout:  defaultPromptStopTimeout,
 		mcpSetupCtx:        setupCtx,
@@ -822,41 +829,77 @@ func (a *protocolAgent) CloseSession(
 ) (acpsdk.CloseSessionResponse, error) {
 	sessionID := string(request.SessionId)
 	log.DebugContext(ctx, "Received ACP session close request", "session_id", sessionID)
-	session, finish := a.takeSessionForClose(sessionID)
-	if session == nil {
+	session, closeState, owner := a.takeSessionForClose(sessionID)
+	if closeState == nil {
 		log.DebugContext(ctx, "ACP session already closed", "session_id", sessionID)
 		return acpsdk.CloseSessionResponse{}, nil
 	}
-	defer finish()
-	a.closeSession(session)
-	a.server.releaseSessionID(sessionID)
+	if owner {
+		closeErr := a.closeSession(session)
+		a.completeSessionClose(sessionID, closeState, closeErr)
+		if closeErr != nil {
+			return acpsdk.CloseSessionResponse{}, sessionCloseFailedError(sessionID, closeErr)
+		}
+	} else if closeErr := waitForSessionClose(
+		ctx,
+		closeState,
+		defaultShutdownTimeout,
+	); closeErr != nil {
+		return acpsdk.CloseSessionResponse{}, sessionCloseFailedError(sessionID, closeErr)
+	}
 	log.DebugContext(ctx, "ACP session closed", "session_id", sessionID)
 	return acpsdk.CloseSessionResponse{}, nil
 }
 
-// takeSessionForClose removes a session and records that its cleanup is still
-// in progress. Shutdown waits for finish. finish is called after the prompt
-// stop and MCP close complete, and it is safe to call at most once.
-func (a *protocolAgent) takeSessionForClose(sessionID string) (*sessionState, func()) {
+// takeSessionForClose removes a session and returns its shared close state.
+// The owner starts resource cleanup; later callers wait for the same result.
+func (a *protocolAgent) takeSessionForClose(
+	sessionID string,
+) (*sessionState, *sessionCloseState, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	session, ok := a.sessions[sessionID]
 	if !ok {
-		return nil, nil
+		return nil, a.closingSessions[sessionID], false
 	}
 	delete(a.sessions, sessionID)
-	done := make(chan struct{})
-	a.closingSessions[sessionID] = done
-	var once sync.Once
-	finish := func() {
-		once.Do(func() {
-			a.mu.Lock()
-			delete(a.closingSessions, sessionID)
-			a.mu.Unlock()
-			close(done)
-		})
+	closeState := &sessionCloseState{done: make(chan struct{})}
+	a.closingSessions[sessionID] = closeState
+	return session, closeState, true
+}
+
+func (a *protocolAgent) completeSessionClose(
+	sessionID string,
+	closeState *sessionCloseState,
+	err error,
+) {
+	a.mu.Lock()
+	closeState.err = err
+	if err == nil {
+		delete(a.closingSessions, sessionID)
 	}
-	return session, finish
+	close(closeState.done)
+	a.mu.Unlock()
+	if err == nil {
+		a.server.releaseSessionID(sessionID)
+	}
+}
+
+func waitForSessionClose(
+	ctx context.Context,
+	closeState *sessionCloseState,
+	timeout time.Duration,
+) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-closeState.done:
+		return closeState.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errSessionCloseTimedOut
+	}
 }
 
 func (a *protocolAgent) getSession(sessionID string) (*sessionState, error) {
@@ -1073,17 +1116,32 @@ func (a *protocolAgent) cancelManagedRun(prompt *promptExecution) {
 	go managed.Cancel(requestID)
 }
 
-func (a *protocolAgent) closeSession(session *sessionState) {
-	a.closeSessionWithTimeout(session, defaultShutdownTimeout)
+func sessionCloseFailedError(sessionID string, err error) error {
+	log.WarnContext(
+		context.Background(),
+		"ACP session close failed",
+		"session_id",
+		sessionID,
+		"error",
+		err,
+	)
+	return acpsdk.NewInternalError(map[string]any{
+		"reason":    "session_close_failed",
+		"sessionId": sessionID,
+	})
+}
+
+func (a *protocolAgent) closeSession(session *sessionState) error {
+	return a.closeSessionWithTimeout(session, defaultShutdownTimeout)
 }
 
 func (a *protocolAgent) closeSessionWithTimeout(
 	session *sessionState,
 	timeout time.Duration,
-) {
+) error {
 	deadline := time.Now().Add(timeout)
 	promptDone := a.stopSession(session)
-	waitForPromptAndCloseResources(session, promptDone, deadline, timeout)
+	return waitForPromptAndCloseResources(session, promptDone, deadline, timeout)
 }
 
 func (a *protocolAgent) stopSession(session *sessionState) <-chan struct{} {
@@ -1103,24 +1161,51 @@ func waitForPromptAndCloseResources(
 	promptDone <-chan struct{},
 	deadline time.Time,
 	timeout time.Duration,
-) {
+) error {
+	var promptErr error
 	if promptDone != nil {
-		timer := time.NewTimer(time.Until(deadline))
-		select {
-		case <-promptDone:
-			timer.Stop()
-		case <-timer.C:
-			log.WarnContext(
-				context.Background(),
-				"Timed out waiting for ACP prompt shutdown; forcing MCP close",
-				"session_id",
-				session.id,
-				"timeout",
-				timeout,
-			)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			promptErr = errors.New("timed out waiting for ACP prompt shutdown")
+		} else {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-promptDone:
+				timer.Stop()
+			case <-timer.C:
+				promptErr = errors.New("timed out waiting for ACP prompt shutdown")
+			}
 		}
 	}
-	closeMCPServers(context.Background(), session.toolSets, timeout)
+	if promptErr != nil {
+		log.WarnContext(
+			context.Background(),
+			"Timed out waiting for ACP prompt shutdown; forcing MCP close",
+			"session_id",
+			session.id,
+			"timeout",
+			timeout,
+		)
+	}
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		remaining = 0
+	}
+	mcpErr := closeMCPServers(context.Background(), session.toolSets, remaining)
+	err := errors.Join(promptErr, mcpErr)
+	if err != nil {
+		log.WarnContext(
+			context.Background(),
+			"ACP session resources were not fully released",
+			"session_id",
+			session.id,
+			"mcp_server_count",
+			len(session.toolSets),
+			"error",
+			err,
+		)
+		return err
+	}
 	log.DebugContext(
 		context.Background(),
 		"ACP session resources closed",
@@ -1129,6 +1214,7 @@ func waitForPromptAndCloseResources(
 		"mcp_server_count",
 		len(session.toolSets),
 	)
+	return nil
 }
 
 func (a *protocolAgent) shutdown() {
@@ -1142,9 +1228,9 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 	for _, session := range a.sessions {
 		sessions = append(sessions, session)
 	}
-	closing := make([]<-chan struct{}, 0, len(a.closingSessions))
-	for _, done := range a.closingSessions {
-		closing = append(closing, done)
+	closing := make([]*sessionCloseState, 0, len(a.closingSessions))
+	for _, closeState := range a.closingSessions {
+		closing = append(closing, closeState)
 	}
 	a.sessions = make(map[string]*sessionState)
 	a.mu.Unlock()
@@ -1173,24 +1259,46 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		defer waitGroup.Done()
 		a.mcpSetupWG.Wait()
 	}()
-	for _, done := range closing {
+	for _, closeState := range closing {
 		waitGroup.Add(1)
-		go func(done <-chan struct{}) {
+		go func(closeState *sessionCloseState) {
 			defer waitGroup.Done()
-			<-done
-		}(done)
+			if err := waitForSessionClose(
+				context.Background(),
+				closeState,
+				timeout,
+			); err != nil {
+				log.WarnContext(
+					context.Background(),
+					"Timed out waiting for ACP session close during shutdown",
+					"timeout",
+					timeout,
+					"error",
+					err,
+				)
+			}
+		}(closeState)
 	}
 	for index, session := range sessions {
 		waitGroup.Add(1)
 		go func(session *sessionState, promptDone <-chan struct{}, deadline time.Time) {
 			defer waitGroup.Done()
 			defer a.server.releaseSessionID(session.id)
-			waitForPromptAndCloseResources(
+			if err := waitForPromptAndCloseResources(
 				session,
 				promptDone,
 				deadline,
 				timeout,
-			)
+			); err != nil {
+				log.WarnContext(
+					context.Background(),
+					"ACP session resources were not fully released during shutdown",
+					"session_id",
+					session.id,
+					"error",
+					err,
+				)
+			}
 		}(session, promptDone[index], deadlines[index])
 	}
 	waitGroup.Wait()

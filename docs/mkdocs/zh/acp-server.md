@@ -93,9 +93,11 @@ ACP 客户端在 `session/new` 中提供的 `cwd` 必须是绝对路径。当前
 文件路径和生成请求级 Runner 选项。
 
 关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级
-MCP 进程。这些等待都有上限。如果停止 prompt 或关闭 MCP 进程超过上限，
-`session/close` 仍会成功返回，剩余清理在后台继续。成功响应不表示 MCP
-进程已经退出。关闭 ACP 连接时，剩余会话使用同样的有界清理。
+MCP 进程。这些等待都有上限。`session/close` 成功返回表示 prompt 已停止，
+并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP 进程
+失败或超过上限，`session/close` 会返回内部错误，`data.reason` 为
+`session_close_failed`，不会声明资源已经释放。关闭 ACP 连接时，剩余会话
+使用同样的清理流程，但不返回逐个会话的响应。
 
 ### Prompt Lifecycle
 
@@ -197,8 +199,10 @@ stdio MCP server。
 - 将工具注入该会话的每次 prompt
 - 在会话或 ACP 连接关闭时关闭 MCP 进程
 
-关闭等待有上限。MCP 关闭阻塞时，`session/close` 和连接关闭都可以先成功
-返回，清理在后台继续。成功关闭不表示进程已经退出。
+关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close`
+才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能
+将该响应视为 MCP 进程已经退出的确认。连接关闭使用同样的清理流程，但不返回
+逐个会话的响应。
 
 Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的
 server 前缀暴露。例如，名为 `demo` 的 MCP server 提供 `greet` 工具时，

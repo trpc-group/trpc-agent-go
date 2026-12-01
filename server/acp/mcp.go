@@ -11,8 +11,9 @@ package acp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -271,15 +272,17 @@ func closeMCPServers(
 	ctx context.Context,
 	toolSets []tool.ToolSet,
 	timeout time.Duration,
-) {
+) error {
 	if len(toolSets) == 0 {
-		return
+		return nil
 	}
-	var waitGroup sync.WaitGroup
+	type closeResult struct {
+		name string
+		err  error
+	}
+	results := make(chan closeResult, len(toolSets))
 	for _, toolSet := range toolSets {
-		waitGroup.Add(1)
 		go func(toolSet tool.ToolSet) {
-			defer waitGroup.Done()
 			if err := toolSet.Close(); err != nil {
 				log.WarnContext(
 					ctx,
@@ -289,6 +292,7 @@ func closeMCPServers(
 					"error",
 					err,
 				)
+				results <- closeResult{name: toolSet.Name(), err: err}
 				return
 			}
 			log.DebugContext(
@@ -297,28 +301,42 @@ func closeMCPServers(
 				"mcp_server",
 				toolSet.Name(),
 			)
+			results <- closeResult{name: toolSet.Name()}
 		}(toolSet)
 	}
-	done := make(chan struct{})
-	go func() {
-		waitGroup.Wait()
-		close(done)
-	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-done:
-		return
-	case <-timer.C:
-		log.WarnContext(
-			ctx,
-			"Timed out waiting for ACP MCP servers to close",
-			"timeout",
-			timeout,
-			"mcp_server_count",
-			len(toolSets),
-			"close_may_continue_in_background",
-			true,
-		)
+	remaining := len(toolSets)
+	var closeErrors []error
+	for remaining > 0 {
+		select {
+		case result := <-results:
+			remaining--
+			if result.err != nil {
+				closeErrors = append(closeErrors, fmt.Errorf(
+					"close MCP server %q: %w",
+					result.name,
+					result.err,
+				))
+			}
+		case <-timer.C:
+			log.WarnContext(
+				ctx,
+				"Timed out waiting for ACP MCP servers to close",
+				"timeout",
+				timeout,
+				"mcp_server_count",
+				len(toolSets),
+				"remaining_mcp_server_count",
+				remaining,
+			)
+			closeErrors = append(closeErrors, fmt.Errorf(
+				"timed out closing %d ACP MCP servers after %s",
+				remaining,
+				timeout,
+			))
+			return errors.Join(closeErrors...)
+		}
 	}
+	return errors.Join(closeErrors...)
 }

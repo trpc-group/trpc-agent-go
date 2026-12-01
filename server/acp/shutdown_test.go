@@ -11,6 +11,7 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -90,10 +91,9 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 		}},
 	}
 
-	closeDone := make(chan struct{})
+	closeResult := make(chan error, 1)
 	go func() {
-		defer close(closeDone)
-		protocolAgent.closeSessionWithTimeout(session, 10*time.Millisecond)
+		closeResult <- protocolAgent.closeSessionWithTimeout(session, 10*time.Millisecond)
 	}()
 
 	select {
@@ -103,14 +103,12 @@ func TestCloseSessionForcesMCPCloseAfterPromptTimeout(t *testing.T) {
 		t.Fatal("session close did not force MCP close after timeout")
 	}
 	releaseClosing()
-	select {
-	case <-closeDone:
-	case <-time.After(time.Second):
-		t.Fatal("session close did not finish")
-	}
+	closeErr := receiveWithTimeout(t, closeResult, "session close result")
+	require.Error(t, closeErr)
+	assert.ErrorContains(t, closeErr, "timed out closing")
 }
 
-func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
+func TestCloseSessionReturnsErrorWhenMCPCloseDoesNotFinish(t *testing.T) {
 	server, err := New(&testRunner{})
 	require.NoError(t, err)
 	protocolAgent := newProtocolAgent(server)
@@ -126,10 +124,9 @@ func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
 		}},
 	}
 
-	closeDone := make(chan struct{})
+	closeResult := make(chan error, 1)
 	go func() {
-		defer close(closeDone)
-		protocolAgent.closeSessionWithTimeout(session, 10*time.Millisecond)
+		closeResult <- protocolAgent.closeSessionWithTimeout(session, 10*time.Millisecond)
 	}()
 
 	select {
@@ -138,12 +135,60 @@ func TestCloseSessionReturnsWhenMCPCloseDoesNotFinish(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("session close did not start closing MCP tools")
 	}
-	select {
-	case <-closeDone:
-	case <-time.After(time.Second):
-		t.Fatal("session close waited indefinitely for MCP close")
-	}
+	closeErr := receiveWithTimeout(t, closeResult, "session close result")
+	require.Error(t, closeErr)
+	assert.ErrorContains(t, closeErr, "timed out closing")
 	releaseClosing()
+}
+
+func TestCloseSessionPropagatesMCPCloseError(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	closeStarted := make(chan string, 1)
+	releaseClose := make(chan struct{})
+	close(releaseClose)
+	session := &sessionState{
+		id: "failed-close",
+		toolSets: []tool.ToolSet{&blockingToolSet{
+			name:         "failed-close",
+			closeStarted: closeStarted,
+			releaseClose: releaseClose,
+			closeErr:     errors.New("MCP close failed"),
+		}},
+	}
+
+	closeErr := protocolAgent.closeSessionWithTimeout(session, time.Second)
+	require.Error(t, closeErr)
+	assert.ErrorContains(t, closeErr, "MCP close failed")
+	assert.Equal(t, "failed-close", receiveWithTimeout(t, closeStarted, "MCP close start"))
+}
+
+func TestCloseSessionRetainsFailure(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	const sessionID = "retained-close-failure"
+	closeState := &sessionCloseState{
+		done: make(chan struct{}),
+		err:  errors.New("MCP close failed"),
+	}
+	close(closeState.done)
+	protocolAgent.closingSessions[sessionID] = closeState
+
+	for index := 0; index < 2; index++ {
+		_, closeErr := protocolAgent.CloseSession(
+			context.Background(),
+			acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)},
+		)
+		var requestError *acpsdk.RequestError
+		require.ErrorAs(t, closeErr, &requestError)
+		assert.Equal(t, -32603, requestError.Code)
+		assert.Equal(t, map[string]any{
+			"reason":    "session_close_failed",
+			"sessionId": sessionID,
+		}, requestError.Data)
+	}
 }
 
 func TestNewSessionRejectedAfterShutdownStarts(t *testing.T) {
@@ -413,10 +458,9 @@ func TestCloseSessionBoundsBlockingManagedCancel(t *testing.T) {
 		}},
 	}
 
-	closeDone := make(chan struct{})
+	closeResult := make(chan error, 1)
 	go func() {
-		defer close(closeDone)
-		protocolAgent.closeSessionWithTimeout(session, 20*time.Millisecond)
+		closeResult <- protocolAgent.closeSessionWithTimeout(session, 20*time.Millisecond)
 	}()
 
 	select {
@@ -432,11 +476,8 @@ func TestCloseSessionBoundsBlockingManagedCancel(t *testing.T) {
 	}
 	assert.Equal(t, []string{"request-blocking-cancel"}, managed.requestIDs())
 	releaseClosing()
-	select {
-	case <-closeDone:
-	case <-time.After(time.Second):
-		t.Fatal("session close did not finish")
-	}
+	closeErr := receiveWithTimeout(t, closeResult, "session close result")
+	require.Error(t, closeErr)
 }
 
 func TestStopPromptRequestsManagedCancelOnEveryStop(t *testing.T) {
@@ -502,6 +543,7 @@ type blockingToolSet struct {
 	name         string
 	closeStarted chan<- string
 	releaseClose <-chan struct{}
+	closeErr     error
 }
 
 func (*blockingToolSet) Tools(context.Context) []tool.Tool {
@@ -511,7 +553,7 @@ func (*blockingToolSet) Tools(context.Context) []tool.Tool {
 func (s *blockingToolSet) Close() error {
 	s.closeStarted <- s.name
 	<-s.releaseClose
-	return nil
+	return s.closeErr
 }
 
 func (s *blockingToolSet) Name() string {

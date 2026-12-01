@@ -101,11 +101,13 @@ request-scoped run options.
 
 Closing a session asks its active prompt to stop and releases resources owned
 by that session, including session-scoped MCP processes. Those waits are
-bounded. If stopping the prompt or closing an MCP process blocks past the
-limit, `session/close` still returns successfully and the remaining cleanup
-continues in the background. A successful response does not mean the MCP
-process has exited. Closing the ACP connection applies the same bounded
-cleanup to every remaining session.
+bounded. A successful `session/close` response means the prompt was stopped and
+all session-owned toolsets reported successful closure. If stopping the prompt
+or closing an MCP process fails or exceeds the limit, `session/close` returns an
+internal error with `data.reason` set to `session_close_failed`; it does not
+claim that the resources were released. Closing the ACP connection applies the
+same cleanup to every remaining session without returning a per-session
+response.
 
 ### Prompt Lifecycle
 
@@ -216,9 +218,11 @@ For each supported server, the ACP server:
 - injects the tools into every prompt in that session
 - closes the MCP process when the session or ACP connection closes
 
-The close wait is bounded. `session/close`, and connection shutdown, can
-return successfully while a blocked MCP close continues in the background. A
-successful close does not mean the process has exited.
+The close wait is bounded. `session/close` returns successfully only after all
+session MCP toolsets report successful closure. A close failure or timeout
+returns `session_close_failed`, so the client must not treat that response as
+confirmation that the MCP processes have exited. Connection shutdown applies
+the same cleanup without returning a per-session response.
 
 Server names are normalized and must be unique within a session. Tool names
 are exposed through the normalized server prefix. For example, an MCP server
