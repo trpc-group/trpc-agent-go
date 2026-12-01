@@ -115,14 +115,20 @@ link，不支持 image、audio 和 embedded resource。
 每个 ACP 会话同时只有一个活动 prompt。新 prompt 到达时，服务端会请求现有
 prompt 停止并等待其事件流结束。如果现有 prompt 未能在限定时间内停止，新
 prompt 会收到内部错误，`data.reason` 为
-`previous_prompt_still_stopping`。
+`previous_prompt_still_stopping`，`data.sessionState` 为 `unusable`，
+`data.action` 为 `close_session`。
 
 !!! warning "收到 `previous_prompt_still_stopping` 后必须关闭会话"
 
-    该错误表示服务端无法确认上一个 prompt 的事件流已经停止。即使服务端不会
-    永久阻止后续请求，该会话也不再保证可以安全地继续使用。ACP 客户端必须
-    关闭当前会话，并在继续对话前创建新会话。复用该会话可能导致 Runner 执行
-    重叠或轮次状态损坏。
+    该错误表示服务端无法确认上一个 prompt 的事件流已经停止，该会话也不再保证
+    可以安全地继续使用。适配层会将该会话标记为在剩余生命周期内不可用。后续
+    `session/prompt` 会收到内部错误，
+    `data.reason` 为 `session_unusable`，`data.cause` 为
+    `previous_prompt_still_stopping`，`data.action` 为 `close_session`。
+    其他会话不受影响。
+
+    ACP 客户端必须关闭当前会话，并在继续对话前创建新会话。继续使用该会话可能
+    导致 Runner 执行重叠或轮次状态损坏。
 
 ## Run Options
 

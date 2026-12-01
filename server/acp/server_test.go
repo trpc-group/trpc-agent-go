@@ -654,21 +654,51 @@ func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testi
 	defer cancel()
 	firstStarted := make(chan struct{})
 	events := make(chan *event.Event)
+	t.Cleanup(func() {
+		close(events)
+	})
+	var runMu sync.Mutex
+	runNumber := 0
 	runner := &testRunner{
 		run: func(context.Context) <-chan *event.Event {
-			close(firstStarted)
-			return events
+			runMu.Lock()
+			runNumber++
+			currentRun := runNumber
+			runMu.Unlock()
+			if currentRun == 1 {
+				close(firstStarted)
+				return events
+			}
+			finished := make(chan *event.Event)
+			close(finished)
+			return finished
 		},
 	}
+	nextSessionID := 0
 	server, err := New(
 		runner,
-		withSessionIDGenerator(func() string { return "session-drain-timeout" }),
+		withSessionIDGenerator(func() string {
+			nextSessionID++
+			switch nextSessionID {
+			case 1:
+				return "session-drain-timeout"
+			case 2:
+				return "session-drain-timeout-other"
+			default:
+				return "session-drain-timeout-extra"
+			}
+		}),
 	)
 	require.NoError(t, err)
 	protocolAgent := newProtocolAgent(server)
 	protocolAgent.promptDrainTimeout = 10 * time.Millisecond
 	protocolAgent.promptStopTimeout = 50 * time.Millisecond
 	session, err := protocolAgent.NewSession(
+		ctx,
+		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
+	)
+	require.NoError(t, err)
+	otherSession, err := protocolAgent.NewSession(
 		ctx,
 		acpsdk.NewSessionRequest{Cwd: t.TempDir()},
 	)
@@ -698,14 +728,57 @@ func TestProtocolAgentPromptReplacementDrainTimeoutReturnsInternalError(t *testi
 	require.ErrorAs(t, err, &requestError)
 	assert.Equal(t, -32603, requestError.Code)
 	assert.Equal(t, map[string]any{
-		"reason":    "previous_prompt_still_stopping",
-		"sessionId": "session-drain-timeout",
+		"reason":       "previous_prompt_still_stopping",
+		"sessionId":    "session-drain-timeout",
+		"sessionState": "unusable",
+		"action":       "close_session",
 	}, requestError.Data)
 
 	first := receiveWithTimeout(t, firstResult, "first prompt result")
 	require.NoError(t, first.err)
 	assert.Equal(t, acpsdk.StopReasonCancelled, first.response.StopReason)
 	assert.Equal(t, 1, runner.callCount())
+
+	_, err = protocolAgent.Prompt(
+		ctx,
+		acpsdk.PromptRequest{
+			SessionId: session.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("third")},
+		},
+	)
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, -32603, requestError.Code)
+	assert.Equal(t, map[string]any{
+		"reason":       "session_unusable",
+		"sessionId":    "session-drain-timeout",
+		"cause":        "previous_prompt_still_stopping",
+		"sessionState": "unusable",
+		"action":       "close_session",
+	}, requestError.Data)
+	assert.Equal(t, 1, runner.callCount())
+
+	_, err = protocolAgent.Prompt(
+		ctx,
+		acpsdk.PromptRequest{
+			SessionId: otherSession.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("other session")},
+		},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 2, runner.callCount())
+
+	_, err = protocolAgent.CloseSession(ctx, acpsdk.CloseSessionRequest{
+		SessionId: session.SessionId,
+	})
+	require.NoError(t, err)
+	_, err = protocolAgent.Prompt(
+		ctx,
+		acpsdk.PromptRequest{
+			SessionId: session.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("after close")},
+		},
+	)
+	assert.ErrorContains(t, err, "unknown session")
 }
 
 func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
@@ -773,10 +846,26 @@ func TestServerPromptReplacementDrainTimeoutReturnsInternalError(t *testing.T) {
 	require.ErrorAs(t, err, &requestError)
 	assert.Equal(t, -32603, requestError.Code)
 	assert.Equal(t, map[string]any{
-		"reason":    "previous_prompt_still_stopping",
-		"sessionId": "session-wire-drain-timeout",
+		"reason":       "previous_prompt_still_stopping",
+		"sessionId":    "session-wire-drain-timeout",
+		"sessionState": "unusable",
+		"action":       "close_session",
 	}, requestError.Data)
 	require.NoError(t, receiveWithTimeout(t, firstResult, "first prompt result"))
+
+	_, err = clientConnection.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: session.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("third")},
+	})
+	require.ErrorAs(t, err, &requestError)
+	assert.Equal(t, -32603, requestError.Code)
+	assert.Equal(t, map[string]any{
+		"reason":       "session_unusable",
+		"sessionId":    "session-wire-drain-timeout",
+		"cause":        "previous_prompt_still_stopping",
+		"sessionState": "unusable",
+		"action":       "close_session",
+	}, requestError.Data)
 }
 
 func TestProtocolAgentCanceledPromptDoesNotReplaceActivePrompt(t *testing.T) {

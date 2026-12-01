@@ -127,16 +127,21 @@ Each ACP session allows one active prompt. If a new prompt arrives while an
 earlier prompt is active, the server asks the earlier prompt to stop and waits
 for its event stream to finish. If it does not stop in time, the new prompt
 receives an internal error with `data.reason` set to
-`previous_prompt_still_stopping`.
+`previous_prompt_still_stopping`, `data.sessionState` set to `unusable`, and
+`data.action` set to `close_session`.
 
 !!! warning "Close the session after `previous_prompt_still_stopping`"
 
     This error means the server could not confirm that the previous prompt's
-    event stream stopped. The session is no longer guaranteed safe for another
-    prompt, even though the server does not permanently block future requests.
+    event stream stopped. The adapter marks this session as unusable for the
+    rest of its lifetime. Later `session/prompt` requests receive an internal
+    error with `data.reason` set to `session_unusable`,
+    `data.cause` set to `previous_prompt_still_stopping`, and
+    `data.action` set to `close_session`. Other sessions are not affected.
+
     The ACP client must close this session and create a new one before
-    continuing the conversation. Reusing the session may overlap Runner
-    executions or corrupt turn state.
+    continuing the conversation. Continuing to use the session may overlap
+    Runner executions or corrupt turn state.
 
 ## Run Options
 

@@ -11,7 +11,9 @@
 //
 // A newer prompt replaces an active prompt only after the active prompt stops.
 // If it does not stop in time, the newer prompt receives a JSON-RPC internal
-// error with data.reason "previous_prompt_still_stopping".
+// error with data.reason "previous_prompt_still_stopping", and the session
+// rejects subsequent prompts with data.reason "session_unusable" until it is
+// closed by the client.
 package acp
 
 import (
@@ -46,6 +48,12 @@ const (
 var (
 	errPromptCanceledBeforeStart = errors.New("prompt canceled before start")
 	errPromptDrainTimedOut       = errors.New("prompt event drain timed out")
+)
+
+const (
+	errorReasonPreviousPromptStillStopping = "previous_prompt_still_stopping"
+	errorReasonSessionUnusable             = "session_unusable"
+	errorActionCloseSession                = "close_session"
 )
 
 // Session describes an ACP session when run options are resolved.
@@ -301,8 +309,11 @@ type sessionState struct {
 	writeAllowed bool
 	closed       bool
 	activePrompt *promptExecution
-	promptMu     sync.Mutex
-	mu           sync.Mutex
+	// unusableCause records why the session must not be used for another
+	// prompt. It is set once and cleared only by removing the session.
+	unusableCause string
+	promptMu      sync.Mutex
+	mu            sync.Mutex
 
 	nextToolCallID atomic.Uint64
 }
@@ -875,6 +886,11 @@ func (a *protocolAgent) beginPrompt(
 			map[string]any{"sessionId": "session is closed"},
 		)
 	}
+	if session.unusableCause != "" {
+		cause := session.unusableCause
+		session.mu.Unlock()
+		return sessionUnusableError(session.id, cause)
+	}
 	if runCtx.Err() != nil {
 		session.mu.Unlock()
 		return errPromptCanceledBeforeStart
@@ -944,8 +960,20 @@ func (a *protocolAgent) waitForPreviousPrompt(
 
 func previousPromptStillStoppingError(sessionID string) error {
 	return acpsdk.NewInternalError(map[string]any{
-		"reason":    "previous_prompt_still_stopping",
-		"sessionId": sessionID,
+		"reason":       errorReasonPreviousPromptStillStopping,
+		"sessionId":    sessionID,
+		"sessionState": "unusable",
+		"action":       errorActionCloseSession,
+	})
+}
+
+func sessionUnusableError(sessionID, cause string) error {
+	return acpsdk.NewInternalError(map[string]any{
+		"reason":       errorReasonSessionUnusable,
+		"sessionId":    sessionID,
+		"cause":        cause,
+		"sessionState": "unusable",
+		"action":       errorActionCloseSession,
 	})
 }
 
@@ -955,6 +983,9 @@ func (a *protocolAgent) finishPrompt(
 	prompt *promptExecution,
 ) {
 	session.mu.Lock()
+	if errors.Is(prompt.stopErr, errPromptDrainTimedOut) {
+		session.unusableCause = errorReasonPreviousPromptStillStopping
+	}
 	if session.activePrompt == prompt {
 		session.activePrompt = nil
 	}

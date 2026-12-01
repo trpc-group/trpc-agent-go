@@ -331,8 +331,10 @@ func TestWaitForPreviousPromptBoundsBlockingManagedCancel(t *testing.T) {
 	require.ErrorAs(t, waitErr, &requestError)
 	assert.Equal(t, -32603, requestError.Code)
 	assert.Equal(t, map[string]any{
-		"reason":    "previous_prompt_still_stopping",
-		"sessionId": "session-blocking-cancel",
+		"reason":       "previous_prompt_still_stopping",
+		"sessionId":    "session-blocking-cancel",
+		"sessionState": "unusable",
+		"action":       "close_session",
 	}, requestError.Data)
 	select {
 	case <-promptCanceled:
