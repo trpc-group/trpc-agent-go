@@ -271,6 +271,23 @@ func TestAcquireSessionConcurrentSameKeyCreatesOneACPSession(t *testing.T) {
 	require.Len(t, acpAgent.sessions.byKey, 1)
 }
 
+func TestSessionFlightKeyDistinguishesEmbeddedNUL(t *testing.T) {
+	t.Parallel()
+
+	first := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session\x00suffix",
+	}
+	second := session.Key{
+		AppName:   "app",
+		UserID:    "user\x00session",
+		SessionID: "suffix",
+	}
+
+	require.NotEqual(t, sessionFlightKey(first), sessionFlightKey(second))
+}
+
 func TestAcquireSessionPersistenceFailureClosesNewACPSession(t *testing.T) {
 	t.Parallel()
 
