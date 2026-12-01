@@ -10,7 +10,11 @@
 // Package tool provides tool interfaces and implementations for the agent system.
 package tool
 
-import "context"
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+)
 
 // Tool defines the interface for tools that can be used by agents.
 // It provides a common contract for all tool implementations.
@@ -68,8 +72,16 @@ type Schema struct {
 	// A nil or empty slice omits the anyOf constraint.
 	AnyOf []*Schema `json:"anyOf,omitempty"`
 	// Pattern restricts string values to a regular expression.
-	Pattern  string   `json:"pattern,omitempty"`
-	Required []string `json:"required,omitempty"`
+	Pattern string `json:"pattern,omitempty"`
+	// Minimum and Maximum are inclusive numeric bounds. json.Number preserves
+	// the exact JSON representation without forcing constraints through float64.
+	Minimum json.Number `json:"minimum,omitempty"`
+	Maximum json.Number `json:"maximum,omitempty"`
+	// ExclusiveMinimum and ExclusiveMaximum are the independent numeric bounds
+	// defined by JSON Schema draft 6 and later, including 2020-12.
+	ExclusiveMinimum json.Number `json:"exclusiveMinimum,omitempty"`
+	ExclusiveMaximum json.Number `json:"exclusiveMaximum,omitempty"`
+	Required         []string    `json:"required,omitempty"`
 	// Properties of the arguments, each with its own schema
 	Properties map[string]*Schema `json:"properties,omitempty"`
 	// For array types, defines the schema of items in the array
@@ -84,4 +96,44 @@ type Schema struct {
 	Ref string `json:"$ref,omitempty"`
 	// Defs contains reusable schema definitions
 	Defs map[string]*Schema `json:"$defs,omitempty"`
+}
+
+// UnmarshalJSON decodes a Schema while tolerating Draft-4 boolean exclusive
+// bounds. Numeric exclusiveMinimum/exclusiveMaximum become json.Number;
+// boolean, quoted string, or other non-numeric forms are ignored instead of
+// failing the whole schema, matching the MCP conversion path.
+func (s *Schema) UnmarshalJSON(data []byte) error {
+	type schemaAlias Schema
+	aux := &struct {
+		*schemaAlias
+		Minimum          json.RawMessage `json:"minimum"`
+		Maximum          json.RawMessage `json:"maximum"`
+		ExclusiveMinimum json.RawMessage `json:"exclusiveMinimum"`
+		ExclusiveMaximum json.RawMessage `json:"exclusiveMaximum"`
+	}{
+		schemaAlias: (*schemaAlias)(s),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	s.Minimum = decodeSchemaNumber(aux.Minimum)
+	s.Maximum = decodeSchemaNumber(aux.Maximum)
+	s.ExclusiveMinimum = decodeSchemaNumber(aux.ExclusiveMinimum)
+	s.ExclusiveMaximum = decodeSchemaNumber(aux.ExclusiveMaximum)
+	return nil
+}
+
+// decodeSchemaNumber converts a raw JSON token to json.Number.
+// Non-numeric tokens, including quoted strings and Draft-4 boolean exclusive
+// bounds, become empty.
+func decodeSchemaNumber(raw json.RawMessage) json.Number {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '"' {
+		return ""
+	}
+	var number json.Number
+	if err := json.Unmarshal(trimmed, &number); err != nil {
+		return ""
+	}
+	return number
 }
