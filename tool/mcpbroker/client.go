@@ -388,6 +388,7 @@ func createClient(
 			ServerParams: tmcp.StdioServerParameters{
 				Command: cfg.Command,
 				Args:    cfg.Args,
+				Env:     cfg.Env,
 			},
 			Timeout: cfg.Timeout,
 		}, clientInfo, extraStdio...)

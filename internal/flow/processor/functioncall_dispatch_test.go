@@ -352,6 +352,55 @@ func TestParallelDispatchUsesRemappedToolGroup(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 }
 
+func TestParallelDispatchUsesBoundToolGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = toolcall.WithLimiter(ctx, toolcall.NewLimiter(tool.ConcurrencyConfig{
+		Groups: []tool.ConcurrencyGroup{{ToolNames: []string{"child"}, Limit: 1}},
+	}))
+	inv := dispatchProbeInvocation()
+	inv.Agent = &mockTransferAgent{subAgents: []agent.Agent{&mockTransferSubAgent{info: &mockTransferAgentInfo{name: "child"}}}}
+	started := make(chan struct{}, 2)
+	bound := &dispatchProbeTool{name: "child", call: func(ctx context.Context, _ []byte) (any, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	calls := dispatchProbeCalls(2, "child")
+	bindings := make(map[string]actionExecutionTool, len(calls))
+	for _, call := range calls {
+		bindings[call.ID] = actionExecutionTool{name: "child", tool: bound}
+	}
+	ctx = context.WithValue(ctx, actionExecutionContextKey{}, bindings)
+	// A call-scoped binding takes precedence over compatibility remapping to
+	// transfer_to_agent, including when choosing the concurrency group.
+	tools := map[string]tool.Tool{transfer.TransferToolName: &dispatchProbeTool{name: transfer.TransferToolName}}
+	results, wait := NewFunctionCallResponseProcessor(true, nil).startParallelToolCalls(
+		ctx, inv, &model.Response{}, calls, tools, nil, false)
+	done := make(chan struct{})
+	go func() {
+		for range results {
+		}
+		_ = wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("bound tool workers did not exit")
+		}
+	})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("bound tool did not start")
+	}
+	require.Never(t, func() bool { return len(started) > 0 }, 50*time.Millisecond, time.Millisecond,
+		"call-scoped binding bypassed its tool concurrency group")
+}
+
 type dispatchPanicDeclaration struct{ tool.Tool }
 
 func (*dispatchPanicDeclaration) Declaration() *tool.Declaration {
