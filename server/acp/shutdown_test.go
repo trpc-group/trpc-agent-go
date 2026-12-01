@@ -273,6 +273,28 @@ func TestShutdownWaitsForExplicitSessionClose(t *testing.T) {
 	}
 }
 
+func TestShutdownReleasesFailedSessionCloseIDs(t *testing.T) {
+	server, err := New(
+		&testRunner{},
+		withSessionIDGenerator(func() string { return "failed-session-close" }),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	sessionID, err := server.reserveSessionID()
+	require.NoError(t, err)
+	closeState := &sessionCloseState{
+		done: make(chan struct{}),
+		err:  errors.New("session close failed"),
+	}
+	close(closeState.done)
+	protocolAgent.closingSessions[sessionID] = closeState
+
+	protocolAgent.shutdownWithTimeout(20 * time.Millisecond)
+
+	assert.Empty(t, protocolAgent.closingSessions)
+	assert.Zero(t, activeSessionIDCount(server))
+}
+
 func TestShutdownCancelsAndWaitsForInFlightMCPSetup(t *testing.T) {
 	server, err := New(&testRunner{})
 	require.NoError(t, err)

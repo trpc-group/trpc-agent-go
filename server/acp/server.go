@@ -1373,7 +1373,21 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		}(session, promptDone[index])
 	}
 	waitGroup.Wait()
+	a.releaseClosingSessionIDs()
 	log.DebugContext(context.Background(), "ACP connection shutdown completed")
+}
+
+func (a *protocolAgent) releaseClosingSessionIDs() {
+	a.mu.Lock()
+	sessionIDs := make([]string, 0, len(a.closingSessions))
+	for sessionID := range a.closingSessions {
+		sessionIDs = append(sessionIDs, sessionID)
+	}
+	a.closingSessions = make(map[string]*sessionCloseState)
+	a.mu.Unlock()
+	for _, sessionID := range sessionIDs {
+		a.server.releaseSessionID(sessionID)
+	}
 }
 
 func (*protocolAgent) Authenticate(
