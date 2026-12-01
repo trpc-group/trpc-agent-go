@@ -2980,13 +2980,7 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	if err != nil || tl == nil {
 		return execution, admissionErrorForContext(ctx, err)
 	}
-	release, err := acquireToolCapacity(ctx, toolCall.Function.Name)
-	if err != nil {
-		return execution, admissionError(err)
-	}
-	defer release()
-
-	finish, err := beginToolExecution(ctx, toolCall.ID)
+	finish, err := beginToolExecution(ctx, toolCall.Function.Name, toolCall.ID)
 	defer finish(&execution, &returnErr)
 	if err != nil {
 		return execution, err
@@ -5236,11 +5230,17 @@ func toolCallCanceledBeforeStart(started bool, err error) bool {
 		errors.Is(err, context.DeadlineExceeded))
 }
 
-func beginToolExecution(ctx context.Context, id string) (func(*toolCallExecution, *error), error) {
+func beginToolExecution(ctx context.Context, name, id string) (func(*toolCallExecution, *error), error) {
+	release, err := acquireToolCapacity(ctx, name)
+	if err != nil {
+		return func(*toolCallExecution, *error) {}, admissionError(err)
+	}
 	if err := tooljournal.Dispatch(ctx, id); err != nil {
+		release()
 		return func(*toolCallExecution, *error) {}, err
 	}
 	finish := func(execution *toolCallExecution, returnErr *error) {
+		defer release()
 		if err := tooljournal.Finish(ctx, id, execution.choices, *returnErr); err != nil {
 			execution.shouldIgnoreError = false
 			*returnErr = errors.Join(*returnErr, err)
