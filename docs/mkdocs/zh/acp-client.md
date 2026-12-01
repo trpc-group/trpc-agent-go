@@ -1,0 +1,255 @@
+# ACP Client
+
+## 概述
+
+`agent/acpagent` 将外部 Agent Client Protocol（ACP）v1 进程适配为框架的
+`agent.Agent` 接口。ACP 使用标准输入输出上的逐行 JSON-RPC，外部 Agent 自己管理模型
+凭证、工具、文件访问和命令执行。
+
+ACP 包是独立 Go module：
+
+```text
+trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+不使用 ACP 的应用不需要在模块依赖图中引入 `acp-go-sdk`。
+
+## 安装
+
+```bash
+go get trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+## 基本用法
+
+`acpagent.New` 只校验配置，不启动外部进程。第一次调用 `Run` 时启动共享 ACP 进程。
+
+```go
+import (
+	"context"
+	"os"
+	"time"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithIdleTimeout(5*time.Minute),
+	acpagent.WithStderrWriter(os.Stderr),
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer ag.Close()
+
+r := runner.NewRunner("acp-client-example", ag)
+defer r.Close()
+
+events, err := r.Run(
+	context.Background(),
+	"user-1",
+	"session-1",
+	model.NewUserMessage("检查当前工作区并总结项目。"),
+)
+if err != nil {
+	log.Fatal(err)
+}
+for event := range events {
+	// 消费框架事件。
+	_ = event
+}
+```
+
+name、command 和绝对工作目录为必填项。ACP 传输错误、不支持的协议版本和进程启动错误
+会在构造阶段或首次运行时返回。
+
+## 进程与 Session 生命周期
+
+一个完整的 `session.Key` 对应一个 ACP Session。后续 Prompt 通常复用该 ACP Session，
+不会重复加载历史。
+
+进程退出或被回收后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
+
+1. `session/resume`
+2. `session/load`
+3. `session/new`
+
+`ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
+是幂等的；远端关闭失败时会保留持久化 ACP Session 状态。
+
+`WithIdleTimeout` 只回收共享进程。超时为 0 表示禁用空闲回收。正在建立连接或执行 Prompt
+时不会因空闲回收被中断。`ACPAgent.Close` 停止共享进程，可重复、可并发调用。
+
+一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
+
+## Prompt 内容
+
+当前适配器会把：
+
+- 消息文本转换为 ACP text block
+- 带 URL 的 file content part 转换为 ACP resource link
+
+图片、音频、内嵌二进制资源和其他 content part 类型不会发送。空 Prompt 或不受支持的
+content part 会返回错误。
+
+## 认证
+
+当 `session/new`、`session/load` 或 `session/resume` 返回需要认证时，可以使用
+`WithAuthMethodSelector` 或 `WithAuthMethodSelectorFunc` 选择 Agent 声明支持的认证方法。
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithAuthMethodSelectorFunc(
+		func(_ context.Context, challenge acpagent.AuthChallenge) (acpagent.AuthSelection, error) {
+			for _, method := range challenge.Methods {
+				if method.Type == acpagent.AuthMethodTypeAgent {
+					return acpagent.AuthSelection{MethodID: method.ID}, nil
+				}
+			}
+			return acpagent.AuthSelection{}, errors.New("no Agent Auth method")
+		},
+	),
+)
+```
+
+API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。需要交互式终端或应用自有 UI 的认证
+方法由 `WithTerminalAuthHandler` 处理。未设置 selector 时，需要认证的挑战会以
+`AuthRequiredError` 返回给调用方。
+
+认证成功后，适配器会重试 Session 获取。`session/prompt` 返回认证错误后不会自动重试。
+
+## 工具权限
+
+外部 Agent 请求执行工具时，适配器使用当前 invocation 的
+`agent.RunOptions.ToolPermissionPolicy` 进行判断。权限策略属于每次 `Run` 的选项，不是
+`acpagent` 构造选项。
+
+未配置策略时采用 fail-closed：Agent 提供 `reject_once` 时选择该选项，否则取消请求。
+
+```go
+func permissionPolicy(
+	_ context.Context,
+	request *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	if request.Metadata.Destructive {
+		return tool.DenyPermission("destructive tools require approval"), nil
+	}
+	return tool.AllowPermission(), nil
+}
+
+events, err := r.Run(
+	ctx,
+	userID,
+	sessionID,
+	model.NewUserMessage(prompt),
+	agent.WithToolPermissionPolicyFunc(permissionPolicy),
+)
+```
+
+生产环境应结合当前用户、工具元数据、参数和应用授权规则决定 allow、deny 或 ask。
+allow-all 只适合演示和受控环境。
+
+## Metadata
+
+`WithMetaProvider` 或 `WithMetaProviderFunc` 为出站 ACP 消息附加业务 `_meta`。Provider
+可以获取 operation、target、框架 Session key、invocation ID 和 ACP Session ID。
+
+一次 `initialize` 请求会针对以下 target 分别调用 Provider：
+
+- `MetaTargetRequest`
+- `MetaTargetClientCapabilities`
+- `MetaTargetAuthCapabilities`
+
+Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应会在适用的请求或响应 target
+上调用 Provider。认证场景中，`AuthSelection.Meta` 与 Provider metadata 合并，顶层 key
+冲突时 `AuthSelection.Meta` 优先。
+
+`WithMetaObserver` 或 `WithMetaObserverFunc` 观察 Agent 返回的 `_meta`。观察是 best
+effort，不得阻塞协议处理，也不能修改响应。凭证和其他敏感 metadata 不应写入日志。
+
+[Codex 示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codex#custom-gateway-authentication-through-_meta)
+展示了自建 gateway 如何通过 `clientCapabilities.auth._meta` 声明能力，并通过
+`authenticate._meta.gateway` 携带认证 header。
+
+## 扩展方法
+
+`WithExtensionMethodHandler` 或 `WithExtensionMethodHandlerFunc` 处理以下划线开头的 ACP
+扩展方法。Handler 接收方法名和原始 JSON 参数，并同时用于请求和通知。
+
+不支持的方法应返回 `acpagent.ErrExtensionMethodNotHandled`。未配置 Handler 时，扩展请求
+返回 `MethodNotFound`，扩展通知会被忽略。
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithExtensionMethodHandlerFunc(
+		func(ctx context.Context, call acpagent.ExtensionMethodCall) (any, error) {
+			return nil, acpagent.ErrExtensionMethodNotHandled
+		},
+	),
+)
+```
+
+扩展名称、参数 schema 和语义由具体 ACP Agent 定义。
+
+[CodeBuddy 示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codebuddy#authentication-url-delivery)
+使用该 handler 在 `authenticate` 等待完成期间接收交互式登录 URL。
+
+## Session 配置
+
+适配器提供 active ACP Session 声明的 select 和 boolean 配置项：
+
+- `SessionConfigSelectOptions`
+- `SessionConfigBooleanOptions`
+- `SetSessionConfigSelectOption`
+- `SetSessionConfigBooleanOption`
+
+调用会等待当前 Prompt 完成。框架 Session 没有 active ACP 绑定时返回
+`ErrSessionNotActive`。
+
+## 诊断
+
+`WithStderrWriter` 设置外部进程标准错误的输出目标。默认按行转发到框架日志；传入非 nil
+writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
+
+框架不会关闭或 flush 该 writer。进程运行期间，内部 goroutine 可能调用该 writer。
+
+## 构造选项
+
+| Option | 说明 |
+| --- | --- |
+| `WithDescription` | 设置 `agent.Info` 返回的描述。 |
+| `WithCommand` | 设置外部 ACP 可执行文件。必填。 |
+| `WithArgs` | 追加进程参数，不进行 shell 展开。 |
+| `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
+| `WithWorkDir` | 设置必填的绝对工作目录。 |
+| `WithIdleTimeout` | 空闲超时后回收进程；0 表示禁用。 |
+| `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
+| `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
+| `WithTerminalAuthHandler` | 处理需要终端或应用自有 UI 的认证流程。 |
+| `WithMetaProvider` | 添加出站 ACP `_meta`。 |
+| `WithMetaProviderFunc` | 将函数适配为 metadata provider。 |
+| `WithMetaObserver` | 观察入站 ACP `_meta`。 |
+| `WithMetaObserverFunc` | 将函数适配为 metadata observer。 |
+| `WithStderrWriter` | 设置原始 stderr 处理方式。 |
+| `WithExtensionMethodHandler` | 处理下划线开头的 ACP 扩展方法。 |
+| `WithExtensionMethodHandlerFunc` | 将函数适配为扩展方法 handler。 |
+
+## 相关示例
+
+可运行示例参见 [ACP client examples](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient)，
+包括 Claude、CodeBuddy、Codex、Cursor、DSH、Gemini、Hermes、OpenCode 和 Pi。
+每个示例 README 说明安装、认证、启动命令、限制和能力矩阵。
