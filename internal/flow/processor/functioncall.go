@@ -1959,8 +1959,15 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallel(
 
 	// Read the first critical sibling error from the group; prefer it over
 	// the collector's view because it carries the causal failure (the
-	// collector typically just sees ctx.Done()).
-	err := firstNonNilErr(wait(), drainErr)
+	// collector typically just sees ctx.Done()). Because startParallelToolCalls
+	// closes resultChan before signaling waitDone, draining any buffered
+	// results after wait() deterministically retains completed tool results
+	// even when ctx was cancelled mid-collection.
+	waitErr := wait()
+	toolResults, residualErr := p.mergeRemainingParallelToolResults(
+		ctx, toolResults, resultChan, len(toolCalls),
+	)
+	err := firstNonNilErr(waitErr, drainErr, residualErr)
 	if isParallelCancellationError(err) {
 		// Parallel cancellation discards the batch event; do not finalize
 		// StateDelta or run post-tool-result hooks for an abandoned round.
@@ -1988,8 +1995,9 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallel(
 }
 
 // startParallelToolCalls dispatches one worker per call and closes the result
-// channel after every worker exits. Callers drain the channel before waiting
-// for the group error.
+// channel after every worker exits and before wait() returns, so callers can
+// drain results while workers run and safely drain any remaining buffered
+// results after wait() completes.
 func (p *FunctionCallResponseProcessor) startParallelToolCalls(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -2035,8 +2043,9 @@ func (p *FunctionCallResponseProcessor) startParallelToolCalls(
 	}
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- g.Wait()
+		err := g.Wait()
 		close(resultChan)
+		waitDone <- err
 	}()
 	return resultChan, func() error { return <-waitDone }
 }
@@ -2080,7 +2089,10 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 	ctx = context.WithValue(ctx, executingToolArgsContextKey{}, &toolArgs)
 	// Publication belongs to the worker lifetime. A callback can replace the
 	// execution context without cancelling delivery of an already-built result
-	// or keeping publication alive after the worker is cancelled.
+	// or keeping publication alive after the worker is cancelled. Buffered
+	// resultChan sends from startParallelToolCalls always complete immediately
+	// in sendToolResult; preserveResultOnCancellation only prevents blocking
+	// sends on an unbuffered or full channel from aborting on cancellation.
 	resultCtx := ctx
 	sendResult := func(result toolResult) {
 		sendCtx := resultCtx
@@ -2844,10 +2856,16 @@ func (p *FunctionCallResponseProcessor) lookupDeclaration(
 	return &tool.Declaration{Name: "<not found>", Description: "<not found>"}
 }
 
-// sendToolResult sends without blocking when the context is cancelled.
+// sendToolResult delivers res immediately when ch has capacity, and otherwise
+// avoids blocking once ctx is cancelled.
 func (p *FunctionCallResponseProcessor) sendToolResult(
 	ctx context.Context, ch chan<- toolResult, res toolResult,
 ) {
+	select {
+	case ch <- res:
+		return
+	default:
+	}
 	select {
 	case ch <- res:
 	case <-ctx.Done():
@@ -3509,6 +3527,46 @@ func (p *FunctionCallResponseProcessor) collectParallelToolResults(
 			return p.compactToolResults(results), err
 		}
 	}
+}
+
+// mergeRemainingParallelToolResults drains any results left in a closed
+// resultChan after wait() returns and merges them with already collected
+// results in call-index order.
+func (p *FunctionCallResponseProcessor) mergeRemainingParallelToolResults(
+	ctx context.Context,
+	collected []toolResult,
+	resultChan <-chan toolResult,
+	toolCallsCount int,
+) ([]toolResult, error) {
+	var results []toolResult
+	var err error
+	for result := range resultChan {
+		if results == nil {
+			results = make([]toolResult, toolCallsCount)
+			for _, existing := range collected {
+				if existing.index >= 0 && existing.index < len(results) {
+					results[existing.index] = existing
+				}
+			}
+		}
+		if result.index >= 0 && result.index < len(results) {
+			results[result.index] = result
+			if err == nil && result.err != nil {
+				err = result.err
+			}
+		} else {
+			log.ErrorfContext(
+				ctx,
+				"Tool result index %d out of range [0, %d)",
+				result.index,
+				len(results),
+			)
+		}
+	}
+	if results == nil {
+		return collected, nil
+	}
+	return p.compactToolResults(results), err
 }
 
 func runBeforeToolCallbackChain(
