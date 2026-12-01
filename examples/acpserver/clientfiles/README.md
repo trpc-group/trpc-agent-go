@@ -71,4 +71,6 @@ workspace containment when opening files; this example uses `os.OpenRoot` for
 all reads, directory creation, and writes.
 
 Client file reads stream line ranges incrementally and limit the response to
-1 MiB so the escaped JSON stays below the ACP SDK frame limit.
+1 MiB so the escaped JSON stays below the ACP SDK frame limit. The ACP server
+also replaces read results over 10 MiB with an instruction to request a smaller
+line range.

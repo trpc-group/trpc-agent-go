@@ -31,6 +31,7 @@ const (
 	defaultClientFileReadLine  = 1
 	defaultClientFileReadLimit = 2000
 	maxClientFileReadLimit     = 10_000
+	maxClientFileReadBytes     = 10 * 1024 * 1024
 )
 
 type clientReadTextFileArgs struct {
@@ -111,7 +112,10 @@ func (a *protocolAgent) newClientReadTextFileTool(session *sessionState) tool.To
 		},
 		function.WithName(clientReadTextFileToolName),
 		function.WithDescription(fmt.Sprintf(
-			"Read a text file through the ACP client. Session workspace: %s.",
+			"Read a text file through the ACP client. Results over %d bytes "+
+				"are replaced with a size error that requests a smaller range. "+
+				"Session workspace: %s.",
+			maxClientFileReadBytes,
 			workspace,
 		)),
 		function.WithInputSchema(clientReadTextFileInputSchema(workspace)),
@@ -139,9 +143,11 @@ func clientReadTextFileInputSchema(workspace string) *tool.Schema {
 				Type: "integer",
 				Description: fmt.Sprintf(
 					"Optional maximum number of lines to return. "+
-						"Default: %d. Maximum: %d.",
+						"Default: %d. Maximum: %d. Results over %d bytes "+
+						"are replaced with a size error; retry with a smaller range.",
 					defaultClientFileReadLimit,
 					maxClientFileReadLimit,
+					maxClientFileReadBytes,
 				),
 				Default: defaultClientFileReadLimit,
 			},
@@ -268,7 +274,32 @@ func (a *protocolAgent) readClientTextFile(
 		"content_bytes",
 		len(response.Content),
 	)
+	if len(response.Content) > maxClientFileReadBytes {
+		log.WarnContext(
+			ctx,
+			"ACP client file read exceeded server byte limit",
+			"session_id",
+			session.id,
+			"path",
+			path,
+			"content_bytes",
+			len(response.Content),
+			"max_content_bytes",
+			maxClientFileReadBytes,
+		)
+		return clientFileReadTooLargeResult(len(response.Content)), nil
+	}
 	return response.Content, nil
+}
+
+func clientFileReadTooLargeResult(contentBytes int) string {
+	return fmt.Sprintf(
+		"file content is too large: the ACP client returned %d bytes, exceeding "+
+			"the server limit of %d bytes. No file content was returned. Retry with "+
+			"a smaller line range by increasing \"line\" or reducing \"limit\".",
+		contentBytes,
+		maxClientFileReadBytes,
+	)
 }
 
 func (a *protocolAgent) writeClientTextFile(

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -196,6 +197,31 @@ func TestClientReadTextFileTool(t *testing.T) {
 	assert.Equal(t, 5_000_000, *largeLine.Line)
 }
 
+func TestClientReadTextFileReplacesOversizedResult(t *testing.T) {
+	_, connection, session := newClientFileTestAgent(
+		t,
+		[]Option{WithClientFileReadEnabled(true)},
+		true,
+		false,
+	)
+	content := strings.Repeat("a", maxClientFileReadBytes+1)
+	connection.readResponse = acpsdk.ReadTextFileResponse{Content: content}
+	readTool := findTool(session.tools, clientReadTextFileToolName)
+	require.NotNil(t, readTool)
+
+	result, err := readTool.(tool.CallableTool).Call(
+		context.Background(),
+		[]byte(`{"path":"large.txt"}`),
+	)
+	require.NoError(t, err)
+	resultText, ok := result.(string)
+	require.True(t, ok)
+	assert.Contains(t, resultText, fmt.Sprintf("returned %d bytes", len(content)))
+	assert.Contains(t, resultText, fmt.Sprintf("server limit of %d bytes", maxClientFileReadBytes))
+	assert.Contains(t, resultText, `increasing "line" or reducing "limit"`)
+	assert.NotContains(t, resultText, content)
+}
+
 func TestClientReadTextFileToolValidation(t *testing.T) {
 	_, connection, session := newClientFileTestAgent(
 		t,
@@ -255,6 +281,11 @@ func TestClientReadTextFileInputSchema(t *testing.T) {
 	require.NotNil(t, schema)
 	workspaceDescription := "Session workspace: " + session.cwd
 	assert.Contains(t, readTool.Declaration().Description, workspaceDescription)
+	assert.Contains(
+		t,
+		readTool.Declaration().Description,
+		fmt.Sprintf("%d bytes", maxClientFileReadBytes),
+	)
 	assert.Contains(t, schema.Properties["path"].Description, workspaceDescription)
 	assert.NotContains(t, schema.Properties, "cwd")
 	require.Contains(t, schema.Properties, "line")
@@ -275,6 +306,11 @@ func TestClientReadTextFileInputSchema(t *testing.T) {
 		t,
 		schema.Properties["limit"].Description,
 		fmt.Sprintf("Default: %d", defaultClientFileReadLimit),
+	)
+	assert.Contains(
+		t,
+		schema.Properties["limit"].Description,
+		fmt.Sprintf("%d bytes", maxClientFileReadBytes),
 	)
 }
 

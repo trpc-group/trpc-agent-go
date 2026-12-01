@@ -264,8 +264,11 @@ the workspace. The client is still responsible for resolving symbolic links
 and enforcing its own filesystem boundary when opening files.
 
 Reads use 1-based line ranges, default to `line=1` and `limit=2000`, require
-positive values, and cap `limit` at 10,000. Clients should also bound the
-response size to stay within ACP message limits.
+positive values, and cap `limit` at 10,000. The adapter also enforces a 10 MiB
+limit on each decoded read result. It does not truncate oversized content;
+instead, the tool result explains the size limit and asks the model to retry
+with a smaller line range. Clients should still bound responses to stay within
+ACP message limits.
 
 Writes request ACP permission before calling the client. A client can allow a
 single write or allow writes for the rest of the session. A canceled permission

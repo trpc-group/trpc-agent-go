@@ -40,7 +40,9 @@ const (
 	defaultImplementationName    = "trpc-agent-go"
 	defaultImplementationVersion = "dev"
 	defaultUserID                = "acp"
-	defaultShutdownTimeout       = 5 * time.Second
+	// trpc-mcp-go allows five seconds for graceful stdio shutdown before it
+	// force-kills the process. Keep the outer session close deadline longer.
+	defaultShutdownTimeout       = 10 * time.Second
 	defaultPromptDrainTimeout    = time.Second
 	defaultPromptStopTimeout     = 2 * time.Second
 )
