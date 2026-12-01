@@ -1,0 +1,282 @@
+# ACP Client
+
+## Overview
+
+`agent/acpagent` adapts an external Agent Client Protocol (ACP) v1 process to
+the framework's `agent.Agent` interface. ACP uses newline-delimited JSON-RPC
+over standard input and output, so the external agent owns its own model
+credentials, tools, filesystem access, and command execution.
+
+The ACP package is an independent Go module:
+
+```text
+trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+Applications that do not use ACP do not need to add `acp-go-sdk` to their module
+graph.
+
+## Installation
+
+```bash
+go get trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+## Basic usage
+
+`acpagent.New` validates configuration but does not start the external process.
+The first invocation starts the shared ACP process.
+
+```go
+import (
+	"context"
+	"os"
+	"time"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithIdleTimeout(5*time.Minute),
+	acpagent.WithStderrWriter(os.Stderr),
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer ag.Close()
+
+r := runner.NewRunner("acp-client-example", ag)
+defer r.Close()
+
+events, err := r.Run(
+	context.Background(),
+	"user-1",
+	"session-1",
+	model.NewUserMessage("Inspect this workspace and summarize the project."),
+)
+if err != nil {
+	log.Fatal(err)
+}
+for event := range events {
+	// Consume framework events.
+	_ = event
+}
+```
+
+The name, command, and an absolute working directory are required. ACP
+transport failures, unsupported protocol versions, and process startup errors
+are returned by construction or by the first run.
+
+## Process and session lifecycle
+
+A complete `session.Key` maps one framework Session to one ACP Session. Later
+prompts normally reuse that ACP Session without loading its history again.
+
+When a process exits or is recycled, the next prompt recovers the session using
+the best capability advertised by the agent:
+
+1. `session/resume`
+2. `session/load`
+3. `session/new`
+
+`ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
+idempotent for an unmapped session and preserves persisted ACP session state
+when the remote close fails.
+
+`WithIdleTimeout` recycles only the shared process. A zero timeout disables idle
+recycling. Active acquisition and prompt turns are not interrupted by idle
+recycling. `ACPAgent.Close` stops the shared process and is safe to call
+repeatedly or concurrently.
+
+One ACP process can serve multiple framework Sessions. Prompts on the same ACP
+Session are serialized.
+
+## Prompt content
+
+The current adapter converts:
+
+- message text to ACP text blocks
+- file content parts with a URL to ACP resource links
+
+Images, audio, embedded binary resources, and other content part types are not
+sent. An empty prompt or unsupported content part returns an error.
+
+## Authentication
+
+Use `WithAuthMethodSelector` or `WithAuthMethodSelectorFunc` to choose an
+advertised Agent Auth method when `session/new`, `session/load`, or
+`session/resume` reports that authentication is required.
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithAuthMethodSelectorFunc(
+		func(_ context.Context, challenge acpagent.AuthChallenge) (acpagent.AuthSelection, error) {
+			for _, method := range challenge.Methods {
+				if method.Type == acpagent.AuthMethodTypeAgent {
+					return acpagent.AuthSelection{MethodID: method.ID}, nil
+				}
+			}
+			return acpagent.AuthSelection{}, errors.New("no Agent Auth method")
+		},
+	),
+)
+```
+
+Provider-specific parameters such as API keys can be passed through
+`AuthSelection.Meta`. `WithTerminalAuthHandler` handles authentication methods
+that need an interactive terminal or application-owned UI. A nil selector leaves
+an auth-required challenge available to the caller as `AuthRequiredError`.
+
+The adapter retries session acquisition after successful authentication. It
+does not retry `session/prompt` after an auth-required error.
+
+## Tool permissions
+
+When the external agent requests permission to run a tool, the request is
+checked against the current invocation's `agent.RunOptions.ToolPermissionPolicy`.
+The policy is a run option, not an `acpagent` constructor option.
+
+Without a policy, the adapter fails closed. It selects `reject_once` when the
+agent offers that option and cancels the request otherwise.
+
+```go
+func permissionPolicy(
+	_ context.Context,
+	request *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	if request.Metadata.Destructive {
+		return tool.DenyPermission("destructive tools require approval"), nil
+	}
+	return tool.AllowPermission(), nil
+}
+
+events, err := r.Run(
+	ctx,
+	userID,
+	sessionID,
+	model.NewUserMessage(prompt),
+	agent.WithToolPermissionPolicyFunc(permissionPolicy),
+)
+```
+
+Production policies should inspect the current user, tool metadata, arguments,
+and application authorization rules. An allow-all policy is appropriate only
+for demos and controlled environments.
+
+## Metadata
+
+`WithMetaProvider` or `WithMetaProviderFunc` attaches business-defined ACP
+`_meta` fields to outbound messages. The provider receives the operation,
+target, framework Session key, invocation ID, and ACP Session ID when available.
+
+One `initialize` request invokes the provider for:
+
+- `MetaTargetRequest`
+- `MetaTargetClientCapabilities`
+- `MetaTargetAuthCapabilities`
+
+Session creation, load, resume, prompt, close, session configuration updates,
+and permission responses invoke the provider for their applicable request or
+response target. Authentication metadata from `AuthSelection.Meta` takes
+precedence over provider metadata for top-level key conflicts.
+
+`WithMetaObserver` or `WithMetaObserverFunc` observes `_meta` returned by the
+agent. Observation is best effort, must not block protocol handling, and cannot
+change the response. Keep credentials and other sensitive metadata out of logs.
+
+The [Codex example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codex#custom-gateway-authentication-through-_meta)
+shows how a self-hosted gateway advertises support through
+`clientCapabilities.auth._meta` and carries authentication headers through
+`authenticate._meta.gateway`.
+
+## Extension methods
+
+`WithExtensionMethodHandler` or `WithExtensionMethodHandlerFunc` handles ACP
+extension methods whose names begin with an underscore. The handler receives
+the method name and raw JSON parameters and is used for both requests and
+notifications.
+
+Return `acpagent.ErrExtensionMethodNotHandled` for unsupported methods. Without
+a handler, extension requests receive `MethodNotFound` and extension
+notifications are ignored.
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithExtensionMethodHandlerFunc(
+		func(ctx context.Context, call acpagent.ExtensionMethodCall) (any, error) {
+			return nil, acpagent.ErrExtensionMethodNotHandled
+		},
+	),
+)
+```
+
+Extension names, payload schemas, and semantics belong to the individual agent.
+
+The [CodeBuddy example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codebuddy#authentication-url-delivery)
+uses the handler to receive an interactive login URL while `authenticate`
+remains pending.
+
+## Session configuration
+
+The adapter exposes select and boolean configuration options advertised by an
+active ACP Session:
+
+- `SessionConfigSelectOptions`
+- `SessionConfigBooleanOptions`
+- `SetSessionConfigSelectOption`
+- `SetSessionConfigBooleanOption`
+
+Calls wait for an active prompt to finish. They return `ErrSessionNotActive`
+when the framework Session has no active ACP binding.
+
+## Diagnostics
+
+`WithStderrWriter` sets the destination for the external process's standard
+error. By default, stderr is forwarded line by line through the framework log. A
+non-nil writer receives raw process output and replaces that default. A nil
+writer disables stderr forwarding.
+
+The framework does not close or flush the writer, and the writer may be called
+from an internal goroutine while the process is running.
+
+## Constructor options
+
+| Option | Description |
+| --- | --- |
+| `WithDescription` | Sets the description reported by `agent.Info`. |
+| `WithCommand` | Sets the external ACP executable. Required. |
+| `WithArgs` | Appends process arguments without shell expansion. |
+| `WithEnv` | Appends environment entries in `KEY=VALUE` form. |
+| `WithWorkDir` | Sets the required absolute working directory. |
+| `WithIdleTimeout` | Recycles the process after the idle duration; zero disables recycling. |
+| `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
+| `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |
+| `WithTerminalAuthHandler` | Handles terminal or application-owned authentication flows. |
+| `WithMetaProvider` | Adds outbound ACP `_meta`. |
+| `WithMetaProviderFunc` | Adapts a function to a metadata provider. |
+| `WithMetaObserver` | Observes inbound ACP `_meta`. |
+| `WithMetaObserverFunc` | Adapts a function to a metadata observer. |
+| `WithStderrWriter` | Sets raw stderr handling. |
+| `WithExtensionMethodHandler` | Handles ACP underscore-prefixed extension methods. |
+| `WithExtensionMethodHandlerFunc` | Adapts a function to an extension handler. |
+
+## Related examples
+
+See the [ACP client examples](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient)
+for runnable Claude, CodeBuddy, Codex, Cursor, DSH, Gemini, Hermes, OpenCode,
+and Pi integrations. Each example README documents its installation,
+authentication, launch command, limitations, and capability matrix.
