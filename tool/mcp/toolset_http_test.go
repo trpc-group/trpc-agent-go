@@ -385,3 +385,321 @@ func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 	require.NotNil(t, res)
 	require.Equal(t, int32(2), initCount.Load())
 }
+
+func newReconnectMockMCPServer(
+	t *testing.T,
+	onInit func(attempt int32, r *http.Request),
+	onCall func(sid string, w http.ResponseWriter, r *http.Request) bool,
+) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var initCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			n := initCount.Add(1)
+			if onInit != nil {
+				onInit(n, r)
+			}
+			w.Header().Set("Mcp-Session-Id", fmt.Sprintf("sess-%d", n))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "test", "version": "1.0.0"},
+					"capabilities":    map[string]any{},
+				},
+			})
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []any{map[string]any{
+						"name":        "lookup",
+						"description": "lookup item",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		case "tools/call":
+			sid := r.Header.Get("Mcp-Session-Id")
+			if onCall != nil && onCall(sid, w, r) {
+				return
+			}
+			if sid == "sess-1" {
+				http.Error(w, "Session not found or expired", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": "ok"}},
+				},
+			})
+		}
+	}))
+	return srv, &initCount
+}
+
+func TestToolSet_ConcurrentReconnect_LeaderCancelDoesNotFailWaiter(t *testing.T) {
+	var sess1CallCount atomic.Int32
+	bothSess1Arrived := make(chan struct{})
+	reinitLeaderCh := make(chan string, 1)
+	leaderCanceled := make(chan struct{})
+	var reinitHeaderObserved atomic.Bool
+
+	srv, initCount := newReconnectMockMCPServer(
+		t,
+		func(attempt int32, r *http.Request) {
+			if attempt != 2 {
+				return
+			}
+			token := r.Header.Get("X-Dynamic")
+			reinitHeaderObserved.Store(token == "caller-1" || token == "caller-2")
+			reinitLeaderCh <- token
+			select {
+			case <-leaderCanceled:
+			case <-r.Context().Done():
+			}
+		},
+		func(sid string, w http.ResponseWriter, r *http.Request) bool {
+			if sid != "sess-1" {
+				return false
+			}
+			if sess1CallCount.Add(1) == 2 {
+				close(bothSess1Arrived)
+			}
+			<-bothSess1Arrived
+			http.Error(w, "Session not found or expired", http.StatusNotFound)
+			return true
+		},
+	)
+	defer srv.Close()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(1),
+		WithMCPOptions(
+			tmcp.WithClientGetSSEEnabled(false),
+			tmcp.WithHTTPBeforeRequest(func(ctx context.Context, req *http.Request) error {
+				if token, ok := ctx.Value(dynamicHeaderContextKey{}).(string); ok && token != "" {
+					req.Header.Set("X-Dynamic", token)
+				}
+				return nil
+			}),
+		),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	initCtx := context.WithValue(context.Background(), dynamicHeaderContextKey{}, "init")
+	require.NoError(t, ts.Init(initCtx))
+	callable := ts.Tools(initCtx)[0].(tool.CallableTool)
+
+	ctx1, cancel1 := context.WithCancel(
+		context.WithValue(context.Background(), dynamicHeaderContextKey{}, "caller-1"),
+	)
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(
+		context.WithValue(context.Background(), dynamicHeaderContextKey{}, "caller-2"),
+	)
+	defer cancel2()
+
+	err1Ch := make(chan error, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, err := callable.Call(ctx1, []byte(`{}`))
+		err1Ch <- err
+	}()
+	go func() {
+		_, err := callable.Call(ctx2, []byte(`{}`))
+		err2Ch <- err
+	}()
+
+	var leader string
+	select {
+	case leader = <-reinitLeaderCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect initialize")
+	}
+
+	if leader == "caller-1" {
+		cancel1()
+	} else {
+		cancel2()
+	}
+	close(leaderCanceled)
+
+	err1 := <-err1Ch
+	err2 := <-err2Ch
+	if leader == "caller-1" {
+		require.ErrorIs(t, err1, context.Canceled)
+		require.NoError(t, err2)
+	} else {
+		require.ErrorIs(t, err2, context.Canceled)
+		require.NoError(t, err1)
+	}
+	require.True(t, reinitHeaderObserved.Load(), "detached reconnect context must preserve context values")
+	require.Equal(t, int32(2), initCount.Load())
+}
+
+func TestToolSet_ConcurrentReconnect_WaiterRespectsOwnDeadline(t *testing.T) {
+	reinitStarted := make(chan struct{})
+	releaseReinit := make(chan struct{})
+	var reinitOnce sync.Once
+
+	srv, initCount := newReconnectMockMCPServer(
+		t,
+		func(attempt int32, r *http.Request) {
+			if attempt != 2 {
+				return
+			}
+			reinitOnce.Do(func() { close(reinitStarted) })
+			select {
+			case <-releaseReinit:
+			case <-r.Context().Done():
+			}
+		},
+		nil,
+	)
+	defer srv.Close()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(1),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	require.NoError(t, ts.Init(context.Background()))
+	callable := ts.Tools(context.Background())[0].(tool.CallableTool)
+
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := callable.Call(context.Background(), []byte(`{}`))
+		leaderErrCh <- err
+	}()
+
+	select {
+	case <-reinitStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for leader reconnect to start")
+	}
+
+	waiterCtx, cancelWaiter := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelWaiter()
+	_, waiterErr := callable.Call(waiterCtx, []byte(`{}`))
+	require.ErrorIs(t, waiterErr, context.DeadlineExceeded)
+
+	close(releaseReinit)
+	require.NoError(t, <-leaderErrCh)
+	require.Equal(t, int32(2), initCount.Load())
+}
+
+func TestToolSet_ConcurrentReconnect_StaleAndBurstErrorsReconnectOnce(t *testing.T) {
+	srv, initCount := newReconnectMockMCPServer(t, nil, nil)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(3),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	require.NoError(t, ts.Init(ctx))
+	staleGen := ts.sessionManager.currentSessionGeneration()
+	callable := ts.Tools(ctx)[0].(tool.CallableTool)
+
+	// Burst of concurrent calls all hitting expired sess-1 must converge to a single reconnect.
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := callable.Call(ctx, []byte(`{}`))
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(2), initCount.Load())
+
+	// A late/staggered error from staleGen must not tear down the already-replaced sess-2.
+	require.NoError(t, ts.sessionManager.recreateSessionForGeneration(ctx, staleGen))
+	require.Equal(t, int32(2), initCount.Load())
+
+	_, err := callable.Call(ctx, []byte(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, int32(2), initCount.Load())
+}
+
+func TestToolSet_ConnectInitFailureClearsClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   time.Second,
+		},
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	err := ts.Init(context.Background())
+	require.Error(t, err)
+
+	ts.sessionManager.mu.RLock()
+	client := ts.sessionManager.client
+	connected := ts.sessionManager.connected
+	ts.sessionManager.mu.RUnlock()
+	require.Nil(t, client)
+	require.False(t, connected)
+}
