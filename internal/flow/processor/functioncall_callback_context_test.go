@@ -104,7 +104,7 @@ func TestParallelToolResults_WorkerCancellationStopsPublication(t *testing.T) {
 	go func() {
 		done <- NewFunctionCallResponseProcessor(true, callbacks).runParallelToolCall(
 			ctx, inv, newToolCallResponseWithCalls([]model.ToolCall{tc}),
-			tools, nil, results, false, 0, tc,
+			tools, nil, results, false, 0, tc, false,
 		)
 	}()
 	select {
