@@ -42,9 +42,9 @@ const (
 	defaultUserID                = "acp"
 	// trpc-mcp-go allows five seconds for graceful stdio shutdown before it
 	// force-kills the process. Keep the outer session close deadline longer.
-	defaultShutdownTimeout       = 10 * time.Second
-	defaultPromptDrainTimeout    = time.Second
-	defaultPromptStopTimeout     = 2 * time.Second
+	defaultShutdownTimeout    = 10 * time.Second
+	defaultPromptDrainTimeout = time.Second
+	defaultPromptStopTimeout  = 2 * time.Second
 )
 
 var (
@@ -302,6 +302,27 @@ type promptExecution struct {
 	toolCallIDs *toolCallIDMapper
 	// stopErr is set before done is closed when cancellation cannot finish cleanly.
 	stopErr error
+
+	managedCancelMu       sync.Mutex
+	managedCancelInFlight bool
+	managedCancelAccepted bool
+}
+
+func (p *promptExecution) startManagedCancel() bool {
+	p.managedCancelMu.Lock()
+	defer p.managedCancelMu.Unlock()
+	if p.managedCancelInFlight || p.managedCancelAccepted {
+		return false
+	}
+	p.managedCancelInFlight = true
+	return true
+}
+
+func (p *promptExecution) finishManagedCancel(accepted bool) {
+	p.managedCancelMu.Lock()
+	p.managedCancelInFlight = false
+	p.managedCancelAccepted = accepted
+	p.managedCancelMu.Unlock()
 }
 
 type sessionCloseState struct {
@@ -1107,15 +1128,20 @@ func (a *protocolAgent) stopPrompt(
 // cancelManagedRun requests ManagedRunner.Cancel without waiting for it.
 // Cancel has no deadline. A custom runner can block until its run ends, which
 // would otherwise prevent prompt replacement and session shutdown from
-// starting their timers. The background call keeps those existing deadlines
-// in force. Each stop still requests cancellation; only the wait is skipped.
+// starting their timers. At most one call is in flight per prompt. A false
+// result permits a later retry when the runner registers the request ID.
 func (a *protocolAgent) cancelManagedRun(prompt *promptExecution) {
 	managed := a.server.managedRunner
 	if managed == nil {
 		return
 	}
+	if !prompt.startManagedCancel() {
+		return
+	}
 	requestID := prompt.requestID
-	go managed.Cancel(requestID)
+	go func() {
+		prompt.finishManagedCancel(managed.Cancel(requestID))
+	}()
 }
 
 func sessionCloseFailedError(sessionID string, err error) error {

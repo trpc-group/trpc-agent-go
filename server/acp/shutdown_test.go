@@ -480,13 +480,15 @@ func TestCloseSessionBoundsBlockingManagedCancel(t *testing.T) {
 	require.Error(t, closeErr)
 }
 
-func TestStopPromptRequestsManagedCancelOnEveryStop(t *testing.T) {
-	releaseCancel := make(chan struct{})
+func TestStopPromptDeduplicatesManagedCancel(t *testing.T) {
+	releaseCancel := make(chan struct{}, 1)
 	closeOnCleanup(t, releaseCancel)
 	cancelStarted := make(chan struct{}, 2)
+	cancelFinished := make(chan struct{}, 1)
 	managed := &blockingCancelRunner{
-		started: cancelStarted,
-		release: releaseCancel,
+		started:  cancelStarted,
+		release:  releaseCancel,
+		finished: cancelFinished,
 	}
 	server, err := New(managed)
 	require.NoError(t, err)
@@ -499,20 +501,76 @@ func TestStopPromptRequestsManagedCancelOnEveryStop(t *testing.T) {
 	protocolAgent.stopPrompt(prompt)
 	protocolAgent.stopPrompt(prompt)
 
-	for i := 0; i < 2; i++ {
-		select {
-		case <-cancelStarted:
-		case <-time.After(time.Second):
-			t.Fatal("managed cancel did not start")
-		}
+	select {
+	case <-cancelStarted:
+	case <-time.After(time.Second):
+		t.Fatal("managed cancel did not start")
 	}
-	assert.Equal(t, []string{"request-repeat", "request-repeat"}, managed.requestIDs())
+	select {
+	case <-cancelStarted:
+		t.Fatal("managed cancel started more than once while in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseCancel <- struct{}{}
+	receiveWithTimeout(t, cancelFinished, "managed cancel completion")
+	protocolAgent.stopPrompt(prompt)
+	select {
+	case <-cancelStarted:
+		t.Fatal("managed cancel started again after acceptance")
+	case <-time.After(20 * time.Millisecond):
+	}
+	assert.Equal(t, []string{"request-repeat"}, managed.requestIDs())
+}
+
+func TestStopPromptRetriesManagedCancelAfterFalse(t *testing.T) {
+	cancelStarted := make(chan int, 3)
+	cancelFinished := make(chan int, 3)
+	managed := &sequencedCancelRunner{
+		started:   cancelStarted,
+		finished:  cancelFinished,
+		responses: []bool{false, true},
+	}
+	server, err := New(managed)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	prompt := &promptExecution{
+		requestID: "request-retry",
+		cancel:    func() {},
+	}
+
+	protocolAgent.stopPrompt(prompt)
+	assert.Equal(t, 1, receiveWithTimeout(t, cancelStarted, "first managed cancel"))
+	assert.Equal(t, 1, receiveWithTimeout(t, cancelFinished, "first managed cancel completion"))
+
+	secondStarted := false
+	require.Eventually(t, func() bool {
+		protocolAgent.stopPrompt(prompt)
+		select {
+		case call := <-cancelStarted:
+			assert.Equal(t, 2, call)
+			secondStarted = true
+		default:
+		}
+		return secondStarted
+	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, 2, receiveWithTimeout(t, cancelFinished, "second managed cancel completion"))
+
+	for index := 0; index < 5; index++ {
+		protocolAgent.stopPrompt(prompt)
+	}
+	select {
+	case call := <-cancelStarted:
+		t.Fatalf("managed cancel was called again after acceptance: %d", call)
+	case <-time.After(20 * time.Millisecond):
+	}
+	assert.Equal(t, []string{"request-retry", "request-retry"}, managed.requestIDs())
 }
 
 type blockingCancelRunner struct {
 	testRunner
-	started chan struct{}
-	release <-chan struct{}
+	started  chan struct{}
+	finished chan<- struct{}
+	release  <-chan struct{}
 
 	mu       sync.Mutex
 	requests []string
@@ -526,6 +584,9 @@ func (r *blockingCancelRunner) Cancel(requestID string) bool {
 		r.started <- struct{}{}
 	}
 	<-r.release
+	if r.finished != nil {
+		r.finished <- struct{}{}
+	}
 	return true
 }
 
@@ -534,6 +595,40 @@ func (*blockingCancelRunner) RunStatus(string) (runner.RunStatus, bool) {
 }
 
 func (r *blockingCancelRunner) requestIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.requests...)
+}
+
+type sequencedCancelRunner struct {
+	testRunner
+	started   chan<- int
+	finished  chan<- int
+	responses []bool
+
+	mu       sync.Mutex
+	calls    int
+	requests []string
+}
+
+func (r *sequencedCancelRunner) Cancel(requestID string) bool {
+	r.mu.Lock()
+	r.calls++
+	call := r.calls
+	r.requests = append(r.requests, requestID)
+	accepted := call <= len(r.responses) && r.responses[call-1]
+	r.mu.Unlock()
+
+	r.started <- call
+	r.finished <- call
+	return accepted
+}
+
+func (*sequencedCancelRunner) RunStatus(string) (runner.RunStatus, bool) {
+	return runner.RunStatus{}, false
+}
+
+func (r *sequencedCancelRunner) requestIDs() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.requests...)
