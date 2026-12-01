@@ -57,6 +57,13 @@
         <xhtml:link rel="alternate" hreflang="zh" href="https://trpc-group.github.io/trpc-agent-go/zh/callbacks/"/>
     </url>
     <url>
+        <loc>https://trpc-group.github.io/trpc-agent-go/cancellation/</loc>
+        <lastmod>2026-12-01</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="en" href="https://trpc-group.github.io/trpc-agent-go/cancellation/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="https://trpc-group.github.io/trpc-agent-go/zh/cancellation/"/>
+    </url>
+    <url>
         <loc>https://trpc-group.github.io/trpc-agent-go/claudecode/</loc>
         <lastmod>2026-12-01</lastmod>
         <changefreq>daily</changefreq>
@@ -832,6 +839,13 @@
         <changefreq>daily</changefreq>
         <xhtml:link rel="alternate" hreflang="zh" href="https://trpc-group.github.io/trpc-agent-go/zh/callbacks/"/>
         <xhtml:link rel="alternate" hreflang="en" href="https://trpc-group.github.io/trpc-agent-go/callbacks/"/>
+    </url>
+    <url>
+        <loc>https://trpc-group.github.io/trpc-agent-go/zh/cancellation/</loc>
+        <lastmod>2026-12-01</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="zh" href="https://trpc-group.github.io/trpc-agent-go/zh/cancellation/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="https://trpc-group.github.io/trpc-agent-go/cancellation/"/>
     </url>
     <url>
         <loc>https://trpc-group.github.io/trpc-agent-go/zh/claudecode/</loc>
