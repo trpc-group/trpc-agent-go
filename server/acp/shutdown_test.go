@@ -313,6 +313,42 @@ func TestShutdownCancelsAndWaitsForInFlightMCPSetup(t *testing.T) {
 	}
 }
 
+func TestShutdownBoundsInFlightMCPSetup(t *testing.T) {
+	server, err := New(&testRunner{})
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	setupCtx, finish, err := protocolAgent.beginMCPSetup(context.Background())
+	require.NoError(t, err)
+	release := make(chan struct{})
+	releaseSetup := closeOnCleanup(t, release)
+	canceled := make(chan struct{})
+	go func() {
+		<-setupCtx.Done()
+		close(canceled)
+		<-release
+		finish()
+	}()
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		protocolAgent.shutdownWithTimeout(20 * time.Millisecond)
+	}()
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not cancel in-flight MCP setup")
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown waited without bound for in-flight MCP setup")
+	}
+	releaseSetup()
+	protocolAgent.mcpSetupWG.Wait()
+}
+
 func TestBeginMCPSetupRejectedAfterShutdown(t *testing.T) {
 	server, err := New(&testRunner{})
 	require.NoError(t, err)

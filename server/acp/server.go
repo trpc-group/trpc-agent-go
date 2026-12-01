@@ -1267,6 +1267,7 @@ func (a *protocolAgent) shutdown() {
 }
 
 func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
 	a.mu.Lock()
 	a.shuttingDown = true
 	sessions := make([]*sessionState, 0, len(a.sessions))
@@ -1280,7 +1281,8 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 	a.sessions = make(map[string]*sessionState)
 	a.mu.Unlock()
 	// Cancel MCP setup before waiting. In-flight initialization observes this
-	// context, and Serve does not return until those calls finish.
+	// context; cleanup that cannot finish before the shutdown deadline
+	// continues in the background.
 	a.mcpSetupCancel()
 	log.DebugContext(
 		context.Background(),
@@ -1293,16 +1295,40 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 		timeout,
 	)
 	promptDone := make([]<-chan struct{}, len(sessions))
-	deadlines := make([]time.Time, len(sessions))
 	for index, session := range sessions {
-		deadlines[index] = time.Now().Add(timeout)
 		promptDone[index] = a.stopSession(session)
 	}
+	setupDone := make(chan struct{})
+	go func() {
+		a.mcpSetupWG.Wait()
+		close(setupDone)
+	}()
 	var waitGroup sync.WaitGroup
 	waitGroup.Add(1)
 	go func() {
 		defer waitGroup.Done()
-		a.mcpSetupWG.Wait()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			log.WarnContext(
+				context.Background(),
+				"Timed out waiting for ACP MCP setup during shutdown",
+				"timeout",
+				timeout,
+			)
+			return
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-setupDone:
+		case <-timer.C:
+			log.WarnContext(
+				context.Background(),
+				"Timed out waiting for ACP MCP setup during shutdown",
+				"timeout",
+				timeout,
+			)
+		}
 	}()
 	for _, closeState := range closing {
 		waitGroup.Add(1)
@@ -1311,7 +1337,7 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 			if err := waitForSessionClose(
 				context.Background(),
 				closeState,
-				timeout,
+				time.Until(deadline),
 			); err != nil {
 				log.WarnContext(
 					context.Background(),
@@ -1326,7 +1352,7 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 	}
 	for index, session := range sessions {
 		waitGroup.Add(1)
-		go func(session *sessionState, promptDone <-chan struct{}, deadline time.Time) {
+		go func(session *sessionState, promptDone <-chan struct{}) {
 			defer waitGroup.Done()
 			defer a.server.releaseSessionID(session.id)
 			if err := waitForPromptAndCloseResources(
@@ -1344,7 +1370,7 @@ func (a *protocolAgent) shutdownWithTimeout(timeout time.Duration) {
 					err,
 				)
 			}
-		}(session, promptDone[index], deadlines[index])
+		}(session, promptDone[index])
 	}
 	waitGroup.Wait()
 	log.DebugContext(context.Background(), "ACP connection shutdown completed")
