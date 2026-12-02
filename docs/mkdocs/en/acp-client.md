@@ -268,6 +268,11 @@ active ACP Session:
 Calls wait for an active prompt to finish. They return `ErrSessionNotActive`
 when the framework Session has no active ACP binding.
 
+`config_option_update` carries a complete option collection. Notifications that
+arrive while a setter is in flight can therefore add, remove, update, or reorder
+options. Setter responses are merged against the request snapshot and the latest
+notification snapshot; newer removals and ordering remain authoritative.
+
 ## Diagnostics
 
 `WithStderrWriter` sets the destination for the external process's standard
