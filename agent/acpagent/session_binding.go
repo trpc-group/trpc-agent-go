@@ -42,18 +42,19 @@ var (
 )
 
 type acpSession struct {
-	key        session.Key
-	id         acpsdk.SessionId
-	generation uint64
-	process    *processConnection
-	promptGate chan struct{}
-	createdAt  time.Time
-	stateDelta session.StateMap
-	stateMu    sync.Mutex
-	stateSent  bool
-	configMu   sync.RWMutex
-	config     sessionConfiguration
-	retired    atomic.Bool
+	key            session.Key
+	id             acpsdk.SessionId
+	generation     uint64
+	process        *processConnection
+	promptGate     chan struct{}
+	createdAt      time.Time
+	stateDelta     session.StateMap
+	stateMu        sync.Mutex
+	stateSent      bool
+	configMu       sync.RWMutex
+	config         sessionConfiguration
+	configRevision uint64
+	retired        atomic.Bool
 }
 
 type acpSessionStore struct {

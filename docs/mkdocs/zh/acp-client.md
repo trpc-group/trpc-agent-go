@@ -237,6 +237,10 @@ ag, err := acpagent.New(
 调用会等待当前 Prompt 完成。框架 Session 没有 active ACP 绑定时返回
 `ErrSessionNotActive`。
 
+`config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
+删除、更新或重排配置。Setter response 会与请求快照及最新通知快照合并，较新的删除和
+排序保持权威。
+
 ## 诊断
 
 `WithStderrWriter` 设置外部进程标准错误的输出目标。默认按行转发到框架日志；传入非 nil

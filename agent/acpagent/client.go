@@ -88,6 +88,17 @@ func (c *protocolClient) SessionUpdate(
 			call = metaCallForKey(binding.key)
 		}
 	}
+	if update := notification.Update.ConfigOptionUpdate; update != nil {
+		if binding != nil {
+			binding.applySessionConfigNotification(update.ConfigOptions)
+		} else {
+			debugContext(
+				ctx,
+				"acpagent: session config update dropped without a matching session binding",
+				"session_id", string(notification.SessionId),
+			)
+		}
+	}
 	var (
 		turn *activeTurn
 		ok   bool
@@ -109,17 +120,6 @@ func (c *protocolClient) SessionUpdate(
 		MetaSourceNotification,
 		notification.Meta,
 	)
-	if update := notification.Update.ConfigOptionUpdate; update != nil && c.sessions != nil {
-		if binding != nil {
-			binding.replaceSessionConfig(update.ConfigOptions)
-		} else {
-			debugContext(
-				ctx,
-				"acpagent: session config update dropped without a matching session binding",
-				"session_id", string(notification.SessionId),
-			)
-		}
-	}
 	if !ok {
 		debugContext(
 			ctx,
