@@ -24,7 +24,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const defaultCloseTimeout = 5 * time.Second
+const (
+	defaultCloseTimeout     = 5 * time.Second
+	defaultProcessWaitDelay = time.Second
+)
 
 var (
 	errAgentClosed = errors.New("acpagent: agent is closed")
@@ -233,6 +236,7 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 	cmd := exec.CommandContext(processCtx, m.config.Command, m.config.Args...)
 	cmd.Dir = m.config.WorkDir
 	cmd.Env = mergeEnvironment(os.Environ(), m.config.Env)
+	cmd.WaitDelay = defaultProcessWaitDelay
 	var stderr *processStderr
 	if m.stderr != nil {
 		stderr = newProcessStderr(m.config.Name, m.stderr)

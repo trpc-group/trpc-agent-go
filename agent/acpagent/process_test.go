@@ -175,6 +175,21 @@ func TestAgentProcessStartFailureKeepsManagerStopped(t *testing.T) {
 	require.NoError(t, acpAgent.Close())
 }
 
+func TestAgentProcessWaitDelayBoundsInheritedStderr(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgent(t, "spawn_stderr_holder", io.Discard)
+	started := time.Now()
+	process, err := acpAgent.connections.connect(context.Background())
+	require.Nil(t, process)
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 3*time.Second)
+	require.Contains(t, err.Error(), "held stderr open")
+	require.Equal(t, testConnectionSnapshot{
+		state: lifecycleStopped,
+	}, snapshotConnectionManager(acpAgent.connections))
+}
+
 func TestAgentProcessRestartIncrementsGeneration(t *testing.T) {
 	t.Parallel()
 

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,24 @@ func TestACPHelperProcess(t *testing.T) {
 	fmt.Fprintln(os.Stderr, "acp helper stderr")
 	mode := os.Getenv("ACP_HELPER_MODE")
 	echoMeta := os.Getenv("ACP_HELPER_ECHO_META") == "1"
+	if mode == "stderr_holder" {
+		fmt.Fprintln(os.Stderr, "held stderr open")
+		time.Sleep(2 * time.Second)
+		os.Exit(0)
+	}
+	if mode == "spawn_stderr_holder" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_ACP_HELPER=1",
+			"ACP_HELPER_MODE=stderr_holder",
+		)
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "spawn stderr holder:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if mode == "hang_initialize" {
 		time.Sleep(time.Hour)
 		os.Exit(0)
