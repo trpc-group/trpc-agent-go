@@ -45,11 +45,12 @@ type decisionEvidence struct {
 
 // New constructs an evaluator that uses a decider to judge claims.
 // The configured LLM judge still segments final answers and must use one sample.
-// Refused or unavailable judgments, known input truncation, and unsupported
-// content parts result in an invocation that is not evaluated. Results include
-// the label and claim text but do not contain model-generated explanations.
-// If any invocation is not evaluated, the overall score is zero. The overall
-// status is failed when another invocation failed and not evaluated otherwise.
+// An invocation with refused or unavailable judgments fails if its maximum
+// possible score is below the threshold. Otherwise its status is not evaluated.
+// Known truncation or unsupported content parts also leave it not evaluated.
+// Results include the label and claim text but do not contain model-generated
+// explanations. If any invocation is incomplete, the overall score is zero.
+// The overall status is failed if any invocation failed and not evaluated otherwise.
 // New returns an error when d is nil.
 func New(d decision.Decider) (evaluator.Evaluator, error) {
 	if d == nil {
@@ -229,6 +230,15 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 	if len(incomplete) != 0 {
 		result.Details.RubricScores = rubrics
 		result.Details.Reason = "claims not evaluated: " + strings.Join(incomplete, ", ")
+		maxPoints := float64(len(incomplete))
+		for _, rubric := range rubrics {
+			maxPoints += rubric.Score
+		}
+		maxScore := maxPoints / float64(len(prepared.Claims))
+		if maxScore < evalMetric.Threshold {
+			result.Status = status.EvalStatusFailed
+			result.Details.Reason += fmt.Sprintf("\nmaximum possible score %g is below threshold %g", maxScore, evalMetric.Threshold)
+		}
 		return result, nil
 	}
 	setComplete(result, rubrics, evalMetric.Threshold)
@@ -272,7 +282,9 @@ func aggregateDecisions(results []*evaluator.PerInvocationResult, threshold floa
 	var total float64
 	var incomplete, failed bool
 	for _, result := range results {
-		incomplete = incomplete || result.Status == status.EvalStatusNotEvaluated
+		// Only a fully scored invocation has a numeric value. An invocation can
+		// fail based on its score bound while some claims remain unanswered.
+		incomplete = incomplete || result.Details.Value == nil
 		failed = failed || result.Status == status.EvalStatusFailed
 		total += result.Score
 	}

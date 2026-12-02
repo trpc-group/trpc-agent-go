@@ -151,8 +151,10 @@ func TestDecisionEvaluatorPreservesUnansweredStates(t *testing.T) {
 			}}
 			ev, err := New(d)
 			require.NoError(t, err)
+			evalMetric := decisionMetric(&segmentationRunner{output: segmentedDemo})
+			evalMetric.Threshold = 2.0 / 3
 			result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{demoInvocation()},
-				[]*evalset.Invocation{{}}, decisionMetric(&segmentationRunner{output: segmentedDemo}))
+				[]*evalset.Invocation{{}}, evalMetric)
 			require.NoError(t, err)
 			require.Equal(t, status.EvalStatusNotEvaluated, result.OverallStatus)
 			require.Len(t, result.PerInvocationResults, 1)
@@ -230,10 +232,12 @@ func TestDecisionEvaluatorPrefixAndIncompleteAggregate(t *testing.T) {
 		name      string
 		threshold float64
 		first     status.EvalStatus
+		second    status.EvalStatus
 		overall   status.EvalStatus
 	}{
-		{"failed and incomplete", 0.8, status.EvalStatusFailed, status.EvalStatusFailed},
-		{"passed and incomplete", 0.3, status.EvalStatusPassed, status.EvalStatusNotEvaluated},
+		{"failed and incomplete", 0.6, status.EvalStatusFailed, status.EvalStatusNotEvaluated, status.EvalStatusFailed},
+		{"passed and incomplete", 0.3, status.EvalStatusPassed, status.EvalStatusNotEvaluated, status.EvalStatusNotEvaluated},
+		{"incomplete turn cannot pass", 0.8, status.EvalStatusFailed, status.EvalStatusFailed, status.EvalStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &segmentationRunner{output: segmentedDemo}
@@ -260,7 +264,8 @@ func TestDecisionEvaluatorPrefixAndIncompleteAggregate(t *testing.T) {
 			require.Contains(t, string(d.requests[1].Input.JSON), "Tell me about AuroraPad X2")
 			require.Len(t, result.PerInvocationResults, 2)
 			require.Equal(t, tc.first, result.PerInvocationResults[0].Status)
-			require.Equal(t, status.EvalStatusNotEvaluated, result.PerInvocationResults[1].Status)
+			require.Equal(t, tc.second, result.PerInvocationResults[1].Status)
+			require.Nil(t, result.PerInvocationResults[1].Details.Value)
 			require.Equal(t, tc.overall, result.OverallStatus)
 			require.Zero(t, result.OverallScore)
 		})
