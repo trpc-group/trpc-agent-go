@@ -413,6 +413,73 @@ func TestAcquireSessionPersistenceFailureClosesNewACPSession(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestCloseACPSessionTimeoutRetiresBlockedProcess(t *testing.T) {
+	t.Parallel()
+
+	stdin := newBlockingWriteCloser()
+	peerInput, peerOutput := io.Pipe()
+	t.Cleanup(func() {
+		_ = peerOutput.Close()
+	})
+	process := &processConnection{
+		stdin: stdin,
+		connection: acpsdk.NewClientSideConnection(
+			&protocolClient{},
+			stdin,
+			peerInput,
+		),
+		ctx:    context.Background(),
+		cancel: func() {},
+		done:   make(chan struct{}),
+		agentDescriptor: acpAgentDescriptor{
+			agentCapabilities: acpsdk.AgentCapabilities{
+				SessionCapabilities: acpsdk.SessionCapabilities{
+					Close: &acpsdk.SessionCloseCapabilities{},
+				},
+			},
+		},
+	}
+	manager := &connectionManager{
+		closeTimeout: 50 * time.Millisecond,
+		current:      process,
+	}
+	acpAgent := &ACPAgent{
+		config:      processConfig{Name: "test-agent"},
+		sessions:    newACPSessionStore(),
+		connections: manager,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- acpAgent.closeACPSessionWithTimeout(
+			context.Background(),
+			metaCall{},
+			process,
+			"session-1",
+		)
+	}()
+	select {
+	case <-stdin.started:
+	case <-time.After(time.Second):
+		t.Fatal("session close write did not start")
+	}
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("session close cleanup did not honor timeout")
+	}
+
+	manager.mu.Lock()
+	require.Nil(t, manager.current)
+	manager.mu.Unlock()
+	select {
+	case <-stdin.closed:
+	default:
+		t.Fatal("blocked stdin was not closed during process retirement")
+	}
+}
+
 func TestComputeLaunchFingerprintExcludesEnvValues(t *testing.T) {
 	t.Parallel()
 
@@ -444,6 +511,35 @@ func TestComputeLaunchFingerprintExcludesEnvValues(t *testing.T) {
 	fourth, err := computeLaunchFingerprint(differentArgs)
 	require.NoError(t, err)
 	require.NotEqual(t, first, fourth)
+}
+
+type blockingWriteCloser struct {
+	startedOnce sync.Once
+	closedOnce  sync.Once
+	started     chan struct{}
+	closed      chan struct{}
+}
+
+func newBlockingWriteCloser() *blockingWriteCloser {
+	return &blockingWriteCloser{
+		started: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (w *blockingWriteCloser) Write([]byte) (int, error) {
+	w.startedOnce.Do(func() {
+		close(w.started)
+	})
+	<-w.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (w *blockingWriteCloser) Close() error {
+	w.closedOnce.Do(func() {
+		close(w.closed)
+	})
+	return nil
 }
 
 func TestACPSessionPromptGateSerializesOnlyMatchingSession(t *testing.T) {
