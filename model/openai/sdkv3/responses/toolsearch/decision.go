@@ -5,7 +5,6 @@
 //
 //
 
-// Package toolsearch provides handlers for client-executed Responses tool search.
 package toolsearch
 
 import (

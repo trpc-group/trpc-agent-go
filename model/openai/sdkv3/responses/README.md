@@ -193,8 +193,9 @@ standalone tools; namespace grouping does not resolve collisions in the
 agent's name-keyed tool registry. The native item keeps its namespace for the
 next request. An unknown namespaced call becomes a not-found tool call named
 `<namespace>.<name>` and
-never falls back to a tool with the bare name. A namespace name that equals a
-top-level function name fails the request. After an `AfterModel` payload edit,
+never falls back to a tool with the bare name. A namespace and top-level
+function exposed together in the initial tool definitions must have distinct
+names. After an `AfterModel` payload edit,
 the flow uses `ProjectProviderDataWithRequest` to resolve namespaced calls
 against the request's tool bindings, including original-name ToolSets. An edit
 to function arguments preserves the executor selected for that call ID,
@@ -250,8 +251,10 @@ is `lookup_invoice` even if the registered tool is named `billing_lookup_invoice
 A new entry can omit `Name` to use the tool's declaration name. An empty
 `Namespace` declares a top-level function.
 
-Tool search planning skips nil registered tools and rejects empty function
-names or duplicate model-facing identities before the request is sent.
+Responses skips nil request tools and tools without declarations when planning
+or resolving model calls. Tool search planning rejects empty function names
+and duplicate function identities within the same namespace or at the top
+level. Tools returned by the handler must be non-nil and have declarations.
 
 The following handler returns matching invoice candidates or loads an external
 tool when the local catalog has no match.
@@ -398,7 +401,7 @@ An empty result loads no tools. Embedding failures follow the client search
 error and resume path described above. Supply your own `ToolSearchHandler`
 to use an external catalog or a different ranking strategy.
 
-### Decision-backed client search
+#### Decision-backed client search
 
 Use `responses/toolsearch.NewDecision` to rank the request's registered
 candidates with a `decision.Decider`. Before filtering, the handler passes the
@@ -426,6 +429,11 @@ llm := responses.New(modelName, responses.WithClientToolSearch(handler))
 Both options apply after evaluation. Setting the minimum to zero includes
 zero-probability answers, so pairing it with a limit selects the highest-ranked
 answered candidates even when their scores are low.
+
+A refused candidate is skipped when another candidate matches. If a refusal
+makes an empty result inconclusive, or the batch is incomplete or reported as
+truncated, the handler returns an error through the client search error and
+resume path.
 
 ### Tool search boundaries
 

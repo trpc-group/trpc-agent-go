@@ -251,6 +251,7 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 		Messages: []model.Message{model.NewUserMessage("find an order")},
 		Tools: map[string]tool.Tool{
 			"lookup":  deferred.Tool(searchTestTool{name: "lookup"}),
+			"nil":     nil,
 			"missing": missing,
 			"wrapped": deferred.Tool(missing),
 		},
@@ -266,6 +267,49 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	require.JSONEq(t, `{"loaded_tools":["lookup"]}`, messages[0].Content)
+
+	request.Messages = append(request.Messages, got[0].Choices[0].Message, messages[0])
+	call := &model.ProviderData{
+		Protocol: responseProvider,
+		Model:    "gpt-5",
+		Payload: json.RawMessage(`[{"type":"function_call","call_id":"lookup_1","status":"completed",
+			"namespace":"lookup","name":"lookup","arguments":"{}"}]`),
+	}
+	projected, err := m.ProjectProviderDataWithRequest(request, call)
+	require.NoError(t, err)
+	require.Len(t, projected.ToolCalls, 1)
+	require.Equal(t, "lookup", projected.ToolCalls[0].Function.Name)
+	require.NoError(t, reconcileProjectedToolNames(request, nil, call, nil, projected.ToolCalls))
+	bindings, err := providerdata.ResolveActionBindings(request, projected)
+	require.NoError(t, err)
+	require.Equal(t, []providerdata.ActionBinding{{
+		CallID: "lookup_1", Name: "lookup", ActionID: "search_1",
+		Identity: providerdata.ActionToolIdentity{Name: "lookup"},
+	}}, bindings)
+
+	plainPlan, err := New("gpt-5", WithAPIKey("test")).planTools(context.Background(), request)
+	require.NoError(t, err)
+	require.Len(t, plainPlan.params, 1)
+	require.Equal(t, "lookup", plainPlan.params[0].OfFunction.Name)
+}
+
+func TestClientToolSearchRejectsWrappedNilResult(t *testing.T) {
+	var missing *searchTestTool
+	ctx := context.Background()
+	request := &model.Request{Tools: map[string]tool.Tool{
+		"lookup": deferred.Tool(searchTestTool{name: "lookup"}),
+	}}
+	m := New("gpt-5", WithAPIKey("test"), WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
+		return []ToolSearchEntry{{Name: "lookup", Tool: deferred.Tool(missing)}}, nil
+	}))
+	plan, err := m.planTools(ctx, request)
+	require.NoError(t, err)
+	response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
+	require.NoError(t, err)
+
+	messages, err := m.CompleteProviderActions(ctx, request, response)
+	require.ErrorContains(t, err, "search returned a nil tool")
+	require.Empty(t, messages)
 }
 
 func TestToolSearchMapsNamespacedCallsToRequestTools(t *testing.T) {

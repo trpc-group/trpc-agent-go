@@ -26,7 +26,6 @@ import (
 	"github.com/openai/openai-go/v3/shared"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
-	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -749,10 +748,10 @@ func messageText(msg model.Message) (string, error) {
 
 func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error) {
 	result := make([]responses.ToolUnionParam, 0, len(tools))
-	for _, t := range toolorder.SortedTools(tools) {
-		decl, err := toolDeclaration(t)
-		if err != nil {
-			return nil, err
+	for _, key := range sortedToolKeys(tools) {
+		decl := toolDeclaration(tools[key])
+		if decl == nil {
+			continue
 		}
 		fn, err := functionToolParam(decl)
 		if err != nil {
@@ -763,15 +762,11 @@ func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error
 	return result, nil
 }
 
-func toolDeclaration(t tool.Tool) (*tool.Declaration, error) {
-	if t == nil {
-		return nil, fmt.Errorf("openai/responses: tool cannot be nil")
+func toolDeclaration(t tool.Tool) *tool.Declaration {
+	if isNilTool(t) {
+		return nil
 	}
-	decl := t.Declaration()
-	if decl == nil {
-		return nil, fmt.Errorf("openai/responses: tool has no declaration")
-	}
-	return decl, nil
+	return t.Declaration()
 }
 
 func functionToolParam(decl *tool.Declaration) (responses.FunctionToolParam, error) {
