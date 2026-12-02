@@ -106,8 +106,7 @@ func ambiguousSelfNamespace(request *model.Request, fn wireFunction) bool {
 	var topKey, memberKey string
 	var hasTop, hasMember bool
 	for key, candidate := range request.Tools {
-		decl := toolDeclaration(candidate)
-		if decl == nil {
+		if candidate == nil || candidate.Declaration() == nil {
 			continue
 		}
 		namespace, member, _, isMember := itool.ToolSetMember(candidate)
@@ -115,7 +114,7 @@ func ambiguousSelfNamespace(request *model.Request, fn wireFunction) bool {
 			if namespace == fn.namespace && member == fn.name {
 				memberKey, hasMember = key, true
 			}
-		} else if decl.Name == fn.name {
+		} else if candidate.Declaration().Name == fn.name {
 			topKey, hasTop = key, true
 		}
 	}
