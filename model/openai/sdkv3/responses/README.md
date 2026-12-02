@@ -420,14 +420,18 @@ if err != nil {
 llm := responses.New(modelName, responses.WithClientToolSearch(handler))
 ```
 
-Both options apply after evaluation. Setting the minimum to zero includes
-zero-probability answers, so pairing it with a limit selects the highest-ranked
-answered candidates even when their scores are low.
+Setting the minimum to zero includes zero-probability answers, so pairing it
+with a limit selects the highest-ranked candidates even when their scores are
+low.
 
-A refused candidate is skipped when another candidate matches. If a refusal
-makes an empty result inconclusive, or the batch is incomplete or reported as
-truncated, the handler returns an error through the client search error and
-resume path.
+The handler sends one request with one predicate for each eligible candidate.
+The candidate count must fit the selected Decider's question limit. For
+example, the Gemini Decisions adapter accepts up to 1,000 questions per
+request. `WithDecisionMaxResults` limits the returned matches after evaluation.
+
+Any refused predicate, incomplete batch, or reported truncation returns an
+error through the client search error and resume path, even if other candidates
+matched.
 
 ### Tool search boundaries
 

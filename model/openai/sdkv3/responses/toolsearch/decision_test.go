@@ -34,7 +34,11 @@ func (n named) Declaration() *tool.Declaration { return &tool.Declaration{Name: 
 
 func TestDecisionSearch(t *testing.T) {
 	p := 0.8
-	answers := map[string]decision.Answer{"1": {Status: decision.Answered, Probability: &p}, "2": {Status: decision.Refused}}
+	belowThreshold := 0.1
+	answers := map[string]decision.Answer{
+		"1": {Status: decision.Answered, Probability: &p},
+		"2": {Status: decision.Answered, Probability: &belowThreshold},
+	}
 	calls := 0
 	failure := errors.New("backend")
 	var backendErr error
@@ -55,6 +59,7 @@ func TestDecisionSearch(t *testing.T) {
 		t.Fatalf("got %v, calls %d, err %v", got, calls, err)
 	}
 	p = 0
+	answers["2"] = decision.Answer{Status: decision.Refused}
 	if _, err = h(ctx, req); err == nil {
 		t.Fatal("refusal with no matches should fail")
 	}
@@ -201,6 +206,7 @@ func TestDecisionIncompleteEvidence(t *testing.T) {
 	for name, resp := range map[string]*decision.Response{
 		"nil":                 nil,
 		"truncated":           {Usage: decision.Usage{Truncated: &truncated}, Answers: map[string]decision.Answer{"0": valid, "1": valid}},
+		"refused after match": {Answers: map[string]decision.Answer{"0": valid, "1": {Status: decision.Refused}}},
 		"unavailable":         {Answers: map[string]decision.Answer{"0": valid, "1": {Status: decision.Unavailable}}},
 		"unknown":             {Answers: map[string]decision.Answer{"0": valid, "1": {Status: "unexpected"}}},
 		"invalid probability": {Answers: map[string]decision.Answer{"0": valid, "1": {Status: decision.Answered, Probability: &nan}}},

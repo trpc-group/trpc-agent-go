@@ -58,9 +58,8 @@ func WithDecisionMaxResults(n int) DecisionOption {
 // By default it returns every answered candidate with probability at least 0.5.
 // Results are sorted by descending probability, preserving candidate order on ties.
 // Options apply in order. A nil option or an invalid setting returns an error.
-// A refused candidate is skipped if another candidate matches. An incomplete
-// or truncated evaluation returns an error, including when a refusal makes
-// an otherwise empty result inconclusive.
+// The handler returns an error if any predicate is refused or the evaluation
+// is incomplete or truncated.
 func NewDecision(d decision.Decider, opts ...DecisionOption) (responses.ToolSearchHandler, error) {
 	if d == nil {
 		return nil, errors.New("decision tool search: nil decider")
@@ -130,29 +129,20 @@ func NewDecision(d decision.Decider, opts ...DecisionOption) (responses.ToolSear
 		if resp.Usage.Truncated != nil && *resp.Usage.Truncated {
 			return nil, errors.New("decision tool search: candidate evidence was truncated")
 		}
-		refused := false
 		for i, q := range questions {
 			a, ok := resp.Answers[q.ID]
 			if !ok {
 				return nil, fmt.Errorf("decision tool search: missing answer for %s", q.ID)
 			}
-			switch a.Status {
-			case decision.Refused:
-				refused = true
-				continue
-			case decision.Answered:
-				if a.Probability == nil || !validProbability(*a.Probability) {
-					return nil, fmt.Errorf("decision tool search: invalid probability for %s", q.ID)
-				}
-				if *a.Probability >= o.minProbability {
-					hits = append(hits, hit{req.Candidates[indices[i]], *a.Probability})
-				}
-			default:
+			if a.Status != decision.Answered {
 				return nil, fmt.Errorf("decision tool search: candidate %s has answer status %q", q.ID, a.Status)
 			}
-		}
-		if refused && len(hits) == 0 {
-			return nil, errors.New("decision tool search: no matches and at least one refused predicate")
+			if a.Probability == nil || !validProbability(*a.Probability) {
+				return nil, fmt.Errorf("decision tool search: invalid probability for %s", q.ID)
+			}
+			if *a.Probability >= o.minProbability {
+				hits = append(hits, hit{req.Candidates[indices[i]], *a.Probability})
+			}
 		}
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].probability > hits[j].probability })
 		if o.maxResults > 0 && len(hits) > o.maxResults {
