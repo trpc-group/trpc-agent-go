@@ -32,7 +32,7 @@ func (c *protocolClient) checkPermission(
 	}
 	call := metaCall{}
 	if c.sessions != nil {
-		if binding := c.sessions.lookupByID(request.SessionId); binding != nil {
+		if binding := c.sessions.lookupByIDForProcess(request.SessionId, c.process); binding != nil {
 			call = metaCallForKey(binding.key)
 		}
 	}
@@ -40,7 +40,7 @@ func (c *protocolClient) checkPermission(
 	var turn *activeTurn
 	ok := false
 	if c.activeTurns != nil {
-		turn, ok = c.activeTurns.get(request.SessionId)
+		turn, ok = c.activeTurns.getForProcess(request.SessionId, c.process)
 	}
 	if ok && turn != nil && turn.invocation != nil {
 		call.invocationID = turn.invocation.InvocationID

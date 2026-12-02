@@ -12,9 +12,13 @@ package acpagent
 import (
 	"context"
 	"testing"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 func TestProtocolClientRejectsUnsupportedCapabilities(t *testing.T) {
@@ -53,6 +57,118 @@ func TestProtocolClientDefaults(t *testing.T) {
 	require.Equal(t, "cancelled", response.Outcome.Cancelled.Outcome)
 
 	require.NoError(t, client.SessionUpdate(context.Background(), acpsdk.SessionNotification{}))
+}
+
+func TestSessionUpdateKeepsBindingResolvedBeforeMetaObserver(t *testing.T) {
+	t.Parallel()
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	}
+	oldProcess := &processConnection{generation: 1}
+	newProcess := &processConnection{generation: 2}
+	oldBinding := &acpSession{
+		key:       key,
+		id:        "acp-session",
+		process:   oldProcess,
+		createdAt: time.Now(),
+		config: newSessionConfiguration(
+			helperSessionConfigOptions("old-model", false),
+		),
+	}
+	newBinding := &acpSession{
+		key:       key,
+		id:        oldBinding.id,
+		process:   newProcess,
+		createdAt: oldBinding.createdAt.Add(time.Second),
+		config: newSessionConfiguration(
+			helperSessionConfigOptions("new-model", false),
+		),
+	}
+	store := newACPSessionStore()
+	store.put(oldBinding)
+
+	observerEntered := make(chan struct{})
+	observerRelease := make(chan struct{})
+	client := &protocolClient{
+		process:  oldProcess,
+		sessions: store,
+		metaObserver: MetaObserverFunc(func(context.Context, InboundMeta) {
+			close(observerEntered)
+			<-observerRelease
+		}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- client.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+			SessionId: oldBinding.id,
+			Meta:      map[string]any{"trace_id": "trace-1"},
+			Update: acpsdk.SessionUpdate{
+				ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{
+					ConfigOptions: helperSessionConfigOptions("stale-model", false),
+				},
+			},
+		})
+	}()
+
+	<-observerEntered
+	store.remove(oldBinding.key, oldBinding)
+	store.put(newBinding)
+	close(observerRelease)
+	require.NoError(t, <-done)
+
+	options := newBinding.sessionConfigSnapshot().selectOptions()
+	require.Equal(t, "new-model", options[0].CurrentValue)
+}
+
+func TestSessionUpdateRejectsBindingAndTurnFromReplacedProcess(t *testing.T) {
+	t.Parallel()
+
+	oldProcess := &processConnection{generation: 1}
+	newProcess := &processConnection{generation: 2}
+	newBinding := &acpSession{
+		key: session.Key{
+			AppName:   "app",
+			UserID:    "user",
+			SessionID: "session",
+		},
+		id:      "acp-session",
+		process: newProcess,
+		config: newSessionConfiguration(
+			helperSessionConfigOptions("new-model", false),
+		),
+	}
+	store := newACPSessionStore()
+	store.put(newBinding)
+	turns := newActiveTurnRegistry()
+	newTurn := newActiveTurn(
+		context.Background(),
+		&agent.Invocation{InvocationID: "new-invocation"},
+		newProcess,
+		nil,
+	)
+	turns.set(newBinding.id, newTurn)
+	client := &protocolClient{
+		process:     oldProcess,
+		sessions:    store,
+		activeTurns: turns,
+	}
+
+	err := client.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+		SessionId: newBinding.id,
+		Update: acpsdk.SessionUpdate{
+			ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{
+				ConfigOptions: helperSessionConfigOptions("stale-model", false),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	options := newBinding.sessionConfigSnapshot().selectOptions()
+	require.Equal(t, "new-model", options[0].CurrentValue)
+	require.Empty(t, newTurn.updates)
 }
 
 func requireACPMethodNotFound(t *testing.T, err error, method string) {

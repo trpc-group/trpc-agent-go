@@ -19,6 +19,7 @@ import (
 
 // protocolClient implements ACP client callbacks.
 type protocolClient struct {
+	process      *processConnection
 	activeTurns  *activeTurnRegistry
 	sessions     *acpSessionStore
 	metaProvider MetaProvider
@@ -81,13 +82,19 @@ func (c *protocolClient) SessionUpdate(
 	notification acpsdk.SessionNotification,
 ) error {
 	call := metaCall{}
+	var binding *acpSession
 	if c.sessions != nil {
-		if binding := c.sessions.lookupByID(notification.SessionId); binding != nil {
+		binding = c.sessions.lookupByIDForProcess(notification.SessionId, c.process)
+		if binding != nil {
 			call = metaCallForKey(binding.key)
 		}
 	}
+	var (
+		turn *activeTurn
+		ok   bool
+	)
 	if c.activeTurns != nil {
-		turn, ok := c.activeTurns.get(notification.SessionId)
+		turn, ok = c.activeTurns.getForProcess(notification.SessionId, c.process)
 		if ok &&
 			turn != nil &&
 			turn.invocation != nil {
@@ -104,22 +111,20 @@ func (c *protocolClient) SessionUpdate(
 		notification.Meta,
 	)
 	if update := notification.Update.ConfigOptionUpdate; update != nil && c.sessions != nil {
-		binding := c.sessions.lookupByID(notification.SessionId)
 		if binding != nil {
 			binding.replaceSessionConfig(update.ConfigOptions)
 		} else {
 			debugContext(
 				ctx,
-				"acpagent: session config update dropped without a session binding",
+					"acpagent: session config update dropped without a matching session binding",
 				"session_id", string(notification.SessionId),
 			)
 		}
 	}
-	turn, ok := c.activeTurns.get(notification.SessionId)
 	if !ok {
 		debugContext(
 			ctx,
-			"acpagent: session update dropped without an active turn",
+			"acpagent: session update dropped without a matching active turn",
 			"session_id", string(notification.SessionId),
 			"update_kind", sessionUpdateKind(notification.Update),
 		)

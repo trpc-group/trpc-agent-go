@@ -228,26 +228,28 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 		"agent", m.config.Name,
 		"pid", cmd.Process.Pid,
 	)
-	return &processConnection{
-		cmd:   cmd,
-		stdin: stdin,
-		connection: acpsdk.NewClientSideConnection(
-			&protocolClient{
-				activeTurns:  m.activeTurns,
-				sessions:     m.sessions,
-				metaProvider: m.metaProvider,
-				metaObserver: m.metaObserver,
-				extension:    m.extension,
-			},
-			stdin,
-			stdout,
-		),
+	process := &processConnection{
+		cmd:       cmd,
+		stdin:     stdin,
 		ctx:       processCtx,
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		stderr:    stderr,
 		startedAt: time.Now(),
-	}, nil
+	}
+	process.connection = acpsdk.NewClientSideConnection(
+		&protocolClient{
+			process:      process,
+			activeTurns:  m.activeTurns,
+			sessions:     m.sessions,
+			metaProvider: m.metaProvider,
+			metaObserver: m.metaObserver,
+			extension:    m.extension,
+		},
+		stdin,
+		stdout,
+	)
+	return process, nil
 }
 
 func (m *connectionManager) wait(process *processConnection) {

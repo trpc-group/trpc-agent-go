@@ -367,6 +367,7 @@ func TestMetaObserverReceivesSessionUpdateMeta(t *testing.T) {
 		context.Background(),
 		&agent.Invocation{InvocationID: "invocation-1"},
 		nil,
+		nil,
 	)
 	turns.set("session-1", turn)
 	client := &protocolClient{
