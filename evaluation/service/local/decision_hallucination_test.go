@@ -18,7 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/decision"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
 	evalsetinmemory "trpc.group/trpc-go/trpc-agent-go/evaluation/evalset/inmemory"
-	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination"
+	decisionhallucination "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination/decision"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric/criterion"
@@ -80,7 +80,7 @@ func TestDecisionHallucinationFailureSurvivesIncompleteTurn(t *testing.T) {
 		makeActualInvocation("case-2", secondPrompt, answer),
 	}
 	require.NoError(t, mgr.AddCase(ctx, "app", "set", evalCase))
-	ev, err := hallucination.NewDecision(decisionServiceDecider{complete: true, refuseForPrompt: secondPrompt})
+	ev, err := decisionhallucination.New(decisionServiceDecider{complete: true, refuseForPrompt: secondPrompt})
 	require.NoError(t, err)
 	reg := registry.New()
 	require.NoError(t, reg.Register(ev.Name(), ev))
@@ -130,7 +130,7 @@ func TestDecisionHallucinationScoresReachLocalService(t *testing.T) {
 	_, err := mgr.Create(ctx, "app", "set")
 	require.NoError(t, err)
 	require.NoError(t, mgr.AddCase(ctx, "app", "set", makeEvalCase("app", "case", "prompt")))
-	ev, err := hallucination.NewDecision(decisionServiceDecider{complete: true})
+	ev, err := decisionhallucination.New(decisionServiceDecider{complete: true})
 	require.NoError(t, err)
 	reg := registry.New()
 	require.NoError(t, reg.Register(ev.Name(), ev))
@@ -169,7 +169,7 @@ func TestDecisionHallucinationUnansweredResultsReachLocalService(t *testing.T) {
 			_, err := mgr.Create(ctx, "app", "set")
 			require.NoError(t, err)
 			require.NoError(t, mgr.AddCase(ctx, "app", "set", makeEvalCase("app", "case", "prompt")))
-			ev, err := hallucination.NewDecision(decisionServiceDecider{allRefused: allRefused})
+			ev, err := decisionhallucination.New(decisionServiceDecider{allRefused: allRefused})
 			require.NoError(t, err)
 			reg := registry.New()
 			require.NoError(t, reg.Register(ev.Name(), ev))

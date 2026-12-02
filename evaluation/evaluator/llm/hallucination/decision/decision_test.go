@@ -6,7 +6,7 @@
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
 
-package hallucination
+package decision
 
 import (
 	"context"
@@ -92,7 +92,7 @@ func TestDecisionEvaluatorReusesPreparationAndBatchesClaims(t *testing.T) {
 	d := &fakeClaimDecider{respond: func(req decision.Request) (*decision.Response, error) {
 		return &decision.Response{Answers: threeAnswers()}, nil
 	}}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	actual := demoInvocation()
 	result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{actual}, []*evalset.Invocation{{}}, decisionMetric(runner))
@@ -149,7 +149,7 @@ func TestDecisionEvaluatorPreservesUnansweredStates(t *testing.T) {
 				answers["2"] = decision.Answer{Status: unresolved}
 				return &decision.Response{Answers: answers}, nil
 			}}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{demoInvocation()},
 				[]*evalset.Invocation{{}}, decisionMetric(&segmentationRunner{output: segmentedDemo}))
@@ -174,7 +174,7 @@ func TestDecisionEvaluatorScoresExistingLabelsWithoutProbability(t *testing.T) {
 					"1": {Status: decision.Answered, Choice: label},
 				}}, nil
 			}}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			actual := demoInvocation()
 			actual.FinalResponse.Content = "One."
@@ -205,7 +205,7 @@ func TestDecisionEvaluatorTruncationAndInvalidResponses(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) { return tt.response, tt.err }}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			_, err = ev.Evaluate(context.Background(), []*evalset.Invocation{demoInvocation()}, []*evalset.Invocation{{}},
 				decisionMetric(&segmentationRunner{output: segmentedDemo}))
@@ -215,7 +215,7 @@ func TestDecisionEvaluatorTruncationAndInvalidResponses(t *testing.T) {
 	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
 		return &decision.Response{Usage: decision.Usage{Truncated: &truncated}, Answers: threeAnswers()}, nil
 	}}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{demoInvocation()}, []*evalset.Invocation{{}},
 		decisionMetric(&segmentationRunner{output: segmentedDemo}))
@@ -244,7 +244,7 @@ func TestDecisionEvaluatorPrefixAndIncompleteAggregate(t *testing.T) {
 				}
 				return &decision.Response{Answers: answers}, nil
 			}}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			first := demoInvocation()
 			second := demoInvocation()
@@ -279,7 +279,7 @@ func TestDecisionEvaluatorEmptyAndMultimodal(t *testing.T) {
 		return nil, errors.New("unexpected call")
 	}}
 	runner := &segmentationRunner{output: segmentedDemo}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	actual := demoInvocation()
 	actual.FinalResponse.Content = " "
@@ -297,10 +297,10 @@ func TestDecisionEvaluatorEmptyAndMultimodal(t *testing.T) {
 }
 
 func TestDecisionEvaluatorValidatesConfigurationAndCancellation(t *testing.T) {
-	_, err := NewDecision(nil)
+	_, err := New(nil)
 	require.ErrorContains(t, err, "decider is nil")
 	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) { return nil, nil }}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -321,7 +321,7 @@ func TestDecisionEvaluatorRejectsInvalidInputs(t *testing.T) {
 	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
 		return nil, errors.New("unexpected call")
 	}}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	actual := demoInvocation()
 	judge := &segmentationRunner{output: segmentedDemo}
@@ -369,7 +369,7 @@ func TestDecisionEvaluatorAveragesCompleteInvocationResults(t *testing.T) {
 			"1": {Status: decision.Answered, Choice: label},
 		}}, nil
 	}}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	first, second := demoInvocation(), demoInvocation()
 	first.FinalResponse.Content, second.FinalResponse.Content = "One.", "One."
@@ -392,7 +392,7 @@ func TestDecisionEvaluatorDoesNotCallDeciderWhenEvidenceIsInvalid(t *testing.T) 
 	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
 		return nil, errors.New("unexpected call")
 	}}
-	ev, err := NewDecision(d)
+	ev, err := New(d)
 	require.NoError(t, err)
 	actual := demoInvocation()
 	actual.Tools[0].Result = make(chan int)
@@ -416,7 +416,7 @@ func TestDecisionEvaluatorRejectsIncompleteSegmentation(t *testing.T) {
 			d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
 				return nil, errors.New("must not call decider")
 			}}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			actual := demoInvocation()
 			actual.FinalResponse.Content = "Alpha.\n Beta."
@@ -442,7 +442,7 @@ func TestDecisionEvaluatorChecksCancellationAfterDecision(t *testing.T) {
 				}
 				return &decision.Response{Answers: threeAnswers()}, nil
 			}}
-			ev, err := NewDecision(d)
+			ev, err := New(d)
 			require.NoError(t, err)
 			_, err = ev.Evaluate(ctx, []*evalset.Invocation{demoInvocation()}, []*evalset.Invocation{{}},
 				decisionMetric(&segmentationRunner{output: segmentedDemo}))

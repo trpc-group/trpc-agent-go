@@ -6,7 +6,8 @@
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
 
-package hallucination
+// Package decision provides an opt-in, Decider-backed hallucination evaluator.
+package decision
 
 import (
 	"context"
@@ -42,15 +43,15 @@ type decisionEvidence struct {
 	Claims    []decisionClaim `json:"claims"`
 }
 
-// NewDecision constructs an evaluator that uses a decider to judge claims.
+// New constructs an evaluator that uses a decider to judge claims.
 // The configured LLM judge still segments final answers and must use one sample.
 // Refused or unavailable judgments, known input truncation, and unsupported
 // content parts result in an invocation that is not evaluated. Results include
 // the label and claim text but do not contain model-generated explanations.
 // If any invocation is not evaluated, the overall score is zero. The overall
 // status is failed when another invocation failed and not evaluated otherwise.
-// NewDecision returns an error when d is nil.
-func NewDecision(d decision.Decider) (evaluator.Evaluator, error) {
+// New returns an error when d is nil.
+func New(d decision.Decider) (evaluator.Evaluator, error) {
 	if d == nil {
 		return nil, fmt.Errorf("decider is nil")
 	}

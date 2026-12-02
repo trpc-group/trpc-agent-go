@@ -416,7 +416,7 @@ If you inject a judge runner with `evaluation.WithJudgeRunner(...)`, you can kee
 
 ### Decision-backed Hallucination Evaluator
 
-`hallucination.NewDecision` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1; unsupported, contradictory, and disputed claims score 0. The invocation score is their average.
+`decisionhallucination.New` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1. Unsupported, contradictory, and disputed claims score 0. The invocation score is their average.
 
 Register the evaluator and supply an LLM judge Runner:
 
@@ -424,14 +424,14 @@ Register the evaluator and supply an LLM judge Runner:
 import (
     "trpc.group/trpc-go/trpc-agent-go/decision"
     "trpc.group/trpc-go/trpc-agent-go/evaluation"
-    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination"
+    decisionhallucination "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination/decision"
     "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
     "trpc.group/trpc-go/trpc-agent-go/runner"
 )
 
 func newDecisionEvaluation(appName string, agentRunner, judgeRunner runner.Runner,
     decider decision.Decider) (evaluation.AgentEvaluator, error) {
-    e, err := hallucination.NewDecision(decider)
+    e, err := decisionhallucination.New(decider)
     if err != nil {
         return nil, err
     }
