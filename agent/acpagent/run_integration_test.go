@@ -139,8 +139,6 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 
 	events, err := acpAgent.Run(ctx, invocation)
 	require.NoError(t, err)
-	time.Sleep(50 * time.Millisecond)
-	cancel()
 
 	collected := make(chan []*event.Event, 1)
 	go func() {
@@ -150,6 +148,8 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 		}
 		collected <- got
 	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
 	select {
 	case got := <-collected:
 		require.NotEmpty(t, got)
@@ -158,6 +158,60 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 	}
 	require.Equal(t, lifecycleRunning,
 		snapshotConnectionManager(acpAgent.connections).state)
+}
+
+func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-cancel-unread",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+	ctx, cancel := context.WithCancel(context.Background())
+
+	events, err := acpAgent.Run(ctx, invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		_, ok := binding.process.activeTurns.get(binding.id)
+		return ok
+	}, time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.Eventually(t, func() bool {
+		acpAgent.connections.activityMu.Lock()
+		active := acpAgent.connections.activeOperations
+		acpAgent.connections.activityMu.Unlock()
+		if active != 0 {
+			return false
+		}
+		gateCtx, gateCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer gateCancel()
+		if err := binding.acquirePrompt(gateCtx); err != nil {
+			return false
+		}
+		binding.releasePrompt()
+		return true
+	}, 3*time.Second, 10*time.Millisecond)
+
+	select {
+	case _, ok := <-events:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("event channel remained open after canceled prompt")
+	}
 }
 
 func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {

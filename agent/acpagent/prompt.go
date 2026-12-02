@@ -22,6 +22,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
+const defaultTerminalEventTimeout = 500 * time.Millisecond
+
 func promptContentFromMessage(message model.Message) ([]acpsdk.ContentBlock, error) {
 	blocks := make([]acpsdk.ContentBlock, 0, 1+len(message.ContentParts))
 	if message.Content != "" {
@@ -85,9 +87,8 @@ func (a *ACPAgent) runPrompt(
 		"acpagent: prompt started",
 		append(fields, "content_blocks", len(content))...,
 	)
-	eventCtx := context.WithoutCancel(ctx)
 	if err := session.acquirePrompt(ctx); err != nil {
-		a.emitTerminalError(eventCtx, invocation, session, out, err)
+		a.emitTerminalError(ctx, invocation, session, out, err)
 		return
 	}
 	defer session.releasePrompt()
@@ -110,7 +111,7 @@ func (a *ACPAgent) runPrompt(
 		MetaTargetRequest,
 	)
 	if err != nil {
-		a.emitTerminalError(eventCtx, invocation, session, out, err)
+		a.emitTerminalError(ctx, invocation, session, out, err)
 		return
 	}
 	promptResult := make(chan struct {
@@ -136,16 +137,16 @@ func (a *ACPAgent) runPrompt(
 	for {
 		select {
 		case <-turn.overflowed():
-			a.emitTerminalError(eventCtx, invocation, session, out, errSessionUpdateOverflow)
+			a.emitTerminalError(ctx, invocation, session, out, errSessionUpdateOverflow)
 			return
 		case notification := <-turn.updates:
 			updates, err := translator.translate(notification)
 			if err != nil {
-				a.emitTerminalError(eventCtx, invocation, session, out, err)
+				a.emitTerminalError(ctx, invocation, session, out, err)
 				return
 			}
 			for _, update := range updates {
-				if err := a.emitEvent(eventCtx, invocation, session, out, update); err != nil {
+				if err := a.emitEvent(ctx, invocation, session, out, update); err != nil {
 					return
 				}
 			}
@@ -155,18 +156,18 @@ func (a *ACPAgent) runPrompt(
 				case notification := <-turn.updates:
 					updates, err := translator.translate(notification)
 					if err != nil {
-						a.emitTerminalError(eventCtx, invocation, session, out, err)
+						a.emitTerminalError(ctx, invocation, session, out, err)
 						return
 					}
 					for _, update := range updates {
-						if err := a.emitEvent(eventCtx, invocation, session, out, update); err != nil {
+						if err := a.emitEvent(ctx, invocation, session, out, update); err != nil {
 							return
 						}
 					}
 				default:
 					if turn.hasOverflowed() {
 						a.emitTerminalError(
-							eventCtx,
+							ctx,
 							invocation,
 							session,
 							out,
@@ -186,18 +187,18 @@ func (a *ACPAgent) runPrompt(
 						if turnErr := turn.failureError(); turnErr != nil {
 							terminalErr = turnErr
 						}
-						a.emitTerminalError(eventCtx, invocation, session, out, terminalErr)
+						a.emitTerminalError(ctx, invocation, session, out, terminalErr)
 						return
 					}
 					a.connections.observerMeta(
-						eventCtx,
+						ctx,
 						call,
 						MetaOperationSessionPrompt,
 						MetaSourceResponse,
 						result.response.Meta,
 					)
 					final := translator.finalEvent(result.response)
-					if err := a.emitEvent(eventCtx, invocation, session, out, final); err != nil {
+					if err := a.emitEvent(ctx, invocation, session, out, final); err != nil {
 						return
 					}
 					completionFields := append(
@@ -216,7 +217,7 @@ func (a *ACPAgent) runPrompt(
 							"total_tokens", result.response.Usage.TotalTokens,
 						)
 					}
-					debugContext(eventCtx, "acpagent: prompt completed", completionFields...)
+					debugContext(ctx, "acpagent: prompt completed", completionFields...)
 					return
 				}
 			}
@@ -234,8 +235,11 @@ func (a *ACPAgent) emitEvent(
 	if evt == nil {
 		return nil
 	}
-	session.applyStateDelta(evt)
+	statePending := session.applyStateDelta(evt)
 	err := agent.EmitEvent(ctx, invocation, out, evt)
+	if err == nil && statePending {
+		session.markStateDeltaDelivered()
+	}
 	if err != nil {
 		fields := acpSessionLogFields(session)
 		if invocation != nil {
@@ -256,6 +260,9 @@ func (a *ACPAgent) emitTerminalError(
 	if err == nil {
 		err = errors.New("acpagent: prompt failed")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fields := acpSessionLogFields(session)
 	if invocation != nil {
 		fields = append(fields, "invocation_id", invocation.InvocationID)
@@ -275,5 +282,10 @@ func (a *ACPAgent) emitTerminalError(
 		model.ErrorTypeRunError,
 		err.Error(),
 	)
-	_ = a.emitEvent(ctx, invocation, session, out, evt)
+	terminalCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		defaultTerminalEventTimeout,
+	)
+	defer cancel()
+	_ = a.emitEvent(terminalCtx, invocation, session, out, evt)
 }
