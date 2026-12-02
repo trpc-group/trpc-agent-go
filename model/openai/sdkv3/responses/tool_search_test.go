@@ -47,6 +47,10 @@ func (s searchTestTool) Declaration() *tool.Declaration {
 
 func (s searchTestTool) Call(context.Context, []byte) (any, error) { return s.name, nil }
 
+type toolWithoutDeclaration struct{}
+
+func (toolWithoutDeclaration) Declaration() *tool.Declaration { return nil }
+
 type selfDeferredTool struct{ searchTestTool }
 
 func (selfDeferredTool) ShouldDefer(context.Context) bool { return true }
@@ -194,9 +198,10 @@ func TestToolSearchRejectsNamespaceFunctionNameConflicts(t *testing.T) {
 func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	var missing *searchTestTool
 	namedTools := itool.NewNamedToolSet(deferred.ToolSet(searchTestToolSet{
-		name: "missing_set", tools: []tool.Tool{deferred.Tool(missing)},
+		name:  "missing_set",
+		tools: []tool.Tool{deferred.Tool(missing), toolWithoutDeclaration{}},
 	})).Tools(context.Background())
-	require.Len(t, namedTools, 1)
+	require.Len(t, namedTools, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, clientSearchOutput)
@@ -211,12 +216,13 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	request := &model.Request{
 		Messages: []model.Message{model.NewUserMessage("find an order")},
 		Tools: map[string]tool.Tool{
-			"lookup":        deferred.Tool(searchTestTool{name: "lookup"}),
-			"nil":           nil,
-			"missing":       missing,
-			"wrapped":       deferred.Tool(missing),
-			"wrapped_twice": deferred.Tool(deferred.Tool(missing)),
-			"tool_set":      namedTools[0],
+			"lookup":           deferred.Tool(searchTestTool{name: "lookup"}),
+			"nil":              nil,
+			"missing":          missing,
+			"wrapped":          deferred.Tool(missing),
+			"wrapped_twice":    deferred.Tool(deferred.Tool(missing)),
+			"tool_set":         namedTools[0],
+			"tool_set_no_decl": namedTools[1],
 		},
 	}
 	var ch <-chan *model.Response
@@ -256,23 +262,35 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	require.Equal(t, "lookup", plainPlan.params[0].OfFunction.Name)
 }
 
-func TestClientToolSearchRejectsWrappedNilResult(t *testing.T) {
+func TestClientToolSearchRejectsInvalidWrappedResults(t *testing.T) {
 	var missing *searchTestTool
 	ctx := context.Background()
 	request := &model.Request{Tools: map[string]tool.Tool{
 		"lookup": deferred.Tool(searchTestTool{name: "lookup"}),
 	}}
-	m := New("gpt-5", WithAPIKey("test"), WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
-		return []ToolSearchEntry{{Name: "lookup", Tool: deferred.Tool(deferred.Tool(missing))}}, nil
-	}))
-	plan, err := m.planTools(ctx, request)
-	require.NoError(t, err)
-	response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
-	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		result  tool.Tool
+		wantErr string
+	}{
+		{"nil tool", deferred.Tool(deferred.Tool(missing)), "search returned a nil tool"},
+		{"missing declaration", itool.NewUnprefixedNamedTool(toolWithoutDeclaration{}),
+			"search returned a tool without a declaration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New("gpt-5", WithAPIKey("test"), WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
+				return []ToolSearchEntry{{Name: "lookup", Tool: tc.result}}, nil
+			}))
+			plan, err := m.planTools(ctx, request)
+			require.NoError(t, err)
+			response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
+			require.NoError(t, err)
 
-	messages, err := m.CompleteProviderActions(ctx, request, response)
-	require.ErrorContains(t, err, "search returned a nil tool")
-	require.Empty(t, messages)
+			messages, err := m.CompleteProviderActions(ctx, request, response)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Empty(t, messages)
+		})
+	}
 }
 
 func TestToolSearchMapsNamespacedCallsToRequestTools(t *testing.T) {

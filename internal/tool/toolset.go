@@ -294,9 +294,12 @@ func toolName(tl tool.Tool) string {
 }
 
 // Declaration returns the tool declaration with the configured model-facing
-// name.
+// name. It returns nil when the original tool has no declaration.
 func (t *NamedTool) Declaration() *tool.Declaration {
 	decl := t.original.Declaration()
+	if decl == nil {
+		return nil
+	}
 	name := decl.Name
 	if t.name != "" {
 		name = t.name + "_" + name
