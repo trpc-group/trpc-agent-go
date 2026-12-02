@@ -11,6 +11,9 @@ levels. Callers choose the evidence, thresholds, and subsequent action.
   servers. Set the API root in `systemone.Config.BaseURL` without
   `/v1/systemone`. Configure the key and model required by the server; local Laya
   can omit them when its deployment provides defaults.
+  Set `systemone.Config.Timeout` to override the default 30-second HTTP request
+  timeout. An earlier context deadline or a shorter `HTTPClient.Timeout` still
+  applies.
 - `model/openai/sdkv3/decisions` uses the official [OpenAI Decisions API][api]
   through the existing SDK v3 module (Go 1.25+). Set `OPENAI_API_KEY` and
   optionally `OPENAI_BASE_URL`, or pass OpenAI SDK options to `decisions.New`.

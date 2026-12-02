@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/decision"
 	wire "trpc.group/trpc-go/trpc-agent-go/internal/systemone"
@@ -27,8 +28,13 @@ type Config struct {
 	APIKey string
 	// Model is the model to request. Leave it empty for Laya server-side routing.
 	Model string
+	// Timeout limits each HTTP request, including reading the response body.
+	// Zero uses the 30-second default. Negative values are invalid. An earlier
+	// context deadline or a shorter HTTPClient.Timeout still applies.
+	Timeout time.Duration
 	// HTTPClient optionally supplies a transport and timeout settings. New copies
-	// its configuration and shares its transport. Redirects are not followed.
+	// its configuration and shares its transport. Its timeout can only shorten
+	// the request deadline. Redirects are not followed.
 	HTTPClient *http.Client
 }
 
@@ -40,14 +46,18 @@ type Client struct {
 
 var _ decision.Decider = (*Client)(nil)
 
-// New creates a System One decision client. The client does not retry
-// requests and adds a 30-second deadline; earlier caller deadlines apply.
+// New creates a System One decision client using the configured timeout.
+// The client does not retry requests.
 func New(config Config) (*Client, error) {
-	native, err := wire.NewClient(config.BaseURL,
+	options := []wire.Option{
 		wire.WithAPIKey(config.APIKey),
 		wire.WithDefaultModel(config.Model),
 		wire.WithHTTPClient(config.HTTPClient),
-	)
+	}
+	if config.Timeout != 0 {
+		options = append(options, wire.WithTimeout(config.Timeout))
+	}
+	native, err := wire.NewClient(config.BaseURL, options...)
 	if err != nil {
 		return nil, err
 	}

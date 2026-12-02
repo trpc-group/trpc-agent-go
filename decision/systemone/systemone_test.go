@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/decision"
@@ -90,4 +91,62 @@ func TestDecideRejectsInvalidCall(t *testing.T) {
 	var uninitialized systemone.Client
 	_, err = uninitialized.Decide(context.Background(), empty)
 	require.ErrorContains(t, err, "not initialized")
+}
+
+func TestDecideRequestDeadline(t *testing.T) {
+	tests := []struct {
+		name          string
+		timeout       time.Duration
+		callerTimeout time.Duration
+		wantTimeout   time.Duration
+	}{
+		{name: "default", callerTimeout: 2 * time.Minute, wantTimeout: 30 * time.Second},
+		{name: "extended", timeout: 90 * time.Second, callerTimeout: 2 * time.Minute, wantTimeout: 90 * time.Second},
+		{name: "earlier caller deadline", timeout: 90 * time.Second, callerTimeout: 10 * time.Second, wantTimeout: 10 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var deadline time.Time
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var ok bool
+				deadline, ok = req.Context().Deadline()
+				require.True(t, ok, "HTTP request should have a deadline")
+				response := httptest.NewRecorder()
+				fmt.Fprint(response, `{"model":"test-model","answers":{"late":{"type":"noul","noul":0}}}`)
+				return response.Result(), nil
+			})
+			client, err := systemone.New(systemone.Config{
+				BaseURL:    "https://example.invalid",
+				Timeout:    tt.timeout,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			require.NoError(t, err)
+			start := time.Now()
+			ctx, cancel := context.WithDeadline(context.Background(), start.Add(tt.callerTimeout))
+			defer cancel()
+			_, err = client.Decide(ctx, decision.Request{
+				Input: decision.Input{Text: "A delivery is late."},
+				Questions: []decision.Question{
+					{ID: "late", Kind: decision.Predicate, Instructions: "Is the delivery late?"},
+				},
+			})
+			require.NoError(t, err)
+			require.WithinRange(t, deadline, start.Add(tt.wantTimeout), time.Now().Add(tt.wantTimeout))
+		})
+	}
+}
+
+func TestNewRejectsNegativeTimeout(t *testing.T) {
+	client, err := systemone.New(systemone.Config{
+		BaseURL: "https://example.invalid",
+		Timeout: -time.Second,
+	})
+	require.ErrorContains(t, err, "timeout must not be negative")
+	require.Nil(t, client)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
