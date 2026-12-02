@@ -380,10 +380,9 @@ func (a *ACPAgent) acquireSessionOnce(
 	state := a.sessionState(response.SessionId, process)
 	if err := invocation.SessionService.UpdateSessionState(ctx, key, state); err != nil {
 		persistErr := fmt.Errorf("acpagent: persist ACP session state: %w", err)
-		closeErr := closeACPSessionWithTimeout(
+		closeErr := a.closeACPSessionWithTimeout(
 			ctx,
 			responseCall,
-			a.connections,
 			process,
 			response.SessionId,
 		)
@@ -608,7 +607,7 @@ func (a *ACPAgent) closeReplacedSession(
 	if old == nil || old.process == nil || old.process != current {
 		return nil
 	}
-	err := closeACPSessionWithTimeout(ctx, call, a.connections, old.process, old.id)
+	err := a.closeACPSessionWithTimeout(ctx, call, old.process, old.id)
 	if errors.Is(err, errSessionCloseUnsupported) {
 		return nil
 	}
@@ -805,19 +804,38 @@ func (s *acpSession) releasePrompt() {
 	s.promptGate <- struct{}{}
 }
 
-func closeACPSessionWithTimeout(
+func (a *ACPAgent) closeACPSessionWithTimeout(
 	ctx context.Context,
 	call metaCall,
-	connections *connectionManager,
 	process *processConnection,
 	sessionID acpsdk.SessionId,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSessionCloseTimeout)
+	timeout := defaultSessionCloseTimeout
+	if a != nil && a.connections != nil && a.connections.closeTimeout > 0 {
+		timeout = a.connections.closeTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	return closeACPSession(ctx, connections, process, sessionID, call)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- closeACPSession(ctx, a.connections, process, sessionID, call)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		a.retireSessionProcess(process, ctx.Err())
+		return fmt.Errorf("acpagent: close ACP session cleanup: %w", ctx.Err())
+	}
 }
 
 func closeACPSession(
