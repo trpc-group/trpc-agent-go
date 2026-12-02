@@ -916,3 +916,49 @@ func TestToolSet_CloseDuringInFlightReconnectDoesNotPublish(t *testing.T) {
 	require.Nil(t, client)
 	require.True(t, closed)
 }
+
+func TestSessionManager_LifecycleAndErrorBranches(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	mgr := newMCPSessionManager(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   time.Second,
+		},
+		[]tmcp.ClientOption{tmcp.WithClientGetSSEEnabled(false)},
+		nil,
+	)
+
+	// 1. connect() with an already-canceled context returns context.Canceled immediately.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := mgr.connect(canceledCtx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// 2. recreateSession() against a failing server returns a re-initialize error.
+	err = mgr.recreateSession(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "failed to re-initialize MCP session")
+
+	// 3. After close(), recreateSession and doRecreateSession both reject with "transport is closed".
+	require.NoError(t, mgr.close())
+	err = mgr.recreateSession(context.Background())
+	require.ErrorContains(t, err, "transport is closed")
+	err = mgr.doRecreateSession(context.Background())
+	require.ErrorContains(t, err, "transport is closed")
+
+	// 4. When session generation has already advanced, a canceled caller receives context.Canceled.
+	mgr.mu.Lock()
+	mgr.closed = false
+	mgr.connected = true
+	mgr.initialized = true
+	mgr.sessionGen = 2
+	mgr.mu.Unlock()
+
+	err = mgr.recreateSessionForGeneration(canceledCtx, 1)
+	require.ErrorIs(t, err, context.Canceled)
+}

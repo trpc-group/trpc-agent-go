@@ -729,6 +729,63 @@ func closeMCPClientBestEffort(ctx context.Context, client mcp.Connector, msg str
 	}
 }
 
+func (m *mcpSessionManager) prepareConnectOrRecreate(
+	expectedEpoch uint64,
+	failedGen uint64,
+	checkGen bool,
+	isReconnect bool,
+) (mcp.Connector, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.closed || m.lifecycleEpoch != expectedEpoch {
+		return nil, false, fmt.Errorf("transport is closed")
+	}
+	if !isReconnect {
+		if m.connected {
+			return nil, true, nil
+		}
+		return nil, false, nil
+	}
+	if checkGen && m.connected && m.initialized && m.sessionGen != failedGen {
+		return nil, true, nil
+	}
+
+	oldClient := m.client
+	m.client = nil
+	m.connected = false
+	m.initialized = false
+	return oldClient, false, nil
+}
+
+func (m *mcpSessionManager) publishConnectedClient(
+	ctx context.Context,
+	client mcp.Connector,
+	expectedEpoch uint64,
+	isReconnect bool,
+) error {
+	m.mu.Lock()
+	if m.closed || m.lifecycleEpoch != expectedEpoch {
+		m.mu.Unlock()
+		closeMCPClientBestEffort(ctx, client, "Failed to close initialized client after manager close")
+		return fmt.Errorf("transport is closed")
+	}
+	if !isReconnect && m.connected {
+		m.mu.Unlock()
+		closeMCPClientBestEffort(ctx, client, "Failed to close duplicate client after concurrent connect")
+		return nil
+	}
+	staleClient := m.client
+	m.client = client
+	m.connected = true
+	m.initialized = true
+	m.sessionGen++
+	m.mu.Unlock()
+
+	closeMCPClientBestEffort(ctx, staleClient, "Failed to close replaced client after session update")
+	return nil
+}
+
 func (m *mcpSessionManager) doConnectOrRecreate(
 	ctx context.Context,
 	expectedEpoch uint64,
@@ -736,27 +793,10 @@ func (m *mcpSessionManager) doConnectOrRecreate(
 	checkGen bool,
 	isReconnect bool,
 ) error {
-	m.mu.Lock()
-	if m.closed || m.lifecycleEpoch != expectedEpoch {
-		m.mu.Unlock()
-		return fmt.Errorf("transport is closed")
+	oldClient, skip, err := m.prepareConnectOrRecreate(expectedEpoch, failedGen, checkGen, isReconnect)
+	if err != nil || skip {
+		return err
 	}
-	if !isReconnect && m.connected {
-		m.mu.Unlock()
-		return nil
-	}
-	if isReconnect && checkGen && m.connected && m.initialized && m.sessionGen != failedGen {
-		m.mu.Unlock()
-		return nil
-	}
-	var oldClient mcp.Connector
-	if isReconnect {
-		oldClient = m.client
-		m.client = nil
-		m.connected = false
-		m.initialized = false
-	}
-	m.mu.Unlock()
 
 	if isReconnect {
 		log.DebugContext(ctx, "Recreating MCP session")
@@ -777,36 +817,16 @@ func (m *mcpSessionManager) doConnectOrRecreate(
 	}
 
 	if err := m.initializeClient(ctx, client); err != nil {
-		if closeErr := client.Close(); closeErr != nil &&
-			!isBenignMCPClientCloseError(closeErr) {
-			log.ErrorContext(ctx, "Failed to close client after initialization failure",
-				"close_error", closeErr, "init_error", err)
-		}
+		closeMCPClientBestEffort(ctx, client, "Failed to close client after initialization failure")
 		if isReconnect {
 			return fmt.Errorf("failed to re-initialize MCP session: %w", err)
 		}
 		return fmt.Errorf("failed to initialize MCP session: %w", err)
 	}
 
-	m.mu.Lock()
-	if m.closed || m.lifecycleEpoch != expectedEpoch {
-		m.mu.Unlock()
-		closeMCPClientBestEffort(ctx, client, "Failed to close initialized client after manager close")
-		return fmt.Errorf("transport is closed")
+	if err := m.publishConnectedClient(ctx, client, expectedEpoch, isReconnect); err != nil {
+		return err
 	}
-	if !isReconnect && m.connected {
-		m.mu.Unlock()
-		closeMCPClientBestEffort(ctx, client, "Failed to close duplicate client after concurrent connect")
-		return nil
-	}
-	staleClient := m.client
-	m.client = client
-	m.connected = true
-	m.initialized = true
-	m.sessionGen++
-	m.mu.Unlock()
-
-	closeMCPClientBestEffort(ctx, staleClient, "Failed to close replaced client after session update")
 
 	if isReconnect {
 		log.DebugContext(ctx, "MCP session recreation completed successfully")
