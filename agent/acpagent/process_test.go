@@ -92,6 +92,47 @@ func TestAgentCloseReturnsStableError(t *testing.T) {
 	require.EqualError(t, second, first.Error())
 }
 
+func TestAgentCloseCancelsHangingInitialize(t *testing.T) {
+	acpAgent := newHelperAgent(t, "hang_initialize", io.Discard)
+	acpAgent.connections.closeTimeout = time.Second
+
+	connectResult := make(chan error, 1)
+	go func() {
+		_, err := acpAgent.connections.connect(context.Background())
+		connectResult <- err
+	}()
+	require.Eventually(t, func() bool {
+		acpAgent.connections.mu.Lock()
+		defer acpAgent.connections.mu.Unlock()
+		return acpAgent.connections.startup != nil
+	}, time.Second, 10*time.Millisecond)
+
+	closeResult := make(chan error, 1)
+	go func() {
+		closeResult <- acpAgent.Close()
+	}()
+	select {
+	case err := <-closeResult:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not cancel hanging initialization")
+	}
+
+	select {
+	case err := <-connectResult:
+		require.ErrorIs(t, err, errAgentClosed)
+	case <-time.After(time.Second):
+		t.Fatal("hanging connect did not stop after Close")
+	}
+	require.Equal(t, testConnectionSnapshot{
+		state: lifecycleStopped,
+	}, snapshotConnectionManager(acpAgent.connections))
+	acpAgent.connections.mu.Lock()
+	require.Nil(t, acpAgent.connections.current)
+	require.Nil(t, acpAgent.connections.startup)
+	acpAgent.connections.mu.Unlock()
+}
+
 func TestAgentProcessAbnormalExit(t *testing.T) {
 	t.Parallel()
 

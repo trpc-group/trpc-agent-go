@@ -32,6 +32,8 @@ type processConfig struct {
 	WorkDir string
 	// IdleTimeout controls shared process idle recycling. Zero disables recycling.
 	IdleTimeout time.Duration
+	// InitializeTimeout bounds process initialization.
+	InitializeTimeout time.Duration
 }
 
 func (c processConfig) validate() error {
@@ -55,6 +57,9 @@ func (c processConfig) validate() error {
 	}
 	if c.IdleTimeout < 0 {
 		return errors.New("acpagent: idle timeout must not be negative")
+	}
+	if c.InitializeTimeout <= 0 {
+		return errors.New("acpagent: initialize timeout must be positive")
 	}
 	for i, entry := range c.Env {
 		key, _, ok := strings.Cut(entry, "=")

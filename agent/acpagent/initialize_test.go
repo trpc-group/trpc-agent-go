@@ -112,3 +112,24 @@ func TestConnectInitializeHonorsContextCancellation(t *testing.T) {
 		state: lifecycleStopped,
 	}, snapshotConnectionManager(acpAgent.connections))
 }
+
+func TestConnectInitializeHonorsConfiguredTimeout(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"hang_initialize",
+		io.Discard,
+		false,
+		WithInitializeTimeout(100*time.Millisecond),
+	)
+	started := time.Now()
+
+	process, err := acpAgent.connections.connect(context.Background())
+	require.Nil(t, process)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(started), time.Second)
+	require.Equal(t, testConnectionSnapshot{
+		state: lifecycleStopped,
+	}, snapshotConnectionManager(acpAgent.connections))
+}

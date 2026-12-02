@@ -96,6 +96,24 @@ func TestNewValidatesOptions(t *testing.T) {
 			want: "idle timeout must not be negative",
 		},
 		{
+			name: "zero initialize timeout",
+			options: []Option{
+				WithCommand("agent"),
+				WithWorkDir(workDir),
+				WithInitializeTimeout(0),
+			},
+			want: "initialize timeout must be positive",
+		},
+		{
+			name: "negative initialize timeout",
+			options: []Option{
+				WithCommand("agent"),
+				WithWorkDir(workDir),
+				WithInitializeTimeout(-time.Second),
+			},
+			want: "initialize timeout must be positive",
+		},
+		{
 			name: "env without equals",
 			options: []Option{
 				WithCommand("agent"),
@@ -169,6 +187,7 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 		WithArgs(args...),
 		WithEnv(env...),
 		WithIdleTimeout(time.Second),
+		WithInitializeTimeout(2*time.Second),
 		WithTerminalAuthHandler(noopTerminalAuth),
 		WithStderrWriter(nil),
 	)
@@ -184,6 +203,7 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 	require.Equal(t, []string{"--mode", "test"}, acpAgent.config.Args)
 	require.Equal(t, []string{"ACP_TEST=1"}, acpAgent.config.Env)
 	require.Equal(t, time.Second, acpAgent.config.IdleTimeout)
+	require.Equal(t, 2*time.Second, acpAgent.config.InitializeTimeout)
 	require.Equal(t, testConnectionSnapshot{
 		state: lifecycleStopped,
 	}, snapshotConnectionManager(acpAgent.connections))
@@ -194,6 +214,16 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 	require.Nil(t, acpAgent.Tools())
 	require.Nil(t, acpAgent.SubAgents())
 	require.Nil(t, acpAgent.FindSubAgent("missing"))
+}
+
+func TestNewUsesDefaultInitializeTimeout(t *testing.T) {
+	t.Parallel()
+
+	name, options := validACPOptions(t)
+	acpAgent, err := New(name, options...)
+	require.NoError(t, err)
+	require.Equal(t, defaultInitializeTimeout, acpAgent.config.InitializeTimeout)
+	require.NoError(t, acpAgent.Close())
 }
 
 func TestNewStderrDefaultsToFrameworkLog(t *testing.T) {

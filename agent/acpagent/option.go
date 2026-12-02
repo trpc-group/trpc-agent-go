@@ -17,6 +17,8 @@ import (
 // Option configures an ACPAgent.
 type Option func(*options)
 
+const defaultInitializeTimeout = time.Minute
+
 type options struct {
 	description         string
 	command             string
@@ -24,6 +26,7 @@ type options struct {
 	env                 []string
 	workDir             string
 	idleTimeout         time.Duration
+	initializeTimeout   time.Duration
 	authMethodSelector  AuthMethodSelector
 	terminalAuthHandler TerminalAuthHandler
 	metaProvider        MetaProvider
@@ -33,7 +36,8 @@ type options struct {
 }
 
 var defaultOptions = options{
-	stderr: platformStderrWriter{},
+	stderr:            platformStderrWriter{},
+	initializeTimeout: defaultInitializeTimeout,
 }
 
 // WithDescription sets the agent description reported to the framework.
@@ -77,6 +81,16 @@ func WithWorkDir(workDir string) Option {
 func WithIdleTimeout(timeout time.Duration) Option {
 	return func(options *options) {
 		options.idleTimeout = timeout
+	}
+}
+
+// WithInitializeTimeout sets the maximum duration for process initialization.
+//
+// The timeout applies to the ACP initialize request and its metadata providers.
+// A non-positive timeout is rejected during construction.
+func WithInitializeTimeout(timeout time.Duration) Option {
+	return func(options *options) {
+		options.initializeTimeout = timeout
 	}
 }
 

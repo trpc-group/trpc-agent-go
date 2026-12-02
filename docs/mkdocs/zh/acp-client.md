@@ -86,6 +86,9 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 `WithIdleTimeout` 只回收共享进程。超时为 0 表示禁用空闲回收。正在建立连接或执行 Prompt
 时不会因空闲回收被中断。`ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
+进程初始化由 `WithInitializeTimeout` 限制，默认超时为一分钟。`ACPAgent.Close` 会直接
+取消正在进行的初始化，不会等待该超时；startup 清理由内部关闭超时限制。
+
 一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
 
 相同 `session.Key` 的并发获取会合并为一次 ACP Session 操作。如果调用方加入的是
@@ -244,6 +247,7 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 | `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
 | `WithWorkDir` | 设置必填的绝对工作目录。 |
 | `WithIdleTimeout` | 空闲超时后回收进程；0 表示禁用。 |
+| `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
 | `WithTerminalAuthHandler` | 处理需要终端或应用自有 UI 的认证流程。 |
