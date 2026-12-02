@@ -270,6 +270,7 @@ func TestSessionConfigUpdateCachesWithoutActiveTurn(t *testing.T) {
 	require.NotNil(t, binding)
 
 	client := &protocolClient{
+		process:     binding.process,
 		activeTurns: acpAgent.activeTurns,
 		sessions:    acpAgent.sessions,
 	}

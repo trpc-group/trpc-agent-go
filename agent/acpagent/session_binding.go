@@ -663,6 +663,17 @@ func (s *acpSessionStore) lookupByID(sessionID acpsdk.SessionId) *acpSession {
 	return binding
 }
 
+func (s *acpSessionStore) lookupByIDForProcess(
+	sessionID acpsdk.SessionId,
+	process *processConnection,
+) *acpSession {
+	binding := s.lookupByID(sessionID)
+	if binding == nil || binding.process != process {
+		return nil
+	}
+	return binding
+}
+
 func (s *acpSessionStore) remove(key session.Key, binding *acpSession) {
 	if s == nil {
 		return

@@ -93,7 +93,7 @@ func (a *ACPAgent) runPrompt(
 	defer session.releasePrompt()
 
 	turnCtx, cancel := context.WithCancel(ctx)
-	turn := newActiveTurn(turnCtx, invocation, cancel)
+	turn := newActiveTurn(turnCtx, invocation, session.process, cancel)
 	a.activeTurns.set(session.id, turn)
 	defer func() {
 		a.activeTurns.clear(session.id, turn)

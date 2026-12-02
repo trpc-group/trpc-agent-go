@@ -34,6 +34,36 @@ func TestPermissionCancelledWithoutActiveTurn(t *testing.T) {
 	requirePermissionCancelled(t, response)
 }
 
+func TestPermissionRejectsTurnFromReplacedProcess(t *testing.T) {
+	t.Parallel()
+
+	oldProcess := &processConnection{generation: 1}
+	newProcess := &processConnection{generation: 2}
+	policyCalled := false
+	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		context.Context,
+		*tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		policyCalled = true
+		return tool.AllowPermission(), nil
+	}))
+	turn.process = newProcess
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+	client := &protocolClient{
+		process:     oldProcess,
+		activeTurns: turns,
+	}
+
+	response, err := client.RequestPermission(
+		context.Background(),
+		permissionTestRequest("session-1"),
+	)
+	require.NoError(t, err)
+	requirePermissionCancelled(t, response)
+	require.False(t, policyCalled)
+}
+
 func TestPermissionRejectsWithoutPolicy(t *testing.T) {
 	t.Parallel()
 

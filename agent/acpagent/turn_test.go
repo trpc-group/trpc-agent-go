@@ -44,7 +44,7 @@ func TestActiveTurnQueueOverflowCancelsTurn(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	turn := newActiveTurn(ctx, nil, cancel)
+	turn := newActiveTurn(ctx, nil, nil, cancel)
 	for i := 0; i < defaultSessionUpdateQueueSize; i++ {
 		require.NoError(t, turn.enqueue(acpsdk.SessionNotification{}))
 	}
