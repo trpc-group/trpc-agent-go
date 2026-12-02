@@ -248,15 +248,16 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		})
 		if err != nil {
 			err = fmt.Errorf("acpagent: authenticate: %w", err)
+			fields := append(
+				processLogFields(process),
+				"operation", challenge.Operation,
+				"method_id", method.ID,
+			)
+			fields = append(fields, rpcErrorCodeLogFields(err)...)
 			errorContext(
 				ctx,
 				"acpagent: agent authentication request failed",
-				append(
-					processLogFields(process),
-					"operation", challenge.Operation,
-					"method_id", method.ID,
-					"error", err,
-				)...,
+				fields...,
 			)
 			return err
 		}

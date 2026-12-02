@@ -134,7 +134,8 @@ func (a *ACPAgent) acquireSession(
 		return nil, ctx.Err()
 	case result := <-result:
 		if result.Err != nil {
-			errorContext(ctx, "acpagent: session acquisition failed", append(fields, "error", result.Err)...)
+			logFields := append(fields, rpcErrorCodeLogFields(result.Err)...)
+			errorContext(ctx, "acpagent: session acquisition failed", logFields...)
 			return nil, result.Err
 		}
 		binding, err := acquiredSessionFromResult(result.Val, invocation.Session)
