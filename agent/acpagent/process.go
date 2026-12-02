@@ -539,6 +539,24 @@ func (m *connectionManager) closeProcess(process *processConnection) error {
 	}
 }
 
+func (m *connectionManager) retireProcess(process *processConnection, reason error) {
+	if process == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.current == process {
+		m.current = nil
+		m.state = lifecycleStopped
+	}
+	m.mu.Unlock()
+
+	if process.activeTurns != nil {
+		process.activeTurns.failAll(reason)
+	}
+	_ = process.stdin.Close()
+	process.cancel()
+}
+
 func (m *connectionManager) processError(process *processConnection) error {
 	if process == nil {
 		return errProcessDone

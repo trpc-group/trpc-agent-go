@@ -64,7 +64,7 @@ func TestProcessTurnRegistriesAreIndependent(t *testing.T) {
 	require.Same(t, newTurn, gotNew)
 }
 
-func TestActiveTurnQueueOverflowCancelsTurn(t *testing.T) {
+func TestActiveTurnQueueOverflowRecordsFailureWithoutCancelingTurn(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -78,9 +78,10 @@ func TestActiveTurnQueueOverflowCancelsTurn(t *testing.T) {
 		errSessionUpdateOverflow,
 	)
 	require.True(t, turn.hasOverflowed())
+	require.ErrorIs(t, turn.failureError(), errSessionUpdateOverflow)
 	select {
 	case <-ctx.Done():
+		t.Fatal("overflow canceled the turn context before cancellation was confirmed")
 	default:
-		t.Fatal("overflow did not cancel the turn context")
 	}
 }

@@ -116,6 +116,12 @@ If the `Run` context is canceled, normal event delivery stops and prompt
 resources are released. A terminal error event is sent on a best-effort basis
 with a bounded timeout, so an unread event channel cannot block prompt cleanup.
 
+If a prompt's session-update queue overflows, the adapter cancels that remote
+turn and does not admit another prompt on the same ACP Session until the
+cancellation is confirmed. If confirmation does not arrive within the bounded
+timeout, the ACP process is retired and the waiting invocation reacquires the
+Session through a new process.
+
 ## Prompt content
 
 The current adapter converts:

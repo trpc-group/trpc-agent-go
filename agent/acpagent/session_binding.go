@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -34,6 +35,7 @@ const defaultSessionCloseTimeout = 5 * time.Second
 var (
 	errSessionCloseUnsupported = errors.New("acpagent: session close capability is not advertised")
 	errSessionServiceRequired  = errors.New("acpagent: session service is required")
+	errSessionRetired          = errors.New("acpagent: session binding is retired")
 	// ErrSessionInstanceChanged indicates that concurrent session acquisition
 	// completed for a different framework Session instance with the same key.
 	ErrSessionInstanceChanged = errors.New("acpagent: session instance changed during acquisition")
@@ -51,6 +53,7 @@ type acpSession struct {
 	stateSent  bool
 	configMu   sync.RWMutex
 	config     sessionConfiguration
+	retired    atomic.Bool
 }
 
 type acpSessionStore struct {
@@ -221,6 +224,7 @@ func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 		}
 		return err
 	}
+	binding.retire()
 	a.sessions.remove(key, binding)
 	infoContext(ctx, "acpagent: closed ACP session", acpSessionLogFields(binding)...)
 	return nil
@@ -587,6 +591,14 @@ func (a *ACPAgent) clearPersistedSessionID(
 	return nil
 }
 
+func (a *ACPAgent) retireSessionProcess(
+	process *processConnection,
+	reason error,
+) {
+	a.connections.retireProcess(process, reason)
+	a.sessions.retireProcess(process)
+}
+
 func (a *ACPAgent) closeReplacedSession(
 	ctx context.Context,
 	current *processConnection,
@@ -705,6 +717,26 @@ func (s *acpSessionStore) put(binding *acpSession) {
 	s.mu.Unlock()
 }
 
+func (s *acpSessionStore) retireProcess(process *processConnection) {
+	if s == nil || process == nil {
+		return
+	}
+	s.mu.Lock()
+	for key, binding := range s.byKey {
+		if binding == nil || binding.process != process {
+			continue
+		}
+		binding.retire()
+		delete(s.byKey, key)
+	}
+	for sessionID, binding := range s.byID {
+		if binding != nil && binding.process == process {
+			delete(s.byID, sessionID)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *acpSession) applySessionState(target *session.Session) {
 	if s == nil || target == nil {
 		return
@@ -741,6 +773,12 @@ func (s *acpSession) markStateDeltaDelivered() {
 	s.stateMu.Unlock()
 }
 
+func (s *acpSession) retire() {
+	if s != nil {
+		s.retired.Store(true)
+	}
+}
+
 func (s *acpSession) acquirePrompt(ctx context.Context) error {
 	if s == nil || s.promptGate == nil {
 		return errors.New("acpagent: ACP session prompt gate is unavailable")
@@ -752,6 +790,10 @@ func (s *acpSession) acquirePrompt(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.promptGate:
+		if s.retired.Load() {
+			s.releasePrompt()
+			return errSessionRetired
+		}
 		return nil
 	}
 }

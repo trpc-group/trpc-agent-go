@@ -141,6 +141,44 @@ func TestCloseSessionIsIdempotent(t *testing.T) {
 		snapshotConnectionManager(acpAgent.connections).state)
 }
 
+func TestCloseSessionRetiresQueuedPromptBinding(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"load_success",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "close-queued-prompt",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.NoError(t, err)
+
+	require.NoError(t, acpAgent.CloseSession(context.Background(), key))
+	require.Len(t, acpAgent.sessions.byKey, 0)
+
+	err = binding.acquirePrompt(context.Background())
+	require.ErrorIs(t, err, errSessionRetired)
+
+	next, err := acpAgent.acquirePromptSession(
+		context.Background(),
+		invocation,
+		binding,
+	)
+	require.NoError(t, err)
+	defer next.releasePrompt()
+	require.NotSame(t, binding, next)
+	require.Equal(t, binding.id, next.id)
+	require.Same(t, next, acpAgent.sessions.lookup(key))
+}
+
 func TestCloseSessionErrorKeepsMapping(t *testing.T) {
 	t.Parallel()
 

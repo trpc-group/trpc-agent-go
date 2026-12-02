@@ -101,6 +101,10 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 `Run` 的 context 被取消后，普通事件会停止发送并释放 Prompt 相关资源。终止错误事件会
 在有限时间内尽力发送，因此调用方停止读取事件 channel 不会阻塞 Prompt 清理。
 
+如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
+完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役
+ACP process，等待中的调用会通过新 process 重新获取 Session。
+
 ## Prompt 内容
 
 当前适配器会把：
