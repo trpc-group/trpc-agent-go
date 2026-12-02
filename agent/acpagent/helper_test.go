@@ -21,6 +21,8 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 )
 
+const helperSensitiveAuthData = "super-secret-api-key"
+
 func TestACPHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
 		return
@@ -109,6 +111,16 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			if mode == "always_auth_required" || !authenticated {
 				writeHelperError(request.ID, acpsdk.NewAuthRequired(helperAuthData()))
+				continue
+			}
+			if mode == "session_new_error" {
+				writeHelperError(request.ID, &acpsdk.RequestError{
+					Code:    -32603,
+					Message: "new session failed",
+					Data: map[string]any{
+						"api_key": helperSensitiveAuthData,
+					},
+				})
 				continue
 			}
 			sessionCount++
@@ -291,7 +303,13 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			if mode == "authenticate_error" {
-				writeHelperError(request.ID, acpsdk.NewInternalError("authenticate failed"))
+				writeHelperError(request.ID, &acpsdk.RequestError{
+					Code:    -32603,
+					Message: "authenticate failed",
+					Data: map[string]any{
+						"api_key": helperSensitiveAuthData,
+					},
+				})
 				continue
 			}
 			authenticated = true

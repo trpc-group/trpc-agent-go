@@ -291,7 +291,7 @@ func TestWithSessionAuthenticationAgentAuth(t *testing.T) {
 }
 
 func TestWithSessionAuthenticationAuthenticateError(t *testing.T) {
-	t.Parallel()
+	logs := captureACPErrorLogs(t)
 
 	agent := newHelperAgentWithOptions(
 		t,
@@ -321,7 +321,11 @@ func TestWithSessionAuthenticationAuthenticateError(t *testing.T) {
 		},
 	)
 	require.ErrorContains(t, err, "authenticate failed")
+	require.ErrorContains(t, err, helperSensitiveAuthData)
 	require.Equal(t, 1, calls)
+	require.Contains(t, logs.String(), "acpagent: agent authentication request failed")
+	require.Contains(t, logs.String(), "rpc_code=-32603")
+	require.NotContains(t, logs.String(), helperSensitiveAuthData)
 }
 
 func TestWithSessionAuthenticationRetriesOnlyOnce(t *testing.T) {

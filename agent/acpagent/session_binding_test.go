@@ -84,6 +84,36 @@ func TestAcquireSessionMapsFullKeyAndPersistsState(t *testing.T) {
 	require.Len(t, acpAgent.sessions.byKey, 2)
 }
 
+func TestAcquireSessionRedactsSessionNewErrorFromLog(t *testing.T) {
+	logs := captureACPErrorLogs(t)
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"session_new_error",
+		io.Discard,
+		false,
+		WithAuthMethodSelector(agentLoginSelector()),
+	)
+	t.Cleanup(func() {
+		require.NoError(t, acpAgent.Close())
+	})
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session-new-error",
+	})
+
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.Nil(t, binding)
+	require.ErrorContains(t, err, helperSensitiveAuthData)
+	var requestErr *acpsdk.RequestError
+	require.ErrorAs(t, err, &requestErr)
+	require.Equal(t, -32603, requestErr.Code)
+	require.Contains(t, logs.String(), "acpagent: session acquisition failed")
+	require.Contains(t, logs.String(), "rpc_code=-32603")
+	require.NotContains(t, logs.String(), helperSensitiveAuthData)
+}
+
 func TestCloseSessionIsIdempotent(t *testing.T) {
 	t.Parallel()
 

@@ -11,6 +11,7 @@ package acpagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -80,6 +81,14 @@ func formatLogValue(value any) string {
 		return strconv.Quote(text)
 	}
 	return text
+}
+
+func rpcErrorCodeLogFields(err error) []any {
+	var requestErr *acpsdk.RequestError
+	if !errors.As(err, &requestErr) || requestErr == nil {
+		return nil
+	}
+	return []any{"rpc_code", requestErr.Code}
 }
 
 func processLogFields(process *processConnection) []any {

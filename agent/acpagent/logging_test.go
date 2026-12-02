@@ -10,10 +10,16 @@
 package acpagent
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/log"
 )
 
 func TestFormatLogMessage(t *testing.T) {
@@ -60,4 +66,31 @@ func TestFormatLogMessage(t *testing.T) {
 			require.Equal(t, test.want, formatLogMessage(test.message, test.fields...))
 		})
 	}
+}
+
+type capturedErrorLogs struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func captureACPErrorLogs(t *testing.T) *capturedErrorLogs {
+	t.Helper()
+
+	capture := &capturedErrorLogs{}
+	original := log.ErrorContext
+	log.ErrorContext = func(_ context.Context, args ...any) {
+		capture.mu.Lock()
+		capture.messages = append(capture.messages, fmt.Sprint(args...))
+		capture.mu.Unlock()
+	}
+	t.Cleanup(func() {
+		log.ErrorContext = original
+	})
+	return capture
+}
+
+func (c *capturedErrorLogs) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(c.messages, "\n")
 }
