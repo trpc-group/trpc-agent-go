@@ -388,10 +388,14 @@ func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 
 func newReconnectMockMCPServer(
 	t *testing.T,
+	expectedCallSID string,
 	onInit func(attempt int32, r *http.Request),
 	onCall func(sid string, w http.ResponseWriter, r *http.Request) bool,
 ) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
+	if expectedCallSID == "" {
+		expectedCallSID = "sess-2"
+	}
 	var initCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -445,7 +449,7 @@ func newReconnectMockMCPServer(
 			if onCall != nil && onCall(sid, w, r) {
 				return
 			}
-			if sid == "sess-1" {
+			if sid != expectedCallSID {
 				http.Error(w, "Session not found or expired", http.StatusNotFound)
 				return
 			}
@@ -471,6 +475,7 @@ func TestToolSet_ConcurrentReconnect_LeaderCancelDoesNotFailWaiter(t *testing.T)
 
 	srv, initCount := newReconnectMockMCPServer(
 		t,
+		"sess-2",
 		func(attempt int32, r *http.Request) {
 			if attempt != 2 {
 				return
@@ -490,7 +495,11 @@ func TestToolSet_ConcurrentReconnect_LeaderCancelDoesNotFailWaiter(t *testing.T)
 			if sess1CallCount.Add(1) == 2 {
 				close(bothSess1Arrived)
 			}
-			<-bothSess1Arrived
+			select {
+			case <-bothSess1Arrived:
+			case <-r.Context().Done():
+				return true
+			}
 			http.Error(w, "Session not found or expired", http.StatusNotFound)
 			return true
 		},
@@ -547,22 +556,31 @@ func TestToolSet_ConcurrentReconnect_LeaderCancelDoesNotFailWaiter(t *testing.T)
 		t.Fatal("timed out waiting for reconnect initialize")
 	}
 
+	var leaderErrCh, waiterErrCh chan error
 	if leader == "caller-1" {
 		cancel1()
+		leaderErrCh, waiterErrCh = err1Ch, err2Ch
 	} else {
 		cancel2()
+		leaderErrCh, waiterErrCh = err2Ch, err1Ch
 	}
+
+	select {
+	case err := <-leaderErrCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for canceled leader call to return")
+	}
+
 	close(leaderCanceled)
 
-	err1 := <-err1Ch
-	err2 := <-err2Ch
-	if leader == "caller-1" {
-		require.ErrorIs(t, err1, context.Canceled)
-		require.NoError(t, err2)
-	} else {
-		require.ErrorIs(t, err2, context.Canceled)
-		require.NoError(t, err1)
+	select {
+	case err := <-waiterErrCh:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for healthy waiter call to complete")
 	}
+
 	require.True(t, reinitHeaderObserved.Load(), "detached reconnect context must preserve context values")
 	require.Equal(t, int32(2), initCount.Load())
 }
@@ -574,6 +592,7 @@ func TestToolSet_ConcurrentReconnect_WaiterRespectsOwnDeadline(t *testing.T) {
 
 	srv, initCount := newReconnectMockMCPServer(
 		t,
+		"sess-2",
 		func(attempt int32, r *http.Request) {
 			if attempt != 2 {
 				return
@@ -625,7 +644,29 @@ func TestToolSet_ConcurrentReconnect_WaiterRespectsOwnDeadline(t *testing.T) {
 }
 
 func TestToolSet_ConcurrentReconnect_StaleAndBurstErrorsReconnectOnce(t *testing.T) {
-	srv, initCount := newReconnectMockMCPServer(t, nil, nil)
+	const workers = 8
+	var sess1CallCount atomic.Int32
+	allSess1Arrived := make(chan struct{})
+	srv, initCount := newReconnectMockMCPServer(
+		t,
+		"sess-2",
+		nil,
+		func(sid string, w http.ResponseWriter, r *http.Request) bool {
+			if sid != "sess-1" {
+				return false
+			}
+			if sess1CallCount.Add(1) == workers {
+				close(allSess1Arrived)
+			}
+			select {
+			case <-allSess1Arrived:
+			case <-r.Context().Done():
+				return true
+			}
+			http.Error(w, "Session not found or expired", http.StatusNotFound)
+			return true
+		},
+	)
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -647,7 +688,6 @@ func TestToolSet_ConcurrentReconnect_StaleAndBurstErrorsReconnectOnce(t *testing
 	callable := ts.Tools(ctx)[0].(tool.CallableTool)
 
 	// Burst of concurrent calls all hitting expired sess-1 must converge to a single reconnect.
-	const workers = 8
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
@@ -666,6 +706,7 @@ func TestToolSet_ConcurrentReconnect_StaleAndBurstErrorsReconnectOnce(t *testing
 	for err := range errs {
 		require.NoError(t, err)
 	}
+	require.Equal(t, int32(workers), sess1CallCount.Load())
 	require.Equal(t, int32(2), initCount.Load())
 
 	// A late/staggered error from staleGen must not tear down the already-replaced sess-2.
@@ -702,4 +743,176 @@ func TestToolSet_ConnectInitFailureClearsClient(t *testing.T) {
 	ts.sessionManager.mu.RUnlock()
 	require.Nil(t, client)
 	require.False(t, connected)
+}
+
+func TestToolSet_CloseThenReinitReconnects(t *testing.T) {
+	srv, initCount := newReconnectMockMCPServer(t, "sess-3", nil, nil)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(1),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	// 1. Initial Init creates sess-1, then Close marks manager closed.
+	require.NoError(t, ts.Init(ctx))
+	require.NoError(t, ts.Close())
+
+	// 2. Re-opening via Init creates sess-2 and clears closed state.
+	require.NoError(t, ts.Init(ctx))
+	require.Equal(t, int32(2), initCount.Load())
+
+	// 3. Call hits expired sess-2 and must still auto-reconnect to sess-3.
+	callable := ts.Tools(ctx)[0].(tool.CallableTool)
+	res, err := callable.Call(ctx, []byte(`{}`))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, int32(3), initCount.Load())
+}
+
+func TestToolSet_ConcurrentToolsJoinsInFlightReconnect(t *testing.T) {
+	reinitStarted := make(chan struct{})
+	releaseReinit := make(chan struct{})
+	var reinitOnce sync.Once
+
+	srv, initCount := newReconnectMockMCPServer(
+		t,
+		"sess-2",
+		func(attempt int32, r *http.Request) {
+			if attempt != 2 {
+				return
+			}
+			reinitOnce.Do(func() { close(reinitStarted) })
+			select {
+			case <-releaseReinit:
+			case <-r.Context().Done():
+			}
+		},
+		nil,
+	)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(1),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+
+	require.NoError(t, ts.Init(ctx))
+	callable := ts.Tools(ctx)[0].(tool.CallableTool)
+
+	callErrCh := make(chan error, 1)
+	go func() {
+		_, err := callable.Call(ctx, []byte(`{}`))
+		callErrCh <- err
+	}()
+
+	select {
+	case <-reinitStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect to start")
+	}
+
+	// While reconnect is in flight and disconnected, concurrent Tools/Init
+	// must join the shared flight instead of creating a competing client.
+	toolsDone := make(chan []tool.Tool, 1)
+	go func() {
+		toolsDone <- ts.Tools(ctx)
+	}()
+
+	connectErrCh := make(chan error, 1)
+	go func() {
+		connectErrCh <- ts.sessionManager.connect(ctx)
+	}()
+
+	close(releaseReinit)
+
+	require.NoError(t, <-callErrCh)
+	require.NoError(t, <-connectErrCh)
+	tools := <-toolsDone
+	require.Len(t, tools, 1)
+	require.Equal(t, int32(2), initCount.Load())
+}
+
+func TestToolSet_CloseDuringInFlightReconnectDoesNotPublish(t *testing.T) {
+	reinitStarted := make(chan struct{})
+	releaseReinit := make(chan struct{})
+	var reinitOnce sync.Once
+
+	srv, initCount := newReconnectMockMCPServer(
+		t,
+		"sess-2",
+		func(attempt int32, r *http.Request) {
+			if attempt != 2 {
+				return
+			}
+			reinitOnce.Do(func() { close(reinitStarted) })
+			select {
+			case <-releaseReinit:
+			case <-r.Context().Done():
+			}
+		},
+		nil,
+	)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ts := NewMCPToolSet(
+		ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: srv.URL,
+			Timeout:   2 * time.Second,
+		},
+		WithSessionReconnect(1),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { _ = ts.Close() }()
+
+	require.NoError(t, ts.Init(ctx))
+	callable := ts.Tools(ctx)[0].(tool.CallableTool)
+
+	callErrCh := make(chan error, 1)
+	go func() {
+		_, err := callable.Call(ctx, []byte(`{}`))
+		callErrCh <- err
+	}()
+
+	select {
+	case <-reinitStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect to start")
+	}
+
+	require.NoError(t, ts.Close())
+	close(releaseReinit)
+
+	require.Error(t, <-callErrCh)
+	require.Equal(t, int32(2), initCount.Load())
+	require.False(t, ts.sessionManager.isConnected())
+
+	ts.sessionManager.mu.RLock()
+	client := ts.sessionManager.client
+	closed := ts.sessionManager.closed
+	ts.sessionManager.mu.RUnlock()
+	require.Nil(t, client)
+	require.True(t, closed)
 }
