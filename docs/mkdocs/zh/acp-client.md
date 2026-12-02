@@ -98,6 +98,9 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 `errors.Is(err, acpagent.ErrSessionInstanceChanged)` 识别该情况。适配器不会自动重试
 该冲突；请重新读取当前框架 Session 后再次发起调用。
 
+`Run` 的 context 被取消后，普通事件会停止发送并释放 Prompt 相关资源。终止错误事件会
+在有限时间内尽力发送，因此调用方停止读取事件 channel 不会阻塞 Prompt 清理。
+
 ## Prompt 内容
 
 当前适配器会把：

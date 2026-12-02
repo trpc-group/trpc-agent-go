@@ -112,6 +112,10 @@ is based on `Session.CreatedAt`. Callers can use `errors.Is` with
 not retry the conflict automatically; reload the current framework Session and
 start the invocation again.
 
+If the `Run` context is canceled, normal event delivery stops and prompt
+resources are released. A terminal error event is sent on a best-effort basis
+with a bounded timeout, so an unread event channel cannot block prompt cleanup.
+
 ## Prompt content
 
 The current adapter converts:

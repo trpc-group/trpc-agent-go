@@ -47,7 +47,8 @@ type acpSession struct {
 	promptGate chan struct{}
 	createdAt  time.Time
 	stateDelta session.StateMap
-	stateOnce  sync.Once
+	stateMu    sync.Mutex
+	stateSent  bool
 	configMu   sync.RWMutex
 	config     sessionConfiguration
 }
@@ -713,18 +714,31 @@ func (s *acpSession) applySessionState(target *session.Session) {
 	}
 }
 
-func (s *acpSession) applyStateDelta(target *event.Event) {
+func (s *acpSession) applyStateDelta(target *event.Event) bool {
 	if s == nil || target == nil {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateSent || len(s.stateDelta) == 0 {
+		return false
+	}
+	if target.StateDelta == nil {
+		target.StateDelta = make(session.StateMap, len(s.stateDelta))
+	}
+	for key, value := range s.stateDelta {
+		target.StateDelta[key] = append([]byte(nil), value...)
+	}
+	return true
+}
+
+func (s *acpSession) markStateDeltaDelivered() {
+	if s == nil {
 		return
 	}
-	s.stateOnce.Do(func() {
-		if target.StateDelta == nil {
-			target.StateDelta = make(session.StateMap, len(s.stateDelta))
-		}
-		for key, value := range s.stateDelta {
-			target.StateDelta[key] = append([]byte(nil), value...)
-		}
-	})
+	s.stateMu.Lock()
+	s.stateSent = true
+	s.stateMu.Unlock()
 }
 
 func (s *acpSession) acquirePrompt(ctx context.Context) error {

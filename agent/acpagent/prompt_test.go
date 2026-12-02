@@ -10,12 +10,15 @@
 package acpagent
 
 import (
+	"context"
 	"testing"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 func TestPromptContentFromMessageSupportsTextAndResourceLinks(t *testing.T) {
@@ -201,4 +204,41 @@ func TestSessionUpdateTranslatorBuildsSingleFinalResponse(t *testing.T) {
 	require.Equal(t, 3, final.Response.Usage.PromptTokens)
 	require.Equal(t, 5, final.Response.Usage.CompletionTokens)
 	require.Equal(t, 8, final.Response.Usage.TotalTokens)
+}
+
+func TestEmitEventKeepsStateDeltaPendingUntilDelivered(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
+	binding := &acpSession{
+		stateDelta: session.StateMap{
+			"state-key": []byte("state-value"),
+		},
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := event.New("invocation-1", "test-agent")
+	err := acpAgent.emitEvent(
+		canceledCtx,
+		nil,
+		binding,
+		make(chan *event.Event),
+		first,
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []byte("state-value"), first.StateDelta["state-key"])
+
+	out := make(chan *event.Event, 1)
+	second := event.New("invocation-1", "test-agent")
+	require.NoError(t, acpAgent.emitEvent(
+		context.Background(),
+		nil,
+		binding,
+		out,
+		second,
+	))
+	require.Equal(t, []byte("state-value"), second.StateDelta["state-key"])
+
+	third := event.New("invocation-1", "test-agent")
+	require.False(t, binding.applyStateDelta(third))
 }
