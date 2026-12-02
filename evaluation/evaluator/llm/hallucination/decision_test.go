@@ -226,30 +226,45 @@ func TestDecisionEvaluatorTruncationAndInvalidResponses(t *testing.T) {
 }
 
 func TestDecisionEvaluatorPrefixAndIncompleteAggregate(t *testing.T) {
-	runner := &segmentationRunner{output: segmentedDemo}
-	d := &fakeClaimDecider{respond: func(req decision.Request) (*decision.Response, error) {
-		answers := threeAnswers()
-		if len(detectMarker(req, "second-turn-marker")) > 0 {
-			answers["3"] = decision.Answer{Status: decision.Unavailable}
-		}
-		return &decision.Response{Answers: answers}, nil
-	}}
-	ev, err := NewDecision(d)
-	require.NoError(t, err)
-	first := demoInvocation()
-	second := demoInvocation()
-	second.UserContent.Content = "second-turn-marker"
-	result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{first, second},
-		[]*evalset.Invocation{{}, {}}, decisionMetric(runner))
-	require.NoError(t, err)
-	require.Len(t, d.requests, 2)
-	require.NotContains(t, string(d.requests[0].Input.JSON), "second-turn-marker")
-	require.Contains(t, string(d.requests[1].Input.JSON), "second-turn-marker")
-	require.Contains(t, string(d.requests[1].Input.JSON), "Tell me about AuroraPad X2")
-	require.Equal(t, status.EvalStatusNotEvaluated, result.OverallStatus)
-	require.Len(t, result.PerInvocationResults, 2)
-	require.Equal(t, status.EvalStatusFailed, result.PerInvocationResults[0].Status)
-	require.Equal(t, status.EvalStatusNotEvaluated, result.PerInvocationResults[1].Status)
+	for _, tc := range []struct {
+		name      string
+		threshold float64
+		first     status.EvalStatus
+		overall   status.EvalStatus
+	}{
+		{"failed and incomplete", 0.8, status.EvalStatusFailed, status.EvalStatusFailed},
+		{"passed and incomplete", 0.3, status.EvalStatusPassed, status.EvalStatusNotEvaluated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &segmentationRunner{output: segmentedDemo}
+			d := &fakeClaimDecider{respond: func(req decision.Request) (*decision.Response, error) {
+				answers := threeAnswers()
+				if len(detectMarker(req, "second-turn-marker")) > 0 {
+					answers["3"] = decision.Answer{Status: decision.Unavailable}
+				}
+				return &decision.Response{Answers: answers}, nil
+			}}
+			ev, err := NewDecision(d)
+			require.NoError(t, err)
+			first := demoInvocation()
+			second := demoInvocation()
+			second.UserContent.Content = "second-turn-marker"
+			evalMetric := decisionMetric(runner)
+			evalMetric.Threshold = tc.threshold
+			result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{first, second},
+				[]*evalset.Invocation{{}, {}}, evalMetric)
+			require.NoError(t, err)
+			require.Len(t, d.requests, 2)
+			require.NotContains(t, string(d.requests[0].Input.JSON), "second-turn-marker")
+			require.Contains(t, string(d.requests[1].Input.JSON), "second-turn-marker")
+			require.Contains(t, string(d.requests[1].Input.JSON), "Tell me about AuroraPad X2")
+			require.Len(t, result.PerInvocationResults, 2)
+			require.Equal(t, tc.first, result.PerInvocationResults[0].Status)
+			require.Equal(t, status.EvalStatusNotEvaluated, result.PerInvocationResults[1].Status)
+			require.Equal(t, tc.overall, result.OverallStatus)
+			require.Zero(t, result.OverallScore)
+		})
+	}
 }
 
 func detectMarker(req decision.Request, marker string) string {
@@ -341,7 +356,7 @@ func TestDecisionEvaluatorRejectsInvalidInputs(t *testing.T) {
 	require.Empty(t, d.requests)
 }
 
-func TestDecisionEvaluatorAggregatesOnlyCompleteInvocationResults(t *testing.T) {
+func TestDecisionEvaluatorAveragesCompleteInvocationResults(t *testing.T) {
 	runner := &segmentationRunner{output: "<sentence>One.</sentence>"}
 	calls := 0
 	d := &fakeClaimDecider{respond: func(decision.Request) (*decision.Response, error) {
@@ -358,15 +373,17 @@ func TestDecisionEvaluatorAggregatesOnlyCompleteInvocationResults(t *testing.T) 
 	require.NoError(t, err)
 	first, second := demoInvocation(), demoInvocation()
 	first.FinalResponse.Content, second.FinalResponse.Content = "One.", "One."
+	evalMetric := decisionMetric(runner)
+	evalMetric.Threshold = 0.5
 	result, err := ev.Evaluate(context.Background(), []*evalset.Invocation{first, second},
-		[]*evalset.Invocation{{}, {}}, decisionMetric(runner))
+		[]*evalset.Invocation{{}, {}}, evalMetric)
 	require.NoError(t, err)
 	require.Equal(t, 2, runner.calls)
 	require.Len(t, d.requests, 2)
 	require.Len(t, result.PerInvocationResults, 2)
 	require.Equal(t, status.EvalStatusPassed, result.PerInvocationResults[0].Status)
 	require.Equal(t, status.EvalStatusFailed, result.PerInvocationResults[1].Status)
-	require.Equal(t, status.EvalStatusFailed, result.OverallStatus)
+	require.Equal(t, status.EvalStatusPassed, result.OverallStatus)
 	require.InDelta(t, 0.5, result.OverallScore, 1e-9)
 }
 

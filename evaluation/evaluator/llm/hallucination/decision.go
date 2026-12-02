@@ -47,6 +47,8 @@ type decisionEvidence struct {
 // Refused or unavailable judgments, known input truncation, and unsupported
 // content parts result in an invocation that is not evaluated. Results include
 // the label and claim text but do not contain model-generated explanations.
+// If any invocation is not evaluated, the overall score is zero. The overall
+// status is failed when another invocation failed and not evaluated otherwise.
 // NewDecision returns an error when d is nil.
 func NewDecision(d decision.Decider) (evaluator.Evaluator, error) {
 	if d == nil {
@@ -267,11 +269,17 @@ func aggregateDecisions(results []*evaluator.PerInvocationResult, threshold floa
 		return overall
 	}
 	var total float64
+	var incomplete, failed bool
 	for _, result := range results {
-		if result.Status == status.EvalStatusNotEvaluated {
-			return overall
-		}
+		incomplete = incomplete || result.Status == status.EvalStatusNotEvaluated
+		failed = failed || result.Status == status.EvalStatusFailed
 		total += result.Score
+	}
+	if incomplete {
+		if failed {
+			overall.OverallStatus = status.EvalStatusFailed
+		}
+		return overall
 	}
 	overall.OverallScore = total / float64(len(results))
 	overall.OverallStatus = status.EvalStatusPassed

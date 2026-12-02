@@ -458,7 +458,9 @@ For a supplied judge Runner, a metric configuration can use an empty `llmJudge` 
 ]
 ```
 
-The judge must use one sample. Refused or unavailable decisions, known truncation, and unsupported content parts produce a not-evaluated result; labels do not include model-generated explanations.
+The judge must use one sample. Refused or unavailable decisions, known truncation, and unsupported content parts mark the invocation as not evaluated. Results include labels without model-generated explanations.
+
+When all invocations are evaluated, their average score determines whether the metric meets its threshold. If any invocation is not evaluated, the overall score is zero. The metric is failed if any evaluated invocation failed. Otherwise, the metric is not evaluated.
 
 The local evaluation service passes only turns that select the metric to the evaluator. Evidence from an unselected earlier turn can therefore be missing. For cross-turn evaluation, ensure the relevant evidence is present in the selected turns or their context messages.
 
