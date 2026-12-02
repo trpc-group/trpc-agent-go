@@ -20,7 +20,6 @@ import (
 // protocolClient implements ACP client callbacks.
 type protocolClient struct {
 	process      *processConnection
-	activeTurns  *activeTurnRegistry
 	sessions     *acpSessionStore
 	metaProvider MetaProvider
 	metaObserver MetaObserver
@@ -93,8 +92,8 @@ func (c *protocolClient) SessionUpdate(
 		turn *activeTurn
 		ok   bool
 	)
-	if c.activeTurns != nil {
-		turn, ok = c.activeTurns.getForProcess(notification.SessionId, c.process)
+	if turns := c.processActiveTurns(); turns != nil {
+		turn, ok = turns.get(notification.SessionId)
 		if ok &&
 			turn != nil &&
 			turn.invocation != nil {
@@ -116,7 +115,7 @@ func (c *protocolClient) SessionUpdate(
 		} else {
 			debugContext(
 				ctx,
-					"acpagent: session config update dropped without a matching session binding",
+				"acpagent: session config update dropped without a matching session binding",
 				"session_id", string(notification.SessionId),
 			)
 		}
@@ -146,6 +145,13 @@ func (c *protocolClient) SessionUpdate(
 		return err
 	}
 	return nil
+}
+
+func (c *protocolClient) processActiveTurns() *activeTurnRegistry {
+	if c == nil || c.process == nil {
+		return nil
+	}
+	return c.process.activeTurns
 }
 
 func (*protocolClient) CreateTerminal(

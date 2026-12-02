@@ -53,13 +53,13 @@ type processConnection struct {
 	startedAt       time.Time
 	agentDescriptor acpAgentDescriptor
 	authGroup       singleflight.Group
+	activeTurns     *activeTurnRegistry
 }
 
 type connectionManager struct {
 	config       processConfig
 	stderr       io.Writer
 	closeTimeout time.Duration
-	activeTurns  *activeTurnRegistry
 	sessions     *acpSessionStore
 	authSelector AuthMethodSelector
 	terminalAuth bool
@@ -87,7 +87,6 @@ type connectionManager struct {
 func newConnectionManager(
 	config processConfig,
 	stderr io.Writer,
-	activeTurns *activeTurnRegistry,
 	sessions *acpSessionStore,
 	authSelector AuthMethodSelector,
 	terminalAuth bool,
@@ -99,7 +98,6 @@ func newConnectionManager(
 		config:       config,
 		stderr:       stderr,
 		closeTimeout: defaultCloseTimeout,
-		activeTurns:  activeTurns,
 		sessions:     sessions,
 		authSelector: authSelector,
 		terminalAuth: terminalAuth,
@@ -229,18 +227,18 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 		"pid", cmd.Process.Pid,
 	)
 	process := &processConnection{
-		cmd:       cmd,
-		stdin:     stdin,
-		ctx:       processCtx,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		stderr:    stderr,
-		startedAt: time.Now(),
+		cmd:         cmd,
+		stdin:       stdin,
+		ctx:         processCtx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		stderr:      stderr,
+		startedAt:   time.Now(),
+		activeTurns: newActiveTurnRegistry(),
 	}
 	process.connection = acpsdk.NewClientSideConnection(
 		&protocolClient{
 			process:      process,
-			activeTurns:  m.activeTurns,
 			sessions:     m.sessions,
 			metaProvider: m.metaProvider,
 			metaObserver: m.metaObserver,
@@ -268,7 +266,9 @@ func (m *connectionManager) wait(process *processConnection) {
 		unexpected = m.state == lifecycleRunning
 		failureErr = process.failureError()
 		duration = time.Since(process.startedAt)
-		m.activeTurns.failAll(failureErr)
+		if process.activeTurns != nil {
+			process.activeTurns.failAll(failureErr)
+		}
 		m.current = nil
 		m.state = lifecycleStopped
 	}

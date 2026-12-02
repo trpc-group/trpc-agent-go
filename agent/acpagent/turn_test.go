@@ -40,11 +40,35 @@ func TestActiveTurnRegistryClearsOnlyMatchingTurn(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestProcessTurnRegistriesAreIndependent(t *testing.T) {
+	t.Parallel()
+
+	oldProcess := &processConnection{activeTurns: newActiveTurnRegistry()}
+	newProcess := &processConnection{activeTurns: newActiveTurnRegistry()}
+	oldTurn := newActiveTurn(context.Background(), nil, nil)
+	newTurn := newActiveTurn(context.Background(), nil, nil)
+
+	newProcess.activeTurns.set("session-1", newTurn)
+	oldProcess.activeTurns.set("session-1", oldTurn)
+
+	gotNew, ok := newProcess.activeTurns.get("session-1")
+	require.True(t, ok)
+	require.Same(t, newTurn, gotNew)
+	gotOld, ok := oldProcess.activeTurns.get("session-1")
+	require.True(t, ok)
+	require.Same(t, oldTurn, gotOld)
+
+	oldProcess.activeTurns.clear("session-1", oldTurn)
+	gotNew, ok = newProcess.activeTurns.get("session-1")
+	require.True(t, ok)
+	require.Same(t, newTurn, gotNew)
+}
+
 func TestActiveTurnQueueOverflowCancelsTurn(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	turn := newActiveTurn(ctx, nil, nil, cancel)
+	turn := newActiveTurn(ctx, nil, cancel)
 	for i := 0; i < defaultSessionUpdateQueueSize; i++ {
 		require.NoError(t, turn.enqueue(acpsdk.SessionNotification{}))
 	}

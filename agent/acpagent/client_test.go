@@ -146,14 +146,14 @@ func TestSessionUpdateRejectsBindingAndTurnFromReplacedProcess(t *testing.T) {
 	newTurn := newActiveTurn(
 		context.Background(),
 		&agent.Invocation{InvocationID: "new-invocation"},
-		newProcess,
 		nil,
 	)
 	turns.set(newBinding.id, newTurn)
+	newProcess.activeTurns = turns
+	oldProcess.activeTurns = newActiveTurnRegistry()
 	client := &protocolClient{
-		process:     oldProcess,
-		sessions:    store,
-		activeTurns: turns,
+		process:  oldProcess,
+		sessions: store,
 	}
 
 	err := client.SessionUpdate(context.Background(), acpsdk.SessionNotification{

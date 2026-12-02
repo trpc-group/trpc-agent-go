@@ -25,7 +25,6 @@ type ACPAgent struct {
 	config              processConfig
 	authMethodSelector  AuthMethodSelector
 	terminalAuthHandler TerminalAuthHandler
-	activeTurns         *activeTurnRegistry
 	sessions            *acpSessionStore
 	launchFingerprint   string
 	connections         *connectionManager
@@ -72,19 +71,16 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"auth_selector", options.authMethodSelector != nil,
 		"launch_fingerprint", launchFingerprint,
 	)
-	activeTurns := newActiveTurnRegistry()
 	sessions := newACPSessionStore()
 	return &ACPAgent{
 		config:              config,
 		authMethodSelector:  options.authMethodSelector,
 		terminalAuthHandler: options.terminalAuthHandler,
-		activeTurns:         activeTurns,
 		sessions:            sessions,
 		launchFingerprint:   launchFingerprint,
 		connections: newConnectionManager(
 			config,
 			options.stderr,
-			activeTurns,
 			sessions,
 			options.authMethodSelector,
 			options.terminalAuthHandler != nil,
