@@ -288,6 +288,30 @@ func TestSessionFlightKeyDistinguishesEmbeddedNUL(t *testing.T) {
 	require.NotEqual(t, sessionFlightKey(first), sessionFlightKey(second))
 }
 
+func TestAcquiredSessionFromResultRejectsDifferentSessionInstance(t *testing.T) {
+	t.Parallel()
+
+	createdAt := time.Now()
+	binding := &acpSession{
+		key: session.Key{
+			AppName:   "app",
+			UserID:    "user",
+			SessionID: "session",
+		},
+		createdAt: createdAt,
+	}
+	target := &session.Session{
+		AppName:   binding.key.AppName,
+		UserID:    binding.key.UserID,
+		ID:        binding.key.SessionID,
+		CreatedAt: createdAt.Add(time.Second),
+	}
+
+	acquired, err := acquiredSessionFromResult(binding, target)
+	require.Nil(t, acquired)
+	require.ErrorIs(t, err, ErrSessionInstanceChanged)
+}
+
 func TestAcquireSessionPersistenceFailureClosesNewACPSession(t *testing.T) {
 	t.Parallel()
 

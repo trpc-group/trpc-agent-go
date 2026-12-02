@@ -97,6 +97,16 @@ repeatedly or concurrently.
 One ACP process can serve multiple framework Sessions. Prompts on the same ACP
 Session are serialized.
 
+Concurrent acquisitions for the same `session.Key` are coalesced. If a caller
+joins an acquisition for a different framework Session instance, such as when
+the framework recreates the Session while an earlier acquisition is still in
+flight, `Run` fails with `ErrSessionInstanceChanged` rather than sending the
+prompt through another Session instance's ACP Session. Session instance identity
+is based on `Session.CreatedAt`. Callers can use `errors.Is` with
+`acpagent.ErrSessionInstanceChanged` to detect this condition. The adapter does
+not retry the conflict automatically; reload the current framework Session and
+start the invocation again.
+
 ## Prompt content
 
 The current adapter converts:

@@ -34,6 +34,9 @@ const defaultSessionCloseTimeout = 5 * time.Second
 var (
 	errSessionCloseUnsupported = errors.New("acpagent: session close capability is not advertised")
 	errSessionServiceRequired  = errors.New("acpagent: session service is required")
+	// ErrSessionInstanceChanged indicates that concurrent session acquisition
+	// completed for a different framework Session instance with the same key.
+	ErrSessionInstanceChanged = errors.New("acpagent: session instance changed during acquisition")
 )
 
 type acpSession struct {
@@ -134,14 +137,27 @@ func (a *ACPAgent) acquireSession(
 			errorContext(ctx, "acpagent: session acquisition failed", append(fields, "error", result.Err)...)
 			return nil, result.Err
 		}
-		binding, ok := result.Val.(*acpSession)
-		if !ok {
-			err := errors.New("acpagent: invalid session acquisition result")
-			errorContext(ctx, "acpagent: invalid session acquisition result", append(fields, "error", err)...)
+		binding, err := acquiredSessionFromResult(result.Val, invocation.Session)
+		if err != nil {
+			errorContext(ctx, "acpagent: session acquisition result rejected", append(fields, "error", err)...)
 			return nil, err
 		}
 		return binding, nil
 	}
+}
+
+func acquiredSessionFromResult(
+	result any,
+	target *session.Session,
+) (*acpSession, error) {
+	binding, ok := result.(*acpSession)
+	if !ok {
+		return nil, errors.New("acpagent: invalid session acquisition result")
+	}
+	if !sameACPSession(binding, target) {
+		return nil, ErrSessionInstanceChanged
+	}
+	return binding, nil
 }
 
 func sessionFlightKey(key session.Key) string {

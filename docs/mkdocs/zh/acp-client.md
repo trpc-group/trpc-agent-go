@@ -88,6 +88,13 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 
 一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
 
+相同 `session.Key` 的并发获取会合并为一次 ACP Session 操作。如果调用方加入的是
+另一个框架 Session 实例的获取操作，例如框架在旧实例仍在获取时重建了 Session，
+`Run` 会返回 `ErrSessionInstanceChanged`，不会把 Prompt 发送到另一个 Session
+实例的 ACP Session。Session 实例身份由 `Session.CreatedAt` 判断。调用方可以通过
+`errors.Is(err, acpagent.ErrSessionInstanceChanged)` 识别该情况。适配器不会自动重试
+该冲突；请重新读取当前框架 Session 后再次发起调用。
+
 ## Prompt 内容
 
 当前适配器会把：
