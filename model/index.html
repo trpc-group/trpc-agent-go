@@ -1824,6 +1824,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#decision-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      Decision models
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#anthropic-model" class="md-nav__link">
     <span class="md-ellipsis">
       Anthropic Model
@@ -5590,6 +5599,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#decision-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      Decision models
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#anthropic-model" class="md-nav__link">
     <span class="md-ellipsis">
       Anthropic Model
@@ -9235,9 +9253,8 @@ to preserve the default clean text-streaming behavior.</p>
 <p>The adapter is published from the separate
 <code>model/openai/sdkv3</code> Go module and requires Go 1.25 or newer. It
 currently pins OpenAI Go SDK <code>v3.74.0</code>. The <code>sdkv3</code> path identifies the SDK
-generation; the adapter module follows its own <code>v1.x</code> release line. This
-module provides Responses only. For Chat Completions, continue using
-<code>openai.New</code> from <code>model/openai</code>.</p>
+generation; the adapter module follows its own <code>v1.x</code> release line. For Chat
+Completions, use <code>openai.New</code> from <code>model/openai</code>.</p>
 <h3 id="environment-and-minimal-integration">Environment and minimal integration</h3>
 <p>The OpenAI SDK reads <code>OPENAI_API_KEY</code> when <code>responses.WithAPIKey</code> is omitted, and <code>OPENAI_BASE_URL</code> when <code>responses.WithBaseURL</code> is omitted. The default base URL is <code>https://api.openai.com/v1</code>.</p>
 <p>The example below creates a non-streaming chat agent and prints the assistant's reply. When using Runner, keep reading the event channel until it closes, or cancel the run context.</p>
@@ -9632,6 +9649,12 @@ the <a href="https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/
 <li>Function calls run through the framework's tool executor rather than OpenAI-hosted tools. <code>Runner</code> only executes calls from a completed assistant message. A stream without a valid completed response is an error, and its partial function calls are not executed. Streaming examples display assistant text deltas. They display tool calls only from the completed <code>Message.ToolCalls</code>, and tool results only from the committed tool message.</li>
 <li>History, callbacks, summaries, compatibility, recovery, module versioning, and release requirements are specified in the <a href="https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md">Responses adapter README</a>.</li>
 </ul>
+<h2 id="decision-models">Decision models</h2>
+<p>Use <code>decision.Decider</code> to evaluate shared evidence with named predicate, choice,
+or score questions. The same request can run through OpenAI Decisions or
+System One (Jev and compatible Laya servers). See the
+<a href="https://github.com/trpc-group/trpc-agent-go/tree/main/decision">decision model guide</a>
+for backend configuration and a runnable example.</p>
 <h2 id="anthropic-model">Anthropic Model</h2>
 <p>Anthropic Model is used to interface with Claude models and compatible platforms, supporting streaming output, thought modes and tool calls, and providing a rich callback mechanism, while also allowing for flexible configuration of custom HTTP headers.</p>
 <h3 id="configuration-method_1">Configuration Method</h3>
@@ -10960,7 +10983,7 @@ the <a href="https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 1, 2026 02:32:31 UTC">2026-12-01 02:32:31</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 2, 2026 06:46:24 UTC">2026-12-02 06:46:24</span>
   </span>
 
     
