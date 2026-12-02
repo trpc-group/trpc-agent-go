@@ -68,8 +68,8 @@ func (t *activeTurn) enqueue(notification acpsdk.SessionNotification) error {
 		return nil
 	default:
 		t.overflowOnce.Do(func() {
+			t.setFailure(errSessionUpdateOverflow)
 			close(t.overflow)
-			t.fail(errSessionUpdateOverflow)
 		})
 		return errSessionUpdateOverflow
 	}
@@ -79,14 +79,21 @@ func (t *activeTurn) fail(err error) {
 	if t == nil {
 		return
 	}
+	t.setFailure(err)
+	if t.cancel != nil {
+		t.cancel()
+	}
+}
+
+func (t *activeTurn) setFailure(err error) {
+	if t == nil {
+		return
+	}
 	t.failureMu.Lock()
 	if t.failure == nil && err != nil {
 		t.failure = err
 	}
 	t.failureMu.Unlock()
-	if t.cancel != nil {
-		t.cancel()
-	}
 }
 
 func (t *activeTurn) failureError() error {

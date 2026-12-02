@@ -12,11 +12,13 @@ package acpagent
 import (
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -118,6 +120,108 @@ func TestRunReturnsExplicitErrorOnSessionUpdateOverflow(t *testing.T) {
 	require.NotNil(t, overflowErr)
 }
 
+func TestRunOverflowWaitsForCancelBeforeNextPrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_wait_cancel",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-cancel-wait",
+	}
+	firstInvocation := newSessionInvocation(t, service, key)
+	firstInvocation.Message = model.NewUserMessage("first")
+	secondInvocation := &agent.Invocation{
+		Session:        firstInvocation.Session,
+		SessionService: service,
+		Message:        model.NewUserMessage("second"),
+	}
+
+	firstEvents, err := acpAgent.Run(context.Background(), firstInvocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var turn *activeTurn
+	require.Eventually(t, func() bool {
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+	require.NoError(t, err)
+	firstCollected := make(chan []*event.Event, 1)
+	secondCollected := make(chan []*event.Event, 1)
+	go func() { firstCollected <- collectEvents(firstEvents) }()
+	go func() { secondCollected <- collectEvents(secondEvents) }()
+
+	first := waitCollectedEvents(t, firstCollected)
+	second := waitCollectedEvents(t, secondCollected)
+	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
+	require.False(t, hasEventError(second, "prompt arrived before pending cancel completed"))
+	require.NotEmpty(t, second)
+}
+
+func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
+	t.Parallel()
+
+	marker := t.TempDir() + "/overflow-marker"
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_ignore_cancel_once",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_OVERFLOW_MARKER="+marker),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-retire",
+	}
+	firstInvocation := newSessionInvocation(t, service, key)
+	firstInvocation.Message = model.NewUserMessage("first")
+	secondInvocation := &agent.Invocation{
+		Session:        firstInvocation.Session,
+		SessionService: service,
+		Message:        model.NewUserMessage("second"),
+	}
+
+	firstEvents, err := acpAgent.Run(context.Background(), firstInvocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var turn *activeTurn
+	require.Eventually(t, func() bool {
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+	require.NoError(t, err)
+	firstCollected := make(chan []*event.Event, 1)
+	secondCollected := make(chan []*event.Event, 1)
+	go func() { firstCollected <- collectEvents(firstEvents) }()
+	go func() { secondCollected <- collectEvents(secondEvents) }()
+
+	first := waitCollectedEvents(t, firstCollected)
+	second := waitCollectedEvents(t, secondCollected)
+	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
+	require.False(t, hasEventError(second, "prompt arrived before pending cancel completed"))
+	require.NotEmpty(t, second)
+	require.Equal(t, uint64(2),
+		snapshotConnectionManager(acpAgent.connections).generation)
+}
+
 func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 	t.Parallel()
 
@@ -158,6 +262,37 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 	}
 	require.Equal(t, lifecycleRunning,
 		snapshotConnectionManager(acpAgent.connections).state)
+}
+
+func collectEvents(events <-chan *event.Event) []*event.Event {
+	var collected []*event.Event
+	for evt := range events {
+		collected = append(collected, evt)
+	}
+	return collected
+}
+
+func waitCollectedEvents(
+	t *testing.T,
+	collected <-chan []*event.Event,
+) []*event.Event {
+	t.Helper()
+	select {
+	case events := <-collected:
+		return events
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for events")
+		return nil
+	}
+}
+
+func hasEventError(events []*event.Event, contains string) bool {
+	for _, evt := range events {
+		if evt.Error != nil && strings.Contains(evt.Error.Message, contains) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {

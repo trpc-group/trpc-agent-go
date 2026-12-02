@@ -59,6 +59,7 @@ func TestACPHelperProcess(t *testing.T) {
 	authenticated := false
 	authCalls := 0
 	sessionCount := 0
+	promptCount := 0
 	sessions := make(map[acpsdk.SessionId]struct{})
 	model := "model-1"
 	readOnly := false
@@ -179,11 +180,43 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if len(pendingCancelID) > 0 {
+				writeHelperError(
+					request.ID,
+					acpsdk.NewInternalError("prompt arrived before pending cancel completed"),
+				)
+				continue
+			}
+			promptCount++
 			if mode == "prompt_process_exit" {
 				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("partial"))
 				os.Exit(7)
 			}
 			if mode == "prompt_cancel" {
+				pendingCancelID = append(json.RawMessage(nil), request.ID...)
+				pendingCancelSession = params.SessionId
+				continue
+			}
+			shouldDelayCancel := mode == "prompt_overflow_wait_cancel" && promptCount == 1
+			if mode == "prompt_overflow_ignore_cancel_once" && promptCount == 1 {
+				marker := os.Getenv("ACP_HELPER_OVERFLOW_MARKER")
+				if marker == "" {
+					shouldDelayCancel = true
+				} else if _, err := os.Stat(marker); os.IsNotExist(err) {
+					if writeErr := os.WriteFile(marker, []byte("overflowed"), 0o600); writeErr != nil {
+						writeHelperError(request.ID, acpsdk.NewInternalError(writeErr.Error()))
+						continue
+					}
+					shouldDelayCancel = true
+				}
+			}
+			if shouldDelayCancel {
+				for i := 0; i < defaultSessionUpdateQueueSize*2; i++ {
+					writeHelperNotification(
+						params.SessionId,
+						acpsdk.UpdateAgentMessageText("x"),
+					)
+				}
 				pendingCancelID = append(json.RawMessage(nil), request.ID...)
 				pendingCancelSession = params.SessionId
 				continue
@@ -212,7 +245,13 @@ func TestACPHelperProcess(t *testing.T) {
 		case acpsdk.AgentMethodSessionCancel:
 			var params acpsdk.CancelNotification
 			_ = json.Unmarshal(request.Params, &params)
+			if mode == "prompt_overflow_ignore_cancel_once" {
+				continue
+			}
 			if len(pendingCancelID) > 0 && params.SessionId == pendingCancelSession {
+				if mode == "prompt_overflow_wait_cancel" {
+					time.Sleep(100 * time.Millisecond)
+				}
 				writeHelperResult(pendingCancelID, acpsdk.PromptResponse{
 					StopReason: acpsdk.StopReasonCancelled,
 				})

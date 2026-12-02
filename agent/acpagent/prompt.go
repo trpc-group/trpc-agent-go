@@ -22,7 +22,15 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-const defaultTerminalEventTimeout = 500 * time.Millisecond
+const (
+	defaultTerminalEventTimeout = 500 * time.Millisecond
+	defaultPromptCancelTimeout  = time.Second
+)
+
+type promptResult struct {
+	response acpsdk.PromptResponse
+	err      error
+}
 
 func promptContentFromMessage(message model.Message) ([]acpsdk.ContentBlock, error) {
 	blocks := make([]acpsdk.ContentBlock, 0, 1+len(message.ContentParts))
@@ -87,13 +95,20 @@ func (a *ACPAgent) runPrompt(
 		"acpagent: prompt started",
 		append(fields, "content_blocks", len(content))...,
 	)
-	if err := session.acquirePrompt(ctx); err != nil {
+	session, err := a.acquirePromptSession(ctx, invocation, session)
+	if err != nil {
 		a.emitTerminalError(ctx, invocation, session, out, err)
 		return
 	}
 	defer session.releasePrompt()
+	fields = acpSessionLogFields(session)
+	if invocation != nil {
+		fields = append(fields, "invocation_id", invocation.InvocationID)
+	}
 
 	turnCtx, cancel := context.WithCancel(ctx)
+	promptCtx, promptCancel := context.WithCancel(ctx)
+	defer promptCancel()
 	turn := newActiveTurn(turnCtx, invocation, cancel)
 	turns := session.process.activeTurns
 	turns.set(session.id, turn)
@@ -114,20 +129,14 @@ func (a *ACPAgent) runPrompt(
 		a.emitTerminalError(ctx, invocation, session, out, err)
 		return
 	}
-	promptResult := make(chan struct {
-		response acpsdk.PromptResponse
-		err      error
-	}, 1)
+	promptResults := make(chan promptResult, 1)
 	go func() {
-		response, err := session.process.connection.Prompt(turnCtx, acpsdk.PromptRequest{
+		response, err := session.process.connection.Prompt(promptCtx, acpsdk.PromptRequest{
 			SessionId: session.id,
 			Prompt:    content,
 			Meta:      meta,
 		})
-		promptResult <- struct {
-			response acpsdk.PromptResponse
-			err      error
-		}{response: response, err: err}
+		promptResults <- promptResult{response: response, err: err}
 	}()
 
 	translator := newSessionUpdateTranslator(
@@ -137,6 +146,12 @@ func (a *ACPAgent) runPrompt(
 	for {
 		select {
 		case <-turn.overflowed():
+			a.cancelOverflowedPrompt(
+				ctx,
+				session,
+				promptCancel,
+				promptResults,
+			)
 			a.emitTerminalError(ctx, invocation, session, out, errSessionUpdateOverflow)
 			return
 		case notification := <-turn.updates:
@@ -150,7 +165,7 @@ func (a *ACPAgent) runPrompt(
 					return
 				}
 			}
-		case result := <-promptResult:
+		case result := <-promptResults:
 			for {
 				select {
 				case notification := <-turn.updates:
@@ -166,6 +181,12 @@ func (a *ACPAgent) runPrompt(
 					}
 				default:
 					if turn.hasOverflowed() {
+						a.cancelOverflowedPrompt(
+							ctx,
+							session,
+							promptCancel,
+							promptResults,
+						)
 						a.emitTerminalError(
 							ctx,
 							invocation,
@@ -222,6 +243,63 @@ func (a *ACPAgent) runPrompt(
 				}
 			}
 		}
+	}
+}
+
+func (a *ACPAgent) acquirePromptSession(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	session *acpSession,
+) (*acpSession, error) {
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := session.acquirePrompt(ctx)
+		if err == nil {
+			return session, nil
+		}
+		if !errors.Is(err, errSessionRetired) {
+			return nil, err
+		}
+		next, acquireErr := a.acquireSession(ctx, invocation)
+		if acquireErr != nil {
+			return nil, errors.Join(errSessionRetired, acquireErr)
+		}
+		session = next
+	}
+	return nil, errSessionRetired
+}
+
+func (a *ACPAgent) cancelOverflowedPrompt(
+	ctx context.Context,
+	session *acpSession,
+	promptCancel context.CancelFunc,
+	promptResults <-chan promptResult,
+) {
+	select {
+	case <-promptResults:
+		return
+	default:
+	}
+
+	cancelCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		defaultPromptCancelTimeout,
+	)
+	defer cancel()
+	if err := session.process.connection.Cancel(
+		cancelCtx,
+		acpsdk.CancelNotification{SessionId: session.id},
+	); err != nil {
+		promptCancel()
+		a.retireSessionProcess(session.process, err)
+		return
+	}
+	select {
+	case <-promptResults:
+		return
+	case <-cancelCtx.Done():
+		promptCancel()
+		a.retireSessionProcess(session.process, cancelCtx.Err())
 	}
 }
 
