@@ -454,6 +454,65 @@ func TestAuthenticateStopsWhenProcessContextEnds(t *testing.T) {
 	require.ErrorIs(t, <-result, context.Canceled)
 }
 
+func TestAuthenticateLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
+	t.Parallel()
+
+	selectorEntered := make(chan struct{})
+	releaseSelector := make(chan struct{})
+	var (
+		selectorOnce  sync.Once
+		selectorCalls atomic.Int32
+	)
+	agent := newHelperAgentWithOptions(
+		t,
+		"wait",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(func(
+			_ context.Context,
+			_ AuthChallenge,
+		) (AuthSelection, error) {
+			selectorCalls.Add(1)
+			selectorOnce.Do(func() {
+				close(selectorEntered)
+			})
+			<-releaseSelector
+			return AuthSelection{
+				MethodID: "agent-login",
+				Meta:     map[string]any{"tenant": "acme"},
+			}, nil
+		}),
+	)
+	process, err := agent.connections.connect(context.Background())
+	require.NoError(t, err)
+	challenge := AuthChallenge{
+		Operation: string(sessionAcquisitionNew),
+		Methods:   advertisedAuthMethods(helperInitializeResponse().AuthMethods),
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderResult := make(chan error, 1)
+	go func() {
+		leaderResult <- agent.connections.authenticate(leaderCtx, process, challenge)
+	}()
+	<-selectorEntered
+
+	waiterResult := make(chan error, 1)
+	go func() {
+		waiterResult <- agent.connections.authenticate(
+			context.Background(),
+			process,
+			challenge,
+		)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancelLeader()
+	close(releaseSelector)
+
+	require.ErrorIs(t, <-leaderResult, context.Canceled)
+	require.NoError(t, <-waiterResult)
+	require.Equal(t, int32(1), selectorCalls.Load())
+}
+
 func agentLoginSelector() AuthMethodSelectorFunc {
 	return AuthMethodSelectorFunc(func(
 		context.Context,

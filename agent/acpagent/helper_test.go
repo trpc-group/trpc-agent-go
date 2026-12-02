@@ -56,7 +56,7 @@ func TestACPHelperProcess(t *testing.T) {
 
 	decoder := json.NewDecoder(os.Stdin)
 	initialized := false
-	authenticated := false
+	authenticated := os.Getenv("ACP_HELPER_SKIP_AUTH") == "1"
 	authCalls := 0
 	sessionCount := 0
 	promptCount := 0

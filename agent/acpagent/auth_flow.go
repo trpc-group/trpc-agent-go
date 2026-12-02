@@ -158,17 +158,20 @@ func (m *connectionManager) authenticateWithMeta(
 	challenge AuthChallenge,
 	call metaCall,
 ) error {
-	authCtx, cancel := mergeContexts(ctx, process.ctx)
-	defer cancel()
-	if err := authCtx.Err(); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	result := process.authGroup.DoChan(authSingleflightKey, func() (any, error) {
+		authCtx, cancel := mergeContexts(context.WithoutCancel(ctx), process.ctx)
+		defer cancel()
 		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, challenge, call)
 	})
 	select {
-	case <-authCtx.Done():
-		return authCtx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case result := <-result:
 		return result.Err
 	}

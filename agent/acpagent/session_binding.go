@@ -130,7 +130,9 @@ func (a *ACPAgent) acquireSession(
 	debugContext(ctx, "acpagent: acquiring ACP session", fields...)
 	flightKey := sessionFlightKey(key)
 	result := a.sessions.acquire.DoChan(flightKey, func() (any, error) {
-		return a.acquireSessionOnce(ctx, invocation, process, key)
+		sharedCtx, cancelShared := mergeContexts(context.WithoutCancel(ctx), process.ctx)
+		defer cancelShared()
+		return a.acquireSessionOnce(sharedCtx, invocation, process, key)
 	})
 	select {
 	case <-ctx.Done():
