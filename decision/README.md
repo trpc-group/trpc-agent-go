@@ -14,6 +14,11 @@ levels. Callers choose the evidence, thresholds, and subsequent action.
   Set `systemone.Config.Timeout` to override the default 30-second HTTP request
   timeout. An earlier context deadline or a shorter `HTTPClient.Timeout` still
   applies.
+- `decision/gemini` calls the [Gemini Decisions REST API](https://aistudio.google.com/docs/decisions-api).
+  Use `gemini.New("gemini-decision-1", apiKey, nil)` and pass the same
+  `decision.Request` to the returned client. Gemini accepts JSON evidence as
+  serialized text. It reports confidence for all three question kinds. A
+  blocked batch or an incomplete response fails the call.
 - `model/openai/sdkv3/decisions` uses the official [OpenAI Decisions API][api]
   through the existing SDK v3 module (Go 1.25+). Set `OPENAI_API_KEY` and
   optionally `OPENAI_BASE_URL`, or pass OpenAI SDK options to `decisions.New`.
