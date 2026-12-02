@@ -22,7 +22,6 @@ import (
 type activeTurn struct {
 	ctx          context.Context
 	invocation   *agent.Invocation
-	process      *processConnection
 	cancel       context.CancelFunc
 	updates      chan acpsdk.SessionNotification
 	overflow     chan struct{}
@@ -49,13 +48,11 @@ func newActiveTurnRegistry() *activeTurnRegistry {
 func newActiveTurn(
 	ctx context.Context,
 	invocation *agent.Invocation,
-	process *processConnection,
 	cancel context.CancelFunc,
 ) *activeTurn {
 	return &activeTurn{
 		ctx:        ctx,
 		invocation: invocation,
-		process:    process,
 		cancel:     cancel,
 		updates:    make(chan acpsdk.SessionNotification, defaultSessionUpdateQueueSize),
 		overflow:   make(chan struct{}),
@@ -148,17 +145,6 @@ func (r *activeTurnRegistry) get(sessionID acpsdk.SessionId) (*activeTurn, bool)
 	turn, ok := r.turns[sessionID]
 	r.mu.RUnlock()
 	return turn, ok
-}
-
-func (r *activeTurnRegistry) getForProcess(
-	sessionID acpsdk.SessionId,
-	process *processConnection,
-) (*activeTurn, bool) {
-	turn, ok := r.get(sessionID)
-	if !ok || turn == nil || turn.process != process {
-		return nil, false
-	}
-	return turn, true
 }
 
 func (r *activeTurnRegistry) failAll(err error) {

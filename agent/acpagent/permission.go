@@ -39,8 +39,8 @@ func (c *protocolClient) checkPermission(
 	call.acpSessionID = string(request.SessionId)
 	var turn *activeTurn
 	ok := false
-	if c.activeTurns != nil {
-		turn, ok = c.activeTurns.getForProcess(request.SessionId, c.process)
+	if turns := c.processActiveTurns(); turns != nil {
+		turn, ok = turns.get(request.SessionId)
 	}
 	if ok && turn != nil && turn.invocation != nil {
 		call.invocationID = turn.invocation.InvocationID

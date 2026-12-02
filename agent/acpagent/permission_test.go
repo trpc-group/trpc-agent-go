@@ -25,7 +25,7 @@ import (
 func TestPermissionCancelledWithoutActiveTurn(t *testing.T) {
 	t.Parallel()
 
-	client := &protocolClient{activeTurns: newActiveTurnRegistry()}
+	client := testProtocolClientWithTurns(newActiveTurnRegistry())
 	response, err := client.RequestPermission(
 		context.Background(),
 		permissionTestRequest("missing"),
@@ -47,12 +47,12 @@ func TestPermissionRejectsTurnFromReplacedProcess(t *testing.T) {
 		policyCalled = true
 		return tool.AllowPermission(), nil
 	}))
-	turn.process = newProcess
 	turns := newActiveTurnRegistry()
 	turns.set("session-1", turn)
+	oldProcess.activeTurns = newActiveTurnRegistry()
+	newProcess.activeTurns = turns
 	client := &protocolClient{
-		process:     oldProcess,
-		activeTurns: turns,
+		process: oldProcess,
 	}
 
 	response, err := client.RequestPermission(
@@ -72,7 +72,7 @@ func TestPermissionRejectsWithoutPolicy(t *testing.T) {
 		ctx:        context.Background(),
 		invocation: &agent.Invocation{},
 	})
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 
 	response, err := client.RequestPermission(
 		context.Background(),
@@ -96,7 +96,7 @@ func TestPermissionProjectsACPRequestAndAllowsOnce(t *testing.T) {
 			return tool.AllowPermission(), nil
 		},
 		)))
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 
 	response, err := client.RequestPermission(
 		context.Background(),
@@ -197,7 +197,7 @@ func TestPermissionPolicyDecisionsFailClosed(t *testing.T) {
 			t.Parallel()
 			turns := newActiveTurnRegistry()
 			turns.set("session-1", activeTurnWithPolicy(test.policy))
-			client := &protocolClient{activeTurns: turns}
+			client := testProtocolClientWithTurns(turns)
 			request := permissionTestRequest("session-1")
 			if test.options != nil {
 				request.Options = test.options
@@ -229,7 +229,7 @@ func TestPermissionRoutesBySession(t *testing.T) {
 	) (tool.PermissionDecision, error) {
 		return tool.DenyPermission("denied"), nil
 	})))
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 
 	allowed, err := client.RequestPermission(
 		context.Background(),
@@ -261,7 +261,7 @@ func TestPermissionCancellationReturnsCancelled(t *testing.T) {
 		close(requestCanceled)
 		return tool.AllowPermission(), nil
 	})))
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 	ctx, cancel := context.WithCancel(context.Background())
 	response := make(chan acpsdk.RequestPermissionResponse, 1)
 	go func() {
@@ -286,7 +286,7 @@ func TestPermissionInvalidRawInputFailsClosed(t *testing.T) {
 		policyCalled = true
 		return tool.AllowPermission(), nil
 	})))
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 	request := permissionTestRequest("session-1")
 	request.ToolCall.RawInput = make(chan int)
 
@@ -314,6 +314,12 @@ func activeTurnWithPolicy(policy tool.PermissionPolicy) *activeTurn {
 				ToolPermissionPolicy: policy,
 			},
 		},
+	}
+}
+
+func testProtocolClientWithTurns(turns *activeTurnRegistry) *protocolClient {
+	return &protocolClient{
+		process: &processConnection{activeTurns: turns},
 	}
 }
 
@@ -390,7 +396,7 @@ func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 	defer cancel()
 	turn.ctx = ctx
 	turns.set("session-1", turn)
-	client := &protocolClient{activeTurns: turns}
+	client := testProtocolClientWithTurns(turns)
 
 	response, err := client.RequestPermission(
 		context.Background(),

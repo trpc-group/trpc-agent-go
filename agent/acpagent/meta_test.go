@@ -330,7 +330,7 @@ func TestPermissionMetaProviderAndObserver(t *testing.T) {
 		return tool.AllowPermission(), nil
 	})))
 	client := &protocolClient{
-		activeTurns: turns,
+		process: &processConnection{activeTurns: turns},
 		metaProvider: MetaProviderFunc(func(
 			_ context.Context,
 			request MetaRequest,
@@ -367,11 +367,10 @@ func TestMetaObserverReceivesSessionUpdateMeta(t *testing.T) {
 		context.Background(),
 		&agent.Invocation{InvocationID: "invocation-1"},
 		nil,
-		nil,
 	)
 	turns.set("session-1", turn)
 	client := &protocolClient{
-		activeTurns: turns,
+		process: &processConnection{activeTurns: turns},
 		metaObserver: MetaObserverFunc(func(_ context.Context, meta InboundMeta) {
 			observed = meta
 		}),

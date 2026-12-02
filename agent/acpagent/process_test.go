@@ -31,6 +31,7 @@ func TestAgentProcessLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, process)
 	require.NotNil(t, process.connection)
+	require.NotNil(t, process.activeTurns)
 	require.True(t, process.agentDescriptor.agentCapabilities.LoadSession)
 	require.Len(t, process.agentDescriptor.authMethods, 2)
 	require.Equal(t, acpsdk.AuthMethodId("agent-login"), process.agentDescriptor.authMethods[0].Agent.Id)
@@ -144,6 +145,7 @@ func TestAgentProcessRestartIncrementsGeneration(t *testing.T) {
 	second, err := acpAgent.connections.connect(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), second.generation)
+	require.NotSame(t, first.activeTurns, second.activeTurns)
 	require.Equal(t, uint64(2), snapshotConnectionManager(acpAgent.connections).generation)
 	<-second.done
 	require.NoError(t, acpAgent.Close())
