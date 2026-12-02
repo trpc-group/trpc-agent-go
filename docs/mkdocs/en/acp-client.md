@@ -94,6 +94,11 @@ recycling. Active acquisition and prompt turns are not interrupted by idle
 recycling. `ACPAgent.Close` stops the shared process and is safe to call
 repeatedly or concurrently.
 
+Process initialization is bounded by `WithInitializeTimeout`, which defaults to
+one minute. `ACPAgent.Close` cancels an in-progress initialization instead of
+waiting for that timeout; startup cleanup is bounded by the internal close
+timeout.
+
 One ACP process can serve multiple framework Sessions. Prompts on the same ACP
 Session are serialized.
 
@@ -273,6 +278,7 @@ from an internal goroutine while the process is running.
 | `WithEnv` | Appends environment entries in `KEY=VALUE` form. |
 | `WithWorkDir` | Sets the required absolute working directory. |
 | `WithIdleTimeout` | Recycles the process after the idle duration; zero disables recycling. |
+| `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |
 | `WithTerminalAuthHandler` | Handles terminal or application-owned authentication flows. |

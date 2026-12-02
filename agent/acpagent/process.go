@@ -56,22 +56,29 @@ type processConnection struct {
 	activeTurns     *activeTurnRegistry
 }
 
+type startupAttempt struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 type connectionManager struct {
-	config       processConfig
-	stderr       io.Writer
-	closeTimeout time.Duration
-	sessions     *acpSessionStore
-	authSelector AuthMethodSelector
-	terminalAuth bool
-	metaProvider MetaProvider
-	metaObserver MetaObserver
-	extension    ExtensionMethodHandler
-	idleTimeout  time.Duration
+	config            processConfig
+	stderr            io.Writer
+	closeTimeout      time.Duration
+	initializeTimeout time.Duration
+	sessions          *acpSessionStore
+	authSelector      AuthMethodSelector
+	terminalAuth      bool
+	metaProvider      MetaProvider
+	metaObserver      MetaObserver
+	extension         ExtensionMethodHandler
+	idleTimeout       time.Duration
 
 	mu         sync.Mutex
 	startMu    sync.Mutex
 	state      lifecycleState
 	current    *processConnection
+	startup    *startupAttempt
 	generation uint64
 	closed     bool
 	closeOnce  sync.Once
@@ -95,16 +102,17 @@ func newConnectionManager(
 	extension ExtensionMethodHandler,
 ) *connectionManager {
 	return &connectionManager{
-		config:       config,
-		stderr:       stderr,
-		closeTimeout: defaultCloseTimeout,
-		sessions:     sessions,
-		authSelector: authSelector,
-		terminalAuth: terminalAuth,
-		metaProvider: metaProvider,
-		metaObserver: metaObserver,
-		extension:    extension,
-		idleTimeout:  config.IdleTimeout,
+		config:            config,
+		stderr:            stderr,
+		closeTimeout:      defaultCloseTimeout,
+		initializeTimeout: config.InitializeTimeout,
+		sessions:          sessions,
+		authSelector:      authSelector,
+		terminalAuth:      terminalAuth,
+		metaProvider:      metaProvider,
+		metaObserver:      metaObserver,
+		extension:         extension,
+		idleTimeout:       config.IdleTimeout,
 	}
 }
 
@@ -116,6 +124,9 @@ func (m *connectionManager) connectWithMeta(
 	ctx context.Context,
 	call metaCall,
 ) (*processConnection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
@@ -135,6 +146,12 @@ func (m *connectionManager) connectWithMeta(
 		return current, nil
 	}
 	m.state = lifecycleStarting
+	startupCtx, startupCancel := context.WithTimeout(ctx, m.initializeTimeout)
+	startup := &startupAttempt{
+		cancel: startupCancel,
+		done:   make(chan struct{}),
+	}
+	m.startup = startup
 	m.mu.Unlock()
 	debugContext(
 		ctx,
@@ -142,18 +159,40 @@ func (m *connectionManager) connectWithMeta(
 		"agent", m.config.Name,
 	)
 
+	defer func() {
+		startupCancel()
+		m.mu.Lock()
+		if m.startup == startup {
+			m.startup = nil
+		}
+		m.mu.Unlock()
+		close(startup.done)
+	}()
+
 	process, err := m.startProcess()
 	if err != nil {
 		m.mu.Lock()
-		m.state = lifecycleStopped
+		closed := m.closed
+		if !closed {
+			m.state = lifecycleStopped
+		}
 		m.mu.Unlock()
+		if closed {
+			return nil, errAgentClosed
+		}
 		return nil, err
 	}
-	if err := m.initialize(ctx, process, call); err != nil {
+	if err := m.initialize(startupCtx, process, call); err != nil {
 		m.stopStartedProcess(process)
 		m.mu.Lock()
-		m.state = lifecycleStopped
+		closed := m.closed
+		if !closed {
+			m.state = lifecycleStopped
+		}
 		m.mu.Unlock()
+		if closed {
+			return nil, errAgentClosed
+		}
 		return nil, process.withStderr(err)
 	}
 
@@ -167,7 +206,9 @@ func (m *connectionManager) connectWithMeta(
 	m.generation++
 	process.generation = m.generation
 	m.current = process
+	m.startup = nil
 	m.state = lifecycleRunning
+	go m.wait(process)
 	m.mu.Unlock()
 	infoContext(
 		ctx,
@@ -175,7 +216,6 @@ func (m *connectionManager) connectWithMeta(
 		append(processLogFields(process), "agent", m.config.Name)...,
 	)
 
-	go m.wait(process)
 	return process, nil
 }
 
@@ -302,37 +342,47 @@ func (m *connectionManager) close() error {
 	m.closeOnce.Do(func() {
 		debugContext(context.Background(), "acpagent: closing connection", "agent", m.config.Name)
 		m.stopIdleTimer()
-		m.startMu.Lock()
 		m.mu.Lock()
 		m.closed = true
 		process := m.current
-		if process != nil {
+		startup := m.startup
+		if process != nil || startup != nil {
 			m.state = lifecycleClosing
 		}
 		m.mu.Unlock()
-		m.startMu.Unlock()
 
-		if process == nil {
+		var closeErr error
+		if startup != nil {
+			startup.cancel()
+			closeErr = errors.Join(closeErr, m.waitStartup(startup))
+		}
+		if process != nil {
+			closeErr = errors.Join(closeErr, m.closeProcess(process))
 			m.mu.Lock()
-			m.state = lifecycleStopped
+			if m.current == process {
+				m.current = nil
+			}
 			m.mu.Unlock()
-			debugContext(context.Background(), "acpagent: closed without a running process", "agent", m.config.Name)
-			return
 		}
-		m.closeErr = m.closeProcess(process)
+
 		m.mu.Lock()
-		if m.current == process {
-			m.current = nil
-		}
 		m.state = lifecycleStopped
 		m.mu.Unlock()
-		if m.closeErr != nil {
+
+		switch {
+		case process == nil && startup == nil:
+			debugContext(context.Background(), "acpagent: closed without a running process", "agent", m.config.Name)
+		case process == nil:
+			debugContext(context.Background(), "acpagent: closed during startup", "agent", m.config.Name)
+		}
+		m.closeErr = closeErr
+		if closeErr != nil {
 			warnContext(
 				context.Background(),
-				"acpagent: close process failed",
-				append(processLogFields(process), "agent", m.config.Name, "error", m.closeErr)...,
+				"acpagent: close connection failed",
+				append(processLogFields(process), "agent", m.config.Name, "error", closeErr)...,
 			)
-		} else {
+		} else if process != nil {
 			debugContext(
 				context.Background(),
 				"acpagent: closed process",
@@ -341,6 +391,20 @@ func (m *connectionManager) close() error {
 		}
 	})
 	return m.closeErr
+}
+
+func (m *connectionManager) waitStartup(startup *startupAttempt) error {
+	if startup == nil {
+		return nil
+	}
+	timer := time.NewTimer(m.closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-startup.done:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("acpagent: close startup: %w", context.DeadlineExceeded)
+	}
 }
 
 func (m *connectionManager) beginActivity() func() {

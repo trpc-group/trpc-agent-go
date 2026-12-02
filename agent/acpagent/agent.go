@@ -43,13 +43,14 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		}
 	}
 	config := processConfig{
-		Name:        name,
-		Description: options.description,
-		Command:     options.command,
-		Args:        options.args,
-		Env:         options.env,
-		WorkDir:     options.workDir,
-		IdleTimeout: options.idleTimeout,
+		Name:              name,
+		Description:       options.description,
+		Command:           options.command,
+		Args:              options.args,
+		Env:               options.env,
+		WorkDir:           options.workDir,
+		IdleTimeout:       options.idleTimeout,
+		InitializeTimeout: options.initializeTimeout,
 	}
 	if err := config.validate(); err != nil {
 		return nil, err
@@ -67,6 +68,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"arg_count", len(config.Args),
 		"env_count", len(config.Env),
 		"idle_timeout", config.IdleTimeout,
+		"initialize_timeout", config.InitializeTimeout,
 		"terminal_auth", options.terminalAuthHandler != nil,
 		"auth_selector", options.authMethodSelector != nil,
 		"launch_fingerprint", launchFingerprint,
