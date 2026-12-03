@@ -182,7 +182,9 @@ func TestACPHelperProcess(t *testing.T) {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))
 				continue
 			}
-			if mode == "close_error" || mode == "prompt_cancel_hold_close_error" {
+			if mode == "close_error" ||
+				mode == "prompt_cancel_hold_close_error" ||
+				mode == "prompt_overflow_ignore_cancel_close_error" {
 				writeHelperError(request.ID, acpsdk.NewInternalError("session close called"))
 				continue
 			}
@@ -246,7 +248,9 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			shouldDelayCancel := mode == "prompt_overflow_wait_cancel" && promptCount == 1
-			if mode == "prompt_overflow_ignore_cancel_once" && promptCount == 1 {
+			if (mode == "prompt_overflow_ignore_cancel_once" ||
+				mode == "prompt_overflow_ignore_cancel_close_error") &&
+				promptCount == 1 {
 				marker := os.Getenv("ACP_HELPER_OVERFLOW_MARKER")
 				if marker == "" {
 					shouldDelayCancel = true
@@ -294,6 +298,7 @@ func TestACPHelperProcess(t *testing.T) {
 			var params acpsdk.CancelNotification
 			_ = json.Unmarshal(request.Params, &params)
 			if mode == "prompt_overflow_ignore_cancel_once" ||
+				mode == "prompt_overflow_ignore_cancel_close_error" ||
 				mode == "prompt_cancel_hold" ||
 				mode == "prompt_cancel_hold_close_error" {
 				continue
