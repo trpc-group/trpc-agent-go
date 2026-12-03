@@ -274,6 +274,144 @@ func TestPermissionCancellationReturnsCancelled(t *testing.T) {
 	requirePermissionCancelled(t, <-response)
 }
 
+func TestPermissionCancelledMetadataFailureReturnsCancelled(t *testing.T) {
+	t.Parallel()
+
+	turnCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		context.Context,
+		*tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		return tool.AllowPermission(), nil
+	}))
+	turn.ctx = turnCtx
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+
+	providerCalled := false
+	client := &protocolClient{
+		process: &processConnection{activeTurns: turns},
+		metaProvider: MetaProviderFunc(func(
+			context.Context,
+			MetaRequest,
+		) (map[string]any, error) {
+			providerCalled = true
+			return nil, errors.New("metadata failed")
+		}),
+	}
+
+	response, err := client.RequestPermission(
+		context.Background(),
+		permissionTestRequest("session-1"),
+	)
+	require.NoError(t, err)
+	require.True(t, providerCalled)
+	requirePermissionCancelled(t, response)
+	require.Nil(t, response.Meta)
+}
+
+func TestPermissionCancellationDuringMetadataReturnsCancelled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		meta     map[string]any
+		metaErr  error
+		wantMeta map[string]any
+	}{
+		{
+			name:     "metadata succeeds",
+			meta:     map[string]any{"trace_id": "cancel-during-meta"},
+			wantMeta: map[string]any{"trace_id": "cancel-during-meta"},
+		},
+		{
+			name:    "metadata fails",
+			metaErr: errors.New("metadata failed"),
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			turnCtx, cancelTurn := context.WithCancel(context.Background())
+			turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+				context.Context,
+				*tool.PermissionRequest,
+			) (tool.PermissionDecision, error) {
+				return tool.AllowPermission(), nil
+			}))
+			turn.ctx = turnCtx
+			turns := newActiveTurnRegistry()
+			turns.set("session-1", turn)
+
+			metadataStarted := make(chan struct{})
+			releaseMetadata := make(chan struct{})
+			client := &protocolClient{
+				process: &processConnection{activeTurns: turns},
+				metaProvider: MetaProviderFunc(func(
+					context.Context,
+					MetaRequest,
+				) (map[string]any, error) {
+					close(metadataStarted)
+					<-releaseMetadata
+					return test.meta, test.metaErr
+				}),
+			}
+
+			type permissionResult struct {
+				response acpsdk.RequestPermissionResponse
+				err      error
+			}
+			resultCh := make(chan permissionResult, 1)
+			go func() {
+				response, err := client.RequestPermission(
+					context.Background(),
+					permissionTestRequest("session-1"),
+				)
+				resultCh <- permissionResult{response: response, err: err}
+			}()
+
+			<-metadataStarted
+			cancelTurn()
+			close(releaseMetadata)
+
+			got := <-resultCh
+			require.NoError(t, got.err)
+			requirePermissionCancelled(t, got.response)
+			require.Equal(t, test.wantMeta, got.response.Meta)
+		})
+	}
+}
+
+func TestPermissionActiveMetadataFailureReturnsError(t *testing.T) {
+	t.Parallel()
+
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		context.Context,
+		*tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		return tool.AllowPermission(), nil
+	})))
+	client := &protocolClient{
+		process: &processConnection{activeTurns: turns},
+		metaProvider: MetaProviderFunc(func(
+			context.Context,
+			MetaRequest,
+		) (map[string]any, error) {
+			return nil, errors.New("metadata failed")
+		}),
+	}
+
+	_, err := client.RequestPermission(
+		context.Background(),
+		permissionTestRequest("session-1"),
+	)
+	require.ErrorContains(t, err, "metadata failed")
+}
+
 func TestPermissionInvalidRawInputFailsClosed(t *testing.T) {
 	t.Parallel()
 
