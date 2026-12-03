@@ -14,15 +14,23 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Request-only unknown outputs currently apply to Responses function calls.
+// Request-only unknown outputs apply to Responses function calls and
+// Chat Completions models opting in via modelrequest.SupportsInterruptedToolResults.
 // A matching protocol and model name alone do not define how another adapter
 // represents a missing result.
-const responsesHistoryProtocol = "openai.responses"
+const (
+	responsesHistoryProtocol = "openai.responses"
+
+	interruptedToolMissingResult = "No result is available for this tool call. " +
+		"The previous run may have been interrupted before the result was recorded. " +
+		"The tool may already have run, and its outcome is unknown."
+)
 
 type projectNativeCalls func(*model.ProviderData) (model.Message, error)
 
@@ -302,14 +310,137 @@ func (history projectedHistory) withInterruptedToolResults(
 }
 
 func missingResponsesToolResults(calls []model.ToolCall, callIndex int, results map[string]int) []model.Message {
-	const missingResult = "No result is available for this tool call. " +
-		"The previous run may have been interrupted before the result was recorded. " +
-		"The tool may already have run, and its outcome is unknown."
 	var missing []model.Message
 	for _, call := range calls {
 		if index, ok := results[call.ID]; !ok || index <= callIndex {
-			missing = append(missing, model.NewToolMessage(call.ID, call.Function.Name, missingResult))
+			missing = append(missing, model.NewToolMessage(call.ID, call.Function.Name, interruptedToolMissingResult))
 		}
 	}
 	return missing
+}
+
+// bindSupersededChatToolRounds returns the event IDs of the last non-native
+// assistant tool-call reply in each superseded root invocation when the
+// configured model opts into Chat Completions request-only interrupted tool
+// results.
+//
+// Mirroring bindNativeToolRounds for Responses:
+//   - Only a newer Runner user turn supersedes an earlier invocation.
+//   - Explicit empty-message resume leaves the latest pending round untouched.
+//   - Session.Events is never modified; missing tool results are synthesized
+//     only in the ephemeral model.Request.Messages view.
+func (p *ContentRequestProcessor) bindSupersededChatToolRounds(
+	inv *agent.Invocation,
+	filter string,
+	events []event.Event,
+) map[string]struct{} {
+	if inv == nil || !modelrequest.SupportsInterruptedToolResults(inv.Model) {
+		return nil
+	}
+	root := inv
+	for root.GetParentInvocation() != nil {
+		root = root.GetParentInvocation()
+	}
+	latestUserIndex, latestUserInvocation, userInvocations := p.visibleUserTurns(inv, filter, events)
+	if latestUserInvocation == "" {
+		return nil
+	}
+	var rounds map[string]struct{}
+	seenAssistantReply := make(map[string]bool)
+	for i := len(events) - 1; i >= 0; i-- {
+		evt := &events[i]
+		if !p.canMatchToolRound(*evt, inv, filter) {
+			continue
+		}
+		if evt.ID == "" || evt.InvocationID == "" || evt.ParentInvocationID != "" ||
+			evt.InvocationID == root.InvocationID ||
+			evt.InvocationID == latestUserInvocation ||
+			seenAssistantReply[evt.InvocationID] {
+			continue
+		}
+		if i > latestUserIndex && !userInvocations[evt.InvocationID] {
+			continue
+		}
+		msg := chatAssistantMessage(evt)
+		if msg == nil {
+			continue
+		}
+		seenAssistantReply[evt.InvocationID] = true
+		if len(msg.ToolCalls) == 0 {
+			continue
+		}
+		if rounds == nil {
+			rounds = make(map[string]struct{})
+		}
+		rounds[evt.ID] = struct{}{}
+	}
+	return rounds
+}
+
+func chatAssistantMessage(evt *event.Event) *model.Message {
+	if evt == nil || evt.Response == nil || len(evt.Choices) == 0 {
+		return nil
+	}
+	msg := &evt.Choices[0].Message
+	if msg.Role != model.RoleAssistant || msg.ProviderData != nil {
+		return nil
+	}
+	return msg
+}
+
+// withChatInterruptedToolResults injects request-only role=tool messages for
+// superseded non-native assistant tool rounds whose calls still lack a real
+// persisted tool result, after windowing and compaction.
+func (history projectedHistory) withChatInterruptedToolResults(
+	rounds map[string]struct{},
+) projectedHistory {
+	if len(rounds) == 0 || len(history.items) != len(history.messages) {
+		return history
+	}
+	var out projectedHistory
+	start := 0
+	for i, item := range history.items {
+		if _, ok := rounds[item.EffectiveEvent.ID]; !ok {
+			continue
+		}
+		msg := history.messages[i]
+		if msg.Role != model.RoleAssistant || msg.ProviderData != nil || len(msg.ToolCalls) == 0 {
+			continue
+		}
+		next := i + 1
+		answered := make(map[string]struct{})
+		for next < len(history.messages) && history.messages[next].Role == model.RoleTool {
+			if id := history.messages[next].ToolID; id != "" {
+				answered[id] = struct{}{}
+			}
+			next++
+		}
+		var missing []model.Message
+		for _, call := range msg.ToolCalls {
+			if call.ID == "" {
+				continue
+			}
+			if _, ok := answered[call.ID]; ok {
+				continue
+			}
+			missing = append(
+				missing,
+				model.NewToolMessage(call.ID, call.Function.Name, interruptedToolMissingResult),
+			)
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		out.messages = append(out.messages, history.messages[start:next]...)
+		out.items = append(out.items, history.items[start:next]...)
+		// No stored event or summary cutoff corresponds to these request-only outputs.
+		appendProjectedHistory(&out, event.Event{}, summaryview.Boundary{}, missing, false)
+		start = next
+	}
+	if start == 0 {
+		return history
+	}
+	out.messages = append(out.messages, history.messages[start:]...)
+	out.items = append(out.items, history.items[start:]...)
+	return out
 }

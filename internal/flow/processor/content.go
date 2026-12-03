@@ -1519,6 +1519,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
 	rounds := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
+	chatInterruptedRounds := p.bindSupersededChatToolRounds(inv, filter, sessionEvents)
 	eventCutoff := newEventHistoryCutoff(sessionEvents, cutoff)
 	toolCallIDsToRestoreByEvent := p.toolCallIDsToRestoreByEvent(
 		sessionEvents,
@@ -1590,7 +1591,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
 	resultEvents := p.applyToolTranscriptMode(events, inv)
 	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	resultEvents = p.rearrangeAsyncFuncRespHistWithInterrupted(resultEvents, chatInterruptedRounds)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
@@ -1639,6 +1640,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		history.messages = history.messages[startIdx:]
 	}
 	history = history.withInterruptedToolResults(rounds)
+	history = history.withChatInterruptedToolResults(chatInterruptedRounds)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {
 		if _, ok := rounds[history.items[i].EffectiveEvent.ID]; ok {
@@ -4051,6 +4053,13 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 	events []event.Event,
 ) []event.Event {
+	return p.rearrangeAsyncFuncRespHistWithInterrupted(events, nil)
+}
+
+func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithInterrupted(
+	events []event.Event,
+	interruptedChatRoundEventIDs map[string]struct{},
+) []event.Event {
 	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
 	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent)
 
@@ -4081,8 +4090,10 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 				i,
 				responseMatches,
 			)
+			_, isSupersededChatRound := interruptedChatRoundEventIDs[evt.ID]
 			if !allToolCallIDsMatched(callIDs, events, responseMatches) &&
-				perToolCallResultRound {
+				perToolCallResultRound &&
+				!isSupersededChatRound {
 				// Keep persisted events for audit, but do not project a
 				// provider-invalid partial tool round into a later model
 				// request. Preserve assistant payload unrelated to the calls.

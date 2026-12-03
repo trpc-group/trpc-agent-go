@@ -25,6 +25,12 @@ func (m *Model) SupportsProviderHistory(protocol string) bool {
 	return protocol == responseshistory.Protocol
 }
 
+// SupportsInterruptedToolResults reports that Chat Completions accepts
+// request-only interrupted tool result messages during history projection.
+func (m *Model) SupportsInterruptedToolResults() bool {
+	return true
+}
+
 // prepareProviderHistory projects completed Responses history for a Chat
 // request. changed reports whether a separate slice was prepared.
 func (m *Model) prepareProviderHistory(messages []model.Message) ([]model.Message, bool, error) {
