@@ -182,12 +182,16 @@ func TestACPHelperProcess(t *testing.T) {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))
 				continue
 			}
-			if mode == "close_error" {
+			if mode == "close_error" || mode == "prompt_cancel_hold_close_error" {
 				writeHelperError(request.ID, acpsdk.NewInternalError("session close called"))
 				continue
 			}
 			var params acpsdk.CloseSessionRequest
 			_ = json.Unmarshal(request.Params, &params)
+			if params.SessionId == pendingCancelSession {
+				pendingCancelID = nil
+				pendingCancelSession = ""
+			}
 			delete(sessions, params.SessionId)
 			writeHelperResult(request.ID, acpsdk.CloseSessionResponse{
 				Meta: helperEchoResponseMeta(echoMeta, params.Meta),
@@ -217,6 +221,24 @@ func TestACPHelperProcess(t *testing.T) {
 			if mode == "prompt_process_exit" {
 				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("partial"))
 				os.Exit(7)
+			}
+			if mode == "prompt_cancel_hold" ||
+				mode == "prompt_cancel_hold_close_error" {
+				marker := os.Getenv("ACP_HELPER_CANCEL_MARKER")
+				if marker == "" {
+					pendingCancelID = append(json.RawMessage(nil), request.ID...)
+					pendingCancelSession = params.SessionId
+					continue
+				}
+				if _, err := os.Stat(marker); os.IsNotExist(err) {
+					if writeErr := os.WriteFile(marker, []byte("holding"), 0o600); writeErr != nil {
+						writeHelperError(request.ID, acpsdk.NewInternalError(writeErr.Error()))
+						continue
+					}
+					pendingCancelID = append(json.RawMessage(nil), request.ID...)
+					pendingCancelSession = params.SessionId
+					continue
+				}
 			}
 			if mode == "prompt_cancel" {
 				pendingCancelID = append(json.RawMessage(nil), request.ID...)
@@ -271,7 +293,9 @@ func TestACPHelperProcess(t *testing.T) {
 		case acpsdk.AgentMethodSessionCancel:
 			var params acpsdk.CancelNotification
 			_ = json.Unmarshal(request.Params, &params)
-			if mode == "prompt_overflow_ignore_cancel_once" {
+			if mode == "prompt_overflow_ignore_cancel_once" ||
+				mode == "prompt_cancel_hold" ||
+				mode == "prompt_cancel_hold_close_error" {
 				continue
 			}
 			if len(pendingCancelID) > 0 && params.SessionId == pendingCancelSession {

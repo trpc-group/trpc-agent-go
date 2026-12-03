@@ -100,8 +100,11 @@ Prompt；只有当前 Prompt 会发送到替代 Session。
 `errors.Is(err, acpagent.ErrSessionInstanceChanged)` 识别该情况。适配器不会自动重试
 该冲突；请重新读取当前框架 Session 后再次发起调用。
 
-`Run` 的 context 被取消后，普通事件会停止发送并释放 Prompt 相关资源。终止错误事件会
-在有限时间内尽力发送，因此调用方停止读取事件 channel 不会阻塞 Prompt 清理。
+`Run` 的 context 被取消后，普通事件会停止发送，适配器会发送 `session/cancel`。在原始
+Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受新的 Prompt。终止错误
+事件会在有限时间内尽力发送。如果无法在超时前确认，适配器会尝试关闭 ACP Session；
+若 Agent 不支持关闭或关闭失败，则退役 ACP process。持久化的 ACP Session ID 会同时
+清除，后续 Run 会创建新的 Session，而不会恢复状态不确定的旧 Session。
 
 如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
 完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役

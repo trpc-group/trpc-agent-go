@@ -823,6 +823,19 @@ func (a *ACPAgent) closeACPSessionWithTimeout(
 	process *processConnection,
 	sessionID acpsdk.SessionId,
 ) error {
+	err, timedOut := a.closeACPSessionBounded(ctx, call, process, sessionID)
+	if timedOut {
+		a.retireSessionProcess(process, err)
+	}
+	return err
+}
+
+func (a *ACPAgent) closeACPSessionBounded(
+	ctx context.Context,
+	call metaCall,
+	process *processConnection,
+	sessionID acpsdk.SessionId,
+) (error, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -839,15 +852,14 @@ func (a *ACPAgent) closeACPSessionWithTimeout(
 	}()
 	select {
 	case err := <-done:
-		return err
+		return err, false
 	case <-ctx.Done():
 		select {
 		case err := <-done:
-			return err
+			return err, false
 		default:
 		}
-		a.retireSessionProcess(process, ctx.Err())
-		return fmt.Errorf("acpagent: close ACP session cleanup: %w", ctx.Err())
+		return fmt.Errorf("acpagent: close ACP session cleanup: %w", ctx.Err()), true
 	}
 }
 

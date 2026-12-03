@@ -12,6 +12,7 @@ package acpagent
 import (
 	"context"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -243,6 +244,13 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 
 	events, err := acpAgent.Run(ctx, invocation)
 	require.NoError(t, err)
+	key := session.Key{
+		AppName:   invocation.Session.AppName,
+		UserID:    invocation.Session.UserID,
+		SessionID: invocation.Session.ID,
+	}
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
 
 	collected := make(chan []*event.Event, 1)
 	go func() {
@@ -262,6 +270,94 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 	}
 	require.Equal(t, lifecycleRunning,
 		snapshotConnectionManager(acpAgent.connections).state)
+	require.False(t, binding.retired.Load())
+	require.Same(t, binding, acpAgent.sessions.lookup(key))
+}
+
+func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
+	tests := []struct {
+		name           string
+		mode           string
+		wantGeneration uint64
+	}{
+		{
+			name:           "session close confirms cleanup",
+			mode:           "prompt_cancel_hold",
+			wantGeneration: 1,
+		},
+		{
+			name:           "session close failure retires process",
+			mode:           "prompt_cancel_hold_close_error",
+			wantGeneration: 2,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			marker := t.TempDir() + "/cancel-marker"
+			acpAgent := newHelperAgentWithOptions(
+				t,
+				test.mode,
+				io.Discard,
+				false,
+				WithAuthMethodSelectorFunc(agentLoginSelector()),
+				WithEnv("ACP_HELPER_CANCEL_MARKER="+marker),
+			)
+			service := inmemory.NewSessionService()
+			key := session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "cancel-unconfirmed-" + test.mode,
+			}
+			firstInvocation := newSessionInvocation(t, service, key)
+			firstInvocation.Message = model.NewUserMessage("first")
+			secondInvocation := &agent.Invocation{
+				Session:        firstInvocation.Session,
+				SessionService: service,
+				Message:        model.NewUserMessage("second"),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			firstEvents, err := acpAgent.Run(ctx, firstInvocation)
+			require.NoError(t, err)
+			firstCollected := make(chan []*event.Event, 1)
+			go func() { firstCollected <- collectEvents(firstEvents) }()
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(marker)
+				return err == nil
+			}, 2*time.Second, 10*time.Millisecond)
+			oldBinding := acpAgent.sessions.lookup(key)
+			require.NotNil(t, oldBinding)
+
+			cancel()
+			secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+			require.NoError(t, err)
+			secondCollected := make(chan []*event.Event, 1)
+			go func() { secondCollected <- collectEvents(secondEvents) }()
+
+			first := waitCollectedEvents(t, firstCollected)
+			second := waitCollectedEvents(t, secondCollected)
+			require.True(t, hasEventError(first, context.Canceled.Error()))
+			require.False(t, hasEventError(second, "pending cancel"))
+			require.NotEmpty(t, second)
+			for _, evt := range second {
+				require.Nil(t, evt.Error)
+			}
+			require.Equal(t, test.wantGeneration,
+				snapshotConnectionManager(acpAgent.connections).generation)
+
+			replacement := acpAgent.sessions.lookup(key)
+			require.NotNil(t, replacement)
+			require.NotSame(t, oldBinding, replacement)
+			require.True(t, oldBinding.retired.Load())
+			if test.wantGeneration == 1 {
+				require.NotEqual(t, oldBinding.id, replacement.id)
+			}
+		})
+	}
 }
 
 func collectEvents(events <-chan *event.Event) []*event.Event {

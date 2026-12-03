@@ -129,6 +129,15 @@ func (c *protocolClient) SessionUpdate(
 		)
 		return nil
 	}
+	if turn.ctx != nil && turn.ctx.Err() != nil {
+		debugContext(
+			ctx,
+			"acpagent: session update dropped for canceled turn",
+			"session_id", string(notification.SessionId),
+			"update_kind", sessionUpdateKind(notification.Update),
+		)
+		return nil
+	}
 	if err := turn.enqueue(notification); err != nil {
 		invocationID := ""
 		if turn.invocation != nil {
