@@ -7,9 +7,10 @@ Connects to Hermes Agent's native ACP server.
 - Hermes Agent installed
 - Hermes ACP support available. Recent full Hermes installs include this extra;
   verify it with `hermes acp --check`.
-- **Hermes must already have a working model provider configured.** This ACP
-  client does not implement Hermes terminal authentication, so it cannot
-  complete Hermes' interactive first-run model setup.
+- **Hermes must already have a working model provider configured.** This example
+  does not configure Terminal Auth, so it cannot complete Hermes' interactive
+  first-run model setup. Applications can enable it with
+  `acpagent.WithTerminalAuthHandler`.
 
 If Hermes was installed without the `all` extra and `hermes acp --check` fails,
 install the ACP extra from the Hermes checkout:
@@ -34,8 +35,8 @@ still be selected correctly.
 Hermes advertises a terminal authentication method named `hermes-setup` when no
 provider is configured. Hermes 0.23.4 does not gate `session/new` on this
 authentication: the ACP session can be created successfully, and the missing
-provider is reported later when the first prompt runs. Because this client does
-not implement terminal authentication, configuring Hermes before launch avoids
+provider is reported later when the first prompt runs. Because this example does
+not configure `WithTerminalAuthHandler`, configuring Hermes before launch avoids
 that deferred failure.
 
 ## Run
