@@ -585,14 +585,16 @@ func requirePermissionCancelled(
 func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 	t.Parallel()
 
-	deadline := make(chan struct{})
+	policyStarted := make(chan struct{})
+	policyDeadline := make(chan struct{})
 	turns := newActiveTurnRegistry()
 	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
 		ctx context.Context,
 		_ *tool.PermissionRequest,
 	) (tool.PermissionDecision, error) {
+		close(policyStarted)
 		<-ctx.Done()
-		close(deadline)
+		close(policyDeadline)
 		return tool.AllowPermission(), nil
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -601,11 +603,33 @@ func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 	turns.set("session-1", turn)
 	client := testProtocolClientWithTurns(turns)
 
-	response, err := client.RequestPermission(
-		context.Background(),
-		permissionTestRequest("session-1"),
-	)
-	require.NoError(t, err)
-	<-deadline
-	requirePermissionCancelled(t, response)
+	type permissionResult struct {
+		response acpsdk.RequestPermissionResponse
+		err      error
+	}
+	resultCh := make(chan permissionResult, 1)
+	go func() {
+		response, err := client.RequestPermission(
+			context.Background(),
+			permissionTestRequest("session-1"),
+		)
+		resultCh <- permissionResult{response: response, err: err}
+	}()
+	select {
+	case <-policyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("permission policy did not start")
+	}
+	select {
+	case <-policyDeadline:
+	case <-time.After(time.Second):
+		t.Fatal("permission policy did not observe its context deadline")
+	}
+	select {
+	case result := <-resultCh:
+		require.NoError(t, result.err)
+		requirePermissionCancelled(t, result.response)
+	case <-time.After(time.Second):
+		t.Fatal("permission request did not finish after policy deadline")
+	}
 }

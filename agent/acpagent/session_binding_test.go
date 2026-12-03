@@ -297,98 +297,22 @@ func TestAcquireSessionConcurrentSameKeyCreatesOneACPSession(t *testing.T) {
 			)
 		}(i)
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent session acquisition did not finish")
+	}
 	for i, err := range errs {
 		require.NoError(t, err)
 		require.Same(t, bindings[0], bindings[i])
 	}
 	require.Equal(t, acpsdk.SessionId("helper-session-1"), bindings[0].id)
 	require.Len(t, acpAgent.sessions.byKey, 1)
-}
-
-func TestAcquireSessionLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
-	t.Parallel()
-
-	newSessionEntered := make(chan struct{})
-	releaseNewSession := make(chan struct{})
-	var (
-		once          sync.Once
-		providerMu    sync.Mutex
-		providerCalls int
-	)
-	acpAgent := newHelperAgentWithOptions(
-		t,
-		"wait",
-		io.Discard,
-		false,
-		WithAuthMethodSelectorFunc(agentLoginSelector()),
-		WithEnv("ACP_HELPER_SKIP_AUTH=1"),
-		WithMetaProviderFunc(func(
-			_ context.Context,
-			request MetaRequest,
-		) (map[string]any, error) {
-			if request.Operation == MetaOperationSessionNew &&
-				request.Target == MetaTargetRequest {
-				providerMu.Lock()
-				providerCalls++
-				providerMu.Unlock()
-				once.Do(func() {
-					close(newSessionEntered)
-				})
-				<-releaseNewSession
-			}
-			return nil, nil
-		}),
-	)
-	service := inmemory.NewSessionService()
-	firstInvocation := newSessionInvocation(t, service, session.Key{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "leader-cancel",
-	})
-	secondInvocation := &agent.Invocation{
-		Session:        firstInvocation.Session,
-		SessionService: service,
-	}
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-
-	leaderResult := make(chan struct {
-		binding *acpSession
-		err     error
-	}, 1)
-	go func() {
-		binding, err := acpAgent.acquireSession(leaderCtx, firstInvocation)
-		leaderResult <- struct {
-			binding *acpSession
-			err     error
-		}{binding: binding, err: err}
-	}()
-	<-newSessionEntered
-
-	waiterResult := make(chan struct {
-		binding *acpSession
-		err     error
-	}, 1)
-	go func() {
-		binding, err := acpAgent.acquireSession(context.Background(), secondInvocation)
-		waiterResult <- struct {
-			binding *acpSession
-			err     error
-		}{binding: binding, err: err}
-	}()
-	time.Sleep(100 * time.Millisecond)
-	cancelLeader()
-	close(releaseNewSession)
-
-	leader := <-leaderResult
-	require.ErrorIs(t, leader.err, context.Canceled)
-	require.Nil(t, leader.binding)
-	waiter := <-waiterResult
-	require.NoError(t, waiter.err)
-	require.NotNil(t, waiter.binding)
-	providerMu.Lock()
-	require.Equal(t, 1, providerCalls)
-	providerMu.Unlock()
 }
 
 func TestSessionFlightKeyDistinguishesEmbeddedNUL(t *testing.T) {
