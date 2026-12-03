@@ -25,7 +25,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
 	"trpc.group/trpc-go/trpc-agent-go/examples/acpclient/internal/clienthelper"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
-	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const appName = "cursor-acp-example"
@@ -74,7 +73,7 @@ func main() {
 
 	ctx := context.Background()
 	scanner := bufio.NewScanner(os.Stdin)
-	fmt.Println("Cursor ACP example. Type /close-session or /exit.")
+	fmt.Println("Cursor ACP example. Type /exit to quit.")
 	for {
 		fmt.Print("You: ")
 		if !scanner.Scan() {
@@ -89,17 +88,6 @@ func main() {
 			continue
 		case "/exit":
 			return
-		case "/close-session":
-			if err := acpAgent.CloseSession(ctx, session.Key{
-				AppName:   appName,
-				UserID:    *userID,
-				SessionID: *sessionID,
-			}); err != nil {
-				fmt.Printf("CloseSession failed: %v\n", err)
-			} else {
-				fmt.Println("ACP session closed.")
-			}
-			continue
 		}
 		if err := clienthelper.RunOnce(ctx, r, *userID, *sessionID, prompt); err != nil {
 			fmt.Printf("Run failed: %v\n", err)

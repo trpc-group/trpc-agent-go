@@ -211,6 +211,9 @@ adapter advertise `auth.terminal`; a nil handler leaves the capability disabled.
 The handler receives the configured command, base and method arguments, merged
 environment, working directory, and method metadata. Return nil only after login
 succeeds; the adapter then retries the interrupted session operation.
+Arguments and environment overrides can be advertised by the ACP peer. The
+handler must validate them and obtain user approval before applying values that
+affect executable lookup, runtime loading, or TLS trust.
 
 A nil selector leaves an auth-required challenge available to the caller as
 `AuthRequiredError`.

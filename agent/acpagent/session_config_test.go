@@ -288,6 +288,47 @@ func TestSetSessionConfigOptionErrorKeepsCachedValue(t *testing.T) {
 	require.Equal(t, "model-1", options[0].CurrentValue)
 }
 
+func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
+	t.Parallel()
+
+	acpAgent, key := newConfigTestAgent(t, "wait")
+	providerStarted := make(chan struct{})
+	var startedOnce sync.Once
+	acpAgent.connections.metaProvider = MetaProviderFunc(func(
+		ctx context.Context,
+		_ MetaRequest,
+	) (map[string]any, error) {
+		startedOnce.Do(func() {
+			close(providerStarted)
+		})
+		<-ctx.Done()
+		return nil, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- acpAgent.SetSessionConfigSelectOption(
+			ctx,
+			key,
+			"model",
+			"model-2",
+		)
+	}()
+	select {
+	case <-providerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("config metadata provider did not start")
+	}
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("config setter did not stop after cancellation")
+	}
+}
+
 func TestSetSessionConfigOptionUnknownSessionRetiresBindingAndRecovers(t *testing.T) {
 	t.Parallel()
 

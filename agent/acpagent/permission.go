@@ -64,7 +64,8 @@ func (c *protocolClient) checkPermission(
 			c.metaProvider,
 			call.request(MetaOperationPermission, MetaTargetResponse),
 		)
-		if turn != nil && turn.ctx != nil && turn.ctx.Err() != nil {
+		if callbackCtx.Err() != nil ||
+			(turn != nil && turn.ctx != nil && turn.ctx.Err() != nil) {
 			debugContext(
 				ctx,
 				"acpagent: permission response replaced by cancellation",

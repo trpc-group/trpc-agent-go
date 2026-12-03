@@ -182,6 +182,8 @@ Terminal 认证由应用侧负责实现。需要通过交互式终端或应用�
 适配器会向 Agent 宣告 `auth.terminal`；handler 为 nil 时该能力保持关闭。handler 会收到
 配置的 command、基础参数与 method 附加参数、合并后的环境变量、工作目录和 method
 metadata。仅当登录成功时返回 nil；随后适配器会重试被中断的 Session 操作。
+参数和环境变量覆盖值可能来自 ACP 对端。handler 必须自行校验，并在应用会影响到可执行
+文件查找、运行时加载或 TLS 信任的覆盖值前取得用户批准。
 
 未设置 selector 时，需要认证的挑战会以 `AuthRequiredError` 返回给调用方。
 

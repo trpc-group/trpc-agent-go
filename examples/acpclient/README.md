@@ -48,9 +48,14 @@ go run . -command /path/to/agent -arg=--acp
 
 The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
 
+> **Warning:** The generic `runOnce` installs `allowAllToolPermissions`, which
+> approves every tool permission request without inspecting the tool or its
+> arguments. Run this example only in a controlled workspace. Dedicated
+> examples using `clienthelper.RunOnce` do not enable this policy.
+
 ## Interactive commands
 
-- `/close-session`: implemented by the generic example, Claude, Codex, Cursor,
+- `/close-session`: implemented by the generic example, Claude, Codex,
   DSH, Gemini, Hermes, and OpenCode. It calls `CloseSession` for the current
   framework Session and requires the agent to advertise `session/close`; when it
   does not, the example prints a `CloseSession failed` error and keeps running.

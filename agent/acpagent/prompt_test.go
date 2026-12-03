@@ -175,6 +175,81 @@ func TestSessionUpdateTranslatorMapsStreamingEvents(t *testing.T) {
 	require.Empty(t, ignored)
 }
 
+func TestSessionUpdateTranslatorIsolatesResourceLinks(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	link := acpsdk.ResourceLinkBlock("notes.txt", "file:///original.txt")
+	events, err := translator.translate(acpsdk.SessionNotification{
+		Update: acpsdk.UpdateAgentMessage(link),
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.NotNil(t, events[0].Choices[0].Delta.ContentParts[0].File)
+
+	events[0].Choices[0].Delta.ContentParts[0].File.URL = "file:///mutated.txt"
+	final := translator.finalEvent(acpsdk.PromptResponse{})
+	require.Len(t, final.Choices[0].Message.ContentParts, 1)
+	require.Equal(t, "file:///original.txt",
+		final.Choices[0].Message.ContentParts[0].File.URL)
+}
+
+func TestSessionUpdateTranslatorPreservesToolNameOnTitleUpdate(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	name := "read_file"
+	events, err := translator.toolCallEvent(&acpsdk.SessionUpdateToolCall{
+		ToolCallId: "tool-1",
+		Name:       &name,
+		Title:      "Read notes",
+		RawInput:   map[string]any{"path": "notes.txt"},
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+
+	status := acpsdk.ToolCallStatusCompleted
+	title := "Read notes again"
+	completed, err := translator.toolCallUpdateEvent(&acpsdk.SessionToolCallUpdate{
+		ToolCallId: "tool-1",
+		Status:     &status,
+		Title:      &title,
+		RawOutput:  "contents",
+	})
+	require.NoError(t, err)
+	require.Len(t, completed, 2)
+	require.Equal(t, "read_file",
+		completed[0].Choices[0].Message.ToolCalls[0].Function.Name)
+	require.Equal(t, "read_file", completed[1].Choices[0].Message.ToolName)
+}
+
+func TestSessionUpdateTranslatorCopiesToolArgumentsPerEvent(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	events, err := translator.toolCallEvent(&acpsdk.SessionUpdateToolCall{
+		ToolCallId: "tool-1",
+		Title:      "Read file",
+		RawInput:   map[string]any{"path": "file.txt"},
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	arguments := events[0].Choices[0].Message.ToolCalls[0].Function.Arguments
+	require.NotEmpty(t, arguments)
+	arguments[0] = 'x'
+
+	status := acpsdk.ToolCallStatusCompleted
+	completed, err := translator.toolCallUpdateEvent(&acpsdk.SessionToolCallUpdate{
+		ToolCallId: "tool-1",
+		Status:     &status,
+		RawOutput:  "contents",
+	})
+	require.NoError(t, err)
+	require.Len(t, completed, 2)
+	require.JSONEq(t, `{"path":"file.txt"}`,
+		string(completed[0].Choices[0].Message.ToolCalls[0].Function.Arguments))
+}
+
 func TestSessionUpdateTranslatorEmitsPersistableToolLifecycle(t *testing.T) {
 	t.Parallel()
 

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -203,6 +204,22 @@ func TestAgentProcessAbnormalExit(t *testing.T) {
 	require.ErrorAs(t, runErr, &exitErr)
 	require.Equal(t, 7, exitErr.ExitCode())
 	require.ErrorContains(t, runErr, "acp helper stderr")
+	require.NoError(t, acpAgent.Close())
+}
+
+func TestAgentProcessAbnormalExitDoesNotLogRedirectedStderrTail(t *testing.T) {
+	logs := captureACPErrorLogs(t)
+	var stderr bytes.Buffer
+	acpAgent := newHelperAgent(t, "exit_after_init", &stderr)
+	process, err := acpAgent.connections.connect(context.Background())
+	require.NoError(t, err)
+	<-process.done
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), "process exited unexpectedly")
+	}, time.Second, 10*time.Millisecond)
+	require.Contains(t, process.failureError().Error(), "acp helper stderr")
+	require.NotContains(t, logs.String(), "acp helper stderr")
 	require.NoError(t, acpAgent.Close())
 }
 
