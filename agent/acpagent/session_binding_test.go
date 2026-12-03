@@ -23,7 +23,6 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
-	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
@@ -232,72 +231,6 @@ func TestCloseSessionHonorsContextWhileWaitingForPrompt(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Len(t, acpAgent.sessions.byKey, 1)
 	binding.releasePrompt()
-}
-
-func TestIdleTimeoutStopsProcessAndRecoversSession(t *testing.T) {
-	t.Parallel()
-
-	acpAgent := newHelperAgentWithConfig(
-		t,
-		"load_success",
-		io.Discard,
-		false,
-		func(config *processConfig) {
-			config.IdleTimeout = 100 * time.Millisecond
-		},
-		WithAuthMethodSelectorFunc(agentLoginSelector()),
-	)
-	service := inmemory.NewSessionService()
-	invocation := newSessionInvocation(t, service, session.Key{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "idle",
-	})
-	first, err := acpAgent.acquireSession(context.Background(), invocation)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), first.generation)
-
-	require.Eventually(t, func() bool {
-		return snapshotConnectionManager(acpAgent.connections).state == lifecycleStopped
-	}, 3*time.Second, 10*time.Millisecond)
-	require.Len(t, acpAgent.sessions.byKey, 1)
-
-	second, err := acpAgent.acquireSession(context.Background(), invocation)
-	require.NoError(t, err)
-	require.Equal(t, first.id, second.id)
-	require.Equal(t, uint64(2), second.generation)
-}
-
-func TestIdleTimeoutDoesNotReclaimActivePrompt(t *testing.T) {
-	t.Parallel()
-
-	acpAgent := newHelperAgentWithConfig(
-		t,
-		"prompt_cancel",
-		io.Discard,
-		false,
-		func(config *processConfig) {
-			config.IdleTimeout = 50 * time.Millisecond
-		},
-		WithAuthMethodSelectorFunc(agentLoginSelector()),
-	)
-	service := inmemory.NewSessionService()
-	invocation := newSessionInvocation(t, service, session.Key{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "idle-active",
-	})
-	invocation.Message = model.NewUserMessage("hello")
-	ctx, cancel := context.WithCancel(context.Background())
-	events, err := acpAgent.Run(ctx, invocation)
-	require.NoError(t, err)
-
-	time.Sleep(150 * time.Millisecond)
-	require.Equal(t, lifecycleRunning,
-		snapshotConnectionManager(acpAgent.connections).state)
-	cancel()
-	for range events {
-	}
 }
 
 func TestAcquireSessionConcurrentSameKeyCreatesOneACPSession(t *testing.T) {

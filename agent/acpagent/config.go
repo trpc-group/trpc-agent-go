@@ -30,8 +30,6 @@ type processConfig struct {
 	Env []string
 	// WorkDir is the absolute working directory used to start the ACP agent.
 	WorkDir string
-	// IdleTimeout controls shared process idle recycling. Zero disables recycling.
-	IdleTimeout time.Duration
 	// InitializeTimeout bounds process initialization.
 	InitializeTimeout time.Duration
 }
@@ -54,9 +52,6 @@ func (c processConfig) validate() error {
 	}
 	if !filepath.IsAbs(c.WorkDir) {
 		return fmt.Errorf("acpagent: work directory must be absolute: %q", c.WorkDir)
-	}
-	if c.IdleTimeout < 0 {
-		return errors.New("acpagent: idle timeout must not be negative")
 	}
 	if c.InitializeTimeout <= 0 {
 		return errors.New("acpagent: initialize timeout must be positive")

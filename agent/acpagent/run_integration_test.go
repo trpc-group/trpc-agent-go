@@ -326,12 +326,6 @@ func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {
 
 	cancel()
 	require.Eventually(t, func() bool {
-		acpAgent.connections.activityMu.Lock()
-		active := acpAgent.connections.activeOperations
-		acpAgent.connections.activityMu.Unlock()
-		if active != 0 {
-			return false
-		}
 		gateCtx, gateCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer gateCancel()
 		if err := binding.acquirePrompt(gateCtx); err != nil {

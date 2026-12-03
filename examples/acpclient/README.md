@@ -67,7 +67,6 @@ command and accept extra arguments through `-arg`.
 | `-work-dir` | ACP working directory | `.` | `.` |
 | `-user-id` | Framework user ID | `demo-user` | `demo-user` |
 | `-session-id` | Framework Session ID | generated UUID | generated UUID |
-| `-idle-timeout` | Recycle the shared process after this idle duration; `0` disables | `5m` | `0` |
 
 ## Client documentation
 

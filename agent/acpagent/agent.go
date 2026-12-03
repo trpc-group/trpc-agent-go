@@ -49,7 +49,6 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		Args:              options.args,
 		Env:               options.env,
 		WorkDir:           options.workDir,
-		IdleTimeout:       options.idleTimeout,
 		InitializeTimeout: options.initializeTimeout,
 	}
 	if err := config.validate(); err != nil {
@@ -67,7 +66,6 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"work_dir", config.WorkDir,
 		"arg_count", len(config.Args),
 		"env_count", len(config.Env),
-		"idle_timeout", config.IdleTimeout,
 		"initialize_timeout", config.InitializeTimeout,
 		"terminal_auth", options.terminalAuthHandler != nil,
 		"auth_selector", options.authMethodSelector != nil,
@@ -115,16 +113,13 @@ func (a *ACPAgent) Run(
 		warnContext(ctx, "acpagent: failed to build prompt", fields...)
 		return nil, err
 	}
-	releaseActivity := a.connections.beginActivity()
 	session, err := a.acquireSession(ctx, invocation)
 	if err != nil {
-		releaseActivity()
 		return nil, err
 	}
 	runCtx := agent.CloneContext(ctx)
 	out := make(chan *event.Event)
 	go func() {
-		defer releaseActivity()
 		a.runPrompt(runCtx, invocation, session, content, out)
 	}()
 	return out, nil

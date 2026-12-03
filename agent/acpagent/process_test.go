@@ -351,7 +351,6 @@ func newHelperAgentWithConfig(
 		WithArgs(config.Args...),
 		WithEnv(config.Env...),
 		WithWorkDir(config.WorkDir),
-		WithIdleTimeout(config.IdleTimeout),
 		WithStderrWriter(stderr),
 	}
 	if terminalAuth {

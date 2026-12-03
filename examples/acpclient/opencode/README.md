@@ -95,13 +95,8 @@ Then sign in through `/mcps` in the OpenCode TUI.
 | `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared ACP process after this idle duration; zero disables recycling | `0` (disabled) |
 | `-arg` | Additional argument passed to `opencode acp`; may be repeated | none |
 | `-print-logs` | Write OpenCode ACP and server logs to stderr | `false` |
-
-Unlike the generic ACP client example, this dedicated example disables idle
-process recycling by default (`-idle-timeout=0`). Set a positive duration to
-enable it.
 
 ## Interactive commands
 

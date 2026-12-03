@@ -28,7 +28,6 @@ go get trpc.group/trpc-go/trpc-agent-go/agent/acpagent
 import (
 	"context"
 	"os"
-	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -40,7 +39,6 @@ ag, err := acpagent.New(
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
 	acpagent.WithWorkDir("/absolute/path/to/workspace"),
-	acpagent.WithIdleTimeout(5*time.Minute),
 	acpagent.WithStderrWriter(os.Stderr),
 )
 if err != nil {
@@ -74,7 +72,7 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 一个完整的 `session.Key` 对应一个 ACP Session。后续 Prompt 通常复用该 ACP Session，
 不会重复加载历史。
 
-进程退出或被回收后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
+进程退出后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
 
 1. `session/resume`
 2. `session/load`
@@ -83,8 +81,7 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
 是幂等的；远端关闭失败时会保留持久化 ACP Session 状态。
 
-`WithIdleTimeout` 只回收共享进程。超时为 0 表示禁用空闲回收。正在建立连接或执行 Prompt
-时不会因空闲回收被中断。`ACPAgent.Close` 停止共享进程，可重复、可并发调用。
+`ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
 进程初始化由 `WithInitializeTimeout` 限制，默认超时为一分钟。`ACPAgent.Close` 会直接
 取消正在进行的初始化，不会等待该超时；startup 清理由内部关闭超时限制。
@@ -240,8 +237,9 @@ ag, err := acpagent.New(
 - `SetSessionConfigSelectOption`
 - `SetSessionConfigBooleanOption`
 
-调用会等待当前 Prompt 完成。框架 Session 没有 active ACP 绑定时返回
-`ErrSessionNotActive`。
+调用会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时返回
+`ErrSessionNotActive`。进程退出后，setter 会返回该错误，直到后续 Prompt 恢复
+Session。
 
 `config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
 删除、更新或重排配置。Setter response 会与请求快照及最新通知快照合并，较新的删除和
@@ -263,7 +261,6 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 | `WithArgs` | 追加进程参数，不进行 shell 展开。 |
 | `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
 | `WithWorkDir` | 设置必填的绝对工作目录。 |
-| `WithIdleTimeout` | 空闲超时后回收进程；0 表示禁用。 |
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |

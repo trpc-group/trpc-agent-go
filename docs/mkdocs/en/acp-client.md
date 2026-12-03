@@ -31,7 +31,6 @@ The first invocation starts the shared ACP process.
 import (
 	"context"
 	"os"
-	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -43,7 +42,6 @@ ag, err := acpagent.New(
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
 	acpagent.WithWorkDir("/absolute/path/to/workspace"),
-	acpagent.WithIdleTimeout(5*time.Minute),
 	acpagent.WithStderrWriter(os.Stderr),
 )
 if err != nil {
@@ -78,8 +76,8 @@ are returned by construction or by the first run.
 A complete `session.Key` maps one framework Session to one ACP Session. Later
 prompts normally reuse that ACP Session without loading its history again.
 
-When a process exits or is recycled, the next prompt recovers the session using
-the best capability advertised by the agent:
+When a process exits, the next prompt recovers the session using the best
+capability advertised by the agent:
 
 1. `session/resume`
 2. `session/load`
@@ -89,10 +87,8 @@ the best capability advertised by the agent:
 idempotent for an unmapped session and preserves persisted ACP session state
 when the remote close fails.
 
-`WithIdleTimeout` recycles only the shared process. A zero timeout disables idle
-recycling. Active acquisition and prompt turns are not interrupted by idle
-recycling. `ACPAgent.Close` stops the shared process and is safe to call
-repeatedly or concurrently.
+`ACPAgent.Close` stops the shared process and is safe to call repeatedly or
+concurrently.
 
 Process initialization is bounded by `WithInitializeTimeout`, which defaults to
 one minute. `ACPAgent.Close` cancels an in-progress initialization instead of
@@ -275,7 +271,8 @@ active ACP Session:
 - `SetSessionConfigBooleanOption`
 
 Calls wait for an active prompt to finish. They return `ErrSessionNotActive`
-when the framework Session has no active ACP binding.
+when the framework Session has no current ACP binding. If the process exits,
+setters return `ErrSessionNotActive` until a later prompt recovers the session.
 
 `config_option_update` carries a complete option collection. Notifications that
 arrive while a setter is in flight can therefore add, remove, update, or reorder
@@ -301,7 +298,6 @@ from an internal goroutine while the process is running.
 | `WithArgs` | Appends process arguments without shell expansion. |
 | `WithEnv` | Appends environment entries in `KEY=VALUE` form. |
 | `WithWorkDir` | Sets the required absolute working directory. |
-| `WithIdleTimeout` | Recycles the process after the idle duration; zero disables recycling. |
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |

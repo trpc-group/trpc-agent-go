@@ -119,8 +119,6 @@ func (a *ACPAgent) acquireSession(
 		warnContext(ctx, "acpagent: invalid session key", append(sessionLogFields(key), "error", err)...)
 		return nil, err
 	}
-	releaseActivity := a.connections.beginActivity()
-	defer releaseActivity()
 	call := metaCallFromInvocation(invocation)
 	process, err := a.connections.connectWithMeta(ctx, call)
 	if err != nil {
@@ -194,8 +192,6 @@ func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 		warnContext(ctx, "acpagent: invalid session key", append(sessionLogFields(key), "error", err)...)
 		return err
 	}
-	releaseActivity := a.connections.beginActivity()
-	defer releaseActivity()
 	debugContext(ctx, "acpagent: closing ACP session", sessionLogFields(key)...)
 
 	binding := a.sessions.lookup(key)

@@ -195,12 +195,8 @@ authentication-sensitive.
 | `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared ACP process after this idle duration; zero disables recycling | `0` (disabled) |
 | `-arg` | Additional argument passed to `codebuddy --acp`; may be repeated | none |
 | `-auth-method` | ACP Agent Auth method ID; empty infers it from `CODEBUDDY_INTERNET_ENVIRONMENT` | empty |
-
-Unlike the generic ACP client example, this dedicated example disables idle
-process recycling by default. Set a positive duration to enable it.
 
 ## ACP agent capability matrix
 
@@ -218,7 +214,7 @@ exercised on the verification host because the CLI returned
 | Baseline session | `session/prompt` | ✓ | ACP baseline; this example sends text prompts. |
 | Baseline session | `session/cancel` | ✓ | ACP baseline cancellation. |
 | Baseline session | `session/update` | ✓ | Streams messages, tool calls, plans, commands, and configuration changes. The shared example output surfaces messages and tool calls. |
-| `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; `acpagent` uses it to recover a saved session after process recycling when `session/resume` is unavailable. |
+| `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; `acpagent` uses it to recover a saved session after a process restart when `session/resume` is unavailable. |
 | `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` rejects image content parts instead of sending them. |
 | `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends file parts as resource links rather than embedded resources. |
 | `agentCapabilities.promptCapabilities` | `audio` | ✗ | Not advertised. |

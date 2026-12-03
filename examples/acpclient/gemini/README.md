@@ -105,11 +105,7 @@ commands to list, resume, fork, or delete those sessions.
 | `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared ACP process after this idle duration; zero disables recycling | `0` (disabled) |
 | `-arg` | Additional argument passed to `npx -y @google/gemini-cli --acp`; may be repeated | none |
-
-Unlike the generic ACP client example, this dedicated example disables idle
-process recycling by default. Set a positive duration to enable it.
 
 ## Tool permissions
 
