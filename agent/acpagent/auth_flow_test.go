@@ -223,6 +223,34 @@ func TestPerformAgentAuthenticationValidatesSelection(t *testing.T) {
 	}
 }
 
+func TestAuthSelectorReceivesIsolatedAdvertisedMethods(t *testing.T) {
+	t.Parallel()
+
+	methods := advertisedAuthMethods(helperInitializeResponse().AuthMethods)
+	manager := &connectionManager{
+		authSelector: AuthMethodSelectorFunc(func(
+			_ context.Context,
+			challenge AuthChallenge,
+		) (AuthSelection, error) {
+			require.Len(t, challenge.Methods, len(methods))
+			challenge.Methods[0].ID = "forged-method"
+			challenge.Methods[0].Type = AuthMethodTypeTerminal
+			challenge.Methods[1].Type = AuthMethodTypeAgent
+			return AuthSelection{MethodID: "forged-method"}, nil
+		}),
+	}
+
+	err := manager.performAgentAuthentication(
+		context.Background(),
+		&processConnection{},
+		AuthChallenge{Methods: methods},
+	)
+	require.ErrorIs(t, err, errAuthMethodNotFound)
+	require.Equal(t, "agent-login", methods[0].ID)
+	require.Equal(t, AuthMethodTypeAgent, methods[0].Type)
+	require.Equal(t, AuthMethodTypeTerminal, methods[1].Type)
+}
+
 func TestWithSessionAuthenticationTerminalHandlerRetries(t *testing.T) {
 	t.Parallel()
 

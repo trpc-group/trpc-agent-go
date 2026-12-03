@@ -9,8 +9,9 @@ Connects to Hermes Agent's native ACP server.
   verify it with `hermes acp --check`.
 - **Hermes must already have a working model provider configured.** This example
   does not configure Terminal Auth, so it cannot complete Hermes' interactive
-  first-run model setup. Applications can enable it with
-  `acpagent.WithTerminalAuthHandler`.
+  first-run model setup. Applications must configure
+  `acpagent.WithTerminalAuthHandler` and an `acpagent.WithAuthMethodSelector`
+  that selects the `hermes-setup` method.
 
 If Hermes was installed without the `all` extra and `hermes acp --check` fails,
 install the ACP extra from the Hermes checkout:
