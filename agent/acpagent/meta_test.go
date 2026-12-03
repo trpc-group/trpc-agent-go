@@ -47,11 +47,7 @@ func TestMetaProviderInitializeTargets(t *testing.T) {
 			return map[string]any{"target": string(request.Target)}, nil
 		}),
 	)
-	key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
-	call := metaCallForKey(key)
-	call.invocationID = "invocation-1"
-
-	process, err := acpAgent.connections.connectWithMeta(context.Background(), call)
+	process, err := acpAgent.connections.connect(context.Background())
 	require.NoError(t, err)
 	require.NotNil(t, process)
 
@@ -66,12 +62,12 @@ func TestMetaProviderInitializeTargets(t *testing.T) {
 	}, []MetaTarget{got[0].Target, got[1].Target, got[2].Target})
 	for _, request := range got {
 		require.Equal(t, MetaOperationInitialize, request.Operation)
-		require.Equal(t, "invocation-1", request.InvocationID)
-		require.NotNil(t, request.SessionKey)
-		require.Equal(t, key, *request.SessionKey)
+		require.Nil(t, request.SessionKey)
+		require.Empty(t, request.InvocationID)
+		require.Empty(t, request.ACPSessionID)
 	}
 
-	_, err = acpAgent.connections.connectWithMeta(context.Background(), call)
+	_, err = acpAgent.connections.connect(context.Background())
 	require.NoError(t, err)
 	mu.Lock()
 	require.Len(t, requests, 3, "reused connections must not initialize again")
@@ -159,17 +155,46 @@ func TestMetaProviderAndObserverRoundTrip(t *testing.T) {
 		MetaOperationSessionConfigOption,
 		MetaOperationSessionClose,
 	}, operationSequence(gotRequests))
+	for _, request := range gotRequests {
+		switch request.Operation {
+		case MetaOperationInitialize, MetaOperationAuthenticate:
+			require.Nil(t, request.SessionKey)
+			require.Empty(t, request.InvocationID)
+			require.Empty(t, request.ACPSessionID)
+		case MetaOperationSessionNew:
+			require.NotNil(t, request.SessionKey)
+			require.Equal(t, key, *request.SessionKey)
+			require.Equal(t, invocation.InvocationID, request.InvocationID)
+			require.Empty(t, request.ACPSessionID)
+		case MetaOperationSessionPrompt:
+			require.NotNil(t, request.SessionKey)
+			require.Equal(t, key, *request.SessionKey)
+			require.Equal(t, invocation.InvocationID, request.InvocationID)
+			require.Equal(t, "helper-session-1", request.ACPSessionID)
+		case MetaOperationSessionConfigOption, MetaOperationSessionClose:
+			require.NotNil(t, request.SessionKey)
+			require.Equal(t, key, *request.SessionKey)
+			require.Empty(t, request.InvocationID)
+			require.Equal(t, "helper-session-1", request.ACPSessionID)
+		}
+	}
 
 	observerMu.Lock()
 	gotObserved := append([]InboundMeta(nil), observed...)
 	observerMu.Unlock()
-	requireInboundMeta(t, gotObserved, MetaOperationInitialize, MetaSourceResponse)
+	initializeMeta := requireInboundMeta(t, gotObserved, MetaOperationInitialize, MetaSourceResponse)
+	require.Nil(t, initializeMeta.SessionKey)
+	require.Empty(t, initializeMeta.InvocationID)
+	require.Empty(t, initializeMeta.ACPSessionID)
 	authenticateMeta := requireInboundMeta(
 		t,
 		gotObserved,
 		MetaOperationAuthenticate,
 		MetaSourceResponse,
 	)
+	require.Nil(t, authenticateMeta.SessionKey)
+	require.Empty(t, authenticateMeta.InvocationID)
+	require.Empty(t, authenticateMeta.ACPSessionID)
 	require.Equal(t, "acme", authenticateMeta.Meta["tenant"])
 	require.Equal(t, "trace-1", authenticateMeta.Meta["trace_id"])
 	requireInboundMeta(t, gotObserved, MetaOperationSessionNew, MetaSourceResponse)
@@ -231,10 +256,7 @@ func TestMetaProviderErrorAbortsInitialize(t *testing.T) {
 		}),
 	)
 
-	process, err := acpAgent.connections.connectWithMeta(
-		context.Background(),
-		metaCall{invocationID: "invocation-1"},
-	)
+	process, err := acpAgent.connections.connect(context.Background())
 	require.Nil(t, process)
 	require.ErrorIs(t, err, providerErr)
 	require.Equal(t, testConnectionSnapshot{state: lifecycleStopped},

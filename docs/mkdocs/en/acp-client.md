@@ -172,6 +172,11 @@ Use `WithAuthMethodSelector` or `WithAuthMethodSelectorFunc` to choose an
 advertised Agent Auth method when `session/new`, `session/load`, or
 `session/resume` reports that authentication is required.
 
+Authentication is process-scoped: one ACP process has one authentication state
+shared by every session it hosts. The selector receives only the agent's
+advertised methods and must return the same authentication choice regardless of
+which session operation triggered authentication.
+
 ```go
 ag, err := acpagent.New(
 	"my-acp-agent",
@@ -192,7 +197,8 @@ ag, err := acpagent.New(
 ```
 
 Provider-specific parameters such as API keys can be passed through
-`AuthSelection.Meta`.
+`AuthSelection.Meta`. These values are process-scoped and must not depend on a
+framework session or invocation.
 
 Terminal authentication is application-owned. Implement `TerminalAuthHandler`
 and pass it with `WithTerminalAuthHandler` to support methods that require an
@@ -262,6 +268,11 @@ Session creation, load, resume, prompt, close, session configuration updates,
 and permission responses invoke the provider for their applicable request or
 response target. Authentication metadata from `AuthSelection.Meta` takes
 precedence over provider metadata for top-level key conflicts.
+
+Initialize and authenticate are process-scoped. Their `MetaRequest` and
+`InboundMeta` values have no framework session key, invocation ID, or ACP session
+ID. Session-scoped operations receive the identifiers applicable to that
+session.
 
 Permission responses still invoke the provider when the outcome is cancelled.
 If the provider fails for a cancelled outcome, the adapter logs the failure,

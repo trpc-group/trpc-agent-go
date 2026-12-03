@@ -84,10 +84,11 @@ func WithInitializeTimeout(timeout time.Duration) Option {
 	}
 }
 
-// WithAuthMethodSelector sets the selector used to choose authentication methods.
+// WithAuthMethodSelector sets the process-scoped authentication method selector.
 //
 // A nil selector leaves auth_required errors available to the caller as
-// AuthRequiredError without attempting authentication.
+// AuthRequiredError without attempting authentication. The selector is shared
+// by all sessions in one ACP process and must not vary by session or invocation.
 func WithAuthMethodSelector(selector AuthMethodSelector) Option {
 	return func(options *options) {
 		options.authMethodSelector = selector

@@ -149,6 +149,9 @@ tool-result 事件，使工具 ID、参数、状态、原始输出和文本结�
 当 `session/new`、`session/load` 或 `session/resume` 返回需要认证时，可以使用
 `WithAuthMethodSelector` 或 `WithAuthMethodSelectorFunc` 选择 Agent 声明支持的认证方法。
 
+认证是进程级状态：一个 ACP process 只维护一份认证状态，并由其承载的所有 Session 共享。
+selector 只接收 Agent 声明的认证方法，不得因为触发认证的 Session 操作不同而返回不同结果。
+
 ```go
 ag, err := acpagent.New(
 	"my-acp-agent",
@@ -168,7 +171,8 @@ ag, err := acpagent.New(
 )
 ```
 
-API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。
+API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。这些值是进程级参数，不得依赖
+具体框架 Session 或 invocation。
 
 Terminal 认证由应用侧负责实现。需要通过交互式终端或应用自有 UI 认证时，实现
 `TerminalAuthHandler` 并通过 `WithTerminalAuthHandler` 传入。传入非 nil handler 时，
@@ -229,6 +233,10 @@ ACP 请求结束时取消。
 Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应会在适用的请求或响应 target
 上调用 Provider。认证场景中，`AuthSelection.Meta` 与 Provider metadata 合并，顶层 key
 冲突时 `AuthSelection.Meta` 优先。
+
+`initialize` 和 `authenticate` 是进程级操作，其 `MetaRequest` 和 `InboundMeta` 不包含
+框架 Session key、invocation ID 或 ACP Session ID。Session 级操作会提供该 Session
+对应的标识信息。
 
 权限结果为 cancelled 时仍会调用 Provider。若 Provider 对 cancelled 结果返回错误，适配器
 会记录错误、省略响应 metadata，并保留 cancelled outcome。其他权限结果的 Provider 错误

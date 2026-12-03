@@ -111,13 +111,6 @@ func newConnectionManager(
 }
 
 func (m *connectionManager) connect(ctx context.Context) (*processConnection, error) {
-	return m.connectWithMeta(ctx, metaCall{})
-}
-
-func (m *connectionManager) connectWithMeta(
-	ctx context.Context,
-	call metaCall,
-) (*processConnection, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -166,7 +159,7 @@ func (m *connectionManager) connectWithMeta(
 		m.startup = startup
 		m.state = lifecycleStarting
 		m.mu.Unlock()
-		return m.connectWithStartup(ctx, startupCtx, startup, call)
+		return m.connectWithStartup(ctx, startupCtx, startup)
 	}
 }
 
@@ -174,7 +167,6 @@ func (m *connectionManager) connectWithStartup(
 	ctx context.Context,
 	startupCtx context.Context,
 	startup *startupAttempt,
-	call metaCall,
 ) (*processConnection, error) {
 	debugContext(
 		ctx,
@@ -204,7 +196,7 @@ func (m *connectionManager) connectWithStartup(
 		}
 		return nil, err
 	}
-	if err := m.initialize(startupCtx, process, call); err != nil {
+	if err := m.initialize(startupCtx, process); err != nil {
 		m.stopStartedProcess(process)
 		m.mu.Lock()
 		closed := m.closed

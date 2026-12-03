@@ -320,7 +320,7 @@ func TestConnectionManagerRejectsClosedAndCanceledConnections(t *testing.T) {
 	t.Parallel()
 
 	closed := &connectionManager{closed: true}
-	process, err := closed.connectWithMeta(nil, metaCall{})
+	process, err := closed.connect(nil)
 	require.Nil(t, process)
 	require.ErrorIs(t, err, errAgentClosed)
 
