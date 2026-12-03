@@ -116,6 +116,10 @@ func (e *metaProviderError) Unwrap() error {
 // The returned map is written as the target object's _meta field. Callers must
 // return a JSON-serializable snapshot and must not rely on the framework to log
 // or persist it. A provider may be called concurrently.
+//
+// For a callback associated with an active prompt turn, ctx carries the
+// invocation context and is canceled when either the invocation or the inbound
+// ACP request ends.
 type MetaProvider interface {
 	// Meta returns metadata for one ACP operation target.
 	Meta(ctx context.Context, request MetaRequest) (map[string]any, error)
@@ -154,6 +158,9 @@ type InboundMeta struct {
 // MetaObserver observes metadata received from an ACP agent.
 //
 // An observer may be called concurrently for different operations or sessions.
+// For a callback associated with an active prompt turn, ctx carries the
+// invocation context and is canceled when either the invocation or the inbound
+// ACP message ends.
 type MetaObserver interface {
 	// ObserveMeta receives metadata for one inbound ACP object.
 	//

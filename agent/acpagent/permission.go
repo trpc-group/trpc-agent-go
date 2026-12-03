@@ -45,8 +45,10 @@ func (c *protocolClient) checkPermission(
 	if ok && turn != nil && turn.invocation != nil {
 		call.invocationID = turn.invocation.InvocationID
 	}
+	callbackCtx, callbackCancel := mergeCallbackContext(ctx, turn)
+	defer callbackCancel()
 	deliverMeta(
-		ctx,
+		callbackCtx,
 		c.metaObserver,
 		call,
 		MetaOperationPermission,
@@ -57,7 +59,7 @@ func (c *protocolClient) checkPermission(
 		response acpsdk.RequestPermissionResponse,
 	) (acpsdk.RequestPermissionResponse, error) {
 		meta, err := resolveMeta(
-			ctx,
+			callbackCtx,
 			c.metaProvider,
 			call.request(MetaOperationPermission, MetaTargetResponse),
 		)
@@ -137,22 +139,20 @@ func (c *protocolClient) checkPermission(
 		"tool_kind", permissionToolKind(request.ToolCall.Kind),
 	}
 	debugContext(ctx, "acpagent: checking tool permission", permissionFields...)
-	policyCtx, cancel := mergeContexts(ctx, turn.ctx)
-	defer cancel()
-	if policyCtx.Err() != nil {
+	if callbackCtx.Err() != nil {
 		debugContext(
 			ctx,
 			"acpagent: permission check canceled",
-			append(permissionFields, "error", policyCtx.Err())...,
+			append(permissionFields, "error", callbackCtx.Err())...,
 		)
 		return finish(cancelledPermissionResponse())
 	}
-	decision, err := policy.CheckToolPermission(policyCtx, permissionRequest)
-	if policyCtx.Err() != nil {
+	decision, err := policy.CheckToolPermission(callbackCtx, permissionRequest)
+	if callbackCtx.Err() != nil {
 		debugContext(
 			ctx,
 			"acpagent: permission check canceled",
-			append(permissionFields, "error", policyCtx.Err())...,
+			append(permissionFields, "error", callbackCtx.Err())...,
 		)
 		return finish(cancelledPermissionResponse())
 	}
@@ -209,15 +209,27 @@ func (c *protocolClient) checkPermission(
 	}
 }
 
-func mergeContexts(
+func mergeCallbackContext(
 	requestCtx context.Context,
-	turnCtx context.Context,
+	turn *activeTurn,
 ) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(requestCtx)
-	if turnCtx == nil {
+	if turn == nil || turn.ctx == nil {
+		return requestCtx, func() {}
+	}
+	return mergeContexts(turn.ctx, requestCtx)
+}
+
+// mergeContexts preserves values and deadlines from valueCtx while canceling
+// when cancelCtx ends.
+func mergeContexts(
+	valueCtx context.Context,
+	cancelCtx context.Context,
+) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(valueCtx)
+	if cancelCtx == nil {
 		return ctx, cancel
 	}
-	stop := context.AfterFunc(turnCtx, cancel)
+	stop := context.AfterFunc(cancelCtx, cancel)
 	return ctx, func() {
 		stop()
 		cancel()

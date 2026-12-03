@@ -112,8 +112,10 @@ func (c *protocolClient) SessionUpdate(
 		}
 	}
 	call.acpSessionID = string(notification.SessionId)
+	callbackCtx, callbackCancel := mergeCallbackContext(ctx, turn)
+	defer callbackCancel()
 	deliverMeta(
-		ctx,
+		callbackCtx,
 		c.metaObserver,
 		call,
 		MetaOperationSessionUpdate,

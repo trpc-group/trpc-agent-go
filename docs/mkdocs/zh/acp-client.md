@@ -163,6 +163,8 @@ metadata。仅当登录成功时返回 nil；随后适配器会重试被中断�
 外部 Agent 请求执行工具时，适配器使用当前 invocation 的
 `agent.RunOptions.ToolPermissionPolicy` 进行判断。权限策略属于每次 `Run` 的选项，不是
 `acpagent` 构造选项。
+权限回调会继承 invocation context 中的 values 和 deadline，同时会在对应的入站 ACP
+权限请求结束时取消。
 
 未配置策略时采用 fail-closed：Agent 提供 `reject_once` 时选择该选项，否则取消请求。
 
@@ -193,6 +195,8 @@ allow-all 只适合演示和受控环境。
 
 `WithMetaProvider` 或 `WithMetaProviderFunc` 为出站 ACP 消息附加业务 `_meta`。Provider
 可以获取 operation、target、框架 Session key、invocation ID 和 ACP Session ID。
+与当前 Prompt turn 关联的回调会继承 invocation context，并在 invocation 或对应入站
+ACP 请求结束时取消。
 
 一次 `initialize` 请求会针对以下 target 分别调用 Provider：
 
@@ -210,7 +214,9 @@ Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应
 cancelled，不受此前权限决策影响。
 
 `WithMetaObserver` 或 `WithMetaObserverFunc` 观察 Agent 返回的 `_meta`。观察是 best
-effort，不得阻塞协议处理，也不能修改响应。凭证和其他敏感 metadata 不应写入日志。
+effort，不得阻塞协议处理，也不能修改响应。与当前 Prompt turn 关联的 metadata 会使用
+继承 invocation context 的 observer context，并在 invocation 或对应入站 ACP 消息
+结束时取消。凭证和其他敏感 metadata 不应写入日志。
 
 [Codex 示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codex#custom-gateway-authentication-through-_meta)
 展示了自建 gateway 如何通过 `clientCapabilities.auth._meta` 声明能力，并通过

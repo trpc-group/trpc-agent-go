@@ -274,6 +274,48 @@ func TestPermissionCancellationReturnsCancelled(t *testing.T) {
 	requirePermissionCancelled(t, <-response)
 }
 
+func TestPermissionCallbacksUseInvocationContext(t *testing.T) {
+	t.Parallel()
+
+	type identityKey struct{}
+	const identity = "tenant-user"
+	var policyIdentity, providerIdentity, observerIdentity any
+	turnCtx := context.WithValue(context.Background(), identityKey{}, identity)
+	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		ctx context.Context,
+		_ *tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		policyIdentity = ctx.Value(identityKey{})
+		return tool.AllowPermission(), nil
+	}))
+	turn.ctx = turnCtx
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+	client := &protocolClient{
+		process: &processConnection{activeTurns: turns},
+		metaProvider: MetaProviderFunc(func(
+			ctx context.Context,
+			_ MetaRequest,
+		) (map[string]any, error) {
+			providerIdentity = ctx.Value(identityKey{})
+			return map[string]any{"approved": true}, nil
+		}),
+		metaObserver: MetaObserverFunc(func(ctx context.Context, _ InboundMeta) {
+			observerIdentity = ctx.Value(identityKey{})
+		}),
+	}
+	request := permissionTestRequest("session-1")
+	request.Meta = map[string]any{"request_id": "permission-context"}
+
+	response, err := client.RequestPermission(context.Background(), request)
+	require.NoError(t, err)
+	requirePermissionSelected(t, response, "allow-once")
+	require.Equal(t, map[string]any{"approved": true}, response.Meta)
+	require.Equal(t, identity, policyIdentity)
+	require.Equal(t, identity, providerIdentity)
+	require.Equal(t, identity, observerIdentity)
+}
+
 func TestPermissionCancelledMetadataFailureReturnsCancelled(t *testing.T) {
 	t.Parallel()
 
