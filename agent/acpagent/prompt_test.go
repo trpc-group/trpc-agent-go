@@ -11,11 +11,14 @@ package acpagent
 
 import (
 	"context"
+	"io"
 	"testing"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -241,4 +244,84 @@ func TestEmitEventKeepsStateDeltaPendingUntilDelivered(t *testing.T) {
 
 	third := event.New("invocation-1", "test-agent")
 	require.False(t, binding.applyStateDelta(third))
+}
+
+func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
+	t.Parallel()
+
+	stdin := newBlockingWriteCloser()
+	peerReader, peerWriter := io.Pipe()
+	t.Cleanup(func() {
+		_ = peerReader.Close()
+		_ = peerWriter.Close()
+	})
+	processCtx, processCancel := context.WithCancel(context.Background())
+	t.Cleanup(processCancel)
+	process := &processConnection{
+		generation: 1,
+		stdin:      stdin,
+		connection: acpsdk.NewClientSideConnection(
+			&protocolClient{},
+			stdin,
+			peerReader,
+		),
+		ctx:         processCtx,
+		cancel:      processCancel,
+		done:        make(chan struct{}),
+		activeTurns: newActiveTurnRegistry(),
+	}
+	manager := &connectionManager{current: process}
+	store := newACPSessionStore()
+	acpAgent := &ACPAgent{
+		config:      processConfig{Name: "test-agent"},
+		sessions:    store,
+		connections: manager,
+	}
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "blocked-cancel"}
+	binding := acpAgent.newSessionBinding(
+		key,
+		"remote",
+		process,
+		time.Time{},
+		nil,
+		sessionConfiguration{},
+	)
+	store.put(binding)
+	invocation := &agent.Invocation{
+		InvocationID: "invocation-1",
+		Session:      &session.Session{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- acpAgent.cancelPromptAndWait(
+			ctx,
+			invocation,
+			binding,
+			make(chan promptResult),
+		)
+	}()
+	select {
+	case <-stdin.started:
+	case <-time.After(time.Second):
+		t.Fatal("session/cancel write did not start")
+	}
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, errPromptCancelUnconfirmed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked session/cancel write was not bounded")
+	}
+
+	manager.mu.Lock()
+	require.Nil(t, manager.current)
+	manager.mu.Unlock()
+	select {
+	case <-stdin.closed:
+	default:
+		t.Fatal("blocked stdin was not closed during process retirement")
+	}
+	require.True(t, binding.retired.Load())
 }

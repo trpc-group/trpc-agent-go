@@ -47,6 +47,26 @@ func TestProtocolClientRejectsUnsupportedCapabilities(t *testing.T) {
 	requireACPMethodNotFound(t, err, acpsdk.ClientMethodTerminalWaitForExit)
 }
 
+func TestProtocolClientSessionUpdateDropsCanceledTurn(t *testing.T) {
+	t.Parallel()
+
+	turnCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	turn := newActiveTurn(turnCtx, nil, func() {})
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+	client := &protocolClient{
+		process: &processConnection{activeTurns: turns},
+	}
+
+	err := client.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+		SessionId: "session-1",
+		Update:    acpsdk.UpdateAgentMessageText("late update"),
+	})
+	require.NoError(t, err)
+	require.Empty(t, turn.updates)
+}
+
 func TestProtocolClientDefaults(t *testing.T) {
 	t.Parallel()
 

@@ -114,9 +114,14 @@ is based on `Session.CreatedAt`. Callers can use `errors.Is` with
 not retry the conflict automatically; reload the current framework Session and
 start the invocation again.
 
-If the `Run` context is canceled, normal event delivery stops and prompt
-resources are released. A terminal error event is sent on a best-effort basis
-with a bounded timeout, so an unread event channel cannot block prompt cleanup.
+If the `Run` context is canceled, normal event delivery stops and the adapter
+sends `session/cancel`. The ACP Session remains unavailable for another prompt
+until the original prompt response confirms that the remote turn ended. A
+terminal error event is sent on a best-effort basis with a bounded timeout. If
+confirmation times out, the adapter tries to close the ACP Session; if that is
+unsupported or fails, it retires the ACP process. The persisted ACP Session ID
+is cleared so a later run creates a fresh Session instead of restoring uncertain
+state.
 
 If a prompt's session-update queue overflows, the adapter cancels that remote
 turn and does not admit another prompt on the same ACP Session until the
