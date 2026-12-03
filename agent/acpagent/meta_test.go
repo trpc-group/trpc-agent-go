@@ -363,17 +363,20 @@ func TestMetaObserverReceivesSessionUpdateMeta(t *testing.T) {
 	t.Parallel()
 
 	var observed InboundMeta
+	type traceKey struct{}
+	var observedTrace any
 	turns := newActiveTurnRegistry()
 	turn := newActiveTurn(
-		context.Background(),
+		context.WithValue(context.Background(), traceKey{}, "run-trace"),
 		&agent.Invocation{InvocationID: "invocation-1"},
 		nil,
 	)
 	turns.set("session-1", turn)
 	client := &protocolClient{
 		process: &processConnection{activeTurns: turns},
-		metaObserver: MetaObserverFunc(func(_ context.Context, meta InboundMeta) {
+		metaObserver: MetaObserverFunc(func(ctx context.Context, meta InboundMeta) {
 			observed = meta
+			observedTrace = ctx.Value(traceKey{})
 		}),
 	}
 
@@ -388,6 +391,7 @@ func TestMetaObserverReceivesSessionUpdateMeta(t *testing.T) {
 	require.Equal(t, "invocation-1", observed.InvocationID)
 	require.Equal(t, "session-1", observed.ACPSessionID)
 	require.Equal(t, "trace-1", observed.Meta["trace_id"])
+	require.Equal(t, "run-trace", observedTrace)
 }
 
 func TestAdvertisedAuthMethodsPreserveMeta(t *testing.T) {

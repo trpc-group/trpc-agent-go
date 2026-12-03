@@ -126,6 +126,10 @@ func WithTerminalAuthHandler(handler TerminalAuthHandler) Option {
 // provider metadata on top-level key conflicts. A nil provider leaves all
 // framework-defined metadata unchanged.
 //
+// For callbacks associated with an active prompt turn, ctx carries the
+// invocation context and is canceled when either the invocation or the inbound
+// ACP request ends.
+//
 // Initialization metadata applies once per process connection. Use separate
 // ACPAgent instances when different business identities require different
 // initialization capabilities or gateway authentication.
@@ -150,6 +154,10 @@ func WithMetaProviderFunc(provider MetaProviderFunc) Option {
 //
 // Observation is best effort and cannot change the protocol response. A nil
 // observer disables metadata observation.
+//
+// For callbacks associated with an active prompt turn, ctx carries the
+// invocation context and is canceled when either the invocation or the inbound
+// ACP message ends.
 func WithMetaObserver(observer MetaObserver) Option {
 	return func(options *options) {
 		options.metaObserver = observer

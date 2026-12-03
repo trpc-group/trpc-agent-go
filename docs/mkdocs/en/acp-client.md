@@ -189,6 +189,8 @@ does not retry `session/prompt` after an auth-required error.
 When the external agent requests permission to run a tool, the request is
 checked against the current invocation's `agent.RunOptions.ToolPermissionPolicy`.
 The policy is a run option, not an `acpagent` constructor option.
+Permission callbacks receive the invocation context, including its values and
+deadlines, and are also canceled when the inbound ACP permission request ends.
 
 Without a policy, the adapter fails closed. It selects `reject_once` when the
 agent offers that option and cancels the request otherwise.
@@ -222,6 +224,9 @@ for demos and controlled environments.
 `WithMetaProvider` or `WithMetaProviderFunc` attaches business-defined ACP
 `_meta` fields to outbound messages. The provider receives the operation,
 target, framework Session key, invocation ID, and ACP Session ID when available.
+For callbacks associated with an active prompt turn, the callback context
+carries the invocation context and is canceled when either the invocation or
+the inbound ACP request ends.
 
 One `initialize` request invokes the provider for:
 
@@ -243,7 +248,10 @@ regardless of the policy decision.
 
 `WithMetaObserver` or `WithMetaObserverFunc` observes `_meta` returned by the
 agent. Observation is best effort, must not block protocol handling, and cannot
-change the response. Keep credentials and other sensitive metadata out of logs.
+change the response. For metadata associated with an active prompt turn, the
+observer context carries the invocation context and is canceled when either the
+invocation or inbound ACP message ends. Keep credentials and other sensitive
+metadata out of logs.
 
 The [Codex example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codex#custom-gateway-authentication-through-_meta)
 shows how a self-hosted gateway advertises support through
