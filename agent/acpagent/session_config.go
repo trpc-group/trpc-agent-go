@@ -669,7 +669,7 @@ func (a *ACPAgent) ensureConfigSessionBinding(
 
 	supported, config, err := a.restoreACPSession(ctx, process, binding.id, call)
 	if err != nil {
-		if isUnknownSessionError(err) {
+		if isUnknownSessionRecoveryError(err) {
 			a.sessions.remove(binding.key, binding)
 			return nil, nil, errors.Join(ErrSessionNotActive, err)
 		}

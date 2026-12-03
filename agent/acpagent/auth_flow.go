@@ -38,6 +38,25 @@ const (
 	sessionAcquisitionResume sessionAcquisitionOperation = "session/resume"
 )
 
+type sessionRPCError struct {
+	Operation sessionAcquisitionOperation
+	Err       error
+}
+
+func (e *sessionRPCError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("acpagent: %s RPC: %v", e.Operation, e.Err)
+}
+
+func (e *sessionRPCError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func (m *connectionManager) withSessionAuthentication(
 	ctx context.Context,
 	process *processConnection,
@@ -314,8 +333,14 @@ func authenticationRequiredError(
 	rawMethods []acpsdk.AuthMethod,
 	err error,
 ) (*AuthRequiredError, bool) {
+	var rpcErr *sessionRPCError
+	if !errors.As(err, &rpcErr) ||
+		rpcErr == nil ||
+		string(rpcErr.Operation) != operation {
+		return nil, false
+	}
 	var requestErr *acpsdk.RequestError
-	if !errors.As(err, &requestErr) || requestErr.Code != authRequiredErrorCode {
+	if !errors.As(rpcErr, &requestErr) || requestErr.Code != authRequiredErrorCode {
 		return nil, false
 	}
 	return &AuthRequiredError{

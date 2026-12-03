@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -774,6 +775,92 @@ func TestAcquireSessionUnknownRecoveryClearsAndCreatesOnce(t *testing.T) {
 			require.Equal(t, string(binding.id), string(raw))
 		})
 	}
+}
+
+func TestAcquireSessionProviderUnknownDoesNotClearPersistedState(t *testing.T) {
+	t.Parallel()
+
+	providerErr := &acpsdk.RequestError{
+		Code:    -32002,
+		Message: "provider resource not found",
+	}
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"resume_success",
+		io.Discard,
+		false,
+		WithMetaProviderFunc(func(
+			_ context.Context,
+			request MetaRequest,
+		) (map[string]any, error) {
+			if request.Operation == MetaOperationSessionResume &&
+				request.Target == MetaTargetRequest {
+				return nil, providerErr
+			}
+			return nil, nil
+		}),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "provider-unknown",
+	})
+	persistedID := acpsdk.SessionId("persisted-session")
+	setPersistedSessionState(t, acpAgent, invocation.Session, persistedID)
+
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.Nil(t, binding)
+	require.ErrorIs(t, err, providerErr)
+	keys := newACPSessionStateKeys("acp-helper")
+	raw, ok := invocation.Session.GetState(keys.sessionID)
+	require.True(t, ok)
+	require.Equal(t, string(persistedID), string(raw))
+	require.Empty(t, acpAgent.sessions.byKey)
+}
+
+func TestAcquireSessionProviderAuthCodeDoesNotTriggerAuthentication(t *testing.T) {
+	t.Parallel()
+
+	providerErr := &acpsdk.RequestError{
+		Code:    -32000,
+		Message: "provider authentication required",
+	}
+	var selectorCalls atomic.Int32
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"wait",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(func(
+			context.Context,
+			AuthChallenge,
+		) (AuthSelection, error) {
+			selectorCalls.Add(1)
+			return AuthSelection{MethodID: "agent-login"}, nil
+		}),
+		WithMetaProviderFunc(func(
+			_ context.Context,
+			request MetaRequest,
+		) (map[string]any, error) {
+			if request.Operation == MetaOperationSessionNew &&
+				request.Target == MetaTargetRequest {
+				return nil, providerErr
+			}
+			return nil, nil
+		}),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "provider-auth-code",
+	})
+
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.Nil(t, binding)
+	require.ErrorIs(t, err, providerErr)
+	require.Equal(t, int32(0), selectorCalls.Load())
 }
 
 func TestAcquireSessionRecreatesSameKeyForNewSessionGeneration(t *testing.T) {

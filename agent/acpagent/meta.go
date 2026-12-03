@@ -85,6 +85,30 @@ type MetaRequest struct {
 	ACPSessionID string
 }
 
+type metaProviderError struct {
+	Request MetaRequest
+	Err     error
+}
+
+func (e *metaProviderError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf(
+		"acpagent: resolve %s %s meta: %v",
+		e.Request.Operation,
+		e.Request.Target,
+		e.Err,
+	)
+}
+
+func (e *metaProviderError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // MetaProvider supplies metadata immediately before an ACP message is sent.
 //
 // The returned map is written as the target object's _meta field. Callers must
@@ -202,12 +226,10 @@ func resolveMeta(
 	}
 	meta, err := provider.Meta(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"acpagent: resolve %s %s meta: %w",
-			request.Operation,
-			request.Target,
-			err,
-		)
+		return nil, &metaProviderError{
+			Request: request,
+			Err:     err,
+		}
 	}
 	return cloneMeta(meta), nil
 }

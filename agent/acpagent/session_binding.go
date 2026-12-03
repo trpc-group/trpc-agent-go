@@ -298,7 +298,7 @@ func (a *ACPAgent) acquireSessionOnce(
 		)
 		supported, config, err := a.restoreACPSession(ctx, process, sessionID, call)
 		if err != nil {
-			if isUnknownSessionError(err) {
+			if isUnknownSessionRecoveryError(err) {
 				warnContext(
 					ctx,
 					"acpagent: persisted ACP session is unknown; clearing session state",
@@ -364,7 +364,13 @@ func (a *ACPAgent) acquireSessionOnce(
 				McpServers: []acpsdk.McpServer{},
 				Meta:       meta,
 			})
-			return callErr
+			if callErr == nil {
+				return nil
+			}
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       callErr,
+			}
 		},
 	)
 	if err != nil {
@@ -463,26 +469,30 @@ func (a *ACPAgent) restoreACPSession(
 						Meta:       meta,
 					},
 				)
-				if err == nil {
-					a.connections.observerMeta(
-						ctx,
-						call,
-						MetaOperationSessionResume,
-						MetaSourceResponse,
-						response.Meta,
-					)
-					config = newSessionConfiguration(response.ConfigOptions)
-					infoContext(
-						ctx,
-						"acpagent: resumed ACP session",
-						append(
-							processLogFields(process),
-							"agent", a.config.Name,
-							"acp_session_id", string(sessionID),
-						)...,
-					)
+				if err != nil {
+					return &sessionRPCError{
+						Operation: sessionAcquisitionResume,
+						Err:       err,
+					}
 				}
-				return err
+				a.connections.observerMeta(
+					ctx,
+					call,
+					MetaOperationSessionResume,
+					MetaSourceResponse,
+					response.Meta,
+				)
+				config = newSessionConfiguration(response.ConfigOptions)
+				infoContext(
+					ctx,
+					"acpagent: resumed ACP session",
+					append(
+						processLogFields(process),
+						"agent", a.config.Name,
+						"acp_session_id", string(sessionID),
+					)...,
+				)
+				return nil
 			},
 		)
 		return true, config, err
@@ -522,26 +532,30 @@ func (a *ACPAgent) restoreACPSession(
 						Meta:       meta,
 					},
 				)
-				if err == nil {
-					a.connections.observerMeta(
-						ctx,
-						call,
-						MetaOperationSessionLoad,
-						MetaSourceResponse,
-						response.Meta,
-					)
-					config = newSessionConfiguration(response.ConfigOptions)
-					infoContext(
-						ctx,
-						"acpagent: loaded ACP session",
-						append(
-							processLogFields(process),
-							"agent", a.config.Name,
-							"acp_session_id", string(sessionID),
-						)...,
-					)
+				if err != nil {
+					return &sessionRPCError{
+						Operation: sessionAcquisitionLoad,
+						Err:       err,
+					}
 				}
-				return err
+				a.connections.observerMeta(
+					ctx,
+					call,
+					MetaOperationSessionLoad,
+					MetaSourceResponse,
+					response.Meta,
+				)
+				config = newSessionConfiguration(response.ConfigOptions)
+				infoContext(
+					ctx,
+					"acpagent: loaded ACP session",
+					append(
+						processLogFields(process),
+						"agent", a.config.Name,
+						"acp_session_id", string(sessionID),
+					)...,
+				)
+				return nil
 			},
 		)
 		return true, config, err
@@ -913,6 +927,19 @@ func closeACPSession(
 func isUnknownSessionError(err error) bool {
 	var requestErr *acpsdk.RequestError
 	return errors.As(err, &requestErr) && requestErr.Code == -32002
+}
+
+func isUnknownSessionRecoveryError(err error) bool {
+	var rpcErr *sessionRPCError
+	if !errors.As(err, &rpcErr) || rpcErr == nil {
+		return false
+	}
+	if rpcErr.Operation != sessionAcquisitionResume &&
+		rpcErr.Operation != sessionAcquisitionLoad {
+		return false
+	}
+	var requestErr *acpsdk.RequestError
+	return errors.As(rpcErr, &requestErr) && requestErr.Code == -32002
 }
 
 func computeLaunchFingerprint(config processConfig) (string, error) {
