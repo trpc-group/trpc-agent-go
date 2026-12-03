@@ -259,6 +259,61 @@ func TestMergeEnvironment(t *testing.T) {
 	require.Equal(t, []string{"A=3", "B=5", "C=4"}, got)
 }
 
+func TestOptionAdaptersAcceptTypedAndNilCallbacks(t *testing.T) {
+	t.Parallel()
+
+	var opts options
+	WithAuthMethodSelectorFunc(nil)(&opts)
+	require.Nil(t, opts.authMethodSelector)
+	WithAuthMethodSelectorFunc(func(
+		context.Context,
+		AuthChallenge,
+	) (AuthSelection, error) {
+		return AuthSelection{MethodID: "test"}, nil
+	})(&opts)
+	require.NotNil(t, opts.authMethodSelector)
+
+	WithMetaProvider(nil)(&opts)
+	require.Nil(t, opts.metaProvider)
+	WithMetaProviderFunc(nil)(&opts)
+	require.Nil(t, opts.metaProvider)
+	WithMetaProviderFunc(func(
+		context.Context,
+		MetaRequest,
+	) (map[string]any, error) {
+		return map[string]any{"source": "test"}, nil
+	})(&opts)
+	require.NotNil(t, opts.metaProvider)
+	meta, err := opts.metaProvider.Meta(context.Background(), MetaRequest{})
+	require.NoError(t, err)
+	require.Equal(t, "test", meta["source"])
+
+	WithMetaObserver(nil)(&opts)
+	require.Nil(t, opts.metaObserver)
+	WithMetaObserverFunc(nil)(&opts)
+	require.Nil(t, opts.metaObserver)
+	WithMetaObserverFunc(func(context.Context, InboundMeta) {})(&opts)
+	require.NotNil(t, opts.metaObserver)
+
+	WithExtensionMethodHandler(nil)(&opts)
+	require.Nil(t, opts.extensionHandler)
+	WithExtensionMethodHandlerFunc(nil)(&opts)
+	require.Nil(t, opts.extensionHandler)
+	WithExtensionMethodHandlerFunc(func(
+		context.Context,
+		ExtensionMethodCall,
+	) (any, error) {
+		return "handled", nil
+	})(&opts)
+	require.NotNil(t, opts.extensionHandler)
+	result, err := opts.extensionHandler.HandleExtensionMethod(
+		context.Background(),
+		ExtensionMethodCall{},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "handled", result)
+}
+
 func validACPOptions(t *testing.T) (string, []Option) {
 	t.Helper()
 	return "acp-test", []Option{

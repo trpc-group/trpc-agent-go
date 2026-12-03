@@ -12,6 +12,7 @@ package acpagent
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -86,6 +87,57 @@ func TestProcessFailureErrorIncludesStderrTail(t *testing.T) {
 	require.Contains(t, err.Error(), "fatal: startup failed")
 }
 
+func TestPlatformStderrWriterAcceptsArbitraryChunks(t *testing.T) {
+	t.Parallel()
+
+	writer := platformStderrWriter{}
+	payload := []byte("fallback stderr")
+	n, err := writer.Write(payload)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	n, err = writer.Write(nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	writer.writeStderrLine("test-agent", "fallback stderr")
+}
+
+func TestProcessStderrHandlesNilDestinationAndShortWrites(t *testing.T) {
+	t.Parallel()
+
+	var nilWriter *processStderr
+	n, err := nilWriter.Write([]byte("ignored"))
+	require.NoError(t, err)
+	require.Equal(t, len("ignored"), n)
+	nilWriter.Flush()
+	require.Empty(t, nilWriter.Tail())
+
+	writer := newProcessStderr("test-agent", nil)
+	n, err = writer.Write([]byte("retained"))
+	require.NoError(t, err)
+	require.Equal(t, len("retained"), n)
+	require.Equal(t, "retained", writer.Tail())
+
+	short := newProcessStderr("test-agent", shortStderrWriter{})
+	n, err = short.Write([]byte("short"))
+	require.Equal(t, len("short")-1, n)
+	require.ErrorIs(t, err, io.ErrShortWrite)
+}
+
+func TestStderrTailHandlesEmptyAndOverflowWrites(t *testing.T) {
+	t.Parallel()
+
+	tail := stderrTail{}
+	tail.write([]byte("ignored"))
+	require.Empty(t, tail.buf)
+
+	tail.max = 4
+	tail.write(nil)
+	tail.write([]byte("abcdef"))
+	require.Equal(t, "cdef", string(tail.buf))
+	tail.write([]byte("12"))
+	require.Equal(t, "ef12", string(tail.buf))
+}
+
 type testStderrLineSink struct {
 	lines *[]string
 }
@@ -96,4 +148,10 @@ func (testStderrLineSink) Write(p []byte) (int, error) {
 
 func (w testStderrLineSink) writeStderrLine(name string, line string) {
 	*w.lines = append(*w.lines, fmt.Sprintf("acpagent: %s stderr: %s", name, line))
+}
+
+type shortStderrWriter struct{}
+
+func (shortStderrWriter) Write(p []byte) (int, error) {
+	return len(p) - 1, nil
 }

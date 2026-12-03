@@ -316,6 +316,101 @@ func TestAgentConcurrentConnectAndClose(t *testing.T) {
 	require.Equal(t, lifecycleStopped, snapshotConnectionManager(acpAgent.connections).state)
 }
 
+func TestConnectionManagerRejectsClosedAndCanceledConnections(t *testing.T) {
+	t.Parallel()
+
+	closed := &connectionManager{closed: true}
+	process, err := closed.connectWithMeta(nil, metaCall{})
+	require.Nil(t, process)
+	require.ErrorIs(t, err, errAgentClosed)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	process, err = (&connectionManager{}).connect(canceledCtx)
+	require.Nil(t, process)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestConnectionManagerProcessHelpers(t *testing.T) {
+	t.Parallel()
+
+	var manager *connectionManager
+	require.Nil(t, manager.currentProcess())
+	require.Nil(t, (&connectionManager{closed: true}).currentProcess())
+
+	process := &processConnection{done: make(chan struct{})}
+	withCurrent := &connectionManager{current: process}
+	require.Same(t, process, withCurrent.currentProcess())
+	require.Nil(t, withCurrent.processError(process))
+	require.NoError(t, process.failureWithin(time.Millisecond))
+
+	var nilProcess *processConnection
+	require.ErrorIs(t, nilProcess.failureWithin(time.Millisecond), errProcessDone)
+	require.ErrorIs(t, nilProcess.failureError(), errProcessDone)
+	require.ErrorIs(t, withCurrent.processError(nil), errProcessDone)
+
+	process.waitErr = io.ErrUnexpectedEOF
+	close(process.done)
+	require.ErrorIs(t, withCurrent.processError(process), io.ErrUnexpectedEOF)
+	require.ErrorIs(t, process.failureWithin(time.Millisecond), io.ErrUnexpectedEOF)
+}
+
+func TestProcessConnectionStderrHelpers(t *testing.T) {
+	t.Parallel()
+
+	var process *processConnection
+	process.flushStderr()
+	require.Empty(t, process.stderrTail())
+	require.NoError(t, process.withStderr(nil))
+	require.ErrorIs(t, process.withStderr(errProcessDone), errProcessDone)
+
+	process = &processConnection{
+		stderr: &processStderr{
+			tail: stderrTail{
+				max: 64,
+				buf: []byte("startup failed"),
+			},
+		},
+	}
+	err := process.withStderr(errProcessDone)
+	require.ErrorIs(t, err, errProcessDone)
+	require.ErrorContains(t, err, "startup failed")
+
+	err = processFailureError(nil, "")
+	require.ErrorContains(t, err, "process exited")
+	err = processFailureError(nil, "fatal detail")
+	require.ErrorContains(t, err, "fatal detail")
+}
+
+func TestConnectionManagerRetireProcessCancelsProcess(t *testing.T) {
+	t.Parallel()
+
+	stdin := newBlockingWriteCloser()
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+	process := &processConnection{
+		stdin:       stdin,
+		ctx:         processCtx,
+		cancel:      cancelProcess,
+		done:        make(chan struct{}),
+		activeTurns: newActiveTurnRegistry(),
+	}
+	manager := &connectionManager{
+		state:   lifecycleRunning,
+		current: process,
+	}
+
+	manager.retireProcess(nil, errProcessDone)
+	manager.retireProcess(process, errProcessDone)
+	require.Nil(t, manager.current)
+	require.Equal(t, lifecycleStopped, manager.state)
+	require.ErrorIs(t, processCtx.Err(), context.Canceled)
+	select {
+	case <-stdin.closed:
+	default:
+		t.Fatal("retiring a process did not close stdin")
+	}
+}
+
 type testConnectionSnapshot struct {
 	state      lifecycleState
 	generation uint64

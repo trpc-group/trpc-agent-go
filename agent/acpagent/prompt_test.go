@@ -11,7 +11,9 @@ package acpagent
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"math"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
 
 func TestPromptContentFromMessageSupportsTextAndResourceLinks(t *testing.T) {
@@ -438,6 +441,272 @@ func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
 		t.Fatal("blocked stdin was not closed during process retirement")
 	}
 	require.True(t, binding.retired.Load())
+}
+
+func TestPromptBindingCurrentValidatesSessionAndProcess(t *testing.T) {
+	t.Parallel()
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	}
+	process := &processConnection{generation: 2}
+	manager := &connectionManager{current: process}
+	store := newACPSessionStore()
+	acpAgent := &ACPAgent{
+		sessions:    store,
+		connections: manager,
+	}
+	binding := &acpSession{
+		key:        key,
+		id:         "session-1",
+		generation: 2,
+		process:    process,
+		promptGate: make(chan struct{}, 1),
+	}
+	store.put(binding)
+
+	var nilAgent *ACPAgent
+	require.False(t, nilAgent.promptBindingCurrent(binding))
+	require.False(t, acpAgent.promptBindingCurrent(nil))
+	require.True(t, acpAgent.promptBindingCurrent(binding))
+
+	binding.retire()
+	require.False(t, acpAgent.promptBindingCurrent(binding))
+	binding.retired.Store(false)
+
+	require.False(t, (&ACPAgent{
+		connections: manager,
+	}).promptBindingCurrent(binding))
+	require.False(t, (&ACPAgent{
+		sessions: store,
+	}).promptBindingCurrent(binding))
+
+	withoutProcess := &acpSession{
+		key:        key,
+		id:         "session-2",
+		generation: 2,
+		promptGate: make(chan struct{}, 1),
+	}
+	store.put(withoutProcess)
+	require.False(t, acpAgent.promptBindingCurrent(withoutProcess))
+
+	store.put(binding)
+	manager.current = &processConnection{generation: 2}
+	require.False(t, acpAgent.promptBindingCurrent(binding))
+	manager.current = process
+	binding.generation = 1
+	require.False(t, acpAgent.promptBindingCurrent(binding))
+}
+
+func TestAcquirePromptSessionReportsRetiredBindingAndReplacementFailure(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := &ACPAgent{
+		config:      processConfig{Name: "test-agent"},
+		sessions:    newACPSessionStore(),
+		connections: &connectionManager{closed: true},
+	}
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	})
+	stale := &acpSession{
+		key:        session.Key{AppName: "app", UserID: "user", SessionID: "session"},
+		promptGate: make(chan struct{}, 1),
+	}
+	stale.promptGate <- struct{}{}
+	stale.retire()
+
+	next, err := acpAgent.acquirePromptSession(
+		context.Background(),
+		invocation,
+		stale,
+	)
+	require.Nil(t, next)
+	require.ErrorIs(t, err, errSessionRetired)
+	require.ErrorIs(t, err, errAgentClosed)
+}
+
+func TestCancelPromptAndWaitReturnsCompletedResult(t *testing.T) {
+	t.Parallel()
+
+	results := make(chan promptResult, 1)
+	results <- promptResult{}
+	require.NoError(t, (&ACPAgent{}).cancelPromptAndWait(
+		context.Background(),
+		nil,
+		nil,
+		results,
+	))
+}
+
+func TestClearPromptSessionStateIgnoresUnavailableOrReplacedSession(t *testing.T) {
+	t.Parallel()
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	}
+	store := newACPSessionStore()
+	acpAgent := &ACPAgent{sessions: store}
+	stale := &acpSession{key: key, id: "session-1"}
+
+	require.NoError(t, acpAgent.clearPromptSessionState(
+		context.Background(),
+		nil,
+		stale,
+	))
+	require.NoError(t, acpAgent.clearPromptSessionState(
+		context.Background(),
+		&agent.Invocation{},
+		stale,
+	))
+	require.NoError(t, acpAgent.clearPromptSessionState(
+		context.Background(),
+		&agent.Invocation{Session: &session.Session{}},
+		stale,
+	))
+
+	replacement := &acpSession{key: key, id: "session-2"}
+	store.put(replacement)
+	require.NoError(t, acpAgent.clearPromptSessionState(
+		context.Background(),
+		&agent.Invocation{
+			Session:        &session.Session{},
+			SessionService: inmemory.NewSessionService(),
+		},
+		stale,
+	))
+}
+
+func TestPromptRPCContextAndDeliveryStopFollowProcessLifetime(t *testing.T) {
+	t.Parallel()
+
+	rpcCtx, cancelRPC := promptRPCContext(context.Background(), nil)
+	cancelRPC()
+	require.ErrorIs(t, rpcCtx.Err(), context.Canceled)
+
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
+	turn := newActiveTurn(context.Background(), nil, func() {})
+	done := watchPromptDelivery(
+		deliveryCtx,
+		turn,
+		processCtx,
+		make(chan struct{}),
+		cancelDelivery,
+	)
+	cancelProcess()
+	select {
+	case <-deliveryCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("prompt delivery did not stop after process exit")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("prompt delivery watcher did not stop")
+	}
+}
+
+func TestToolRawOutputTextConversion(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		raw     any
+		want    string
+		wantErr bool
+	}{
+		{name: "nil"},
+		{name: "string", raw: "raw output", want: "raw output"},
+		{name: "bytes", raw: []byte("byte output"), want: "byte output"},
+		{
+			name: "json string",
+			raw:  json.RawMessage(`"json string"`),
+			want: "json string",
+		},
+		{
+			name: "json object",
+			raw:  json.RawMessage(`{"key":"value"}`),
+			want: `{"key":"value"}`,
+		},
+		{
+			name: "structured value",
+			raw: map[string]any{
+				"count": 1,
+			},
+			want: `{"count":1}`,
+		},
+		{
+			name:    "unsupported value",
+			raw:     math.Inf(1),
+			wantErr: true,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := toolRawOutputText(test.raw)
+			if test.wantErr {
+				require.ErrorContains(t, err, "marshal tool call raw output")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestToolResultContentFallsBackToStructuredContent(t *testing.T) {
+	t.Parallel()
+
+	content := []acpsdk.ToolCallContent{
+		{
+			Content: &acpsdk.ToolCallContentContent{
+				Content: acpsdk.TextBlock("fallback text"),
+			},
+		},
+		acpsdk.ToolDiffContent("notes.txt", "new content", "old content"),
+	}
+	got, err := toolResultContent("", true, content)
+	require.NoError(t, err)
+	require.Contains(t, got, "fallback text")
+	require.Contains(t, got, "notes.txt")
+
+	got, err = toolResultContent(math.Inf(1), true, content)
+	require.Empty(t, got)
+	require.ErrorContains(t, err, "marshal tool call raw output")
+}
+
+func TestSessionUpdateTranslatorRejectsMalformedToolUpdates(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	events, err := translator.toolCallEvent(nil)
+	require.NoError(t, err)
+	require.Empty(t, events)
+	events, err = translator.toolCallUpdateEvent(nil)
+	require.NoError(t, err)
+	require.Empty(t, events)
+
+	_, err = translator.toolCallEvent(&acpsdk.SessionUpdateToolCall{
+		ToolCallId: "tool-1",
+		RawInput:   func() {},
+	})
+	require.ErrorContains(t, err, "marshal tool call input")
+
+	_, err = translator.toolCallUpdateEvent(&acpsdk.SessionToolCallUpdate{
+		ToolCallId: "tool-2",
+		RawInput:   func() {},
+	})
+	require.ErrorContains(t, err, "marshal tool call update input")
 }
 
 func TestEmitTerminalErrorRedactsRPCDataFromLogs(t *testing.T) {
