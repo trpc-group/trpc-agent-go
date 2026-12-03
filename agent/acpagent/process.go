@@ -75,7 +75,6 @@ type connectionManager struct {
 	metaProvider        MetaProvider
 	metaObserver        MetaObserver
 	extension           ExtensionMethodHandler
-	idleTimeout         time.Duration
 
 	mu         sync.Mutex
 	startMu    sync.Mutex
@@ -86,12 +85,6 @@ type connectionManager struct {
 	closed     bool
 	closeOnce  sync.Once
 	closeErr   error
-
-	activityMu         sync.Mutex
-	activeOperations   int
-	activityGeneration uint64
-	idleTimer          *time.Timer
-	activityClosed     bool
 }
 
 func newConnectionManager(
@@ -115,7 +108,6 @@ func newConnectionManager(
 		metaProvider:        metaProvider,
 		metaObserver:        metaObserver,
 		extension:           extension,
-		idleTimeout:         config.IdleTimeout,
 	}
 }
 
@@ -220,6 +212,18 @@ func (m *connectionManager) connectWithMeta(
 	)
 
 	return process, nil
+}
+
+func (m *connectionManager) currentProcess() *processConnection {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	return m.current
 }
 
 func (m *connectionManager) startProcess() (*processConnection, error) {
@@ -345,7 +349,6 @@ func (m *connectionManager) stopStartedProcess(process *processConnection) {
 func (m *connectionManager) close() error {
 	m.closeOnce.Do(func() {
 		debugContext(context.Background(), "acpagent: closing connection", "agent", m.config.Name)
-		m.stopIdleTimer()
 		m.mu.Lock()
 		m.closed = true
 		process := m.current
@@ -409,112 +412,6 @@ func (m *connectionManager) waitStartup(startup *startupAttempt) error {
 	case <-timer.C:
 		return fmt.Errorf("acpagent: close startup: %w", context.DeadlineExceeded)
 	}
-}
-
-func (m *connectionManager) beginActivity() func() {
-	m.activityMu.Lock()
-	m.activityGeneration++
-	m.activeOperations++
-	m.stopIdleTimerLocked()
-	m.activityMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			m.activityMu.Lock()
-			if m.activeOperations > 0 {
-				m.activeOperations--
-			}
-			if m.activeOperations == 0 {
-				m.scheduleIdleLocked()
-			}
-			m.activityMu.Unlock()
-		})
-	}
-}
-
-func (m *connectionManager) scheduleIdleLocked() {
-	if m.activityClosed || m.idleTimeout <= 0 || m.idleTimer != nil {
-		return
-	}
-	m.activityGeneration++
-	generation := m.activityGeneration
-	m.idleTimer = time.AfterFunc(m.idleTimeout, func() {
-		m.reclaimIdleProcess(generation)
-	})
-}
-
-func (m *connectionManager) stopIdleTimer() {
-	m.activityMu.Lock()
-	m.activityGeneration++
-	m.activityClosed = true
-	m.stopIdleTimerLocked()
-	m.activityMu.Unlock()
-}
-
-func (m *connectionManager) stopIdleTimerLocked() {
-	if m.idleTimer != nil {
-		m.idleTimer.Stop()
-		m.idleTimer = nil
-	}
-}
-
-func (m *connectionManager) reclaimIdleProcess(generation uint64) {
-	m.activityMu.Lock()
-	if m.activityClosed ||
-		m.activityGeneration != generation ||
-		m.activeOperations > 0 {
-		m.activityMu.Unlock()
-		return
-	}
-	m.idleTimer = nil
-	defer m.activityMu.Unlock()
-
-	m.startMu.Lock()
-	defer m.startMu.Unlock()
-
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
-	}
-	process := m.current
-	if process == nil {
-		m.mu.Unlock()
-		return
-	}
-	m.state = lifecycleClosing
-	m.mu.Unlock()
-	infoContext(
-		context.Background(),
-		"acpagent: reclaiming idle process",
-		append(
-			processLogFields(process),
-			"agent", m.config.Name,
-			"idle_timeout", m.idleTimeout,
-		)...,
-	)
-
-	closeErr := m.closeProcess(process)
-	m.mu.Lock()
-	if m.current == process {
-		m.current = nil
-	}
-	m.state = lifecycleStopped
-	m.mu.Unlock()
-	if closeErr != nil {
-		warnContext(
-			context.Background(),
-			"acpagent: idle process close failed",
-			append(processLogFields(process), "agent", m.config.Name, "error", closeErr)...,
-		)
-		return
-	}
-	infoContext(
-		context.Background(),
-		"acpagent: reclaimed idle process",
-		append(processLogFields(process), "agent", m.config.Name)...,
-	)
 }
 
 func (m *connectionManager) closeProcess(process *processConnection) error {

@@ -37,11 +37,10 @@ var agentArgs = []string{
 }
 
 var (
-	workDir     = flag.String("work-dir", ".", "ACP agent working directory")
-	userID      = flag.String("user-id", "demo-user", "Framework user ID")
-	sessionID   = flag.String("session-id", uuid.NewString(), "Framework session ID")
-	idleTimeout = flag.Duration("idle-timeout", 0, "ACP process idle timeout; zero disables")
-	extraArgs   clienthelper.StringListFlag
+	workDir   = flag.String("work-dir", ".", "ACP agent working directory")
+	userID    = flag.String("user-id", "demo-user", "Framework user ID")
+	sessionID = flag.String("session-id", uuid.NewString(), "Framework session ID")
+	extraArgs clienthelper.StringListFlag
 )
 
 func init() {
@@ -62,7 +61,6 @@ func main() {
 		acpagent.WithCommand("npx"),
 		acpagent.WithArgs(args...),
 		acpagent.WithWorkDir(absoluteWorkDir),
-		acpagent.WithIdleTimeout(*idleTimeout),
 		acpagent.WithStderrWriter(os.Stderr),
 		acpagent.WithAuthMethodSelectorFunc(selectGeminiAPIAuth),
 	)

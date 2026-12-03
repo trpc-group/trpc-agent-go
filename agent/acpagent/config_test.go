@@ -87,15 +87,6 @@ func TestNewValidatesOptions(t *testing.T) {
 			want: "work directory contains a NUL byte",
 		},
 		{
-			name: "negative idle timeout",
-			options: []Option{
-				WithCommand("agent"),
-				WithWorkDir(workDir),
-				WithIdleTimeout(-time.Second),
-			},
-			want: "idle timeout must not be negative",
-		},
-		{
 			name: "zero initialize timeout",
 			options: []Option{
 				WithCommand("agent"),
@@ -186,7 +177,6 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 		WithDescription("test agent"),
 		WithArgs(args...),
 		WithEnv(env...),
-		WithIdleTimeout(time.Second),
 		WithInitializeTimeout(2*time.Second),
 		WithTerminalAuthHandler(noopTerminalAuth),
 		WithStderrWriter(nil),
@@ -202,7 +192,6 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 	env[0] = "ACP_TEST=mutated"
 	require.Equal(t, []string{"--mode", "test"}, acpAgent.config.Args)
 	require.Equal(t, []string{"ACP_TEST=1"}, acpAgent.config.Env)
-	require.Equal(t, time.Second, acpAgent.config.IdleTimeout)
 	require.Equal(t, 2*time.Second, acpAgent.config.InitializeTimeout)
 	require.Equal(t, testConnectionSnapshot{
 		state: lifecycleStopped,

@@ -184,11 +184,7 @@ Use `/model` to print the exact advertised value before changing it.
 | `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared ACP process after this idle duration; zero disables recycling | `0` (disabled) |
 | `-arg` | Additional argument passed to `dsh --profile acp`; may be repeated | none |
-
-Unlike the generic ACP client example, this dedicated example disables idle
-process recycling by default. Set a positive duration to enable it.
 
 ## Tool permissions
 
@@ -213,7 +209,7 @@ the application's authorization rules, then returns allow, deny, or ask.
   `authenticate` as an immediate success and requires provider credentials
   through its normal profile configuration.
 - Persistent sessions can be listed, resumed, and closed. `acpagent` uses
-  `session/resume` after process recycling and `session/close` for
+  `session/resume` after a process restart and `session/close` for
   `/close-session`.
 - DSH accepts text, resource links, and supported raster images. This example
   sends text prompts, and the locally verified profile advertised `image=false`.
@@ -246,7 +242,7 @@ example or `acpagent` does not use a supported capability.
 | `agentCapabilities.mcpCapabilities` | `acp` | ✗ | Not advertised; MCP over the existing ACP connection is unsupported. |
 | MCP | ACP `mcpServers` in session lifecycle requests | ✓ | Stdio and Streamable HTTP declarations are validated before session publication. |
 | `agentCapabilities.sessionCapabilities` | `list` / `session/list` | ✓ | Lists persisted resumable sessions newest first. Not used by `acpagent`. |
-| `agentCapabilities.sessionCapabilities` | `resume` / `session/resume` | ✓ | Restores a persisted session without replaying old updates. Preferred by `acpagent` after process recycling. |
+| `agentCapabilities.sessionCapabilities` | `resume` / `session/resume` | ✓ | Restores a persisted session without replaying old updates. Preferred by `acpagent` after a process restart. |
 | `agentCapabilities.sessionCapabilities` | `close` / `session/close` | ✓ | Cancels and drains the addressed session. Used by `/close-session`. |
 | `agentCapabilities.sessionCapabilities` | `delete` / `session/delete` | ✗ | Not advertised. |
 | `agentCapabilities.sessionCapabilities` | `fork` / `session/fork` | ✗ | Not advertised. |

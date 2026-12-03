@@ -25,7 +25,6 @@ type options struct {
 	args                []string
 	env                 []string
 	workDir             string
-	idleTimeout         time.Duration
 	initializeTimeout   time.Duration
 	authMethodSelector  AuthMethodSelector
 	terminalAuthHandler TerminalAuthHandler
@@ -72,15 +71,6 @@ func WithEnv(env ...string) Option {
 func WithWorkDir(workDir string) Option {
 	return func(options *options) {
 		options.workDir = workDir
-	}
-}
-
-// WithIdleTimeout sets the shared process idle recycling timeout.
-//
-// Zero disables idle recycling.
-func WithIdleTimeout(timeout time.Duration) Option {
-	return func(options *options) {
-		options.idleTimeout = timeout
 	}
 }
 

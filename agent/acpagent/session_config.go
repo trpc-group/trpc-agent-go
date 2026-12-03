@@ -506,8 +506,10 @@ func (a *ACPAgent) SessionConfigBooleanOptions(
 // SetSessionConfigSelectOption sets a select value for an active ACP session.
 //
 // The call waits for an active Prompt to finish before applying the value. It
-// returns ErrSessionNotActive when no binding exists, and returns the exported
-// config validation errors when the option or value is not advertised.
+// returns ErrSessionNotActive when no current binding exists, including after
+// the ACP process exits until a later prompt recovers the session. It returns
+// the exported config validation errors when the option or value is not
+// advertised.
 func (a *ACPAgent) SetSessionConfigSelectOption(
 	ctx context.Context,
 	key session.Key,
@@ -527,8 +529,10 @@ func (a *ACPAgent) SetSessionConfigSelectOption(
 // SetSessionConfigBooleanOption sets a boolean value for an active ACP session.
 //
 // The call waits for an active Prompt to finish before applying the value. It
-// returns ErrSessionNotActive when no binding exists, and returns the exported
-// config validation errors when the option is not advertised or has another type.
+// returns ErrSessionNotActive when no current binding exists, including after
+// the ACP process exits until a later prompt recovers the session. It returns
+// the exported config validation errors when the option is not advertised or
+// has another type.
 func (a *ACPAgent) SetSessionConfigBooleanOption(
 	ctx context.Context,
 	key session.Key,
@@ -562,26 +566,10 @@ func (a *ACPAgent) setSessionConfigOption(
 	if err := key.CheckSessionKey(); err != nil {
 		return fmt.Errorf("acpagent: invalid session key: %w", err)
 	}
-	releaseActivity := a.connections.beginActivity()
-	defer releaseActivity()
-
-	binding := a.sessions.lookup(key)
-	if binding == nil {
-		return ErrSessionNotActive
-	}
-	if err := binding.acquirePrompt(ctx); err != nil {
-		return err
-	}
-	defer binding.releasePrompt()
-
-	nextBinding, release, err := a.ensureConfigSessionBinding(ctx, binding)
+	binding, release, err := a.acquireConfigSessionBinding(ctx, key)
 	if err != nil {
 		return err
 	}
-	if nextBinding == nil || release == nil {
-		return ErrSessionNotActive
-	}
-	binding = nextBinding
 	defer release()
 
 	config, configRevision := binding.sessionConfigState()
@@ -653,45 +641,47 @@ func (a *ACPAgent) setSessionConfigOption(
 	return nil
 }
 
-func (a *ACPAgent) ensureConfigSessionBinding(
+func (a *ACPAgent) acquireConfigSessionBinding(
 	ctx context.Context,
-	binding *acpSession,
+	key session.Key,
 ) (*acpSession, func(), error) {
-	call := metaCallForKey(binding.key)
-	call.acpSessionID = string(binding.id)
-	process, err := a.connections.connectWithMeta(ctx, call)
-	if err != nil {
-		return nil, nil, err
-	}
-	if binding.process == process && binding.generation == process.generation {
-		return binding, func() {}, nil
-	}
-
-	supported, config, err := a.restoreACPSession(ctx, process, binding.id, call)
-	if err != nil {
-		if isUnknownSessionRecoveryError(err) {
-			a.sessions.remove(binding.key, binding)
-			return nil, nil, errors.Join(ErrSessionNotActive, err)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-		return nil, nil, err
-	}
-	if !supported {
-		return nil, nil, ErrSessionNotActive
-	}
 
-	rebound := a.newSessionBinding(
-		binding.key,
-		binding.id,
-		process,
-		binding.createdAt,
-		nil,
-		config,
-	)
-	if err := rebound.acquirePrompt(ctx); err != nil {
-		return nil, nil, err
+		binding := a.sessions.lookup(key)
+		if binding == nil {
+			return nil, nil, ErrSessionNotActive
+		}
+		if err := binding.acquirePrompt(ctx); err != nil {
+			if errors.Is(err, errSessionRetired) {
+				if current := a.sessions.lookup(key); current != nil && current != binding {
+					continue
+				}
+				return nil, nil, ErrSessionNotActive
+			}
+			return nil, nil, err
+		}
+		if a.sessions.lookup(key) != binding {
+			binding.releasePrompt()
+			continue
+		}
+
+		// The binding may be replaced while this caller waits for its gate.
+		// Revalidate after reading process state before sending anything.
+		process := a.connections.currentProcess()
+		if a.sessions.lookup(key) != binding {
+			binding.releasePrompt()
+			continue
+		}
+		if process == nil ||
+			binding.process != process ||
+			binding.generation != process.generation ||
+			a.connections.processError(process) != nil {
+			binding.releasePrompt()
+			return nil, nil, ErrSessionNotActive
+		}
+		return binding, binding.releasePrompt, nil
 	}
-	a.sessions.put(rebound)
-	return rebound, func() {
-		rebound.releasePrompt()
-	}, nil
 }

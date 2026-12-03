@@ -39,7 +39,6 @@ var (
 	workDir     = flag.String("work-dir", ".", "ACP agent working directory")
 	userID      = flag.String("user-id", "demo-user", "Framework user ID")
 	sessionID   = flag.String("session-id", uuid.NewString(), "Framework session ID")
-	idleTimeout = flag.Duration("idle-timeout", 0, "ACP process idle timeout; zero disables")
 	gatewayAuth = flag.Bool("gateway-auth", false, "Enable gateway authentication with placeholder metadata; replace values before use")
 	extraArgs   clienthelper.StringListFlag
 )
@@ -62,7 +61,6 @@ func main() {
 		acpagent.WithCommand("npx"),
 		acpagent.WithArgs(args...),
 		acpagent.WithWorkDir(absoluteWorkDir),
-		acpagent.WithIdleTimeout(*idleTimeout),
 		acpagent.WithStderrWriter(os.Stderr),
 		acpagent.WithAuthMethodSelectorFunc(newAuthMethodSelector(*gatewayAuth)),
 		acpagent.WithMetaProviderFunc(newGatewayMetaProvider(*gatewayAuth)),

@@ -505,7 +505,7 @@ func TestSessionConfigUpdateProducesExtensionEvent(t *testing.T) {
 	require.True(t, snapshot.BooleanOptions[0].CurrentValue)
 }
 
-func TestSetSessionConfigOptionRestoresRecycledProcess(t *testing.T) {
+func TestSetSessionConfigOptionAfterProcessExitDoesNotRebind(t *testing.T) {
 	t.Parallel()
 
 	acpAgent := newHelperAgentWithConfig(
@@ -513,26 +513,76 @@ func TestSetSessionConfigOptionRestoresRecycledProcess(t *testing.T) {
 		"resume_success",
 		io.Discard,
 		false,
-		func(config *processConfig) {
-			config.IdleTimeout = 100 * time.Millisecond
-		},
+		nil,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
 	)
 	service := inmemory.NewSessionService()
 	key := session.Key{
 		AppName:   "app",
 		UserID:    "user",
-		SessionID: "config-recycle",
+		SessionID: "config-restart",
 	}
-	_, err := acpAgent.acquireSession(
+	binding, err := acpAgent.acquireSession(
 		context.Background(),
 		newSessionInvocation(t, service, key),
 	)
 	require.NoError(t, err)
 
-	require.Eventually(t, func() bool {
-		return snapshotConnectionManager(acpAgent.connections).state == lifecycleStopped
-	}, 3*time.Second, 10*time.Millisecond)
+	acpAgent.connections.retireProcess(binding.process, context.Canceled)
+	requireProcessDone(t, binding.process)
+
+	err = acpAgent.SetSessionConfigSelectOption(
+		context.Background(),
+		key,
+		"model",
+		"model-2",
+	)
+	require.ErrorIs(t, err, ErrSessionNotActive)
+	require.Same(t, binding, acpAgent.sessions.lookup(key))
+	require.Equal(t, uint64(1),
+		snapshotConnectionManager(acpAgent.connections).generation)
+}
+
+func TestSetSessionConfigOptionWorksAfterPromptRecoversProcess(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithConfig(
+		t,
+		"resume_success",
+		io.Discard,
+		false,
+		nil,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "config-recovered",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	binding, err := acpAgent.acquireSession(
+		context.Background(),
+		invocation,
+	)
+	require.NoError(t, err)
+
+	acpAgent.connections.retireProcess(binding.process, context.Canceled)
+	requireProcessDone(t, binding.process)
+
+	invocation.Message = model.NewUserMessage("recover the session")
+	events, err := acpAgent.Run(context.Background(), invocation)
+	require.NoError(t, err)
+	for evt := range events {
+		require.Nil(t, evt.Error)
+	}
+
+	recovered := acpAgent.sessions.lookup(key)
+	require.NotNil(t, recovered)
+	require.NotSame(t, binding, recovered)
+	require.Equal(t, binding.id, recovered.id)
+	require.Equal(t, uint64(2),
+		snapshotConnectionManager(acpAgent.connections).generation)
 
 	require.NoError(t, acpAgent.SetSessionConfigSelectOption(
 		context.Background(),
@@ -543,48 +593,6 @@ func TestSetSessionConfigOptionRestoresRecycledProcess(t *testing.T) {
 	options, ok := acpAgent.SessionConfigSelectOptions(key)
 	require.True(t, ok)
 	require.Equal(t, "model-2", options[0].CurrentValue)
-	require.Equal(t, lifecycleRunning,
-		snapshotConnectionManager(acpAgent.connections).state)
-}
-
-func TestSetSessionConfigOptionUnknownRestoredSessionIsInactive(t *testing.T) {
-	t.Parallel()
-
-	acpAgent := newHelperAgentWithConfig(
-		t,
-		"resume_unknown",
-		io.Discard,
-		false,
-		func(config *processConfig) {
-			config.IdleTimeout = 100 * time.Millisecond
-		},
-		WithAuthMethodSelectorFunc(agentLoginSelector()),
-	)
-	service := inmemory.NewSessionService()
-	key := session.Key{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "config-unknown",
-	}
-	_, err := acpAgent.acquireSession(
-		context.Background(),
-		newSessionInvocation(t, service, key),
-	)
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		return snapshotConnectionManager(acpAgent.connections).state == lifecycleStopped
-	}, 3*time.Second, 10*time.Millisecond)
-
-	err = acpAgent.SetSessionConfigSelectOption(
-		context.Background(),
-		key,
-		"model",
-		"model-2",
-	)
-	require.ErrorIs(t, err, ErrSessionNotActive)
-	_, ok := acpAgent.SessionConfigSelectOptions(key)
-	require.False(t, ok)
 }
 
 func TestPromptConfigUpdateIsCachedAndEmitted(t *testing.T) {
@@ -634,4 +642,13 @@ func newConfigTestAgent(t *testing.T, mode string) (*ACPAgent, session.Key) {
 	)
 	require.NoError(t, err)
 	return acpAgent, key
+}
+
+func requireProcessDone(t *testing.T, process *processConnection) {
+	t.Helper()
+	select {
+	case <-process.done:
+	case <-time.After(time.Second):
+		t.Fatal("retired process did not stop")
+	}
 }

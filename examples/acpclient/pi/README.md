@@ -79,12 +79,7 @@ ACP session. Pi rejects `sse` entries; use streamable HTTP for remote servers.
 | `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework Session ID | generated UUID |
-| `-idle-timeout` | Recycle the shared ACP process after this idle duration; zero disables recycling | `0` (disabled) |
 | `-arg` | Additional argument passed to `npx -y pi-acp`; may be repeated | none |
-
-Unlike the generic ACP client example, this dedicated example disables idle
-process recycling by default (`-idle-timeout=0`). Set a positive duration to
-enable it.
 
 ## Interactive commands
 
