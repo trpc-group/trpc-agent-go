@@ -152,6 +152,7 @@ func (a *ACPAgent) runPrompt(
 		<-deliveryWatcherDone
 	}()
 	cancelOverflowedPrompt := func(emitTerminal bool) {
+		cancel()
 		if err := a.cancelPromptAndWait(
 			ctx,
 			invocation,
@@ -232,20 +233,84 @@ func (a *ACPAgent) runPrompt(
 				a.emitTerminalError(ctx, invocation, session, out, promptContextError(ctx))
 				return
 			}
-			for {
-				select {
-				case notification := <-turn.updates:
-					updates, err := translator.translate(notification)
-					if err != nil {
-						a.emitTerminalError(ctx, invocation, session, out, err)
-						return
+			if a.drainPromptResultUpdates(
+				ctx,
+				deliveryCtx,
+				invocation,
+				session,
+				turn,
+				translator,
+				out,
+			) {
+				return
+			}
+			if result.err != nil {
+				terminalErr := result.err
+				if ctx.Err() == nil {
+					if processErr := session.process.failureWithin(
+						200 * time.Millisecond,
+					); processErr != nil {
+						terminalErr = processErr
 					}
-					for _, update := range updates {
-						if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
-							return
-						}
-					}
-				default:
+				}
+				if turnErr := turn.failureError(); turnErr != nil {
+					terminalErr = turnErr
+				}
+				a.emitTerminalError(ctx, invocation, session, out, terminalErr)
+				return
+			}
+			a.connections.observerMeta(
+				ctx,
+				call,
+				MetaOperationSessionPrompt,
+				MetaSourceResponse,
+				result.response.Meta,
+			)
+			final := translator.finalEvent(result.response)
+			if err := a.emitEvent(deliveryCtx, invocation, session, out, final); err != nil {
+				return
+			}
+			completionFields := append(
+				fields,
+				"duration", time.Since(started),
+				"stop_reason", string(result.response.StopReason),
+				"text_bytes", len(translator.text.String()),
+				"reasoning_bytes", len(translator.reasoning.String()),
+				"tool_count", len(translator.tools),
+			)
+			if result.response.Usage != nil {
+				completionFields = append(
+					completionFields,
+					"input_tokens", result.response.Usage.InputTokens,
+					"output_tokens", result.response.Usage.OutputTokens,
+					"total_tokens", result.response.Usage.TotalTokens,
+				)
+			}
+			debugContext(ctx, "acpagent: prompt completed", completionFields...)
+			return
+		}
+	}
+}
+
+func (a *ACPAgent) drainPromptResultUpdates(
+	ctx context.Context,
+	deliveryCtx context.Context,
+	invocation *agent.Invocation,
+	session *acpSession,
+	turn *activeTurn,
+	translator *sessionUpdateTranslator,
+	out chan<- *event.Event,
+) bool {
+	for {
+		select {
+		case notification := <-turn.updates:
+			updates, err := translator.translate(notification)
+			if err != nil {
+				a.emitTerminalError(ctx, invocation, session, out, err)
+				return true
+			}
+			for _, update := range updates {
+				if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
 					if turn.hasOverflowed() {
 						a.emitTerminalError(
 							ctx,
@@ -254,54 +319,22 @@ func (a *ACPAgent) runPrompt(
 							out,
 							errSessionUpdateOverflow,
 						)
-						return
 					}
-					if result.err != nil {
-						terminalErr := result.err
-						if ctx.Err() == nil {
-							if processErr := session.process.failureWithin(
-								200 * time.Millisecond,
-							); processErr != nil {
-								terminalErr = processErr
-							}
-						}
-						if turnErr := turn.failureError(); turnErr != nil {
-							terminalErr = turnErr
-						}
-						a.emitTerminalError(ctx, invocation, session, out, terminalErr)
-						return
-					}
-					a.connections.observerMeta(
-						ctx,
-						call,
-						MetaOperationSessionPrompt,
-						MetaSourceResponse,
-						result.response.Meta,
-					)
-					final := translator.finalEvent(result.response)
-					if err := a.emitEvent(deliveryCtx, invocation, session, out, final); err != nil {
-						return
-					}
-					completionFields := append(
-						fields,
-						"duration", time.Since(started),
-						"stop_reason", string(result.response.StopReason),
-						"text_bytes", len(translator.text.String()),
-						"reasoning_bytes", len(translator.reasoning.String()),
-						"tool_count", len(translator.tools),
-					)
-					if result.response.Usage != nil {
-						completionFields = append(
-							completionFields,
-							"input_tokens", result.response.Usage.InputTokens,
-							"output_tokens", result.response.Usage.OutputTokens,
-							"total_tokens", result.response.Usage.TotalTokens,
-						)
-					}
-					debugContext(ctx, "acpagent: prompt completed", completionFields...)
-					return
+					return true
 				}
 			}
+		default:
+			if turn.hasOverflowed() {
+				a.emitTerminalError(
+					ctx,
+					invocation,
+					session,
+					out,
+					errSessionUpdateOverflow,
+				)
+				return true
+			}
+			return false
 		}
 	}
 }
