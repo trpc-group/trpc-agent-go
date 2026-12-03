@@ -306,6 +306,29 @@ func TestPermissionToolNameFallsBackToTitle(t *testing.T) {
 	require.Equal(t, "Edit file", projected.ToolName)
 }
 
+func TestPermissionToolNamePrefersProgrammaticName(t *testing.T) {
+	t.Parallel()
+
+	request := permissionTestRequest("session-1")
+	request.ToolCall.Name = acpsdk.Ptr(" read_file ")
+	projected, err := permissionRequestFromACP(request.ToolCall)
+	require.NoError(t, err)
+	require.Equal(t, "read_file", projected.ToolName)
+	require.Equal(t, "read_file", projected.Declaration.Name)
+	require.Equal(t, "Edit file", projected.Declaration.Description)
+}
+
+func TestPermissionToolNameFallsBackFromBlankProgrammaticName(t *testing.T) {
+	t.Parallel()
+
+	request := permissionTestRequest("session-1")
+	request.ToolCall.Name = acpsdk.Ptr("   ")
+	projected, err := permissionRequestFromACP(request.ToolCall)
+	require.NoError(t, err)
+	require.Equal(t, "write_file", projected.ToolName)
+	require.Equal(t, "write_file", projected.Declaration.Name)
+}
+
 func activeTurnWithPolicy(policy tool.PermissionPolicy) *activeTurn {
 	return &activeTurn{
 		ctx: context.Background(),

@@ -236,6 +236,11 @@ func permissionRequestFromACP(
 }
 
 func permissionToolName(toolCall acpsdk.ToolCallUpdate, title string) string {
+	if toolCall.Name != nil {
+		if name := strings.TrimSpace(*toolCall.Name); name != "" {
+			return name
+		}
+	}
 	if name, ok := toolCall.Meta[permissionMetaToolName].(string); ok {
 		if name = strings.TrimSpace(name); name != "" {
 			return name
