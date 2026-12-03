@@ -197,6 +197,7 @@ func TestToolSearchRejectsNamespaceFunctionNameConflicts(t *testing.T) {
 
 func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	var missing *searchTestTool
+	var missingNamedTool *itool.NamedTool
 	namedTools := itool.NewNamedToolSet(deferred.ToolSet(searchTestToolSet{
 		name:  "missing_set",
 		tools: []tool.Tool{deferred.Tool(missing), toolWithoutDeclaration{}},
@@ -221,6 +222,7 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 			"missing":          missing,
 			"wrapped":          deferred.Tool(missing),
 			"wrapped_twice":    deferred.Tool(deferred.Tool(missing)),
+			"nested_nil_named": itool.NewUnprefixedNamedTool(missingNamedTool),
 			"tool_set":         namedTools[0],
 			"tool_set_no_decl": namedTools[1],
 		},
@@ -264,6 +266,7 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 
 func TestClientToolSearchRejectsInvalidWrappedResults(t *testing.T) {
 	var missing *searchTestTool
+	var missingNamedTool *itool.NamedTool
 	ctx := context.Background()
 	request := &model.Request{Tools: map[string]tool.Tool{
 		"lookup": deferred.Tool(searchTestTool{name: "lookup"}),
@@ -274,6 +277,8 @@ func TestClientToolSearchRejectsInvalidWrappedResults(t *testing.T) {
 		wantErr string
 	}{
 		{"nil tool", deferred.Tool(deferred.Tool(missing)), "search returned a nil tool"},
+		{"nil nested named tool", itool.NewUnprefixedNamedTool(missingNamedTool),
+			"search returned a nil tool"},
 		{"missing declaration", itool.NewUnprefixedNamedTool(toolWithoutDeclaration{}),
 			"search returned a tool without a declaration"},
 	} {

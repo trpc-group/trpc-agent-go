@@ -331,6 +331,9 @@ func TestResolveDeclarationAndSemantic(t *testing.T) {
 	require.Same(t, base, ResolveSemantic(wrapped))
 	require.Nil(t, ResolveDeclaration(nil))
 	require.Nil(t, ResolveSemantic(nil))
+
+	var missing *declarationTool
+	require.Nil(t, ResolveSemantic(NewUnprefixedNamedTool(missing)))
 }
 
 func TestApplyDeclarationsOverlaysMatchingTools(t *testing.T) {
