@@ -37,10 +37,6 @@ func (m *chatInterruptedScriptedModel) Info() model.Info {
 	return model.Info{Name: "chat-scripted"}
 }
 
-func (m *chatInterruptedScriptedModel) SupportsInterruptedToolResults() bool {
-	return true
-}
-
 func (m *chatInterruptedScriptedModel) GenerateContent(
 	_ context.Context,
 	req *model.Request,

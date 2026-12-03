@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
-	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -119,12 +118,6 @@ func (m *hedgeModel) Info() model.Info {
 // SupportsProviderHistory reports whether all routing candidates can replay protocol.
 func (m *hedgeModel) SupportsProviderHistory(protocol string) bool {
 	return providerdata.CandidatesSupportHistory(m.candidates, protocol)
-}
-
-// SupportsInterruptedToolResults reports whether all routing candidates
-// accept request-only interrupted tool results.
-func (m *hedgeModel) SupportsInterruptedToolResults() bool {
-	return modelrequest.CandidatesSupportInterruptedToolResults(m.candidates)
 }
 
 // ProjectProviderData forwards native message projection to a candidate model.

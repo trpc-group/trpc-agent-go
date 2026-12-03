@@ -1,8 +1,9 @@
-# Cancel and Continue Example (Chat Completions)
+# Cancel and Continue Example
 
-This example demonstrates cancelling an in-flight `Runner.Run` on OpenAI Chat
-Completions (`model/openai`) and continuing immediately on the same session via
-pure read-side request-only projection.
+This example demonstrates cancelling an in-flight `Runner.Run` and continuing
+immediately on the same session via protocol-agnostic pure read-side
+request-only projection (shown here with `model/openai` Chat Completions; the
+same projection applies across all standard model adapters).
 
 When a run is cancelled while tool calls are in progress:
 - Neither `Session.Events` nor `Session.State` is polluted with forged
@@ -10,8 +11,7 @@ When a run is cancelled while tool calls are in progress:
   tool output schemas 100% intact.
 - On the next user turn, `ContentRequestProcessor` detects the superseded
   assistant tool-call round and projects request-only `role=tool` messages into
-  `model.Request.Messages` for Chat Completions with zero `[orphan_tool_call]`
-  downgrade.
+  `model.Request.Messages` with zero `[orphan_tool_call]` downgrade.
 
 ## What It Demonstrates
 

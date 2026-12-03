@@ -4,8 +4,8 @@ This document explains **why** tRPC-Agent-Go separates persisted session facts
 from request-time LLM message projection when a run is interrupted during tool
 execution, the alternatives evaluated, and the trade-offs behind the chosen
 approach: **zero write-side intrusion (never forging `tool.response` events in
-`Session.Events` or adding hidden keys to `Session.State`) with pure read-side
-request-only `role=tool` projection for OpenAI Chat Completions**.
+`Session.Events` or adding hidden keys to `Session.State`) with unified,
+protocol-agnostic pure read-side request-only `role=tool` projection**.
 
 ---
 
@@ -25,17 +25,20 @@ cancellation/timeout, or even a process crash:
 - `Session.Events` contains `assistant(tool_calls)` with **no real
   `tool.response`**.
 - For OpenAI Responses (`openai.responses`), `internal/flow/processor/content_interrupted_tools.go`
-  (PR `#2780`) already handles continuation via pure read-side request-only
-  projection. For **OpenAI Chat Completions (`model/openai`)**, however, the
-  next turn fell through to `internal/toolcall/sanitize.go`, stripping the tool
-  call and downgrading it into a generic `[orphan_tool_call]` user message:
-  1. **Ambiguous semantics**: the model only sees "no matching tool result
-     exists" rather than a clear indication that the previous run may have been
-     interrupted with unknown external side effects.
-  2. **Lost native tool round**: in per-call mode
-     (`WithToolResultEventPerCallEnabled(true)`), incomplete rounds had their
-     entire `tool_calls` stripped, losing native `assistant(tool_calls) ->
-     role=tool` presentation of completed sibling tool results.
+  (PR `#2780`) already handled continuation via pure read-side request-only
+  projection. For **ordinary (non-`ProviderData`) tool rounds** across standard
+  model adapters (OpenAI Chat Completions, Anthropic, Gemini, Bedrock, Hunyuan,
+  Ollama, HuggingFace, and custom `model.Model` wrappers), however, the next
+  turn fell through to two legacy behaviors:
+  1. **Ambiguous downgrade**: `internal/toolcall/sanitize.go` downgraded
+     unanswered calls into generic `[orphan_tool_call]` user messages—telling
+     the model only "no matching tool result exists" rather than clearly stating
+     the previous run may have been interrupted with unknown external side
+     effects.
+  2. **Lost completed siblings in per-call mode**: with
+     `WithToolResultEventPerCallEnabled(true)`, `rearrangeAsyncFuncRespHist`
+     stripped the entire `tool_calls` round when any sibling was missing,
+     discarding completed sibling results alongside the interrupted call.
 
 ---
 
@@ -71,11 +74,12 @@ cancellation/timeout, or even a process crash:
   - Conflates the **persisted fact log (`Session.Events`)** with the **LLM wire
     projection (`model.Request.Messages`)**.
 
-### Option D (Chosen): Pure Read-Side Request-Only Projection (Symmetric With `#2780`)
-- **Core invariant**: **zero write-side intrusion**—never forge `tool.response`
-  in `Session.Events`, never add hidden keys to `Session.State`, and extend the
-  proven pure read-side request-only projection from `content_interrupted_tools.go`
-  (`openai.responses`) to **OpenAI Chat Completions (`model/openai`)**:
+### Option D (Chosen): Unified Protocol-Agnostic Pure Read-Side Projection
+- **Core invariant**: **zero write-side intrusion** and **zero model-adapter
+  API expansion**—never forge `tool.response` in `Session.Events`, never add
+  hidden keys to `Session.State`, and unify native (`openai.responses`) and
+  ordinary (`ProviderData == nil`) interrupted tool projection in a single
+  read-side path in `internal/flow/processor/content_interrupted_tools.go`:
   1. **Zero write-side changes**:
      - Preserves `main`'s existing distinction between `context.Canceled` (late
        returns are not persisted) and `context.DeadlineExceeded` (retains
@@ -85,66 +89,89 @@ cancellation/timeout, or even a process crash:
        user-typed tool output**.
      - Works even after a hard crash / OOM / `kill -9` where `runner.completion`
        never had a chance to run.
-  2. **Read-side projection (scoped strictly to Chat Completions)**:
-     - Opted in exclusively by `model/openai` via
-       `internal/modelrequest.SupportsInterruptedToolResults` (forwarded by
-       `model/failover` and `model/hedge` when all candidates opt in), leaving
-       Anthropic / Gemini / Bedrock untouched.
-     - Reuses `visibleUserTurns`: an earlier non-native `assistant(tool_calls)`
-       round is considered superseded only when a newer Runner user turn exists
-       (so explicit empty-message `WithResume(true)`, `LongRunning`, and
-       `Deferred` flows remain untouched).
-     - After windowing and compaction, injects request-only `role=tool` messages
-       into `model.Request.Messages` for unanswered calls—never mutating
-       `Session.Events`.
+  2. **Protocol-agnostic read-side projection**:
+     - Standard `model.Message` (`RoleAssistant` + `ToolCalls` paired with
+       `RoleTool`) is already the framework's universal IR translated by every
+       model adapter (OpenAI Chat Completions, Anthropic, Gemini, Bedrock,
+       Hunyuan, Ollama, HuggingFace, failover/hedge, and custom `model.Model`
+       decorators), so **no model-adapter opt-in interface or public API change
+       is needed**.
+     - Reuses `visibleUserTurns` with root-invocation lineage resolution: an
+       earlier tool round (including child invocations under `GraphAgent`,
+       `ChainAgent`, `ParallelAgent`, or agent transfers) is considered
+       superseded only when a newer Runner user turn exists. Explicit
+       empty-message `WithResume(true)` and active delegated `AgentTool` calls
+       remain untouched.
+     - After windowing (`MaxHistoryRuns`) and compaction, injects request-only
+       `role=tool` messages into `model.Request.Messages` aligned to the
+       assistant's `ToolCalls` declaration order—compatible with both
+       ID-matched adapters (OpenAI, Anthropic, Bedrock) and position-matched
+       adapters (Gemini)—while never mutating `Session.Events`.
      - If a real `deadline` tool result later persists, `rearrangeAsyncFuncRespHist`
        places it beside its call and the projection automatically yields to the
        real result.
 
 ### Comparison Summary
 
-| Dimension | Option A (WAL + Observer) | Option B (Drain On) | Option C (Forged `tool.response` in Session) | Option D (Chosen: Pure Read-Side Projection) |
+| Dimension | Option A (WAL + Observer) | Option B (Drain On) | Option C (Forged `tool.response` in Session) | Option D (Chosen: Unified Pure Read-Side Projection) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Breaks user `tool.response` type contracts?** | No | If text-wrapped | **Yes** | **Never (zero forged events)** |
 | **Write-side changes / extra writes** | High | Medium | +1 event on cancel | **Zero write-side changes / zero writes** |
+| **Public API changes** | High | Low | Metadata fields | **Zero public API changes** |
 | **Recovers after OOM / `kill -9`?** | Needs WAL | No | No | **Yes (pure read-side detection)** |
 | **Blocks next turn?** | If waiting | No | No | **Never** |
 | **Preserves `main` `cancel` vs. `deadline`?** | No | No | No | **Yes** |
-| **Symmetric with `openai.responses` (#2780)?** | No | No | Conflicts | **100% symmetric** |
+| **Adapter coverage** | All | All | All | **All standard adapters + `openai.responses`** |
 
 ---
 
 ## 3. Design Details
 
-### 3.1 Chat Completions Protocol Scoping
-- `internal/modelrequest.SupportsInterruptedToolResults(m)` checks explicit
-  adapter opt-in.
-- Only `model/openai` (Chat Completions) opts in, with `model/failover` and
-  `model/hedge` forwarding when all candidates opt in.
-- `model.Info.ProviderDataProtocol` remains empty on `model/openai` so native
-  `ProviderData` routing logic is unaffected.
+### 3.1 Single-Path Superseded Round Binding
+- `bindSupersededToolRounds` scans `sessionEvents` once in reverse order and
+  records both native `openai.responses` (`ProviderData != nil`) rounds and
+  ordinary (`ProviderData == nil`) assistant tool-call rounds in a single
+  `supersededToolRounds` map.
+- Root-invocation resolution (`rootInvocationID`) walks `ParentInvocationID`
+  links so:
+  - Active delegated child invocations (e.g., `AgentTool` running inside the
+    current root turn) are never falsely treated as superseded;
+  - Superseded child invocations (e.g., `GraphAgent` / `ChainAgent` /
+    transferred sub-agents cancelled in an earlier turn) are properly detected
+    and projected on the next user turn.
 
 ### 3.2 Honest Neutral Wording & Feature Interactions
-- **Honest semantics** (reusing the exact wording from `openai.responses` in
-  `content_interrupted_tools.go`):
+- **Honest semantics** (shared across `openai.responses` and all ordinary
+  adapters, never falsely claiming a tool did not execute or was rolled back):
   ```text
   No result is available for this tool call. The previous run may have been interrupted before the result was recorded. The tool may already have run, and its outcome is unknown.
   ```
+- **Long-running tools (`LongRunningToolIDs`)**: when external callers reply
+  directly with `role=tool` (no new user turn), the round is not superseded and
+  stays untouched. If the user sends a new chat turn before a long-running
+  tool result arrives, the placeholder uses accurate non-interruption wording:
+  ```text
+  No result is available for this long-running tool call yet. The tool may still be running, and its outcome is unknown.
+  ```
 - **Per-call mode (`WithToolResultEventPerCallEnabled(true)`)**: when sibling A
-  persisted a real typed result before interruption and B has no result, once
-  superseded by a newer user turn, Turn 2 preserves A's real result and projects
-  B's request-only message instead of stripping the round. Non-superseded
-  incomplete rounds preserve existing behavior.
+  or B persisted a real typed result before interruption and the other sibling
+  is missing, once superseded by a newer user turn, Turn 2 preserves the real
+  result and interleaves the request-only message in `ToolCalls` declaration
+  order instead of stripping the round. Non-superseded incomplete rounds
+  preserve existing behavior.
 - **Real results take precedence**: if a `deadline_exceeded` late tool result
   subsequently persists, `rearrangeAsyncFuncRespHist` pairs it with its call and
   the projection automatically uses the real output.
+- **Malformed / unpairable calls still sanitize**: tool calls with empty IDs,
+  invalid JSON arguments, or schema mismatches remain handled by
+  `internal/toolcall/sanitize.go` (`[orphan_tool_call]` / `[invalid_tool_call]`).
 
 ---
 
 ## 4. Explicit Boundaries & Separated Companion Fixes
 
-This PR focuses strictly on **pure read-side Chat Completions continuation**.
-Related issues are cleanly separated into independent PRs:
+This PR focuses strictly on **unified pure read-side interrupted tool
+projection**. Related issues are cleanly separated into independent PRs:
 
 1. **Cross-turn stale `StateDelta` protection (PR #2829)**: strips stale
    `StateDelta` in `persistFunctionResponseAfterDeadline` when a newer turn has
@@ -152,19 +179,24 @@ Related issues are cleanly separated into independent PRs:
 2. **`agent.Invocation.noticeChannels` concurrency fix (PR #2830)**:
    synchronizes `Invocation.Clone`/`View`/`SyncView` reads/writes of
    `noticeChannels` under `noticeMu` against `CleanupNotice`.
-3. **Cross-process external write mutual exclusion**: belongs to tool `ctx`
+3. **Batch vs. per-call result retention on `Cancel`**: because `Cancel` does
+   not add write-side draining, only `WithToolResultEventPerCallEnabled(true)`
+   retains sibling results persisted before cancellation; batch-mode partial
+   completions or late post-cancel returns are not persisted and are surfaced
+   honestly as unknown outcomes.
+4. **Cross-process external write mutual exclusion**: belongs to tool `ctx`
    propagation plus downstream idempotency keys, CAS, or distributed locks.
 
 ---
 
 ## 5. Runnable Example
 
-See `examples/cancelcontinue/` (OpenAI Chat Completions, verified live against
-Hunyuan `hy4` and GPT `gpt-6-luna`):
+See `examples/cancelcontinue/` (demonstrated with `model/openai` Chat
+Completions, verified live against Hunyuan `hy4` and GPT `gpt-6-luna`):
 1. Streaming text cancel & immediate Turn 2 continuation;
 2. Slow tool cancel confirming zero forged `tool.response` in `Session.Events`,
-   zero hidden keys in `Session.State`, and request-only Chat Completions
-   pairing with zero `[orphan_tool_call]` downgrade;
+   zero hidden keys in `Session.State`, and request-only `role=tool` pairing
+   with zero `[orphan_tool_call]` downgrade;
 3. Per-call fast + slow tool cancel confirming strict typed deserialization
    (`DisallowUnknownFields`) of every persisted `tool.response` in
    `Session.Events` while Turn 2 sees both the real result and the interrupted
