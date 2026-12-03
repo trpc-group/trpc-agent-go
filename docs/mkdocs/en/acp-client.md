@@ -99,7 +99,8 @@ concurrently.
 Process initialization is bounded by `WithInitializeTimeout`, which defaults to
 one minute. `ACPAgent.Close` cancels an in-progress initialization instead of
 waiting for that timeout; startup cleanup is bounded by the internal close
-timeout.
+timeout. Callers waiting for another startup attempt observe their own context
+cancellation and do not inherit the leader's initialization timeout.
 
 One ACP process can serve multiple framework Sessions. Prompts on the same ACP
 Session are serialized.

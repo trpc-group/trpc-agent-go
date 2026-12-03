@@ -90,6 +90,8 @@ Prompt；只有当前 Prompt 会发送到替代 Session。
 
 进程初始化由 `WithInitializeTimeout` 限制，默认超时为一分钟。`ACPAgent.Close` 会直接
 取消正在进行的初始化，不会等待该超时；startup 清理由内部关闭超时限制。
+等待其他调用者完成 startup 的调用方会响应自己的 context 取消，不会继承 leader 的
+初始化超时。
 
 一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
 

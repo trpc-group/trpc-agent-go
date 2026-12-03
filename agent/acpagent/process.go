@@ -77,7 +77,6 @@ type connectionManager struct {
 	extension           ExtensionMethodHandler
 
 	mu         sync.Mutex
-	startMu    sync.Mutex
 	state      lifecycleState
 	current    *processConnection
 	startup    *startupAttempt
@@ -122,40 +121,68 @@ func (m *connectionManager) connectWithMeta(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	m.startMu.Lock()
-	defer m.startMu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, errAgentClosed
+		}
+		if m.current != nil {
+			current := m.current
+			m.mu.Unlock()
+			debugContext(
+				ctx,
+				"acpagent: reusing process",
+				append(processLogFields(current), "agent", m.config.Name)...,
+			)
+			return current, nil
+		}
+		if startup := m.startup; startup != nil {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				debugContext(
+					ctx,
+					"acpagent: process startup wait canceled",
+					"agent", m.config.Name,
+				)
+				return nil, ctx.Err()
+			case <-startup.done:
+				continue
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		startupCtx, startupCancel := context.WithTimeout(ctx, m.initializeTimeout)
+		startup := &startupAttempt{
+			cancel: startupCancel,
+			done:   make(chan struct{}),
+		}
+		m.startup = startup
+		m.state = lifecycleStarting
+		m.mu.Unlock()
+		return m.connectWithStartup(ctx, startupCtx, startup, call)
+	}
+}
 
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, errAgentClosed
-	}
-	if m.current != nil {
-		current := m.current
-		m.mu.Unlock()
-		debugContext(
-			ctx,
-			"acpagent: reusing process",
-			append(processLogFields(current), "agent", m.config.Name)...,
-		)
-		return current, nil
-	}
-	m.state = lifecycleStarting
-	startupCtx, startupCancel := context.WithTimeout(ctx, m.initializeTimeout)
-	startup := &startupAttempt{
-		cancel: startupCancel,
-		done:   make(chan struct{}),
-	}
-	m.startup = startup
-	m.mu.Unlock()
+func (m *connectionManager) connectWithStartup(
+	ctx context.Context,
+	startupCtx context.Context,
+	startup *startupAttempt,
+	call metaCall,
+) (*processConnection, error) {
 	debugContext(
 		ctx,
 		"acpagent: starting connection",
 		"agent", m.config.Name,
 	)
-
 	defer func() {
-		startupCancel()
+		startup.cancel()
 		m.mu.Lock()
 		if m.startup == startup {
 			m.startup = nil
