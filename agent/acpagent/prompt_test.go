@@ -327,8 +327,6 @@ func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
 }
 
 func TestEmitTerminalErrorRedactsRPCDataFromLogs(t *testing.T) {
-	t.Parallel()
-
 	logs := captureACPErrorLogs(t)
 	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
 	invocation := &agent.Invocation{InvocationID: "invocation-1"}

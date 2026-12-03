@@ -114,6 +114,11 @@ is based on `Session.CreatedAt`. Callers can use `errors.Is` with
 not retry the conflict automatically; reload the current framework Session and
 start the invocation again.
 
+Replacing a framework Session retires the old ACP binding after its active
+prompt releases the prompt gate. Runs that still hold the old binding reacquire
+the canonical binding instead of sending a prompt to the closed ACP Session. A
+stale invocation cannot replace a binding created from a newer framework Session.
+
 If the `Run` context is canceled, normal event delivery stops and the adapter
 sends `session/cancel`. The ACP Session remains unavailable for another prompt
 until the original prompt response confirms that the remote turn ended. A

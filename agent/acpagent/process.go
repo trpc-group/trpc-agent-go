@@ -321,6 +321,9 @@ func (m *connectionManager) wait(process *processConnection) {
 		m.state = lifecycleStopped
 	}
 	m.mu.Unlock()
+	if m.sessions != nil {
+		m.sessions.retireProcess(process)
+	}
 	close(process.done)
 	if failureErr == nil {
 		return

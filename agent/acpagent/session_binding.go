@@ -241,16 +241,26 @@ func (a *ACPAgent) acquireSessionOnce(
 	sessionIDHint := acpsdk.SessionId("")
 	if existing != nil {
 		switch {
+		case bindingCreatedAfterSession(existing, invocation.Session):
+			warnContext(
+				ctx,
+				"acpagent: refusing to replace a newer ACP session binding",
+				append(acpSessionLogFields(existing), "agent", a.config.Name)...,
+			)
+			return nil, ErrSessionInstanceChanged
+		case existing.retired.Load():
+			if err := a.retireReplacedSession(ctx, process, existing, call); err != nil {
+				return nil, err
+			}
 		case !sameACPSession(existing, invocation.Session):
 			infoContext(
 				ctx,
 				"acpagent: replacing ACP session binding",
 				append(acpSessionLogFields(existing), "agent", a.config.Name)...,
 			)
-			if err := a.closeReplacedSession(ctx, process, existing, call); err != nil {
+			if err := a.retireReplacedSession(ctx, process, existing, call); err != nil {
 				return nil, err
 			}
-			a.sessions.remove(key, existing)
 			if err := a.clearPersistedSessionID(ctx, invocation); err != nil {
 				return nil, err
 			}
@@ -265,7 +275,9 @@ func (a *ACPAgent) acquireSessionOnce(
 			return existing, nil
 		default:
 			sessionIDHint = existing.id
-			a.sessions.remove(key, existing)
+			if err := a.retireReplacedSession(ctx, process, existing, call); err != nil {
+				return nil, err
+			}
 			debugContext(
 				ctx,
 				"acpagent: rebinding ACP session to a new process",
@@ -627,6 +639,27 @@ func (a *ACPAgent) closeReplacedSession(
 	return err
 }
 
+func (a *ACPAgent) retireReplacedSession(
+	ctx context.Context,
+	current *processConnection,
+	old *acpSession,
+	call metaCall,
+) error {
+	if old == nil {
+		return nil
+	}
+	old.retire()
+	if err := old.acquirePromptGate(ctx); err != nil {
+		return err
+	}
+	defer old.releasePrompt()
+	if err := a.closeReplacedSession(ctx, current, old, call); err != nil {
+		return err
+	}
+	a.sessions.remove(old.key, old)
+	return nil
+}
+
 func (a *ACPAgent) newSessionBinding(
 	key session.Key,
 	sessionID acpsdk.SessionId,
@@ -657,6 +690,16 @@ func sameACPSession(binding *acpSession, target *session.Session) bool {
 		return binding.createdAt.IsZero() && target.CreatedAt.IsZero()
 	}
 	return binding.createdAt.Equal(target.CreatedAt)
+}
+
+func bindingCreatedAfterSession(binding *acpSession, target *session.Session) bool {
+	if binding == nil || target == nil || binding.createdAt.IsZero() {
+		return false
+	}
+	if target.CreatedAt.IsZero() {
+		return true
+	}
+	return binding.createdAt.After(target.CreatedAt)
 }
 
 func (a *ACPAgent) sessionState(
@@ -704,6 +747,9 @@ func (s *acpSessionStore) remove(key session.Key, binding *acpSession) {
 	if s == nil {
 		return
 	}
+	if binding != nil {
+		binding.retire()
+	}
 	s.mu.Lock()
 	if s.byKey[key] == binding {
 		delete(s.byKey, key)
@@ -719,14 +765,25 @@ func (s *acpSessionStore) put(binding *acpSession) {
 		return
 	}
 	s.mu.Lock()
-	if existing := s.byKey[binding.key]; existing != nil &&
-		existing != binding &&
-		s.byID[existing.id] == existing {
-		delete(s.byID, existing.id)
+	if existing := s.byKey[binding.key]; existing != nil && existing != binding {
+		existing.retire()
+		if s.byID[existing.id] == existing {
+			delete(s.byID, existing.id)
+		}
 	}
 	s.byKey[binding.key] = binding
 	s.byID[binding.id] = binding
 	s.mu.Unlock()
+}
+
+func (s *acpSessionStore) isCurrent(binding *acpSession) bool {
+	if s == nil || binding == nil {
+		return false
+	}
+	s.mu.RLock()
+	current := s.byKey[binding.key] == binding && s.byID[binding.id] == binding
+	s.mu.RUnlock()
+	return current
 }
 
 func (s *acpSessionStore) retireProcess(process *processConnection) {
@@ -795,6 +852,20 @@ func (s *acpSession) acquirePrompt(ctx context.Context) error {
 	if s == nil || s.promptGate == nil {
 		return errors.New("acpagent: ACP session prompt gate is unavailable")
 	}
+	if err := s.acquirePromptGate(ctx); err != nil {
+		return err
+	}
+	if s.retired.Load() {
+		s.releasePrompt()
+		return errSessionRetired
+	}
+	return nil
+}
+
+func (s *acpSession) acquirePromptGate(ctx context.Context) error {
+	if s == nil || s.promptGate == nil {
+		return errors.New("acpagent: ACP session prompt gate is unavailable")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -802,10 +873,6 @@ func (s *acpSession) acquirePrompt(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.promptGate:
-		if s.retired.Load() {
-			s.releasePrompt()
-			return errSessionRetired
-		}
 		return nil
 	}
 }
