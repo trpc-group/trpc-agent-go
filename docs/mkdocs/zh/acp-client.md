@@ -303,6 +303,10 @@ setter 会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时
 `ErrSessionNotActive`。进程退出后，setter 会返回该错误，直到后续 Prompt 恢复
 Session。
 
+如果 setter 收到对端明确返回的 Unknown Session 错误，适配器会退役并移除本地 ACP
+binding，同时保留持久化 Session 状态。下一次 Prompt 可以恢复原 Session 或创建替代
+Session。其他配置拒绝错误仍保留 binding。
+
 `config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
 删除、更新或重排配置。Setter response 会与请求快照及最新通知快照合并，较新的删除和
 排序保持权威。
