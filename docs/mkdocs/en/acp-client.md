@@ -319,6 +319,11 @@ error. By default, stderr is forwarded line by line through the framework log. A
 non-nil writer receives raw process output and replaces that default. A nil
 writer disables stderr forwarding.
 
+ACP RPC errors in framework logs include the numeric RPC code and a sanitized,
+length-bounded error message. Structured `Data` is omitted because it can
+contain credentials, gateway headers, and login URLs. Errors returned to callers
+remain fully inspectable.
+
 The framework does not close or flush the writer, and the writer may be called
 from an internal goroutine while the process is running.
 

@@ -274,6 +274,10 @@ Session。
 `WithStderrWriter` 设置外部进程标准错误的输出目标。默认按行转发到框架日志；传入非 nil
 writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 
+框架日志中的 ACP RPC 错误会保留数字错误码和经过清理、限制长度的远端 message，
+但不记录结构化 `Data`，因为其中可能包含凭证、gateway header 和登录 URL。返回给
+调用方的错误仍保留完整、可检查的 RPC 错误。
+
 框架不会关闭或 flush 该 writer。进程运行期间，内部 goroutine 可能调用该 writer。
 
 ## 构造选项
