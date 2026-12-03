@@ -44,19 +44,20 @@ const (
 )
 
 type processConnection struct {
-	generation      uint64
-	cmd             *exec.Cmd
-	stdin           io.WriteCloser
-	connection      *acpsdk.ClientSideConnection
-	ctx             context.Context
-	cancel          context.CancelFunc
-	done            chan struct{}
-	waitErr         error
-	stderr          *processStderr
-	startedAt       time.Time
-	agentDescriptor acpAgentDescriptor
-	authGroup       singleflight.Group
-	activeTurns     *activeTurnRegistry
+	generation           uint64
+	cmd                  *exec.Cmd
+	stdin                io.WriteCloser
+	connection           *acpsdk.ClientSideConnection
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	waitErr              error
+	stderr               *processStderr
+	stderrToFrameworkLog bool
+	startedAt            time.Time
+	agentDescriptor      acpAgentDescriptor
+	authGroup            singleflight.Group
+	activeTurns          *activeTurnRegistry
 }
 
 type startupAttempt struct {
@@ -262,7 +263,9 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 	cmd.Env = mergeEnvironment(os.Environ(), m.config.Env)
 	cmd.WaitDelay = defaultProcessWaitDelay
 	var stderr *processStderr
+	stderrToFrameworkLog := false
 	if m.stderr != nil {
+		_, stderrToFrameworkLog = m.stderr.(platformStderrWriter)
 		stderr = newProcessStderr(m.config.Name, m.stderr, &m.stderrWriteMu)
 		cmd.Stderr = stderr
 	}
@@ -295,14 +298,15 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 		"pid", cmd.Process.Pid,
 	)
 	process := &processConnection{
-		cmd:         cmd,
-		stdin:       stdin,
-		ctx:         processCtx,
-		cancel:      cancel,
-		done:        make(chan struct{}),
-		stderr:      stderr,
-		startedAt:   time.Now(),
-		activeTurns: newActiveTurnRegistry(),
+		cmd:                  cmd,
+		stdin:                stdin,
+		ctx:                  processCtx,
+		cancel:               cancel,
+		done:                 make(chan struct{}),
+		stderr:               stderr,
+		stderrToFrameworkLog: stderrToFrameworkLog,
+		startedAt:            time.Now(),
+		activeTurns:          newActiveTurnRegistry(),
 	}
 	process.connection = acpsdk.NewClientSideConnection(
 		&protocolClient{
@@ -348,11 +352,15 @@ func (m *connectionManager) wait(process *processConnection) {
 	if failureErr == nil {
 		return
 	}
+	logFailureErr := failureErr
+	if !process.stderrToFrameworkLog {
+		logFailureErr = processFailureError(process.waitErr, "")
+	}
 	fields := append(
 		processLogFields(process),
 		"agent", m.config.Name,
 		"duration", duration,
-		"error", failureErr,
+		"error", logFailureErr,
 	)
 	if unexpected {
 		errorContext(context.Background(), "acpagent: process exited unexpectedly", fields...)

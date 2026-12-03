@@ -21,7 +21,9 @@ import (
 )
 
 var (
-	// ErrSessionNotActive indicates that no ACP session binding exists for the key.
+	// ErrSessionNotActive indicates that no usable live ACP binding exists for
+	// the key. This includes missing, retired, replaced, and non-current-process
+	// bindings. A later prompt can recover or recreate the session.
 	ErrSessionNotActive = errors.New("acpagent: session is not active")
 	// ErrSessionConfigOptionNotFound indicates that the Agent did not advertise the option.
 	ErrSessionConfigOptionNotFound = errors.New("acpagent: session config option not found")
@@ -594,6 +596,9 @@ func (a *ACPAgent) setSessionConfigOption(
 		MetaTargetRequest,
 	)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if kind == sessionConfigOptionKindSelect {

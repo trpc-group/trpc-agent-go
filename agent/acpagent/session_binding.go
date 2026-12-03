@@ -222,6 +222,9 @@ func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 		return nil
 	}
 	if err := binding.acquirePrompt(ctx); err != nil {
+		if errors.Is(err, errSessionRetired) && a.sessions.lookup(key) == nil {
+			return nil
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			debugContext(ctx, "acpagent: close ACP session canceled while waiting for prompt", acpSessionLogFields(binding)...)
 		} else {

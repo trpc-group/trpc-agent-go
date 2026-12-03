@@ -110,7 +110,7 @@ func (t *sessionUpdateTranslator) partialMessageEvent(
 					Role:             model.RoleAssistant,
 					Content:          content,
 					ReasoningContent: reasoning,
-					ContentParts:     append([]model.ContentPart(nil), contentParts...),
+					ContentParts:     cloneContentParts(contentParts),
 				},
 			},
 		},
@@ -124,7 +124,7 @@ func (t *sessionUpdateTranslator) toolCallEvent(
 	if update == nil {
 		return nil, nil
 	}
-	name := preferredToolName(update.Meta, update.Title, string(update.ToolCallId))
+	name := toolCallName(update.Name, update.Meta, update.Title, string(update.ToolCallId))
 	arguments, err := marshalOptionalJSON(update.RawInput)
 	if err != nil {
 		return nil, fmt.Errorf("acpagent: marshal tool call input: %w", err)
@@ -163,11 +163,15 @@ func (t *sessionUpdateTranslator) toolCallUpdateEvent(
 		}
 		t.tools[update.ToolCallId] = tool
 	}
-	title := ""
-	if update.Title != nil {
-		title = strings.TrimSpace(*update.Title)
+	if update.Name != nil {
+		if name := strings.TrimSpace(*update.Name); name != "" {
+			tool.name = name
+		}
+	} else if name, ok := update.Meta[permissionMetaToolName].(string); ok {
+		if name = strings.TrimSpace(name); name != "" {
+			tool.name = name
+		}
 	}
-	tool.name = preferredToolName(update.Meta, title, tool.name)
 	if update.RawInput != nil {
 		arguments, err := marshalOptionalJSON(update.RawInput)
 		if err != nil {
@@ -251,7 +255,7 @@ func (t *sessionUpdateTranslator) toolCallFrameworkEvent(
 							ID:   string(id),
 							Function: model.FunctionDefinitionParam{
 								Name:      name,
-								Arguments: arguments,
+								Arguments: append([]byte(nil), arguments...),
 							},
 						},
 					},
@@ -415,7 +419,7 @@ func (t *sessionUpdateTranslator) finalEvent(
 					Role:             model.RoleAssistant,
 					Content:          t.text.String(),
 					ReasoningContent: t.reasoning.String(),
-					ContentParts:     append([]model.ContentPart(nil), t.contentParts...),
+					ContentParts:     cloneContentParts(t.contentParts),
 				},
 			},
 		},
@@ -476,6 +480,33 @@ func preferredToolName(meta map[string]any, title string, fallback string) strin
 		return title
 	}
 	return fallback
+}
+
+func toolCallName(
+	name *string,
+	meta map[string]any,
+	title string,
+	fallback string,
+) string {
+	if name != nil {
+		if name := strings.TrimSpace(*name); name != "" {
+			return name
+		}
+	}
+	return preferredToolName(meta, title, fallback)
+}
+
+func cloneContentParts(parts []model.ContentPart) []model.ContentPart {
+	cloned := make([]model.ContentPart, len(parts))
+	for i, part := range parts {
+		cloned[i] = part
+		if part.File != nil {
+			file := *part.File
+			file.Data = append([]byte(nil), part.File.Data...)
+			cloned[i].File = &file
+		}
+	}
+	return cloned
 }
 
 func marshalOptionalJSON(value any) ([]byte, error) {

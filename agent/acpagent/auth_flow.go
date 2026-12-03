@@ -120,7 +120,7 @@ func (m *connectionManager) withSessionAuthentication(
 		return required
 	}
 	challenge := AuthChallenge{
-		Methods: append([]AuthMethod(nil), required.Methods...),
+		Methods: cloneAuthMethods(required.Methods),
 	}
 	if err := m.authenticateWithMeta(ctx, process, string(operation), challenge); err != nil {
 		return err
@@ -203,7 +203,10 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 	operation string,
 	challenge AuthChallenge,
 ) error {
-	selection, err := m.authSelector.SelectAuthMethod(ctx, challenge)
+	advertisedMethods := cloneAuthMethods(challenge.Methods)
+	selection, err := m.authSelector.SelectAuthMethod(ctx, AuthChallenge{
+		Methods: cloneAuthMethods(advertisedMethods),
+	})
 	if err != nil {
 		err = fmt.Errorf("acpagent: select authentication method: %w", err)
 		errorContext(
@@ -221,7 +224,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		)
 		return errAuthMethodRequired
 	}
-	method, ok := findAuthMethod(challenge.Methods, selection.MethodID)
+	method, ok := findAuthMethod(advertisedMethods, selection.MethodID)
 	if !ok {
 		err = fmt.Errorf("%w: %q", errAuthMethodNotFound, selection.MethodID)
 		warnContext(
@@ -395,6 +398,17 @@ func advertisedAuthMethods(rawMethods []acpsdk.AuthMethod) []AuthMethod {
 		}
 	}
 	return methods
+}
+
+func cloneAuthMethods(methods []AuthMethod) []AuthMethod {
+	cloned := make([]AuthMethod, len(methods))
+	for i, method := range methods {
+		cloned[i] = method
+		cloned[i].Args = append([]string(nil), method.Args...)
+		cloned[i].Env = cloneMeta(method.Env)
+		cloned[i].Meta = cloneMeta(method.Meta)
+	}
+	return cloned
 }
 
 func terminalAuthEnv(env map[string]any) ([]string, error) {

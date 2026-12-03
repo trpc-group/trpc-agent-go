@@ -633,3 +633,53 @@ func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 		t.Fatal("permission request did not finish after policy deadline")
 	}
 }
+
+func TestPermissionRequestCancellationAfterMetadataReturnsCancelled(t *testing.T) {
+	t.Parallel()
+
+	providerStarted := make(chan struct{})
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		context.Context,
+		*tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		return tool.AllowPermission(), nil
+	})))
+	client := &protocolClient{
+		process: &processConnection{activeTurns: turns},
+		metaProvider: MetaProviderFunc(func(
+			ctx context.Context,
+			_ MetaRequest,
+		) (map[string]any, error) {
+			close(providerStarted)
+			<-ctx.Done()
+			return nil, nil
+		}),
+	}
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	type permissionResult struct {
+		response acpsdk.RequestPermissionResponse
+		err      error
+	}
+	resultCh := make(chan permissionResult, 1)
+	go func() {
+		response, err := client.RequestPermission(
+			requestCtx,
+			permissionTestRequest("session-1"),
+		)
+		resultCh <- permissionResult{response: response, err: err}
+	}()
+	select {
+	case <-providerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("permission metadata provider did not start")
+	}
+	cancelRequest()
+	select {
+	case result := <-resultCh:
+		require.NoError(t, result.err)
+		requirePermissionCancelled(t, result.response)
+	case <-time.After(time.Second):
+		t.Fatal("permission request did not finish after request cancellation")
+	}
+}

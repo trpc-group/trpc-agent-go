@@ -138,6 +138,12 @@ type TerminalAuthRequest struct {
 }
 
 // TerminalAuthHandler runs a terminal authentication flow.
+//
+// Request Args and Env may contain values advertised by the ACP peer, while
+// Meta contains the advertised method metadata merged with AuthSelection.Meta.
+// Implementations must validate these values and obtain user approval before
+// applying overrides that can affect program lookup, runtime loading, or TLS
+// trust.
 type TerminalAuthHandler interface {
 	// RunTerminalAuth runs the requested flow and returns nil only when login succeeds.
 	RunTerminalAuth(ctx context.Context, request TerminalAuthRequest) error
