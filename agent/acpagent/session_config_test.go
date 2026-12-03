@@ -547,7 +547,16 @@ func TestSessionConfigResponseCommitPrecedesMetaObserver(t *testing.T) {
 
 	observerEntered := make(chan struct{})
 	observerRelease := make(chan struct{})
-	var observerOnce sync.Once
+	var (
+		observerOnce  sync.Once
+		observerClose sync.Once
+	)
+	releaseObserver := func() {
+		observerClose.Do(func() {
+			close(observerRelease)
+		})
+	}
+	t.Cleanup(releaseObserver)
 	acpAgent.connections.metaObserver = MetaObserverFunc(func(
 		_ context.Context,
 		meta InboundMeta,
@@ -571,7 +580,11 @@ func TestSessionConfigResponseCommitPrecedesMetaObserver(t *testing.T) {
 			"model-2",
 		)
 	}()
-	<-observerEntered
+	select {
+	case <-observerEntered:
+	case <-time.After(time.Second):
+		t.Fatal("config response observer was not entered")
+	}
 
 	client := &protocolClient{
 		process:  binding.process,
@@ -588,7 +601,7 @@ func TestSessionConfigResponseCommitPrecedesMetaObserver(t *testing.T) {
 			},
 		},
 	))
-	close(observerRelease)
+	releaseObserver()
 	require.NoError(t, <-setterResult)
 
 	options, ok := acpAgent.SessionConfigSelectOptions(key)
@@ -687,9 +700,7 @@ func TestSetSessionConfigOptionWorksAfterPromptRecoversProcess(t *testing.T) {
 	invocation.Message = model.NewUserMessage("recover the session")
 	events, err := acpAgent.Run(context.Background(), invocation)
 	require.NoError(t, err)
-	for evt := range events {
-		require.Nil(t, evt.Error)
-	}
+	requirePromptSuccess(t, collectEvents(events))
 
 	recovered := acpAgent.sessions.lookup(key)
 	require.NotNil(t, recovered)

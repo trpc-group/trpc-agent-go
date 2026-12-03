@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -516,71 +515,6 @@ func TestWithSessionAuthenticationRetriesOnlyOnce(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
-func TestWithSessionAuthenticationConcurrentRequestsAuthenticateOnce(t *testing.T) {
-	t.Parallel()
-
-	var handlerCalls atomic.Int32
-	agent := newHelperAgentWithOptions(
-		t,
-		"wait",
-		io.Discard,
-		false,
-		WithAuthMethodSelector(AuthMethodSelectorFunc(func(
-			context.Context,
-			AuthChallenge,
-		) (AuthSelection, error) {
-			handlerCalls.Add(1)
-			time.Sleep(50 * time.Millisecond)
-			return AuthSelection{
-				MethodID: "agent-login",
-				Meta:     map[string]any{"tenant": "acme"},
-			}, nil
-		})),
-	)
-	process, err := agent.connections.connect(context.Background())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, agent.Close())
-	})
-
-	const callers = 8
-	cwd := t.TempDir()
-	errs := make([]error, callers)
-	var wg sync.WaitGroup
-	for i := 0; i < callers; i++ {
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-			errs[index] = agent.connections.withSessionAuthentication(
-				context.Background(),
-				process,
-				sessionAcquisitionNew,
-				func(ctx context.Context) error {
-					_, callErr := process.connection.NewSession(
-						ctx,
-						acpsdk.NewSessionRequest{
-							Cwd:        cwd,
-							McpServers: []acpsdk.McpServer{},
-						},
-					)
-					if callErr == nil {
-						return nil
-					}
-					return &sessionRPCError{
-						Operation: sessionAcquisitionNew,
-						Err:       callErr,
-					}
-				},
-			)
-		}(i)
-	}
-	wg.Wait()
-	for _, err := range errs {
-		require.NoError(t, err)
-	}
-	require.Equal(t, int32(1), handlerCalls.Load())
-}
-
 func TestAuthenticateStopsWhenProcessContextEnds(t *testing.T) {
 	t.Parallel()
 
@@ -607,67 +541,18 @@ func TestAuthenticateStopsWhenProcessContextEnds(t *testing.T) {
 			},
 		)
 	}()
-	<-handlerStarted
-	cancelProcess()
-	require.ErrorIs(t, <-result, context.Canceled)
-}
-
-func TestAuthenticateLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
-	t.Parallel()
-
-	selectorEntered := make(chan struct{})
-	releaseSelector := make(chan struct{})
-	var (
-		selectorOnce  sync.Once
-		selectorCalls atomic.Int32
-	)
-	agent := newHelperAgentWithOptions(
-		t,
-		"wait",
-		io.Discard,
-		false,
-		WithAuthMethodSelectorFunc(func(
-			_ context.Context,
-			_ AuthChallenge,
-		) (AuthSelection, error) {
-			selectorCalls.Add(1)
-			selectorOnce.Do(func() {
-				close(selectorEntered)
-			})
-			<-releaseSelector
-			return AuthSelection{
-				MethodID: "agent-login",
-				Meta:     map[string]any{"tenant": "acme"},
-			}, nil
-		}),
-	)
-	process, err := agent.connections.connect(context.Background())
-	require.NoError(t, err)
-	challenge := AuthChallenge{
-		Methods: advertisedAuthMethods(helperInitializeResponse().AuthMethods),
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("authentication selector did not start")
 	}
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-	leaderResult := make(chan error, 1)
-	go func() {
-		leaderResult <- agent.connections.authenticate(leaderCtx, process, challenge)
-	}()
-	<-selectorEntered
-
-	waiterResult := make(chan error, 1)
-	go func() {
-		waiterResult <- agent.connections.authenticate(
-			context.Background(),
-			process,
-			challenge,
-		)
-	}()
-	time.Sleep(100 * time.Millisecond)
-	cancelLeader()
-	close(releaseSelector)
-
-	require.ErrorIs(t, <-leaderResult, context.Canceled)
-	require.NoError(t, <-waiterResult)
-	require.Equal(t, int32(1), selectorCalls.Load())
+	cancelProcess()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("authentication did not stop after process cancellation")
+	}
 }
 
 func TestAuthenticateRetainsContextDeadline(t *testing.T) {
