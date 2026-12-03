@@ -416,7 +416,7 @@ If you inject a judge runner with `evaluation.WithJudgeRunner(...)`, you can kee
 
 ### Decision-backed Hallucination Evaluator
 
-`decisionhallucination.New` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1. Unsupported, contradictory, and disputed claims score 0. The invocation score is their average.
+`decisionhallucination.New` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1. Unsupported, contradictory, and disputed claims score 0. The invocation score is the average over the claims that were judged.
 
 Register the evaluator and supply an LLM judge Runner:
 
@@ -458,9 +458,11 @@ For a supplied judge Runner, a metric configuration can use an empty `llmJudge` 
 ]
 ```
 
-The judge must use one sample. If a claim is refused or unavailable, the evaluator checks the highest possible score by giving each unanswered claim one point for that calculation. The invocation fails when this score is below the threshold. Otherwise, it is marked as not evaluated. Known truncation and unsupported content parts also mark the invocation as not evaluated. Results include labels without model-generated explanations.
+The judge must use one sample. Refused or unavailable claims are excluded from the invocation score. Result details record the number of judged claims and the total number, identify refused or unavailable claims, and include the original claim text and labels without model-generated explanations. If every claim is refused or unavailable, the invocation is `NotEvaluated`. Known truncation and unsupported content parts also mark the invocation as `NotEvaluated`.
 
-When all invocations have a complete score, their average determines whether the metric meets its threshold. If any invocation is incomplete, the overall score is zero. The metric is marked failed if any invocation failed. Otherwise, it is marked as not evaluated.
+For example, if two of three claims receive scores of 1 and 0 and the third is refused, the invocation score is (1 + 0) / 2 = 0.5. The details show that 2 of 3 claims were judged and identify the refused claim and its original text.
+
+The metric score is the equally weighted average of invocations with scores, including invocations that scored 0, and is compared with the threshold. If no invocation has a score, the metric is `NotEvaluated`.
 
 The local evaluation service passes only turns that select the metric to the evaluator. Evidence from an unselected earlier turn can therefore be missing. For cross-turn evaluation, ensure the relevant evidence is present in the selected turns or their context messages.
 

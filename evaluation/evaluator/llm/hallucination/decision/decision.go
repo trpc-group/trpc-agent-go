@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator"
 	preparation "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/internal/hallucination"
+	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/operator/invocationsaggregator/average"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/score"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/status"
@@ -45,12 +46,11 @@ type decisionEvidence struct {
 
 // New constructs an evaluator that uses a decider to judge claims.
 // The configured LLM judge still segments final answers and must use one sample.
-// An invocation with refused or unavailable judgments fails if its maximum
-// possible score is below the threshold. Otherwise its status is not evaluated.
-// Known truncation or unsupported content parts also leave it not evaluated.
-// Results include the label and claim text but do not contain model-generated
-// explanations. If any invocation is incomplete, the overall score is zero.
-// The overall status is failed if any invocation failed and not evaluated otherwise.
+// Each invocation is scored by averaging answered claims. The details report
+// how many claims were judged and identify refused or unavailable claims.
+// An invocation with no answered claims, known truncation, or unsupported
+// content parts is not evaluated. The overall score averages scored invocations
+// with equal weight. If none are scored, the overall status is not evaluated.
 // New returns an error when d is nil.
 func New(d decision.Decider) (evaluator.Evaluator, error) {
 	if d == nil {
@@ -115,7 +115,13 @@ func (e *decisionEvaluator) Evaluate(ctx context.Context, actuals, expecteds []*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return aggregateDecisions(results, evalMetric.Threshold), nil
+	overall, err := average.New().AggregateInvocations(ctx, results, evalMetric)
+	if err != nil {
+		return nil, err
+	}
+	// Preserve the reasons for skipped invocations even when none were scored.
+	overall.PerInvocationResults = results
+	return overall, nil
 }
 
 func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.Invocation,
@@ -130,8 +136,9 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 		return result, nil
 	}
 	if actual.FinalResponse == nil || strings.TrimSpace(actual.FinalResponse.Content) == "" {
-		setComplete(result, []*evalresult.RubricScore{{ID: "1", Score: 0,
-			Reason: "[unsupported] No final answer was produced."}}, evalMetric.Threshold)
+		const reason = "[unsupported] No final answer was produced."
+		result.Details.Reason = reason
+		scoreRubrics(result, []*evalresult.RubricScore{{ID: "1", Score: 0, Reason: reason}}, evalMetric.Threshold)
 		return result, nil
 	}
 	prepared, err := preparation.Prepare(ctx, actuals, evalMetric)
@@ -201,7 +208,7 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 			return nil, fmt.Errorf("unexpected answer for claim %q", id)
 		}
 	}
-	var incomplete []string
+	var reasons []string
 	rubrics := make([]*evalresult.RubricScore, 0, len(prepared.Claims))
 	for _, claim := range prepared.Claims {
 		answer, ok := response.Answers[claim.ID]
@@ -210,7 +217,7 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 		}
 		switch answer.Status {
 		case decision.Refused, decision.Unavailable:
-			incomplete = append(incomplete, fmt.Sprintf("%s: %s", claim.ID, answer.Status))
+			reasons = append(reasons, fmt.Sprintf("%s: %s claim=%q", claim.ID, answer.Status, claim.Text))
 			continue
 		case decision.Answered:
 		default:
@@ -224,24 +231,12 @@ func (e *decisionEvaluator) evaluateOne(ctx context.Context, actuals []*evalset.
 		default:
 			return nil, fmt.Errorf("claim %q has unexpected choice %q", claim.ID, answer.Choice)
 		}
-		rubrics = append(rubrics, &evalresult.RubricScore{ID: claim.ID, Score: value,
-			Reason: fmt.Sprintf("[%s] claim=%q", answer.Choice, claim.Text)})
+		reason := fmt.Sprintf("[%s] claim=%q", answer.Choice, claim.Text)
+		reasons = append(reasons, reason)
+		rubrics = append(rubrics, &evalresult.RubricScore{ID: claim.ID, Score: value, Reason: reason})
 	}
-	if len(incomplete) != 0 {
-		result.Details.RubricScores = rubrics
-		result.Details.Reason = "claims not evaluated: " + strings.Join(incomplete, ", ")
-		maxPoints := float64(len(incomplete))
-		for _, rubric := range rubrics {
-			maxPoints += rubric.Score
-		}
-		maxScore := maxPoints / float64(len(prepared.Claims))
-		if maxScore < evalMetric.Threshold {
-			result.Status = status.EvalStatusFailed
-			result.Details.Reason += fmt.Sprintf("\nmaximum possible score %g is below threshold %g", maxScore, evalMetric.Threshold)
-		}
-		return result, nil
-	}
-	setComplete(result, rubrics, evalMetric.Threshold)
+	result.Details.Reason = fmt.Sprintf("judged %d/%d claims\n%s", len(rubrics), len(prepared.Claims), strings.Join(reasons, "\n"))
+	scoreRubrics(result, rubrics, evalMetric.Threshold)
 	return result, nil
 }
 
@@ -257,49 +252,22 @@ func claimsCoverResponse(response string, claims []preparation.Claim) bool {
 	return strings.TrimSpace(remaining) == ""
 }
 
-func setComplete(result *evaluator.PerInvocationResult, rubrics []*evalresult.RubricScore, threshold float64) {
+func scoreRubrics(result *evaluator.PerInvocationResult, rubrics []*evalresult.RubricScore, threshold float64) {
+	if len(rubrics) == 0 {
+		return
+	}
 	var total float64
-	reasons := make([]string, 0, len(rubrics))
 	for _, rubric := range rubrics {
 		total += rubric.Score
-		reasons = append(reasons, rubric.Reason)
 	}
 	result.Score = total / float64(len(rubrics))
 	result.Status = status.EvalStatusPassed
 	if result.Score < threshold {
 		result.Status = status.EvalStatusFailed
 	}
-	result.Details = &evaluator.PerInvocationDetails{Reason: strings.Join(reasons, "\n"),
-		Score: result.Score, Value: &score.Value{Kind: score.KindNumeric, Numeric: &result.Score},
-		RubricScores: rubrics}
-}
-
-func aggregateDecisions(results []*evaluator.PerInvocationResult, threshold float64) *evaluator.EvaluateResult {
-	overall := &evaluator.EvaluateResult{OverallStatus: status.EvalStatusNotEvaluated, PerInvocationResults: results}
-	if len(results) == 0 {
-		return overall
-	}
-	var total float64
-	var incomplete, failed bool
-	for _, result := range results {
-		// Only a fully scored invocation has a numeric value. An invocation can
-		// fail based on its score bound while some claims remain unanswered.
-		incomplete = incomplete || result.Details.Value == nil
-		failed = failed || result.Status == status.EvalStatusFailed
-		total += result.Score
-	}
-	if incomplete {
-		if failed {
-			overall.OverallStatus = status.EvalStatusFailed
-		}
-		return overall
-	}
-	overall.OverallScore = total / float64(len(results))
-	overall.OverallStatus = status.EvalStatusPassed
-	if overall.OverallScore < threshold {
-		overall.OverallStatus = status.EvalStatusFailed
-	}
-	return overall
+	result.Details.Score = result.Score
+	result.Details.Value = &score.Value{Kind: score.KindNumeric, Numeric: &result.Score}
+	result.Details.RubricScores = rubrics
 }
 
 func containsContentParts(actuals []*evalset.Invocation) bool {
