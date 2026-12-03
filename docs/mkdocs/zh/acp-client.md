@@ -128,6 +128,10 @@ channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。正常 Pr
 图片、音频、内嵌二进制资源和其他 content part 类型不会发送。空 Prompt 或不受支持的
 content part 会返回错误。
 
+ACP 工具调用执行期间会以 partial assistant tool-call 事件流式输出。工具进入
+`completed` 或 `failed` 状态时，适配器会同时产生完整的 assistant tool-call 事件和标准
+tool-result 事件，使工具 ID、参数、状态、原始输出和文本结果进入框架 Session 历史。
+
 ## 认证
 
 当 `session/new`、`session/load` 或 `session/resume` 返回需要认证时，可以使用

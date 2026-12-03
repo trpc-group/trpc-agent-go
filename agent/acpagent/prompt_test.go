@@ -172,6 +172,86 @@ func TestSessionUpdateTranslatorMapsStreamingEvents(t *testing.T) {
 	require.Empty(t, ignored)
 }
 
+func TestSessionUpdateTranslatorEmitsPersistableToolLifecycle(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	startEvents, err := translator.translate(acpsdk.SessionNotification{
+		Update: acpsdk.StartToolCall(
+			"tool-1",
+			"Read file",
+			acpsdk.WithStartRawInput(map[string]any{"path": "file.txt"}),
+		),
+	})
+	require.NoError(t, err)
+	require.Len(t, startEvents, 1)
+	require.True(t, startEvents[0].IsPartial)
+
+	status := acpsdk.ToolCallStatusCompleted
+	completedEvents, err := translator.translate(acpsdk.SessionNotification{
+		Update: acpsdk.SessionUpdate{ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+			ToolCallId: "tool-1",
+			Status:     &status,
+			RawOutput:  "file contents",
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, completedEvents, 2)
+
+	call := completedEvents[0]
+	require.False(t, call.IsPartial)
+	require.True(t, call.IsToolCallResponse())
+	require.Len(t, call.Choices[0].Message.ToolCalls, 1)
+	require.Equal(t, "tool-1", call.Choices[0].Message.ToolCalls[0].ID)
+	require.Equal(t, "Read file", call.Choices[0].Message.ToolCalls[0].Function.Name)
+	require.JSONEq(t, `{"path":"file.txt"}`, string(call.Choices[0].Message.ToolCalls[0].Function.Arguments))
+	require.Contains(t, call.Extensions, acpToolUpdateExtension)
+
+	result := completedEvents[1]
+	require.False(t, result.IsPartial)
+	require.True(t, result.IsToolResultResponse())
+	require.Equal(t, model.ObjectTypeToolResponse, result.Object)
+	require.Equal(t, "tool-1", result.Choices[0].Message.ToolID)
+	require.Equal(t, "Read file", result.Choices[0].Message.ToolName)
+	require.Equal(t, "file contents", result.Choices[0].Message.Content)
+	require.Contains(t, result.Extensions, acpToolUpdateExtension)
+
+	duplicateEvents, err := translator.translate(acpsdk.SessionNotification{
+		Update: acpsdk.SessionUpdate{ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+			ToolCallId: "tool-1",
+			Status:     &status,
+			RawOutput:  "file contents",
+		}},
+	})
+	require.NoError(t, err)
+	require.Empty(t, duplicateEvents)
+}
+
+func TestSessionUpdateTranslatorMapsFailedToolResultContent(t *testing.T) {
+	t.Parallel()
+
+	translator := newSessionUpdateTranslator("invocation-1", "agent")
+	status := acpsdk.ToolCallStatusFailed
+	events, err := translator.translate(acpsdk.SessionNotification{
+		Update: acpsdk.SessionUpdate{ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+			ToolCallId: "tool-2",
+			Title:      acpsdk.Ptr("Write file"),
+			Status:     &status,
+			Content: []acpsdk.ToolCallContent{{
+				Content: &acpsdk.ToolCallContentContent{
+					Content: acpsdk.TextBlock("permission denied"),
+				},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.False(t, events[0].IsPartial)
+	require.True(t, events[0].IsToolCallResponse())
+	require.True(t, events[1].IsToolResultResponse())
+	require.Equal(t, "permission denied", events[1].Choices[0].Message.Content)
+}
+
 func TestSessionUpdateTranslatorBuildsSingleFinalResponse(t *testing.T) {
 	t.Parallel()
 
