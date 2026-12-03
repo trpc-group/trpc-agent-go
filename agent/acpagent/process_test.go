@@ -133,6 +133,58 @@ func TestAgentCloseCancelsHangingInitialize(t *testing.T) {
 	acpAgent.connections.mu.Unlock()
 }
 
+func TestAgentStartupWaiterHonorsCancellation(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"hang_initialize",
+		io.Discard,
+		false,
+		WithInitializeTimeout(time.Second),
+	)
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	t.Cleanup(cancelLeader)
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := acpAgent.connections.connect(leaderCtx)
+		leaderDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		acpAgent.connections.mu.Lock()
+		defer acpAgent.connections.mu.Unlock()
+		return acpAgent.connections.startup != nil
+	}, time.Second, 10*time.Millisecond)
+
+	waiterCtx, cancelWaiter := context.WithTimeout(
+		context.Background(),
+		20*time.Millisecond,
+	)
+	defer cancelWaiter()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := acpAgent.connections.connect(waiterCtx)
+		waiterDone <- err
+	}()
+	select {
+	case err := <-waiterDone:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("startup waiter ignored its context deadline")
+	}
+	require.Equal(t, uint64(0),
+		snapshotConnectionManager(acpAgent.connections).generation)
+
+	cancelLeader()
+	select {
+	case err := <-leaderDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup leader did not stop after context cancellation")
+	}
+	require.NoError(t, acpAgent.Close())
+}
+
 func TestAgentProcessAbnormalExit(t *testing.T) {
 	t.Parallel()
 
