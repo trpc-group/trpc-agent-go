@@ -464,6 +464,8 @@ The judge must use one sample. Refused or unavailable claims are excluded from t
 
 For example, if two of three claims receive scores of 1 and 0 and the third is refused, the invocation score is (1 + 0) / 2 = 0.5. The details show that 2 of 3 claims were judged and identify the refused claim and its original text.
 
+For text-only input, if the final answer is missing, empty, or contains only whitespace, the evaluator assigns the invocation a score of 0 without calling the decider. This 0 counts toward the metric average and fails any threshold greater than 0.
+
 The metric score is the equally weighted average of invocations with scores, including invocations that scored 0, and is compared with the threshold. If no invocation has a score, the metric is `NotEvaluated`.
 
 The local evaluation service passes only turns that select the metric to the evaluator. Evidence from an unselected earlier turn can therefore be missing. For cross-turn evaluation, ensure the relevant evidence is present in the selected turns or their context messages.
