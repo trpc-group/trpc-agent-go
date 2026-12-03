@@ -282,11 +282,45 @@ func TestSessionUpdateTranslatorBuildsSingleFinalResponse(t *testing.T) {
 	require.False(t, final.Response.IsPartial)
 	require.Equal(t, model.ObjectTypeChatCompletion, final.Response.Object)
 	require.NotEqual(t, model.ObjectTypeRunnerCompletion, final.Response.Object)
+	require.NotNil(t, final.Choices[0].FinishReason)
+	require.Equal(t, "stop", *final.Choices[0].FinishReason)
 	require.Equal(t, "hello world", final.Response.Choices[0].Message.Content)
 	require.Equal(t, "thinking", final.Response.Choices[0].Message.ReasoningContent)
 	require.Equal(t, 3, final.Response.Usage.PromptTokens)
 	require.Equal(t, 5, final.Response.Usage.CompletionTokens)
 	require.Equal(t, 8, final.Response.Usage.TotalTokens)
+}
+
+func TestSessionUpdateTranslatorMapsStopReason(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		reason acpsdk.StopReason
+		want   string
+	}{
+		{reason: acpsdk.StopReasonEndTurn, want: "stop"},
+		{reason: acpsdk.StopReasonMaxTokens, want: "length"},
+		{reason: acpsdk.StopReasonMaxTurnRequests, want: "max_turn_requests"},
+		{reason: acpsdk.StopReasonRefusal, want: "refusal"},
+		{reason: acpsdk.StopReasonCancelled, want: "cancelled"},
+		{reason: acpsdk.StopReason("future_reason"), want: "future_reason"},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(string(test.reason), func(t *testing.T) {
+			t.Parallel()
+			translator := newSessionUpdateTranslator("invocation-1", "agent")
+			final := translator.finalEvent(acpsdk.PromptResponse{
+				StopReason: test.reason,
+			})
+			require.NotNil(t, final.Choices[0].FinishReason)
+			require.Equal(t, test.want, *final.Choices[0].FinishReason)
+		})
+	}
+
+	final := newSessionUpdateTranslator("invocation-1", "agent").
+		finalEvent(acpsdk.PromptResponse{})
+	require.Nil(t, final.Choices[0].FinishReason)
 }
 
 func TestEmitEventKeepsStateDeltaPendingUntilDelivered(t *testing.T) {

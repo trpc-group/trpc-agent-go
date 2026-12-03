@@ -154,6 +154,18 @@ assistant tool-call event and a standard tool-result event. This makes tool IDs,
 arguments, status, raw output, and textual content available in framework
 Session history.
 
+Final prompt events map ACP stop reasons without losing information:
+
+| ACP stop reason | Framework `FinishReason` |
+| --- | --- |
+| `end_turn` | `stop` |
+| `max_tokens` | `length` |
+| `max_turn_requests` | `max_turn_requests` |
+| `refusal` | `refusal` |
+| `cancelled` | `cancelled` |
+| empty | `nil` |
+| unknown non-empty | Original ACP value |
+
 ## Authentication
 
 Use `WithAuthMethodSelector` or `WithAuthMethodSelectorFunc` to choose an
