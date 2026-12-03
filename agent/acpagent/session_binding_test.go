@@ -938,6 +938,276 @@ func TestAcquireSessionTTLReplacementAttemptsOldSessionClose(t *testing.T) {
 	require.ErrorContains(t, err, "session close called")
 }
 
+func TestAcquireSessionRejectsInvalidInvocationState(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := &ACPAgent{
+		config:      processConfig{Name: "test-agent"},
+		connections: &connectionManager{},
+	}
+	service := inmemory.NewSessionService()
+	validInvocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	})
+
+	tests := []struct {
+		name       string
+		ctx        context.Context
+		invocation *agent.Invocation
+		want       string
+	}{
+		{
+			name: "nil invocation",
+			ctx:  context.Background(),
+			want: "invocation is nil",
+		},
+		{
+			name: "nil framework session",
+			ctx:  context.Background(),
+			invocation: &agent.Invocation{
+				SessionService: service,
+			},
+			want: "invocation session is nil",
+		},
+		{
+			name: "nil session service",
+			ctx:  context.Background(),
+			invocation: &agent.Invocation{
+				Session: &session.Session{
+					AppName: "app",
+					UserID:  "user",
+					ID:      "session",
+				},
+			},
+			want: "session service is required",
+		},
+		{
+			name: "invalid session key",
+			ctx:  context.Background(),
+			invocation: &agent.Invocation{
+				Session:        &session.Session{},
+				SessionService: service,
+			},
+			want: "invalid session key",
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			binding, err := acpAgent.acquireSession(test.ctx, test.invocation)
+			require.Nil(t, binding)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	binding, err := acpAgent.acquireSession(ctx, validInvocation)
+	require.Nil(t, binding)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestACPSessionStoreReplacementAndRetirement(t *testing.T) {
+	t.Parallel()
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	}
+	process := &processConnection{generation: 1}
+	otherProcess := &processConnection{generation: 2}
+	store := newACPSessionStore()
+	first := &acpSession{
+		key:       key,
+		id:        "session-1",
+		process:   process,
+		createdAt: time.Now(),
+	}
+	second := &acpSession{
+		key:       key,
+		id:        "session-2",
+		process:   process,
+		createdAt: first.createdAt.Add(time.Second),
+	}
+
+	store.remove(key, nil)
+	store.put(nil)
+	store.put(first)
+	require.Same(t, first, store.lookup(key))
+	require.Same(t, first, store.lookupByID(first.id))
+	require.Same(t, first, store.lookupByIDForProcess(first.id, process))
+	require.Nil(t, store.lookupByIDForProcess(first.id, otherProcess))
+	require.True(t, store.isCurrent(first))
+
+	store.put(second)
+	require.True(t, first.retired.Load())
+	require.Same(t, second, store.lookup(key))
+	require.Nil(t, store.lookupByID(first.id))
+	require.Same(t, second, store.lookupByID(second.id))
+	require.False(t, store.isCurrent(first))
+	require.True(t, store.isCurrent(second))
+
+	store.retireProcess(otherProcess)
+	require.Same(t, second, store.lookup(key))
+	store.retireProcess(process)
+	require.True(t, second.retired.Load())
+	require.Nil(t, store.lookup(key))
+	require.Nil(t, store.lookupByID(second.id))
+
+	var nilStore *acpSessionStore
+	nilStore.remove(key, second)
+	require.False(t, nilStore.isCurrent(second))
+	require.False(t, store.isCurrent(nil))
+}
+
+func TestACPSessionInstancePredicates(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	require.False(t, sameACPSession(nil, &session.Session{}))
+	require.False(t, sameACPSession(&acpSession{}, nil))
+	require.True(t, sameACPSession(&acpSession{}, &session.Session{}))
+	require.False(t, sameACPSession(
+		&acpSession{createdAt: now},
+		&session.Session{},
+	))
+	require.False(t, sameACPSession(
+		&acpSession{},
+		&session.Session{CreatedAt: now},
+	))
+	require.True(t, sameACPSession(
+		&acpSession{createdAt: now},
+		&session.Session{CreatedAt: now},
+	))
+
+	require.False(t, bindingCreatedAfterSession(nil, &session.Session{}))
+	require.False(t, bindingCreatedAfterSession(&acpSession{}, nil))
+	require.False(t, bindingCreatedAfterSession(&acpSession{}, &session.Session{}))
+	require.True(t, bindingCreatedAfterSession(
+		&acpSession{createdAt: now},
+		&session.Session{},
+	))
+	require.True(t, bindingCreatedAfterSession(
+		&acpSession{createdAt: now},
+		&session.Session{CreatedAt: now.Add(-time.Second)},
+	))
+	require.False(t, bindingCreatedAfterSession(
+		&acpSession{createdAt: now},
+		&session.Session{CreatedAt: now},
+	))
+}
+
+func TestACPSessionPromptGateLifecycle(t *testing.T) {
+	t.Parallel()
+
+	var nilSession *acpSession
+	require.ErrorContains(
+		t,
+		nilSession.acquirePrompt(context.Background()),
+		"prompt gate is unavailable",
+	)
+	require.ErrorContains(
+		t,
+		(&acpSession{}).acquirePrompt(context.Background()),
+		"prompt gate is unavailable",
+	)
+	nilSession.releasePrompt()
+	(&acpSession{}).releasePrompt()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	blocked := &acpSession{
+		promptGate: make(chan struct{}, 1),
+	}
+	require.ErrorIs(
+		t,
+		blocked.acquirePrompt(canceledCtx),
+		context.Canceled,
+	)
+
+	retired := newGatedACPSession()
+	retired.retire()
+	require.ErrorIs(
+		t,
+		retired.acquirePrompt(context.Background()),
+		errSessionRetired,
+	)
+	retired.retired.Store(false)
+	require.NoError(t, retired.acquirePrompt(context.Background()))
+	retired.releasePrompt()
+}
+
+func TestCloseACPSessionWithoutProcessOrCloseCapability(t *testing.T) {
+	t.Parallel()
+
+	err := closeACPSession(
+		context.Background(),
+		nil,
+		nil,
+		"session-1",
+		metaCall{},
+	)
+	require.ErrorContains(t, err, "ACP process is unavailable")
+
+	process := &processConnection{
+		connection: &acpsdk.ClientSideConnection{},
+	}
+	err = closeACPSession(
+		context.Background(),
+		nil,
+		process,
+		"session-1",
+		metaCall{},
+	)
+	require.ErrorIs(t, err, errSessionCloseUnsupported)
+
+	acpAgent := &ACPAgent{
+		config:   processConfig{Name: "test-agent"},
+		sessions: newACPSessionStore(),
+	}
+	require.NoError(t, acpAgent.closeReplacedSession(
+		context.Background(),
+		process,
+		nil,
+		metaCall{},
+	))
+	require.NoError(t, acpAgent.closeReplacedSession(
+		context.Background(),
+		process,
+		&acpSession{process: &processConnection{}},
+		metaCall{},
+	))
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session",
+	}
+	old := newGatedACPSession()
+	old.key = key
+	old.id = "session-1"
+	old.process = process
+	acpAgent.sessions.put(old)
+	require.NoError(t, acpAgent.retireReplacedSession(
+		context.Background(),
+		process,
+		old,
+		metaCall{},
+	))
+	require.True(t, old.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.NoError(t, acpAgent.retireReplacedSession(
+		context.Background(),
+		process,
+		nil,
+		metaCall{},
+	))
+}
+
 func newSessionInvocation(
 	t *testing.T,
 	service session.Service,
