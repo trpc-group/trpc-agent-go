@@ -325,3 +325,35 @@ func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
 	}
 	require.True(t, binding.retired.Load())
 }
+
+func TestEmitTerminalErrorRedactsRPCDataFromLogs(t *testing.T) {
+	t.Parallel()
+
+	logs := captureACPErrorLogs(t)
+	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
+	invocation := &agent.Invocation{InvocationID: "invocation-1"}
+	out := make(chan *event.Event, 1)
+	requestErr := &acpsdk.RequestError{
+		Code:    -32603,
+		Message: "prompt failed",
+		Data:    map[string]any{"api_key": helperSensitiveAuthData},
+	}
+
+	acpAgent.emitTerminalError(
+		context.Background(),
+		invocation,
+		nil,
+		out,
+		requestErr,
+	)
+
+	require.Contains(t, logs.String(), "rpc error (code -32603, message prompt failed)")
+	require.NotContains(t, logs.String(), helperSensitiveAuthData)
+	select {
+	case evt := <-out:
+		require.NotNil(t, evt.Error)
+		require.Contains(t, evt.Error.Message, helperSensitiveAuthData)
+	default:
+		t.Fatal("terminal error event was not emitted")
+	}
+}

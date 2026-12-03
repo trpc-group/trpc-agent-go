@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -22,6 +23,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
+
+const maxRPCLogMessageRunes = 256
 
 func debug(message string, fields ...any) {
 	log.Debug(formatLogMessage(message, fields...))
@@ -73,6 +76,12 @@ func formatLogMessage(message string, fields ...any) string {
 }
 
 func formatLogValue(value any) string {
+	if err, ok := value.(error); ok {
+		var requestErr *acpsdk.RequestError
+		if errors.As(err, &requestErr) && requestErr != nil {
+			value = formatRPCErrorForLog(requestErr)
+		}
+	}
 	text := fmt.Sprint(value)
 	if text == "" {
 		return `""`
@@ -81,6 +90,29 @@ func formatLogValue(value any) string {
 		return strconv.Quote(text)
 	}
 	return text
+}
+
+func formatRPCErrorForLog(requestErr *acpsdk.RequestError) string {
+	message := sanitizeRPCLogMessage(requestErr.Message)
+	if message == "" {
+		return fmt.Sprintf("acp rpc error (code %d)", requestErr.Code)
+	}
+	return fmt.Sprintf("acp rpc error (code %d, message %s)", requestErr.Code, message)
+}
+
+func sanitizeRPCLogMessage(message string) string {
+	message = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, message)
+	message = strings.Join(strings.Fields(message), " ")
+	runes := []rune(message)
+	if len(runes) <= maxRPCLogMessageRunes {
+		return message
+	}
+	return string(runes[:maxRPCLogMessageRunes]) + "..."
 }
 
 func rpcErrorCodeLogFields(err error) []any {
