@@ -194,6 +194,11 @@ Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应
 上调用 Provider。认证场景中，`AuthSelection.Meta` 与 Provider metadata 合并，顶层 key
 冲突时 `AuthSelection.Meta` 优先。
 
+权限结果为 cancelled 时仍会调用 Provider。若 Provider 对 cancelled 结果返回错误，适配器
+会记录错误、省略响应 metadata，并保留 cancelled outcome。其他权限结果的 Provider 错误
+仍会作为请求错误返回。若在解析响应 metadata 期间 turn 被取消，最终 outcome 会改为
+cancelled，不受此前权限决策影响。
+
 `WithMetaObserver` 或 `WithMetaObserverFunc` 观察 Agent 返回的 `_meta`。观察是 best
 effort，不得阻塞协议处理，也不能修改响应。凭证和其他敏感 metadata 不应写入日志。
 

@@ -61,7 +61,27 @@ func (c *protocolClient) checkPermission(
 			c.metaProvider,
 			call.request(MetaOperationPermission, MetaTargetResponse),
 		)
+		if turn != nil && turn.ctx != nil && turn.ctx.Err() != nil {
+			debugContext(
+				ctx,
+				"acpagent: permission response replaced by cancellation",
+				"session_id", string(request.SessionId),
+				"tool_call_id", string(request.ToolCall.ToolCallId),
+			)
+			response = cancelledPermissionResponse()
+		}
 		if err != nil {
+			if response.Outcome.Cancelled != nil {
+				warnContext(
+					ctx,
+					"acpagent: permission response metadata failed",
+					"session_id", string(request.SessionId),
+					"tool_call_id", string(request.ToolCall.ToolCallId),
+					"error", err,
+				)
+				response.Meta = nil
+				return response, nil
+			}
 			return acpsdk.RequestPermissionResponse{}, err
 		}
 		response.Meta = meta

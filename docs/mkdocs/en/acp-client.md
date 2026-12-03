@@ -220,6 +220,13 @@ and permission responses invoke the provider for their applicable request or
 response target. Authentication metadata from `AuthSelection.Meta` takes
 precedence over provider metadata for top-level key conflicts.
 
+Permission responses still invoke the provider when the outcome is cancelled.
+If the provider fails for a cancelled outcome, the adapter logs the failure,
+omits response metadata, and preserves the cancelled outcome. Provider failures
+for other permission outcomes remain request errors. If the turn is cancelled
+while response metadata is being resolved, the final outcome is cancelled
+regardless of the policy decision.
+
 `WithMetaObserver` or `WithMetaObserverFunc` observes `_meta` returned by the
 agent. Observation is best effort, must not block protocol handling, and cannot
 change the response. Keep credentials and other sensitive metadata out of logs.
