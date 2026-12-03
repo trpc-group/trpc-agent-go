@@ -13,6 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"sort"
+	"strings"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 )
@@ -26,7 +29,7 @@ var (
 	errNoAdvertisedAuthMethods = errors.New("acpagent: authentication required without supported methods")
 	errAuthMethodRequired      = errors.New("acpagent: authentication method ID is required")
 	errAuthMethodNotFound      = errors.New("acpagent: authentication method is not advertised")
-	errTerminalAuthPending     = errors.New("acpagent: terminal authentication is not implemented")
+	errTerminalAuthHandler     = errors.New("acpagent: terminal authentication handler is required")
 	errSessionAuthOperation    = errors.New("acpagent: unsupported session authentication operation")
 )
 
@@ -301,16 +304,41 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		)
 		return nil
 	case AuthMethodTypeTerminal:
-		warnContext(
+		if m.terminalAuthHandler == nil {
+			return errTerminalAuthHandler
+		}
+		terminalEnv, err := terminalAuthEnv(method.Env)
+		if err != nil {
+			return err
+		}
+		envOverrides := append(
+			append([]string(nil), m.config.Env...),
+			terminalEnv...,
+		)
+		request := TerminalAuthRequest{
+			Method:  method,
+			Command: m.config.Command,
+			Args: append(
+				append([]string(nil), m.config.Args...),
+				method.Args...,
+			),
+			Env:     mergeEnvironment(os.Environ(), envOverrides),
+			WorkDir: m.config.WorkDir,
+			Meta:    mergeMeta(method.Meta, selection.Meta),
+		}
+		if err := m.terminalAuthHandler.RunTerminalAuth(ctx, request); err != nil {
+			return fmt.Errorf("acpagent: terminal authentication: %w", err)
+		}
+		infoContext(
 			ctx,
-			"acpagent: terminal authentication is not implemented",
+			"acpagent: terminal authentication completed",
 			append(
 				processLogFields(process),
 				"operation", challenge.Operation,
 				"method_id", method.ID,
 			)...,
 		)
-		return errTerminalAuthPending
+		return nil
 	default:
 		err := fmt.Errorf("acpagent: unsupported authentication method type %q", method.Type)
 		warnContext(
@@ -370,10 +398,43 @@ func advertisedAuthMethods(rawMethods []acpsdk.AuthMethod) []AuthMethod {
 				Description: stringValue(raw.Terminal.Description),
 				Type:        AuthMethodTypeTerminal,
 				Meta:        cloneMeta(raw.Terminal.Meta),
+				Args:        append([]string(nil), raw.Terminal.Args...),
+				Env:         cloneMeta(raw.Terminal.Env),
 			})
 		}
 	}
 	return methods
+}
+
+func terminalAuthEnv(env map[string]any) ([]string, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(env))
+	for key := range env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	entries := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == "" ||
+			strings.ContainsRune(key, '=') ||
+			strings.ContainsRune(key, '\x00') {
+			return nil, fmt.Errorf("acpagent: invalid terminal authentication env key %q", key)
+		}
+		value, ok := env[key].(string)
+		if !ok {
+			return nil, fmt.Errorf(
+				"acpagent: terminal authentication env %q must be a string",
+				key,
+			)
+		}
+		if strings.ContainsRune(value, '\x00') {
+			return nil, fmt.Errorf("acpagent: terminal authentication env %q contains a NUL byte", key)
+		}
+		entries = append(entries, key+"="+value)
+	}
+	return entries, nil
 }
 
 func findAuthMethod(methods []AuthMethod, id string) (AuthMethod, bool) {

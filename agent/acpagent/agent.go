@@ -85,7 +85,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 			options.stderr,
 			sessions,
 			options.authMethodSelector,
-			options.terminalAuthHandler != nil,
+			options.terminalAuthHandler,
 			options.metaProvider,
 			options.metaObserver,
 			options.extensionHandler,
