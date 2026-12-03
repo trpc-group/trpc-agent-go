@@ -75,6 +75,7 @@ type connectionManager struct {
 	metaProvider        MetaProvider
 	metaObserver        MetaObserver
 	extension           ExtensionMethodHandler
+	stderrWriteMu       sync.Mutex
 
 	mu         sync.Mutex
 	state      lifecycleState
@@ -262,7 +263,7 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 	cmd.WaitDelay = defaultProcessWaitDelay
 	var stderr *processStderr
 	if m.stderr != nil {
-		stderr = newProcessStderr(m.config.Name, m.stderr)
+		stderr = newProcessStderr(m.config.Name, m.stderr, &m.stderrWriteMu)
 		cmd.Stderr = stderr
 	}
 
