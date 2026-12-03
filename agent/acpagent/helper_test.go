@@ -65,6 +65,7 @@ func TestACPHelperProcess(t *testing.T) {
 	readOnly := false
 	var pendingCancelID json.RawMessage
 	var pendingCancelSession acpsdk.SessionId
+	var pendingExtensionResponseID json.RawMessage
 	for {
 		var request helperRequest
 		if err := decoder.Decode(&request); err != nil {
@@ -73,6 +74,16 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			writeHelperError(request.ID, acpsdk.NewParseError(err.Error()))
 			os.Exit(1)
+		}
+		if len(pendingExtensionResponseID) > 0 &&
+			string(request.ID) == string(pendingExtensionResponseID) {
+			params := map[string]any{"result": request.Result}
+			if request.Error != nil {
+				params["error"] = request.Error
+			}
+			writeHelperExtensionNotification("_helper.request_result", params)
+			pendingExtensionResponseID = nil
+			continue
 		}
 		switch request.Method {
 		case acpsdk.AgentMethodInitialize:
@@ -108,10 +119,25 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			writeHelperResult(request.ID, response)
 			initialized = true
-			if mode == "extension_notification" {
+			switch mode {
+			case "extension_notification":
 				writeHelperExtensionNotification(
 					"_helper.notification",
 					map[string]any{"value": "received"},
+				)
+			case "extension_request_success":
+				pendingExtensionResponseID = json.RawMessage(`"helper-extension-success"`)
+				writeHelperExtensionRequest(
+					pendingExtensionResponseID,
+					"_helper.request",
+					map[string]any{"value": "request"},
+				)
+			case "extension_request_declined":
+				pendingExtensionResponseID = json.RawMessage(`"helper-extension-declined"`)
+				writeHelperExtensionRequest(
+					pendingExtensionResponseID,
+					"_helper.unsupported",
+					map[string]any{"value": "declined"},
 				)
 			}
 			switch mode {
@@ -310,13 +336,27 @@ func TestACPHelperProcess(t *testing.T) {
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionSetConfigOption:
-			if mode == "set_config_error" {
-				writeHelperError(request.ID, acpsdk.NewInternalError("set config failed"))
-				continue
-			}
 			var params acpsdk.SetSessionConfigOptionRequest
 			if err := json.Unmarshal(request.Params, &params); err != nil {
 				writeHelperError(request.ID, acpsdk.NewInvalidParams(err.Error()))
+				continue
+			}
+			var sessionID acpsdk.SessionId
+			switch {
+			case params.ValueId != nil:
+				sessionID = params.ValueId.SessionId
+			case params.Boolean != nil:
+				sessionID = params.Boolean.SessionId
+			default:
+				writeHelperError(request.ID, acpsdk.NewInvalidParams("missing config option value"))
+				continue
+			}
+			if _, ok := sessions[sessionID]; !ok {
+				writeHelperError(request.ID, helperUnknownSessionError(sessionID))
+				continue
+			}
+			if mode == "set_config_error" {
+				writeHelperError(request.ID, acpsdk.NewInternalError("set config failed"))
 				continue
 			}
 			switch {
@@ -334,9 +374,6 @@ func TestACPHelperProcess(t *testing.T) {
 					continue
 				}
 				readOnly = params.Boolean.Value
-			default:
-				writeHelperError(request.ID, acpsdk.NewInvalidParams("missing config option value"))
-				continue
 			}
 			writeHelperResult(request.ID, acpsdk.SetSessionConfigOptionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
@@ -381,9 +418,11 @@ func TestACPHelperProcess(t *testing.T) {
 }
 
 type helperRequest struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	ID     json.RawMessage      `json:"id"`
+	Method string               `json:"method"`
+	Params json.RawMessage      `json:"params"`
+	Result json.RawMessage      `json:"result"`
+	Error  *acpsdk.RequestError `json:"error"`
 }
 
 func validateHelperInitializeRequest(request acpsdk.InitializeRequest) error {
@@ -590,6 +629,15 @@ func writeHelperNotification(sessionID acpsdk.SessionId, update acpsdk.SessionUp
 func writeHelperExtensionNotification(method string, params any) {
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func writeHelperExtensionRequest(id json.RawMessage, method string, params any) {
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
 		"method":  method,
 		"params":  params,
 	})

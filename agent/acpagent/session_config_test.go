@@ -181,6 +181,62 @@ func TestSetSessionConfigSelectOption(t *testing.T) {
 	require.ErrorIs(t, err, ErrSessionConfigOptionTypeMismatch)
 }
 
+func TestSessionConfigHelperRejectsUnknownSession(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		request acpsdk.SetSessionConfigOptionRequest
+	}{
+		{
+			name: "select",
+			request: acpsdk.SetSessionConfigOptionRequest{
+				ValueId: &acpsdk.SetSessionConfigOptionValueId{
+					SessionId: "unknown-session",
+					ConfigId:  "model",
+					Value:     "model-2",
+				},
+			},
+		},
+		{
+			name: "boolean",
+			request: acpsdk.SetSessionConfigOptionRequest{
+				Boolean: &acpsdk.SetSessionConfigOptionBoolean{
+					SessionId: "unknown-session",
+					ConfigId:  "read_only",
+					Type:      "boolean",
+					Value:     true,
+				},
+			},
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			acpAgent, key := newConfigTestAgent(t, "wait")
+			binding := acpAgent.sessions.lookup(key)
+			require.NotNil(t, binding)
+
+			_, err := binding.process.connection.SetSessionConfigOption(
+				context.Background(),
+				test.request,
+			)
+			var requestErr *acpsdk.RequestError
+			require.ErrorAs(t, err, &requestErr)
+			require.Equal(t, -32002, requestErr.Code)
+
+			selectOptions, ok := acpAgent.SessionConfigSelectOptions(binding.key)
+			require.True(t, ok)
+			require.Equal(t, "model-1", selectOptions[0].CurrentValue)
+			booleanOptions, ok := acpAgent.SessionConfigBooleanOptions(binding.key)
+			require.True(t, ok)
+			require.False(t, booleanOptions[0].CurrentValue)
+		})
+	}
+}
+
 func TestSetSessionConfigBooleanOption(t *testing.T) {
 	t.Parallel()
 
