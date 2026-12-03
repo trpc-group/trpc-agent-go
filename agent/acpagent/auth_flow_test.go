@@ -27,7 +27,18 @@ func TestAuthenticationRequiredErrorClassification(t *testing.T) {
 	t.Parallel()
 
 	requestErr := acpsdk.NewAuthRequired(helperAuthData())
-	wrapped := fmt.Errorf("session/new: %w", requestErr)
+	providerWrapped := fmt.Errorf("provider: %w", requestErr)
+	_, ok := authenticationRequiredError(
+		string(sessionAcquisitionNew),
+		helperInitializeResponse().AuthMethods,
+		providerWrapped,
+	)
+	require.False(t, ok)
+
+	wrapped := &sessionRPCError{
+		Operation: sessionAcquisitionNew,
+		Err:       fmt.Errorf("session/new: %w", requestErr),
+	}
 	required, ok := authenticationRequiredError(
 		string(sessionAcquisitionNew),
 		helperInitializeResponse().AuthMethods,
@@ -52,7 +63,10 @@ func TestAuthenticationRequiredErrorClassification(t *testing.T) {
 	_, ok = authenticationRequiredError(
 		string(sessionAcquisitionNew),
 		helperInitializeResponse().AuthMethods,
-		wrongCode,
+		&sessionRPCError{
+			Operation: sessionAcquisitionNew,
+			Err:       wrongCode,
+		},
 	)
 	require.False(t, ok)
 }
@@ -120,7 +134,10 @@ func TestWithSessionAuthenticationReturnsRequiredWithoutHandler(t *testing.T) {
 		process,
 		sessionAcquisitionNew,
 		func(context.Context) error {
-			return acpsdk.NewAuthRequired(helperAuthData())
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       acpsdk.NewAuthRequired(helperAuthData()),
+			}
 		},
 	)
 	var required *AuthRequiredError
@@ -147,7 +164,10 @@ func TestWithSessionAuthenticationRequiresAdvertisedMethods(t *testing.T) {
 		process,
 		sessionAcquisitionResume,
 		func(context.Context) error {
-			return acpsdk.NewAuthRequired(nil)
+			return &sessionRPCError{
+				Operation: sessionAcquisitionResume,
+				Err:       acpsdk.NewAuthRequired(nil),
+			}
 		},
 	)
 	require.ErrorIs(t, err, errNoAdvertisedAuthMethods)
@@ -229,7 +249,10 @@ func TestWithSessionAuthenticationSelectorErrorDoesNotRetry(t *testing.T) {
 		sessionAcquisitionLoad,
 		func(context.Context) error {
 			calls++
-			return acpsdk.NewAuthRequired(nil)
+			return &sessionRPCError{
+				Operation: sessionAcquisitionLoad,
+				Err:       acpsdk.NewAuthRequired(nil),
+			}
 		},
 	)
 	require.ErrorIs(t, err, handlerErr)
@@ -279,7 +302,13 @@ func TestWithSessionAuthenticationAgentAuth(t *testing.T) {
 				Cwd:        t.TempDir(),
 				McpServers: []acpsdk.McpServer{},
 			})
-			return callErr
+			if callErr == nil {
+				return nil
+			}
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       callErr,
+			}
 		},
 	)
 	require.NoError(t, err)
@@ -317,7 +346,13 @@ func TestWithSessionAuthenticationAuthenticateError(t *testing.T) {
 				Cwd:        t.TempDir(),
 				McpServers: []acpsdk.McpServer{},
 			})
-			return callErr
+			if callErr == nil {
+				return nil
+			}
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       callErr,
+			}
 		},
 	)
 	require.ErrorContains(t, err, "authenticate failed")
@@ -355,7 +390,13 @@ func TestWithSessionAuthenticationRetriesOnlyOnce(t *testing.T) {
 				Cwd:        t.TempDir(),
 				McpServers: []acpsdk.McpServer{},
 			})
-			return callErr
+			if callErr == nil {
+				return nil
+			}
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       callErr,
+			}
 		},
 	)
 	var required *AuthRequiredError
@@ -410,7 +451,13 @@ func TestWithSessionAuthenticationConcurrentRequestsAuthenticateOnce(t *testing.
 							McpServers: []acpsdk.McpServer{},
 						},
 					)
-					return callErr
+					if callErr == nil {
+						return nil
+					}
+					return &sessionRPCError{
+						Operation: sessionAcquisitionNew,
+						Err:       callErr,
+					}
 				},
 			)
 		}(i)
