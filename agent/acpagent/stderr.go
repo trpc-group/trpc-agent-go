@@ -45,8 +45,9 @@ type processStderr struct {
 	name        string
 	destination io.Writer
 	lineSink    stderrLineSink
+	writeMu     *sync.Mutex
 
-	mu      sync.Mutex
+	stateMu sync.Mutex
 	pending []byte
 	tail    stderrTail
 }
@@ -54,12 +55,14 @@ type processStderr struct {
 func newProcessStderr(
 	name string,
 	destination io.Writer,
+	writeMu *sync.Mutex,
 ) *processStderr {
 	lineSink, _ := destination.(stderrLineSink)
 	return &processStderr{
 		name:        name,
 		destination: destination,
 		lineSink:    lineSink,
+		writeMu:     writeMu,
 		tail:        stderrTail{max: defaultStderrTailBytes},
 	}
 }
@@ -69,19 +72,28 @@ func (s *processStderr) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.stateMu.Lock()
 	s.tail.write(p)
 	if s.lineSink != nil {
-		s.writeLogLinesLocked(p)
+		lines := s.writeLogLinesLocked(p)
+		sink := s.lineSink
+		name := s.name
+		s.stateMu.Unlock()
+		logStderrLines(sink, name, lines)
 		return len(p), nil
 	}
-	if s.destination == nil {
+	destination := s.destination
+	writeMu := s.writeMu
+	s.stateMu.Unlock()
+	if destination == nil {
 		return len(p), nil
 	}
 
-	n, err := s.destination.Write(p)
+	if writeMu != nil {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+	}
+	n, err := destination.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
@@ -93,13 +105,16 @@ func (s *processStderr) Flush() {
 		return
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.pending) == 0 {
+	s.stateMu.Lock()
+	pending := s.pending
+	s.pending = nil
+	sink := s.lineSink
+	name := s.name
+	s.stateMu.Unlock()
+	if len(pending) == 0 {
 		return
 	}
-	s.logLineLocked(s.lineSink, string(s.pending))
-	s.pending = nil
+	logStderrLines(sink, name, []string{string(pending)})
 }
 
 func (s *processStderr) Tail() string {
@@ -107,34 +122,41 @@ func (s *processStderr) Tail() string {
 		return ""
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	return strings.TrimSpace(string(s.tail.buf))
 }
 
-func (s *processStderr) writeLogLinesLocked(p []byte) {
+func (s *processStderr) writeLogLinesLocked(p []byte) []string {
 	s.pending = append(s.pending, p...)
+	var lines []string
 	for {
 		index := bytes.IndexByte(s.pending, '\n')
 		if index < 0 {
 			break
 		}
-		s.logLineLocked(s.lineSink, string(s.pending[:index]))
+		lines = append(lines, string(s.pending[:index]))
 		s.pending = s.pending[index+1:]
 	}
 	for len(s.pending) > maxPendingStderrLineBytes {
 		line := string(s.pending[:maxPendingStderrLineBytes])
 		s.pending = append([]byte(nil), s.pending[maxPendingStderrLineBytes:]...)
-		s.logLineLocked(s.lineSink, line+" [line truncated]")
+		lines = append(lines, line+" [line truncated]")
 	}
+	return lines
 }
 
-func (s *processStderr) logLineLocked(sink stderrLineSink, line string) {
-	line = strings.TrimSuffix(line, "\r")
-	if line == "" {
+func logStderrLines(sink stderrLineSink, name string, lines []string) {
+	if sink == nil {
 		return
 	}
-	sink.writeStderrLine(s.name, line)
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		sink.writeStderrLine(name, line)
+	}
 }
 
 type stderrTail struct {
