@@ -40,6 +40,10 @@ OpenCode uses the provider credentials already available to its CLI. The
 default model may vary by OpenCode version and must be available to the current
 installation.
 
+`acpagent` supports OpenCode's terminal login through
+`acpagent.WithTerminalAuthHandler`. This example leaves the handler unset, so it
+uses only Agent Auth and does not advertise `auth.terminal`.
+
 ## Run
 
 ```bash
@@ -145,10 +149,10 @@ marked *unstable* are non-final ACP extensions and may change.
 | `agentCapabilities` | `providers` / `providers/*` (unstable) | ✗ | Not advertised. |
 | `agentCapabilities` | `nes` / `nes/*` (unstable) | ✗ | Not advertised. |
 | `agentCapabilities` | `positionEncoding` (unstable) | ✗ | Not advertised. |
-| Agent method | `authenticate` | ✓ | Accepts only `opencode-login`; Agent Auth collects no credentials. Terminal Auth needs `clientCapabilities.auth.terminal=true`, which this example does not set and `acpagent` does not implement. |
+| Agent method | `authenticate` | ✓ | Accepts only `opencode-login`; Agent Auth collects no credentials. Framework Terminal Auth is available through `WithTerminalAuthHandler`, but this example leaves the handler unset and therefore does not advertise `clientCapabilities.auth.terminal=true`. |
 | Agent method | `session/set_mode` | ✓ | Sets the visible primary agent; `acpagent` has no wrapper but `mode` is also a select config option. |
 | Agent method | `session/set_config_option` | ✓ | String values for `model`, `effort` (models with variants), and `mode`; `/model` uses the `model` option. |
-| Client capability read by agent | `auth.terminal` | ✓ | Turns `opencode-login` into a terminal method that the client must launch itself; not set by this example. |
+| Client capability read by agent | `auth.terminal` | ✓ | Turns `opencode-login` into a terminal method that the client must launch itself. It becomes enabled when `acpagent.WithTerminalAuthHandler` is configured; this example leaves it unset. |
 | Client capability read by agent | `elicitation.form` | ✓ | OpenCode asks questions through `elicitation/create` in form mode; not advertised by `acpagent`. |
 | Client capability read by agent | `session.compaction` | ✓ | Reports compaction with preview RFD updates; otherwise uses `_meta` markers. The SDK used here has no field to advertise it, so updates are dropped. |
 | Client capability read by agent | `_meta["terminal-auth"]` | ✓ | Adds the `opencode auth login` command and arguments to the auth method; not set by `acpagent`. |

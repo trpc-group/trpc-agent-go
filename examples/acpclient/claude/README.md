@@ -23,10 +23,15 @@ starts successfully. In that case the first `session/prompt` fails with:
 -32000 Authentication required
 ```
 
+Applications can enable Terminal Auth by implementing
+`acpagent.TerminalAuthHandler` and passing it to
+`acpagent.WithTerminalAuthHandler`; this example intentionally leaves the
+handler unset.
+
 `acpagent` can select an authentication method when a session creation,
 resume, or load operation reports an auth-required challenge. It does not retry
 `session/prompt` after an auth-required error, and this example does not
-implement an interactive terminal login flow.
+configure an interactive terminal login handler.
 
 Use either a local Claude login or an API key for the same OS user that starts
 the example:
@@ -119,7 +124,7 @@ Rows marked *unstable* are non-final ACP extensions and may change.
 | `agentCapabilities.auth` | `logout` | ✓ | Logs out the CLI credential store. Not used by `acpagent`. |
 | Authentication | advertised `authMethods` | ✓ | Empty by default. Claude ACP advertises terminal login only when the client sets `auth.terminal=true` or `clientCapabilities._meta["terminal-auth"]=true`; this example sets neither. |
 | Agent method | `authenticate` / gateway (unstable) | ✓ | `gateway` and `gateway-bedrock` are advertised only when the client opts in through `clientCapabilities.auth._meta.gateway=true`. This example does not opt in. |
-| Agent method | `authenticate` / terminal login | ✓ | The adapter can advertise Claude or Console terminal login, but this example does not enable it and `acpagent` currently returns `errTerminalAuthPending` for terminal methods. |
+| Agent method | `authenticate` / terminal login | ✓ | The adapter can advertise Claude or Console terminal login when configured with `WithTerminalAuthHandler`. This example leaves the handler unset, so `auth.terminal` is not advertised here. |
 | Notification (unstable) | `_auth/status_update` | ✓ | Pushed by the server; advertised through the `agentCapabilities._meta.authStatus` marker. `acp-go-sdk` v0.15.0 does not implement the optional handler, so the client logs `Method not found` without failing the prompt. |
 | `agentCapabilities` | `providers` / `providers/*` (unstable) | ✓ | Lists, selects, or disables client-provided model providers. `acpagent` has no wrapper for these methods. |
 | Client method called by the agent | `session/request_permission` | ✓ | The server calls it for Claude tool approvals. This example sets no tool permission policy, so `acpagent` rejects permission requests. |
