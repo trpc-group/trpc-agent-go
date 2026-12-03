@@ -706,6 +706,25 @@ func (vs *VectorStore) searchMetadata(
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nil, fmt.Errorf("elasticsearch unmarshal metadata response: %w", err)
 	}
+	// The typed response decodes numeric sort values as float64, which rounds
+	// integers above 2^53. Keep the raw JSON so the cursor stays exact.
+	var rawSorts struct {
+		Hits struct {
+			Hits []struct {
+				Sort []json.RawMessage `json:"sort"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(data, &rawSorts); err != nil {
+		return nil, fmt.Errorf("elasticsearch unmarshal metadata sort values: %w", err)
+	}
+	for i, raw := range rawSorts.Hits.Hits {
+		sortValues := make([]types.FieldValue, 0, len(raw.Sort))
+		for _, value := range raw.Sort {
+			sortValues = append(sortValues, value)
+		}
+		response.Hits.Hits[i].Sort = sortValues
+	}
 
 	for _, hit := range response.Hits.Hits {
 		if hit.Id_ == nil || len(hit.Source_) == 0 {

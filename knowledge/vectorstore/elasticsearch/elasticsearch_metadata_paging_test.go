@@ -1,7 +1,7 @@
 //
 // Tencent is pleased to support the open source community by making trpc-agent-go available.
 //
-// Copyright (C) 2025 Tencent.  All rights reserved.
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
@@ -143,6 +143,8 @@ func TestGetMetadataPagesAreOrderedByID(t *testing.T) {
 	c := newPagingClient(30)
 	vs := newPagingVectorStore(t, c)
 
+	sorted := append([]string(nil), c.ids...)
+	sort.Strings(sorted)
 	seen := map[string]bool{}
 	for offset := 0; offset < 30; offset += 7 {
 		page, err := vs.GetMetadata(
@@ -151,6 +153,11 @@ func TestGetMetadataPagesAreOrderedByID(t *testing.T) {
 			vectorstore.WithGetMetadataOffset(offset),
 		)
 		require.NoError(t, err)
+		var ids []string
+		for id := range page {
+			ids = append(ids, id)
+		}
+		assert.ElementsMatch(t, sorted[offset:min(offset+7, len(sorted))], ids)
 		for id := range page {
 			assert.False(t, seen[id], "document %s returned twice", id)
 			seen[id] = true
@@ -183,4 +190,39 @@ func TestGetMetadataRejectsHitsWithoutSortValues(t *testing.T) {
 
 	_, err := vs.GetMetadata(context.Background())
 	require.ErrorContains(t, err, "no sort values")
+}
+
+// numericSortClient returns one full page that ends at lastSort, then nothing.
+type numericSortClient struct {
+	*mockClient
+	lastSort string
+	bodies   [][]byte
+}
+
+func (c *numericSortClient) Search(_ context.Context, _ string, body []byte) ([]byte, error) {
+	c.bodies = append(c.bodies, body)
+	hits := []map[string]any{}
+	if len(c.bodies) == 1 {
+		for i := 0; i < metadataBatchSize; i++ {
+			id := fmt.Sprintf("doc-%d", i)
+			hits = append(hits, map[string]any{
+				"_id":     id,
+				"_source": map[string]any{"id": id, "content": "c", "metadata": map[string]any{"k": id}},
+				"sort":    []any{json.RawMessage(c.lastSort)},
+			})
+		}
+	}
+	return json.Marshal(map[string]any{"hits": map[string]any{"hits": hits}})
+}
+
+func TestGetMetadataKeepsLargeNumericCursorExact(t *testing.T) {
+	// 2^53 + 3 cannot be represented as a float64.
+	c := &numericSortClient{mockClient: newMockClient(), lastSort: "9007199254740995"}
+	vs := newTestVectorStore(t, c.mockClient)
+	vs.client = c
+
+	_, err := vs.GetMetadata(context.Background())
+	require.NoError(t, err)
+	require.Len(t, c.bodies, 2)
+	assert.Contains(t, string(c.bodies[1]), `"search_after":[9007199254740995]`)
 }
