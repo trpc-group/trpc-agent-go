@@ -27,8 +27,14 @@ const (
 )
 
 type observedToolCall struct {
-	name      string
-	arguments []byte
+	name              string
+	arguments         []byte
+	status            acpsdk.ToolCallStatus
+	rawOutput         any
+	hasRawOutput      bool
+	content           []acpsdk.ToolCallContent
+	completionEmitted bool
+	resultEmitted     bool
 }
 
 type sessionUpdateTranslator struct {
@@ -124,18 +130,23 @@ func (t *sessionUpdateTranslator) toolCallEvent(
 		return nil, fmt.Errorf("acpagent: marshal tool call input: %w", err)
 	}
 	t.tools[update.ToolCallId] = &observedToolCall{
-		name:      name,
-		arguments: arguments,
+		name:         name,
+		arguments:    arguments,
+		status:       update.Status,
+		rawOutput:    update.RawOutput,
+		hasRawOutput: update.RawOutput != nil,
+		content:      append([]acpsdk.ToolCallContent(nil), update.Content...),
 	}
-	evt := t.toolCallFrameworkEvent(update.ToolCallId, name, arguments)
+	events, err := t.toolLifecycleEvents(update.ToolCallId, t.tools[update.ToolCallId])
+	if err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(update)
 	if err != nil {
 		return nil, fmt.Errorf("acpagent: marshal tool call update: %w", err)
 	}
-	evt.Extensions = map[string]json.RawMessage{
-		acpToolUpdateExtension: raw,
-	}
-	return []*event.Event{evt}, nil
+	attachToolCallExtension(events, raw)
+	return events, nil
 }
 
 func (t *sessionUpdateTranslator) toolCallUpdateEvent(
@@ -164,26 +175,71 @@ func (t *sessionUpdateTranslator) toolCallUpdateEvent(
 		}
 		tool.arguments = arguments
 	}
-	evt := t.toolCallFrameworkEvent(update.ToolCallId, tool.name, tool.arguments)
+	if update.Status != nil {
+		tool.status = *update.Status
+	}
+	if update.RawOutput != nil {
+		tool.rawOutput = update.RawOutput
+		tool.hasRawOutput = true
+	}
+	if update.Content != nil {
+		tool.content = append([]acpsdk.ToolCallContent(nil), update.Content...)
+	}
+	events, err := t.toolLifecycleEvents(update.ToolCallId, tool)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(update)
 	if err != nil {
 		return nil, fmt.Errorf("acpagent: marshal tool call event: %w", err)
 	}
-	evt.Extensions = map[string]json.RawMessage{
-		acpToolUpdateExtension: raw,
+	attachToolCallExtension(events, raw)
+	return events, nil
+}
+
+func (t *sessionUpdateTranslator) toolLifecycleEvents(
+	id acpsdk.ToolCallId,
+	tool *observedToolCall,
+) ([]*event.Event, error) {
+	if !terminalToolCallStatus(tool.status) {
+		return []*event.Event{
+			t.toolCallFrameworkEvent(id, tool.name, tool.arguments, true),
+		}, nil
 	}
-	return []*event.Event{evt}, nil
+
+	events := make([]*event.Event, 0, 2)
+	if !tool.completionEmitted {
+		tool.completionEmitted = true
+		events = append(
+			events,
+			t.toolCallFrameworkEvent(id, tool.name, tool.arguments, false),
+		)
+	}
+	if !tool.resultEmitted {
+		result, err := toolResultContent(
+			tool.rawOutput,
+			tool.hasRawOutput,
+			tool.content,
+		)
+		if err != nil {
+			return nil, err
+		}
+		tool.resultEmitted = true
+		events = append(events, t.toolResultFrameworkEvent(id, tool.name, result))
+	}
+	return events, nil
 }
 
 func (t *sessionUpdateTranslator) toolCallFrameworkEvent(
 	id acpsdk.ToolCallId,
 	name string,
 	arguments []byte,
+	partial bool,
 ) *event.Event {
 	response := &model.Response{
 		Object:    model.ObjectTypeChatCompletion,
 		Done:      false,
-		IsPartial: true,
+		IsPartial: partial,
 		Choices: []model.Choice{
 			{
 				Index: 0,
@@ -204,6 +260,99 @@ func (t *sessionUpdateTranslator) toolCallFrameworkEvent(
 		},
 	}
 	return event.NewResponseEvent(t.invocationID, t.author, response)
+}
+
+func (t *sessionUpdateTranslator) toolResultFrameworkEvent(
+	id acpsdk.ToolCallId,
+	name string,
+	content string,
+) *event.Event {
+	response := &model.Response{
+		Object: model.ObjectTypeToolResponse,
+		Done:   false,
+		Choices: []model.Choice{
+			{
+				Index: 0,
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   string(id),
+					ToolName: name,
+					Content:  content,
+				},
+			},
+		},
+	}
+	return event.NewResponseEvent(t.invocationID, t.author, response)
+}
+
+func terminalToolCallStatus(status acpsdk.ToolCallStatus) bool {
+	return status == acpsdk.ToolCallStatusCompleted ||
+		status == acpsdk.ToolCallStatusFailed
+}
+
+func attachToolCallExtension(events []*event.Event, raw json.RawMessage) {
+	for _, evt := range events {
+		if evt == nil {
+			continue
+		}
+		evt.Extensions = map[string]json.RawMessage{
+			acpToolUpdateExtension: raw,
+		}
+	}
+}
+
+func toolResultContent(
+	rawOutput any,
+	hasRawOutput bool,
+	content []acpsdk.ToolCallContent,
+) (string, error) {
+	if hasRawOutput {
+		text, err := toolRawOutputText(rawOutput)
+		if err != nil {
+			return "", err
+		}
+		if text != "" {
+			return text, nil
+		}
+	}
+	parts := make([]string, 0, len(content))
+	for _, item := range content {
+		if item.Content != nil {
+			if text := contentBlockText(item.Content.Content); text != "" {
+				parts = append(parts, text)
+				continue
+			}
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			return "", fmt.Errorf("acpagent: marshal tool call result content: %w", err)
+		}
+		parts = append(parts, string(raw))
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func toolRawOutputText(rawOutput any) (string, error) {
+	switch value := rawOutput.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return value, nil
+	case []byte:
+		return string(value), nil
+	case json.RawMessage:
+		var text string
+		if err := json.Unmarshal(value, &text); err == nil {
+			return text, nil
+		}
+		return string(value), nil
+	default:
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("acpagent: marshal tool call raw output: %w", err)
+		}
+		return string(raw), nil
+	}
 }
 
 func (t *sessionUpdateTranslator) planEvent(

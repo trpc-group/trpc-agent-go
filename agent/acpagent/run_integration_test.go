@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	trunner "trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
@@ -477,6 +478,53 @@ func TestRunOverflowWithoutReaderReleasesPrompt(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("event channel remained open after overflow cleanup")
 	}
+}
+
+func TestRunnerPersistsCompletedACPToolEvents(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_tool_result",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	r := trunner.NewRunner("app", acpAgent, trunner.WithSessionService(service))
+	t.Cleanup(func() {
+		require.NoError(t, r.Close())
+		require.NoError(t, acpAgent.Close())
+	})
+
+	events, err := r.Run(
+		context.Background(),
+		"user",
+		"persisted-tool",
+		model.NewUserMessage("read the file"),
+	)
+	require.NoError(t, err)
+	for range events {
+	}
+
+	stored, err := service.GetSession(context.Background(), session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "persisted-tool",
+	})
+	require.NoError(t, err)
+	var toolCall, toolResult bool
+	for _, evt := range stored.Events {
+		if evt.IsToolCallResponse() && !evt.IsPartial {
+			toolCall = true
+		}
+		if evt.IsToolResultResponse() {
+			toolResult = true
+			require.Equal(t, "file contents", evt.Choices[0].Message.Content)
+		}
+	}
+	require.True(t, toolCall)
+	require.True(t, toolResult)
 }
 
 func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {

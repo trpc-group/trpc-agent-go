@@ -148,6 +148,12 @@ The current adapter converts:
 Images, audio, embedded binary resources, and other content part types are not
 sent. An empty prompt or unsupported content part returns an error.
 
+ACP tool calls are streamed as partial assistant tool-call events while active.
+When a tool call reaches `completed` or `failed`, the adapter emits a complete
+assistant tool-call event and a standard tool-result event. This makes tool IDs,
+arguments, status, raw output, and textual content available in framework
+Session history.
+
 ## Authentication
 
 Use `WithAuthMethodSelector` or `WithAuthMethodSelectorFunc` to choose an

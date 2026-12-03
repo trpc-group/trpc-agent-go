@@ -622,6 +622,22 @@ func helperWritePromptUpdates(sessionID acpsdk.SessionId, mode string) {
 		}
 		return
 	}
+	if mode == "prompt_tool_result" {
+		writeHelperNotification(sessionID, acpsdk.StartToolCall(
+			"tool-1",
+			"Read file",
+			acpsdk.WithStartRawInput(map[string]any{"path": "file.txt"}),
+		))
+		status := acpsdk.ToolCallStatusCompleted
+		writeHelperNotification(sessionID, acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "tool-1",
+				Status:     &status,
+				RawOutput:  "file contents",
+			},
+		})
+		return
+	}
 	if mode != "prompt_stream" {
 		return
 	}
