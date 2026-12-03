@@ -288,6 +288,63 @@ func TestSetSessionConfigOptionErrorKeepsCachedValue(t *testing.T) {
 	require.Equal(t, "model-1", options[0].CurrentValue)
 }
 
+func TestSetSessionConfigOptionUnknownSessionRetiresBindingAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"load_config_unknown_once",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "config-unknown-recovery",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.NoError(t, err)
+	stateKeys := newACPSessionStateKeys("acp-helper")
+	persistedID := loadSessionState(t, service, invocation.Session)[stateKeys.sessionID]
+
+	err = acpAgent.SetSessionConfigSelectOption(
+		context.Background(),
+		key,
+		"model",
+		"model-2",
+	)
+	var requestErr *acpsdk.RequestError
+	require.ErrorAs(t, err, &requestErr)
+	require.Equal(t, -32002, requestErr.Code)
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	_, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.False(t, ok)
+	require.Equal(t, persistedID,
+		loadSessionState(t, service, invocation.Session)[stateKeys.sessionID])
+
+	invocation.Message = model.NewUserMessage("recover after unknown config session")
+	events, err := acpAgent.Run(context.Background(), invocation)
+	require.NoError(t, err)
+	for evt := range events {
+		require.Nil(t, evt.Error)
+	}
+
+	recovered := acpAgent.sessions.lookup(key)
+	require.NotNil(t, recovered)
+	require.NotSame(t, binding, recovered)
+	require.Equal(t, binding.id, recovered.id)
+	require.NoError(t, acpAgent.SetSessionConfigBooleanOption(
+		context.Background(),
+		key,
+		"read_only",
+		true,
+	))
+}
+
 func TestSetSessionConfigOptionWithoutBinding(t *testing.T) {
 	t.Parallel()
 

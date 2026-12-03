@@ -354,6 +354,11 @@ Setter calls wait for an active prompt to finish. They return
 the process exits, setters return `ErrSessionNotActive` until a later prompt
 recovers the session.
 
+If a setter receives a peer-confirmed Unknown Session error, the adapter retires
+and removes the local ACP binding while preserving persisted session state. The
+next prompt can recover the previous session or create a replacement. Other
+configuration rejections keep the binding available.
+
 `config_option_update` carries a complete option collection. Notifications that
 arrive while a setter is in flight can therefore add, remove, update, or reorder
 options. Setter responses are merged against the request snapshot and the latest

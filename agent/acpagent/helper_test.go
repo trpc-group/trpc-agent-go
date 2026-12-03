@@ -61,6 +61,7 @@ func TestACPHelperProcess(t *testing.T) {
 	sessionCount := 0
 	sessionNewCount := 0
 	promptCount := 0
+	configUnknownSent := false
 	sessions := make(map[acpsdk.SessionId]struct{})
 	model := "model-1"
 	readOnly := false
@@ -386,6 +387,12 @@ func TestACPHelperProcess(t *testing.T) {
 				sessionID = params.Boolean.SessionId
 			default:
 				writeHelperError(request.ID, acpsdk.NewInvalidParams("missing config option value"))
+				continue
+			}
+			if mode == "load_config_unknown_once" && !configUnknownSent {
+				configUnknownSent = true
+				delete(sessions, sessionID)
+				writeHelperError(request.ID, helperUnknownSessionError(sessionID))
 				continue
 			}
 			if _, ok := sessions[sessionID]; !ok {
