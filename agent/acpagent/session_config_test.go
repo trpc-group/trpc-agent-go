@@ -594,7 +594,8 @@ func TestSetSessionConfigOptionAfterProcessExitDoesNotRebind(t *testing.T) {
 		"model-2",
 	)
 	require.ErrorIs(t, err, ErrSessionNotActive)
-	require.Same(t, binding, acpAgent.sessions.lookup(key))
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
 	require.Equal(t, uint64(1),
 		snapshotConnectionManager(acpAgent.connections).generation)
 }

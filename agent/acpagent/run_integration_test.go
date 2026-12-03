@@ -532,6 +532,13 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 
 	firstEvents, err := acpAgent.Run(context.Background(), invocation)
 	require.NoError(t, err)
+	key := session.Key{
+		AppName:   invocation.Session.AppName,
+		UserID:    invocation.Session.UserID,
+		SessionID: invocation.Session.ID,
+	}
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
 	var firstError *event.Event
 	for evt := range firstEvents {
 		if evt.Error != nil {
@@ -545,6 +552,8 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 		snapshotConnectionManager(acpAgent.connections).state)
 	require.Equal(t, uint64(1),
 		snapshotConnectionManager(acpAgent.connections).generation)
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
 
 	invocation.Message = model.NewUserMessage("again")
 	secondEvents, err := acpAgent.Run(context.Background(), invocation)

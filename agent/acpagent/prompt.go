@@ -315,7 +315,11 @@ func (a *ACPAgent) acquirePromptSession(
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err := session.acquirePrompt(ctx)
 		if err == nil {
-			return session, nil
+			if a.promptBindingCurrent(session) {
+				return session, nil
+			}
+			session.releasePrompt()
+			err = errSessionRetired
 		}
 		if !errors.Is(err, errSessionRetired) {
 			return nil, err
@@ -327,6 +331,20 @@ func (a *ACPAgent) acquirePromptSession(
 		session = next
 	}
 	return nil, errSessionRetired
+}
+
+func (a *ACPAgent) promptBindingCurrent(session *acpSession) bool {
+	if a == nil || session == nil || session.retired.Load() {
+		return false
+	}
+	if a.sessions == nil || !a.sessions.isCurrent(session) {
+		return false
+	}
+	if a.connections == nil || session.process == nil {
+		return false
+	}
+	return a.connections.currentProcess() == session.process &&
+		session.generation == session.process.generation
 }
 
 func (a *ACPAgent) cancelPromptAndWait(

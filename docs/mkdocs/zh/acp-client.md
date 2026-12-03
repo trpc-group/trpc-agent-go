@@ -100,6 +100,10 @@ Prompt；只有当前 Prompt 会发送到替代 Session。
 `errors.Is(err, acpagent.ErrSessionInstanceChanged)` 识别该情况。适配器不会自动重试
 该冲突；请重新读取当前框架 Session 后再次发起调用。
 
+替换框架 Session 时，旧 ACP binding 会在活跃 Prompt 释放 gate 后退役。仍持有旧
+binding 的 Run 会重新获取当前 canonical binding，而不会向已关闭的 ACP Session 发送
+Prompt。旧调用也不能反向替换由更新框架 Session 创建的 binding。
+
 `Run` 的 context 被取消后，普通事件会停止发送，适配器会发送 `session/cancel`。在原始
 Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受新的 Prompt。终止错误
 事件会在有限时间内尽力发送。如果无法在超时前确认，适配器会尝试关闭 ACP Session；

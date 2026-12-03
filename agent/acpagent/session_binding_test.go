@@ -831,6 +831,76 @@ func TestAcquireSessionRecreatesSameKeyForNewSessionGeneration(t *testing.T) {
 	require.NotEqual(t, first.id, second.id)
 	require.Equal(t, acpsdk.SessionId("helper-session-2"), second.id)
 	require.Len(t, acpAgent.sessions.byKey, 1)
+	require.True(t, first.retired.Load())
+	require.ErrorIs(t, first.acquirePrompt(context.Background()), errSessionRetired)
+
+	stale, err := acpAgent.acquirePromptSession(
+		context.Background(),
+		firstInvocation,
+		first,
+	)
+	require.Nil(t, stale)
+	require.ErrorIs(t, err, ErrSessionInstanceChanged)
+	require.Same(t, second, acpAgent.sessions.lookup(key))
+}
+
+func TestAcquireSessionReplacementWaitsForActivePrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"wait",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "replace-active-prompt",
+	}
+	firstInvocation := newSessionInvocation(t, service, key)
+	first, err := acpAgent.acquireSession(context.Background(), firstInvocation)
+	require.NoError(t, err)
+	require.NoError(t, first.acquirePrompt(context.Background()))
+
+	recreated := session.NewSession(
+		key.AppName,
+		key.UserID,
+		key.SessionID,
+		session.WithSessionCreatedAt(firstInvocation.Session.CreatedAt.Add(time.Second)),
+	)
+	secondInvocation := &agent.Invocation{
+		Session:        recreated,
+		SessionService: service,
+	}
+	type acquireResult struct {
+		binding *acpSession
+		err     error
+	}
+	result := make(chan acquireResult, 1)
+	go func() {
+		binding, acquireErr := acpAgent.acquireSession(
+			context.Background(),
+			secondInvocation,
+		)
+		result <- acquireResult{binding: binding, err: acquireErr}
+	}()
+
+	require.Eventually(t, first.retired.Load, time.Second, 10*time.Millisecond)
+	select {
+	case got := <-result:
+		t.Fatalf("replacement completed before active prompt ended: %+v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	first.releasePrompt()
+
+	got := <-result
+	require.NoError(t, got.err)
+	require.NotNil(t, got.binding)
+	require.NotSame(t, first, got.binding)
+	require.Same(t, got.binding, acpAgent.sessions.lookup(key))
 }
 
 func TestAcquireSessionTTLReplacementAttemptsOldSessionClose(t *testing.T) {
