@@ -25,6 +25,7 @@ import (
 const (
 	defaultTerminalEventTimeout = 500 * time.Millisecond
 	defaultPromptCancelTimeout  = time.Second
+	defaultPromptDeliveryStop   = 500 * time.Millisecond
 )
 
 var errPromptCancelUnconfirmed = errors.New("acpagent: prompt cancellation was not confirmed")
@@ -118,10 +119,11 @@ func (a *ACPAgent) runPrompt(
 		cancel()
 	}()
 	promptResults := make(chan promptResult, 1)
+	promptDone := make(chan struct{})
 	promptStarted := false
-	promptDone := false
+	promptCompleted := false
 	defer func() {
-		if promptStarted && !promptDone {
+		if promptStarted && !promptCompleted {
 			if err := a.cancelPromptAndWait(
 				ctx,
 				invocation,
@@ -137,6 +139,36 @@ func (a *ACPAgent) runPrompt(
 		}
 		promptCancel()
 	}()
+	deliveryCtx, deliveryCancel := context.WithCancel(ctx)
+	deliveryWatcherDone := watchPromptDelivery(
+		deliveryCtx,
+		turn,
+		session.process.ctx,
+		promptDone,
+		deliveryCancel,
+	)
+	defer func() {
+		deliveryCancel()
+		<-deliveryWatcherDone
+	}()
+	cancelOverflowedPrompt := func(emitTerminal bool) {
+		if err := a.cancelPromptAndWait(
+			ctx,
+			invocation,
+			session,
+			promptResults,
+		); err != nil {
+			warnContext(
+				ctx,
+				"acpagent: overflow prompt cancellation cleanup failed",
+				append(fields, "error", err)...,
+			)
+		}
+		promptCompleted = true
+		if emitTerminal {
+			a.emitTerminalError(ctx, invocation, session, out, errSessionUpdateOverflow)
+		}
+	}
 
 	call := metaCallFromInvocation(invocation)
 	call.acpSessionID = string(session.id)
@@ -162,6 +194,7 @@ func (a *ACPAgent) runPrompt(
 			Meta:      meta,
 		})
 		promptResults <- promptResult{response: response, err: err}
+		close(promptDone)
 	}()
 
 	translator := newSessionUpdateTranslator(
@@ -174,14 +207,7 @@ func (a *ACPAgent) runPrompt(
 			a.emitTerminalError(ctx, invocation, session, out, promptContextError(ctx))
 			return
 		case <-turn.overflowed():
-			a.cancelOverflowedPrompt(
-				ctx,
-				session,
-				promptCancel,
-				promptResults,
-			)
-			promptDone = true
-			a.emitTerminalError(ctx, invocation, session, out, errSessionUpdateOverflow)
+			cancelOverflowedPrompt(true)
 			return
 		case notification := <-turn.updates:
 			updates, err := translator.translate(notification)
@@ -190,12 +216,18 @@ func (a *ACPAgent) runPrompt(
 				return
 			}
 			for _, update := range updates {
-				if err := a.emitEvent(ctx, invocation, session, out, update); err != nil {
+				if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
+					if promptSignalClosed(promptDone) {
+						promptCompleted = true
+					}
+					if turn.hasOverflowed() {
+						cancelOverflowedPrompt(true)
+					}
 					return
 				}
 			}
 		case result := <-promptResults:
-			promptDone = true
+			promptCompleted = true
 			if ctx.Err() != nil {
 				a.emitTerminalError(ctx, invocation, session, out, promptContextError(ctx))
 				return
@@ -209,7 +241,7 @@ func (a *ACPAgent) runPrompt(
 						return
 					}
 					for _, update := range updates {
-						if err := a.emitEvent(ctx, invocation, session, out, update); err != nil {
+						if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
 							return
 						}
 					}
@@ -247,7 +279,7 @@ func (a *ACPAgent) runPrompt(
 						result.response.Meta,
 					)
 					final := translator.finalEvent(result.response)
-					if err := a.emitEvent(ctx, invocation, session, out, final); err != nil {
+					if err := a.emitEvent(deliveryCtx, invocation, session, out, final); err != nil {
 						return
 					}
 					completionFields := append(
@@ -451,40 +483,6 @@ func (a *ACPAgent) clearPromptSessionState(
 	return nil
 }
 
-func (a *ACPAgent) cancelOverflowedPrompt(
-	ctx context.Context,
-	session *acpSession,
-	promptCancel context.CancelFunc,
-	promptResults <-chan promptResult,
-) {
-	select {
-	case <-promptResults:
-		return
-	default:
-	}
-
-	cancelCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		defaultPromptCancelTimeout,
-	)
-	defer cancel()
-	if err := session.process.connection.Cancel(
-		cancelCtx,
-		acpsdk.CancelNotification{SessionId: session.id},
-	); err != nil {
-		promptCancel()
-		a.retireSessionProcess(session.process, err)
-		return
-	}
-	select {
-	case <-promptResults:
-		return
-	case <-cancelCtx.Done():
-		promptCancel()
-		a.retireSessionProcess(session.process, cancelCtx.Err())
-	}
-}
-
 func promptRPCContext(
 	ctx context.Context,
 	process *processConnection,
@@ -505,6 +503,57 @@ func promptContextError(ctx context.Context) error {
 		return cause
 	}
 	return ctx.Err()
+}
+
+func watchPromptDelivery(
+	deliveryCtx context.Context,
+	turn *activeTurn,
+	processCtx context.Context,
+	promptDone <-chan struct{},
+	cancel context.CancelFunc,
+) <-chan struct{} {
+	done := make(chan struct{})
+	var processDone <-chan struct{}
+	if processCtx != nil {
+		processDone = processCtx.Done()
+	}
+	go func() {
+		defer close(done)
+		select {
+		case <-deliveryCtx.Done():
+			return
+		case <-turn.overflowed():
+			cancel()
+			return
+		case <-processDone:
+			cancel()
+			return
+		case <-promptDone:
+		}
+
+		timer := time.NewTimer(defaultPromptDeliveryStop)
+		defer timer.Stop()
+		select {
+		case <-deliveryCtx.Done():
+			return
+		case <-turn.overflowed():
+			cancel()
+		case <-processDone:
+			cancel()
+		case <-timer.C:
+			cancel()
+		}
+	}()
+	return done
+}
+
+func promptSignalClosed(signal <-chan struct{}) bool {
+	select {
+	case <-signal:
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *ACPAgent) emitEvent(

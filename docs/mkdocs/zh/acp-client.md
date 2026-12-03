@@ -108,7 +108,9 @@ Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受
 
 如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
 完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役
-ACP process，等待中的调用会通过新 process 重新获取 Session。
+ACP process，等待中的调用会通过新 process 重新获取 Session。调用方不读取事件
+channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。正常 Prompt 完成时的最终
+事件交付也有时间上限，因此停止读取事件的调用方不能无限持有 ACP Session gate。
 
 ## Prompt 内容
 

@@ -127,7 +127,10 @@ If a prompt's session-update queue overflows, the adapter cancels that remote
 turn and does not admit another prompt on the same ACP Session until the
 cancellation is confirmed. If confirmation does not arrive within the bounded
 timeout, the ACP process is retired and the waiting invocation reacquires the
-Session through a new process.
+Session through a new process. Backpressure from an unread event channel cannot
+prevent overflow handling or prompt cleanup. Normal prompt completion also has a
+bounded finalization window, so a consumer that stops reading cannot hold the
+ACP Session gate indefinitely.
 
 ## Prompt content
 

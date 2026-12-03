@@ -176,7 +176,7 @@ func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
 	marker := t.TempDir() + "/overflow-marker"
 	acpAgent := newHelperAgentWithOptions(
 		t,
-		"prompt_overflow_ignore_cancel_once",
+		"prompt_overflow_ignore_cancel_close_error",
 		io.Discard,
 		false,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
@@ -437,6 +437,79 @@ func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("event channel remained open after canceled prompt")
 	}
+}
+
+func TestRunOverflowWithoutReaderReleasesPrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_ignore_cancel_once",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-no-reader",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(context.Background(), invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		turn, ok := binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		_, active := binding.process.activeTurns.get(binding.id)
+		return !active && binding.retired.Load()
+	}, 4*time.Second, 10*time.Millisecond)
+	select {
+	case _, ok := <-events:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("event channel remained open after overflow cleanup")
+	}
+}
+
+func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "completion-no-reader",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(context.Background(), invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		_, active := binding.process.activeTurns.get(binding.id)
+		return !active
+	}, 3*time.Second, 10*time.Millisecond)
+	require.False(t, binding.retired.Load())
+	collected := make(chan []*event.Event, 1)
+	go func() { collected <- collectEvents(events) }()
+	_ = waitCollectedEvents(t, collected)
 }
 
 func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
