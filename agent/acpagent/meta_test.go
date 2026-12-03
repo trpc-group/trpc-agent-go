@@ -11,6 +11,7 @@ package acpagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -423,6 +424,65 @@ func TestCloneMetaIsIndependent(t *testing.T) {
 
 	require.Equal(t, true,
 		original["nested"].(map[string]any)["values"].([]any)[1].(map[string]any)["two"])
+}
+
+func TestCloneMetaPreservesNilAndEmptyContainers(t *testing.T) {
+	t.Parallel()
+
+	original := map[string]any{
+		"nil_map":     map[string]any(nil),
+		"empty_map":   map[string]any{},
+		"nil_slice":   []any(nil),
+		"empty_slice": []any{},
+		"nested": map[string]any{
+			"nil_map":   map[string]any(nil),
+			"empty_map": map[string]any{},
+			"nil_slice": []any(nil),
+		},
+	}
+
+	cloned := cloneMeta(original)
+	require.NotNil(t, cloned)
+	require.Nil(t, cloned["nil_map"])
+	require.NotNil(t, cloned["empty_map"])
+	require.Empty(t, cloned["empty_map"])
+	require.Nil(t, cloned["nil_slice"])
+	require.NotNil(t, cloned["empty_slice"])
+	require.Empty(t, cloned["empty_slice"])
+
+	raw, err := json.Marshal(cloned)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"nil_map": null,
+		"empty_map": {},
+		"nil_slice": null,
+		"empty_slice": [],
+		"nested": {
+			"nil_map": null,
+			"empty_map": {},
+			"nil_slice": null
+		}
+	}`, string(raw))
+
+	require.Nil(t, cloneMeta(nil))
+	empty := cloneMeta(map[string]any{})
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+}
+
+func TestMergeMetaPreservesEmptyMap(t *testing.T) {
+	t.Parallel()
+
+	empty := map[string]any{}
+	fromOverride := mergeMeta(nil, empty)
+	require.NotNil(t, fromOverride)
+	require.Empty(t, fromOverride)
+
+	fromBase := mergeMeta(empty, nil)
+	require.NotNil(t, fromBase)
+	require.Empty(t, fromBase)
+
+	require.Nil(t, mergeMeta(nil, nil))
 }
 
 func TestMergeMetaSelectionOverridesTopLevelKeys(t *testing.T) {
