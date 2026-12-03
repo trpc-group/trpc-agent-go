@@ -658,6 +658,16 @@ Runner enforces the earlier of:
 - the parent context deadline (if any)
 - `MaxRunDuration` (if set)
 
+> **Note**
+>
+> Detached cancellation is not supported for prompts served through the
+> [ACP server](acp-server.md). The ACP server always keeps the prompt attached
+> to its request context, overriding `agent.WithDetachedCancel(true)`
+> configured through `WithRunOptions` or `WithRunOptionsFunc`. This lets ACP
+> cancellation stop a prompt before execution starts as well as while it is
+> running. Use detached cancellation only for direct Runner calls or other
+> integrations whose cancellation contract permits background execution.
+
 #### Persist Interrupted Assistant Text (opt-in)
 
 By default, cancelling a streaming run does not write partial assistant chunks
