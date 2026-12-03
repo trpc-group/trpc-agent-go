@@ -50,9 +50,12 @@ The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
 
 ## Interactive commands
 
-- `/close-session`: call `CloseSession` for the current framework Session. This
-  requires the agent to advertise the `session/close` capability; when it does
-  not, the example prints a `CloseSession failed` error and keeps running.
+- `/close-session`: implemented by the generic example, Claude, Codex, Cursor,
+  DSH, Gemini, Hermes, and OpenCode. It calls `CloseSession` for the current
+  framework Session and requires the agent to advertise `session/close`; when it
+  does not, the example prints a `CloseSession failed` error and keeps running.
+  CodeBuddy and Pi do not implement this command, so they send it as a normal
+  prompt.
 - `/exit`: close the process and exit.
 
 ## Flags

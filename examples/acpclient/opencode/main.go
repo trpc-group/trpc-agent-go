@@ -87,6 +87,9 @@ func main() {
 	for {
 		fmt.Print("You: ")
 		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				log.Printf("read input: %v", err)
+			}
 			return
 		}
 		prompt := strings.TrimSpace(scanner.Text())

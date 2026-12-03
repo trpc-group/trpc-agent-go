@@ -28,7 +28,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-const appName = "codex-acp-example"
+const (
+	appName         = "codex-acp-example"
+	gatewayTokenEnv = "CODEX_GATEWAY_TOKEN"
+)
 
 var agentArgs = []string{
 	"-y",
@@ -83,6 +86,9 @@ func main() {
 	for {
 		fmt.Print("You: ")
 		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				log.Printf("read input: %v", err)
+			}
 			return
 		}
 		prompt := strings.TrimSpace(scanner.Text())
@@ -155,14 +161,21 @@ func newGatewayMetaProvider(useGateway bool) acpagent.MetaProviderFunc {
 			return map[string]any{"gateway": true}, nil
 		case request.Operation == acpagent.MetaOperationAuthenticate &&
 			request.Target == acpagent.MetaTargetRequest:
+			token := strings.TrimSpace(os.Getenv(gatewayTokenEnv))
+			if token == "" {
+				return nil, fmt.Errorf(
+					"%s is required when gateway authentication is enabled",
+					gatewayTokenEnv,
+				)
+			}
 			// These gateway fields are a codex-acp extension carried by ACP _meta.
-			// Replace the placeholder URL and headers with your gateway's values.
+			// Replace the placeholder URL and tenant with your gateway's values.
 			return map[string]any{
 				"gateway": map[string]any{
 					"baseUrl":      "https://gateway.example.com/v1",
 					"providerName": "Example gateway",
 					"headers": map[string]string{
-						"Authorization": "Bearer <your-gateway-token>",
+						"Authorization": "Bearer " + token,
 						"X-Tenant-ID":   "example-tenant",
 					},
 				},

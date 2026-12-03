@@ -20,13 +20,13 @@ Gemini CLI `0.71.1` advertises four Agent Auth methods during `initialize`:
 | `vertex-ai` | Vertex AI | `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, or `GOOGLE_API_KEY` | Yes |
 | `gateway` | AI API Gateway | Custom `_meta.gateway` URL and headers | Yes when the gateway contract is implemented |
 
-The example uses a dedicated selector in `main.go` that chooses
-`gemini-api-key`. If you change the selected authentication method, configure
-the credentials and method-specific data it requires. `vertex-ai` requires
-Vertex AI credentials and settings. `oauth-personal` is not suitable for this
-ACP stdio flow because it requires an interactive browser login. `gateway`
-requires `AuthSelection.Meta`, or metadata from `WithMetaProviderFunc`, that
-provides the `_meta.gateway` base URL and headers expected by Gemini CLI.
+The example uses a dedicated selector in `main.go` that chooses `vertex-ai`
+when `GOOGLE_GENAI_USE_VERTEXAI=true`; otherwise it chooses `gemini-api-key`.
+Configure the credentials required by the selected method. `oauth-personal` is
+not suitable for this ACP stdio flow because it requires an interactive browser
+login. `gateway` requires `AuthSelection.Meta`, or metadata from
+`WithMetaProviderFunc`, that provides the `_meta.gateway` base URL and headers
+expected by Gemini CLI.
 
 The example does not pre-check credentials in the parent process, because
 Gemini CLI loads its own configuration and `.env` files after launch. Gemini CLI
@@ -56,6 +56,18 @@ is:
 
 Existing settings should be preserved and only `security.auth.selectedType`
 changed.
+
+For Vertex AI, set the selected type to:
+
+```json
+{
+  "security": {
+    "auth": {
+      "selectedType": "vertex-ai"
+    }
+  }
+}
+```
 
 ## Run
 
@@ -155,11 +167,17 @@ go run ./gemini
 Vertex AI can be used instead:
 
 ```bash
-export GOOGLE_API_KEY='...'
 export GOOGLE_GENAI_USE_VERTEXAI=true
+export GOOGLE_CLOUD_PROJECT='...'
+export GOOGLE_CLOUD_LOCATION='...'
+# Alternatively, provide GOOGLE_API_KEY.
 cd examples/acpclient
 go run ./gemini
 ```
+
+Confirm that `~/.gemini/settings.json` selects `vertex-ai` before starting the
+example. Gemini CLI uses the persisted authentication type when creating a
+session.
 
 For Google Code Assist OAuth, complete the interactive sign-in before starting
 the ACP process, using the same OS user and Gemini CLI configuration directory.

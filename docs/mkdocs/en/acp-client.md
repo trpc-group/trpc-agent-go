@@ -30,6 +30,7 @@ The first invocation starts the shared ACP process.
 ```go
 import (
 	"context"
+	"log"
 	"os"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
@@ -82,6 +83,11 @@ capability advertised by the agent:
 1. `session/resume`
 2. `session/load`
 3. `session/new`
+
+When neither `session/resume` nor `session/load` is supported, `session/new`
+creates a replacement ACP Session. The framework `session.Key` is preserved,
+but conversation history is not restored and previous prompts are not replayed.
+Only the current prompt is sent to the replacement session.
 
 `ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
 idempotent for an unmapped session and preserves persisted ACP session state
@@ -277,9 +283,13 @@ active ACP Session:
 - `SetSessionConfigSelectOption`
 - `SetSessionConfigBooleanOption`
 
-Calls wait for an active prompt to finish. They return `ErrSessionNotActive`
-when the framework Session has no current ACP binding. If the process exits,
-setters return `ErrSessionNotActive` until a later prompt recovers the session.
+Getters return cached snapshots without waiting for an active prompt. They
+return `(nil, false)` when the framework Session has no ACP binding.
+
+Setter calls wait for an active prompt to finish. They return
+`ErrSessionNotActive` when the framework Session has no current ACP binding. If
+the process exits, setters return `ErrSessionNotActive` until a later prompt
+recovers the session.
 
 `config_option_update` carries a complete option collection. Notifications that
 arrive while a setter is in flight can therefore add, remove, update, or reorder

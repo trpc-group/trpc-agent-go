@@ -72,38 +72,41 @@ to choose a different Codex executable.
 
 ## Custom gateway authentication through `_meta`
 
-The gateway metadata uses fixed, sanitized example values so the complete
-`_meta` structure is visible in `newGatewayMetaProvider` in [main.go](./main.go).
-The URL and credentials are placeholders; they cannot connect to a real gateway
-or complete real authentication as written.
+The gateway metadata uses sanitized examples so the complete `_meta` structure
+is visible in `newGatewayMetaProvider` in [main.go](./main.go). The URL and
+tenant are placeholders. The gateway token is read from `CODEX_GATEWAY_TOKEN`
+and is never stored in the Go source.
 
-Before running against your own gateway, replace these values in the provider:
+Before running against your own gateway, configure the environment and replace
+the non-secret placeholders in the provider:
 
-| Field | Example value | Replace with |
+| Field | Source | Replace with |
 | --- | --- | --- |
 | `baseUrl` | `https://gateway.example.com/v1` | Your gateway's OpenAI-compatible API base URL |
 | `providerName` | `Example gateway` | A display name for your gateway |
-| `headers.Authorization` | `Bearer <your-gateway-token>` | The authentication header required by your gateway |
+| `headers.Authorization` | `CODEX_GATEWAY_TOKEN` environment variable | Token value required by your gateway |
 | `headers.X-Tenant-ID` | `example-tenant` | Your tenant identifier, or remove this header if unused |
 
 Adapt the header map to your gateway's contract. The gateway must support the
 OpenAI-compatible API expected by Codex, including the Responses API. After
-replacing the placeholders, explicitly enable the gateway example:
+configuring the environment and non-secret placeholders, enable the gateway
+example:
 
 ```bash
+export CODEX_GATEWAY_TOKEN='...'
 go run ./codex -gateway-auth
 ```
 
 `-gateway-auth` defaults to `false`, so ordinary runs use ChatGPT, API key, or
-existing local authentication. The gateway example does not read
-`CODEX_GATEWAY_*` environment variables.
+existing local authentication. The gateway example reads only
+`CODEX_GATEWAY_TOKEN`; other gateway metadata remains visible in the provider.
 
 If Codex already has usable local authentication, it may open the session
 without requesting authentication, so the gateway settings above will not be
 applied. To exercise the complete gateway handshake with a separate, empty
 Codex configuration directory, use
-`CODEX_HOME="$(mktemp -d)" go run ./codex -gateway-auth` after replacing the
-placeholders.
+`CODEX_HOME="$(mktemp -d)" go run ./codex -gateway-auth` after configuring the
+token and non-secret placeholders.
 
 `newAuthMethodSelector` and `newGatewayMetaProvider` in [main.go](./main.go)
 create the authentication selector and metadata provider used by `main`. The
@@ -137,7 +140,7 @@ metadata flow has two steps:
          "baseUrl": "https://gateway.example.com/v1",
          "providerName": "Example gateway",
          "headers": {
-           "Authorization": "Bearer <your-gateway-token>",
+           "Authorization": "Bearer <token-from-CODEX_GATEWAY_TOKEN>",
            "X-Tenant-ID": "example-tenant"
          }
        }

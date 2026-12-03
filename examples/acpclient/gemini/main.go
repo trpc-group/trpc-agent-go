@@ -62,7 +62,7 @@ func main() {
 		acpagent.WithArgs(args...),
 		acpagent.WithWorkDir(absoluteWorkDir),
 		acpagent.WithStderrWriter(os.Stderr),
-		acpagent.WithAuthMethodSelectorFunc(selectGeminiAPIAuth),
+		acpagent.WithAuthMethodSelectorFunc(selectGeminiAuth),
 	)
 	if err != nil {
 		log.Fatalf("create ACP agent: %v", err)
@@ -82,6 +82,9 @@ func main() {
 	for {
 		fmt.Print("You: ")
 		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				log.Printf("read input: %v", err)
+			}
 			return
 		}
 		prompt := strings.TrimSpace(scanner.Text())
@@ -108,11 +111,17 @@ func main() {
 	}
 }
 
-func selectGeminiAPIAuth(
+func selectGeminiAuth(
 	_ context.Context,
 	challenge acpagent.AuthChallenge,
 ) (acpagent.AuthSelection, error) {
-	const methodID = "gemini-api-key"
+	methodID := "gemini-api-key"
+	if strings.EqualFold(
+		strings.TrimSpace(os.Getenv("GOOGLE_GENAI_USE_VERTEXAI")),
+		"true",
+	) {
+		methodID = "vertex-ai"
+	}
 	for _, method := range challenge.Methods {
 		if method.ID == methodID && method.Type == acpagent.AuthMethodTypeAgent {
 			return acpagent.AuthSelection{MethodID: method.ID}, nil
