@@ -197,7 +197,7 @@ func TestPerformAgentAuthenticationValidatesSelection(t *testing.T) {
 		{
 			name:      "terminal method",
 			selection: AuthSelection{MethodID: "terminal-login"},
-			wantErr:   errTerminalAuthPending,
+			wantErr:   errTerminalAuthHandler,
 		},
 	}
 	for _, test := range tests {
@@ -223,6 +223,122 @@ func TestPerformAgentAuthenticationValidatesSelection(t *testing.T) {
 			require.ErrorIs(t, err, test.wantErr)
 		})
 	}
+}
+
+func TestWithSessionAuthenticationTerminalHandlerRetries(t *testing.T) {
+	t.Parallel()
+
+	var terminalRequest TerminalAuthRequest
+	manager := &connectionManager{
+		config: processConfig{
+			Command: "agent",
+			Args:    []string{"--acp"},
+			Env:     []string{"AUTH_MODE=base", "BASE_ONLY=value"},
+			WorkDir: "/tmp/agent-work",
+		},
+		authSelector: AuthMethodSelectorFunc(func(
+			context.Context,
+			AuthChallenge,
+		) (AuthSelection, error) {
+			return AuthSelection{
+				MethodID: "terminal-login",
+				Meta:     map[string]any{"selected": "yes"},
+			}, nil
+		}),
+		terminalAuthHandler: terminalAuthHandlerFunc(func(
+			_ context.Context,
+			request TerminalAuthRequest,
+		) error {
+			terminalRequest = request
+			return nil
+		}),
+	}
+	process := &processConnection{
+		ctx: context.Background(),
+		agentDescriptor: acpAgentDescriptor{
+			authMethods: []acpsdk.AuthMethod{
+				{
+					Terminal: &acpsdk.AuthMethodTerminalInline{
+						Id:   "terminal-login",
+						Name: "Terminal login",
+						Type: "terminal",
+						Args: []string{"login"},
+						Env:  map[string]any{"AUTH_MODE": "terminal"},
+						Meta: map[string]any{"method": "terminal"},
+					},
+				},
+			},
+		},
+	}
+	calls := 0
+	err := manager.withSessionAuthentication(
+		context.Background(),
+		process,
+		sessionAcquisitionNew,
+		func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return &sessionRPCError{
+					Operation: sessionAcquisitionNew,
+					Err:       acpsdk.NewAuthRequired(helperAuthData()),
+				}
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.Equal(t, "agent", terminalRequest.Command)
+	require.Equal(t, []string{"--acp", "login"}, terminalRequest.Args)
+	require.Equal(t, "/tmp/agent-work", terminalRequest.WorkDir)
+	require.Contains(t, terminalRequest.Env, "AUTH_MODE=terminal")
+	require.Contains(t, terminalRequest.Env, "BASE_ONLY=value")
+	require.Equal(t, AuthMethodTypeTerminal, terminalRequest.Method.Type)
+	require.Equal(t, map[string]any{
+		"method":   "terminal",
+		"selected": "yes",
+	}, terminalRequest.Meta)
+}
+
+func TestWithSessionAuthenticationTerminalHandlerErrorStopsRetry(t *testing.T) {
+	t.Parallel()
+
+	handlerErr := errors.New("terminal login failed")
+	manager := &connectionManager{
+		authSelector: AuthMethodSelectorFunc(func(
+			context.Context,
+			AuthChallenge,
+		) (AuthSelection, error) {
+			return AuthSelection{MethodID: "terminal-login"}, nil
+		}),
+		terminalAuthHandler: terminalAuthHandlerFunc(func(
+			context.Context,
+			TerminalAuthRequest,
+		) error {
+			return handlerErr
+		}),
+	}
+	process := &processConnection{
+		ctx: context.Background(),
+		agentDescriptor: acpAgentDescriptor{
+			authMethods: helperInitializeResponse().AuthMethods,
+		},
+	}
+	calls := 0
+	err := manager.withSessionAuthentication(
+		context.Background(),
+		process,
+		sessionAcquisitionNew,
+		func(context.Context) error {
+			calls++
+			return &sessionRPCError{
+				Operation: sessionAcquisitionNew,
+				Err:       acpsdk.NewAuthRequired(helperAuthData()),
+			}
+		},
+	)
+	require.ErrorIs(t, err, handlerErr)
+	require.Equal(t, 1, calls)
 }
 
 func TestWithSessionAuthenticationSelectorErrorDoesNotRetry(t *testing.T) {

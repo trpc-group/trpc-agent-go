@@ -37,6 +37,10 @@ type AuthMethod struct {
 	Type AuthMethodType
 	// Meta contains method-specific opaque metadata advertised by the agent.
 	Meta map[string]any
+	// Args contains additional arguments for running the agent login flow.
+	Args []string
+	// Env contains additional environment variables for the login flow.
+	Env map[string]any
 }
 
 // AuthChallenge describes an authentication selection required by an ACP operation.

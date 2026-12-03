@@ -118,6 +118,9 @@ func WithAuthMethodSelectorFunc(selector AuthMethodSelectorFunc) Option {
 // WithTerminalAuthHandler sets the handler for terminal authentication.
 //
 // The handler owns the interactive terminal or application UI used for login.
+// A non-nil handler advertises terminal authentication support and is called
+// when a terminal method is selected. Returning nil retries the interrupted
+// session operation.
 // A nil handler disables terminal authentication capability advertisement.
 func WithTerminalAuthHandler(handler TerminalAuthHandler) Option {
 	return func(options *options) {

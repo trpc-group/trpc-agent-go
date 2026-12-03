@@ -65,17 +65,17 @@ type startupAttempt struct {
 }
 
 type connectionManager struct {
-	config            processConfig
-	stderr            io.Writer
-	closeTimeout      time.Duration
-	initializeTimeout time.Duration
-	sessions          *acpSessionStore
-	authSelector      AuthMethodSelector
-	terminalAuth      bool
-	metaProvider      MetaProvider
-	metaObserver      MetaObserver
-	extension         ExtensionMethodHandler
-	idleTimeout       time.Duration
+	config              processConfig
+	stderr              io.Writer
+	closeTimeout        time.Duration
+	initializeTimeout   time.Duration
+	sessions            *acpSessionStore
+	authSelector        AuthMethodSelector
+	terminalAuthHandler TerminalAuthHandler
+	metaProvider        MetaProvider
+	metaObserver        MetaObserver
+	extension           ExtensionMethodHandler
+	idleTimeout         time.Duration
 
 	mu         sync.Mutex
 	startMu    sync.Mutex
@@ -99,23 +99,23 @@ func newConnectionManager(
 	stderr io.Writer,
 	sessions *acpSessionStore,
 	authSelector AuthMethodSelector,
-	terminalAuth bool,
+	terminalAuthHandler TerminalAuthHandler,
 	metaProvider MetaProvider,
 	metaObserver MetaObserver,
 	extension ExtensionMethodHandler,
 ) *connectionManager {
 	return &connectionManager{
-		config:            config,
-		stderr:            stderr,
-		closeTimeout:      defaultCloseTimeout,
-		initializeTimeout: config.InitializeTimeout,
-		sessions:          sessions,
-		authSelector:      authSelector,
-		terminalAuth:      terminalAuth,
-		metaProvider:      metaProvider,
-		metaObserver:      metaObserver,
-		extension:         extension,
-		idleTimeout:       config.IdleTimeout,
+		config:              config,
+		stderr:              stderr,
+		closeTimeout:        defaultCloseTimeout,
+		initializeTimeout:   config.InitializeTimeout,
+		sessions:            sessions,
+		authSelector:        authSelector,
+		terminalAuthHandler: terminalAuthHandler,
+		metaProvider:        metaProvider,
+		metaObserver:        metaObserver,
+		extension:           extension,
+		idleTimeout:         config.IdleTimeout,
 	}
 }
 

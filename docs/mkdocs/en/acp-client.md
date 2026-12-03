@@ -158,9 +158,18 @@ ag, err := acpagent.New(
 ```
 
 Provider-specific parameters such as API keys can be passed through
-`AuthSelection.Meta`. `WithTerminalAuthHandler` handles authentication methods
-that need an interactive terminal or application-owned UI. A nil selector leaves
-an auth-required challenge available to the caller as `AuthRequiredError`.
+`AuthSelection.Meta`.
+
+Terminal authentication is application-owned. Implement `TerminalAuthHandler`
+and pass it with `WithTerminalAuthHandler` to support methods that require an
+interactive terminal or application-owned UI. A non-nil handler makes the
+adapter advertise `auth.terminal`; a nil handler leaves the capability disabled.
+The handler receives the configured command, base and method arguments, merged
+environment, working directory, and method metadata. Return nil only after login
+succeeds; the adapter then retries the interrupted session operation.
+
+A nil selector leaves an auth-required challenge available to the caller as
+`AuthRequiredError`.
 
 The adapter retries session acquisition after successful authentication. It
 does not retry `session/prompt` after an auth-required error.
@@ -296,7 +305,7 @@ from an internal goroutine while the process is running.
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |
-| `WithTerminalAuthHandler` | Handles terminal or application-owned authentication flows. |
+| `WithTerminalAuthHandler` | Enables application-owned terminal authentication; a non-nil handler advertises `auth.terminal`. |
 | `WithMetaProvider` | Adds outbound ACP `_meta`. |
 | `WithMetaProviderFunc` | Adapts a function to a metadata provider. |
 | `WithMetaObserver` | Observes inbound ACP `_meta`. |

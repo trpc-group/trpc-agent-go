@@ -139,9 +139,15 @@ ag, err := acpagent.New(
 )
 ```
 
-API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。需要交互式终端或应用自有 UI 的认证
-方法由 `WithTerminalAuthHandler` 处理。未设置 selector 时，需要认证的挑战会以
-`AuthRequiredError` 返回给调用方。
+API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。
+
+Terminal 认证由应用侧负责实现。需要通过交互式终端或应用自有 UI 认证时，实现
+`TerminalAuthHandler` 并通过 `WithTerminalAuthHandler` 传入。传入非 nil handler 时，
+适配器会向 Agent 宣告 `auth.terminal`；handler 为 nil 时该能力保持关闭。handler 会收到
+配置的 command、基础参数与 method 附加参数、合并后的环境变量、工作目录和 method
+metadata。仅当登录成功时返回 nil；随后适配器会重试被中断的 Session 操作。
+
+未设置 selector 时，需要认证的挑战会以 `AuthRequiredError` 返回给调用方。
 
 认证成功后，适配器会重试 Session 获取。`session/prompt` 返回认证错误后不会自动重试。
 
@@ -261,7 +267,7 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
-| `WithTerminalAuthHandler` | 处理需要终端或应用自有 UI 的认证流程。 |
+| `WithTerminalAuthHandler` | 启用应用侧 Terminal 认证；非 nil handler 会宣告 `auth.terminal`。 |
 | `WithMetaProvider` | 添加出站 ACP `_meta`。 |
 | `WithMetaProviderFunc` | 将函数适配为 metadata provider。 |
 | `WithMetaObserver` | 观察入站 ACP `_meta`。 |

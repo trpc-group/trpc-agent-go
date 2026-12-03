@@ -61,10 +61,10 @@ func (m *connectionManager) initialize(
 		append(
 			processLogFields(process),
 			"protocol_version", supportedProtocolVersion,
-			"terminal_auth", m.terminalAuth,
+			"terminal_auth", m.terminalAuthHandler != nil,
 		)...,
 	)
-	request := newInitializeRequest(m.terminalAuth)
+	request := newInitializeRequest(m.terminalAuthHandler != nil)
 	requestMeta, err := m.providerMeta(
 		ctx,
 		call,
