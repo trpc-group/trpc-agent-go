@@ -204,6 +204,39 @@ func TestCloseSessionErrorKeepsMapping(t *testing.T) {
 	require.Len(t, acpAgent.sessions.byKey, 1)
 }
 
+func TestCloseSessionUnconfirmedRetiresBinding(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"close_hang",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "close-unconfirmed",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.NoError(t, err)
+	stateKeys := newACPSessionStateKeys("acp-helper")
+	persistedID := loadSessionState(t, service, invocation.Session)[stateKeys.sessionID]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = acpAgent.CloseSession(ctx, key)
+	require.Error(t, err)
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.Nil(t, acpAgent.sessions.lookupByID(binding.id))
+	require.Equal(t, persistedID,
+		loadSessionState(t, service, invocation.Session)[stateKeys.sessionID])
+}
+
 func TestCloseSessionHonorsContextWhileWaitingForPrompt(t *testing.T) {
 	t.Parallel()
 
@@ -430,6 +463,112 @@ func TestAcquireSessionPersistenceFailureClosesNewACPSession(t *testing.T) {
 	stateKeys := newACPSessionStateKeys("acp-helper")
 	_, ok := invocation.Session.GetState(stateKeys.sessionID)
 	require.False(t, ok)
+}
+
+func TestAcquireSessionTimeoutAllowsFreshAttempt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"session_new_hang_once",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithSessionAcquireTimeout(100*time.Millisecond),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "session-acquire-timeout",
+	})
+
+	started := time.Now()
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.Nil(t, binding)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(started), time.Second)
+
+	binding, err = acpAgent.acquireSession(context.Background(), invocation)
+	require.NoError(t, err)
+	require.NotNil(t, binding)
+	require.Equal(t, acpsdk.SessionId("helper-session-1"), binding.id)
+}
+
+func TestAcquireSessionDoesNotPublishBindingAfterProcessRetirement(t *testing.T) {
+	t.Parallel()
+
+	responseObserved := make(chan struct{})
+	releaseObserver := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseObserver)
+		})
+	}
+	t.Cleanup(release)
+
+	acpAgent := newHelperAgentWithConfig(
+		t,
+		"load_success",
+		io.Discard,
+		false,
+		func(config *processConfig) {
+			config.Env = append(config.Env, "ACP_HELPER_ECHO_META=1")
+		},
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithMetaProviderFunc(func(
+			_ context.Context,
+			request MetaRequest,
+		) (map[string]any, error) {
+			return map[string]any{"operation": string(request.Operation)}, nil
+		}),
+		WithMetaObserverFunc(func(_ context.Context, meta InboundMeta) {
+			if meta.Operation != MetaOperationSessionLoad ||
+				meta.Source != MetaSourceResponse {
+				return
+			}
+			close(responseObserved)
+			<-releaseObserver
+		}),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "retired-before-publish",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	setPersistedSessionState(t, acpAgent, invocation.Session, "remote-session")
+
+	result := make(chan error, 1)
+	go func() {
+		binding, err := acpAgent.acquireSession(context.Background(), invocation)
+		if binding != nil {
+			result <- errors.New("acquired an ACP binding from a retired process")
+			return
+		}
+		result <- err
+	}()
+	select {
+	case <-responseObserved:
+	case <-time.After(time.Second):
+		t.Fatal("load response observer was not reached")
+	}
+
+	process := acpAgent.connections.currentProcess()
+	require.NotNil(t, process)
+	acpAgent.retireSessionProcess(process, errProcessDone)
+	release()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, errProcessDone)
+	case <-time.After(time.Second):
+		t.Fatal("session acquisition did not stop after process retirement")
+	}
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.Nil(t, acpAgent.sessions.lookupByID("remote-session"))
 }
 
 func TestCloseACPSessionTimeoutRetiresBlockedProcess(t *testing.T) {
@@ -936,6 +1075,12 @@ func TestAcquireSessionTTLReplacementAttemptsOldSessionClose(t *testing.T) {
 	binding, err := acpAgent.acquireSession(context.Background(), secondInvocation)
 	require.Nil(t, binding)
 	require.ErrorContains(t, err, "session close called")
+
+	binding, err = acpAgent.acquireSession(context.Background(), secondInvocation)
+	require.NoError(t, err)
+	require.NotNil(t, binding)
+	require.Equal(t, acpsdk.SessionId("helper-session-2"), binding.id)
+	require.Same(t, binding, acpAgent.sessions.lookup(key))
 }
 
 func TestAcquireSessionRejectsInvalidInvocationState(t *testing.T) {

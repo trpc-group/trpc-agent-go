@@ -90,8 +90,10 @@ but conversation history is not restored and previous prompts are not replayed.
 Only the current prompt is sent to the replacement session.
 
 `ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
-idempotent for an unmapped session and preserves persisted ACP session state
-when the remote close fails.
+idempotent for an unmapped session. Persisted ACP session state is always
+retained for later recovery. A definitive peer rejection keeps the live binding;
+a timeout, cancellation, or transport failure with an unconfirmed result retires
+the local binding so a later acquisition can recover or recreate the session.
 
 `ACPAgent.Close` stops the shared process and is safe to call repeatedly or
 concurrently.
@@ -119,6 +121,8 @@ Replacing a framework Session retires the old ACP binding after its active
 prompt releases the prompt gate. Runs that still hold the old binding reacquire
 the canonical binding instead of sending a prompt to the closed ACP Session. A
 stale invocation cannot replace a binding created from a newer framework Session.
+If closing the replaced ACP Session fails, the old binding is still removed
+locally so a later acquisition can recover or create the replacement Session.
 
 If the `Run` context is canceled, normal event delivery stops and the adapter
 sends `session/cancel`. The ACP Session remains unavailable for another prompt
@@ -213,6 +217,14 @@ A nil selector leaves an auth-required challenge available to the caller as
 
 The adapter retries session acquisition after successful authentication. It
 does not retry `session/prompt` after an auth-required error.
+
+Each shared session acquisition is bounded by `WithSessionAcquireTimeout`,
+which defaults to five minutes. The timeout covers `session/new`,
+`session/load`, `session/resume`, and any authentication required by that
+acquisition. It does not change how long an individual caller waits: each
+caller remains bounded by its own context. After a timed-out acquisition ends,
+a later caller can start a fresh attempt. Increase the timeout when interactive
+terminal authentication may legitimately take longer.
 
 ## Tool permissions
 
@@ -372,6 +384,7 @@ from an internal goroutine while the process is running.
 | `WithEnv` | Appends environment entries in `KEY=VALUE` form. |
 | `WithWorkDir` | Sets the required absolute working directory. |
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
+| `WithSessionAcquireTimeout` | Bounds one shared Session acquisition; defaults to five minutes. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |
 | `WithTerminalAuthHandler` | Enables application-owned terminal authentication; a non-nil handler advertises `auth.terminal`. |

@@ -84,7 +84,9 @@ ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历�
 Prompt；只有当前 Prompt 会发送到替代 Session。
 
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
-是幂等的；远端关闭失败时会保留持久化 ACP Session 状态。
+是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。对端明确拒绝关闭时保留当前
+binding；超时、取消或传输失败导致关闭结果无法确认时，本地 binding 会退役，后续获取
+可以恢复或重新创建 Session。
 
 `ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
@@ -104,7 +106,8 @@ Prompt；只有当前 Prompt 会发送到替代 Session。
 
 替换框架 Session 时，旧 ACP binding 会在活跃 Prompt 释放 gate 后退役。仍持有旧
 binding 的 Run 会重新获取当前 canonical binding，而不会向已关闭的 ACP Session 发送
-Prompt。旧调用也不能反向替换由更新框架 Session 创建的 binding。
+Prompt。旧调用也不能反向替换由更新框架 Session 创建的 binding。如果关闭被替换的 ACP
+Session 失败，旧 binding 仍会在本地移除，后续获取可以恢复或创建替代 Session。
 
 `Run` 的 context 被取消后，普通事件会停止发送，适配器会发送 `session/cancel`。在原始
 Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受新的 Prompt。终止错误
@@ -183,6 +186,11 @@ metadata。仅当登录成功时返回 nil；随后适配器会重试被中断�
 未设置 selector 时，需要认证的挑战会以 `AuthRequiredError` 返回给调用方。
 
 认证成功后，适配器会重试 Session 获取。`session/prompt` 返回认证错误后不会自动重试。
+
+每次共享 Session 获取由 `WithSessionAcquireTimeout` 限制，默认五分钟。该超时覆盖
+`session/new`、`session/load`、`session/resume` 以及本次获取所需的认证。它不会改变
+单个调用方的等待时长，调用方仍由自己的 context 控制。超时结束后，后续调用可以重新
+发起获取。如果交互式 Terminal 认证可能需要更长时间，应调大该超时。
 
 ## 工具权限
 
@@ -320,6 +328,7 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 | `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
 | `WithWorkDir` | 设置必填的绝对工作目录。 |
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
+| `WithSessionAcquireTimeout` | 限制单次共享 Session 获取；默认五分钟。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
 | `WithTerminalAuthHandler` | 启用应用侧 Terminal 认证；非 nil handler 会宣告 `auth.terminal`。 |
