@@ -614,6 +614,15 @@ func (a *ACPAgent) setSessionConfigOption(
 	}
 	response, err := binding.process.connection.SetSessionConfigOption(ctx, request)
 	if err != nil {
+		if isUnknownSessionError(err) {
+			binding.retire()
+			a.sessions.remove(key, binding)
+			warnContext(
+				ctx,
+				"acpagent: config update found unknown ACP session; binding retired",
+				append(acpSessionLogFields(binding), "error", err)...,
+			)
+		}
 		return fmt.Errorf("acpagent: set session config option: %w", err)
 	}
 	binding.applySessionConfigResponse(
