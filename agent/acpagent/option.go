@@ -17,26 +17,31 @@ import (
 // Option configures an ACPAgent.
 type Option func(*options)
 
-const defaultInitializeTimeout = time.Minute
+const (
+	defaultInitializeTimeout     = time.Minute
+	defaultSessionAcquireTimeout = 5 * time.Minute
+)
 
 type options struct {
-	description         string
-	command             string
-	args                []string
-	env                 []string
-	workDir             string
-	initializeTimeout   time.Duration
-	authMethodSelector  AuthMethodSelector
-	terminalAuthHandler TerminalAuthHandler
-	metaProvider        MetaProvider
-	metaObserver        MetaObserver
-	extensionHandler    ExtensionMethodHandler
-	stderr              io.Writer
+	description           string
+	command               string
+	args                  []string
+	env                   []string
+	workDir               string
+	initializeTimeout     time.Duration
+	sessionAcquireTimeout time.Duration
+	authMethodSelector    AuthMethodSelector
+	terminalAuthHandler   TerminalAuthHandler
+	metaProvider          MetaProvider
+	metaObserver          MetaObserver
+	extensionHandler      ExtensionMethodHandler
+	stderr                io.Writer
 }
 
 var defaultOptions = options{
-	stderr:            platformStderrWriter{},
-	initializeTimeout: defaultInitializeTimeout,
+	stderr:                platformStderrWriter{},
+	initializeTimeout:     defaultInitializeTimeout,
+	sessionAcquireTimeout: defaultSessionAcquireTimeout,
 }
 
 // WithDescription sets the agent description reported to the framework.
@@ -81,6 +86,18 @@ func WithWorkDir(workDir string) Option {
 func WithInitializeTimeout(timeout time.Duration) Option {
 	return func(options *options) {
 		options.initializeTimeout = timeout
+	}
+}
+
+// WithSessionAcquireTimeout bounds one shared ACP session acquisition attempt.
+//
+// It does not control how long an individual caller waits; caller contexts
+// remain independent. The timeout includes session/new, session/load,
+// session/resume, and any authentication required by that acquisition. A
+// non-positive timeout is rejected during construction.
+func WithSessionAcquireTimeout(timeout time.Duration) Option {
+	return func(options *options) {
+		options.sessionAcquireTimeout = timeout
 	}
 }
 

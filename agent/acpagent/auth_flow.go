@@ -170,8 +170,15 @@ func (m *connectionManager) authenticateWithMeta(
 		return err
 	}
 	result := process.authGroup.DoChan(authSingleflightKey, func() (any, error) {
+		// Keep the shared flight independent of a waiter's cancellation while
+		// retaining the shared acquisition deadline.
 		authCtx, cancel := mergeContexts(context.WithoutCancel(ctx), process.ctx)
 		defer cancel()
+		if deadline, ok := ctx.Deadline(); ok {
+			deadlineCtx, cancelDeadline := context.WithDeadline(authCtx, deadline)
+			defer cancelDeadline()
+			authCtx = deadlineCtx
+		}
 		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, operation, challenge)
 	})
 	select {
