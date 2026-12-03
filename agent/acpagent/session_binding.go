@@ -817,7 +817,7 @@ func (s *acpSession) applyStateDelta(target *event.Event) bool {
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if s.stateSent || len(s.stateDelta) == 0 {
+	if s.retired.Load() || s.stateSent || len(s.stateDelta) == 0 {
 		return false
 	}
 	if target.StateDelta == nil {

@@ -544,6 +544,86 @@ func TestCancelPromptAndWaitReturnsCompletedResult(t *testing.T) {
 	))
 }
 
+func TestDrainPromptResultUpdatesReportsOverflowWhenDeliveryCanceled(t *testing.T) {
+	t.Parallel()
+
+	turn := newActiveTurn(
+		context.Background(),
+		&agent.Invocation{InvocationID: "invocation-1"},
+		func() {},
+	)
+	for i := 0; i < defaultSessionUpdateQueueSize; i++ {
+		require.NoError(t, turn.enqueue(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessageText("queued"),
+		}))
+	}
+	require.ErrorIs(t, turn.enqueue(acpsdk.SessionNotification{
+		Update: acpsdk.UpdateAgentMessageText("overflow"),
+	}), errSessionUpdateOverflow)
+
+	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
+	cancelDelivery()
+	out := make(chan *event.Event, 1)
+	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
+	invocation := &agent.Invocation{InvocationID: "invocation-1"}
+	stopped := acpAgent.drainPromptResultUpdates(
+		context.Background(),
+		deliveryCtx,
+		invocation,
+		&acpSession{},
+		turn,
+		newSessionUpdateTranslator("invocation-1", "test-agent"),
+		out,
+	)
+	require.True(t, stopped)
+
+	select {
+	case evt := <-out:
+		require.NotNil(t, evt.Error)
+		require.Equal(t, errSessionUpdateOverflow.Error(), evt.Error.Message)
+	case <-time.After(time.Second):
+		t.Fatal("overflow terminal event was not emitted")
+	}
+}
+
+func TestEmitTerminalErrorPreservesStateDeltaOnlyForLiveBinding(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
+	invocation := &agent.Invocation{InvocationID: "invocation-1"}
+	newBinding := func() *acpSession {
+		return &acpSession{
+			stateDelta: session.StateMap{
+				"session-id": []byte("remote-session"),
+			},
+		}
+	}
+
+	liveOut := make(chan *event.Event, 1)
+	acpAgent.emitTerminalError(
+		context.Background(),
+		invocation,
+		newBinding(),
+		liveOut,
+		errSessionUpdateOverflow,
+	)
+	liveEvent := <-liveOut
+	require.Equal(t, []byte("remote-session"), liveEvent.StateDelta["session-id"])
+
+	retiredBinding := newBinding()
+	retiredBinding.retire()
+	retiredOut := make(chan *event.Event, 1)
+	acpAgent.emitTerminalError(
+		context.Background(),
+		invocation,
+		retiredBinding,
+		retiredOut,
+		errSessionUpdateOverflow,
+	)
+	retiredEvent := <-retiredOut
+	require.Empty(t, retiredEvent.StateDelta)
+}
+
 func TestClearPromptSessionStateIgnoresUnavailableOrReplacedSession(t *testing.T) {
 	t.Parallel()
 

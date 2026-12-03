@@ -463,10 +463,15 @@ func TestRunOverflowWithoutReaderReleasesPrompt(t *testing.T) {
 	require.NoError(t, err)
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
+	var turn *activeTurn
 	require.Eventually(t, func() bool {
-		turn, ok := binding.process.activeTurns.get(binding.id)
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
 		return ok && turn.hasOverflowed()
 	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return turn.ctx.Err() != nil
+	}, time.Second, 10*time.Millisecond)
 
 	require.Eventually(t, func() bool {
 		_, active := binding.process.activeTurns.get(binding.id)
