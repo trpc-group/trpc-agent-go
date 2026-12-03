@@ -216,8 +216,7 @@ func TestPerformAgentAuthenticationValidatesSelection(t *testing.T) {
 				context.Background(),
 				&processConnection{},
 				AuthChallenge{
-					Operation: string(sessionAcquisitionNew),
-					Methods:   methods,
+					Methods: methods,
 				},
 			)
 			require.ErrorIs(t, err, test.wantErr)
@@ -379,7 +378,6 @@ func TestWithSessionAuthenticationAgentAuth(t *testing.T) {
 	t.Parallel()
 
 	var handlerCalls atomic.Int32
-	var handlerOperation string
 	var handlerMethodCount int
 	agent := newHelperAgentWithOptions(
 		t,
@@ -391,7 +389,6 @@ func TestWithSessionAuthenticationAgentAuth(t *testing.T) {
 			challenge AuthChallenge,
 		) (AuthSelection, error) {
 			handlerCalls.Add(1)
-			handlerOperation = challenge.Operation
 			handlerMethodCount = len(challenge.Methods)
 			return AuthSelection{
 				MethodID: "agent-login",
@@ -429,7 +426,6 @@ func TestWithSessionAuthenticationAgentAuth(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), handlerCalls.Load())
-	require.Equal(t, "session/new", handlerOperation)
 	require.Equal(t, 2, handlerMethodCount)
 	require.Equal(t, 2, calls)
 	require.Equal(t, acpsdk.SessionId("helper-session-1"), response.SessionId)
@@ -607,8 +603,7 @@ func TestAuthenticateStopsWhenProcessContextEnds(t *testing.T) {
 			context.Background(),
 			process,
 			AuthChallenge{
-				Operation: string(sessionAcquisitionNew),
-				Methods:   advertisedAuthMethods(helperInitializeResponse().AuthMethods),
+				Methods: advertisedAuthMethods(helperInitializeResponse().AuthMethods),
 			},
 		)
 	}()
@@ -649,8 +644,7 @@ func TestAuthenticateLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	process, err := agent.connections.connect(context.Background())
 	require.NoError(t, err)
 	challenge := AuthChallenge{
-		Operation: string(sessionAcquisitionNew),
-		Methods:   advertisedAuthMethods(helperInitializeResponse().AuthMethods),
+		Methods: advertisedAuthMethods(helperInitializeResponse().AuthMethods),
 	}
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	leaderResult := make(chan error, 1)

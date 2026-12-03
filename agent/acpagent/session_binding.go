@@ -119,8 +119,7 @@ func (a *ACPAgent) acquireSession(
 		warnContext(ctx, "acpagent: invalid session key", append(sessionLogFields(key), "error", err)...)
 		return nil, err
 	}
-	call := metaCallFromInvocation(invocation)
-	process, err := a.connections.connectWithMeta(ctx, call)
+	process, err := a.connections.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -351,11 +350,10 @@ func (a *ACPAgent) acquireSessionOnce(
 			processLogFields(process)...,
 		)...,
 	)
-	err := a.connections.withSessionAuthenticationWithMeta(
+	err := a.connections.withSessionAuthentication(
 		ctx,
 		process,
 		sessionAcquisitionNew,
-		call,
 		func(callCtx context.Context) error {
 			meta, metaErr := a.connections.providerMeta(
 				callCtx,
@@ -453,11 +451,10 @@ func (a *ACPAgent) restoreACPSession(
 			)...,
 		)
 		var config sessionConfiguration
-		err := a.connections.withSessionAuthenticationWithMeta(
+		err := a.connections.withSessionAuthentication(
 			ctx,
 			process,
 			sessionAcquisitionResume,
-			call,
 			func(callCtx context.Context) error {
 				meta, metaErr := a.connections.providerMeta(
 					callCtx,
@@ -516,11 +513,10 @@ func (a *ACPAgent) restoreACPSession(
 			)...,
 		)
 		var config sessionConfiguration
-		err := a.connections.withSessionAuthenticationWithMeta(
+		err := a.connections.withSessionAuthentication(
 			ctx,
 			process,
 			sessionAcquisitionLoad,
-			call,
 			func(callCtx context.Context) error {
 				meta, metaErr := a.connections.providerMeta(
 					callCtx,

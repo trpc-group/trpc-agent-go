@@ -13,6 +13,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -133,10 +134,7 @@ func selectAgentAuth(
 			return acpagent.AuthSelection{MethodID: method.ID}, nil
 		}
 	}
-	return acpagent.AuthSelection{}, fmt.Errorf(
-		"no agent authentication method is available for %s",
-		challenge.Operation,
-	)
+	return acpagent.AuthSelection{}, errors.New("no agent authentication method is available")
 }
 
 func provideExampleMeta(

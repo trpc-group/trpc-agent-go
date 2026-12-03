@@ -43,10 +43,12 @@ type AuthMethod struct {
 	Env map[string]any
 }
 
-// AuthChallenge describes an authentication selection required by an ACP operation.
+// AuthChallenge describes the authentication methods advertised by an ACP agent.
+//
+// Authentication is scoped to one ACP process and is shared by all sessions
+// running in that process. Selectors must make the same decision for every
+// session/new, session/load, and session/resume operation using this challenge.
 type AuthChallenge struct {
-	// Operation is the ACP operation that requires authentication.
-	Operation string
 	// Methods contains the authentication methods advertised by the agent.
 	Methods []AuthMethod
 }
@@ -58,11 +60,12 @@ type AuthSelection struct {
 	// Meta contains method-specific opaque parameters for authenticate.
 	//
 	// Meta is merged with MetaProvider output. Meta takes precedence when both
-	// provide the same top-level key.
+	// provide the same top-level key. Because authentication is process-scoped,
+	// Meta must not depend on a framework session or invocation.
 	Meta map[string]any
 }
 
-// AuthMethodSelector selects an advertised authentication method for an ACP operation.
+// AuthMethodSelector selects one of the ACP process's advertised authentication methods.
 type AuthMethodSelector interface {
 	// SelectAuthMethod selects one method from the challenge.
 	SelectAuthMethod(ctx context.Context, challenge AuthChallenge) (AuthSelection, error)
@@ -128,7 +131,9 @@ type TerminalAuthRequest struct {
 	Env []string
 	// WorkDir is the absolute login process working directory.
 	WorkDir string
-	// Meta contains method-specific opaque authentication parameters.
+	// Meta contains process-scoped authentication parameters from the advertised
+	// method merged with AuthSelection.Meta. AuthSelection.Meta takes precedence
+	// on top-level key conflicts; MetaProvider output is not included.
 	Meta map[string]any
 }
 

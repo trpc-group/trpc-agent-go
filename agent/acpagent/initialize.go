@@ -49,7 +49,6 @@ func newInitializeRequest(terminalAuth bool) acpsdk.InitializeRequest {
 func (m *connectionManager) initialize(
 	ctx context.Context,
 	process *processConnection,
-	call metaCall,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -64,6 +63,7 @@ func (m *connectionManager) initialize(
 			"terminal_auth", m.terminalAuthHandler != nil,
 		)...,
 	)
+	call := metaCallForProcess()
 	request := newInitializeRequest(m.terminalAuthHandler != nil)
 	requestMeta, err := m.providerMeta(
 		ctx,

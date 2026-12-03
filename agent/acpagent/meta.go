@@ -23,9 +23,9 @@ import (
 type MetaOperation string
 
 const (
-	// MetaOperationInitialize identifies initialization.
+	// MetaOperationInitialize identifies process-level initialization.
 	MetaOperationInitialize MetaOperation = "initialize"
-	// MetaOperationAuthenticate identifies authentication requests and responses.
+	// MetaOperationAuthenticate identifies process-level authentication requests and responses.
 	// Authenticate request metadata merges MetaProvider output with
 	// AuthSelection.Meta; selection metadata wins on top-level key conflicts.
 	MetaOperationAuthenticate MetaOperation = "authenticate"
@@ -79,11 +79,14 @@ type MetaRequest struct {
 	Operation MetaOperation
 	// Target identifies where the returned metadata will be attached.
 	Target MetaTarget
-	// SessionKey identifies the framework session when one is available.
+	// SessionKey identifies the framework session for session-scoped operations.
+	// It is nil for process-scoped initialize and authenticate operations.
 	SessionKey *session.Key
-	// InvocationID identifies the framework invocation when one is available.
+	// InvocationID identifies the framework invocation for invocation-scoped
+	// operations. It is empty for process-scoped operations.
 	InvocationID string
-	// ACPSessionID identifies the ACP session when one is available.
+	// ACPSessionID identifies the ACP session for session-scoped operations.
+	// It is empty for process-scoped operations and before a session is created.
 	ACPSessionID string
 }
 
@@ -117,6 +120,10 @@ func (e *metaProviderError) Unwrap() error {
 // return a JSON-serializable snapshot and must not rely on the framework to log
 // or persist it. A provider may be called concurrently.
 //
+// Initialize and authenticate metadata is process-scoped and does not include
+// framework session or invocation identity. Session operations include the
+// applicable session identifiers.
+//
 // For a callback associated with an active prompt turn, ctx carries the
 // invocation context and is canceled when either the invocation or the inbound
 // ACP request ends.
@@ -145,11 +152,14 @@ type InboundMeta struct {
 	Operation MetaOperation
 	// Source identifies the protocol object that contained the metadata.
 	Source MetaSource
-	// SessionKey identifies the framework session when one is available.
+	// SessionKey identifies the framework session for session-scoped operations.
+	// It is nil for process-scoped initialize and authenticate operations.
 	SessionKey *session.Key
-	// InvocationID identifies the framework invocation when one is available.
+	// InvocationID identifies the framework invocation for invocation-scoped
+	// operations. It is empty for process-scoped operations.
 	InvocationID string
-	// ACPSessionID identifies the ACP session when one is available.
+	// ACPSessionID identifies the ACP session for session-scoped operations.
+	// It is empty for process-scoped operations and before a session is created.
 	ACPSessionID string
 	// Meta contains the received metadata.
 	Meta map[string]any
@@ -184,6 +194,10 @@ type metaCall struct {
 	sessionKey   *session.Key
 	invocationID string
 	acpSessionID string
+}
+
+func metaCallForProcess() metaCall {
+	return metaCall{}
 }
 
 func metaCallFromInvocation(invocation *agent.Invocation) metaCall {

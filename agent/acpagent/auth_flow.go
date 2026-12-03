@@ -66,22 +66,6 @@ func (m *connectionManager) withSessionAuthentication(
 	operation sessionAcquisitionOperation,
 	run func(context.Context) error,
 ) error {
-	return m.withSessionAuthenticationWithMeta(
-		ctx,
-		process,
-		operation,
-		metaCall{},
-		run,
-	)
-}
-
-func (m *connectionManager) withSessionAuthenticationWithMeta(
-	ctx context.Context,
-	process *processConnection,
-	operation sessionAcquisitionOperation,
-	call metaCall,
-	run func(context.Context) error,
-) error {
 	if !operation.valid() {
 		return errSessionAuthOperation
 	}
@@ -136,10 +120,9 @@ func (m *connectionManager) withSessionAuthenticationWithMeta(
 		return required
 	}
 	challenge := AuthChallenge{
-		Operation: required.Operation,
-		Methods:   append([]AuthMethod(nil), required.Methods...),
+		Methods: append([]AuthMethod(nil), required.Methods...),
 	}
-	if err := m.authenticateWithMeta(ctx, process, challenge, call); err != nil {
+	if err := m.authenticateWithMeta(ctx, process, string(operation), challenge); err != nil {
 		return err
 	}
 
@@ -171,14 +154,14 @@ func (m *connectionManager) authenticate(
 	process *processConnection,
 	challenge AuthChallenge,
 ) error {
-	return m.authenticateWithMeta(ctx, process, challenge, metaCall{})
+	return m.authenticateWithMeta(ctx, process, "", challenge)
 }
 
 func (m *connectionManager) authenticateWithMeta(
 	ctx context.Context,
 	process *processConnection,
+	operation string,
 	challenge AuthChallenge,
-	call metaCall,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -189,7 +172,7 @@ func (m *connectionManager) authenticateWithMeta(
 	result := process.authGroup.DoChan(authSingleflightKey, func() (any, error) {
 		authCtx, cancel := mergeContexts(context.WithoutCancel(ctx), process.ctx)
 		defer cancel()
-		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, challenge, call)
+		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, operation, challenge)
 	})
 	select {
 	case <-ctx.Done():
@@ -204,14 +187,14 @@ func (m *connectionManager) performAgentAuthentication(
 	process *processConnection,
 	challenge AuthChallenge,
 ) error {
-	return m.performAgentAuthenticationWithMeta(ctx, process, challenge, metaCall{})
+	return m.performAgentAuthenticationWithMeta(ctx, process, "", challenge)
 }
 
 func (m *connectionManager) performAgentAuthenticationWithMeta(
 	ctx context.Context,
 	process *processConnection,
+	operation string,
 	challenge AuthChallenge,
-	call metaCall,
 ) error {
 	selection, err := m.authSelector.SelectAuthMethod(ctx, challenge)
 	if err != nil {
@@ -219,7 +202,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		errorContext(
 			ctx,
 			"acpagent: select authentication method failed",
-			append(processLogFields(process), "operation", challenge.Operation, "error", err)...,
+			append(processLogFields(process), "operation", operation, "error", err)...,
 		)
 		return err
 	}
@@ -227,7 +210,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		warnContext(
 			ctx,
 			"acpagent: authentication selector returned an empty method id",
-			append(processLogFields(process), "operation", challenge.Operation)...,
+			append(processLogFields(process), "operation", operation)...,
 		)
 		return errAuthMethodRequired
 	}
@@ -239,7 +222,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 			"acpagent: selected authentication method was not advertised",
 			append(
 				processLogFields(process),
-				"operation", challenge.Operation,
+				"operation", operation,
 				"method_id", selection.MethodID,
 				"error", err,
 			)...,
@@ -251,13 +234,14 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 		"acpagent: selected authentication method",
 		append(
 			processLogFields(process),
-			"operation", challenge.Operation,
+			"operation", operation,
 			"method_id", method.ID,
 			"method_type", method.Type,
 		)...,
 	)
 	switch method.Type {
 	case AuthMethodTypeAgent:
+		call := metaCallForProcess()
 		providerMeta, err := m.providerMeta(
 			ctx,
 			call,
@@ -275,7 +259,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 			err = fmt.Errorf("acpagent: authenticate: %w", err)
 			fields := append(
 				processLogFields(process),
-				"operation", challenge.Operation,
+				"operation", operation,
 				"method_id", method.ID,
 			)
 			fields = append(fields, rpcErrorCodeLogFields(err)...)
@@ -298,7 +282,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 			"acpagent: agent authentication completed",
 			append(
 				processLogFields(process),
-				"operation", challenge.Operation,
+				"operation", operation,
 				"method_id", method.ID,
 			)...,
 		)
@@ -334,7 +318,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 			"acpagent: terminal authentication completed",
 			append(
 				processLogFields(process),
-				"operation", challenge.Operation,
+				"operation", operation,
 				"method_id", method.ID,
 			)...,
 		)
@@ -346,7 +330,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 			"acpagent: unsupported authentication method type",
 			append(
 				processLogFields(process),
-				"operation", challenge.Operation,
+				"operation", operation,
 				"method_id", method.ID,
 				"method_type", method.Type,
 				"error", err,

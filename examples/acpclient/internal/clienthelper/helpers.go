@@ -12,6 +12,7 @@ package clienthelper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -45,10 +46,7 @@ func SelectAgentAuth(
 			return acpagent.AuthSelection{MethodID: method.ID}, nil
 		}
 	}
-	return acpagent.AuthSelection{}, fmt.Errorf(
-		"no agent authentication method is available for %s",
-		challenge.Operation,
-	)
+	return acpagent.AuthSelection{}, errors.New("no agent authentication method is available")
 }
 
 // RunOnce sends one prompt and prints the resulting events.
