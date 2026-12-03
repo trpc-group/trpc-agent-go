@@ -458,6 +458,8 @@ For a supplied judge Runner, a metric configuration can use an empty `llmJudge` 
 ]
 ```
 
+Before calling the decider, the evaluator checks that the segmented claims reproduce the entire final answer in order. It ignores whitespace at sentence boundaries and at the start and end of the answer. If the judge changes punctuation, drops a character, or reorders sentences, the evaluator skips the decider call, marks the invocation as `NotEvaluated`, and excludes it from the metric average.
+
 The judge must use one sample. Refused or unavailable claims are excluded from the invocation score. Result details record the number of judged claims and the total number, identify refused or unavailable claims, and include the original claim text and labels without model-generated explanations. If every claim is refused or unavailable, the invocation is `NotEvaluated`. Known truncation and unsupported content parts also mark the invocation as `NotEvaluated`.
 
 For example, if two of three claims receive scores of 1 and 0 and the third is refused, the invocation score is (1 + 0) / 2 = 0.5. The details show that 2 of 3 claims were judged and identify the refused claim and its original text.
