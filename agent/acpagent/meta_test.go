@@ -491,7 +491,8 @@ func TestMergeMetaSelectionOverridesTopLevelKeys(t *testing.T) {
 	provider := map[string]any{
 		"tenant": "provider",
 		"gateway": map[string]any{
-			"baseUrl": "https://provider.example",
+			"baseUrl":      "https://provider.example",
+			"providerOnly": "must-not-survive",
 		},
 		"trace_id": "trace-1",
 	}
@@ -504,8 +505,8 @@ func TestMergeMetaSelectionOverridesTopLevelKeys(t *testing.T) {
 	merged := mergeMeta(provider, selection)
 	require.Equal(t, "selector", merged["tenant"])
 	require.Equal(t, "trace-1", merged["trace_id"])
-	require.Equal(t, "https://selector.example",
-		merged["gateway"].(map[string]any)["baseUrl"])
+	require.Equal(t, selection["gateway"], merged["gateway"])
+	require.NotContains(t, merged["gateway"].(map[string]any), "providerOnly")
 	require.Equal(t, "provider", provider["tenant"])
 }
 
