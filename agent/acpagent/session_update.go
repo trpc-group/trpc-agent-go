@@ -409,7 +409,8 @@ func (t *sessionUpdateTranslator) finalEvent(
 		Usage:  modelUsageFromACP(response.Usage),
 		Choices: []model.Choice{
 			{
-				Index: 0,
+				Index:        0,
+				FinishReason: finishReasonFromACP(response.StopReason),
 				Message: model.Message{
 					Role:             model.RoleAssistant,
 					Content:          t.text.String(),
@@ -420,6 +421,22 @@ func (t *sessionUpdateTranslator) finalEvent(
 		},
 	}
 	return event.NewResponseEvent(t.invocationID, t.author, finalResponse)
+}
+
+func finishReasonFromACP(reason acpsdk.StopReason) *string {
+	if reason == "" {
+		return nil
+	}
+	var mapped string
+	switch reason {
+	case acpsdk.StopReasonEndTurn:
+		mapped = "stop"
+	case acpsdk.StopReasonMaxTokens:
+		mapped = "length"
+	default:
+		mapped = string(reason)
+	}
+	return &mapped
 }
 
 func contentBlockText(block acpsdk.ContentBlock) string {

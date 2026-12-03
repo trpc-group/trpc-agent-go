@@ -132,6 +132,18 @@ ACP 工具调用执行期间会以 partial assistant tool-call 事件流式输�
 `completed` 或 `failed` 状态时，适配器会同时产生完整的 assistant tool-call 事件和标准
 tool-result 事件，使工具 ID、参数、状态、原始输出和文本结果进入框架 Session 历史。
 
+最终 Prompt 事件会无碰撞地映射 ACP stop reason：
+
+| ACP stop reason | 框架 `FinishReason` |
+| --- | --- |
+| `end_turn` | `stop` |
+| `max_tokens` | `length` |
+| `max_turn_requests` | `max_turn_requests` |
+| `refusal` | `refusal` |
+| `cancelled` | `cancelled` |
+| 空值 | `nil` |
+| 未知非空值 | 原始 ACP 值 |
+
 ## 认证
 
 当 `session/new`、`session/load` 或 `session/resume` 返回需要认证时，可以使用
