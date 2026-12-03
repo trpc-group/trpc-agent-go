@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -233,6 +234,22 @@ func mergeContexts(
 	return ctx, func() {
 		stop()
 		cancel()
+	}
+}
+
+func mergeContextsWithTimeout(
+	valueCtx context.Context,
+	cancelCtx context.Context,
+	timeout time.Duration,
+) (context.Context, context.CancelFunc) {
+	if valueCtx == nil {
+		valueCtx = context.Background()
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(valueCtx, timeout)
+	mergedCtx, cancelMerged := mergeContexts(timeoutCtx, cancelCtx)
+	return mergedCtx, func() {
+		cancelMerged()
+		cancelTimeout()
 	}
 }
 

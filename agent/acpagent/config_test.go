@@ -105,6 +105,24 @@ func TestNewValidatesOptions(t *testing.T) {
 			want: "initialize timeout must be positive",
 		},
 		{
+			name: "zero session acquire timeout",
+			options: []Option{
+				WithCommand("agent"),
+				WithWorkDir(workDir),
+				WithSessionAcquireTimeout(0),
+			},
+			want: "session acquire timeout must be positive",
+		},
+		{
+			name: "negative session acquire timeout",
+			options: []Option{
+				WithCommand("agent"),
+				WithWorkDir(workDir),
+				WithSessionAcquireTimeout(-time.Second),
+			},
+			want: "session acquire timeout must be positive",
+		},
+		{
 			name: "env without equals",
 			options: []Option{
 				WithCommand("agent"),
@@ -212,6 +230,16 @@ func TestNewUsesDefaultInitializeTimeout(t *testing.T) {
 	acpAgent, err := New(name, options...)
 	require.NoError(t, err)
 	require.Equal(t, defaultInitializeTimeout, acpAgent.config.InitializeTimeout)
+	require.NoError(t, acpAgent.Close())
+}
+
+func TestNewUsesDefaultSessionAcquireTimeout(t *testing.T) {
+	t.Parallel()
+
+	name, options := validACPOptions(t)
+	acpAgent, err := New(name, options...)
+	require.NoError(t, err)
+	require.Equal(t, defaultSessionAcquireTimeout, acpAgent.sessionAcquireTimeout)
 	require.NoError(t, acpAgent.Close())
 }
 

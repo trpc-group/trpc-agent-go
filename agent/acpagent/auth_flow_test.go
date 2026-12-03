@@ -670,6 +670,47 @@ func TestAuthenticateLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	require.Equal(t, int32(1), selectorCalls.Load())
 }
 
+func TestAuthenticateRetainsContextDeadline(t *testing.T) {
+	t.Parallel()
+
+	selectorStarted := make(chan struct{})
+	manager := &connectionManager{
+		authSelector: AuthMethodSelectorFunc(func(
+			ctx context.Context,
+			_ AuthChallenge,
+		) (AuthSelection, error) {
+			close(selectorStarted)
+			<-ctx.Done()
+			return AuthSelection{}, ctx.Err()
+		}),
+	}
+	process := &processConnection{ctx: context.Background()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- manager.authenticate(
+			ctx,
+			process,
+			AuthChallenge{
+				Methods: advertisedAuthMethods(helperInitializeResponse().AuthMethods),
+			},
+		)
+	}()
+	select {
+	case <-selectorStarted:
+	case <-time.After(time.Second):
+		t.Fatal("authentication selector did not start")
+	}
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("authentication did not stop after the acquisition deadline")
+	}
+}
+
 func agentLoginSelector() AuthMethodSelectorFunc {
 	return AuthMethodSelectorFunc(func(
 		context.Context,

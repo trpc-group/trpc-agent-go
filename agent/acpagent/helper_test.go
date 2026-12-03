@@ -59,6 +59,7 @@ func TestACPHelperProcess(t *testing.T) {
 	authenticated := os.Getenv("ACP_HELPER_SKIP_AUTH") == "1"
 	authCalls := 0
 	sessionCount := 0
+	sessionNewCount := 0
 	promptCount := 0
 	sessions := make(map[acpsdk.SessionId]struct{})
 	model := "model-1"
@@ -169,6 +170,10 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			sessionNewCount++
+			if mode == "session_new_hang_once" && sessionNewCount == 1 {
+				continue
+			}
 			sessionCount++
 			sessionID := acpsdk.SessionId(fmt.Sprintf("helper-session-%d", sessionCount))
 			sessions[sessionID] = struct{}{}
@@ -180,6 +185,9 @@ func TestACPHelperProcess(t *testing.T) {
 		case acpsdk.AgentMethodSessionClose:
 			if !initialized {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))
+				continue
+			}
+			if mode == "close_hang" {
 				continue
 			}
 			if mode == "close_error" ||
