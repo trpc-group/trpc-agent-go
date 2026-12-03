@@ -12,6 +12,8 @@ package acpagent
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -275,23 +277,20 @@ func (m *connectionManager) observerMeta(
 }
 
 func cloneMeta(meta map[string]any) map[string]any {
-	if len(meta) == 0 {
-		return nil
-	}
-	cloned := make(map[string]any, len(meta))
-	for key, value := range meta {
+	cloned := maps.Clone(meta)
+	for key, value := range cloned {
 		cloned[key] = cloneMetaValue(value)
 	}
 	return cloned
 }
 
 func mergeMeta(base, override map[string]any) map[string]any {
-	if len(base) == 0 && len(override) == 0 {
+	if base == nil && override == nil {
 		return nil
 	}
 	merged := cloneMeta(base)
 	if merged == nil {
-		merged = make(map[string]any, len(override))
+		merged = maps.Clone(override)
 	}
 	for key, value := range override {
 		merged[key] = cloneMetaValue(value)
@@ -304,7 +303,7 @@ func cloneMetaValue(value any) any {
 	case map[string]any:
 		return cloneMeta(typed)
 	case []any:
-		cloned := make([]any, len(typed))
+		cloned := slices.Clone(typed)
 		for index, item := range typed {
 			cloned[index] = cloneMetaValue(item)
 		}
