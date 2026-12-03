@@ -250,6 +250,6 @@ example or `acpagent` does not use a supported capability.
 | Authentication | `authMethods` | ✗ | Empty in the verified profile. |
 | Agent method | `authenticate` | ✓ | Returns immediate success; DSH model credentials are configured outside ACP. |
 | Agent method | `session/set_config_option` | ✓ | Select options for `model` and `reasoning_effort`; used by `/model` and `/effort`. |
-| Client callback used by the agent | `session/request_permission` | ✓ | One-shot allow/reject choices. This example sets no tool permission policy, so `acpagent` rejects permission requests. |
+| Client callback used by the agent | `session/request_permission` | ✓ | One-shot allow/reject choices. This example passes `allowAllToolPermissions`, which returns `tool.AllowPermission()`, so `acpagent` answers applicable requests with `allow_once`. |
 | Client capability | `fs/*`, `terminal/*` | ✗ | Not used for delegation; DSH executes tools in its own process. |
 | Client capability | `elicitation/*` | ✗ | Not supported by this profile or the current `acpagent` integration. |

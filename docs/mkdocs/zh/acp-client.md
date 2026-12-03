@@ -27,6 +27,7 @@ go get trpc.group/trpc-go/trpc-agent-go/agent/acpagent
 ```go
 import (
 	"context"
+	"log"
 	"os"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
@@ -77,6 +78,10 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 1. `session/resume`
 2. `session/load`
 3. `session/new`
+
+当 Agent 不支持 `session/resume` 和 `session/load` 时，`session/new` 会创建替代
+ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历史，也不会重放之前的
+Prompt；只有当前 Prompt 会发送到替代 Session。
 
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
 是幂等的；远端关闭失败时会保留持久化 ACP Session 状态。
@@ -242,7 +247,10 @@ ag, err := acpagent.New(
 - `SetSessionConfigSelectOption`
 - `SetSessionConfigBooleanOption`
 
-调用会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时返回
+getter 直接返回缓存快照，不等待当前 Prompt；框架 Session 没有 ACP 绑定时返回
+`(nil, false)`。
+
+setter 会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时返回
 `ErrSessionNotActive`。进程退出后，setter 会返回该错误，直到后续 Prompt 恢复
 Session。
 
