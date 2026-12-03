@@ -1157,8 +1157,8 @@ llmagent.WithAddSessionSummary(true)
 
 - 会话摘要**合并到已有的系统消息中**（如果存在），否则作为新的系统消息插入到开头
 - 这确保了与要求单条系统消息位于开头的模型兼容（如 Qwen3.5 系列）
-- 包含摘要时间点之后的**所有增量事件**。如果同步 intra-run summary 在当前 invocation 内推进了 boundary，重建请求时还会保留当前 user message，以及 cutoff 前最新一个完整 tool round 作为有界 resume tail
-- 通过浓缩历史、cutoff 后事件和当前 invocation 的有界 resume tail 保持语义连续；更早且已被覆盖的 tool rounds 只由 summary 表达
+- 包含摘要时间点之后的**所有增量事件**。如果同步 intra-run summary 在当前 invocation 内推进了 boundary，重建请求时会保留当前 user message，且在 cutoff 之后不存在当前 invocation 的保留事件时，恢复 cutoff 前最新一个完整 tool round 作为有界 resume tail
+- 通过浓缩历史、cutoff 后事件以及（当 cutoff 后无续接事件时的）当前 invocation 有界 resume tail 保持语义连续；更早且已被覆盖的 tool rounds 只由 summary 表达
 - **`WithMaxHistoryRuns` 参数被忽略**
 
 #### 摘要注入模式
@@ -1287,12 +1287,10 @@ LLM 摘要，也不会像 token tailoring 那样直接丢弃完整消息轮次�
 但重建后的主 agent 请求仍会保留：
 
 1. 当前 invocation 的 user message。
-2. cutoff 前最新一个完整 tool round；并行 tool calls 及其匹配 results 会整批保留。
+2. **仅当 cutoff 之后不存在当前 invocation 的保留事件时**，恢复 cutoff 前最新一个完整 tool round（并行 tool calls 及其匹配 results 会整批保留）。
 3. cutoff 后的全部增量 events。
 
-框架只恢复这一个最新的完整 tool round；更早的已覆盖 tool rounds 只由 summary
-表达。这个小型 resume tail 能避免主模型把已完成的工具步骤误判为“尚未执行”，
-进而重复有副作用的调用。开启 context compaction 后，恢复出来的每个 tool-call
+当 cutoff 之后已经保留了当前 invocation 的后续事件（例如配置了 `WithSkipRecent` 保留最近轮次）时，模型已具备连续的实时上下文，此时不再重复注入 cutoff 前的 resume tail，已覆盖的 tool rounds 仅由 summary 表达；否则框架只恢复最新一个完整 tool round，更早的已覆盖 tool rounds 只由 summary 表达。这个小型 resume tail 能避免主模型把已完成的工具步骤误判为“尚未执行”，进而重复有副作用的调用。开启 context compaction 后，恢复出来的每个 tool-call
 arguments payload，以及每个未被 keep 规则保护的 tool result，都会分别与
 `ContextCompactionToolResultMaxTokens` 比较；只替换单项超限的内容，并保留
 tool ID、名称和 call/result 配对。关闭 context compaction 时，框架不会改写这些
