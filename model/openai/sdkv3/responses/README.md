@@ -250,6 +250,10 @@ is `lookup_invoice` even if the registered tool is named `billing_lookup_invoice
 A new entry can omit `Name` to use the tool's declaration name. An empty
 `Namespace` declares a top-level function.
 
+Responses skips nil tools and tools without declarations in the model request.
+Each entry returned by the handler must contain a tool with a declaration.
+Return an empty list when the search finds no tools.
+
 This handler returns matching invoice candidates or loads an external tool
 when the local catalog has no match.
 
