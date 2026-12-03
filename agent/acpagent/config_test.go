@@ -204,7 +204,9 @@ func TestNewDoesNotStartProcessAndCopiesSlices(t *testing.T) {
 		options...,
 	)
 	require.NoError(t, err)
-	defer require.NoError(t, acpAgent.Close())
+	defer func() {
+		require.NoError(t, acpAgent.Close())
+	}()
 
 	args[0] = "mutated"
 	env[0] = "ACP_TEST=mutated"
@@ -266,7 +268,9 @@ func TestRunValidatesInvocation(t *testing.T) {
 	options = append(options, WithTerminalAuthHandler(noopTerminalAuth))
 	acpAgent, err := New(name, options...)
 	require.NoError(t, err)
-	defer require.NoError(t, acpAgent.Close())
+	defer func() {
+		require.NoError(t, acpAgent.Close())
+	}()
 
 	events, err := acpAgent.Run(context.Background(), nil)
 	require.Nil(t, events)

@@ -102,16 +102,22 @@ func TestRunReturnsExplicitErrorOnSessionUpdateOverflow(t *testing.T) {
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
 	)
 	service := inmemory.NewSessionService()
-	invocation := newSessionInvocation(t, service, session.Key{
+	key := session.Key{
 		AppName:   "app",
 		UserID:    "user",
 		SessionID: "prompt-overflow",
-	})
+	}
+	invocation := newSessionInvocation(t, service, key)
 	invocation.Message = model.NewUserMessage("hello")
 
 	events, err := acpAgent.Run(context.Background(), invocation)
 	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		turn, ok := binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
 
 	var overflowErr *event.Event
 	for evt := range events {
@@ -167,8 +173,7 @@ func TestRunOverflowWaitsForCancelBeforeNextPrompt(t *testing.T) {
 	first := waitCollectedEvents(t, firstCollected)
 	second := waitCollectedEvents(t, secondCollected)
 	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
-	require.False(t, hasEventError(second, "prompt arrived before pending cancel completed"))
-	require.NotEmpty(t, second)
+	requirePromptSuccess(t, second)
 }
 
 func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
@@ -218,8 +223,7 @@ func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
 	first := waitCollectedEvents(t, firstCollected)
 	second := waitCollectedEvents(t, secondCollected)
 	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
-	require.False(t, hasEventError(second, "prompt arrived before pending cancel completed"))
-	require.NotEmpty(t, second)
+	requirePromptSuccess(t, second)
 	require.Equal(t, uint64(2),
 		snapshotConnectionManager(acpAgent.connections).generation)
 }
@@ -227,12 +231,14 @@ func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
 func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 	t.Parallel()
 
+	promptMarker := t.TempDir() + "/prompt-received"
 	acpAgent := newHelperAgentWithOptions(
 		t,
 		"prompt_cancel",
 		io.Discard,
 		false,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROMPT_RECEIVED_MARKER="+promptMarker),
 	)
 	service := inmemory.NewSessionService()
 	invocation := newSessionInvocation(t, service, session.Key{
@@ -261,7 +267,7 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 		}
 		collected <- got
 	}()
-	time.Sleep(50 * time.Millisecond)
+	requireFileEventually(t, promptMarker)
 	cancel()
 	select {
 	case got := <-collected:
@@ -390,6 +396,31 @@ func hasEventError(events []*event.Event, contains string) bool {
 		}
 	}
 	return false
+}
+
+func requirePromptSuccess(t *testing.T, events []*event.Event) {
+	t.Helper()
+	require.NotEmpty(t, events)
+	finalEvents := 0
+	for _, evt := range events {
+		require.NotNil(t, evt)
+		require.Nil(t, evt.Error)
+		if evt.Response != nil &&
+			evt.Response.Done &&
+			!evt.Response.IsPartial &&
+			evt.Response.Object == model.ObjectTypeChatCompletion {
+			finalEvents++
+		}
+	}
+	require.Equal(t, 1, finalEvents)
+}
+
+func requireFileEventually(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {
@@ -535,12 +566,14 @@ func TestRunnerPersistsCompletedACPToolEvents(t *testing.T) {
 func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
 	t.Parallel()
 
+	promptMarker := t.TempDir() + "/prompt-received"
 	acpAgent := newHelperAgentWithOptions(
 		t,
 		"prompt_stream",
 		io.Discard,
 		false,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROMPT_RECEIVED_MARKER="+promptMarker),
 	)
 	service := inmemory.NewSessionService()
 	key := session.Key{
@@ -553,6 +586,7 @@ func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
 
 	events, err := acpAgent.Run(context.Background(), invocation)
 	require.NoError(t, err)
+	requireFileEventually(t, promptMarker)
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
 	require.Eventually(t, func() bool {
@@ -568,12 +602,14 @@ func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
 func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	t.Parallel()
 
+	exitMarker := t.TempDir() + "/process-exited"
 	acpAgent := newHelperAgentWithOptions(
 		t,
 		"prompt_process_exit",
 		io.Discard,
 		false,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROCESS_EXIT_MARKER="+exitMarker),
 	)
 	service := inmemory.NewSessionService()
 	invocation := newSessionInvocation(t, service, session.Key{
@@ -611,8 +647,7 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	invocation.Message = model.NewUserMessage("again")
 	secondEvents, err := acpAgent.Run(context.Background(), invocation)
 	require.NoError(t, err)
-	for range secondEvents {
-	}
+	requirePromptSuccess(t, collectEvents(secondEvents))
 	require.Equal(t, uint64(2),
 		snapshotConnectionManager(acpAgent.connections).generation)
 }

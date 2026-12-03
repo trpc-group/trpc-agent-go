@@ -221,6 +221,7 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			writeHelperMarker("ACP_HELPER_PROMPT_RECEIVED_MARKER")
 			if len(pendingCancelID) > 0 {
 				writeHelperError(
 					request.ID,
@@ -230,8 +231,19 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			promptCount++
 			if mode == "prompt_process_exit" {
-				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("partial"))
-				os.Exit(7)
+				exitMarker := os.Getenv("ACP_HELPER_PROCESS_EXIT_MARKER")
+				if exitMarker == "" {
+					writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("partial"))
+					os.Exit(7)
+				}
+				if _, err := os.Stat(exitMarker); os.IsNotExist(err) {
+					if writeErr := os.WriteFile(exitMarker, []byte("exited"), 0o600); writeErr != nil {
+						writeHelperError(request.ID, acpsdk.NewInternalError(writeErr.Error()))
+						continue
+					}
+					writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("partial"))
+					os.Exit(7)
+				}
 			}
 			if mode == "prompt_cancel_hold" ||
 				mode == "prompt_cancel_hold_close_error" {
@@ -684,6 +696,14 @@ func writeHelperNotification(sessionID acpsdk.SessionId, update acpsdk.SessionUp
 			Update:    update,
 		},
 	})
+}
+
+func writeHelperMarker(envName string) {
+	path := os.Getenv(envName)
+	if path == "" {
+		return
+	}
+	_ = os.WriteFile(path, []byte("ready"), 0o600)
 }
 
 func writeHelperExtensionNotification(method string, params any) {
