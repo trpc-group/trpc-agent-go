@@ -1004,4 +1004,50 @@ func TestV2_EdgeCasesAndErrorContracts(t *testing.T) {
 		ContentPattern: "needle",
 	})
 	require.Error(t, err)
+
+	// Binary PNG prefix in readFile, path escape errors, missing path, broken symlink,
+	// >64KiB streaming content lines (clean and NUL), disk match cap truncation, and
+	// nested/escaped/char-class brace globs.
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "img.png"), []byte("\x89PNG\r\n\x1a\nbody"), 0o644))
+	_, err = fV2.readFile(ctx, &readFileRequest{FileName: "img.png"})
+	require.Error(t, err)
+	_, err = fV2.readFile(ctx, &readFileRequest{FileName: "../escape.txt"})
+	require.Error(t, err)
+
+	require.NoError(t, os.Symlink(filepath.Join(tempDir, "missing_target"), filepath.Join(tempDir, "broken_search.txt")))
+	_, err = fV2.searchContent(ctx, &searchContentRequest{Path: "missing_dir", FilePattern: "*.txt", ContentPattern: "needle"})
+	require.Error(t, err)
+	_, err = fV2.searchContent(ctx, &searchContentRequest{Path: "../escape", FilePattern: "*.txt", ContentPattern: "needle"})
+	require.Error(t, err)
+	_, err = fV2.matchFilesV2(tempDir, "", true)
+	require.Error(t, err)
+
+	tsLarge, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(512*1024), WithMaxMatchesPerFile(2))
+	require.NoError(t, err)
+	fLarge := tsLarge.(*fileToolSet)
+	require.NoError(t, os.WriteFile(
+		filepath.Join(tempDir, "long_search.log"),
+		[]byte(strings.Repeat("k", 70*1024)+"needle\nneedle 2\nneedle 3\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(tempDir, "long_nul.log"),
+		[]byte(strings.Repeat("m", 70*1024)+"\x00\n"),
+		0o644,
+	))
+	cappedDisk, err := fLarge.searchContent(ctx, &searchContentRequest{
+		FilePattern:    "*.log",
+		ContentPattern: "needle",
+	})
+	require.NoError(t, err)
+	require.Len(t, cappedDisk.FileMatches, 1)
+	assert.Len(t, cappedDisk.FileMatches[0].Matches, 2)
+	assert.Contains(t, cappedDisk.FileMatches[0].Message, "showing first 2")
+
+	assert.Equal(t, []string{"a.go", "b.go", "c.go"}, v2ExpandBraces("{a,{b,c}}.go"))
+	assert.Equal(t, []string{`\{literal\}.go`}, v2ExpandBraces(`\{literal\}.go`))
+	assert.Equal(t, []string{"[{,]x.go", "[{,]y.go"}, v2ExpandBraces("[{,]{x,y}.go"))
+	assert.Equal(t, []string{`[a\]b]c\,d.go`, `[a\]b]e.go`}, v2ExpandBraces(`[a\]b]{c\,d,e}.go`))
+	assert.False(t, v2MatchGlob("/**", "file.txt", false))
+	assert.False(t, v2MatchGlob("///", "subdir", true))
 }
