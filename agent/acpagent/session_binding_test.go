@@ -179,7 +179,7 @@ func TestCloseSessionRetiresQueuedPromptBinding(t *testing.T) {
 	require.Same(t, next, acpAgent.sessions.lookup(key))
 }
 
-func TestCloseSessionErrorKeepsMapping(t *testing.T) {
+func TestCloseSessionErrorRetiresBinding(t *testing.T) {
 	t.Parallel()
 
 	acpAgent := newHelperAgentWithOptions(
@@ -196,12 +196,67 @@ func TestCloseSessionErrorKeepsMapping(t *testing.T) {
 		SessionID: "close-error",
 	}
 	invocation := newSessionInvocation(t, service, key)
-	_, err := acpAgent.acquireSession(context.Background(), invocation)
+	binding, err := acpAgent.acquireSession(context.Background(), invocation)
 	require.NoError(t, err)
+	stateKeys := newACPSessionStateKeys("acp-helper")
+	persistedID := loadSessionState(t, service, invocation.Session)[stateKeys.sessionID]
 
 	err = acpAgent.CloseSession(context.Background(), key)
 	require.ErrorContains(t, err, "session close called")
-	require.Len(t, acpAgent.sessions.byKey, 1)
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.Nil(t, acpAgent.sessions.lookupByID(binding.id))
+	require.Equal(
+		t,
+		persistedID,
+		loadSessionState(t, service, invocation.Session)[stateKeys.sessionID],
+	)
+}
+
+func TestSessionCloseOutcomeUncertain(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "success", want: false},
+		{
+			name: "unsupported",
+			err:  errSessionCloseUnsupported,
+			want: false,
+		},
+		{
+			name: "metadata failure",
+			err: &metaProviderError{
+				Err: errors.New("metadata failed"),
+			},
+			want: false,
+		},
+		{
+			name: "local SDK internal error",
+			err:  &acpsdk.RequestError{Code: -32603, Message: "Internal error"},
+			want: true,
+		},
+		{
+			name: "peer rejection",
+			err:  &acpsdk.RequestError{Code: -32001, Message: "rejected"},
+			want: true,
+		},
+		{
+			name: "transport failure",
+			err:  errors.New("transport failed"),
+			want: true,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, test.want, sessionCloseOutcomeUncertain(test.err))
+		})
+	}
 }
 
 func TestCloseSessionUnconfirmedRetiresBinding(t *testing.T) {
@@ -417,6 +472,153 @@ func TestAcquireSessionTimeoutAllowsFreshAttempt(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, binding)
 	require.Equal(t, acpsdk.SessionId("helper-session-1"), binding.id)
+}
+
+func TestAcquireSessionDoesNotPublishAfterDeadlineDuringMetadataObservation(t *testing.T) {
+	t.Parallel()
+
+	observerStarted := make(chan struct{})
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"load_success",
+		io.Discard,
+		false,
+		WithEnv("ACP_HELPER_ECHO_META=1"),
+		WithSessionAcquireTimeout(50*time.Millisecond),
+		WithMetaProviderFunc(func(
+			context.Context,
+			MetaRequest,
+		) (map[string]any, error) {
+			return map[string]any{"trace": "late-load-success"}, nil
+		}),
+		WithMetaObserverFunc(func(ctx context.Context, meta InboundMeta) {
+			if meta.Operation != MetaOperationSessionLoad ||
+				meta.Source != MetaSourceResponse {
+				return
+			}
+			close(observerStarted)
+			<-ctx.Done()
+		}),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "late-load-success",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	setPersistedSessionState(t, acpAgent, invocation.Session, "remote-session")
+
+	result := make(chan struct {
+		binding *acpSession
+		err     error
+	}, 1)
+	go func() {
+		binding, err := acpAgent.acquireSession(context.Background(), invocation)
+		result <- struct {
+			binding *acpSession
+			err     error
+		}{binding: binding, err: err}
+	}()
+	select {
+	case <-observerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("load response observer was not reached")
+	}
+
+	select {
+	case got := <-result:
+		require.Nil(t, got.binding)
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("session acquisition did not stop after the deadline")
+	}
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.Equal(
+		t,
+		"remote-session",
+		string(loadSessionState(t, service, invocation.Session)[newACPSessionStateKeys(acpAgent.config.Name).sessionID]),
+	)
+}
+
+func TestClearPromptSessionStateSerializesWithReplacementPersistence(t *testing.T) {
+	t.Parallel()
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "state-clear-race",
+	}
+	base := inmemory.NewSessionService()
+	sess, err := base.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+	stateKey := newACPSessionStateKeys("agent").sessionID
+	require.NoError(t, base.UpdateSessionState(context.Background(), key, session.StateMap{
+		stateKey: []byte("old-session"),
+	}))
+
+	service := &blockingSessionStateService{
+		Service: base,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	process := &processConnection{generation: 1, ctx: context.Background()}
+	store := newACPSessionStore()
+	acpAgent := &ACPAgent{
+		config:      processConfig{Name: "agent"},
+		sessions:    store,
+		connections: &connectionManager{current: process},
+	}
+	invocation := &agent.Invocation{
+		Session:        sess,
+		SessionService: service,
+	}
+	stale := &acpSession{key: key, id: "old-session"}
+	replacement := &acpSession{
+		key:        key,
+		id:         "new-session",
+		process:    process,
+		generation: process.generation,
+	}
+
+	clearDone := make(chan error, 1)
+	go func() {
+		clearDone <- acpAgent.clearPromptSessionState(
+			context.Background(),
+			invocation,
+			stale,
+		)
+	}()
+	select {
+	case <-service.started:
+	case <-time.After(time.Second):
+		t.Fatal("stale state cleanup did not start")
+	}
+
+	persistDone := make(chan error, 1)
+	go func() {
+		persistDone <- acpAgent.persistAndPublishSessionBinding(
+			context.Background(),
+			invocation,
+			replacement,
+			session.StateMap{stateKey: []byte("new-session")},
+		)
+	}()
+	select {
+	case err := <-persistDone:
+		t.Fatalf("replacement persistence completed before stale cleanup: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(service.release)
+	require.NoError(t, <-clearDone)
+	require.NoError(t, <-persistDone)
+	require.Same(t, replacement, store.lookup(key))
+	require.Equal(
+		t,
+		"new-session",
+		string(loadSessionState(t, base, sess)[stateKey]),
+	)
 }
 
 func TestAcquireSessionDoesNotPublishBindingAfterProcessRetirement(t *testing.T) {
@@ -1338,4 +1540,23 @@ func (s *failingSessionStateService) UpdateSessionState(
 	session.StateMap,
 ) error {
 	return s.err
+}
+
+type blockingSessionStateService struct {
+	session.Service
+	started chan struct{}
+	release chan struct{}
+	blocked atomic.Bool
+}
+
+func (s *blockingSessionStateService) UpdateSessionState(
+	ctx context.Context,
+	key session.Key,
+	state session.StateMap,
+) error {
+	if s.blocked.CompareAndSwap(false, true) {
+		close(s.started)
+		<-s.release
+	}
+	return s.Service.UpdateSessionState(ctx, key, state)
 }
