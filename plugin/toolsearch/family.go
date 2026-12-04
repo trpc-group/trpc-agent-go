@@ -134,11 +134,11 @@ func (e DefaultFamilyExtractor) RankFamilies(candidates []ScoredCandidate, queri
 // sorted by descending candidate score.
 func (e DefaultFamilyExtractor) Narrow(candidates []ScoredCandidate, queries []string, topFamilies int) []ScoredCandidate {
 	if len(candidates) == 0 || topFamilies <= 0 {
-		return candidates
+		return sortScoredCandidates(candidates)
 	}
 	rankedFamilies := e.RankFamilies(candidates, queries)
 	if len(rankedFamilies) <= topFamilies {
-		return candidates
+		return sortScoredCandidates(candidates)
 	}
 
 	winning := make(map[string]struct{}, topFamilies)

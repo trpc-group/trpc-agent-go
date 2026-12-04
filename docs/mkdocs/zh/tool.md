@@ -2243,11 +2243,15 @@ ts := toolsearch.New(presetTools,
 检索后判定（abstention）选项：`WithAbstentionConfig(AbstentionConfig{...})` 在插件级开启，
 `WithAbstentionDecider(decider)` 可注入自定义判定器；语义索引级还可通过
 `WithSemanticAbstentionConfig` / `WithSemanticAbstentionDecider` 配置。配置包含
-`MinScore`（最低相似度）、`MinScoreGap`（最高分与次高分的最小差距）、
-`RequireLexicalOverlap`（要求查询词与工具名/描述有字面重合）、`HighConfidenceFloor`
-（高于该分数跳过 gap/词面门槛，默认 0.85）以及 `TopFamilies`（两阶段按工具家族收窄，
-家族名取自 `mcp__<server>__` / 前缀 / `.` 分隔约定）。未命中任何门槛的查询返回 0 个工具，
-而不是返回 top-K 的伪阳性。
+`MinScore`（最高分候选的最低分数）、`MinScoreGap`（最高分与**其他工具家族**中最强候选的
+最小差距——同一家族中分数接近的次高分不会导致该门槛失败）、`RequireLexicalOverlap`
+（要求查询词与工具名/描述有字面重合）、`HighConfidenceFloor`（高于该分数跳过 gap/词面
+门槛；默认 0.85 仅在最高分已归一化（`<= 1.0`）时生效——关键字路径的分数是包含命名空间
+加分的整数，需要显式设置该门槛）以及 `TopFamilies`（两阶段按工具家族收窄，家族名取自
+`mcp__<server>__` / 前缀 / `.` 分隔约定）。关键字搜索传入整数相关性分数，语义搜索传入
+向量库相似度分数，请按路径分别选择 `MinScore`/`MinScoreGap`/`HighConfidenceFloor` 的取值。
+弃答按查询独立判定、`queries` 之间保持 OR 语义：每个查询的候选各自过门槛，任一查询接受的
+工具都会保留；某个查询未通过任一适用门槛时返回 0 个工具，而不是返回 top-K 的伪阳性。
 
 ##### 语义（Embedding）搜索
 

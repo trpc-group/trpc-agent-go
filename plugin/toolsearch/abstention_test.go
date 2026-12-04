@@ -159,3 +159,101 @@ func TestDefaultFamilyExtractor_ExtractFamily(t *testing.T) {
 	assert.Equal(t, "", e.ExtractFamily(""))
 	assert.Equal(t, "calculator", e.ExtractFamily("calculator"))
 }
+
+func TestAbstention_MultiQueryKeepsORMatches(t *testing.T) {
+	// Each query alone matches one family clearly; merging best scores would
+	// put the two tools within MinScoreGap and wrongly abstain the request.
+	github := newTestTool("mcp__github__list_prs", "List pull requests in a GitHub repository")
+	slack := newTestTool("mcp__slack__post_message", "Post a message to a Slack channel")
+	emb := &fakeEmbedder{vectors: map[string][]float64{
+		toolToText(github): {1, 0},
+		toolToText(slack):  {0, 1},
+		"github pulls":     {0.70, 0.10},
+		"message slack":    {0.10, 0.69},
+	}}
+	k, err := NewSemanticToolIndex(emb, WithVectorStore(inmemory.New()))
+	require.NoError(t, err)
+	p := New(nil,
+		WithSemanticToolIndex(k),
+		WithAbstentionConfig(AbstentionConfig{
+			MinScore:    0.45,
+			MinScoreGap: 0.05,
+		}),
+		WithToolboxes([]Toolbox{{
+			Name:  "integrations",
+			Tools: []tool.Tool{github, slack},
+		}}),
+	)
+	ctx, _ := ctxWithInvocation()
+	res := callSearch(t, ctx, p, toolSearchInput{
+		Queries:    []string{"github pulls", "message slack"},
+		MaxResults: 5,
+	})
+	names := map[string]bool{}
+	for _, tl := range res.Tools {
+		names[tl.Name] = true
+	}
+	assert.True(t, names["mcp__github__list_prs"], "query 1's clear match must survive")
+	assert.True(t, names["mcp__slack__post_message"], "query 2's clear match must survive")
+}
+
+func TestAbstention_ResortAfterCustomFamilyNarrowing(t *testing.T) {
+	cfg := AbstentionConfig{MinScore: 0.5, TopFamilies: 1, FamilyExtractor: descendingFamilyExtractor{}}
+	// The custom extractor returns retained candidates in ascending score
+	// order; the gates must still see the true top score.
+	survivors := cfg.ApplyAbstention([]ScoredCandidate{
+		{Name: "fam_low", Score: 0.40},
+		{Name: "fam_high", Score: 0.90},
+	}, []string{"fam"})
+	require.NotEmpty(t, survivors)
+	assert.Equal(t, "fam_high", survivors[0].Name)
+}
+
+type descendingFamilyExtractor struct{}
+
+func (descendingFamilyExtractor) ExtractFamily(string) string { return "fam" }
+
+func (descendingFamilyExtractor) Narrow(candidates []ScoredCandidate, _ []string, _ int) []ScoredCandidate {
+	// Deliberately returns the candidates unsorted (family order), proving the
+	// gates re-sort rather than trusting custom extractor output order.
+	return candidates
+}
+
+func TestNarrowByToolFamily_SortsWhenAllFamiliesKept(t *testing.T) {
+	candidates := []ScoredCandidate{
+		{Name: "mcp__slack__post", Score: 0.20},
+		{Name: "mcp__github__list", Score: 0.80},
+	}
+	narrowed := NarrowByToolFamily(candidates, []string{"anything"}, 2)
+	require.Len(t, narrowed, 2)
+	assert.Equal(t, "mcp__github__list", narrowed[0].Name, "output must be descending by score")
+}
+
+func TestAbstention_ExactNameQueryGoesThroughDecider(t *testing.T) {
+	weather := newTestTool("get_weather", "weather forecast")
+	alwaysReject := AbstentionDeciderFunc(func([]ScoredCandidate, []string) []ScoredCandidate {
+		return nil
+	})
+	p := New(nil,
+		WithAbstentionDecider(alwaysReject),
+		WithToolboxes([]Toolbox{{
+			Name:  "utility",
+			Tools: []tool.Tool{weather},
+		}}),
+	)
+	ctx, _ := ctxWithInvocation()
+	// An exact tool name in queries is gated by the decider like any other query.
+	res := callSearch(t, ctx, p, toolSearchInput{Queries: []string{"get_weather"}})
+	assert.Empty(t, res.Tools, "exact-name query must be subject to the abstention decider")
+
+	p2 := New(nil,
+		WithToolboxes([]Toolbox{{
+			Name:  "utility",
+			Tools: []tool.Tool{weather},
+		}}),
+	)
+	ctx2, _ := ctxWithInvocation()
+	res2 := callSearch(t, ctx2, p2, toolSearchInput{Queries: []string{"get_weather"}})
+	require.Len(t, res2.Tools, 1, "without a decider the exact-name path is unchanged")
+	assert.Equal(t, "get_weather", res2.Tools[0].Name)
+}

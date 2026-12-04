@@ -22,6 +22,23 @@ type AbstentionDecider interface {
 	ApplyAbstention(candidates []ScoredCandidate, queries []string) []ScoredCandidate
 }
 
+// AbstentionDeciderFunc adapts a function into an AbstentionDecider.
+// ShouldAbstain reports whether the function returns no candidates.
+type AbstentionDeciderFunc func(candidates []ScoredCandidate, queries []string) []ScoredCandidate
+
+// ShouldAbstain reports whether fn rejects the candidates.
+func (fn AbstentionDeciderFunc) ShouldAbstain(candidates []ScoredCandidate, queries []string) bool {
+	return len(fn.ApplyAbstention(candidates, queries)) == 0
+}
+
+// ApplyAbstention evaluates fn over the candidates.
+func (fn AbstentionDeciderFunc) ApplyAbstention(candidates []ScoredCandidate, queries []string) []ScoredCandidate {
+	if fn == nil {
+		return candidates
+	}
+	return fn(candidates, queries)
+}
+
 var (
 	_ AbstentionDecider = AbstentionConfig{}
 	_ AbstentionDecider = (*AbstentionConfig)(nil)
@@ -91,6 +108,9 @@ func (cfg AbstentionConfig) ApplyAbstention(candidates []ScoredCandidate, querie
 		if len(sorted) == 0 {
 			return nil
 		}
+		// A custom ToolFamilyExtractor is not required to preserve descending
+		// score order, but the gates below and the return value both assume it.
+		sorted = sortScoredCandidates(sorted)
 	}
 
 	top := sorted[0]
