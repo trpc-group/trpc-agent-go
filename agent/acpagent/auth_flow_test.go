@@ -547,6 +547,7 @@ func TestAuthenticateStopsWhenProcessContextEnds(t *testing.T) {
 	t.Parallel()
 
 	processCtx, cancelProcess := context.WithCancel(context.Background())
+	t.Cleanup(cancelProcess)
 	handlerStarted := make(chan struct{})
 	manager := &connectionManager{
 		authSelector: AuthMethodSelectorFunc(func(
