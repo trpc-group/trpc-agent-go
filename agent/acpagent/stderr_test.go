@@ -15,6 +15,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +132,7 @@ func TestProcessStderrDoesNotHoldStateLockDuringDestinationWrite(t *testing.T) {
 	t.Parallel()
 
 	destination := newBlockingTestWriter()
+	t.Cleanup(destination.release)
 	writer := newProcessStderr("test-agent", destination, &sync.Mutex{})
 	writeResult := make(chan error, 1)
 	go func() {
@@ -173,9 +175,11 @@ func TestProcessStderrDoesNotHoldStateLockDuringDestinationWrite(t *testing.T) {
 func TestProcessStderrSerializesWritesAcrossGenerations(t *testing.T) {
 	t.Parallel()
 
-	writeMu := &sync.Mutex{}
+	writeMu := newObservedLocker()
 	firstDestination := newBlockingTestWriter()
 	secondDestination := newBlockingTestWriter()
+	t.Cleanup(firstDestination.release)
+	t.Cleanup(secondDestination.release)
 	first := newProcessStderr("first", firstDestination, writeMu)
 	second := newProcessStderr("second", secondDestination, writeMu)
 
@@ -192,9 +196,14 @@ func TestProcessStderrSerializesWritesAcrossGenerations(t *testing.T) {
 		secondResult <- err
 	}()
 	select {
+	case <-writeMu.secondLockAttempt:
+	case <-time.After(time.Second):
+		t.Fatal("second process-generation write did not reach the shared write lock")
+	}
+	select {
 	case <-secondDestination.started:
 		t.Fatal("second process-generation write bypassed the shared write lock")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 
 	firstDestination.release()
@@ -218,6 +227,7 @@ func TestProcessStderrDoesNotHoldStateLockDuringLineSink(t *testing.T) {
 	t.Parallel()
 
 	sink := newBlockingTestLineSink()
+	t.Cleanup(sink.release)
 	writer := newProcessStderr("test-agent", sink, &sync.Mutex{})
 	writeResult := make(chan error, 1)
 	go func() {
@@ -295,6 +305,29 @@ type blockingTestWriter struct {
 	releaseCh   chan struct{}
 	startOnce   sync.Once
 	releaseOnce sync.Once
+}
+
+type observedLocker struct {
+	mu                sync.Mutex
+	attempts          atomic.Int32
+	secondLockAttempt chan struct{}
+}
+
+func newObservedLocker() *observedLocker {
+	return &observedLocker{
+		secondLockAttempt: make(chan struct{}),
+	}
+}
+
+func (l *observedLocker) Lock() {
+	if l.attempts.Add(1) == 2 {
+		close(l.secondLockAttempt)
+	}
+	l.mu.Lock()
+}
+
+func (l *observedLocker) Unlock() {
+	l.mu.Unlock()
 }
 
 func newBlockingTestWriter() *blockingTestWriter {

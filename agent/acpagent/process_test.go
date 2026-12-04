@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -129,9 +130,11 @@ func TestAgentCloseCancelsHangingInitialize(t *testing.T) {
 		state: lifecycleStopped,
 	}, snapshotConnectionManager(acpAgent.connections))
 	acpAgent.connections.mu.Lock()
-	require.Nil(t, acpAgent.connections.current)
-	require.Nil(t, acpAgent.connections.startup)
+	current := acpAgent.connections.current
+	startup := acpAgent.connections.startup
 	acpAgent.connections.mu.Unlock()
+	require.Nil(t, current)
+	require.Nil(t, startup)
 }
 
 func TestAgentStartupWaiterHonorsCancellation(t *testing.T) {
@@ -157,24 +160,40 @@ func TestAgentStartupWaiterHonorsCancellation(t *testing.T) {
 		return acpAgent.connections.startup != nil
 	}, time.Second, 10*time.Millisecond)
 
-	waiterCtx, cancelWaiter := context.WithTimeout(
-		context.Background(),
-		20*time.Millisecond,
-	)
-	defer cancelWaiter()
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	observedWaiterCtx := &observedContext{
+		Context:   waiterCtx,
+		doneCalls: make(chan struct{}),
+	}
+	t.Cleanup(cancelWaiter)
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := acpAgent.connections.connect(waiterCtx)
+		_, err := acpAgent.connections.connect(observedWaiterCtx)
 		waiterDone <- err
 	}()
 	select {
+	case <-observedWaiterCtx.doneCalls:
+	case <-time.After(time.Second):
+		t.Fatal("startup waiter did not wait for existing startup")
+	}
+	cancelWaiter()
+	select {
 	case err := <-waiterDone:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(250 * time.Millisecond):
-		t.Fatal("startup waiter ignored its context deadline")
+		t.Fatal("startup waiter ignored its context cancellation")
 	}
 	require.Equal(t, uint64(0),
 		snapshotConnectionManager(acpAgent.connections).generation)
+	select {
+	case err := <-leaderDone:
+		t.Fatalf("waiter cancellation stopped startup leader: %v", err)
+	default:
+	}
+	acpAgent.connections.mu.Lock()
+	startup := acpAgent.connections.startup
+	acpAgent.connections.mu.Unlock()
+	require.NotNil(t, startup)
 
 	cancelLeader()
 	select {
@@ -247,11 +266,41 @@ func TestAgentProcessStartFailureKeepsManagerStopped(t *testing.T) {
 func TestAgentProcessWaitDelayBoundsInheritedStderr(t *testing.T) {
 	t.Parallel()
 
-	acpAgent := newHelperAgent(t, "spawn_stderr_holder", io.Discard)
+	releaseFile := filepath.Join(t.TempDir(), "release-stderr-holder")
+	acpAgent := newHelperAgentWithConfig(
+		t,
+		"spawn_stderr_holder",
+		io.Discard,
+		false,
+		func(config *processConfig) {
+			config.Env = append(
+				config.Env,
+				"ACP_HELPER_STDERR_RELEASE_FILE="+releaseFile,
+			)
+		},
+	)
+	t.Cleanup(func() {
+		_ = os.WriteFile(releaseFile, []byte("release"), 0o600)
+	})
 	started := time.Now()
-	process, err := acpAgent.connections.connect(context.Background())
-	require.Nil(t, process)
-	require.Error(t, err)
+	type connectResult struct {
+		process *processConnection
+		err     error
+	}
+	result := make(chan connectResult, 1)
+	go func() {
+		process, err := acpAgent.connections.connect(context.Background())
+		result <- connectResult{process: process, err: err}
+	}()
+	var got connectResult
+	select {
+	case got = <-result:
+	case <-time.After(3 * time.Second):
+		t.Fatal("inherited stderr was not released by WaitDelay")
+	}
+	require.Nil(t, got.process)
+	require.Error(t, got.err)
+	err := got.err
 	require.Less(t, time.Since(started), 3*time.Second)
 	require.Contains(t, err.Error(), "held stderr open")
 	require.Equal(t, testConnectionSnapshot{
@@ -306,17 +355,24 @@ func TestAgentConcurrentConnectAndClose(t *testing.T) {
 
 	acpAgent := newHelperAgent(t, "wait", io.Discard)
 	start := make(chan struct{})
+	type connectResult struct {
+		process *processConnection
+		err     error
+	}
+	connectResultCh := make(chan connectResult, 1)
+	closeResultCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		<-start
-		_, _ = acpAgent.connections.connect(context.Background())
+		process, err := acpAgent.connections.connect(context.Background())
+		connectResultCh <- connectResult{process: process, err: err}
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		_ = acpAgent.Close()
+		closeResultCh <- acpAgent.Close()
 	}()
 	close(start)
 
@@ -330,7 +386,27 @@ func TestAgentConcurrentConnectAndClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("concurrent connect and close did not finish")
 	}
+	gotConnect := <-connectResultCh
+	if gotConnect.err == nil {
+		require.NotNil(t, gotConnect.process)
+	} else {
+		require.ErrorIs(t, gotConnect.err, errAgentClosed)
+	}
+	require.NoError(t, <-closeResultCh)
 	require.Equal(t, lifecycleStopped, snapshotConnectionManager(acpAgent.connections).state)
+}
+
+type observedContext struct {
+	context.Context
+	doneCalls chan struct{}
+	once      sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() {
+		close(c.doneCalls)
+	})
+	return c.Context.Done()
 }
 
 func TestConnectionManagerRejectsClosedAndCanceledConnections(t *testing.T) {

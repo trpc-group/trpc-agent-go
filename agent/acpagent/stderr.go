@@ -45,7 +45,7 @@ type processStderr struct {
 	name        string
 	destination io.Writer
 	lineSink    stderrLineSink
-	writeMu     *sync.Mutex
+	writeMu     sync.Locker
 
 	stateMu sync.Mutex
 	pending []byte
@@ -55,7 +55,7 @@ type processStderr struct {
 func newProcessStderr(
 	name string,
 	destination io.Writer,
-	writeMu *sync.Mutex,
+	writeMu sync.Locker,
 ) *processStderr {
 	lineSink, _ := destination.(stderrLineSink)
 	return &processStderr{
