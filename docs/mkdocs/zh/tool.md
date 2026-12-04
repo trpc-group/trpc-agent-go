@@ -2240,6 +2240,15 @@ ts := toolsearch.New(presetTools,
 | `WithEmbeddingFailOpen()` | Embedding 失败时回退到内置关键字匹配（仅当 `WithSemanticToolIndex` 开启时生效）。 |
 | `WithName(name)` | 覆盖插件默认名 `tool_search`（同一 Runner 内需唯一）。 |
 
+检索后判定（abstention）选项：`WithAbstentionConfig(AbstentionConfig{...})` 在插件级开启，
+`WithAbstentionDecider(decider)` 可注入自定义判定器；语义索引级还可通过
+`WithSemanticAbstentionConfig` / `WithSemanticAbstentionDecider` 配置。配置包含
+`MinScore`（最低相似度）、`MinScoreGap`（最高分与次高分的最小差距）、
+`RequireLexicalOverlap`（要求查询词与工具名/描述有字面重合）、`HighConfidenceFloor`
+（高于该分数跳过 gap/词面门槛，默认 0.85）以及 `TopFamilies`（两阶段按工具家族收窄，
+家族名取自 `mcp__<server>__` / 前缀 / `.` 分隔约定）。未命中任何门槛的查询返回 0 个工具，
+而不是返回 top-K 的伪阳性。
+
 ##### 语义（Embedding）搜索
 
 默认情况下，`tool_search` 的 `queries` 路径使用内置的关键字匹配来打分。通过 `WithSemanticToolIndex(...)` 可以切换成基于 embedding 的语义搜索：每个延迟工具的名称、描述、参数 schema 会被写入向量库，关键字查询将改用向量相似度而不是字面重合度进行排序。按 `tool_names` 精确加载和按 namespace 列出的路径不受影响，仍走确定性索引。

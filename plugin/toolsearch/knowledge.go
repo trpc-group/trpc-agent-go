@@ -107,8 +107,9 @@ func usageTokens(v any) int {
 // store, enabling semantic keyword search from tool_search. Build one with
 // NewSemanticToolIndex and pass it to New via WithSemanticToolIndex.
 type SemanticToolIndex struct {
-	store    vectorstore.VectorStore
-	embedder embedder.Embedder
+	store      vectorstore.VectorStore
+	embedder   embedder.Embedder
+	abstention AbstentionDecider
 
 	// indexed maps a tool name to the fingerprint of its stored embedding.
 	// Keeping the fingerprint (not just a presence bit) lets upsert detect
@@ -138,6 +139,28 @@ func WithVectorStore(s vectorstore.VectorStore) SemanticToolIndexOption {
 	return func(k *SemanticToolIndex) {
 		if s != nil {
 			k.store = s
+		}
+	}
+}
+
+// WithSemanticAbstentionConfig enables score-gap and minimum-confidence
+// abstention, plus optional two-stage family narrowing, on semantic search
+// results ranked by this index. Queries whose candidates fail the configured
+// gates return zero tools instead of top-K false positives.
+func WithSemanticAbstentionConfig(cfg AbstentionConfig) SemanticToolIndexOption {
+	return func(k *SemanticToolIndex) {
+		c := cfg
+		k.abstention = &c
+	}
+}
+
+// WithSemanticAbstentionDecider sets a custom AbstentionDecider on the
+// SemanticToolIndex for retrieve-then-decide abstention. A nil decider is
+// ignored.
+func WithSemanticAbstentionDecider(decider AbstentionDecider) SemanticToolIndexOption {
+	return func(k *SemanticToolIndex) {
+		if decider != nil {
+			k.abstention = decider
 		}
 	}
 }
@@ -235,13 +258,16 @@ func (k *SemanticToolIndex) forget(ctx context.Context, names []string) {
 // searchNames embeds query and returns candidate tool names ordered by
 // descending vector similarity, scoped to candidateIDs. Token usage is folded
 // into usage.
-func (k *SemanticToolIndex) searchNames(
+// searchScored embeds query and returns candidate tools with their vector
+// similarity scores ordered by descending similarity, scoped to candidateIDs.
+// Token usage is folded into usage.
+func (k *SemanticToolIndex) searchScored(
 	ctx context.Context,
 	query string,
 	candidateIDs []string,
 	limit int,
 	usage *model.Usage,
-) ([]string, error) {
+) ([]ScoredCandidate, error) {
 	embedding, u, err := k.embedder.GetEmbeddingWithUsage(ctx, query)
 	if err != nil {
 		return nil, err
@@ -257,11 +283,35 @@ func (k *SemanticToolIndex) searchNames(
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(results.Results))
+	scored := make([]ScoredCandidate, 0, len(results.Results))
 	for _, r := range results.Results {
 		if r != nil && r.Document != nil {
-			names = append(names, r.Document.ID)
+			scored = append(scored, ScoredCandidate{
+				Name:  r.Document.ID,
+				Score: r.Score,
+			})
 		}
+	}
+	return scored, nil
+}
+
+// searchNames embeds query and returns candidate tool names ordered by
+// descending vector similarity, scoped to candidateIDs. Token usage is folded
+// into usage.
+func (k *SemanticToolIndex) searchNames(
+	ctx context.Context,
+	query string,
+	candidateIDs []string,
+	limit int,
+	usage *model.Usage,
+) ([]string, error) {
+	scored, err := k.searchScored(ctx, query, candidateIDs, limit, usage)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(scored))
+	for _, s := range scored {
+		names = append(names, s.Name)
 	}
 	return names, nil
 }
@@ -348,22 +398,34 @@ func (p *Plugin) searchToolsByEmbedding(
 	// Fetch the full candidate pool per query (limit=len) so the merge, not a
 	// per-query cap, decides the final cut.
 	bestRank := make(map[string]int, len(candidateIDs))
+	bestScore := make(map[string]float64, len(candidateIDs))
 	for _, q := range req.queries {
 		if q = strings.TrimSpace(q); q == "" {
 			continue
 		}
-		names, serr := p.semanticIndex.searchNames(ctx, q, candidateIDs, len(candidateIDs), usage)
+		scored, serr := p.semanticIndex.searchScored(ctx, q, candidateIDs, len(candidateIDs), usage)
 		if serr != nil {
 			return nil, nil, "", fmt.Errorf("tool search: semantic search: %w", serr)
 		}
-		for rank, name := range names {
-			if cur, ok := bestRank[name]; !ok || rank < cur {
-				bestRank[name] = rank
+		for rank, s := range scored {
+			if cur, ok := bestRank[s.Name]; !ok || rank < cur {
+				bestRank[s.Name] = rank
+			}
+			if curScore, ok := bestScore[s.Name]; !ok || s.Score > curScore {
+				bestScore[s.Name] = s.Score
 			}
 		}
 	}
 	if len(bestRank) == 0 {
 		return nil, nil, "", nil
+	}
+
+	if decider := p.effectiveAbstentionDecider(); decider != nil {
+		if selected, overflow, decided := p.applyEmbeddingAbstention(
+			decider, bestScore, candidateTools, req.queries, req.maxResults,
+		); decided {
+			return selected, overflow, "", nil
+		}
 	}
 
 	ranked := make([]string, 0, len(bestRank))
@@ -379,6 +441,54 @@ func (p *Plugin) searchToolsByEmbedding(
 
 	selected, overflow = splitByCap(ranked, req.maxResults)
 	return selected, overflow, "", nil
+}
+
+// effectiveAbstentionDecider returns the Plugin's AbstentionDecider if set,
+// falling back to the SemanticToolIndex's abstention decider.
+func (p *Plugin) effectiveAbstentionDecider() AbstentionDecider {
+	if p.abstentionDecider != nil {
+		return p.abstentionDecider
+	}
+	if p.semanticIndex != nil && p.semanticIndex.abstention != nil {
+		return p.semanticIndex.abstention
+	}
+	return nil
+}
+
+// applyEmbeddingAbstention runs the decider over the merged per-query best
+// scores of an embedding search and reports the capped result. decided is
+// false when no decider applies or the ranked result should fall back to the
+// rank-merge path; it is true (with possibly empty results) when the decider
+// determined the outcome, including abstention.
+func (p *Plugin) applyEmbeddingAbstention(
+	decider AbstentionDecider,
+	bestScore map[string]float64,
+	candidateTools map[string]candidateTool,
+	queries []string,
+	maxResults int,
+) (selected, overflow []string, decided bool) {
+	candidates := make([]ScoredCandidate, 0, len(bestScore))
+	for name, score := range bestScore {
+		desc := ""
+		if ct, ok := candidateTools[name]; ok && ct.tool != nil && ct.tool.Declaration() != nil {
+			desc = ct.tool.Declaration().Description
+		}
+		candidates = append(candidates, ScoredCandidate{
+			Name:        name,
+			Score:       score,
+			Description: desc,
+		})
+	}
+	result := decider.ApplyAbstention(candidates, queries)
+	if len(result) == 0 {
+		return nil, nil, true
+	}
+	ranked := make([]string, 0, len(result))
+	for _, c := range result {
+		ranked = append(ranked, c.Name)
+	}
+	selected, overflow = splitByCap(ranked, maxResults)
+	return selected, overflow, true
 }
 
 // embeddingCandidates resolves candidate tools for an embedding search under

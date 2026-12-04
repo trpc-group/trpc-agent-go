@@ -2484,6 +2484,15 @@ ts := toolsearch.New(presetTools,
 | `WithEmbeddingFailOpen()` | On embedding failure, fall back to keyword matching (only effective when `WithSemanticToolIndex` is set). |
 | `WithName(name)` | Override the default plugin name `tool_search` (must be unique within a Runner). |
 
+Retrieve-then-decide abstention options: `WithAbstentionConfig(AbstentionConfig{...})` enables
+abstention at the plugin level, and `WithAbstentionDecider(decider)` injects a custom decider;
+the semantic index also accepts `WithSemanticAbstentionConfig` / `WithSemanticAbstentionDecider`.
+The config covers `MinScore` (minimum similarity), `MinScoreGap` (minimum lead over the runner-up),
+`RequireLexicalOverlap` (require literal query overlap with the tool name/description),
+`HighConfidenceFloor` (scores above this floor bypass the gap and lexical gates; defaults to 0.85),
+and `TopFamilies` (two-stage family narrowing; families follow `mcp__<server>__`, prefix, or `.`
+separators). A query that fails every gate returns 0 tools instead of top-K false positives.
+
 ##### Semantic (Embedding) Search
 
 By default the `tool_search` `queries` path ranks deferred tools with a

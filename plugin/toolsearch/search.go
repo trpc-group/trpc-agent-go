@@ -262,21 +262,9 @@ func (p *Plugin) searchToolsByQueries(namespace string, queries []string, maxRes
 	groups := make(map[rank][]string)
 	var ranks []rank
 	total := 0
-	applyBias := namespace == "" && !p.isDefaultOnly()
-	var namespaceTerms []lexical.Term
-	namespaceScores := make(map[string]int)
+	namespaceBias := newNamespaceBias(namespace, queries, p)
 	addHit := func(name string, doc *lexical.Document, score int) {
-		if applyBias {
-			ns := p.namespaceByTool[name]
-			if ns != defaultNamespace {
-				bias, scored := namespaceScores[ns]
-				if !scored {
-					bias = p.scoreNamespace(ns, queries, &namespaceTerms)
-					namespaceScores[ns] = bias
-				}
-				score += bias
-			}
-		}
+		score += namespaceBias(name)
 		key := rank{score: score, parts: doc.NamePartCount()}
 		if len(groups[key]) == 0 {
 			ranks = append(ranks, key)
@@ -284,10 +272,38 @@ func (p *Plugin) searchToolsByQueries(namespace string, queries []string, maxRes
 		groups[key] = append(groups[key], name)
 		total++
 	}
-
 	p.visitKeywordHits(candidates, exactNames, prepared, allAllowed, addHit)
 	if len(ranks) == 0 {
 		return nil, nil
+	}
+
+	if decider := p.effectiveAbstentionDecider(); decider != nil {
+		scored := make([]ScoredCandidate, 0, total)
+		for _, key := range ranks {
+			for _, name := range groups[key] {
+				desc := ""
+				if meta := p.metaByName[name]; meta != nil {
+					desc = meta.Description
+				}
+				scored = append(scored, ScoredCandidate{
+					Name:        name,
+					Score:       float64(key.score),
+					Description: desc,
+				})
+			}
+		}
+		decided := decider.ApplyAbstention(scored, queries)
+		if len(decided) == 0 {
+			return nil, nil
+		}
+		allowed := make(map[string]struct{}, len(decided))
+		for _, c := range decided {
+			allowed[c.Name] = struct{}{}
+		}
+		groups, ranks, total = filterGroupedNames(groups, ranks, allowed)
+		if len(ranks) == 0 {
+			return nil, nil
+		}
 	}
 	if len(ranks) == 1 {
 		names := groups[ranks[0]]
@@ -307,6 +323,34 @@ func (p *Plugin) searchToolsByQueries(namespace string, queries []string, maxRes
 		ranked = append(ranked, names...)
 	}
 	return splitByCap(ranked, maxResults)
+}
+
+// filterGroupedNames keeps only the names present in allowed from a rank-grouped
+// keyword result, preserving rank order and dropping empty groups. It is the
+// shared post-abstention filter for grouped search results.
+func filterGroupedNames[K comparable, G ~map[K][]string](
+	groups G,
+	ranks []K,
+	allowed map[string]struct{},
+) (G, []K, int) {
+	keptGroups := make(map[K][]string, len(groups))
+	filteredRanks := make([]K, 0, len(ranks))
+	total := 0
+	for _, key := range ranks {
+		kept := make([]string, 0, len(groups[key]))
+		for _, name := range groups[key] {
+			if _, ok := allowed[name]; ok {
+				kept = append(kept, name)
+				total++
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		keptGroups[key] = kept
+		filteredRanks = append(filteredRanks, key)
+	}
+	return G(keptGroups), filteredRanks, total
 }
 
 // prepareKeywordQueries separates exact names from queries that need lexical
@@ -376,6 +420,31 @@ func (p *Plugin) visitKeywordHits(
 				addHit(name, &meta.document, best)
 			}
 		}
+	}
+}
+
+// namespaceBias returns a function computing the cross-namespace ranking bias
+// for one keyword hit. Cross-namespace searches add the toolbox's query-term
+// score to each of its tools, so a namespace whose description matches the
+// query ranks its tools above unrelated namespaces; scoped searches apply no
+// bias. Each namespace's bias is computed once per search and cached.
+func newNamespaceBias(namespace string, queries []string, p *Plugin) func(string) int {
+	if namespace != "" || p.isDefaultOnly() {
+		return func(string) int { return 0 }
+	}
+	var terms []lexical.Term
+	scores := make(map[string]int)
+	return func(toolName string) int {
+		ns := p.namespaceByTool[toolName]
+		if ns == defaultNamespace {
+			return 0
+		}
+		bias, scored := scores[ns]
+		if !scored {
+			bias = p.scoreNamespace(ns, queries, &terms)
+			scores[ns] = bias
+		}
+		return bias
 	}
 }
 
