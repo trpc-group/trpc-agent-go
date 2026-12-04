@@ -1142,8 +1142,10 @@ tool. Keywords `tool.Schema` has no field for, such as numeric bounds on typed
 `items`/`properties` nodes, are preserved by `NormalizeSchema` but only reach
 the model once `tool.Schema` grows the corresponding fields; the generic
 `additionalProperties` map is the exception — a schema object written there
-round-trips through serialization as-is. Numbers keep their exact JSON token,
-so integer values above 2^53 (for example in `const`/`enum`) are not rounded.
+round-trips through serialization as-is. `tool.NormalizeSchema` and MCP schema
+conversion preserve exact JSON numeric tokens, so integer values above 2^53
+(for example in `const`/`enum`) are not rounded when the source schema has not
+already been decoded into `float64` upstream.
 
 ### MCP Annotations and Permission Metadata
 

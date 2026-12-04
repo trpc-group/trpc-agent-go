@@ -287,8 +287,8 @@ func TestNormalizeSchema_EdgeBranches(t *testing.T) {
 		assert.NotContains(t, out, "items")
 	})
 
-	t.Run("closed tuple with no tail collapses to positions", func(t *testing.T) {
-		out := normalizedJSON(t, `{"type": "array", "prefixItems": [{"type": "string"}]}`)
+	t.Run("closed tuple with items false collapses to positions", func(t *testing.T) {
+		out := normalizedJSON(t, `{"type": "array", "prefixItems": [{"type": "string"}], "items": false}`)
 		items := out["items"].(map[string]any)
 		branches := items["anyOf"].([]any)
 		require.Len(t, branches, 1)

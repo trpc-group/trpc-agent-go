@@ -10,7 +10,9 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
+	"math/big"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -32,8 +34,10 @@ func convertMCPSchemaToSchema(mcpSchema any) *tool.Schema {
 		}
 	}
 
+	mapDecoder := json.NewDecoder(bytes.NewReader(schemaBytes))
+	mapDecoder.UseNumber()
 	var schemaMap map[string]any
-	if err := json.Unmarshal(schemaBytes, &schemaMap); err != nil {
+	if err := mapDecoder.Decode(&schemaMap); err != nil {
 		return &tool.Schema{
 			Type: "object",
 		}
@@ -46,11 +50,68 @@ func convertMCPSchemaToSchema(mcpSchema any) *tool.Schema {
 			Type: "object",
 		}
 	}
+	schemaDecoder := json.NewDecoder(bytes.NewReader(encoded))
+	schemaDecoder.UseNumber()
 	schema := &tool.Schema{}
-	if err := json.Unmarshal(encoded, schema); err != nil {
+	if err := schemaDecoder.Decode(schema); err != nil {
 		return &tool.Schema{
 			Type: "object",
 		}
 	}
+	normalizeConvertedSchemaNumbers(schema)
 	return schema
+}
+
+// normalizeConvertedSchemaNumbers converts json.Number values in untyped
+// Schema fields (Default, Enum, AdditionalProperties) back to float64 when
+// float64 preserves the exact mathematical value, while keeping json.Number
+// for values (such as integers above 2^53) that float64 would round.
+func normalizeConvertedSchemaNumbers(s *tool.Schema) {
+	if s == nil {
+		return
+	}
+	s.Default = coerceLosslessFloat64(s.Default)
+	s.AdditionalProperties = coerceLosslessFloat64(s.AdditionalProperties)
+	for i := range s.Enum {
+		s.Enum[i] = coerceLosslessFloat64(s.Enum[i])
+	}
+	for _, prop := range s.Properties {
+		normalizeConvertedSchemaNumbers(prop)
+	}
+	normalizeConvertedSchemaNumbers(s.Items)
+	for _, branch := range s.AnyOf {
+		normalizeConvertedSchemaNumbers(branch)
+	}
+	for _, def := range s.Defs {
+		normalizeConvertedSchemaNumbers(def)
+	}
+}
+
+func coerceLosslessFloat64(val any) any {
+	switch v := val.(type) {
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return v
+		}
+		orig, okOrig := new(big.Rat).SetString(v.String())
+		encoded, marshalErr := json.Marshal(f)
+		round, okRound := new(big.Rat).SetString(string(encoded))
+		if marshalErr == nil && okOrig && okRound && orig.Cmp(round) == 0 {
+			return f
+		}
+		return v
+	case []any:
+		for i := range v {
+			v[i] = coerceLosslessFloat64(v[i])
+		}
+		return v
+	case map[string]any:
+		for k, elem := range v {
+			v[k] = coerceLosslessFloat64(elem)
+		}
+		return v
+	default:
+		return val
+	}
 }

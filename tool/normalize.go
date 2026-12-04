@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"math/big"
 	"reflect"
 	"sort"
 	"strconv"
@@ -104,30 +105,35 @@ func NormalizeSchema(schema map[string]any) (map[string]any, []SchemaChange) {
 	if err := decoder.Decode(&decoded); err != nil {
 		return schema, nil
 	}
-	normalizer := &schemaNormalizer{referencedPaths: collectReferencedPaths(decoded)}
-	return normalizer.node(decoded, ""), normalizer.changes
+	normalizer := &schemaNormalizer{referencedPointers: collectReferencedPointers(decoded)}
+	out := normalizer.node(decoded, "", "#")
+	applyPointerShifts(out, normalizer.pointerShifts)
+	return out, normalizer.changes
 }
 
 // schemaNormalizer carries the change log of one NormalizeSchema run.
 type schemaNormalizer struct {
 	changes []SchemaChange
-	// referencedPaths records every JSON-pointer prefix a local $ref in the
-	// document targets, so rewrites can avoid moving a subschema that another
-	// location still points at. Keys are dotted schema paths.
-	referencedPaths map[string]bool
+	// referencedPointers records every RFC 6901 JSON Pointer prefix a local
+	// $ref in the document targets, so rewrites can preserve referenced
+	// subschemas at their original locations.
+	referencedPointers map[string]bool
+	// pointerShifts records ordered batches of oldPointer -> newPointer prefix
+	// rewrites produced when branch lists filter out invalid entries or rename
+	// list keywords, so local $ref pointers stay aligned with moved indices.
+	pointerShifts []map[string]string
 }
 
-// collectReferencedPaths walks a decoded schema and records the dotted-path
-// expansion of every local JSON pointer referenced by a $ref, plus every
-// ancestor of those pointers (a rewrite may move any node on the way).
-func collectReferencedPaths(root map[string]any) map[string]bool {
+// collectReferencedPointers walks a decoded schema and records every local
+// JSON Pointer referenced by a $ref, plus every ancestor pointer prefix.
+func collectReferencedPointers(root map[string]any) map[string]bool {
 	refs := map[string]bool{}
 	var walk func(node any)
 	walk = func(node any) {
 		switch v := node.(type) {
 		case map[string]any:
 			if ref, ok := v["$ref"].(string); ok && strings.HasPrefix(ref, "#/") {
-				refs[dottedPointerPath(ref)] = true
+				refs[ref] = true
 			}
 			for _, value := range v {
 				walk(value)
@@ -139,39 +145,71 @@ func collectReferencedPaths(root map[string]any) map[string]bool {
 		}
 	}
 	walk(root)
-	// Mark every ancestor of a referenced path too: moving any ancestor
-	// (e.g. splitting options' type list) would also strand the pointer.
 	expanded := map[string]bool{}
 	for ref := range refs {
-		for path := ref; path != ""; {
-			expanded[path] = true
-			idx := strings.LastIndex(path, ".")
-			if idx < 0 {
+		for ptr := ref; strings.HasPrefix(ptr, "#/"); {
+			expanded[ptr] = true
+			idx := strings.LastIndex(ptr, "/")
+			if idx <= 1 {
 				break
 			}
-			path = path[:idx]
+			ptr = ptr[:idx]
 		}
 	}
 	return expanded
 }
 
-// dottedPointerPath converts a local JSON pointer like "#/properties/options"
-// to the normalizer's dotted path form, keeping array indices as segments
-// ("anyOf[0]" stays one segment).
-func dottedPointerPath(pointer string) string {
-	segments := strings.Split(strings.TrimPrefix(pointer, "#/"), "/")
-	parts := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		seg = strings.ReplaceAll(seg, "~1", "/")
-		seg = strings.ReplaceAll(seg, "~0", "~")
-		// A numeric segment indexes into the previous list keyword.
-		if idx, err := strconv.Atoi(seg); err == nil && len(parts) > 0 {
-			parts[len(parts)-1] = parts[len(parts)-1] + "[" + strconv.Itoa(idx) + "]"
-			continue
-		}
-		parts = append(parts, seg)
+// escapePointerSegment encodes one RFC 6901 JSON Pointer reference token.
+func escapePointerSegment(seg string) string {
+	seg = strings.ReplaceAll(seg, "~", "~0")
+	return strings.ReplaceAll(seg, "/", "~1")
+}
+
+// joinPointer appends one segment to an RFC 6901 JSON Pointer fragment.
+func joinPointer(ptr, seg string) string {
+	return ptr + "/" + escapePointerSegment(seg)
+}
+
+// applyPointerShifts updates local $ref strings across root for each recorded
+// batch of pointer-prefix rewrites. Applying one map per batch ensures sibling
+// index shifts within the same list never cascade into each other.
+func applyPointerShifts(root any, shifts []map[string]string) {
+	if len(shifts) == 0 {
+		return
 	}
-	return strings.Join(parts, ".")
+	var walk func(node any)
+	walk = func(node any) {
+		switch v := node.(type) {
+		case map[string]any:
+			if ref, ok := v["$ref"].(string); ok && strings.HasPrefix(ref, "#/") {
+				v["$ref"] = rewritePointer(ref, shifts)
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+}
+
+func rewritePointer(ref string, shifts []map[string]string) string {
+	for _, batch := range shifts {
+		for from, to := range batch {
+			if ref == from {
+				ref = to
+				break
+			}
+			if strings.HasPrefix(ref, from+"/") {
+				ref = to + ref[len(from):]
+				break
+			}
+		}
+	}
+	return ref
 }
 
 // record appends one change at path. original is the node as it looked before
@@ -239,26 +277,26 @@ func oneKeyword(key string, value any) map[string]any {
 
 // node rewrites one decoded schema object. Children are normalized first, so
 // allOf members arrive already rewritten and merging them needs no second pass.
-func (n *schemaNormalizer) node(node map[string]any, path string) map[string]any {
-	n.normalizeObjectMap(node, path, "properties")
-	n.normalizeObjectMap(node, path, "$defs")
-	n.normalizeItems(node, path)
-	n.normalizeAdditionalProperties(node, path)
-	n.normalizeBranchList(node, path, "anyOf")
-	n.normalizeBranchList(node, path, "oneOf")
+func (n *schemaNormalizer) node(node map[string]any, path, ptr string) map[string]any {
+	n.normalizeObjectMap(node, path, ptr, "properties")
+	n.normalizeObjectMap(node, path, ptr, "$defs")
+	n.normalizeItems(node, path, ptr)
+	n.normalizeAdditionalProperties(node, path, ptr)
+	n.normalizeBranchList(node, path, ptr, "anyOf")
+	n.normalizeBranchList(node, path, ptr, "oneOf")
 	n.rewriteDraftForms(node, path)
 	var allOfSnapshot map[string]any
 	if node["allOf"] != nil {
 		allOfSnapshot = shallowCopy(node)
 	}
-	allOfMembers := n.takeObjectList(node, path, "allOf")
+	allOfMembers := n.takeObjectList(node, path, ptr, "allOf")
 	if len(allOfMembers) > 0 {
 		n.record(path, SchemaChangeAllOfMerge, allOfSnapshot)
 	}
 	n.mergeAllOf(node, path, allOfMembers)
-	n.mergeOneOfIntoAnyOf(node, path)
+	n.mergeOneOfIntoAnyOf(node, path, ptr)
 	n.rewriteConst(node, path)
-	n.rewriteTypeList(node, path)
+	n.rewriteTypeList(node, path, ptr)
 	n.sanitizeKeywords(node, path)
 	// Keywords moved into type-list branches escaped the parent's
 	// sanitization: a moved keyword with the wrong JSON shape would fail the
@@ -286,7 +324,7 @@ func joinPath(path, segment string) string {
 // becomes the empty schema. False and non-schema values cannot be represented
 // in Schema; dropping them widens what the input accepts, but keeps the rest
 // of the schema instead of failing the whole conversion.
-func (n *schemaNormalizer) normalizeObjectMap(node map[string]any, path, key string) {
+func (n *schemaNormalizer) normalizeObjectMap(node map[string]any, path, ptr, key string) {
 	schemas, ok := node[key].(map[string]any)
 	if !ok {
 		if _, exists := node[key]; exists {
@@ -296,15 +334,17 @@ func (n *schemaNormalizer) normalizeObjectMap(node map[string]any, path, key str
 		}
 		return
 	}
+	mapPtr := joinPointer(ptr, key)
 	for _, name := range keyNames(schemas) {
 		raw := schemas[name]
 		childPath := joinPath(path, key+"."+name)
+		childPtr := joinPointer(mapPtr, name)
 		switch v := raw.(type) {
 		case map[string]any:
 			if key == "properties" {
 				n.rewriteDraftThreeRequired(node, childPath, name, v)
 			}
-			schemas[name] = n.node(v, childPath)
+			schemas[name] = n.node(v, childPath, childPtr)
 		case bool:
 			n.record(childPath, SchemaChangeBoolean, nil)
 			if !v {
@@ -324,28 +364,30 @@ func (n *schemaNormalizer) normalizeObjectMap(node map[string]any, path, key str
 // Schema cannot express, so the positions collapse into one items schema
 // whose anyOf accepts any position; this widens the constraint but keeps
 // every position's type visible to the model. When the tuple's trailing
-// items are unrestricted (items: true, or items absent) the tail accepts any
-// value, so the collapsed schema must stay unconstrained rather than apply
-// the prefix constraints to the tail. Boolean or malformed items are dropped:
-// false (only the empty array) has no representable form.
-func (n *schemaNormalizer) normalizeItems(node map[string]any, path string) {
-	prefix := n.takeObjectList(node, path, "prefixItems")
+// items are unrestricted (items: true, items: {}, or items absent) the tail
+// accepts any value, so an unconstrained alternative joins items.anyOf
+// without touching any sibling anyOf on the array node. Boolean or malformed
+// items are dropped: false (closed tail or empty array) has no standalone
+// representable form, while for prefixItems it keeps the closed position union.
+func (n *schemaNormalizer) normalizeItems(node map[string]any, path, ptr string) {
+	prefix := n.takeObjectList(node, path, ptr, "prefixItems")
 	raw := node["items"]
 	itemsPath := joinPath(path, "items")
-	unrestrictedTail := false
+	itemsPtr := joinPointer(ptr, "items")
+	closedTail := false
 	switch v := raw.(type) {
 	case bool:
-		unrestrictedTail = v
-		// items: false means only the empty array, which Schema cannot express;
-		// items: true allows anything, which the empty schema already says.
+		closedTail = !v
+		// items: false means only the empty array (or a closed prefixItems
+		// tuple); items: true allows anything.
 		delete(node, "items")
 		if !v {
 			n.record(itemsPath, SchemaChangeBoolean, oneKeyword("items", raw))
 		}
 	case map[string]any:
-		node["items"] = n.node(v, itemsPath)
+		node["items"] = n.node(v, itemsPath, itemsPtr)
 	case []any:
-		positions := n.normalizedObjects(v, itemsPath)
+		positions := n.normalizedObjects(v, itemsPath, itemsPtr)
 		if len(positions) == 0 {
 			delete(node, "items")
 			n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
@@ -354,7 +396,7 @@ func (n *schemaNormalizer) normalizeItems(node map[string]any, path string) {
 			n.record(itemsPath, SchemaChangeTuple, oneKeyword("items", raw))
 		}
 	case nil:
-		// No explicit tail schema.
+		// No explicit tail schema: trailing items after prefixItems are unrestricted.
 	default:
 		delete(node, "items")
 		n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
@@ -363,34 +405,26 @@ func (n *schemaNormalizer) normalizeItems(node map[string]any, path string) {
 		return
 	}
 
-	if unrestrictedTail {
-		// The prefix constrains its positions, but the tail accepts any value:
-		// keep the prefix visible as an anyOf choice beside an unconstrained
-		// items schema, which the final decode represents as the empty schema.
-		delete(node, "items")
-		existing, _ := node["anyOf"].([]any)
-		node["anyOf"] = append(existing, map[string]any{
-			"items": map[string]any{"anyOf": prefix},
-		}, map[string]any{})
-		n.record(itemsPath, SchemaChangeTuple, map[string]any{"prefixItems": prefix})
-		return
-	}
-	if tail, ok := node["items"].(map[string]any); ok && len(tail) > 0 {
-		// A closed tail schema applies to every trailing position; include it
-		// as one more alternative so its constraint is not lost.
+	if closedTail {
+		node["items"] = map[string]any{"anyOf": prefix}
+	} else if tail, ok := node["items"].(map[string]any); ok {
+		// An empty tail schema ({}) allows any trailing item; a non-empty tail
+		// schema constrains trailing items. Appending tail inside items.anyOf
+		// handles both while leaving any existing node["anyOf"] untouched.
 		node["items"] = map[string]any{"anyOf": append(prefix, tail)}
 	} else {
-		node["items"] = map[string]any{"anyOf": prefix}
+		// Unrestricted tail (items omitted, items: true, or malformed items dropped).
+		node["items"] = map[string]any{"anyOf": append(prefix, map[string]any{})}
 	}
 	n.record(itemsPath, SchemaChangeTuple, map[string]any{"prefixItems": prefix})
 }
 
 // normalizeAdditionalProperties keeps boolean values, normalizes the schema
 // object form, and drops malformed values.
-func (n *schemaNormalizer) normalizeAdditionalProperties(node map[string]any, path string) {
+func (n *schemaNormalizer) normalizeAdditionalProperties(node map[string]any, path, ptr string) {
 	switch v := node["additionalProperties"].(type) {
 	case map[string]any:
-		node["additionalProperties"] = n.node(v, joinPath(path, "additionalProperties"))
+		node["additionalProperties"] = n.node(v, joinPath(path, "additionalProperties"), joinPointer(ptr, "additionalProperties"))
 	case bool:
 	default:
 		if raw, exists := node["additionalProperties"]; exists {
@@ -405,7 +439,7 @@ func (n *schemaNormalizer) normalizeAdditionalProperties(node map[string]any, pa
 // branch means any value and becomes the empty schema so the alternative it
 // offers survives; false and other non-object entries are dropped, and the
 // rewrite is reported for the shape it actually had.
-func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, key string) {
+func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, ptr, key string) {
 	raw, ok := node[key].([]any)
 	if !ok {
 		if original, exists := node[key]; exists {
@@ -414,33 +448,42 @@ func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, key st
 		}
 		return
 	}
+	listPath := joinPath(path, key)
+	listPtr := joinPointer(ptr, key)
 	branches := make([]any, 0, len(raw))
-	dropped := false
-	droppedBooleans := false
+	shifts := map[string]string{}
+	sawBoolean := false
+	sawMalformed := false
 	for i, entry := range raw {
+		oldElemPtr := joinPointer(listPtr, strconv.Itoa(i))
 		switch v := entry.(type) {
 		case map[string]any:
-			branches = append(branches, n.node(v, branchPath(joinPath(path, key), i)))
+			newIdx := len(branches)
+			branches = append(branches, n.node(v, branchPath(listPath, i), oldElemPtr))
+			if newIdx != i {
+				shifts[oldElemPtr] = joinPointer(listPtr, strconv.Itoa(newIdx))
+			}
 		case bool:
+			sawBoolean = true
 			if v {
+				newIdx := len(branches)
 				branches = append(branches, map[string]any{})
-			} else {
-				dropped = true
+				if newIdx != i {
+					shifts[oldElemPtr] = joinPointer(listPtr, strconv.Itoa(newIdx))
+				}
 			}
-			droppedBooleans = true
 		default:
-			if entry != nil {
-				dropped = true
-			}
+			sawMalformed = true
 		}
 	}
-	if dropped {
-		if droppedBooleans {
-			n.record(joinPath(path, key), SchemaChangeBoolean, oneKeyword(key, raw))
-		}
-		if !onlyDroppedBooleans(raw) {
-			n.record(joinPath(path, key), SchemaChangeMalformed, oneKeyword(key, raw))
-		}
+	if len(shifts) > 0 {
+		n.pointerShifts = append(n.pointerShifts, shifts)
+	}
+	if sawBoolean {
+		n.record(listPath, SchemaChangeBoolean, oneKeyword(key, raw))
+	}
+	if sawMalformed {
+		n.record(listPath, SchemaChangeMalformed, oneKeyword(key, raw))
 	}
 	if len(branches) == 0 {
 		delete(node, key)
@@ -449,24 +492,9 @@ func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, key st
 	node[key] = branches
 }
 
-// onlyDroppedBooleans reports whether every non-object entry of list is a
-// boolean, so a dropped entry can be classified as a boolean-schema rewrite
-// rather than malformed.
-func onlyDroppedBooleans(list []any) bool {
-	for _, entry := range list {
-		if _, ok := entry.(map[string]any); ok {
-			continue
-		}
-		if _, ok := entry.(bool); !ok {
-			return false
-		}
-	}
-	return true
-}
-
 // takeObjectList removes key from node and returns its object entries,
 // normalized. A present but non-list value is malformed.
-func (n *schemaNormalizer) takeObjectList(node map[string]any, path, key string) []any {
+func (n *schemaNormalizer) takeObjectList(node map[string]any, path, ptr, key string) []any {
 	raw, exists := node[key]
 	delete(node, key)
 	list, ok := raw.([]any)
@@ -476,15 +504,15 @@ func (n *schemaNormalizer) takeObjectList(node map[string]any, path, key string)
 		}
 		return nil
 	}
-	return n.normalizedObjects(list, joinPath(path, key))
+	return n.normalizedObjects(list, joinPath(path, key), joinPointer(ptr, key))
 }
 
 // normalizedObjects returns the schema-object entries of list, normalized.
-func (n *schemaNormalizer) normalizedObjects(list []any, path string) []any {
+func (n *schemaNormalizer) normalizedObjects(list []any, path, ptr string) []any {
 	out := make([]any, 0, len(list))
 	for i, raw := range list {
 		if m, ok := raw.(map[string]any); ok {
-			out = append(out, n.node(m, branchPath(path, i)))
+			out = append(out, n.node(m, branchPath(path, i), joinPointer(ptr, strconv.Itoa(i))))
 		}
 	}
 	return out
@@ -536,61 +564,163 @@ func (n *schemaNormalizer) mergeSchemaInto(dst map[string]any, path string, memb
 			}
 			dst[key] = value
 		case lowerBoundKeyword[key]:
-			dst[key] = pickStricterNumber(dst[key], value, math.Max)
+			n.discardInvalidParentKeyword(dst, path, key)
+			dst[key] = pickStricterNumber(dst[key], value, true)
 		case upperBoundKeyword[key]:
-			dst[key] = pickStricterNumber(dst[key], value, math.Min)
+			n.discardInvalidParentKeyword(dst, path, key)
+			dst[key] = pickStricterNumber(dst[key], value, false)
 		case annotationKeyword[key]:
+			n.discardInvalidParentKeyword(dst, path, key)
 			// Two annotations never conflict: the node's own text wins, and
 			// a member's fills in when the node has none.
 			if _, exists := dst[key]; !exists {
 				dst[key] = value
 			}
 		default:
+			n.discardInvalidParentKeyword(dst, path, key)
 			existing, exists := dst[key]
 			if !exists {
 				dst[key] = value
 				continue
 			}
-			if !reflect.DeepEqual(existing, value) {
+			if !jsonValuesEqual(existing, value) {
 				n.record(path, SchemaChangeAllOfConflict, oneKeyword(key, existing))
 			}
 		}
 	}
 }
 
-// pickStricterNumber applies pick to two allOf-bound numbers, or keeps the
-// existing one when the incoming value is not a number.
-// pickStricterNumber keeps the operand whose float64 value pick selects,
-// preserving the winning operand's original representation so an exact
-// json.Number token above 2^53 survives the merge instead of rounding.
-func pickStricterNumber(existing, incoming any, pick func(float64, float64) float64) any {
-	x, okX := jsonNumber(existing)
+func (n *schemaNormalizer) discardInvalidParentKeyword(dst map[string]any, path, key string) {
+	existing, exists := dst[key]
+	if !exists || isValidParentKeyword(key, existing) {
+		return
+	}
+	delete(dst, key)
+	n.record(joinPath(path, key), SchemaChangeMalformed, oneKeyword(key, existing))
+}
+
+func isValidParentKeyword(key string, value any) bool {
+	if key == "type" {
+		if isStringValue(value) {
+			return true
+		}
+		list, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range list {
+			if isStringValue(item) {
+				return true
+			}
+		}
+		return false
+	}
+	if valid, ok := keywordValueShape[key]; ok {
+		return valid(value)
+	}
+	if key == "minItems" || key == "maxItems" || key == "minProperties" || key == "maxProperties" {
+		return isCountValue(value)
+	}
+	return true
+}
+
+// pickStricterNumber keeps the exact operand selected by keepHigher (true for
+// lower bounds, false for upper bounds), comparing via exact rationals so
+// json.Number tokens above 2^53 are never rounded through float64.
+func pickStricterNumber(existing, incoming any, keepHigher bool) any {
+	rx, okX := parseJSONRat(existing)
 	if !okX {
 		return incoming
 	}
-	y, okY := jsonNumber(incoming)
+	ry, okY := parseJSONRat(incoming)
 	if !okY {
 		return existing
 	}
-	if pick(x, y) == x {
+	cmp := rx.Cmp(ry)
+	if keepHigher {
+		if cmp >= 0 {
+			return existing
+		}
+		return incoming
+	}
+	if cmp <= 0 {
 		return existing
 	}
 	return incoming
 }
 
-// jsonNumber reads a decoded JSON number for ordering. A whole-number
-// json.Number is parsed exactly when it fits a float64; otherwise it compares
-// by its big.Rat magnitude so bounds above 2^53 keep the stricter value.
-func jsonNumber(value any) (float64, bool) {
+// parseJSONRat converts a decoded JSON number (float64 or json.Number) into an
+// exact *big.Rat when its exponent is within bounded range.
+func parseJSONRat(value any) (*big.Rat, bool) {
 	switch v := value.(type) {
 	case float64:
-		return v, true
-	case json.Number:
-		if f, err := v.Float64(); err == nil {
-			return f, true
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, false
 		}
+		return new(big.Rat).SetFloat64(v), true
+	case json.Number:
+		s := v.String()
+		if !hasBoundedExponent(s, 308) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
 	}
-	return 0, false
+	return nil, false
+}
+
+func hasBoundedExponent(token string, maxExp int) bool {
+	idx := strings.IndexAny(token, "eE")
+	if idx < 0 {
+		return true
+	}
+	exp, err := strconv.Atoi(token[idx+1:])
+	if err != nil {
+		return false
+	}
+	return exp >= -maxExp && exp <= maxExp
+}
+
+// jsonValuesEqual compares two decoded JSON values with mathematical equality
+// for numbers (so 1 and 1.0 match while 9007199254740992 and 9007199254740993
+// stay distinct).
+func jsonValuesEqual(a, b any) bool {
+	if ra, okA := parseJSONRat(a); okA {
+		if rb, okB := parseJSONRat(b); okB {
+			return ra.Cmp(rb) == 0
+		}
+		return false
+	}
+	if _, okB := parseJSONRat(b); okB {
+		return false
+	}
+	switch va := a.(type) {
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !jsonValuesEqual(va[i], vb[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, v := range va {
+			other, exists := vb[k]
+			if !exists || !jsonValuesEqual(v, other) {
+				return false
+			}
+		}
+		return true
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 // mergeProperties unions the member's properties into dst's, by name. Two
@@ -608,7 +738,7 @@ func (n *schemaNormalizer) mergeProperties(dst map[string]any, path string, valu
 	}
 	for name, prop := range incoming {
 		current, exists := existing[name]
-		if !exists || reflect.DeepEqual(current, prop) {
+		if !exists || jsonValuesEqual(current, prop) {
 			existing[name] = prop
 			continue
 		}
@@ -667,7 +797,7 @@ func intersectEnums(existing, value any) any {
 	out := make([]any, 0, len(left))
 	for _, item := range left {
 		for _, other := range right {
-			if reflect.DeepEqual(item, other) {
+			if jsonValuesEqual(item, other) {
 				out = append(out, item)
 				break
 			}
@@ -676,17 +806,13 @@ func intersectEnums(existing, value any) any {
 	return out
 }
 
-// mergeOneOfIntoAnyOf folds oneOf branches into anyOf. The two keywords differ
-// only in that oneOf forbids matching more than one branch, which Schema cannot
-// express. With no sibling anyOf the oneOf branches become anyOf branches
-// unchanged. With both keywords present, a value must satisfy one anyOf branch
-// AND one oneOf branch, so simply appending both lists would admit values
-// neither keyword allowed: each oneOf branch is intersected with the anyOf
-// branch it can pair with (same declared type, or either side untyped), and
-// pairs whose types are incompatible are dropped because no value could match
-// both. Branch-level keyword merging keeps the narrower constraint of each
-// pair where both carry one.
-func (n *schemaNormalizer) mergeOneOfIntoAnyOf(node map[string]any, path string) {
+// mergeOneOfIntoAnyOf folds oneOf branches into anyOf. With no sibling anyOf
+// the oneOf branches become anyOf branches unchanged. With both keywords
+// present, a value must satisfy one anyOf branch AND one oneOf branch, so all
+// compatible branch pairs are intersected; incompatible pairs denote an empty
+// intersection and are omitted, falling back to the widening union only when
+// the complete intersection cannot be represented in Schema.
+func (n *schemaNormalizer) mergeOneOfIntoAnyOf(node map[string]any, path, ptr string) {
 	oneOf, ok := node["oneOf"].([]any)
 	if !ok {
 		return
@@ -696,76 +822,156 @@ func (n *schemaNormalizer) mergeOneOfIntoAnyOf(node map[string]any, path string)
 	existing, hasAnyOf := node["anyOf"].([]any)
 	if !hasAnyOf || len(existing) == 0 {
 		node["anyOf"] = oneOf
+		n.pointerShifts = append(n.pointerShifts, map[string]string{
+			joinPointer(ptr, "oneOf"): joinPointer(ptr, "anyOf"),
+		})
 		n.record(path, SchemaChangeOneOf, original)
 		return
 	}
-	merged := make([]any, 0, len(oneOf))
-	allPaired := true
-	for _, oneRaw := range oneOf {
-		one, ok := oneRaw.(map[string]any)
-		if !ok {
-			allPaired = false
-			continue
-		}
-		paired := false
-		for _, anyRaw := range existing {
-			anyBranch, ok := anyRaw.(map[string]any)
-			if !ok {
-				continue
-			}
-			oneType, _ := one["type"].(string)
-			anyType, _ := anyBranch["type"].(string)
-			if oneType != "" && anyType != "" && oneType != anyType {
-				// No value can satisfy branches of different declared types.
-				continue
-			}
-			pair := shallowCopy(one)
-			for key, value := range anyBranch {
-				if key == "type" {
-					continue
-				}
-				if cur, exists := pair[key]; exists {
-					pair[key] = intersectKeywordValues(key, cur, value)
-				} else {
-					pair[key] = value
-				}
-			}
-			merged = append(merged, pair)
-			paired = true
-			break
-		}
-		if !paired {
-			allPaired = false
-		}
-	}
-	if !allPaired {
-		// Some oneOf branch cannot be paired, so the exact intersection is
-		// not representable: Schema cannot express an empty alternative set,
-		// and keeping only the paired subset would silently invent a new,
-		// narrower contract. Fall back to the widening union of both lists.
-		node["anyOf"] = append(existing, oneOf...)
+	if merged, ok := intersectBranchLists(oneOf, existing); ok {
+		node["anyOf"] = merged
 		n.record(path, SchemaChangeOneOf, original)
 		return
 	}
-	node["anyOf"] = merged
+	shifts := make(map[string]string, len(oneOf))
+	oneOfPtr := joinPointer(ptr, "oneOf")
+	anyOfPtr := joinPointer(ptr, "anyOf")
+	for i := range oneOf {
+		shifts[joinPointer(oneOfPtr, strconv.Itoa(i))] = joinPointer(anyOfPtr, strconv.Itoa(len(existing)+i))
+	}
+	if len(shifts) > 0 {
+		n.pointerShifts = append(n.pointerShifts, shifts)
+	}
+	node["anyOf"] = append(existing, oneOf...)
 	n.record(path, SchemaChangeOneOf, original)
 }
 
-// intersectKeywordValues keeps the narrower of two keyword values on a paired
-// oneOf/anyOf branch: numeric bounds keep the stricter side (both must hold),
-// and any other shared keyword keeps the oneOf branch's own value, which was
-// already normalized and whose enum/const rewrites ran first.
-func intersectKeywordValues(key string, existing, incoming any) any {
-	if lowerBoundKeyword[key] {
-		return pickStricterNumber(existing, incoming, math.Max)
+// intersectBranchLists computes the disjunctive normal form of (left AND right)
+// across two branch lists. Incompatible pairs are omitted because their
+// intersection is empty; ok is false when a non-object branch is present, a
+// pair's intersection cannot be expressed as a single Schema, or every pair is
+// empty (since Schema cannot express an empty alternative set).
+func intersectBranchLists(left, right []any) ([]any, bool) {
+	merged := make([]any, 0, len(left))
+	for _, lRaw := range left {
+		lMap, ok := lRaw.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		for _, rRaw := range right {
+			rMap, ok := rRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			pair, empty, representable := intersectBranchPair(lMap, rMap)
+			if !representable {
+				return nil, false
+			}
+			if !empty {
+				merged = append(merged, pair)
+			}
+		}
 	}
-	if upperBoundKeyword[key] {
-		return pickStricterNumber(existing, incoming, math.Min)
+	if len(merged) == 0 {
+		return nil, false
 	}
-	if existing == nil || reflect.DeepEqual(existing, incoming) {
-		return incoming
+	return merged, true
+}
+
+func intersectTypes(a, b string) (string, bool) {
+	switch {
+	case a == "":
+		return b, true
+	case b == "":
+		return a, true
+	case a == b:
+		return a, true
+	case (a == "integer" && b == "number") || (a == "number" && b == "integer"):
+		return "integer", true
+	default:
+		return "", false
 	}
-	return existing
+}
+
+func intersectBranchPair(left, right map[string]any) (pair map[string]any, empty bool, representable bool) {
+	leftType, _ := left["type"].(string)
+	rightType, _ := right["type"].(string)
+	mergedType, ok := intersectTypes(leftType, rightType)
+	if !ok {
+		return nil, true, true
+	}
+	pair = shallowCopy(left)
+	if mergedType != "" {
+		pair["type"] = mergedType
+	}
+	for key, val := range right {
+		if key == "type" {
+			continue
+		}
+		cur, exists := pair[key]
+		if !exists {
+			pair[key] = val
+			continue
+		}
+		mergedVal, pairEmpty, rep := intersectSharedBranchKeyword(key, cur, val)
+		if !rep {
+			return nil, false, false
+		}
+		if pairEmpty {
+			return nil, true, true
+		}
+		pair[key] = mergedVal
+	}
+	if enumRaw, hasEnum := pair["enum"]; hasEnum {
+		enumList, ok := enumRaw.([]any)
+		if ok {
+			if mergedType != "" {
+				enumList = filterEnumByType(enumList, mergedType)
+			}
+			if len(enumList) == 0 {
+				return nil, true, true
+			}
+			pair["enum"] = enumList
+		}
+	}
+	return pair, false, true
+}
+
+func intersectSharedBranchKeyword(key string, cur, val any) (merged any, empty bool, representable bool) {
+	switch {
+	case key == "enum":
+		inter, ok := cur.([]any)
+		_, okVal := val.([]any)
+		if !ok || !okVal {
+			return nil, false, false
+		}
+		res := intersectEnums(inter, val).([]any)
+		return res, len(res) == 0, true
+	case key == "required":
+		return unionRequired(cur, val), false, true
+	case lowerBoundKeyword[key]:
+		return pickStricterNumber(cur, val, true), false, true
+	case upperBoundKeyword[key]:
+		return pickStricterNumber(cur, val, false), false, true
+	case annotationKeyword[key]:
+		return cur, false, true
+	default:
+		if cur == nil || jsonValuesEqual(cur, val) {
+			return val, false, true
+		}
+		return nil, false, false
+	}
+}
+
+func filterEnumByType(enumList []any, schemaType string) []any {
+	out := make([]any, 0, len(enumList))
+	for _, item := range enumList {
+		t := jsonTypeOf(item)
+		if t == schemaType || (schemaType == "number" && t == "integer") {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // rewriteConst rewrites const as a one-value enum: the two are the same
@@ -813,11 +1019,11 @@ func jsonTypeOf(value any) string {
 		return "number"
 	case json.Number:
 		// An exact token: whole numbers are integers, the rest numbers.
-		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
-			return "integer"
-		}
-		if f, err := v.Float64(); err == nil && f == math.Trunc(f) {
-			return "integer"
+		if r, ok := parseJSONRat(v); ok {
+			if r.IsInt() {
+				return "integer"
+			}
+			return "number"
 		}
 		return "number"
 	case []any:
@@ -922,17 +1128,12 @@ var childSchemaKeywords = map[string]bool{
 // path inside its value, in which case the original is kept (and copied into
 // the branch) so the pointer stays resolvable. With a single type the node's
 // keywords stay in place. Members that are not type-name strings are ignored.
-func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path string) {
+func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path, ptr string) {
 	raw, ok := node["type"].([]any)
 	if !ok {
 		return
 	}
-	var names []string
-	for _, item := range raw {
-		if name, ok := item.(string); ok {
-			names = append(names, name)
-		}
-	}
+	names := extractTypeNames(raw)
 	if len(names) == 0 {
 		delete(node, "type")
 		n.record(path, SchemaChangeMalformed, oneKeyword("type", raw))
@@ -940,6 +1141,23 @@ func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path string) {
 	}
 	original := shallowCopy(node)
 	delete(node, "type")
+	branches, claimed := buildTypeListBranches(node, names)
+	n.pruneTypeListKeywords(node, ptr, claimed, len(names) > 1)
+	assignTypeListBranches(node, names, branches)
+	n.record(path, SchemaChangeTypeList, original)
+}
+
+func extractTypeNames(raw []any) []string {
+	var names []string
+	for _, item := range raw {
+		if name, ok := item.(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func buildTypeListBranches(node map[string]any, names []string) ([]any, map[string]bool) {
 	branches := make([]any, 0, len(names))
 	claimed := map[string]bool{}
 	for _, name := range names {
@@ -954,27 +1172,43 @@ func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path string) {
 		}
 		branches = append(branches, branch)
 	}
+	return branches, claimed
+}
+
+func (n *schemaNormalizer) pruneTypeListKeywords(node map[string]any, ptr string, claimed map[string]bool, multiType bool) {
 	for key := range claimed {
-		if childSchemaKeywords[key] && n.referencedPaths[joinPath(path, key)] {
-			// A local $ref targets a path inside this keyword's value; keep
-			// the original so the pointer stays resolvable.
+		if childSchemaKeywords[key] && n.referencedPointers[joinPointer(ptr, key)] {
 			continue
 		}
 		delete(node, key)
 	}
-	if len(names) > 1 {
-		// A keyword owned by a type the list does not contain can never apply;
-		// leaving it beside the branches would let it survive as orphan data.
-		// Copied child-schema keywords stay: they keep their $ref targets.
-		for key := range typeSpecificKeyword {
-			if !claimed[key] {
-				delete(node, key)
-			}
-		}
+	if !multiType {
+		return
 	}
-	existing, _ := node["anyOf"].([]any)
-	node["anyOf"] = append(existing, branches...)
-	n.record(path, SchemaChangeTypeList, original)
+	for key := range typeSpecificKeyword {
+		if claimed[key] {
+			continue
+		}
+		if childSchemaKeywords[key] && n.referencedPointers[joinPointer(ptr, key)] {
+			continue
+		}
+		delete(node, key)
+	}
+}
+
+func assignTypeListBranches(node map[string]any, names []string, branches []any) {
+	existing, hasAnyOf := node["anyOf"].([]any)
+	if !hasAnyOf || len(existing) == 0 {
+		node["anyOf"] = branches
+		return
+	}
+	if merged, ok := intersectBranchLists(branches, existing); ok {
+		node["anyOf"] = merged
+	} else if len(names) == 1 {
+		node["type"] = names[0]
+	} else {
+		node["anyOf"] = append(existing, branches...)
+	}
 }
 
 // keywordValueShape lists, for each keyword Schema holds as a typed field,
@@ -1010,14 +1244,8 @@ func isNumberValue(v any) bool {
 // isCountValue reports whether v is a whole, non-negative JSON number, which
 // Schema stores as an unsigned integer.
 func isCountValue(v any) bool {
-	switch n := v.(type) {
-	case float64:
-		return n >= 0 && n == math.Trunc(n)
-	case json.Number:
-		f, err := n.Float64()
-		return err == nil && f >= 0 && f == math.Trunc(f)
-	}
-	return false
+	r, ok := parseJSONRat(v)
+	return ok && r.Sign() >= 0 && r.IsInt()
 }
 
 // sanitizeKeywords drops keywords whose value shape would fail Schema

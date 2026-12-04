@@ -229,6 +229,17 @@ func TestConvertMCPSchema_ConstantWholeNumberTypesAsInteger(t *testing.T) {
 	requireConvertedJSON(t,
 		`{"const": 5.5}`,
 		`{"type": "number", "enum": [5.5]}`)
+
+	// Integers above 2^53 keep their exact JSON token through MCP schema conversion.
+	s := convertMCPSchemaToSchema(json.RawMessage(`{"const": 9007199254740993, "default": 9007199254740995}`))
+	require.Equal(t, "integer", s.Type)
+	require.Equal(t, []any{json.Number("9007199254740993")}, s.Enum)
+	require.Equal(t, json.Number("9007199254740995"), s.Default)
+	wire, err := json.Marshal(s)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"integer","default":9007199254740995,"enum":[9007199254740993]}`, string(wire))
+	require.Contains(t, string(wire), "9007199254740993")
+	require.Contains(t, string(wire), "9007199254740995")
 }
 
 func TestNormalizeSchemaReportsChanges(t *testing.T) {

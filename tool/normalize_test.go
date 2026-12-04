@@ -10,6 +10,7 @@
 package tool
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 
@@ -17,15 +18,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func decodeWithNumbers(t *testing.T, raw string) any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader([]byte(raw)))
+	dec.UseNumber()
+	var out any
+	require.NoError(t, dec.Decode(&out))
+	return out
+}
+
 func requireNormalizedJSON(t *testing.T, input, want string, wantChanges []SchemaChange) {
 	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader([]byte(input)))
+	dec.UseNumber()
 	var schema map[string]any
-	require.NoError(t, json.Unmarshal([]byte(input), &schema))
+	require.NoError(t, dec.Decode(&schema))
 
 	normalized, changes := NormalizeSchema(schema)
 	encoded, err := json.Marshal(normalized)
 	require.NoError(t, err)
-	assert.JSONEq(t, want, string(encoded))
+	assert.True(t, jsonValuesEqual(decodeWithNumbers(t, want), decodeWithNumbers(t, string(encoded))),
+		"normalized JSON mismatch:\nwant: %s\ngot:  %s", want, string(encoded))
 	if wantChanges == nil {
 		assert.Empty(t, changes)
 		return
@@ -270,15 +283,48 @@ func TestNormalizeSchema_RequiredKeepsValidEntriesAndReportsOncePerPath(t *testi
 }
 
 func TestNormalizeSchema_PreservesExactLargeIntegerConst(t *testing.T) {
-	// Numbers keep their exact JSON token: an integer above 2^53 must not
-	// round through float64, or the normalized const would reject the value
-	// the source accepts.
+	// Direct json.Number input keeps the exact token without float64 rounding.
+	directOut, directChanges := NormalizeSchema(map[string]any{
+		"const": json.Number("9007199254740993"),
+	})
+	assert.Equal(t, "integer", directOut["type"])
+	assert.Equal(t, []any{json.Number("9007199254740993")}, directOut["enum"])
+	require.Len(t, directChanges, 1)
+	assert.Equal(t, SchemaChangeConst, directChanges[0].Kind)
+
+	// High-precision fractional token must infer "number", not round to integer.
+	fracOut, _ := NormalizeSchema(map[string]any{
+		"const": json.Number("1.0000000000000001"),
+	})
+	assert.Equal(t, "number", fracOut["type"])
+	assert.Equal(t, []any{json.Number("1.0000000000000001")}, fracOut["enum"])
+
+	// Exact bound comparisons above 2^53 pick the stricter operand.
+	boundsOut, _ := NormalizeSchema(map[string]any{
+		"minimum": json.Number("9007199254740992"),
+		"maximum": json.Number("9007199254740993"),
+		"allOf": []any{
+			map[string]any{
+				"minimum": json.Number("9007199254740993"),
+				"maximum": json.Number("9007199254740992"),
+			},
+		},
+	})
+	assert.Equal(t, json.Number("9007199254740993"), boundsOut["minimum"])
+	assert.Equal(t, json.Number("9007199254740992"), boundsOut["maximum"])
+
+	// Mathematical numeric equality matches 1 against 1.0 in const/enum intersection.
+	numEnumOut, _ := NormalizeSchema(map[string]any{
+		"const": json.Number("1"),
+		"enum":  []any{json.Number("1.0"), json.Number("2.0")},
+	})
+	assert.Equal(t, []any{json.Number("1.0")}, numEnumOut["enum"])
+	assert.Equal(t, "integer", numEnumOut["type"])
+
 	requireNormalizedJSON(t,
 		`{"const": 9007199254740993}`,
 		`{"enum": [9007199254740993], "type": "integer"}`,
 		[]SchemaChange{{Path: "", Kind: SchemaChangeConst, Keys: []string{"const"}}})
-	normalized, _ := NormalizeSchema(map[string]any{"minimum": 9007199254740993})
-	assert.Equal(t, "9007199254740993", normalized["minimum"].(json.Number).String())
 }
 
 func TestNormalizeSchema_ConstIntersectsSiblingEnum(t *testing.T) {
@@ -323,11 +369,19 @@ func TestNormalizeSchema_MalformedBranchReportedAsMalformed(t *testing.T) {
 }
 
 func TestNormalizeSchema_TuplePrefixKeepsUnrestrictedTail(t *testing.T) {
-	// items: true means the trailing positions accept any value; the prefix
-	// constraints must not apply to them.
+	// items: true, items omitted, and items: {} all allow any trailing value,
+	// and must not overwrite or neutralize an existing anyOf on the array node.
 	requireNormalizedJSON(t,
-		`{"type": "array", "prefixItems": [{"type": "string"}], "items": true}`,
-		`{"type": "array", "anyOf": [{"items": {"anyOf": [{"type": "string"}]}}, {}]}`,
+		`{"type": "array", "prefixItems": [{"type": "string"}], "items": true, "anyOf": [{"minItems": 1}]}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {}]}, "anyOf": [{"minItems": 1}]}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
+	requireNormalizedJSON(t,
+		`{"type": "array", "prefixItems": [{"type": "string"}]}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {}]}}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
+	requireNormalizedJSON(t,
+		`{"type": "array", "prefixItems": [{"type": "string"}], "items": {}}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {}]}}`,
 		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
 }
 
@@ -354,4 +408,76 @@ func TestNormalizeSchema_SiblingOneOfAnyOfFallsBackToUnionWhenUnpairable(t *test
 		`{"anyOf": [{"type": "string"}], "oneOf": [{"type": "integer"}]}`,
 		`{"anyOf": [{"type": "string"}, {"type": "integer"}]}`,
 		[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
+}
+
+func TestNormalizeSchema_ReviewFollowUps(t *testing.T) {
+	t.Run("partial oneOf/anyOf overlap keeps only compatible pairs and all matching anyOf branches", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"anyOf": [{"type": "string"}, {"type": "boolean"}], "oneOf": [{"type": "string"}, {"type": "integer"}]}`,
+			`{"anyOf": [{"type": "string"}]}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
+
+		requireNormalizedJSON(t,
+			`{"anyOf": [{"type": "string", "enum": ["a"]}, {"type": "string", "enum": ["b"]}], "oneOf": [{"type": "string"}]}`,
+			`{"anyOf": [{"type": "string", "enum": ["a"]}, {"type": "string", "enum": ["b"]}]}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
+
+		requireNormalizedJSON(t,
+			`{"anyOf": [{"type": "number", "minimum": 0}], "oneOf": [{"type": "integer", "maximum": 10}]}`,
+			`{"anyOf": [{"type": "integer", "minimum": 0, "maximum": 10}]}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
+	})
+
+	t.Run("type list intersects conjunctively with existing anyOf", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"type": ["string", "null"], "anyOf": [{"enum": ["x"]}]}`,
+			`{"anyOf": [{"type": "string", "enum": ["x"]}]}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeTypeList, Keys: []string{"anyOf", "type"}}})
+	})
+
+	t.Run("local refs survive numeric property names, unclaimed keywords, and filtered branch shifts", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"properties": {
+				"0": {"type": ["object", "null"], "properties": {"name": {"type": "string"}}},
+				"alias": {"$ref": "#/properties/0/properties/name"}
+			}}`,
+			`{"properties": {
+				"0": {"anyOf": [{"type": "object", "properties": {"name": {"type": "string"}}}, {"type": "null"}], "properties": {"name": {"type": "string"}}},
+				"alias": {"$ref": "#/properties/0/properties/name"}
+			}}`,
+			[]SchemaChange{{Path: "properties.0", Kind: SchemaChangeTypeList, Keys: []string{"properties", "type"}}})
+
+		requireNormalizedJSON(t,
+			`{"properties": {
+				"options": {"type": ["string", "null"], "properties": {"name": {"type": "string"}}},
+				"alias": {"$ref": "#/properties/options/properties/name"}
+			}}`,
+			`{"properties": {
+				"options": {"anyOf": [{"type": "string"}, {"type": "null"}], "properties": {"name": {"type": "string"}}},
+				"alias": {"$ref": "#/properties/options/properties/name"}
+			}}`,
+			[]SchemaChange{{Path: "properties.options", Kind: SchemaChangeTypeList, Keys: []string{"properties", "type"}}})
+
+		requireNormalizedJSON(t,
+			`{"$defs": {"V": {"anyOf": [false, {"type": "string"}]}}, "properties": {"v": {"$ref": "#/$defs/V/anyOf/1"}}}`,
+			`{"$defs": {"V": {"anyOf": [{"type": "string"}]}}, "properties": {"v": {"$ref": "#/$defs/V/anyOf/0"}}}`,
+			[]SchemaChange{{Path: "$defs.V.anyOf", Kind: SchemaChangeBoolean, Keys: []string{"anyOf"}}})
+	})
+
+	t.Run("true-only boolean branch emits audit record", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"anyOf": [true]}`,
+			`{"anyOf": [{}]}`,
+			[]SchemaChange{{Path: "anyOf", Kind: SchemaChangeBoolean, Keys: []string{"anyOf"}}})
+	})
+
+	t.Run("malformed parent keyword is discarded before resolving allOf merge", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"type": "string", "pattern": 7, "allOf": [{"pattern": "^x$"}]}`,
+			`{"type": "string", "pattern": "^x$"}`,
+			[]SchemaChange{
+				{Path: "", Kind: SchemaChangeAllOfMerge, Keys: []string{"allOf", "pattern", "type"}},
+				{Path: "pattern", Kind: SchemaChangeMalformed, Keys: []string{"pattern"}},
+			})
+	})
 }
