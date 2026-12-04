@@ -296,6 +296,10 @@ for other permission outcomes remain request errors. If the turn is cancelled
 while response metadata is being resolved, the final outcome is cancelled
 regardless of the policy decision.
 
+Provider errors must not contain credentials or other sensitive diagnostics;
+errors for non-cancelled permission response metadata are returned to the ACP
+peer.
+
 `WithMetaObserver` or `WithMetaObserverFunc` observes `_meta` returned by the
 agent. Observation is best effort, must not block protocol handling, and cannot
 change the response. For metadata associated with an active prompt turn, the

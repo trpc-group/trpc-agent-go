@@ -253,6 +253,9 @@ Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应
 仍会作为请求错误返回。若在解析响应 metadata 期间 turn 被取消，最终 outcome 会改为
 cancelled，不受此前权限决策影响。
 
+Provider 错误不得包含凭证或其他敏感诊断信息；非 cancelled 权限响应 metadata 的错误
+会返回给 ACP 对端。
+
 `WithMetaObserver` 或 `WithMetaObserverFunc` 观察 Agent 返回的 `_meta`。观察是 best
 effort，不得阻塞协议处理，也不能修改响应。与当前 Prompt turn 关联的 metadata 会使用
 继承 invocation context 的 observer context，并在 invocation 或对应入站 ACP 消息

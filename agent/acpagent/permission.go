@@ -64,8 +64,7 @@ func (c *protocolClient) checkPermission(
 			c.metaProvider,
 			call.request(MetaOperationPermission, MetaTargetResponse),
 		)
-		if callbackCtx.Err() != nil ||
-			(turn != nil && turn.ctx != nil && turn.ctx.Err() != nil) {
+		if permissionContextCanceled(ctx, callbackCtx, turn) {
 			debugContext(
 				ctx,
 				"acpagent: permission response replaced by cancellation",
@@ -121,6 +120,7 @@ func (c *protocolClient) checkPermission(
 		)
 		return finish(rejectedPermissionResponse(request.Options))
 	}
+	request.ToolCall = turn.resolvePermissionToolCall(request.ToolCall)
 	permissionRequest, err := permissionRequestFromACP(request.ToolCall)
 	if err != nil {
 		warnContext(
@@ -141,20 +141,20 @@ func (c *protocolClient) checkPermission(
 		"tool_kind", permissionToolKind(request.ToolCall.Kind),
 	}
 	debugContext(ctx, "acpagent: checking tool permission", permissionFields...)
-	if callbackCtx.Err() != nil {
+	if permissionContextCanceled(ctx, callbackCtx, turn) {
 		debugContext(
 			ctx,
 			"acpagent: permission check canceled",
-			append(permissionFields, "error", callbackCtx.Err())...,
+			append(permissionFields, "error", permissionContextError(ctx, callbackCtx, turn))...,
 		)
 		return finish(cancelledPermissionResponse())
 	}
 	decision, err := policy.CheckToolPermission(callbackCtx, permissionRequest)
-	if callbackCtx.Err() != nil {
+	if permissionContextCanceled(ctx, callbackCtx, turn) {
 		debugContext(
 			ctx,
 			"acpagent: permission check canceled",
-			append(permissionFields, "error", callbackCtx.Err())...,
+			append(permissionFields, "error", permissionContextError(ctx, callbackCtx, turn))...,
 		)
 		return finish(cancelledPermissionResponse())
 	}
@@ -209,6 +209,31 @@ func (c *protocolClient) checkPermission(
 		)
 		return finish(rejectedPermissionResponse(request.Options))
 	}
+}
+
+func permissionContextCanceled(
+	requestCtx context.Context,
+	callbackCtx context.Context,
+	turn *activeTurn,
+) bool {
+	return permissionContextError(requestCtx, callbackCtx, turn) != nil
+}
+
+func permissionContextError(
+	requestCtx context.Context,
+	callbackCtx context.Context,
+	turn *activeTurn,
+) error {
+	if err := requestCtx.Err(); err != nil {
+		return err
+	}
+	if err := callbackCtx.Err(); err != nil {
+		return err
+	}
+	if turn != nil && turn.ctx != nil {
+		return turn.ctx.Err()
+	}
+	return nil
 }
 
 func mergeCallbackContext(
