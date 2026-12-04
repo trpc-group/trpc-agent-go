@@ -2211,8 +2211,11 @@ func addToolCallIDToRestore(
 }
 
 // latestCompleteToolRoundBeforeCutoff returns a bounded resume tail for the
-// most recent completed tool round in the current invocation. Earlier covered
-// rounds remain represented only by the session summary.
+// most recent completed tool round in the current invocation when no
+// post-cutoff events from the current invocation are retained. When
+// post-cutoff events (such as a skip-recent tail) are already present, the
+// model already has live continuation context and earlier covered rounds
+// remain represented only by the session summary.
 func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 	events []event.Event,
 	inv *agent.Invocation,
@@ -2221,6 +2224,14 @@ func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 	cutoff eventHistoryCutoff,
 ) map[int]event.Event {
 	if cutoff.IsZero() || inv == nil {
+		return nil
+	}
+	if p.hasRetainedCurrentInvocationEventsAfterCutoff(
+		events,
+		inv,
+		filter,
+		cutoff,
+	) {
 		return nil
 	}
 	include := func(index int, evt event.Event) bool {
@@ -2248,6 +2259,45 @@ func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 			p.contextCompactionConfigForInvocation(inv, req),
 		),
 	)
+}
+
+func (p *ContentRequestProcessor) hasRetainedCurrentInvocationEventsAfterCutoff(
+	events []event.Event,
+	inv *agent.Invocation,
+	filter string,
+	cutoff eventHistoryCutoff,
+) bool {
+	if inv == nil || cutoff.IsZero() {
+		return false
+	}
+	for i, evt := range events {
+		if cutoff.excludesEvent(i, evt) {
+			continue
+		}
+		if messageorigin.IsSeedHistory(inv, evt.ID) ||
+			!isCurrentInvocationEvent(evt, inv) ||
+			isCurrentInvocationUserMessage(evt, inv) ||
+			eventHasOnlySystemChoices(evt) ||
+			p.omitsSyntheticErrorEvent(&events[i]) {
+			continue
+		}
+		if p.canMatchToolRound(evt, inv, filter) {
+			return true
+		}
+	}
+	return false
+}
+
+func eventHasOnlySystemChoices(evt event.Event) bool {
+	if evt.Response == nil || len(evt.Response.Choices) == 0 {
+		return false
+	}
+	for _, choice := range evt.Response.Choices {
+		if choice.Message.Role != model.RoleSystem {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *ContentRequestProcessor) isCoveredCurrentInvocationEvent(
@@ -3513,6 +3563,14 @@ func (p *ContentRequestProcessor) hasCompactedCurrentInvocationToolResultsAfterC
 
 	events := sessionEventsSnapshot(inv.Session)
 	eventCutoff := newEventHistoryCutoff(events, cutoff)
+	if p.hasRetainedCurrentInvocationEventsAfterCutoff(
+		events,
+		inv,
+		filter,
+		eventCutoff,
+	) {
+		return false
+	}
 
 	resumeTail := p.latestCompleteToolRoundBeforeCutoff(
 		events,

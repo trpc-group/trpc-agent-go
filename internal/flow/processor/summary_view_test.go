@@ -239,3 +239,143 @@ func TestContentRequestProcessorSummaryViewSupportsIsolatedHistory(t *testing.T)
 	require.Equal(t, request.Messages[0], view.Items[0].Message)
 	require.Equal(t, request.Messages[1], view.Items[1].Message)
 }
+
+func TestContentRequestProcessorSummaryViewOmitsPreCutoffResumeTailWhenPostCutoffRetained(t *testing.T) {
+	baseTime := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	userMsg := model.NewUserMessage("verify truncation")
+	toolCall1 := model.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []model.ToolCall{{
+			Type: "function",
+			ID:   "call_1",
+			Function: model.FunctionDefinitionParam{
+				Name:      "search",
+				Arguments: []byte(`{"q":"old"}`),
+			},
+		}},
+	}
+	toolResult1 := model.NewToolMessage("call_1", "search", "covered large payload")
+	toolCall2 := model.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []model.ToolCall{{
+			Type: "function",
+			ID:   "call_2",
+			Function: model.FunctionDefinitionParam{
+				Name:      "search",
+				Arguments: []byte(`{"q":"recent"}`),
+			},
+		}},
+	}
+	toolResult2 := model.NewToolMessage("call_2", "search", "recent payload")
+
+	sess := &session.Session{
+		ID: "session-resume-tail-view",
+		Summaries: map[string]*session.Summary{
+			"agent": {
+				Summary:   "covered round 1 summary",
+				UpdatedAt: baseTime.Add(2 * time.Second),
+				Boundary: session.NewSummaryBoundaryWithEventID(
+					"agent",
+					baseTime.Add(2*time.Second),
+					"evt-res-1",
+				),
+			},
+		},
+		Events: []event.Event{
+			{
+				ID:           "evt-user",
+				Author:       "user",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "agent",
+				Timestamp:    baseTime,
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Choices: []model.Choice{{Message: userMsg}},
+				},
+			},
+			{
+				ID:           "evt-call-1",
+				Author:       "agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "agent",
+				Timestamp:    baseTime.Add(time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Choices: []model.Choice{{Message: toolCall1}},
+				},
+			},
+			{
+				ID:           "evt-res-1",
+				Author:       "agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "agent",
+				Timestamp:    baseTime.Add(2 * time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Object:  model.ObjectTypeToolResponse,
+					Choices: []model.Choice{{Message: toolResult1}},
+				},
+			},
+			{
+				ID:           "evt-call-2",
+				Author:       "agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "agent",
+				Timestamp:    baseTime.Add(3 * time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Choices: []model.Choice{{Message: toolCall2}},
+				},
+			},
+			{
+				ID:           "evt-res-2",
+				Author:       "agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "agent",
+				Timestamp:    baseTime.Add(4 * time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Object:  model.ObjectTypeToolResponse,
+					Choices: []model.Choice{{Message: toolResult2}},
+				},
+			},
+		},
+	}
+
+	inv := agent.NewInvocation(
+		agent.WithInvocationSession(sess),
+		agent.WithInvocationID("inv1"),
+		agent.WithInvocationEventFilterKey("agent"),
+		agent.WithInvocationMessage(userMsg),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+	)
+	inv.AgentName = "agent"
+
+	req := &model.Request{
+		Messages: []model.Message{model.NewSystemMessage("sys")},
+	}
+	NewContentRequestProcessor(
+		WithAddSessionSummary(true),
+		WithSessionSummaryInjectionMode(SessionSummaryInjectionUser),
+	).ProcessRequest(context.Background(), inv, req, nil)
+
+	view, ok := summaryview.Snapshot(inv)
+	require.True(t, ok)
+	// Only the covered user anchor has a zero boundary; the covered round
+	// (evt-call-1/evt-res-1) is not re-injected ahead of the retained
+	// post-cutoff round (evt-call-2/evt-res-2).
+	require.Len(t, view.Items, 3)
+	require.True(t, view.Items[0].Boundary.IsZero())
+	require.Equal(t, "evt-call-2", view.Items[1].Boundary.EventID)
+	require.Equal(t, "evt-res-2", view.Items[2].Boundary.EventID)
+}
