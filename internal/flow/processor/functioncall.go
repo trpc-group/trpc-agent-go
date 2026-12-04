@@ -822,6 +822,14 @@ func persistFunctionResponseAfterDeadline(
 		)
 	}
 
+	persistSession := resolveDeadlinePersistSession(invocation, routeEvent)
+	functionResponseEvent = stripStaleDeadlineStateDelta(
+		persistCtx,
+		invocation,
+		persistSession,
+		functionResponseEvent,
+	)
+
 	attached, err := appender.Invoke(
 		persistCtx,
 		invocation,
@@ -836,13 +844,6 @@ func persistFunctionResponseAfterDeadline(
 	if invocation == nil || invocation.SessionService == nil {
 		return errors.New("session service unavailable after deadline")
 	}
-	persistSession, routed := sessionroute.RouteEvent(
-		invocation,
-		routeEvent,
-	)
-	if !routed || persistSession == nil {
-		persistSession = invocation.Session
-	}
 	if persistSession == nil {
 		return errors.New("session unavailable after deadline")
 	}
@@ -851,6 +852,140 @@ func persistFunctionResponseAfterDeadline(
 		persistSession,
 		functionResponseEvent,
 	)
+}
+
+func resolveDeadlinePersistSession(
+	invocation *agent.Invocation,
+	routeEvent *event.Event,
+) *session.Session {
+	if invocation == nil {
+		return nil
+	}
+	persistSession, routed := sessionroute.RouteEvent(
+		invocation,
+		routeEvent,
+	)
+	if routed && persistSession != nil {
+		return persistSession
+	}
+	return invocation.Session
+}
+
+// stripStaleDeadlineStateDelta removes StateDelta from a late deadline/fallback
+// event when a newer invocation has already written to the target session,
+// preventing stale tool state from overwriting newer turn state while keeping
+// the tool response event itself intact.
+func stripStaleDeadlineStateDelta(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	persistSession *session.Session,
+	evt *event.Event,
+) *event.Event {
+	if evt == nil || len(evt.StateDelta) == 0 {
+		return evt
+	}
+	latestSession := loadLatestSessionForDeadlineGuard(ctx, invocation, persistSession)
+	if !isDeadlineEventSupersededInSession(latestSession, invocation, evt) {
+		return evt
+	}
+	log.WarnfContext(
+		ctx,
+		"Stripping stale StateDelta from late post-deadline event (invocation=%s event_id=%s) because a newer turn already wrote to session",
+		evt.InvocationID,
+		evt.ID,
+	)
+	cloned := evt.Clone()
+	cloned.StateDelta = nil
+	return cloned
+}
+
+func loadLatestSessionForDeadlineGuard(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	persistSession *session.Session,
+) *session.Session {
+	if persistSession == nil {
+		return nil
+	}
+	if invocation != nil && invocation.SessionService != nil {
+		key := session.Key{
+			AppName:   persistSession.AppName,
+			UserID:    persistSession.UserID,
+			SessionID: persistSession.ID,
+		}
+		if key.CheckSessionKey() == nil {
+			latest, err := invocation.SessionService.GetSession(ctx, key)
+			if err == nil && latest != nil {
+				return latest
+			}
+		}
+	}
+	return persistSession
+}
+
+func isDeadlineEventSupersededInSession(
+	sess *session.Session,
+	invocation *agent.Invocation,
+	evt *event.Event,
+) bool {
+	if sess == nil || evt == nil {
+		return false
+	}
+	ownIDs := make(map[string]struct{}, 3)
+	if evt.InvocationID != "" {
+		ownIDs[evt.InvocationID] = struct{}{}
+	}
+	if evt.ParentInvocationID != "" {
+		ownIDs[evt.ParentInvocationID] = struct{}{}
+	}
+	if invocation != nil {
+		if invocation.InvocationID != "" {
+			ownIDs[invocation.InvocationID] = struct{}{}
+		}
+		root := invocation
+		for root.GetParentInvocation() != nil {
+			root = root.GetParentInvocation()
+		}
+		if root.InvocationID != "" {
+			ownIDs[root.InvocationID] = struct{}{}
+		}
+	}
+	if len(ownIDs) == 0 {
+		return false
+	}
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	ownStart := -1
+	for i := range sess.Events {
+		e := &sess.Events[i]
+		if _, ok := ownIDs[e.InvocationID]; ok {
+			ownStart = i
+			break
+		}
+		if _, ok := ownIDs[e.ParentInvocationID]; ok {
+			ownStart = i
+			break
+		}
+	}
+	if ownStart < 0 {
+		return false
+	}
+	for i := ownStart + 1; i < len(sess.Events); i++ {
+		e := &sess.Events[i]
+		if e.InvocationID == "" {
+			continue
+		}
+		if _, ok := ownIDs[e.InvocationID]; ok {
+			continue
+		}
+		if e.ParentInvocationID != "" {
+			if _, ok := ownIDs[e.ParentInvocationID]; ok {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func applyEventPluginsAfterDeadline(
