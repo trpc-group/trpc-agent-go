@@ -11,6 +11,7 @@ package acpagent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"math"
@@ -192,6 +193,117 @@ func TestSessionUpdateTranslatorIsolatesResourceLinks(t *testing.T) {
 	require.Len(t, final.Choices[0].Message.ContentParts, 1)
 	require.Equal(t, "file:///original.txt",
 		final.Choices[0].Message.ContentParts[0].File.URL)
+}
+
+func TestSessionUpdateTranslatorMapsAgentMediaAndEmbeddedResources(t *testing.T) {
+	t.Parallel()
+
+	t.Run("image", func(t *testing.T) {
+		t.Parallel()
+
+		translator := newSessionUpdateTranslator("invocation-1", "agent")
+		encoded := base64.StdEncoding.EncodeToString([]byte("image-bytes"))
+		block := acpsdk.ImageBlock(encoded, "image/png")
+		uri := "https://example.test/image.png"
+		block.Image.Uri = &uri
+		events, err := translator.translate(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessage(block),
+		})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		part := events[0].Choices[0].Delta.ContentParts[0]
+		require.Equal(t, model.ContentTypeImage, part.Type)
+		require.Equal(t, []byte("image-bytes"), part.Image.Data)
+		require.Equal(t, "image/png", part.Image.Format)
+		require.Equal(t, uri, part.Image.URL)
+
+		part.Image.Data[0] = 'x'
+		final := translator.finalEvent(acpsdk.PromptResponse{})
+		require.Equal(t, []byte("image-bytes"),
+			final.Choices[0].Message.ContentParts[0].Image.Data)
+	})
+
+	t.Run("audio", func(t *testing.T) {
+		t.Parallel()
+
+		translator := newSessionUpdateTranslator("invocation-1", "agent")
+		encoded := base64.StdEncoding.EncodeToString([]byte("audio-bytes"))
+		events, err := translator.translate(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessage(
+				acpsdk.AudioBlock(encoded, "audio/wav"),
+			),
+		})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		part := events[0].Choices[0].Delta.ContentParts[0]
+		require.Equal(t, model.ContentTypeAudio, part.Type)
+		require.Equal(t, []byte("audio-bytes"), part.Audio.Data)
+		require.Equal(t, "audio/wav", part.Audio.Format)
+	})
+
+	t.Run("text resource", func(t *testing.T) {
+		t.Parallel()
+
+		translator := newSessionUpdateTranslator("invocation-1", "agent")
+		mimeType := "text/plain"
+		events, err := translator.translate(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessage(acpsdk.ResourceBlock(
+				acpsdk.EmbeddedResourceResource{
+					TextResourceContents: &acpsdk.TextResourceContents{
+						Uri:      "file:///tmp/notes.txt",
+						MimeType: &mimeType,
+						Text:     "notes",
+					},
+				},
+			)),
+		})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		part := events[0].Choices[0].Delta.ContentParts[0]
+		require.Equal(t, model.ContentTypeFile, part.Type)
+		require.Equal(t, "notes.txt", part.File.Name)
+		require.Equal(t, []byte("notes"), part.File.Data)
+		require.Equal(t, mimeType, part.File.MimeType)
+	})
+
+	t.Run("binary resource", func(t *testing.T) {
+		t.Parallel()
+
+		translator := newSessionUpdateTranslator("invocation-1", "agent")
+		mimeType := "application/octet-stream"
+		events, err := translator.translate(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessage(acpsdk.ResourceBlock(
+				acpsdk.EmbeddedResourceResource{
+					BlobResourceContents: &acpsdk.BlobResourceContents{
+						Uri:      "file:///tmp/data.bin",
+						MimeType: &mimeType,
+						Blob: base64.StdEncoding.EncodeToString(
+							[]byte{0x01, 0x02},
+						),
+					},
+				},
+			)),
+		})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		part := events[0].Choices[0].Delta.ContentParts[0]
+		require.Equal(t, model.ContentTypeFile, part.Type)
+		require.Equal(t, "data.bin", part.File.Name)
+		require.Equal(t, []byte{0x01, 0x02}, part.File.Data)
+		require.Equal(t, mimeType, part.File.MimeType)
+	})
+
+	t.Run("invalid base64", func(t *testing.T) {
+		t.Parallel()
+
+		translator := newSessionUpdateTranslator("invocation-1", "agent")
+		_, err := translator.translate(acpsdk.SessionNotification{
+			Update: acpsdk.UpdateAgentMessage(
+				acpsdk.ImageBlock("not-base64", "image/png"),
+			),
+		})
+		require.ErrorContains(t, err, "decode image content")
+	})
 }
 
 func TestSessionUpdateTranslatorPreservesToolNameOnTitleUpdate(t *testing.T) {

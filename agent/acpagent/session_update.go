@@ -10,8 +10,12 @@
 package acpagent
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"path"
 	"strings"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -63,7 +67,10 @@ func (t *sessionUpdateTranslator) translate(
 	update := notification.Update
 	switch {
 	case update.AgentMessageChunk != nil:
-		text, parts := assistantContent(update.AgentMessageChunk.Content)
+		text, parts, err := assistantContent(update.AgentMessageChunk.Content)
+		if err != nil {
+			return nil, err
+		}
 		if text == "" && len(parts) == 0 {
 			return nil, nil
 		}
@@ -450,11 +457,13 @@ func contentBlockText(block acpsdk.ContentBlock) string {
 	return block.Text.Text
 }
 
-func assistantContent(block acpsdk.ContentBlock) (string, []model.ContentPart) {
-	if block.Text != nil {
-		return block.Text.Text, nil
-	}
-	if block.ResourceLink != nil {
+func assistantContent(
+	block acpsdk.ContentBlock,
+) (string, []model.ContentPart, error) {
+	switch {
+	case block.Text != nil:
+		return block.Text.Text, nil, nil
+	case block.ResourceLink != nil:
 		part := model.ContentPart{
 			Type: model.ContentTypeFile,
 			File: &model.File{
@@ -465,9 +474,120 @@ func assistantContent(block acpsdk.ContentBlock) (string, []model.ContentPart) {
 		if block.ResourceLink.MimeType != nil {
 			part.File.MimeType = *block.ResourceLink.MimeType
 		}
-		return "", []model.ContentPart{part}
+		return "", []model.ContentPart{part}, nil
+	case block.Image != nil:
+		part, err := imageContentPart(block.Image)
+		return "", []model.ContentPart{part}, err
+	case block.Audio != nil:
+		part, err := audioContentPart(block.Audio)
+		return "", []model.ContentPart{part}, err
+	case block.Resource != nil:
+		part, err := resourceContentPart(block.Resource)
+		return "", []model.ContentPart{part}, err
+	default:
+		return "", nil, errors.New("acpagent: unsupported assistant content block")
 	}
-	return "", nil
+}
+
+func imageContentPart(
+	block *acpsdk.ContentBlockImage,
+) (model.ContentPart, error) {
+	data, err := decodeContentBase64(block.Data, "image")
+	if err != nil {
+		return model.ContentPart{}, err
+	}
+	image := &model.Image{
+		Data:   data,
+		Format: block.MimeType,
+	}
+	if block.Uri != nil {
+		image.URL = *block.Uri
+	}
+	if image.URL == "" && len(image.Data) == 0 {
+		return model.ContentPart{}, errors.New("acpagent: image content is empty")
+	}
+	return model.ContentPart{
+		Type:  model.ContentTypeImage,
+		Image: image,
+	}, nil
+}
+
+func audioContentPart(
+	block *acpsdk.ContentBlockAudio,
+) (model.ContentPart, error) {
+	data, err := decodeContentBase64(block.Data, "audio")
+	if err != nil {
+		return model.ContentPart{}, err
+	}
+	if len(data) == 0 {
+		return model.ContentPart{}, errors.New("acpagent: audio content is empty")
+	}
+	return model.ContentPart{
+		Type: model.ContentTypeAudio,
+		Audio: &model.Audio{
+			Data:   data,
+			Format: block.MimeType,
+		},
+	}, nil
+}
+
+func resourceContentPart(
+	block *acpsdk.ContentBlockResource,
+) (model.ContentPart, error) {
+	switch {
+	case block.Resource.TextResourceContents != nil:
+		resource := block.Resource.TextResourceContents
+		file := &model.File{
+			Name: resourceFileName(resource.Uri),
+			Data: []byte(resource.Text),
+		}
+		if len(file.Data) == 0 {
+			file.URL = resource.Uri
+		}
+		if resource.MimeType != nil {
+			file.MimeType = *resource.MimeType
+		}
+		return model.ContentPart{Type: model.ContentTypeFile, File: file}, nil
+	case block.Resource.BlobResourceContents != nil:
+		resource := block.Resource.BlobResourceContents
+		data, err := decodeContentBase64(resource.Blob, "resource")
+		if err != nil {
+			return model.ContentPart{}, err
+		}
+		file := &model.File{
+			Name: resourceFileName(resource.Uri),
+			Data: data,
+		}
+		if len(file.Data) == 0 {
+			file.URL = resource.Uri
+		}
+		if resource.MimeType != nil {
+			file.MimeType = *resource.MimeType
+		}
+		return model.ContentPart{Type: model.ContentTypeFile, File: file}, nil
+	default:
+		return model.ContentPart{}, errors.New("acpagent: embedded resource is empty")
+	}
+}
+
+func decodeContentBase64(value string, kind string) ([]byte, error) {
+	data, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return nil, fmt.Errorf("acpagent: decode %s content: %w", kind, err)
+	}
+	return data, nil
+}
+
+func resourceFileName(uri string) string {
+	name := uri
+	if parsed, err := url.Parse(uri); err == nil && parsed.Path != "" {
+		name = parsed.Path
+	}
+	name = path.Base(strings.TrimSpace(name))
+	if name == "." || name == "/" || name == "" {
+		return uri
+	}
+	return name
 }
 
 func preferredToolName(meta map[string]any, title string, fallback string) string {
@@ -504,6 +624,21 @@ func cloneContentParts(parts []model.ContentPart) []model.ContentPart {
 			file := *part.File
 			file.Data = append([]byte(nil), part.File.Data...)
 			cloned[i].File = &file
+		}
+		if part.Image != nil {
+			image := *part.Image
+			image.Data = append([]byte(nil), part.Image.Data...)
+			cloned[i].Image = &image
+		}
+		if part.Audio != nil {
+			audio := *part.Audio
+			audio.Data = append([]byte(nil), part.Audio.Data...)
+			cloned[i].Audio = &audio
+		}
+		if part.Video != nil {
+			video := *part.Video
+			video.Data = append([]byte(nil), part.Video.Data...)
+			cloned[i].Video = &video
 		}
 	}
 	return cloned

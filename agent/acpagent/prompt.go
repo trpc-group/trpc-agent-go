@@ -520,18 +520,17 @@ func (a *ACPAgent) clearPromptSessionState(
 	if invocation == nil || invocation.Session == nil || invocation.SessionService == nil {
 		return nil
 	}
-	if current := a.sessions.lookup(session.key); current != nil && current != session {
-		return nil
-	}
 	clearCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(ctx),
 		defaultPromptCancelTimeout,
 	)
 	defer cancel()
-	if err := a.clearPersistedSessionID(clearCtx, invocation); err != nil {
-		return err
+	unlock := a.sessions.lockState(session.key)
+	defer unlock()
+	if current := a.sessions.lookup(session.key); current != nil && current != session {
+		return nil
 	}
-	return nil
+	return a.clearPersistedSessionID(clearCtx, invocation)
 }
 
 func promptRPCContext(
