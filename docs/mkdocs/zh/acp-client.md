@@ -84,9 +84,9 @@ ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历�
 Prompt；只有当前 Prompt 会发送到替代 Session。
 
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
-是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。对端明确拒绝关闭时保留当前
-binding；超时、取消或传输失败导致关闭结果无法确认时，本地 binding 会退役，后续获取
-可以恢复或重新创建 Session。
+是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。只要发起了关闭请求，任何错误
+都会使本地 binding 退役，因为关闭结果无法确认。缺少关闭能力，或在发送前的请求 metadata
+失败时，保留 binding。
 
 `ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
@@ -130,6 +130,10 @@ channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。正常 Pr
 
 图片、音频、内嵌二进制资源和其他 content part 类型不会发送。空 Prompt 或不受支持的
 content part 会返回错误。
+
+Agent message chunk 会保留文本；图片和音频 block 会转换为框架 image/audio content part，
+内嵌文本或二进制资源会转换为 file content part。无效 payload 会使 Prompt 失败，而不是
+被静默丢弃。
 
 ACP 工具调用执行期间会以 partial assistant tool-call 事件流式输出。工具进入
 `completed` 或 `failed` 状态时，适配器会同时产生完整的 assistant tool-call 事件和标准

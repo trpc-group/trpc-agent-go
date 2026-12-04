@@ -91,9 +91,9 @@ Only the current prompt is sent to the replacement session.
 
 `ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
 idempotent for an unmapped session. Persisted ACP session state is always
-retained for later recovery. A definitive peer rejection keeps the live binding;
-a timeout, cancellation, or transport failure with an unconfirmed result retires
-the local binding so a later acquisition can recover or recreate the session.
+retained for later recovery. Any error after attempting the remote close retires
+the local binding because the result is uncertain. A missing close capability or
+a request metadata failure before sending keeps the binding.
 
 `ACPAgent.Close` stops the shared process and is safe to call repeatedly or
 concurrently.
@@ -151,6 +151,10 @@ The current adapter converts:
 
 Images, audio, embedded binary resources, and other content part types are not
 sent. An empty prompt or unsupported content part returns an error.
+
+Agent message chunks preserve text. Image and audio blocks become framework
+image and audio content parts; embedded text or binary resources become file
+content parts. Invalid payloads fail the prompt instead of being dropped.
 
 ACP tool calls are streamed as partial assistant tool-call events while active.
 When a tool call reaches `completed` or `failed`, the adapter emits a complete

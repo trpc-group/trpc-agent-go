@@ -33,7 +33,6 @@ import (
 const (
 	defaultSessionCloseTimeout         = 5 * time.Second
 	defaultSessionStateRollbackTimeout = 5 * time.Second
-	requestCancelledErrorCode          = -32800
 )
 
 var (
@@ -62,10 +61,17 @@ type acpSession struct {
 }
 
 type acpSessionStore struct {
-	mu      sync.RWMutex
-	byKey   map[session.Key]*acpSession
-	byID    map[acpsdk.SessionId]*acpSession
-	acquire singleflight.Group
+	mu           sync.RWMutex
+	byKey        map[session.Key]*acpSession
+	byID         map[acpsdk.SessionId]*acpSession
+	acquire      singleflight.Group
+	stateLocksMu sync.Mutex
+	stateLocks   map[session.Key]*sessionStateLock
+}
+
+type sessionStateLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type acpSessionStateKeys struct {
@@ -76,8 +82,9 @@ type acpSessionStateKeys struct {
 
 func newACPSessionStore() *acpSessionStore {
 	return &acpSessionStore{
-		byKey: make(map[session.Key]*acpSession),
-		byID:  make(map[acpsdk.SessionId]*acpSession),
+		byKey:      make(map[session.Key]*acpSession),
+		byID:       make(map[acpsdk.SessionId]*acpSession),
+		stateLocks: make(map[session.Key]*sessionStateLock),
 	}
 }
 
@@ -144,13 +151,14 @@ func (a *ACPAgent) acquireSession(
 		)
 		defer cancelShared()
 		binding, err := a.acquireSessionOnce(sharedCtx, invocation, process, key)
-		if err != nil {
-			if ctxErr := sharedCtx.Err(); ctxErr != nil {
-				return nil, errors.Join(
-					fmt.Errorf("acpagent: shared session acquisition: %w", ctxErr),
-					err,
-				)
+		if ctxErr := sharedCtx.Err(); ctxErr != nil {
+			if binding != nil {
+				a.sessions.remove(key, binding)
 			}
+			return nil, errors.Join(
+				fmt.Errorf("acpagent: shared session acquisition: %w", ctxErr),
+				err,
+			)
 		}
 		return binding, err
 	})
@@ -200,9 +208,10 @@ func sessionFlightKey(key session.Key) string {
 //
 // CloseSession is idempotent: closing an unmapped session returns nil. Persisted
 // ACP session state is retained; a later acquire can recover it or create a new
-// session after an Unknown Session response. When the remote close outcome
-// cannot be confirmed, the local binding is retired. A definitive peer rejection
-// that leaves the remote session available keeps the binding.
+// session after an Unknown Session response. Any error after attempting the
+// remote close retires the local binding because its outcome is uncertain. An
+// unsupported close capability or a request metadata failure before sending
+// keeps the binding.
 func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 	if a == nil {
 		return nil
@@ -248,7 +257,7 @@ func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 		} else {
 			warnContext(ctx, "acpagent: close ACP session failed", append(acpSessionLogFields(binding), "error", err)...)
 		}
-		if sessionCloseOutcomeUncertain(ctx, err) {
+		if sessionCloseOutcomeUncertain(err) {
 			binding.retire()
 			a.sessions.remove(key, binding)
 			warnContext(
@@ -368,7 +377,13 @@ func (a *ACPAgent) acquireSessionOnce(
 				nil,
 				config,
 			)
-			if err := a.publishSessionBinding(binding); err != nil {
+			state := a.sessionState(sessionID, process)
+			if err := a.persistAndPublishSessionBinding(
+				ctx,
+				invocation,
+				binding,
+				state,
+			); err != nil {
 				return nil, err
 			}
 			return binding, nil
@@ -432,9 +447,21 @@ func (a *ACPAgent) acquireSessionOnce(
 	)
 
 	state := a.sessionState(response.SessionId, process)
-	previous := snapshotSessionState(invocation.Session, state)
-	if err := invocation.SessionService.UpdateSessionState(ctx, key, state); err != nil {
-		persistErr := fmt.Errorf("acpagent: persist ACP session state: %w", err)
+	binding := a.newSessionBinding(
+		key,
+		response.SessionId,
+		process,
+		createdAt,
+		cloneSessionState(state),
+		newSessionConfiguration(response.ConfigOptions),
+	)
+	if err := a.persistAndPublishSessionBinding(
+		ctx,
+		invocation,
+		binding,
+		state,
+	); err != nil {
+		persistErr := fmt.Errorf("acpagent: persist and publish ACP session state: %w", err)
 		closeErr := a.closeACPSessionWithTimeout(
 			ctx,
 			responseCall,
@@ -453,30 +480,6 @@ func (a *ACPAgent) acquireSessionOnce(
 		)
 		return nil, errors.Join(persistErr, closeErr)
 	}
-	binding := a.newSessionBinding(
-		key,
-		response.SessionId,
-		process,
-		createdAt,
-		cloneSessionState(state),
-		newSessionConfiguration(response.ConfigOptions),
-	)
-	if err := a.publishSessionBinding(binding); err != nil {
-		rollbackErr := a.rollbackPersistedSessionState(
-			ctx,
-			invocation,
-			key,
-			previous,
-		)
-		closeErr := a.closeACPSessionWithTimeout(
-			ctx,
-			responseCall,
-			process,
-			response.SessionId,
-		)
-		return nil, errors.Join(err, rollbackErr, closeErr)
-	}
-	applySessionState(invocation.Session, state)
 	infoContext(
 		ctx,
 		"acpagent: created ACP session",
@@ -707,23 +710,46 @@ func (a *ACPAgent) retireReplacedSession(
 }
 
 func (a *ACPAgent) publishSessionBinding(binding *acpSession) error {
+	manager := a.connections
+	if manager == nil {
+		return fmt.Errorf("acpagent: publish ACP session binding: %w", errProcessDone)
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if err := validateSessionBindingProcessLocked(manager, binding); err != nil {
+		return fmt.Errorf("acpagent: publish ACP session binding: %w", err)
+	}
+	a.sessions.put(binding)
+	return nil
+}
+
+func (a *ACPAgent) validateSessionBindingProcess(binding *acpSession) error {
+	manager := a.connections
+	if manager == nil {
+		return fmt.Errorf("acpagent: validate ACP session binding: %w", errProcessDone)
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if err := validateSessionBindingProcessLocked(manager, binding); err != nil {
+		return fmt.Errorf("acpagent: validate ACP session binding: %w", err)
+	}
+	return nil
+}
+
+func validateSessionBindingProcessLocked(
+	manager *connectionManager,
+	binding *acpSession,
+) error {
 	if binding == nil || binding.process == nil {
 		return errProcessDone
 	}
-	manager := a.connections
-	if manager == nil {
-		return errProcessDone
-	}
-
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	if manager.closed ||
+	if manager == nil ||
+		manager.closed ||
 		manager.current != binding.process ||
 		binding.generation != binding.process.generation {
 		binding.retire()
-		return fmt.Errorf("acpagent: publish ACP session binding: %w", errProcessDone)
+		return errProcessDone
 	}
-	a.sessions.put(binding)
 	return nil
 }
 
@@ -779,6 +805,41 @@ func applySessionState(target *session.Session, state session.StateMap) {
 	for stateKey, value := range state {
 		target.SetState(stateKey, value)
 	}
+}
+
+func (a *ACPAgent) persistAndPublishSessionBinding(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	binding *acpSession,
+	state session.StateMap,
+) error {
+	if binding == nil {
+		return errProcessDone
+	}
+	unlock := a.sessions.lockState(binding.key)
+	defer unlock()
+	previous := snapshotSessionState(invocation.Session, state)
+	if err := a.validateSessionBindingProcess(binding); err != nil {
+		return err
+	}
+	if err := invocation.SessionService.UpdateSessionState(
+		ctx,
+		binding.key,
+		state,
+	); err != nil {
+		return err
+	}
+	if err := a.publishSessionBinding(binding); err != nil {
+		rollbackErr := a.rollbackPersistedSessionState(
+			ctx,
+			invocation,
+			binding.key,
+			previous,
+		)
+		return errors.Join(err, rollbackErr)
+	}
+	applySessionState(invocation.Session, state)
+	return nil
 }
 
 func (a *ACPAgent) newSessionBinding(
@@ -844,6 +905,34 @@ func (s *acpSessionStore) lookup(key session.Key) *acpSession {
 	binding := s.byKey[key]
 	s.mu.RUnlock()
 	return binding
+}
+
+func (s *acpSessionStore) lockState(key session.Key) func() {
+	if s == nil {
+		return func() {}
+	}
+	s.stateLocksMu.Lock()
+	if s.stateLocks == nil {
+		s.stateLocks = make(map[session.Key]*sessionStateLock)
+	}
+	lock := s.stateLocks[key]
+	if lock == nil {
+		lock = &sessionStateLock{}
+		s.stateLocks[key] = lock
+	}
+	lock.refs++
+	s.stateLocksMu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.stateLocksMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(s.stateLocks, key)
+		}
+		s.stateLocksMu.Unlock()
+	}
 }
 
 func (s *acpSessionStore) lookupByID(sessionID acpsdk.SessionId) *acpSession {
@@ -1125,20 +1214,13 @@ func isUnknownSessionError(err error) bool {
 	return errors.As(err, &requestErr) && requestErr.Code == -32002
 }
 
-func sessionCloseOutcomeUncertain(ctx context.Context, err error) bool {
+func sessionCloseOutcomeUncertain(err error) bool {
 	if err == nil || errors.Is(err, errSessionCloseUnsupported) {
 		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return true
 	}
 	var metaErr *metaProviderError
 	if errors.As(err, &metaErr) {
 		return false
-	}
-	var requestErr *acpsdk.RequestError
-	if errors.As(err, &requestErr) {
-		return requestErr.Code == requestCancelledErrorCode
 	}
 	return true
 }
