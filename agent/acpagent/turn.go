@@ -12,6 +12,7 @@ package acpagent
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -20,14 +21,16 @@ import (
 )
 
 type activeTurn struct {
-	ctx          context.Context
-	invocation   *agent.Invocation
-	cancel       context.CancelFunc
-	updates      chan acpsdk.SessionNotification
-	overflow     chan struct{}
-	overflowOnce sync.Once
-	failureMu    sync.Mutex
-	failure      error
+	ctx             context.Context
+	invocation      *agent.Invocation
+	cancel          context.CancelFunc
+	updates         chan acpsdk.SessionNotification
+	overflow        chan struct{}
+	overflowOnce    sync.Once
+	failureMu       sync.Mutex
+	failure         error
+	toolCallsMu     sync.RWMutex
+	permissionTools map[acpsdk.ToolCallId]acpsdk.ToolCallUpdate
 }
 
 const defaultSessionUpdateQueueSize = 64
@@ -122,6 +125,146 @@ func (t *activeTurn) hasOverflowed() bool {
 	default:
 		return false
 	}
+}
+
+func (t *activeTurn) observeToolCall(update acpsdk.SessionUpdate) {
+	if t == nil {
+		return
+	}
+	var (
+		id   acpsdk.ToolCallId
+		next acpsdk.ToolCallUpdate
+	)
+	switch {
+	case update.ToolCall != nil:
+		id = update.ToolCall.ToolCallId
+		next = toolCallUpdateFromSessionUpdate(update.ToolCall)
+	case update.ToolCallUpdate != nil:
+		id = update.ToolCallUpdate.ToolCallId
+		next = toolCallUpdateFromSessionToolCallUpdate(update.ToolCallUpdate)
+	default:
+		return
+	}
+	if id == "" {
+		return
+	}
+	t.toolCallsMu.Lock()
+	if t.permissionTools == nil {
+		t.permissionTools = make(map[acpsdk.ToolCallId]acpsdk.ToolCallUpdate)
+	}
+	t.permissionTools[id] = mergeToolCallUpdate(t.permissionTools[id], next)
+	t.toolCallsMu.Unlock()
+}
+
+func (t *activeTurn) resolvePermissionToolCall(
+	toolCall acpsdk.ToolCallUpdate,
+) acpsdk.ToolCallUpdate {
+	if t == nil || toolCall.ToolCallId == "" {
+		return toolCall
+	}
+	t.toolCallsMu.RLock()
+	observed, ok := t.permissionTools[toolCall.ToolCallId]
+	t.toolCallsMu.RUnlock()
+	if !ok {
+		return toolCall
+	}
+	resolved := mergeToolCallUpdate(observed, toolCall)
+	if permissionToolNameMeta(toolCall.Meta) != "" &&
+		(toolCall.Name == nil || strings.TrimSpace(*toolCall.Name) == "") {
+		resolved.Name = nil
+	}
+	return resolved
+}
+
+func toolCallUpdateFromSessionUpdate(
+	update *acpsdk.SessionUpdateToolCall,
+) acpsdk.ToolCallUpdate {
+	result := acpsdk.ToolCallUpdate{
+		Meta:       cloneMeta(update.Meta),
+		Content:    append([]acpsdk.ToolCallContent(nil), update.Content...),
+		Locations:  append([]acpsdk.ToolCallLocation(nil), update.Locations...),
+		Name:       cloneStringPointer(update.Name),
+		RawInput:   update.RawInput,
+		RawOutput:  update.RawOutput,
+		ToolCallId: update.ToolCallId,
+	}
+	if update.Kind != "" {
+		kind := update.Kind
+		result.Kind = &kind
+	}
+	if update.Title != "" {
+		title := update.Title
+		result.Title = &title
+	}
+	return result
+}
+
+func toolCallUpdateFromSessionToolCallUpdate(
+	update *acpsdk.SessionToolCallUpdate,
+) acpsdk.ToolCallUpdate {
+	toolCall := acpsdk.ToolCallUpdate{
+		Meta:       update.Meta,
+		Content:    update.Content,
+		Kind:       update.Kind,
+		Locations:  update.Locations,
+		Name:       update.Name,
+		RawInput:   update.RawInput,
+		RawOutput:  update.RawOutput,
+		Status:     update.Status,
+		Title:      update.Title,
+		ToolCallId: update.ToolCallId,
+	}
+	return toolCall
+}
+
+func mergeToolCallUpdate(
+	base acpsdk.ToolCallUpdate,
+	override acpsdk.ToolCallUpdate,
+) acpsdk.ToolCallUpdate {
+	merged := base
+	merged.ToolCallId = override.ToolCallId
+	merged.Meta = mergeMeta(base.Meta, override.Meta)
+	if override.Content != nil {
+		merged.Content = append([]acpsdk.ToolCallContent(nil), override.Content...)
+	}
+	if override.Kind != nil {
+		kind := *override.Kind
+		merged.Kind = &kind
+	}
+	if override.Locations != nil {
+		merged.Locations = append([]acpsdk.ToolCallLocation(nil), override.Locations...)
+	}
+	if override.Name != nil {
+		merged.Name = cloneStringPointer(override.Name)
+	}
+	if override.RawInput != nil {
+		merged.RawInput = override.RawInput
+	}
+	if override.RawOutput != nil {
+		merged.RawOutput = override.RawOutput
+	}
+	if override.Status != nil {
+		status := *override.Status
+		merged.Status = &status
+	}
+	if override.Title != nil {
+		title := *override.Title
+		merged.Title = &title
+	}
+	return merged
+}
+
+func permissionToolNameMeta(meta map[string]any) string {
+	name, _ := meta[permissionMetaToolName].(string)
+	return strings.TrimSpace(name)
+}
+
+func cloneStringPointer(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 func (r *activeTurnRegistry) set(sessionID acpsdk.SessionId, turn *activeTurn) {
