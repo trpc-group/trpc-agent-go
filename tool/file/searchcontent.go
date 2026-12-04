@@ -258,16 +258,10 @@ func (f *fileToolSet) searchContentLocal(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			match, err := searchFileContent(fullPath, re)
+			match, err := f.searchFileContentBounded(fullPath, relPath, re)
 			if err != nil || len(match.Matches) == 0 {
 				return
 			}
-			match.FilePath = relPath
-			match.Message = fmt.Sprintf(
-				"Found %d matches in file '%s'",
-				len(match.Matches),
-				relPath,
-			)
 			mu.Lock()
 			fileMatches = append(fileMatches, match)
 			mu.Unlock()
@@ -320,19 +314,13 @@ func (f *fileToolSet) searchSingleLocalFile(
 	if st.Size() > f.maxFileSize {
 		return []*fileMatch{}, true
 	}
-	match, err := searchFileContent(fullPath, re)
+	match, err := f.searchFileContentBounded(fullPath, reqPath, re)
 	if err != nil || len(match.Matches) == 0 {
 		if err == nil {
 			return []*fileMatch{}, true
 		}
 		return nil, false
 	}
-	match.FilePath = reqPath
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		reqPath,
-	)
 	return []*fileMatch{match}, true
 }
 
@@ -529,6 +517,16 @@ func searchFileContent(
 	if err != nil {
 		return nil, err
 	}
+	// Skip binary files containing NUL bytes in the sniff prefix.
+	sniff := content
+	if len(sniff) > 512 {
+		sniff = sniff[:512]
+	}
+	for _, b := range sniff {
+		if b == 0 {
+			return &fileMatch{Matches: []*lineMatch{}}, nil
+		}
+	}
 	lines := strings.Split(string(content), "\n")
 	fileMatches := &fileMatch{Matches: []*lineMatch{}}
 	// Search each line for matches.
@@ -541,4 +539,33 @@ func searchFileContent(
 		}
 	}
 	return fileMatches, nil
+}
+
+func (f *fileToolSet) searchFileContentBounded(
+	fullPath string,
+	relPath string,
+	re *regexp.Regexp,
+) (*fileMatch, error) {
+	match, err := searchFileContent(fullPath, re)
+	if err != nil {
+		return nil, err
+	}
+	match.FilePath = relPath
+	totalMatches := len(match.Matches)
+	if f != nil && f.maxMatchesPerFile > 0 && totalMatches > f.maxMatchesPerFile {
+		match.Matches = match.Matches[:f.maxMatchesPerFile]
+		match.Message = fmt.Sprintf(
+			"Found %d matches in file '%s' (showing first %d; refine content_pattern for more specific matches)",
+			totalMatches,
+			relPath,
+			f.maxMatchesPerFile,
+		)
+		return match, nil
+	}
+	match.Message = fmt.Sprintf(
+		"Found %d matches in file '%s'",
+		totalMatches,
+		relPath,
+	)
+	return match, nil
 }
