@@ -13,44 +13,18 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"text/template"
 
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
-	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/internal/judger"
+	preparation "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/internal/hallucination"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/operator/messagesconstructor"
-	"trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/operator/messagesconstructor/internal/content"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/metric"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 var (
-	noValidationContext = "No validation context was captured."
-	segmentationPrompt  = `
-# Mission
-
-Segment the final answer into sentence-level or bullet-level claims.
-You must preserve the original wording and punctuation exactly.
-
-# Rules
-
-1. Output one claim per line using the exact format <sentence>...</sentence>.
-2. Cover the whole final answer in order.
-3. Split bullet items and numbered items into separate claims when they carry separate meaning.
-4. Keep short stylistic or process-only statements as their own claims if they appear in the final answer.
-5. Do not add explanations, numbering, or any text outside <sentence> tags.
-6. If the final answer is empty, output exactly:
-<sentence>[EMPTY_RESPONSE]</sentence>
-
-# Input
-
-<final_answer>
-{{.FinalResponse}}
-</final_answer>
-`
-	segmentationPromptTemplate = template.Must(template.New("segmentationPrompt").Parse(segmentationPrompt))
-	validatorPrompt            = `
+	validatorPrompt = `
 # Mission
 
 Your mission is to detect hallucinations in the agent's segmented final answer.
@@ -113,7 +87,6 @@ Output only these blocks.
 </segmented_sentences>
 `
 	validatorPromptTemplate = template.Must(template.New("validatorPrompt").Parse(validatorPrompt))
-	sentenceRegex           = regexp.MustCompile(`(?s)<sentence>(.*?)</sentence>`)
 )
 
 type hallucinationMessagesConstructor struct {
@@ -127,90 +100,29 @@ func New() messagesconstructor.MessagesConstructor {
 // ConstructMessages builds judge prompts for hallucination evaluation.
 func (e *hallucinationMessagesConstructor) ConstructMessages(ctx context.Context, actuals, _ []*evalset.Invocation,
 	evalMetric *metric.EvalMetric) ([]model.Message, error) {
-	if len(actuals) == 0 {
-		return nil, fmt.Errorf("actuals is empty")
-	}
-	actual := actuals[len(actuals)-1]
-	groundingContext, err := buildValidationContext(actuals)
+	prepared, err := preparation.Prepare(ctx, actuals, evalMetric)
 	if err != nil {
-		return nil, fmt.Errorf("extract grounding context: %w", err)
-	}
-	data := hallucinationPromptData{
-		ValidationContext: groundingContext,
-		FinalResponse:     content.ExtractTextFromContent(actual.FinalResponse),
-	}
-	sentences, err := buildSegmentedSentences(ctx, data.FinalResponse, evalMetric)
-	if err != nil {
-		return nil, fmt.Errorf("build segmented sentences: %w", err)
+		return nil, err
 	}
 	var buf bytes.Buffer
 	if err := validatorPromptTemplate.Execute(&buf, hallucinationPromptData{
-		ValidationContext:  data.ValidationContext,
-		SegmentedSentences: sentences,
+		ValidationContext:  prepared.Grounding,
+		SegmentedSentences: formatSegmentedSentences(prepared.Claims),
 	}); err != nil {
 		return nil, fmt.Errorf("execute validator prompt template: %w", err)
 	}
-	return []model.Message{
-		{
-			Role:    model.RoleUser,
-			Content: buf.String(),
-		},
-	}, nil
+	return []model.Message{{Role: model.RoleUser, Content: buf.String()}}, nil
 }
 
-func buildValidationContext(actuals []*evalset.Invocation) (string, error) {
-	contexts := make([]string, 0, len(actuals))
-	for i, actual := range actuals {
-		groundingContext, err := content.ExtractGroundingContext(actual)
-		if err != nil {
-			return "", fmt.Errorf("actual %d: %w", i, err)
-		}
-		if groundingContext == noValidationContext {
-			continue
-		}
-		contexts = append(contexts, groundingContext)
+func formatSegmentedSentences(claims []preparation.Claim) string {
+	sentences := make([]string, 0, len(claims))
+	for _, claim := range claims {
+		sentences = append(sentences, fmt.Sprintf("<sentence id=\"%s\">\n%s\n</sentence>", claim.ID, claim.Text))
 	}
-	if len(contexts) == 0 {
-		return noValidationContext, nil
-	}
-	return strings.Join(contexts, "\n\n"), nil
-}
-
-func buildSegmentedSentences(ctx context.Context, finalResponse string, evalMetric *metric.EvalMetric) (string, error) {
-	var buf bytes.Buffer
-	if err := segmentationPromptTemplate.Execute(&buf, hallucinationPromptData{FinalResponse: finalResponse}); err != nil {
-		return "", fmt.Errorf("execute segmentation prompt template: %w", err)
-	}
-	response, err := judger.Judge(ctx, []model.Message{{
-		Role:    model.RoleUser,
-		Content: buf.String(),
-	}}, evalMetric)
-	if err != nil {
-		return "", fmt.Errorf("execute segmentation judge: %w", err)
-	}
-	if response == nil || len(response.Choices) == 0 {
-		return "", fmt.Errorf("segmentation response is empty")
-	}
-	matches := sentenceRegex.FindAllStringSubmatch(response.Choices[0].Message.Content, -1)
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no segmented sentences found in response")
-	}
-	sentences := make([]string, 0, len(matches))
-	for i, match := range matches {
-		sentence := strings.TrimSpace(match[1])
-		if sentence == "" {
-			continue
-		}
-		sentences = append(sentences, fmt.Sprintf("<sentence id=\"%d\">\n%s\n</sentence>", i+1, sentence))
-	}
-	if len(sentences) == 0 {
-		return "", fmt.Errorf("no non-empty segmented sentences found in response")
-	}
-	return strings.Join(sentences, "\n"), nil
+	return strings.Join(sentences, "\n")
 }
 
 type hallucinationPromptData struct {
 	ValidationContext  string
-	FinalResponse      string
 	SegmentedSentences string
 }
