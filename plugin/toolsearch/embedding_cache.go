@@ -110,6 +110,9 @@ func (c *EmbeddingCache) Put(hash string, vec []float64) {
 	copy(cp, vec)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.byHash == nil {
+		c.byHash = make(map[string][]float64)
+	}
 	c.byHash[hash] = cp
 }
 

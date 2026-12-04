@@ -2486,9 +2486,11 @@ ts := toolsearch.New(presetTools,
 
 Semantic index options (passed to `toolsearch.NewSemanticToolIndex`): `WithVectorStore(...)` selects
 the vector store (default in-memory), `WithEmbeddingCache(cache)` shares an `EmbeddingCache` so
-repeated indexing or restarts skip re-embedding tools whose name, description, and input schema
-are unchanged, and `WithEmbeddingStore(store)` accepts any `EmbeddingStore` implementation (for
-persistent or process-shared caches).
+repeated indexing or fresh indexes within the same process skip re-embedding tools whose name,
+description, and input schema are unchanged (the in-memory cache lives for the process lifetime
+only), and `WithEmbeddingStore(store)` accepts any `EmbeddingStore` implementation (for persistent
+or process-shared caches — use a separate store per embedding model, since entries are keyed by
+tool content, not by embedder).
 
 ##### Semantic (Embedding) Search
 

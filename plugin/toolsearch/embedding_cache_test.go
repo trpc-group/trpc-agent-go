@@ -135,6 +135,14 @@ func TestEmbeddingCache_DefensiveCopiesAndZeroValues(t *testing.T) {
 	assert.False(t, ok)
 	nilCache.Put("h1", []float64{1})
 	assert.Equal(t, 0, nilCache.Len())
+
+	// A zero-value struct is usable without a constructor.
+	var zero EmbeddingCache
+	zero.Put("h1", []float64{1, 2, 3})
+	got, ok = zero.Get("h1")
+	require.True(t, ok, "zero-value cache must store after Put")
+	assert.Equal(t, []float64{1, 2, 3}, got)
+	assert.Equal(t, 1, zero.Len())
 }
 
 func TestEmbeddingCache_ConcurrentAccess(t *testing.T) {

@@ -2241,9 +2241,11 @@ ts := toolsearch.New(presetTools,
 | `WithName(name)` | 覆盖插件默认名 `tool_search`（同一 Runner 内需唯一）。 |
 
 语义索引选项（传给 `toolsearch.NewSemanticToolIndex`）：`WithVectorStore(...)` 选择向量库
-（默认内存）；`WithEmbeddingCache(cache)` 共享一个 `EmbeddingCache`，在重复索引或进程重启
-时跳过名称、描述和入参 schema 未变化的工具的重复 embedding；`WithEmbeddingStore(store)`
-接受任意 `EmbeddingStore` 实现（用于持久化或跨进程共享的缓存）。
+（默认内存）；`WithEmbeddingCache(cache)` 共享一个 `EmbeddingCache`，在同一进程内重复索引或
+新建索引时跳过名称、描述和入参 schema 未变化的工具的重复 embedding（内存缓存仅在进程
+生命周期内有效）；`WithEmbeddingStore(store)` 接受任意 `EmbeddingStore` 实现（用于持久化
+或跨进程共享的缓存——条目仅按工具内容作为键、不区分 embedder，请为每个 embedding 模型
+使用独立的 store）。
 
 ##### 语义（Embedding）搜索
 
