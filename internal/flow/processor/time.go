@@ -261,8 +261,9 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 
 // containsTimeInfo checks if the given content already contains the time information.
 func containsTimeInfo(content, timeInfo string) bool {
-	// Extract just the time part for comparison.
+	// Extract just the time part for comparison. The date-labeled context is
+	// compared with its label intact so an unrelated date elsewhere in the
+	// content is not mistaken for injected clock context.
 	timePart := strings.TrimPrefix(timeInfo, "The current time is: ")
-	timePart = strings.TrimPrefix(timePart, "The current date is: ")
 	return strings.Contains(content, timePart)
 }

@@ -532,3 +532,36 @@ func TestTimeRequestProcessor_ProcessRequest_DateRolloverPinnedWithinInvocation(
 		t.Fatalf("expected midnight rollover within one invocation to preserve date prefix: %q vs %q", req1.Messages[0].Content, req2.Messages[0].Content)
 	}
 }
+
+func TestTimeRequestProcessor_UnrelatedDateDoesNotSuppressClockContext(t *testing.T) {
+	// A date mentioned in the system message for other reasons must not be
+	// mistaken for injected clock context: the second request still receives
+	// the date context, and the pinned invocation keeps the messages stable.
+	processor := NewTimeRequestProcessor(
+		WithAddCurrentTime(true),
+		WithTimezone("UTC"),
+	)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	processor.nowFn = func() time.Time { return now }
+
+	inv := agent.NewInvocation()
+	req1 := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Summarize the report dated 2026-12-03."),
+		},
+	}
+	processor.ProcessRequest(context.Background(), inv, req1, nil)
+	if !strings.Contains(req1.Messages[0].Content, "The current date is:") {
+		t.Fatalf("expected clock context despite an unrelated date, got %q", req1.Messages[0].Content)
+	}
+
+	req2 := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Summarize the report dated 2026-12-03."),
+		},
+	}
+	processor.ProcessRequest(context.Background(), inv, req2, nil)
+	if req2.Messages[0].Content != req1.Messages[0].Content {
+		t.Fatalf("expected identical decoration across turns, got %q vs %q", req2.Messages[0].Content, req1.Messages[0].Content)
+	}
+}
