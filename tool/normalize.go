@@ -1460,7 +1460,9 @@ func (n *schemaNormalizer) assignTypeListBranches(node map[string]any, ptr strin
 		node["anyOf"] = branches
 		return
 	}
-	if !n.referencedPointers[joinPointer(ptr, "anyOf")] {
+	anyOfPtr := joinPointer(ptr, "anyOf")
+	anyOfReferenced := n.referencedPointers[anyOfPtr]
+	if !anyOfReferenced {
 		if merged, ok := intersectBranchLists(branches, existing); ok {
 			node["anyOf"] = merged
 			return
@@ -1468,9 +1470,51 @@ func (n *schemaNormalizer) assignTypeListBranches(node map[string]any, ptr strin
 	}
 	if len(names) == 1 {
 		node["type"] = names[0]
-	} else {
-		node["anyOf"] = append(existing, branches...)
+		return
 	}
+	nested := nestExistingAnyOfIntoTypeBranches(branches, existing)
+	if len(nested) > 0 {
+		if anyOfReferenced {
+			n.recordShiftBatch(map[string]string{
+				anyOfPtr: joinPointer(joinPointer(anyOfPtr, "0"), "anyOf"),
+			})
+		}
+		node["anyOf"] = nested
+		return
+	}
+	node["anyOf"] = append(existing, branches...)
+}
+
+func nestExistingAnyOfIntoTypeBranches(branches, existing []any) []any {
+	out := make([]any, 0, len(branches))
+	for _, rawBranch := range branches {
+		bMap, ok := rawBranch.(map[string]any)
+		if !ok {
+			continue
+		}
+		bType, _ := bMap["type"].(string)
+		if !hasCompatibleBranch(bType, existing) {
+			continue
+		}
+		cloned := shallowCopy(bMap)
+		cloned["anyOf"] = existing
+		out = append(out, cloned)
+	}
+	return out
+}
+
+func hasCompatibleBranch(targetType string, existing []any) bool {
+	for _, raw := range existing {
+		eMap, ok := raw.(map[string]any)
+		if !ok {
+			return true
+		}
+		eType, _ := eMap["type"].(string)
+		if _, compat := intersectTypes(targetType, eType); compat {
+			return true
+		}
+	}
+	return false
 }
 
 // keywordValueShape lists, for each keyword Schema holds as a typed field,

@@ -11,11 +11,13 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	tmcp "trpc.group/trpc-go/trpc-mcp-go"
 )
 
 func TestConvertMCPSchema_TypeArrays(t *testing.T) {
@@ -240,6 +242,22 @@ func TestConvertMCPSchema_ConstantWholeNumberTypesAsInteger(t *testing.T) {
 	require.JSONEq(t, `{"type":"integer","default":9007199254740995,"enum":[9007199254740993]}`, string(wire))
 	require.Contains(t, string(wire), "9007199254740993")
 	require.Contains(t, string(wire), "9007199254740995")
+
+	// Exercise raw []byte schema input, SSE data-frame capture, and canonical decimal edge cases.
+	rawSliceSchema := convertMCPSchemaToSchema([]byte(`{"const": 0.0, "default": {"nested": [1.5, -2.5]}}`))
+	require.Equal(t, "integer", rawSliceSchema.Type)
+	require.True(t, sameDecimalValue("+1.20e1", "12"))
+	require.True(t, sameDecimalValue("0.00", "-0"))
+	require.False(t, sameDecimalValue("1e500", "1"))
+	require.False(t, sameDecimalValue("1.2.3", "1.2"))
+	require.False(t, sameDecimalValue("", "0"))
+
+	_, capture := withRawToolSchemaCapture(context.Background())
+	capture.recordHTTPPayload([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"sse_tool\",\"inputSchema\":{\"const\":9007199254740993}}]}}\n\n"))
+	tools := []tmcp.Tool{{Name: "sse_tool"}}
+	capture.applyToTools(tools)
+	wrapped := newMCPTool(tools[0], nil)
+	require.Equal(t, []any{json.Number("9007199254740993")}, wrapped.Declaration().InputSchema.Enum)
 }
 
 func TestNormalizeSchemaReportsChanges(t *testing.T) {

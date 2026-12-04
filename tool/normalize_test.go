@@ -447,6 +447,16 @@ func TestNormalizeSchema_ReviewFollowUps(t *testing.T) {
 			`{"type": ["string", "null"], "anyOf": [{"enum": ["x"]}]}`,
 			`{"anyOf": [{"type": "string", "enum": ["x"]}]}`,
 			[]SchemaChange{{Path: "", Kind: SchemaChangeTypeList, Keys: []string{"anyOf", "type"}}})
+
+		requireNormalizedJSON(t,
+			`{"type": ["string", "null"], "pattern": "^a", "anyOf": [{"pattern": "z$"}]}`,
+			`{"anyOf": [{"type": "string", "pattern": "^a", "anyOf": [{"pattern": "z$"}]}, {"type": "null", "anyOf": [{"pattern": "z$"}]}]}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeTypeList, Keys: []string{"anyOf", "pattern", "type"}}})
+
+		requireNormalizedJSON(t,
+			`{"$defs": {"V": {"type": ["string", "null"], "pattern": "^a", "anyOf": [{"pattern": "z$"}]}}, "properties": {"r": {"$ref": "#/$defs/V/anyOf/0"}}}`,
+			`{"$defs": {"V": {"anyOf": [{"type": "string", "pattern": "^a", "anyOf": [{"pattern": "z$"}]}, {"type": "null", "anyOf": [{"pattern": "z$"}]}]}}, "properties": {"r": {"$ref": "#/$defs/V/anyOf/0/anyOf/0"}}}`,
+			[]SchemaChange{{Path: "$defs.V", Kind: SchemaChangeTypeList, Keys: []string{"anyOf", "pattern", "type"}}})
 	})
 
 	t.Run("local refs survive numeric property names, unclaimed keywords, and filtered branch shifts", func(t *testing.T) {
