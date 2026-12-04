@@ -211,6 +211,7 @@ type fileToolSet struct {
 	maxFileSize              int64
 	maxLinesPerRead          int
 	maxMatchesPerFile        int
+	engineV2                 bool
 	tools                    []tool.Tool
 	name                     string
 }
@@ -536,6 +537,9 @@ func (f *fileToolSet) matchFiles(
 ) ([]string, error) {
 	if pattern == "" {
 		return nil, errors.New("pattern cannot be empty")
+	}
+	if f != nil && f.engineV2 {
+		return f.matchFilesV2(targetPath, pattern, caseSensitive)
 	}
 	opts := []doublestar.GlobOption{}
 	if !caseSensitive {

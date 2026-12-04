@@ -159,6 +159,29 @@ func (f *fileToolSet) searchFile(
 		)
 	}
 	// Find files matching the pattern.
+	if f != nil && f.engineV2 {
+		entries, err := f.matchFilesWithTypeV2(targetPath, req.Pattern, req.CaseSensitive)
+		if err != nil {
+			rsp.Message = fmt.Sprintf("Error: %v", err)
+			return rsp, err
+		}
+		for _, entry := range entries {
+			relativePath := filepath.Join(reqPath, entry.relPath)
+			if entry.isDir {
+				rsp.Folders = append(rsp.Folders, relativePath)
+			} else {
+				rsp.Files = append(rsp.Files, relativePath)
+			}
+		}
+		rsp.Message = fmt.Sprintf(
+			"Found %d files and %d folders matching '%s' in %s",
+			len(rsp.Files),
+			len(rsp.Folders),
+			req.Pattern,
+			targetPath,
+		)
+		return rsp, nil
+	}
 	matches, err := f.matchFiles(targetPath, req.Pattern, req.CaseSensitive)
 	if err != nil {
 		rsp.Message = fmt.Sprintf("Error: %v", err)

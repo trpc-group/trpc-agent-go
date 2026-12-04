@@ -196,6 +196,9 @@ func (f *fileToolSet) searchContentLocal(
 	req *searchContentRequest,
 	re *regexp.Regexp,
 ) ([]*fileMatch, error) {
+	if f != nil && f.engineV2 {
+		return f.searchContentLocalV2(ctx, reqPath, req, re)
+	}
 	// When path is a file (or a cached workspace output file), search directly
 	// within that single file. Models commonly pass a file path in "path"
 	// together with a glob file_pattern like "*", which would otherwise be

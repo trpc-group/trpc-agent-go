@@ -209,6 +209,9 @@ func (f *fileToolSet) readFileFromDiskOrCache(
 	req *readFileRequest,
 	rsp *readFileResponse,
 ) error {
+	if f != nil && f.engineV2 {
+		return f.readFileFromDiskOrCacheV2(ctx, req, rsp)
+	}
 	filePath, err := f.resolveReadPath(req.FileName)
 	if err != nil {
 		rsp.Message = fmt.Sprintf("Error: %v", err)
