@@ -140,6 +140,7 @@ func (c *protocolClient) SessionUpdate(
 		)
 		return nil
 	}
+	turn.observeToolCall(notification.Update)
 	if err := turn.enqueue(notification); err != nil {
 		invocationID := ""
 		if turn.invocation != nil {

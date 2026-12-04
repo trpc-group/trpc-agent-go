@@ -274,6 +274,19 @@ func TestPermissionCancellationReturnsCancelled(t *testing.T) {
 	requirePermissionCancelled(t, <-response)
 }
 
+func TestPermissionContextCanceledChecksRequestContext(t *testing.T) {
+	t.Parallel()
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	cancelRequest()
+	require.True(t, permissionContextCanceled(requestCtx, context.Background(), nil))
+	require.ErrorIs(
+		t,
+		permissionContextError(requestCtx, context.Background(), nil),
+		context.Canceled,
+	)
+}
+
 func TestPermissionCallbacksUseInvocationContext(t *testing.T) {
 	t.Parallel()
 
@@ -507,6 +520,91 @@ func TestPermissionToolNameFallsBackFromBlankProgrammaticName(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "write_file", projected.ToolName)
 	require.Equal(t, "write_file", projected.Declaration.Name)
+}
+
+func TestPermissionResolvesToolCallStateFromActiveTurn(t *testing.T) {
+	t.Parallel()
+
+	var policyRequest *tool.PermissionRequest
+	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		_ context.Context,
+		request *tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		policyRequest = request
+		return tool.AllowPermission(), nil
+	}))
+	turn.updates = make(chan acpsdk.SessionNotification, 1)
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+	client := testProtocolClientWithTurns(turns)
+
+	err := client.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+		SessionId: "session-1",
+		Update: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-1",
+				Name:       acpsdk.Ptr("read_file"),
+				Title:      "Read file",
+				Kind:       acpsdk.ToolKindRead,
+				RawInput:   map[string]any{"path": "README.md"},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	request := permissionTestRequest("session-1")
+	request.ToolCall = acpsdk.ToolCallUpdate{ToolCallId: "call-1"}
+	response, err := client.RequestPermission(context.Background(), request)
+	require.NoError(t, err)
+	requirePermissionSelected(t, response, "allow-once")
+	require.NotNil(t, policyRequest)
+	require.Equal(t, "read_file", policyRequest.ToolName)
+	require.JSONEq(t, `{"path":"README.md"}`, string(policyRequest.Arguments))
+	require.True(t, policyRequest.Metadata.ReadOnly)
+	require.True(t, policyRequest.Metadata.SearchOrRead)
+	require.Equal(t, "Read file", policyRequest.Declaration.Description)
+}
+
+func TestPermissionExplicitToolCallFieldsOverrideActiveTurn(t *testing.T) {
+	t.Parallel()
+
+	var policyRequest *tool.PermissionRequest
+	turn := activeTurnWithPolicy(tool.PermissionPolicyFunc(func(
+		_ context.Context,
+		request *tool.PermissionRequest,
+	) (tool.PermissionDecision, error) {
+		policyRequest = request
+		return tool.AllowPermission(), nil
+	}))
+	turn.updates = make(chan acpsdk.SessionNotification, 1)
+	turns := newActiveTurnRegistry()
+	turns.set("session-1", turn)
+	client := testProtocolClientWithTurns(turns)
+
+	err := client.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+		SessionId: "session-1",
+		Update: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-1",
+				Name:       acpsdk.Ptr("read_file"),
+				Title:      "Read file",
+				Kind:       acpsdk.ToolKindRead,
+				RawInput:   map[string]any{"path": "README.md"},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	response, err := client.RequestPermission(
+		context.Background(),
+		permissionTestRequest("session-1"),
+	)
+	require.NoError(t, err)
+	requirePermissionSelected(t, response, "allow-once")
+	require.NotNil(t, policyRequest)
+	require.Equal(t, "write_file", policyRequest.ToolName)
+	require.JSONEq(t, `{"path":"file.txt"}`, string(policyRequest.Arguments))
+	require.True(t, policyRequest.Metadata.Destructive)
 }
 
 func activeTurnWithPolicy(policy tool.PermissionPolicy) *activeTurn {
