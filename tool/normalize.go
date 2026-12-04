@@ -560,6 +560,9 @@ func (n *schemaNormalizer) mergeSchemaInto(dst map[string]any, path string, memb
 
 // pickStricterNumber applies pick to two allOf-bound numbers, or keeps the
 // existing one when the incoming value is not a number.
+// pickStricterNumber keeps the operand whose float64 value pick selects,
+// preserving the winning operand's original representation so an exact
+// json.Number token above 2^53 survives the merge instead of rounding.
 func pickStricterNumber(existing, incoming any, pick func(float64, float64) float64) any {
 	x, okX := jsonNumber(existing)
 	if !okX {
@@ -569,7 +572,10 @@ func pickStricterNumber(existing, incoming any, pick func(float64, float64) floa
 	if !okY {
 		return existing
 	}
-	return pick(x, y)
+	if pick(x, y) == x {
+		return existing
+	}
+	return incoming
 }
 
 // jsonNumber reads a decoded JSON number for ordering. A whole-number
