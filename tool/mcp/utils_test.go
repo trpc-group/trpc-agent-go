@@ -510,6 +510,15 @@ func TestConvertMCPSchema_TupleAndPrefixItems(t *testing.T) {
 		"items": [{"type": "string"}, {"type": "integer"}]
 	}`, `{
 		"type": "array",
+		"items": {"anyOf": [{"type": "string"}, {"type": "integer"}, {}]}
+	}`)
+
+	requireConvertedJSON(t, `{
+		"type": "array",
+		"items": [{"type": "string"}, {"type": "integer"}],
+		"additionalItems": false
+	}`, `{
+		"type": "array",
 		"items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
 	}`)
 

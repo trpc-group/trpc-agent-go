@@ -111,6 +111,49 @@ func TestToolSet_HTTPTypeUnionSchema(t *testing.T) {
 	}
 }
 
+func TestToolSet_StreamableHTTP_PreservesLargeIntegerConstThroughDiscovery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		idBytes, _ := json.Marshal(request.ID)
+		switch request.Method {
+		case "initialize":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(idBytes) + `,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"precision-test","version":"1.0.0"}}}`))
+		case "tools/list":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(idBytes) + `,"result":{"tools":[{"name":"snowflake","inputSchema":{"type":"object","properties":{"id":{"const":9007199254740993}}},"outputSchema":{"type":"object","properties":{"seq":{"const":9007199254740995}}}}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(idBytes) + `,"result":{"content":[]}}`))
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	toolSet := NewMCPToolSet(
+		ConnectionConfig{Transport: "streamable", ServerURL: server.URL},
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, toolSet.Close()) }()
+	require.NoError(t, toolSet.Init(ctx))
+
+	tools := toolSet.Tools(ctx)
+	require.Len(t, tools, 1)
+	decl := tools[0].Declaration()
+	require.Equal(t, []any{json.Number("9007199254740993")}, decl.InputSchema.Properties["id"].Enum)
+	require.Equal(t, []any{json.Number("9007199254740995")}, decl.OutputSchema.Properties["seq"].Enum)
+}
+
 // TestToolSet_PerRequestHeadersViaBeforeRequest verifies that a user-supplied
 // mcp.WithHTTPBeforeRequest hook (passed through WithMCPOptions) observes the
 // per-call context for every outgoing MCP HTTP request, so callers can read

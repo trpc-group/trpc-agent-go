@@ -212,15 +212,29 @@ func TestNormalizeSchema_DraftThreeRequiredOnProperty(t *testing.T) {
 }
 
 func TestNormalizeSchema_TupleItemsCollapse(t *testing.T) {
+	// Absent or true additionalItems allows any trailing value; false closes the
+	// tuple; an object additionalItems joins the position union.
 	requireNormalizedJSON(t,
 		`{"type": "array", "items": [{"type": "string"}, {"type": "integer"}]}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}, {}]}}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
+	requireNormalizedJSON(t,
+		`{"type": "array", "items": [{"type": "string"}], "additionalItems": true}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {}]}}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
+	requireNormalizedJSON(t,
+		`{"type": "array", "items": [{"type": "string"}, {"type": "integer"}], "additionalItems": false}`,
 		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
+	requireNormalizedJSON(t,
+		`{"type": "array", "items": [{"type": "string"}], "additionalItems": {"type": "number"}}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}}`,
 		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
 }
 
 func TestNormalizeSchema_NestedPathChangeRecords(t *testing.T) {
 	requireNormalizedJSON(t,
-		`{"type": "object", "properties": {"params": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}]}}}`,
+		`{"type": "object", "properties": {"params": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}], "additionalItems": false}}}`,
 		`{"type": "object", "properties": {"params": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}}}`,
 		[]SchemaChange{{Path: "properties.params.items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
 }
@@ -479,5 +493,39 @@ func TestNormalizeSchema_ReviewFollowUps(t *testing.T) {
 				{Path: "", Kind: SchemaChangeAllOfMerge, Keys: []string{"allOf", "pattern", "type"}},
 				{Path: "pattern", Kind: SchemaChangeMalformed, Keys: []string{"pattern"}},
 			})
+	})
+
+	t.Run("data-valued keywords keep literal $ref maps untouched", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"anyOf": [false, {"type": "object"}], "default": {"$ref": "#/anyOf/1"}, "properties": {"default": {"$ref": "#/anyOf/1"}}}`,
+			`{"anyOf": [{"type": "object"}], "default": {"$ref": "#/anyOf/1"}, "properties": {"default": {"$ref": "#/anyOf/0"}}}`,
+			[]SchemaChange{{Path: "anyOf", Kind: SchemaChangeBoolean, Keys: []string{"anyOf"}}})
+	})
+
+	t.Run("refs into allOf, prefixItems, legacy tuple items, and branch intersections stay resolvable", func(t *testing.T) {
+		requireNormalizedJSON(t,
+			`{"allOf": [{"properties": {"a": {"type": "string"}}}], "properties": {"b": {"$ref": "#/allOf/0/properties/a"}}}`,
+			`{"properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}}}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeAllOfMerge, Keys: []string{"allOf", "properties"}}})
+
+		requireNormalizedJSON(t,
+			`{"allOf": [{"type": "object", "properties": {"a": {"type": "string"}}}], "properties": {"b": {"$ref": "#/allOf/0"}}}`,
+			`{"type": "object", "allOf": [{"type": "object", "properties": {"a": {"type": "string"}}}], "properties": {"a": {"type": "string"}, "b": {"$ref": "#/allOf/0"}}}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeAllOfMerge, Keys: []string{"allOf", "properties"}}})
+
+		requireNormalizedJSON(t,
+			`{"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "number"}, "properties": {"p": {"$ref": "#/prefixItems/0"}, "t": {"$ref": "#/items"}}}`,
+			`{"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}, "properties": {"p": {"$ref": "#/items/anyOf/0"}, "t": {"$ref": "#/items/anyOf/1"}}}`,
+			[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
+
+		requireNormalizedJSON(t,
+			`{"type": "array", "items": [{"type": "string"}], "additionalItems": false, "properties": {"p": {"$ref": "#/items/0"}}}`,
+			`{"type": "array", "items": {"anyOf": [{"type": "string"}]}, "properties": {"p": {"$ref": "#/items/anyOf/0"}}}`,
+			[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"items"}}})
+
+		requireNormalizedJSON(t,
+			`{"anyOf": [{"type": "boolean"}, {"type": "string"}], "oneOf": [{"type": "string"}], "properties": {"b": {"$ref": "#/anyOf/0"}, "s": {"$ref": "#/oneOf/0"}}}`,
+			`{"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "string"}], "properties": {"b": {"$ref": "#/anyOf/0"}, "s": {"$ref": "#/anyOf/2"}}}`,
+			[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf", "properties"}}})
 	})
 }
