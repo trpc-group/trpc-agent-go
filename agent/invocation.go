@@ -1581,7 +1581,7 @@ func (inv *Invocation) Clone(invocationOpts ...InvocationOptions) *Invocation {
 		ArtifactService: inv.ArtifactService,
 		Plugins:         inv.Plugins,
 		noticeMu:        inv.noticeMu,
-		noticeChannels:  inv.noticeChannels,
+		noticeChannels:  inv.noticeChannelsRef(),
 		eventFilterKey:  inv.eventFilterKey,
 		parent:          inv,
 		state:           inv.cloneState(),
@@ -1644,7 +1644,7 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 		MemoryService:        inv.MemoryService,
 		MemoryReader:         inv.MemoryReader,
 		ArtifactService:      inv.ArtifactService,
-		noticeChannels:       inv.noticeChannels,
+		noticeChannels:       inv.noticeChannelsRef(),
 		noticeMu:             inv.noticeMu,
 		eventFilterKey:       inv.eventFilterKey,
 		parent:               inv.parent,
@@ -1689,7 +1689,14 @@ func (inv *Invocation) SyncView(view *Invocation) {
 	inv.MemoryService = view.MemoryService
 	inv.MemoryReader = view.MemoryReader
 	inv.ArtifactService = view.ArtifactService
-	inv.noticeChannels = view.noticeChannels
+	viewNoticeChannels := view.noticeChannelsRef()
+	if inv.noticeMu != nil {
+		inv.noticeMu.Lock()
+		inv.noticeChannels = viewNoticeChannels
+		inv.noticeMu.Unlock()
+	} else {
+		inv.noticeChannels = viewNoticeChannels
+	}
 	inv.noticeMu = view.noticeMu
 	inv.eventFilterKey = view.eventFilterKey
 	inv.parent = view.parent
@@ -2379,6 +2386,17 @@ func (inv *Invocation) NotifyCompletion(ctx context.Context, key string) error {
 	}
 
 	return nil
+}
+
+func (inv *Invocation) noticeChannelsRef() map[string]chan any {
+	if inv == nil {
+		return nil
+	}
+	if inv.noticeMu != nil {
+		inv.noticeMu.Lock()
+		defer inv.noticeMu.Unlock()
+	}
+	return inv.noticeChannels
 }
 
 // CleanupNotice cleanup all notice channel
