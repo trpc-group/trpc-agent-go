@@ -483,11 +483,14 @@ func TestV2_ReviewFixes(t *testing.T) {
 		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
 		require.NoError(t, err)
 		fV2 := tsV2.(*fileToolSet)
-		start, end := v2ReadRange(&readFileRequest{
+		rsp, err := fV2.readFile(ctx, &readFileRequest{
+			FileName:  "three.txt",
 			StartLine: intPtr(2),
 			NumLines:  intPtr(math.MaxInt),
-		}, fV2)
-		assert.True(t, end > start, "clamped end must stay positive")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "two\nthree\n", rsp.Contents)
+		assert.Contains(t, rsp.Message, "end line: 4")
 	})
 
 	t.Run("NUL after the requested window still rejects the read", func(t *testing.T) {
@@ -507,40 +510,186 @@ func TestV2_ReviewFixes(t *testing.T) {
 		require.Contains(t, rsp.Message, "text file")
 	})
 
-	t.Run("NUL after early content-search matches discards the file", func(t *testing.T) {
+	t.Run("sniffed MIME type survives reader buffer refill before late NUL", func(t *testing.T) {
+		tempDir := t.TempDir()
+		// Exceed the 64 KiB reader buffer with plain ASCII text so the initial
+		// Peek buffer is overwritten before scanning encounters PNG header + NUL.
+		content := strings.Repeat("a", 70*1024) + "\n\x89PNG\r\n\x1a\n\x00\n"
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "refillNul.txt"), []byte(content), 0o644))
+		tsV2, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(256*1024))
+		require.NoError(t, err)
+		fV2 := tsV2.(*fileToolSet)
+		rsp, err := fV2.readFile(ctx, &readFileRequest{
+			FileName:  "refillNul.txt",
+			StartLine: intPtr(1),
+			NumLines:  intPtr(1),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "text/plain")
+		assert.NotContains(t, err.Error(), "image/png")
+		assert.Contains(t, rsp.Message, "text/plain")
+	})
+
+	t.Run("NUL after early content-search matches discards the file in V1 and V2", func(t *testing.T) {
 		tempDir := t.TempDir()
 		content := strings.Repeat("a", 600) + "\nneedle\nwith\x00nul\n"
 		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "lateNulNeedle.txt"), []byte(content), 0o644))
-		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
+
+		tsV1, err := NewToolSet(WithBaseDir(tempDir), WithEngineV2(false))
 		require.NoError(t, err)
-		fV2 := tsV2.(*fileToolSet)
-		sc, err := fV2.searchContent(ctx, &searchContentRequest{
+		fV1 := tsV1.(*fileToolSet)
+		scV1, err := fV1.searchContent(ctx, &searchContentRequest{
 			FilePattern:       "lateNulNeedle.txt",
 			ContentPattern:    "needle",
 			FileCaseSensitive: true,
 		})
 		require.NoError(t, err)
-		for _, fm := range sc.FileMatches {
-			assert.Empty(t, fm.Matches, "a NUL anywhere in the file must discard its matches")
-		}
-	})
-
-	t.Run("directory-requiring patterns never match regular files", func(t *testing.T) {
-		tempDir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "leaf"), []byte("x"), 0o644))
-		require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "branch"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "branch", "y.go"), []byte("y"), 0o644))
+		assert.Empty(t, scV1.FileMatches, "v1 must discard files containing a NUL beyond byte 512")
 
 		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
 		require.NoError(t, err)
 		fV2 := tsV2.(*fileToolSet)
-		sf, err := fV2.searchFile(ctx, &searchFileRequest{Pattern: "leaf/**"})
+		scV2, err := fV2.searchContent(ctx, &searchContentRequest{
+			FilePattern:       "lateNulNeedle.txt",
+			ContentPattern:    "needle",
+			FileCaseSensitive: true,
+		})
 		require.NoError(t, err)
-		assert.NotContains(t, sf.Files, "leaf", "leaf/** must not match a regular file")
+		assert.Empty(t, scV2.FileMatches, "v2 must discard files containing a NUL beyond byte 512")
+	})
 
-		sfBranch, err := fV2.searchFile(ctx, &searchFileRequest{Pattern: "branch/**"})
+	t.Run("in-memory content search skips NUL-containing files", func(t *testing.T) {
+		inv := agent.NewInvocation()
+		toolcache.StoreSkillRunOutputFiles(inv, []codeexecutor.File{
+			{Name: "nul.txt", Content: "needle\nwith\x00nul\n", MIMEType: "text/plain"},
+			{Name: "clean.txt", Content: "needle\nok\n", MIMEType: "text/plain"},
+		})
+		invCtx := agent.NewInvocationContext(context.Background(), inv)
+
+		for _, v2 := range []bool{false, true} {
+			ts, err := NewToolSet(WithBaseDir(t.TempDir()), WithEngineV2(v2))
+			require.NoError(t, err)
+			f := ts.(*fileToolSet)
+
+			refRes, err := f.searchContent(invCtx, &searchContentRequest{
+				FilePattern:    "workspace://nul.txt",
+				ContentPattern: "needle",
+			})
+			require.NoError(t, err)
+			assert.Empty(t, refRes.FileMatches)
+
+			listRes, err := f.searchContent(invCtx, &searchContentRequest{
+				Path:           "workspace://",
+				FilePattern:    "*.txt",
+				ContentPattern: "needle",
+			})
+			require.NoError(t, err)
+			require.Len(t, listRes.FileMatches, 1)
+			assert.Equal(t, "workspace://clean.txt", listRes.FileMatches[0].FilePath)
+		}
+	})
+
+	t.Run("anchored literal regex still runs full regex match in V2", func(t *testing.T) {
+		tempDir := t.TempDir()
+		require.NoError(t, os.WriteFile(
+			filepath.Join(tempDir, "anchors.txt"),
+			[]byte("prefix needle suffix\nneedle\n"),
+			0o644,
+		))
+		tsV1, err := NewToolSet(WithBaseDir(tempDir), WithEngineV2(false))
 		require.NoError(t, err)
-		assert.Contains(t, sfBranch.Files, "branch/y.go", "branch/** still matches inside a directory")
+		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
+		require.NoError(t, err)
+
+		req := &searchContentRequest{
+			FilePattern:          "anchors.txt",
+			ContentPattern:       "^needle$",
+			FileCaseSensitive:    true,
+			ContentCaseSensitive: true,
+		}
+		scV1, err := tsV1.(*fileToolSet).searchContent(ctx, req)
+		require.NoError(t, err)
+		scV2, err := tsV2.(*fileToolSet).searchContent(ctx, req)
+		require.NoError(t, err)
+		require.Len(t, scV2.FileMatches, 1)
+		require.Len(t, scV2.FileMatches[0].Matches, 1)
+		assert.Equal(t, 2, scV2.FileMatches[0].Matches[0].LineNumber)
+		assert.Equal(t, scV1.FileMatches, scV2.FileMatches)
+	})
+
+	t.Run("directory-aware and recursive wildcard patterns match V1 parity", func(t *testing.T) {
+		tempDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "leaf"), []byte("needle\n"), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "branch"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "branch", "y.go"), []byte("needle\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "branch", "branch"), []byte("needle\n"), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "src", "sub"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "src", "a.go"), []byte("needle\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "src", "sub", "b.go"), []byte("needle\n"), 0o644))
+
+		tsV1, err := NewToolSet(WithBaseDir(tempDir), WithEngineV2(false))
+		require.NoError(t, err)
+		fV1 := tsV1.(*fileToolSet)
+
+		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
+		require.NoError(t, err)
+		fV2 := tsV2.(*fileToolSet)
+
+		patterns := []string{
+			"leaf/**",
+			"branch/**",
+			"**/**",
+			"**/branch/**",
+			"*/",
+			"src/*/",
+			"**/",
+		}
+		for _, pat := range patterns {
+			sfV1, err := fV1.searchFile(ctx, &searchFileRequest{Pattern: pat, CaseSensitive: true})
+			require.NoError(t, err, "v1 searchFile(%q)", pat)
+			sfV2, err := fV2.searchFile(ctx, &searchFileRequest{Pattern: pat, CaseSensitive: true})
+			require.NoError(t, err, "v2 searchFile(%q)", pat)
+			slices.Sort(sfV1.Files)
+			slices.Sort(sfV2.Files)
+			slices.Sort(sfV1.Folders)
+			slices.Sort(sfV2.Folders)
+			if pat == "**/**" {
+				// doublestar.Glob visits nested "**" segments multiple times without deduplicating.
+				sfV1.Files = slices.Compact(sfV1.Files)
+				sfV1.Folders = slices.Compact(sfV1.Folders)
+			}
+			assert.Equal(t, sfV1.Files, sfV2.Files, "files parity for pattern %q", pat)
+			assert.Equal(t, sfV1.Folders, sfV2.Folders, "folders parity for pattern %q", pat)
+
+			scV1, err := fV1.searchContent(ctx, &searchContentRequest{
+				FilePattern:          pat,
+				ContentPattern:       "needle",
+				FileCaseSensitive:    true,
+				ContentCaseSensitive: true,
+			})
+			require.NoError(t, err, "v1 searchContent(%q)", pat)
+			scV2, err := fV2.searchContent(ctx, &searchContentRequest{
+				FilePattern:          pat,
+				ContentPattern:       "needle",
+				FileCaseSensitive:    true,
+				ContentCaseSensitive: true,
+			})
+			require.NoError(t, err, "v2 searchContent(%q)", pat)
+			pathsV1 := make([]string, len(scV1.FileMatches))
+			for i, m := range scV1.FileMatches {
+				pathsV1[i] = m.FilePath
+			}
+			pathsV2 := make([]string, len(scV2.FileMatches))
+			for i, m := range scV2.FileMatches {
+				pathsV2[i] = m.FilePath
+			}
+			slices.Sort(pathsV1)
+			slices.Sort(pathsV2)
+			if pat == "**/**" {
+				pathsV1 = slices.Compact(pathsV1)
+			}
+			assert.Equal(t, pathsV1, pathsV2, "content search parity for pattern %q", pat)
+		}
 	})
 
 	t.Run("ranged read honours cancellation", func(t *testing.T) {
@@ -559,31 +708,65 @@ func TestV2_ReviewFixes(t *testing.T) {
 		require.Error(t, err, "cancelled context must stop the ranged read")
 	})
 
-	t.Run("oversized selected line is rejected while accumulating", func(t *testing.T) {
+	t.Run("oversized selected line reports attempted size and streams >64KiB rejection", func(t *testing.T) {
 		tempDir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "huge.txt"), []byte(strings.Repeat("x", 300)), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "short_over.txt"), []byte(strings.Repeat("x", 300)), 0o644))
+		tsShort, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(64))
+		require.NoError(t, err)
+		_, err = tsShort.(*fileToolSet).readFile(ctx, &readFileRequest{
+			FileName:  "short_over.txt",
+			StartLine: intPtr(1),
+			NumLines:  intPtr(1),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file is too large: 300 > 64")
+
+		// A single line longer than the 64 KiB reader buffer exercises
+		// v2BufferFullFragment while streaming and fails before EOF.
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "long_over.txt"), []byte(strings.Repeat("y", 150*1024)), 0o644))
+		tsLong, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(80*1024))
+		require.NoError(t, err)
+		_, err = tsLong.(*fileToolSet).readFile(ctx, &readFileRequest{
+			FileName:  "long_over.txt",
+			StartLine: intPtr(1),
+			NumLines:  intPtr(1),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("file is too large: %d > %d", 128*1024, 80*1024))
+	})
+
+	t.Run("unselected >64KiB line after full-budget output does not trigger size error", func(t *testing.T) {
+		tempDir := t.TempDir()
+		// Line 1 exactly fills the 64-byte maxFileSize; line 2 exceeds the
+		// 64 KiB reader buffer and is outside the requested range.
+		content := strings.Repeat("a", 64) + "\n" + strings.Repeat("b", 150*1024)
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "exact_then_long.txt"), []byte(content), 0o644))
 		tsV2, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(64))
 		require.NoError(t, err)
-		fV2 := tsV2.(*fileToolSet)
-		// A single unbroken 300-byte line exceeds the 64-byte cap mid-stream.
-		_, err = fV2.readFile(ctx, &readFileRequest{FileName: "huge.txt", StartLine: intPtr(1), NumLines: intPtr(1)})
-		require.Error(t, err, "accumulating a line beyond the cap must fail")
+		rsp, err := tsV2.(*fileToolSet).readFile(ctx, &readFileRequest{
+			FileName:  "exact_then_long.txt",
+			StartLine: intPtr(1),
+			NumLines:  intPtr(1),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, strings.Repeat("a", 64), rsp.Contents)
+		assert.Contains(t, rsp.Message, "total lines: 2")
 	})
 }
 
 func intPtr(i int) *int { return &i }
 
 func TestV2_MaxMatchesAllContentPaths(t *testing.T) {
-	// Six matching lines in one stored workspace file; the cap must apply to
-	// the skill-run workspace search, the skill-cache single-path search, and
-	// the workspace content listing, with the same truncation message as the
-	// disk path, and a non-positive cap leaves results unbounded.
-	newStoredCtx := func(t *testing.T) context.Context {
+	newStoredCtx := func(t *testing.T, entryName string, matchCount int) context.Context {
+		t.Helper()
 		inv := agent.NewInvocation()
-		content := "needle 1\nplain\nneedle 2\nneedle 3\nneedle 4\nneedle 5\nneedle 6\n"
+		var b strings.Builder
+		for i := 1; i <= matchCount; i++ {
+			fmt.Fprintf(&b, "needle %d\n", i)
+		}
 		toolcache.StoreSkillRunOutputFiles(inv, []codeexecutor.File{
 			{Name: ".", Content: "ignored", MIMEType: "text/plain"},
-			{Name: "report.txt", Content: content, MIMEType: "text/plain"},
+			{Name: entryName, Content: b.String(), MIMEType: "text/plain"},
 		})
 		return agent.NewInvocationContext(context.Background(), inv)
 	}
@@ -598,25 +781,35 @@ func TestV2_MaxMatchesAllContentPaths(t *testing.T) {
 		tsV2, err := NewToolSetV2(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
 		require.NoError(t, err)
 		fV2 := tsV2.(*fileToolSet)
-		sc, err := fV2.searchContent(newStoredCtx(t), req)
+		sc, err := fV2.searchContent(newStoredCtx(t, "report.txt", 6), req)
 		require.NoError(t, err)
-		require.NotEmpty(t, sc.FileMatches)
-		for _, fm := range sc.FileMatches {
-			require.LessOrEqual(t, len(fm.Matches), 2, "workspace path result must be capped")
-			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
-		}
+		require.Len(t, sc.FileMatches, 1)
+		assert.Len(t, sc.FileMatches[0].Matches, 2)
+		assert.Contains(t, sc.FileMatches[0].Message, "Found 6 matches")
+		assert.Contains(t, sc.FileMatches[0].Message, "showing first 2")
 	})
 
 	t.Run("skill-cache search is capped", func(t *testing.T) {
-		tsV1, err := NewToolSet(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
-		require.NoError(t, err)
-		fV1 := tsV1.(*fileToolSet)
-		sc, err := fV1.searchContent(newStoredCtx(t), req)
-		require.NoError(t, err)
-		require.NotEmpty(t, sc.FileMatches)
-		for _, fm := range sc.FileMatches {
-			require.LessOrEqual(t, len(fm.Matches), 2, "skill-cache path result must be capped")
-			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
+		// Store reports/report.txt without an entry named "reports", and pass a
+		// local Path + FilePattern so fileref.TryRead and searchSinglePath miss
+		// and execution reaches searchSkillCache.
+		cacheCtx := newStoredCtx(t, "reports/report.txt", 6)
+		cacheReq := &searchContentRequest{
+			Path:                 "reports",
+			FilePattern:          "report.txt",
+			ContentPattern:       "needle",
+			FileCaseSensitive:    true,
+			ContentCaseSensitive: true,
+		}
+		for _, v2 := range []bool{false, true} {
+			ts, err := NewToolSet(WithBaseDir(t.TempDir()), WithEngineV2(v2), WithMaxMatchesPerFile(2))
+			require.NoError(t, err)
+			sc, err := ts.(*fileToolSet).searchContent(cacheCtx, cacheReq)
+			require.NoError(t, err)
+			require.Len(t, sc.FileMatches, 1)
+			assert.Len(t, sc.FileMatches[0].Matches, 2)
+			assert.Contains(t, sc.FileMatches[0].Message, "Found 6 matches")
+			assert.Contains(t, sc.FileMatches[0].Message, "showing first 2")
 		}
 	})
 
@@ -624,31 +817,134 @@ func TestV2_MaxMatchesAllContentPaths(t *testing.T) {
 		tsV1, err := NewToolSet(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
 		require.NoError(t, err)
 		fV1 := tsV1.(*fileToolSet)
-		ctx := newStoredCtx(t)
 		listReq := &searchContentRequest{
+			Path:                 "workspace://",
 			FilePattern:          "*.txt",
 			ContentPattern:       "needle",
 			FileCaseSensitive:    true,
 			ContentCaseSensitive: true,
 		}
-		matches := fV1.searchWorkspaceContent(ctx, "", listReq, regexp.MustCompile(`needle`))
-		require.NotEmpty(t, matches)
-		for _, fm := range matches {
-			require.LessOrEqual(t, len(fm.Matches), 2, "workspace listing result must be capped")
-			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
-		}
+		sc, err := fV1.searchContent(newStoredCtx(t, "report.txt", 6), listReq)
+		require.NoError(t, err)
+		require.Len(t, sc.FileMatches, 1)
+		assert.Equal(t, "workspace://report.txt", sc.FileMatches[0].FilePath)
+		assert.Len(t, sc.FileMatches[0].Matches, 2)
+		assert.Contains(t, sc.FileMatches[0].Message, "Found 6 matches")
+		assert.Contains(t, sc.FileMatches[0].Message, "showing first 2")
 	})
 
-	t.Run("zero cap leaves results unbounded", func(t *testing.T) {
-		tsV2, err := NewToolSetV2(WithBaseDir(t.TempDir()))
+	t.Run("zero cap leaves >40 matches unbounded while default caps at 40", func(t *testing.T) {
+		ctx50 := newStoredCtx(t, "report.txt", 50)
+
+		tsDefault, err := NewToolSetV2(WithBaseDir(t.TempDir()))
 		require.NoError(t, err)
-		fV2 := tsV2.(*fileToolSet)
-		sc, err := fV2.searchContent(newStoredCtx(t), req)
+		scDefault, err := tsDefault.(*fileToolSet).searchContent(ctx50, req)
 		require.NoError(t, err)
-		require.NotEmpty(t, sc.FileMatches)
-		for _, fm := range sc.FileMatches {
-			assert.Len(t, fm.Matches, 6, "uncapped result keeps every match")
-			assert.Contains(t, fm.Message, "Found 6 matches")
-		}
+		require.Len(t, scDefault.FileMatches, 1)
+		assert.Len(t, scDefault.FileMatches[0].Matches, 40)
+		assert.Contains(t, scDefault.FileMatches[0].Message, "Found 50 matches")
+		assert.Contains(t, scDefault.FileMatches[0].Message, "showing first 40")
+
+		tsZero, err := NewToolSetV2(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(0))
+		require.NoError(t, err)
+		scZero, err := tsZero.(*fileToolSet).searchContent(ctx50, req)
+		require.NoError(t, err)
+		require.Len(t, scZero.FileMatches, 1)
+		assert.Len(t, scZero.FileMatches[0].Matches, 50)
+		assert.Contains(t, scZero.FileMatches[0].Message, "Found 50 matches")
+		assert.NotContains(t, scZero.FileMatches[0].Message, "showing first")
 	})
+}
+
+func TestV2_EdgeCasesAndErrorContracts(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "empty.txt"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "utf8bad.txt"), []byte("ok\xffline\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "big.txt"), []byte(strings.Repeat("z", 200)), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "subdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "subdir", "target.txt"), []byte("needle\n"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(tempDir, "subdir", "target.txt"), filepath.Join(tempDir, "file_link.txt")))
+	require.NoError(t, os.Symlink(filepath.Join(tempDir, "subdir"), filepath.Join(tempDir, "subdir", "cycle")))
+
+	tsV2, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(100))
+	require.NoError(t, err)
+	fV2 := tsV2.(*fileToolSet)
+
+	// Empty file read and empty file content search.
+	emptyRsp, err := fV2.readFile(ctx, &readFileRequest{FileName: "empty.txt"})
+	require.NoError(t, err)
+	assert.Empty(t, emptyRsp.Contents)
+	assert.Contains(t, emptyRsp.Message, "empty")
+
+	emptySearch, err := fV2.searchContent(ctx, &searchContentRequest{
+		FilePattern:    "empty.txt",
+		ContentPattern: "^$",
+	})
+	require.NoError(t, err)
+	require.Len(t, emptySearch.FileMatches, 1)
+	require.Len(t, emptySearch.FileMatches[0].Matches, 1)
+
+	// Directory, missing file, cache fallback, unranged oversize, invalid UTF-8, and start_line out of range.
+	_, err = fV2.readFile(ctx, &readFileRequest{FileName: "subdir"})
+	require.Error(t, err)
+
+	_, err = fV2.readFile(ctx, &readFileRequest{FileName: "missing.txt"})
+	require.Error(t, err)
+
+	inv := agent.NewInvocation()
+	toolcache.StoreSkillRunOutputFiles(inv, []codeexecutor.File{
+		{Name: "cached_only.txt", Content: "from cache\n", MIMEType: "text/plain"},
+	})
+	invCtx := agent.NewInvocationContext(ctx, inv)
+	cacheRsp, err := fV2.readFile(invCtx, &readFileRequest{FileName: "cached_only.txt"})
+	require.NoError(t, err)
+	assert.Equal(t, "from cache\n", cacheRsp.Contents)
+
+	_, err = fV2.readFile(ctx, &readFileRequest{FileName: "big.txt"})
+	require.Error(t, err)
+
+	utf8Rsp, err := fV2.readFile(ctx, &readFileRequest{FileName: "utf8bad.txt"})
+	require.NoError(t, err)
+	assert.Contains(t, utf8Rsp.Message, "invalid UTF-8")
+
+	_, err = fV2.readFile(ctx, &readFileRequest{
+		FileName:  "utf8bad.txt",
+		StartLine: intPtr(99),
+		NumLines:  intPtr(1),
+	})
+	require.Error(t, err)
+
+	// readMultipleFiles exercises matchFilesV2; symlinks and cycles terminate cleanly.
+	multiRsp, err := fV2.readMultipleFiles(ctx, &readMultipleFilesRequest{
+		Patterns: []string{"**/*.txt"},
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, multiRsp.Files)
+
+	// Single local file path in searchContent and symlink cycle in content search.
+	singleSearch, err := fV2.searchContent(ctx, &searchContentRequest{
+		Path:           filepath.Join("subdir", "target.txt"),
+		FilePattern:    "*.txt",
+		ContentPattern: "needle",
+	})
+	require.NoError(t, err)
+	require.Len(t, singleSearch.FileMatches, 1)
+
+	cycleSearch, err := fV2.searchContent(ctx, &searchContentRequest{
+		FilePattern:    "**/*.txt",
+		ContentPattern: "needle",
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, cycleSearch.FileMatches)
+
+	// Invalid glob patterns return errors in both searchFile and searchContent.
+	_, err = fV2.searchFile(ctx, &searchFileRequest{Pattern: "[unclosed"})
+	require.Error(t, err)
+	_, err = fV2.searchContent(ctx, &searchContentRequest{
+		FilePattern:    "[unclosed",
+		ContentPattern: "needle",
+	})
+	require.Error(t, err)
 }
