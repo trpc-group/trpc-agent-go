@@ -1776,10 +1776,13 @@ func (m *Model) convertTools(tools map[string]tool.Tool) []openai.ChatCompletion
 			continue
 		}
 		var parameters shared.FunctionParameters
-		if err := json.Unmarshal(schemaBytes, &parameters); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(schemaBytes))
+		decoder.UseNumber()
+		if err := decoder.Decode(&parameters); err != nil {
 			log.Errorf("failed to unmarshal tool schema for %s: %v", declaration.Name, err)
 			continue
 		}
+		preserveOpenAIJSONNumbers(map[string]any(parameters))
 		// Some OpenAI-compatible proxies require object schemas to include
 		// a `properties` key, even when the tool takes no arguments.
 		if typ, ok := parameters["type"].(string); ok && typ == "object" {
@@ -1796,6 +1799,28 @@ func (m *Model) convertTools(tools map[string]tool.Tool) []openai.ChatCompletion
 		})
 	}
 	return result
+}
+
+// preserveOpenAIJSONNumbers converts json.Number tokens into json.RawMessage so
+// the OpenAI SDK's custom reflection encoder emits raw JSON numbers rather than
+// treating json.Number's underlying string kind as a quoted string.
+func preserveOpenAIJSONNumbers(value any) any {
+	switch typed := value.(type) {
+	case json.Number:
+		return json.RawMessage(typed)
+	case map[string]any:
+		for k, v := range typed {
+			typed[k] = preserveOpenAIJSONNumbers(v)
+		}
+		return typed
+	case []any:
+		for i, v := range typed {
+			typed[i] = preserveOpenAIJSONNumbers(v)
+		}
+		return typed
+	default:
+		return value
+	}
 }
 
 // buildToolDescription builds the description for a tool.
