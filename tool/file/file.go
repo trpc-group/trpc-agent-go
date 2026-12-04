@@ -40,10 +40,10 @@ const (
 	// defaultMaxLinesPerRead caps unranged read_file calls (when num_lines is
 	// omitted) so large log or data files do not dump tens of thousands of tokens
 	// into the model context in a single call.
-	defaultMaxLinesPerRead = 300
+	defaultMaxLinesPerRead = 100
 	// defaultMaxMatchesPerFile caps search_content matches returned per file so
 	// broad patterns on large log files stay bounded.
-	defaultMaxMatchesPerFile = 100
+	defaultMaxMatchesPerFile = 40
 	// missingFileHintMaxEntries limits how many top-level entries are
 	// suggested when a requested file is missing.
 	missingFileHintMaxEntries = 6
