@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -512,9 +513,12 @@ func TestV2_ReviewFixes(t *testing.T) {
 
 	t.Run("sniffed MIME type survives reader buffer refill before late NUL", func(t *testing.T) {
 		tempDir := t.TempDir()
-		// Exceed the 64 KiB reader buffer with plain ASCII text so the initial
-		// Peek buffer is overwritten before scanning encounters PNG header + NUL.
-		content := strings.Repeat("a", 70*1024) + "\n\x89PNG\r\n\x1a\n\x00\n"
+		// Fill exactly one 64 KiB reader buffer with plain ASCII ending in '\n',
+		// followed immediately by a PNG signature + NUL so the refilled buffer
+		// starts with PNG bytes (which would re-sniff as image/png).
+		pngTail := "\x89PNG\r\n\x1a\n\x00\n"
+		require.Equal(t, "image/png", http.DetectContentType([]byte(pngTail)))
+		content := strings.Repeat("a", v2StreamBufferSize-1) + "\n" + pngTail
 		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "refillNul.txt"), []byte(content), 0o644))
 		tsV2, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(256*1024))
 		require.NoError(t, err)
@@ -638,6 +642,9 @@ func TestV2_ReviewFixes(t *testing.T) {
 		patterns := []string{
 			"leaf/**",
 			"branch/**",
+			"{leaf/**,branch/**}",
+			"{leaf/**,src/a.go}",
+			"{*/,*.go}",
 			"**/**",
 			"**/branch/**",
 			"*/",
@@ -692,20 +699,70 @@ func TestV2_ReviewFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("ranged read honours cancellation", func(t *testing.T) {
+	t.Run("ranged read and local content search honour cancellation", func(t *testing.T) {
 		tempDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "cancel.txt"), []byte("one\ntwo\n"), 0o644))
 		tsV2, err := NewToolSetV2(WithBaseDir(tempDir))
 		require.NoError(t, err)
 		fV2 := tsV2.(*fileToolSet)
-		ctx, cancel := context.WithCancel(context.Background())
+		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err = fV2.readFile(ctx, &readFileRequest{
+		_, err = fV2.readFile(canceledCtx, &readFileRequest{
 			FileName:  "cancel.txt",
 			StartLine: intPtr(1),
 			NumLines:  intPtr(1),
 		})
 		require.Error(t, err, "cancelled context must stop the ranged read")
+
+		_, err = fV2.searchContent(canceledCtx, &searchContentRequest{
+			FilePattern:    "**/*.txt",
+			ContentPattern: "one",
+		})
+		require.ErrorIs(t, err, context.Canceled, "cancelled context must stop V2 directory content search")
+
+		_, err = fV2.searchContent(canceledCtx, &searchContentRequest{
+			Path:           "cancel.txt",
+			FilePattern:    "*.txt",
+			ContentPattern: "one",
+		})
+		require.ErrorIs(t, err, context.Canceled, "cancelled context must stop V2 single-file content search")
+	})
+
+	t.Run("zero maxFileSize cap enforced on ranged reads and directory content search", func(t *testing.T) {
+		tempDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "nonempty.txt"), []byte("\nhello\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "empty.txt"), nil, 0o644))
+
+		tsZero, err := NewToolSetV2(WithBaseDir(tempDir), WithMaxFileSize(0))
+		require.NoError(t, err)
+		fZero := tsZero.(*fileToolSet)
+
+		// Non-empty ranged selection exceeds the 0-byte cap.
+		_, err = fZero.readFile(ctx, &readFileRequest{
+			FileName:  "nonempty.txt",
+			StartLine: intPtr(2),
+			NumLines:  intPtr(1),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file is too large: 5 > 0")
+
+		// Zero-byte ranged selection (empty line 1) still fits within 0 bytes.
+		rspEmptyLine, err := fZero.readFile(ctx, &readFileRequest{
+			FileName:  "nonempty.txt",
+			StartLine: intPtr(1),
+			NumLines:  intPtr(1),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, rspEmptyLine.Contents)
+
+		// Directory content search skips nonempty files under maxFileSize=0 while keeping empty files.
+		sc, err := fZero.searchContent(ctx, &searchContentRequest{
+			FilePattern:    "*.txt",
+			ContentPattern: "^$",
+		})
+		require.NoError(t, err)
+		require.Len(t, sc.FileMatches, 1)
+		assert.Equal(t, "empty.txt", sc.FileMatches[0].FilePath)
 	})
 
 	t.Run("oversized selected line reports attempted size and streams >64KiB rejection", func(t *testing.T) {

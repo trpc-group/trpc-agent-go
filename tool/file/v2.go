@@ -104,8 +104,6 @@ func (f *fileToolSet) matchFilesWithTypeV2(
 		return nil, errors.New("pattern cannot be empty")
 	}
 	slashPattern := filepath.ToSlash(pattern)
-	trimmedSlash := strings.TrimRight(slashPattern, "/")
-	isTopLevelOnly := trimmedSlash != "" && !strings.Contains(trimmedSlash, "/") && !strings.Contains(trimmedSlash, "**")
 	matchPattern := slashPattern
 	if !caseSensitive {
 		matchPattern = strings.ToLower(slashPattern)
@@ -117,6 +115,8 @@ func (f *fileToolSet) matchFilesWithTypeV2(
 			doublestar.ErrBadPattern,
 		)
 	}
+	matchAlts := v2ExpandBraces(matchPattern)
+	isTopLevelOnly := v2AllAltsTopLevelOnly(matchAlts)
 
 	cleanRoot := filepath.Clean(targetPath)
 	rootPrefix := cleanRoot
@@ -135,6 +135,7 @@ func (f *fileToolSet) matchFilesWithTypeV2(
 		cleanRoot:      cleanRoot,
 		rootPrefix:     rootPrefix,
 		matchPattern:   matchPattern,
+		matchAlts:      matchAlts,
 		caseSensitive:  caseSensitive,
 		isTopLevelOnly: isTopLevelOnly,
 	}
@@ -170,6 +171,7 @@ type v2PatternWalker struct {
 	cleanRoot      string
 	rootPrefix     string
 	matchPattern   string
+	matchAlts      []string
 	caseSensitive  bool
 	isTopLevelOnly bool
 	traversedMu    sync.Mutex
@@ -261,7 +263,7 @@ func (w *v2PatternWalker) visit(fullPath string, d iofs.DirEntry) (matched *v2Ma
 
 // matchCandidate applies the pattern decision for one candidate path.
 func (w *v2PatternWalker) matchCandidate(rel, candidate string, isDir bool) (matched *v2MatchedEntry, skip error) {
-	if !v2MatchGlob(w.matchPattern, candidate, isDir) {
+	if !v2MatchGlobAlts(w.matchAlts, candidate, isDir) {
 		if isDir && w.isTopLevelOnly {
 			return nil, fastwalk.SkipDir
 		}
@@ -274,9 +276,22 @@ func (w *v2PatternWalker) matchCandidate(rel, candidate string, isDir bool) (mat
 }
 
 // v2MatchGlob matches a slashed candidate path against matchPattern while
-// preserving doublestar.Glob's directory semantics for trailing slashes and
-// trailing recursive "/**" segments.
+// preserving doublestar.Glob's directory semantics for brace alternatives,
+// trailing slashes, and trailing recursive "/**" segments.
 func v2MatchGlob(matchPattern, candidate string, isDir bool) bool {
+	return v2MatchGlobAlts(v2ExpandBraces(matchPattern), candidate, isDir)
+}
+
+func v2MatchGlobAlts(alts []string, candidate string, isDir bool) bool {
+	for _, alt := range alts {
+		if v2MatchSingleGlob(alt, candidate, isDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func v2MatchSingleGlob(matchPattern, candidate string, isDir bool) bool {
 	if strings.HasSuffix(matchPattern, "/") {
 		if !isDir {
 			return false
@@ -285,7 +300,7 @@ func v2MatchGlob(matchPattern, candidate string, isDir bool) bool {
 		if dirPattern == "" {
 			return false
 		}
-		return v2MatchGlob(dirPattern, candidate, true)
+		return v2MatchSingleGlob(dirPattern, candidate, true)
 	}
 	ok, err := doublestar.Match(matchPattern, candidate)
 	if err != nil || !ok {
@@ -295,6 +310,106 @@ func v2MatchGlob(matchPattern, candidate string, isDir bool) bool {
 		return false
 	}
 	return true
+}
+
+func v2AllAltsTopLevelOnly(alts []string) bool {
+	if len(alts) == 0 {
+		return false
+	}
+	for _, alt := range alts {
+		trimmed := strings.TrimRight(alt, "/")
+		if trimmed == "" || strings.Contains(trimmed, "/") || strings.Contains(trimmed, "**") {
+			return false
+		}
+	}
+	return true
+}
+
+func v2ExpandBraces(pattern string) []string {
+	openIdx, closeIdx, ok := v2FindBraceSpan(pattern)
+	if !ok {
+		return []string{pattern}
+	}
+	prefix := pattern[:openIdx]
+	suffix := pattern[closeIdx+1:]
+	parts := v2SplitBraceBody(pattern[openIdx+1 : closeIdx])
+	var out []string
+	for _, part := range parts {
+		out = append(out, v2ExpandBraces(prefix+part+suffix)...)
+	}
+	return out
+}
+
+func v2FindBraceSpan(pattern string) (openIdx, closeIdx int, ok bool) {
+	openIdx = -1
+	depth := 0
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+		case '{':
+			if depth == 0 {
+				openIdx = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					return openIdx, i, true
+				}
+			}
+		}
+	}
+	return -1, -1, false
+}
+
+func v2SplitBraceBody(body string) []string {
+	var parts []string
+	start := 0
+	depth := 0
+	inClass := false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, body[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, body[start:])
 }
 
 // requiresDirectory reports whether a slash pattern's trailing recursive
@@ -366,6 +481,7 @@ func v2LineInRange(lineNum, start, endTarget int) bool {
 type v2LineWindow struct {
 	start       int
 	endTarget   int // 0 means through EOF
+	hasMaxSize  bool
 	maxSize     int64
 	builder     strings.Builder
 	capturedEnd int
@@ -389,7 +505,7 @@ func (w *v2LineWindow) append(line []byte, lineNum int, mimeType string) error {
 		return notTextFileErr(mimeType)
 	}
 	attempted := w.attemptedSize(len(line))
-	if w.maxSize > 0 && attempted > w.maxSize {
+	if w.hasMaxSize && attempted > w.maxSize {
 		return w.sizeErr(attempted)
 	}
 	if w.capturedEnd > 0 {
@@ -412,7 +528,7 @@ func (w *v2LineWindow) checkFragment(frag []byte, mimeType string) error {
 // overBudget reports whether the selected bytes accumulated so far for the
 // current line already exceed the output budget, returning the attempted size.
 func (w *v2LineWindow) overBudget(pending []byte) (int64, bool) {
-	if w.maxSize <= 0 {
+	if !w.hasMaxSize {
 		return 0, false
 	}
 	attempted := w.attemptedSize(len(pending))
@@ -694,6 +810,9 @@ func (f *fileToolSet) searchContentLocalV2(
 	req *searchContentRequest,
 	re *regexp.Regexp,
 ) ([]*fileMatch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if matches, ok := f.searchSinglePath(ctx, reqPath, re); ok {
 		return matches, nil
 	}
@@ -710,7 +829,10 @@ func (f *fileToolSet) searchContentLocalV2(
 		return nil, fmt.Errorf("accessing path '%s': %w", reqPath, err)
 	}
 	if !stat.IsDir() {
-		match, ok := f.searchSingleLocalFileV2(targetPath, reqPath, re)
+		match, ok, singleErr := f.searchSingleLocalFileV2(ctx, targetPath, reqPath, re)
+		if singleErr != nil {
+			return nil, singleErr
+		}
 		if ok {
 			return match, nil
 		}
@@ -721,8 +843,6 @@ func (f *fileToolSet) searchContentLocalV2(
 	}
 
 	slashPattern := filepath.ToSlash(req.FilePattern)
-	trimmedSlash := strings.TrimRight(slashPattern, "/")
-	isTopLevelOnly := trimmedSlash != "" && !strings.Contains(trimmedSlash, "/") && !strings.Contains(trimmedSlash, "**")
 	matchPattern := slashPattern
 	if !req.FileCaseSensitive {
 		matchPattern = strings.ToLower(slashPattern)
@@ -734,6 +854,8 @@ func (f *fileToolSet) searchContentLocalV2(
 			doublestar.ErrBadPattern,
 		)
 	}
+	matchAlts := v2ExpandBraces(matchPattern)
+	isTopLevelOnly := v2AllAltsTopLevelOnly(matchAlts)
 
 	cleanRoot := filepath.Clean(targetPath)
 	rootPrefix := cleanRoot
@@ -756,13 +878,17 @@ func (f *fileToolSet) searchContentLocalV2(
 		cleanRoot:      cleanRoot,
 		rootPrefix:     rootPrefix,
 		matchPattern:   matchPattern,
+		matchAlts:      matchAlts,
 		isTopLevelOnly: isTopLevelOnly,
 	}
 	walkErr := fastwalk.Walk(&conf, cleanRoot, func(fullPath string, d iofs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return nil
 		}
-		match, skip := searcher.visit(fullPath, d)
+		match, skip := searcher.visit(ctx, fullPath, d)
 		if match != nil {
 			mu.Lock()
 			fileMatches = append(fileMatches, match)
@@ -790,6 +916,7 @@ type v2ContentSearcher struct {
 	cleanRoot      string
 	rootPrefix     string
 	matchPattern   string
+	matchAlts      []string
 	isTopLevelOnly bool
 	traversedMu    sync.Mutex
 	traversed      map[string]bool
@@ -818,23 +945,34 @@ func (s *v2ContentSearcher) markTraversed(fullPath string) bool {
 // patterns, every subdirectory; match the file pattern; and stream-search
 // matching files. skip is the fastwalk directive for the entry; match is
 // non-nil only for files that matched and produced results.
-func (s *v2ContentSearcher) visit(fullPath string, d iofs.DirEntry) (match *fileMatch, skip error) {
+func (s *v2ContentSearcher) resolveSymlink(fullPath string) (done bool, skip error) {
+	st, statErr := os.Stat(fullPath)
+	if statErr != nil {
+		return true, nil
+	}
+	if st.IsDir() {
+		if s.markTraversed(fullPath) {
+			return true, fastwalk.ErrTraverseLink
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func v2ContextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func (s *v2ContentSearcher) visit(ctx context.Context, fullPath string, d iofs.DirEntry) (match *fileMatch, skip error) {
 	if fullPath == s.cleanRoot {
 		return nil, nil
 	}
 	if d.Type()&iofs.ModeSymlink != 0 {
-		st, statErr := os.Stat(fullPath)
-		if statErr != nil {
-			// Broken symlink: no classifiable target, skip it.
-			return nil, nil
-		}
-		if st.IsDir() {
-			// Directory symlinks are traversed like real directories (v1
-			// parity); the resolved-target set prevents symlink cycles.
-			if s.markTraversed(fullPath) {
-				return nil, fastwalk.ErrTraverseLink
-			}
-			return nil, nil
+		if done, skip := s.resolveSymlink(fullPath); done {
+			return nil, skip
 		}
 	}
 	if d.IsDir() {
@@ -856,51 +994,59 @@ func (s *v2ContentSearcher) visit(fullPath string, d iofs.DirEntry) (match *file
 	if !s.req.FileCaseSensitive {
 		candidate = strings.ToLower(slashed)
 	}
-	if !v2MatchGlob(s.matchPattern, candidate, false) {
+	if !v2MatchGlobAlts(s.matchAlts, candidate, false) {
 		return nil, nil
 	}
 
 	relPath := filepath.Join(s.reqPath, rel)
-	result, searchErr := s.f.searchFileContentStreamingV2(fullPath, relPath, s.re)
-	if searchErr != nil || result == nil || len(result.Matches) == 0 {
+	result, searchErr := s.f.searchFileContentStreamingV2(ctx, fullPath, relPath, s.re)
+	if searchErr != nil {
+		return nil, v2ContextErr(ctx)
+	}
+	if result == nil || len(result.Matches) == 0 {
 		return nil, nil
 	}
 	return result, nil
 }
 
 func (f *fileToolSet) searchSingleLocalFileV2(
+	ctx context.Context,
 	fullPath string,
 	reqPath string,
 	re *regexp.Regexp,
-) ([]*fileMatch, bool) {
+) ([]*fileMatch, bool, error) {
 	if strings.TrimSpace(fullPath) == "" || re == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	st, err := os.Stat(fullPath)
 	if err != nil || st.IsDir() {
-		return nil, false
+		return nil, false, nil
 	}
 	if st.Size() > f.maxFileSize {
-		return []*fileMatch{}, true
+		return []*fileMatch{}, true, nil
 	}
-	match, err := f.searchFileContentStreamingV2(fullPath, reqPath, re)
-	if err != nil || match == nil || len(match.Matches) == 0 {
-		if err == nil {
-			return []*fileMatch{}, true
-		}
-		return nil, false
+	match, err := f.searchFileContentStreamingV2(ctx, fullPath, reqPath, re)
+	if err != nil {
+		return nil, false, v2ContextErr(ctx)
 	}
-	return []*fileMatch{match}, true
+	if match == nil || len(match.Matches) == 0 {
+		return []*fileMatch{}, true, nil
+	}
+	return []*fileMatch{match}, true, nil
 }
 
 // searchFileContentStreamingV2 scans a file line-by-line using a pooled 64 KB
 // bufio.Reader buffer and matches re against raw []byte slices, allocating Go
 // strings on the heap only for lines that actually match the regex.
 func (f *fileToolSet) searchFileContentStreamingV2(
+	ctx context.Context,
 	fullPath string,
 	relPath string,
 	re *regexp.Regexp,
 ) (*fileMatch, error) {
+	if err := v2ContextErr(ctx); err != nil {
+		return nil, err
+	}
 	file, err := os.Open(fullPath)
 	if err != nil {
 		return nil, err
@@ -925,17 +1071,27 @@ func (f *fileToolSet) searchFileContentStreamingV2(
 		return m, err
 	}
 
+	return v2ScanReaderMatches(ctx, br, relPath, re, maxMatches)
+}
+
+func v2ScanReaderMatches(
+	ctx context.Context,
+	br *bufio.Reader,
+	relPath string,
+	re *regexp.Regexp,
+	maxMatches int,
+) (*fileMatch, error) {
 	collector := newV2MatchCollector(re, maxMatches)
 	lineNum := 1
 	endedWithNL := false
 	var longLineParts []byte
 
 	for {
+		if err := v2ContextErr(ctx); err != nil {
+			return nil, err
+		}
 		frag, readErr := br.ReadSlice('\n')
 		if readErr == bufio.ErrBufferFull {
-			// Every fragment is checked for NUL, so a binary byte anywhere in
-			// the file discards the whole result like the v1 path, even when
-			// it appears after early matches or inside a fragmented long line.
 			if v2FragmentHasNUL(frag) {
 				return v2NoMatchResult(relPath), nil
 			}
@@ -1018,13 +1174,15 @@ func v2BufferFullFragment(
 // set's output size cap.
 func (f *fileToolSet) newV2LineWindow(start, endTarget int) (*v2LineWindow, error) {
 	var maxSize int64
+	hasMaxSize := f != nil
 	if f != nil {
 		maxSize = f.maxFileSize
 	}
 	return &v2LineWindow{
-		start:     start,
-		endTarget: endTarget,
-		maxSize:   maxSize,
+		start:      start,
+		endTarget:  endTarget,
+		hasMaxSize: hasMaxSize,
+		maxSize:    maxSize,
 	}, nil
 }
 
@@ -1122,7 +1280,7 @@ func (f *fileToolSet) v2SearchPreamble(
 	if err != nil {
 		return false, nil, err
 	}
-	if info.IsDir() || (f != nil && f.maxFileSize > 0 && info.Size() > f.maxFileSize) {
+	if info.IsDir() || (f != nil && info.Size() > f.maxFileSize) {
 		return true, v2NoMatchResult(relPath), nil
 	}
 	if info.Size() == 0 {
