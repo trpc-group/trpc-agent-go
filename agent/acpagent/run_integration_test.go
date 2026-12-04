@@ -1,0 +1,663 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package acpagent
+
+import (
+	"context"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	trunner "trpc.group/trpc-go/trpc-agent-go/runner"
+	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+)
+
+const integrationTestTimeout = 5 * time.Second
+
+func TestRunStreamsPromptUpdatesAndEmitsSingleFinalEvent(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-stream",
+	})
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	got := collectEventsBounded(t, events)
+
+	var assistantText string
+	var reasoning string
+	var finals []*event.Event
+	var toolEvents int
+	var planEvents int
+	var stateDeltas int
+	for _, evt := range got {
+		require.NotEqual(t, model.ObjectTypeRunnerCompletion, evt.Response.Object)
+		if len(evt.StateDelta) > 0 {
+			stateDeltas++
+		}
+		if evt.Response.IsPartial && len(evt.Response.Choices) > 0 {
+			assistantText += evt.Response.Choices[0].Delta.Content
+			reasoning += evt.Response.Choices[0].Delta.ReasoningContent
+		}
+		if _, ok := evt.Extensions[acpToolUpdateExtension]; ok {
+			toolEvents++
+		}
+		if _, ok := evt.Extensions[acpPlanExtension]; ok {
+			planEvents++
+		}
+		if evt.Response.Done && !evt.Response.IsPartial &&
+			evt.Response.Object == model.ObjectTypeChatCompletion {
+			finals = append(finals, evt)
+		}
+	}
+	require.Len(t, finals, 1)
+	require.Equal(t, "hello world", finals[0].Response.Choices[0].Message.Content)
+	require.Equal(t, "thinking", finals[0].Response.Choices[0].Message.ReasoningContent)
+	require.Equal(t, "hello world", assistantText)
+	require.Equal(t, "thinking", reasoning)
+	require.Equal(t, 3, finals[0].Response.Usage.PromptTokens)
+	require.Equal(t, 5, finals[0].Response.Usage.CompletionTokens)
+	require.Equal(t, 8, finals[0].Response.Usage.TotalTokens)
+	require.Equal(t, 1, toolEvents)
+	require.Equal(t, 1, planEvents)
+	require.Equal(t, 1, stateDeltas)
+}
+
+func TestRunReturnsExplicitErrorOnSessionUpdateOverflow(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-overflow",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		turn, ok := binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	var overflowErr *event.Event
+	for _, evt := range collectEventsBounded(t, events) {
+		if evt.Error != nil && evt.Error.Message == errSessionUpdateOverflow.Error() {
+			overflowErr = evt
+		}
+	}
+	require.NotNil(t, overflowErr)
+}
+
+func TestRunOverflowWaitsForCancelBeforeNextPrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_wait_cancel",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-cancel-wait",
+	}
+	firstInvocation := newSessionInvocation(t, service, key)
+	firstInvocation.Message = model.NewUserMessage("first")
+	secondInvocation := &agent.Invocation{
+		Session:        firstInvocation.Session,
+		SessionService: service,
+		Message:        model.NewUserMessage("second"),
+	}
+
+	firstEvents, err := acpAgent.Run(integrationContext(t), firstInvocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var turn *activeTurn
+	require.Eventually(t, func() bool {
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
+	require.NoError(t, err)
+	firstCollected := make(chan []*event.Event, 1)
+	secondCollected := make(chan []*event.Event, 1)
+	go func() { firstCollected <- collectEvents(firstEvents) }()
+	go func() { secondCollected <- collectEvents(secondEvents) }()
+
+	first := waitCollectedEvents(t, firstCollected)
+	second := waitCollectedEvents(t, secondCollected)
+	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
+	requirePromptSuccess(t, second)
+}
+
+func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
+	t.Parallel()
+
+	marker := t.TempDir() + "/overflow-marker"
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_ignore_cancel_close_error",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_OVERFLOW_MARKER="+marker),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-retire",
+	}
+	firstInvocation := newSessionInvocation(t, service, key)
+	firstInvocation.Message = model.NewUserMessage("first")
+	secondInvocation := &agent.Invocation{
+		Session:        firstInvocation.Session,
+		SessionService: service,
+		Message:        model.NewUserMessage("second"),
+	}
+
+	firstEvents, err := acpAgent.Run(integrationContext(t), firstInvocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var turn *activeTurn
+	require.Eventually(t, func() bool {
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
+	require.NoError(t, err)
+	firstCollected := make(chan []*event.Event, 1)
+	secondCollected := make(chan []*event.Event, 1)
+	go func() { firstCollected <- collectEvents(firstEvents) }()
+	go func() { secondCollected <- collectEvents(secondEvents) }()
+
+	first := waitCollectedEvents(t, firstCollected)
+	second := waitCollectedEvents(t, secondCollected)
+	require.True(t, hasEventError(first, errSessionUpdateOverflow.Error()))
+	requirePromptSuccess(t, second)
+	require.Equal(t, uint64(2),
+		snapshotConnectionManager(acpAgent.connections).generation)
+}
+
+func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
+	t.Parallel()
+
+	promptMarker := t.TempDir() + "/prompt-received"
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_cancel",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROMPT_RECEIVED_MARKER="+promptMarker),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-cancel",
+	})
+	invocation.Message = model.NewUserMessage("hello")
+	ctx, cancel := context.WithCancel(context.Background())
+
+	events, err := acpAgent.Run(ctx, invocation)
+	require.NoError(t, err)
+	key := session.Key{
+		AppName:   invocation.Session.AppName,
+		UserID:    invocation.Session.UserID,
+		SessionID: invocation.Session.ID,
+	}
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+
+	collected := make(chan []*event.Event, 1)
+	go func() {
+		var got []*event.Event
+		for evt := range events {
+			got = append(got, evt)
+		}
+		collected <- got
+	}()
+	requireFileEventually(t, promptMarker)
+	cancel()
+	select {
+	case got := <-collected:
+		require.NotEmpty(t, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("prompt cancellation did not finish")
+	}
+	require.Equal(t, lifecycleRunning,
+		snapshotConnectionManager(acpAgent.connections).state)
+	require.False(t, binding.retired.Load())
+	require.Same(t, binding, acpAgent.sessions.lookup(key))
+}
+
+func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
+	tests := []struct {
+		name           string
+		mode           string
+		wantGeneration uint64
+	}{
+		{
+			name:           "session close confirms cleanup",
+			mode:           "prompt_cancel_hold",
+			wantGeneration: 1,
+		},
+		{
+			name:           "session close failure retires process",
+			mode:           "prompt_cancel_hold_close_error",
+			wantGeneration: 2,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			marker := t.TempDir() + "/cancel-marker"
+			acpAgent := newHelperAgentWithOptions(
+				t,
+				test.mode,
+				io.Discard,
+				false,
+				WithAuthMethodSelectorFunc(agentLoginSelector()),
+				WithEnv("ACP_HELPER_CANCEL_MARKER="+marker),
+			)
+			service := inmemory.NewSessionService()
+			key := session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "cancel-unconfirmed-" + test.mode,
+			}
+			firstInvocation := newSessionInvocation(t, service, key)
+			firstInvocation.Message = model.NewUserMessage("first")
+			secondInvocation := &agent.Invocation{
+				Session:        firstInvocation.Session,
+				SessionService: service,
+				Message:        model.NewUserMessage("second"),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			firstEvents, err := acpAgent.Run(ctx, firstInvocation)
+			require.NoError(t, err)
+			firstCollected := make(chan []*event.Event, 1)
+			go func() { firstCollected <- collectEvents(firstEvents) }()
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(marker)
+				return err == nil
+			}, 2*time.Second, 10*time.Millisecond)
+			oldBinding := acpAgent.sessions.lookup(key)
+			require.NotNil(t, oldBinding)
+
+			cancel()
+			secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
+			require.NoError(t, err)
+			secondCollected := make(chan []*event.Event, 1)
+			go func() { secondCollected <- collectEvents(secondEvents) }()
+
+			first := waitCollectedEvents(t, firstCollected)
+			second := waitCollectedEvents(t, secondCollected)
+			require.True(t, hasEventError(first, context.Canceled.Error()))
+			requirePromptSuccess(t, second)
+			require.Equal(t, test.wantGeneration,
+				snapshotConnectionManager(acpAgent.connections).generation)
+
+			replacement := acpAgent.sessions.lookup(key)
+			require.NotNil(t, replacement)
+			require.NotSame(t, oldBinding, replacement)
+			require.True(t, oldBinding.retired.Load())
+			if test.wantGeneration == 1 {
+				require.NotEqual(t, oldBinding.id, replacement.id)
+			}
+		})
+	}
+}
+
+func collectEvents(events <-chan *event.Event) []*event.Event {
+	var collected []*event.Event
+	for evt := range events {
+		collected = append(collected, evt)
+	}
+	return collected
+}
+
+func collectEventsBounded(t *testing.T, events <-chan *event.Event) []*event.Event {
+	t.Helper()
+	collected := make(chan []*event.Event, 1)
+	go func() {
+		collected <- collectEvents(events)
+	}()
+	return waitCollectedEvents(t, collected)
+}
+
+func integrationContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), integrationTestTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func waitCollectedEvents(
+	t *testing.T,
+	collected <-chan []*event.Event,
+) []*event.Event {
+	t.Helper()
+	select {
+	case events := <-collected:
+		return events
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for events")
+		return nil
+	}
+}
+
+func hasEventError(events []*event.Event, contains string) bool {
+	for _, evt := range events {
+		if evt.Error != nil && strings.Contains(evt.Error.Message, contains) {
+			return true
+		}
+	}
+	return false
+}
+
+func requirePromptSuccess(t *testing.T, events []*event.Event) {
+	t.Helper()
+	require.NotEmpty(t, events)
+	finalEvents := 0
+	for _, evt := range events {
+		require.NotNil(t, evt)
+		require.Nil(t, evt.Error)
+		if evt.Response != nil &&
+			evt.Response.Done &&
+			!evt.Response.IsPartial &&
+			evt.Response.Object == model.ObjectTypeChatCompletion {
+			finalEvents++
+		}
+	}
+	require.Equal(t, 1, finalEvents)
+}
+
+func requireFileEventually(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestRunCancellationWithoutReaderReleasesResources(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-cancel-unread",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+	ctx, cancel := context.WithCancel(context.Background())
+
+	events, err := acpAgent.Run(ctx, invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		_, ok := binding.process.activeTurns.get(binding.id)
+		return ok
+	}, time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.Eventually(t, func() bool {
+		gateCtx, gateCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer gateCancel()
+		if err := binding.acquirePrompt(gateCtx); err != nil {
+			return false
+		}
+		binding.releasePrompt()
+		return true
+	}, 3*time.Second, 10*time.Millisecond)
+
+	select {
+	case _, ok := <-events:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("event channel remained open after canceled prompt")
+	}
+}
+
+func TestRunOverflowWithoutReaderReleasesPrompt(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_overflow_ignore_cancel_once",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "overflow-no-reader",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(context.Background(), invocation)
+	require.NoError(t, err)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var turn *activeTurn
+	require.Eventually(t, func() bool {
+		var ok bool
+		turn, ok = binding.process.activeTurns.get(binding.id)
+		return ok && turn.hasOverflowed()
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return turn.ctx.Err() != nil
+	}, time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		_, active := binding.process.activeTurns.get(binding.id)
+		return !active && binding.retired.Load()
+	}, 4*time.Second, 10*time.Millisecond)
+	select {
+	case _, ok := <-events:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("event channel remained open after overflow cleanup")
+	}
+}
+
+func TestRunnerPersistsCompletedACPToolEvents(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_tool_result",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	r := trunner.NewRunner("app", acpAgent, trunner.WithSessionService(service))
+	t.Cleanup(func() {
+		require.NoError(t, r.Close())
+		require.NoError(t, acpAgent.Close())
+	})
+
+	events, err := r.Run(
+		integrationContext(t),
+		"user",
+		"persisted-tool",
+		model.NewUserMessage("read the file"),
+	)
+	require.NoError(t, err)
+	_ = collectEventsBounded(t, events)
+
+	stored, err := service.GetSession(context.Background(), session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "persisted-tool",
+	})
+	require.NoError(t, err)
+	var toolCall, toolResult bool
+	for _, evt := range stored.Events {
+		if evt.IsToolCallResponse() && !evt.IsPartial {
+			toolCall = true
+		}
+		if evt.IsToolResultResponse() {
+			toolResult = true
+			require.Equal(t, "file contents", evt.Choices[0].Message.Content)
+		}
+	}
+	require.True(t, toolCall)
+	require.True(t, toolResult)
+}
+
+func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
+	t.Parallel()
+
+	promptMarker := t.TempDir() + "/prompt-received"
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROMPT_RECEIVED_MARKER="+promptMarker),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "completion-no-reader",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+
+	events, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	requireFileEventually(t, promptMarker)
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	require.Eventually(t, func() bool {
+		_, active := binding.process.activeTurns.get(binding.id)
+		return !active
+	}, 3*time.Second, 10*time.Millisecond)
+	require.False(t, binding.retired.Load())
+	collected := make(chan []*event.Event, 1)
+	go func() { collected <- collectEvents(events) }()
+	_ = waitCollectedEvents(t, collected)
+}
+
+func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
+	t.Parallel()
+
+	exitMarker := t.TempDir() + "/process-exited"
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_process_exit",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_PROCESS_EXIT_MARKER="+exitMarker),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "process-exit",
+	})
+	invocation.Message = model.NewUserMessage("hello")
+
+	firstEvents, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	key := session.Key{
+		AppName:   invocation.Session.AppName,
+		UserID:    invocation.Session.UserID,
+		SessionID: invocation.Session.ID,
+	}
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	var firstError *event.Event
+	for _, evt := range collectEventsBounded(t, firstEvents) {
+		if evt.Error != nil {
+			firstError = evt
+		}
+	}
+	require.NotNil(t, firstError)
+	require.Contains(t, firstError.Error.Message, "process exited")
+	require.Contains(t, firstError.Error.Message, "acp helper stderr")
+	require.Equal(t, lifecycleStopped,
+		snapshotConnectionManager(acpAgent.connections).state)
+	require.Equal(t, uint64(1),
+		snapshotConnectionManager(acpAgent.connections).generation)
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+
+	invocation.Message = model.NewUserMessage("again")
+	secondEvents, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, secondEvents))
+	require.Equal(t, uint64(2),
+		snapshotConnectionManager(acpAgent.connections).generation)
+}
