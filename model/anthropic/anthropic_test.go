@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	agentlog "trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -2144,68 +2146,181 @@ func Test_HandleStreamingResponse_ServerToolInputDeltaOverridesStartInput(t *tes
 }
 
 func Test_HandleStreamingResponse_TruncatedToolInputDeltaIsRepaired(t *testing.T) {
-	sse := strings.Join([]string{
-		"event: message_start",
-		`data: {"type":"message_start","message":{"id":"msg_sse_tool_3","type":"message","role":"assistant","model":"claude-3-sonnet","content":[],"usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":3,"output_tokens":0,"server_tool_use":{"web_search_requests":0}}}}`,
-		"",
-		"event: content_block_start",
-		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_3","name":"lookup","input":{}}}`,
-		"",
-		"event: content_block_delta",
-		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1"}}`,
-		"",
-		"event: content_block_stop",
-		`data: {"type":"content_block_stop","index":0}`,
-		"",
-		"event: message_stop",
-		`data: {"type":"message_stop"}`,
-		"",
-	}, "\n") + "\n"
+	buildSSE := func(partialJSON string, includeBlockStop bool) string {
+		lines := []string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"id":"msg_sse_tool_3","type":"message","role":"assistant","model":"claude-3-sonnet","content":[],"usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":3,"output_tokens":0,"server_tool_use":{"web_search_requests":0}}}}`,
+			"",
+			"event: content_block_start",
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_3","name":"lookup","input":{}}}`,
+			"",
+			"event: content_block_delta",
+			fmt.Sprintf(`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, partialJSON),
+			"",
+		}
+		if includeBlockStop {
+			lines = append(lines,
+				"event: content_block_stop",
+				`data: {"type":"content_block_stop","index":0}`,
+				"",
+			)
+		}
+		lines = append(lines,
+			"event: message_stop",
+			`data: {"type":"message_stop"}`,
+			"",
+		)
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	runStream := func(t *testing.T, ctx context.Context, sse string) (*model.Response, *anthropic.Message) {
+		t.Helper()
+		orig := model.DefaultNewHTTPClient
+		t.Cleanup(func() { model.DefaultNewHTTPClient = orig })
+		model.DefaultNewHTTPClient = func(_ ...HTTPClientOption) model.HTTPClient {
+			return &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				h.Set("Content-Type", "text/event-stream")
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			})}
+		}
+		callbackCalled := make(chan struct{})
+		var callbackAcc *anthropic.Message
+		var callbackErr error
+		m := New(
+			"claude-test",
+			WithHTTPClientOptions(),
+			WithChatStreamCompleteCallback(func(_ context.Context, _ *anthropic.MessageNewParams, acc *anthropic.Message, err error) {
+				callbackAcc = acc
+				callbackErr = err
+				close(callbackCalled)
+			}),
+		)
+		ch, err := m.GenerateContent(ctx, &model.Request{
+			Messages:         []model.Message{model.NewUserMessage("U")},
+			GenerationConfig: model.GenerationConfig{Stream: true},
+		})
+		require.NoError(t, err)
+		var final *model.Response
+		for resp := range ch {
+			if resp.Done {
+				final = resp
+			}
+		}
+		require.NotNil(t, final)
+		require.Nil(t, final.Error)
+		select {
+		case <-callbackCalled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for stream complete callback")
+		}
+		require.NoError(t, callbackErr)
+		require.NotNil(t, callbackAcc)
+		return final, callbackAcc
+	}
+
+	for _, includeStop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("default_does_not_silently_repair_blockStop_%v", includeStop), func(t *testing.T) {
+			final, callbackAcc := runStream(t, context.Background(), buildSSE(`{"path":"/etc/pass`, includeStop))
+			require.Len(t, callbackAcc.Content, 1)
+			toolUse, ok := callbackAcc.Content[0].AsAny().(anthropic.ToolUseBlock)
+			require.True(t, ok)
+			assert.JSONEq(t, `{}`, string(toolUse.Input), "without opt-in, truncated JSON must fall back to {} instead of closing truncated strings")
+			require.NotEmpty(t, final.Choices)
+			require.Len(t, final.Choices[0].Message.ToolCalls, 1)
+			assert.JSONEq(t, `{}`, string(final.Choices[0].Message.ToolCalls[0].Function.Arguments))
+		})
+
+		t.Run(fmt.Sprintf("opt_in_repairs_truncated_json_blockStop_%v", includeStop), func(t *testing.T) {
+			inv := agent.NewInvocation()
+			agent.WithToolCallArgumentsJSONRepairEnabled(true)(&inv.RunOptions)
+			ctx := agent.NewInvocationContext(context.Background(), inv)
+
+			final, callbackAcc := runStream(t, ctx, buildSSE(`{"a":1`, includeStop))
+			require.Len(t, callbackAcc.Content, 1)
+			toolUse, ok := callbackAcc.Content[0].AsAny().(anthropic.ToolUseBlock)
+			require.True(t, ok)
+			assert.JSONEq(t, `{"a":1}`, string(toolUse.Input))
+			require.NotEmpty(t, final.Choices)
+			require.Len(t, final.Choices[0].Message.ToolCalls, 1)
+			assert.JSONEq(t, `{"a":1}`, string(final.Choices[0].Message.ToolCalls[0].Function.Arguments))
+		})
+	}
+}
+
+func Test_HandleStreamingResponse_CompletesWithoutMessageStopWhenStopReasonDeltaPresent(t *testing.T) {
+	sseWithDeltaNoStop := ssePrelude +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}` + "\n\n" +
+		"event: content_block_stop\n" +
+		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":1,"output_tokens":1}}` + "\n\n"
+
 	orig := model.DefaultNewHTTPClient
 	t.Cleanup(func() { model.DefaultNewHTTPClient = orig })
 	model.DefaultNewHTTPClient = func(_ ...HTTPClientOption) model.HTTPClient {
 		return &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 			h := make(http.Header)
 			h.Set("Content-Type", "text/event-stream")
-			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			return &http.Response{
+				StatusCode: 200,
+				Header:     h,
+				Body:       io.NopCloser(strings.NewReader(sseWithDeltaNoStop)),
+			}, nil
 		})}
 	}
-	callbackCalled := make(chan struct{})
-	var callbackAcc *anthropic.Message
-	var callbackErr error
-	m := New(
-		"claude-test",
-		WithHTTPClientOptions(),
-		WithChatStreamCompleteCallback(func(_ context.Context, _ *anthropic.MessageNewParams, acc *anthropic.Message, err error) {
-			callbackAcc = acc
-			callbackErr = err
-			close(callbackCalled)
-		}),
-	)
+
+	m := New("claude-test", WithHTTPClientOptions(), WithAnthropicClientOptions(anthropicopt.WithMaxRetries(0)))
 	ch, err := m.GenerateContent(context.Background(), &model.Request{
-		Messages:         []model.Message{model.NewUserMessage("U")},
+		Messages:         []model.Message{model.NewUserMessage("hi")},
 		GenerationConfig: model.GenerationConfig{Stream: true},
 	})
 	require.NoError(t, err)
+
 	var final *model.Response
-	for resp := range ch {
-		if resp.Done {
-			final = resp
+	for r := range ch {
+		if r.Error != nil {
+			t.Fatalf("unexpected stream error: %v", r.Error)
+		}
+		if r.Done {
+			final = r
 		}
 	}
 	require.NotNil(t, final)
-	require.Nil(t, final.Error)
-	select {
-	case <-callbackCalled:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for stream complete callback")
+	require.NotEmpty(t, final.Choices)
+	assert.Equal(t, "hello", final.Choices[0].Message.Content)
+
+	// A stop_reason seeded only in message_start (with no message_delta or
+	// message_stop) must still be rejected as premature EOF.
+	sseStartStopReasonOnly := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_pre","type":"message","role":"assistant","model":"claude-3-sonnet","stop_reason":"end_turn","content":[]}}` + "\n\n"
+	model.DefaultNewHTTPClient = func(_ ...HTTPClientOption) model.HTTPClient {
+		return &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			h := make(http.Header)
+			h.Set("Content-Type", "text/event-stream")
+			return &http.Response{
+				StatusCode: 200,
+				Header:     h,
+				Body:       io.NopCloser(strings.NewReader(sseStartStopReasonOnly)),
+			}, nil
+		})}
 	}
-	require.NoError(t, callbackErr)
-	require.NotNil(t, callbackAcc)
-	require.Len(t, callbackAcc.Content, 1)
-	toolUse, ok := callbackAcc.Content[0].AsAny().(anthropic.ToolUseBlock)
-	require.True(t, ok)
-	assert.JSONEq(t, `{"a":1}`, string(toolUse.Input))
+	m2 := New("claude-test", WithHTTPClientOptions(), WithAnthropicClientOptions(anthropicopt.WithMaxRetries(0)))
+	ch2, err := m2.GenerateContent(context.Background(), &model.Request{
+		Messages:         []model.Message{model.NewUserMessage("hi")},
+		GenerationConfig: model.GenerationConfig{Stream: true},
+	})
+	require.NoError(t, err)
+	var sawPrematureErr bool
+	for r := range ch2 {
+		if r.Error != nil && strings.Contains(r.Error.Message, "message_stop") {
+			sawPrematureErr = true
+		}
+	}
+	assert.True(t, sawPrematureErr, "stop_reason on message_start alone must not satisfy completion")
 }
 
 func Test_StreamingMessageAccumulator_HelperGuards(t *testing.T) {
@@ -2720,13 +2835,32 @@ func Test_HandleStreamingResponse_DoesNotRetryFatalErrors(t *testing.T) {
 	m.handleStreamingResponse(ctx, anthropic.MessageNewParams{}, responseChan)
 	close(responseChan)
 
+	var terminalErr *model.ResponseError
+	for r := range responseChan {
+		if r.Error != nil {
+			terminalErr = r.Error
+		}
+	}
+	require.NotNil(t, terminalErr, "caller must receive the 401 terminal error")
+	assert.NotContains(t, terminalErr.Message, "anthropic stream failed after",
+		"non-retryable error must not take the exhausted-retries wrapper")
 	require.Equal(t, int32(1), atomic.LoadInt32(&attempts),
 		"a 401 authentication failure must not be retried")
 }
 
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "opaque transport stall" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
 func Test_isStreamRetryableError_HTTPStatusBoundaries(t *testing.T) {
 	require.True(t, isStreamRetryableError(fmt.Errorf("received http status 503")))
 	require.True(t, isStreamRetryableError(fmt.Errorf("status 502 service unavailable")))
+	require.True(t, isStreamRetryableError(fmt.Errorf("wrapped: %w", io.ErrUnexpectedEOF)))
+	require.True(t, isStreamRetryableError(fmt.Errorf("wrapped: %w", syscall.ECONNRESET)))
+	require.True(t, isStreamRetryableError(fmt.Errorf("wrapped: %w", syscall.EPIPE)))
+	require.True(t, isStreamRetryableError(fmt.Errorf("wrapped: %w", timeoutNetErr{})))
 	require.False(t, isStreamRetryableError(fmt.Errorf("port 5031 refused")))
 	require.False(t, isStreamRetryableError(fmt.Errorf("error code 5031")))
 	require.False(t, isStreamRetryableError(fmt.Errorf(

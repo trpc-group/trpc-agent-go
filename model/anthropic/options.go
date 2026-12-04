@@ -262,18 +262,19 @@ func WithShowToolCallDelta(show bool) Option {
 // is surfaced as-is.
 //
 //   - maxRetries: retry attempts after the initial request. 0 uses
-//     defaultStreamMaxRetries; negative disables retries for this model.
+//     defaultStreamMaxRetries; negative values disable retries for this model.
 //   - baseBackoff: initial sleep before the first retry (doubles each attempt,
-//     capped at maxBackoff). 0 keeps the package default.
-//   - maxBackoff: ceiling for per-attempt backoff. 0 keeps the package default.
+//     capped at maxBackoff). Non-positive values (<= 0) keep the package default.
+//   - maxBackoff: ceiling for per-attempt backoff. Non-positive values (<= 0)
+//     keep the package default.
 func WithStreamRetry(maxRetries int, baseBackoff, maxBackoff time.Duration) Option {
 	return func(opts *options) {
-		opts.streamRetryEnabled = true
+		opts.streamRetryEnabled = maxRetries >= 0
 		// Always assign so a later WithStreamRetry(0, 0, 0) can restore the
 		// documented defaults after an earlier WithStreamRetry(N, custom…).
 		// Zero-option New() still never retries because streamRetryEnabled
-		// stays false unless opted in. Zero durations mean "use package
-		// defaults" at runtime via streamRetryBackoff.
+		// stays false unless opted in. Non-positive durations mean "use
+		// package defaults" at runtime via streamRetryBackoff.
 		opts.streamMaxRetries = maxRetries
 		opts.streamRetryBaseBackoff = baseBackoff
 		opts.streamRetryMaxBackoff = maxBackoff

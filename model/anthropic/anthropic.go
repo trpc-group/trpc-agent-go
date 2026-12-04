@@ -17,17 +17,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	anthropic "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
@@ -755,7 +759,7 @@ func (m *Model) runStreamingAttempt(
 ) (finalResponse *model.Response, callbackAcc *anthropic.Message, streamErr error, sawCallerOutput bool) {
 	stream := m.client.Messages.NewStreaming(ctx, chatRequest, m.requestOptions(ctx)...)
 	defer stream.Close()
-	acc := newStreamingMessageAccumulator()
+	acc := newStreamingMessageAccumulatorWithRepair(isToolUseJSONRepairEnabled(ctx))
 
 loop:
 	for stream.Next() {
@@ -788,8 +792,9 @@ loop:
 		streamErr = stream.Err()
 	}
 	if streamErr == nil {
-		if !acc.sawMessageStop {
-			// Quiet scanner EOF without message_stop is premature termination.
+		if !acc.sawMessageStop && !acc.sawCompletionDelta {
+			// Quiet scanner EOF without message_stop or a terminal message_delta
+			// stop_reason is premature termination.
 			streamErr = errors.New("anthropic stream ended without message_stop")
 		} else if err := acc.Finalize(); err != nil {
 			streamErr = err
@@ -878,6 +883,9 @@ func isStreamRetryableError(err error) bool {
 	if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
 		return isStreamRetryableHTTPStatusCode(apiErr.StatusCode)
 	}
+	if isStreamRetryableTransportError(err) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, p := range streamRetryableErrorPatterns {
 		if strings.Contains(msg, p) {
@@ -889,11 +897,19 @@ func isStreamRetryableError(err error) bool {
 			return true
 		}
 	}
-	// Attempt-local deadlines remain retryable when the parent context is live.
-	if errors.Is(err, context.DeadlineExceeded) {
+	return false
+}
+
+func isStreamRetryableTransportError(err error) bool {
+	if errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	return false
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // containsHTTPStatusContext reports whether code appears in msg with explicit
@@ -916,15 +932,29 @@ func containsHTTPStatusContext(msg, code string) bool {
 	return false
 }
 
+func isToolUseJSONRepairEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	invocation, ok := agent.InvocationFromContext(ctx)
+	return ok && jsonrepair.IsToolCallArgumentsJSONRepairEnabled(invocation)
+}
+
 type streamingMessageAccumulator struct {
 	message             anthropic.Message
 	inputDeltaStartedAt []bool
 	finalized           bool
 	sawMessageStop      bool
+	sawCompletionDelta  bool
+	repairToolUseJSON   bool
 }
 
 func newStreamingMessageAccumulator() *streamingMessageAccumulator {
-	return &streamingMessageAccumulator{}
+	return newStreamingMessageAccumulatorWithRepair(false)
+}
+
+func newStreamingMessageAccumulatorWithRepair(repair bool) *streamingMessageAccumulator {
+	return &streamingMessageAccumulator{repairToolUseJSON: repair}
 }
 
 func (a *streamingMessageAccumulator) Message() anthropic.Message {
@@ -943,10 +973,13 @@ func (a *streamingMessageAccumulator) Accumulate(event anthropic.MessageStreamEv
 		a.message = event.Message
 		a.inputDeltaStartedAt = make([]bool, len(a.message.Content))
 		a.finalized = false
+		a.sawMessageStop = false
+		a.sawCompletionDelta = false
 	case anthropic.MessageDeltaEvent:
 		a.message.StopReason = event.Delta.StopReason
 		a.message.StopSequence = event.Delta.StopSequence
 		a.message.Usage.OutputTokens = event.Usage.OutputTokens
+		a.sawCompletionDelta = event.Delta.StopReason != ""
 	case anthropic.MessageStopEvent:
 		a.sawMessageStop = true
 		return a.finalize()
@@ -984,13 +1017,10 @@ func (a *streamingMessageAccumulator) Accumulate(event anthropic.MessageStreamEv
 			return fmt.Errorf("received event of type %s but %w", event.Type, err)
 		}
 		// Guard against invalid/partial JSON in tool-use Input fields.
-		// Certain Anthropic-compatible APIs send content_block_stop before
-		// all input_json_delta events, leaving accumulated Input as
-		// incomplete JSON. Try jsonrepair first, then normalize any remaining
-		// invalid tool_use Input to {}.
-		repairToolUseInputIfNeeded(block)
-		ensureValidToolInput(block)
-		if err := refreshContentBlockRawJSON(block); err != nil {
+		// Repair runs only when the caller explicitly opted into tool-call
+		// JSON repair on the invocation; otherwise invalid/truncated JSON is
+		// normalized to {} so truncated arguments are never silently executed.
+		if err := refreshContentBlockRawJSONWithPolicy(block, a.repairToolUseJSON); err != nil {
 			return fmt.Errorf("error converting content block to JSON: %w", err)
 		}
 	}
@@ -1016,7 +1046,7 @@ func (a *streamingMessageAccumulator) finalize() error {
 	if a == nil || a.finalized {
 		return nil
 	}
-	if err := finalizeStreamingMessage(&a.message); err != nil {
+	if err := finalizeStreamingMessageWithPolicy(&a.message, a.repairToolUseJSON); err != nil {
 		return err
 	}
 	a.finalized = true
@@ -1038,11 +1068,15 @@ func appendInputJSONDelta(block *anthropic.ContentBlockUnion, started *bool, par
 }
 
 func finalizeStreamingMessage(message *anthropic.Message) error {
+	return finalizeStreamingMessageWithPolicy(message, false)
+}
+
+func finalizeStreamingMessageWithPolicy(message *anthropic.Message, allowRepair bool) error {
 	if message == nil {
 		return nil
 	}
 	for i := range message.Content {
-		if err := refreshContentBlockRawJSON(&message.Content[i]); err != nil {
+		if err := refreshContentBlockRawJSONWithPolicy(&message.Content[i], allowRepair); err != nil {
 			return err
 		}
 	}
@@ -1053,10 +1087,8 @@ func finalizeStreamingMessage(message *anthropic.Message) error {
 	return message.UnmarshalJSON(raw)
 }
 
-// repairToolUseInputIfNeeded normalizes streamed tool_use argument JSON before the
-// SDK re-marshals the content block. Truncated streams can leave Input as invalid
-// json.RawMessage (for example "{"), which makes json.Marshal fail with
-// "unexpected end of JSON input" and aborts the whole LLM stream.
+// repairToolUseInputIfNeeded repairs streamed tool_use argument JSON when
+// opt-in tool-call JSON repair is enabled.
 func repairToolUseInputIfNeeded(block *anthropic.ContentBlockUnion) {
 	if block == nil || block.Type != "tool_use" {
 		return
@@ -1080,10 +1112,17 @@ func repairToolUseInputIfNeeded(block *anthropic.ContentBlockUnion) {
 }
 
 func refreshContentBlockRawJSON(block *anthropic.ContentBlockUnion) error {
+	return refreshContentBlockRawJSONWithPolicy(block, false)
+}
+
+func refreshContentBlockRawJSONWithPolicy(block *anthropic.ContentBlockUnion, allowRepair bool) error {
 	if block == nil {
 		return nil
 	}
-	repairToolUseInputIfNeeded(block)
+	if allowRepair {
+		repairToolUseInputIfNeeded(block)
+	}
+	ensureValidToolInput(block)
 	raw, err := json.Marshal(block)
 	if err != nil {
 		return err
