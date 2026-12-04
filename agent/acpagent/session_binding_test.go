@@ -144,11 +144,18 @@ func TestCloseSessionIsIdempotent(t *testing.T) {
 func TestCloseSessionRetiresQueuedPromptBinding(t *testing.T) {
 	t.Parallel()
 
-	acpAgent := newHelperAgentWithOptions(
+	closeMarker := t.TempDir() + "/close-marker"
+	acpAgent := newHelperAgentWithConfig(
 		t,
 		"load_success",
 		io.Discard,
 		false,
+		func(config *processConfig) {
+			config.Env = append(
+				config.Env,
+				"ACP_HELPER_CLOSE_MARKER="+closeMarker,
+			)
+		},
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
 	)
 	service := inmemory.NewSessionService()
@@ -163,6 +170,7 @@ func TestCloseSessionRetiresQueuedPromptBinding(t *testing.T) {
 
 	require.NoError(t, acpAgent.CloseSession(context.Background(), key))
 	require.Len(t, acpAgent.sessions.byKey, 0)
+	require.FileExists(t, closeMarker)
 
 	err = binding.acquirePrompt(context.Background())
 	require.ErrorIs(t, err, errSessionRetired)
@@ -1017,7 +1025,8 @@ func TestAcquireSessionUnknownRecoveryClearsAndCreatesOnce(t *testing.T) {
 				false,
 				WithAuthMethodSelectorFunc(agentLoginSelector()),
 			)
-			service := inmemory.NewSessionService()
+			baseService := inmemory.NewSessionService()
+			service := &recordingSessionStateService{Service: baseService}
 			invocation := newSessionInvocation(t, service, session.Key{
 				AppName:   "app",
 				UserID:    "user",
@@ -1033,6 +1042,10 @@ func TestAcquireSessionUnknownRecoveryClearsAndCreatesOnce(t *testing.T) {
 			raw, ok := invocation.Session.GetState(keys.sessionID)
 			require.True(t, ok)
 			require.Equal(t, string(binding.id), string(raw))
+			updates := service.sessionIDUpdates(keys.sessionID)
+			require.Len(t, updates, 2)
+			require.Nil(t, updates[0])
+			require.Equal(t, string(binding.id), string(updates[1]))
 		})
 	}
 }
@@ -1250,12 +1263,12 @@ func TestAcquireSessionTTLReplacementAttemptsOldSessionClose(t *testing.T) {
 	_, err := acpAgent.acquireSession(context.Background(), firstInvocation)
 	require.NoError(t, err)
 
-	recreated := session.NewSession(
-		key.AppName,
-		key.UserID,
-		key.SessionID,
-		session.WithSessionCreatedAt(firstInvocation.Session.CreatedAt.Add(time.Second)),
+	recreated, err := service.CreateSession(
+		context.Background(),
+		key,
+		nil,
 	)
+	require.NoError(t, err)
 	secondInvocation := &agent.Invocation{
 		Session:        recreated,
 		SessionService: service,
@@ -1609,6 +1622,44 @@ type blockingSessionStateService struct {
 	started chan struct{}
 	release chan struct{}
 	blocked atomic.Bool
+}
+
+type recordingSessionStateService struct {
+	session.Service
+	mu      sync.Mutex
+	updates []session.StateMap
+}
+
+func (s *recordingSessionStateService) UpdateSessionState(
+	ctx context.Context,
+	key session.Key,
+	state session.StateMap,
+) error {
+	copied := make(session.StateMap, len(state))
+	for stateKey, value := range state {
+		if value != nil {
+			value = append([]byte(nil), value...)
+		}
+		copied[stateKey] = value
+	}
+	s.mu.Lock()
+	s.updates = append(s.updates, copied)
+	s.mu.Unlock()
+	return s.Service.UpdateSessionState(ctx, key, state)
+}
+
+func (s *recordingSessionStateService) sessionIDUpdates(stateKey string) [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updates := make([][]byte, 0, len(s.updates))
+	for _, update := range s.updates {
+		value := update[stateKey]
+		if value != nil {
+			value = append([]byte(nil), value...)
+		}
+		updates = append(updates, value)
+	}
+	return updates
 }
 
 func (s *blockingSessionStateService) UpdateSessionState(

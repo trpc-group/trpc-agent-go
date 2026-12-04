@@ -27,6 +27,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
 
+const integrationTestTimeout = 5 * time.Second
+
 func TestRunStreamsPromptUpdatesAndEmitsSingleFinalEvent(t *testing.T) {
 	t.Parallel()
 
@@ -45,12 +47,9 @@ func TestRunStreamsPromptUpdatesAndEmitsSingleFinalEvent(t *testing.T) {
 	})
 	invocation.Message = model.NewUserMessage("hello")
 
-	events, err := acpAgent.Run(context.Background(), invocation)
+	events, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
-	var got []*event.Event
-	for evt := range events {
-		got = append(got, evt)
-	}
+	got := collectEventsBounded(t, events)
 
 	var assistantText string
 	var reasoning string
@@ -110,7 +109,7 @@ func TestRunReturnsExplicitErrorOnSessionUpdateOverflow(t *testing.T) {
 	invocation := newSessionInvocation(t, service, key)
 	invocation.Message = model.NewUserMessage("hello")
 
-	events, err := acpAgent.Run(context.Background(), invocation)
+	events, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
@@ -120,7 +119,7 @@ func TestRunReturnsExplicitErrorOnSessionUpdateOverflow(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	var overflowErr *event.Event
-	for evt := range events {
+	for _, evt := range collectEventsBounded(t, events) {
 		if evt.Error != nil && evt.Error.Message == errSessionUpdateOverflow.Error() {
 			overflowErr = evt
 		}
@@ -152,7 +151,7 @@ func TestRunOverflowWaitsForCancelBeforeNextPrompt(t *testing.T) {
 		Message:        model.NewUserMessage("second"),
 	}
 
-	firstEvents, err := acpAgent.Run(context.Background(), firstInvocation)
+	firstEvents, err := acpAgent.Run(integrationContext(t), firstInvocation)
 	require.NoError(t, err)
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
@@ -163,7 +162,7 @@ func TestRunOverflowWaitsForCancelBeforeNextPrompt(t *testing.T) {
 		return ok && turn.hasOverflowed()
 	}, 2*time.Second, 10*time.Millisecond)
 
-	secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+	secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
 	require.NoError(t, err)
 	firstCollected := make(chan []*event.Event, 1)
 	secondCollected := make(chan []*event.Event, 1)
@@ -202,7 +201,7 @@ func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
 		Message:        model.NewUserMessage("second"),
 	}
 
-	firstEvents, err := acpAgent.Run(context.Background(), firstInvocation)
+	firstEvents, err := acpAgent.Run(integrationContext(t), firstInvocation)
 	require.NoError(t, err)
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
@@ -213,7 +212,7 @@ func TestRunOverflowRetiresProcessAndRecoversSameRun(t *testing.T) {
 		return ok && turn.hasOverflowed()
 	}, 2*time.Second, 10*time.Millisecond)
 
-	secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+	secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
 	require.NoError(t, err)
 	firstCollected := make(chan []*event.Event, 1)
 	secondCollected := make(chan []*event.Event, 1)
@@ -340,7 +339,7 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			require.NotNil(t, oldBinding)
 
 			cancel()
-			secondEvents, err := acpAgent.Run(context.Background(), secondInvocation)
+			secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
 			require.NoError(t, err)
 			secondCollected := make(chan []*event.Event, 1)
 			go func() { secondCollected <- collectEvents(secondEvents) }()
@@ -348,11 +347,7 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			first := waitCollectedEvents(t, firstCollected)
 			second := waitCollectedEvents(t, secondCollected)
 			require.True(t, hasEventError(first, context.Canceled.Error()))
-			require.False(t, hasEventError(second, "pending cancel"))
-			require.NotEmpty(t, second)
-			for _, evt := range second {
-				require.Nil(t, evt.Error)
-			}
+			requirePromptSuccess(t, second)
 			require.Equal(t, test.wantGeneration,
 				snapshotConnectionManager(acpAgent.connections).generation)
 
@@ -373,6 +368,22 @@ func collectEvents(events <-chan *event.Event) []*event.Event {
 		collected = append(collected, evt)
 	}
 	return collected
+}
+
+func collectEventsBounded(t *testing.T, events <-chan *event.Event) []*event.Event {
+	t.Helper()
+	collected := make(chan []*event.Event, 1)
+	go func() {
+		collected <- collectEvents(events)
+	}()
+	return waitCollectedEvents(t, collected)
+}
+
+func integrationContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), integrationTestTimeout)
+	t.Cleanup(cancel)
+	return ctx
 }
 
 func waitCollectedEvents(
@@ -534,14 +545,13 @@ func TestRunnerPersistsCompletedACPToolEvents(t *testing.T) {
 	})
 
 	events, err := r.Run(
-		context.Background(),
+		integrationContext(t),
 		"user",
 		"persisted-tool",
 		model.NewUserMessage("read the file"),
 	)
 	require.NoError(t, err)
-	for range events {
-	}
+	_ = collectEventsBounded(t, events)
 
 	stored, err := service.GetSession(context.Background(), session.Key{
 		AppName:   "app",
@@ -584,7 +594,7 @@ func TestRunCompletionWithoutReaderReleasesPrompt(t *testing.T) {
 	invocation := newSessionInvocation(t, service, key)
 	invocation.Message = model.NewUserMessage("hello")
 
-	events, err := acpAgent.Run(context.Background(), invocation)
+	events, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
 	requireFileEventually(t, promptMarker)
 	binding := acpAgent.sessions.lookup(key)
@@ -619,7 +629,7 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	})
 	invocation.Message = model.NewUserMessage("hello")
 
-	firstEvents, err := acpAgent.Run(context.Background(), invocation)
+	firstEvents, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
 	key := session.Key{
 		AppName:   invocation.Session.AppName,
@@ -629,7 +639,7 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
 	var firstError *event.Event
-	for evt := range firstEvents {
+	for _, evt := range collectEventsBounded(t, firstEvents) {
 		if evt.Error != nil {
 			firstError = evt
 		}
@@ -645,9 +655,9 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	require.Nil(t, acpAgent.sessions.lookup(key))
 
 	invocation.Message = model.NewUserMessage("again")
-	secondEvents, err := acpAgent.Run(context.Background(), invocation)
+	secondEvents, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
-	requirePromptSuccess(t, collectEvents(secondEvents))
+	requirePromptSuccess(t, collectEventsBounded(t, secondEvents))
 	require.Equal(t, uint64(2),
 		snapshotConnectionManager(acpAgent.connections).generation)
 }

@@ -305,7 +305,7 @@ func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
 		return nil, nil
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
@@ -321,9 +321,10 @@ func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("config metadata provider did not start")
 	}
+	cancel()
 	select {
 	case err := <-result:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("config setter did not stop after cancellation")
 	}

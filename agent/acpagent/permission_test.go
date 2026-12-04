@@ -268,10 +268,23 @@ func TestPermissionCancellationReturnsCancelled(t *testing.T) {
 		got, _ := client.RequestPermission(ctx, permissionTestRequest("session-1"))
 		response <- got
 	}()
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("permission policy did not start")
+	}
 	cancel()
-	<-requestCanceled
-	requirePermissionCancelled(t, <-response)
+	select {
+	case <-requestCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("permission policy did not observe cancellation")
+	}
+	select {
+	case got := <-response:
+		requirePermissionCancelled(t, got)
+	case <-time.After(time.Second):
+		t.Fatal("permission request did not finish after cancellation")
+	}
 }
 
 func TestPermissionContextCanceledChecksRequestContext(t *testing.T) {
@@ -695,7 +708,7 @@ func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 		close(policyDeadline)
 		return tool.AllowPermission(), nil
 	}))
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	turn.ctx = ctx
 	turns.set("session-1", turn)
@@ -718,6 +731,7 @@ func TestPermissionContextWaitBoundsPolicy(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("permission policy did not start")
 	}
+	cancel()
 	select {
 	case <-policyDeadline:
 	case <-time.After(time.Second):

@@ -33,7 +33,16 @@ func TestACPHelperProcess(t *testing.T) {
 	echoMeta := os.Getenv("ACP_HELPER_ECHO_META") == "1"
 	if mode == "stderr_holder" {
 		fmt.Fprintln(os.Stderr, "held stderr open")
-		time.Sleep(2 * time.Second)
+		if releaseFile := os.Getenv("ACP_HELPER_STDERR_RELEASE_FILE"); releaseFile != "" {
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+				if _, err := os.Stat(releaseFile); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		} else {
+			time.Sleep(2 * time.Second)
+		}
 		os.Exit(0)
 	}
 	if mode == "spawn_stderr_holder" {
@@ -187,6 +196,9 @@ func TestACPHelperProcess(t *testing.T) {
 			if !initialized {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))
 				continue
+			}
+			if marker := os.Getenv("ACP_HELPER_CLOSE_MARKER"); marker != "" {
+				_ = os.WriteFile(marker, []byte("closed"), 0o600)
 			}
 			if mode == "close_hang" {
 				continue
