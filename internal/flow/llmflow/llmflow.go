@@ -316,9 +316,17 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			// Exit conditions.
 			// If no events were produced in this step, treat as terminal to avoid busy loop.
 			// Also break when EndInvocation is set or a final response is observed.
-			if lastEvent == nil || invocation.EndInvocation || lastEvent.IsFinalResponse() {
+			if lastEvent == nil || invocation.EndInvocation {
 				steer.Close(invocation)
 				break
+			}
+			if lastEvent.IsFinalResponse() {
+				// A follow-up accepted while the last model call was running is
+				// still queued. Close only if the queue is empty; otherwise loop
+				// so it is consumed at the top of the next iteration.
+				if steer.CloseIfEmpty(invocation) {
+					break
+				}
 			}
 		}
 	}(runCtx)
