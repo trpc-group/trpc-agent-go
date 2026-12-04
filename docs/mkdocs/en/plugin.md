@@ -745,6 +745,52 @@ The example uses a deterministic scripted model to produce two identical tool
 rounds while exercising the normal Runner, LLMAgent, tool, plugin, and session
 paths.
 
+### ToolOutput
+
+`tooloutput.New()` from `plugin/tooloutput` compacts oversized tool results in
+place while keeping the full payload recoverable. Results at or above the
+threshold (default 10000 characters) are deterministically shaped to the
+configured character budget (default 6000) by a content-aware shaper — JSON
+keeps focused keys and outlier values, diffs keep changed hunks with context,
+search results keep matched lines, code keeps signature lines, and logs keep
+head and tail ranges. The original content is stored in a bounded, TTL-expiring
+`CCRStore` keyed by SHA-256 digest, and the model-visible result carries a
+`⟦ccr:<sha256>⟧` handle plus the two bundled recovery tools:
+`tool_result_retrieve` for line/byte ranges and `output_search` for regex,
+gjson-path, HTML link/heading, and BM25 block queries — all executed without
+model calls.
+
+The plugin also honors an optional `result_focus` string argument on tools:
+when present, the shaper keeps the lines or JSON keys matching the focus
+instead of generic head/tail compaction, and the argument is stripped from the
+model-visible arguments before the model sees them.
+
+Configuration: `WithName`, `WithThreshold`, `WithMaxChars`, `WithMaxEntries`,
+`WithTTL` (CCRStore capacity and expiry), `WithStore` / `WithOutputStore`
+(custom stores), and `WithShaperRegistry` (custom or additional shapers). The
+plugin is opt-in, adds no model calls, and must be registered on a `Runner`;
+its own recovery tools are exempt from compaction so a retrieved chunk is
+never re-compacted.
+
+```go
+import (
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/plugin/tooloutput"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+runnerInstance := runner.NewRunner(
+	"my-app",
+	llmagent.New("my-agent", llmagent.WithModel(openai.New("gpt-4o-mini"))),
+	runner.WithPlugins(tooloutput.New(
+		tooloutput.WithThreshold(8000),
+		tooloutput.WithMaxChars(4000),
+	)),
+)
+defer runnerInstance.Close()
+```
+
 ### ToolCallID
 
 `toolcallid.New()` from `plugin/toolcallid` rewrites the final `ToolCall.ID`

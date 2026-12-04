@@ -729,6 +729,43 @@ defer runnerInstance.Close()
 该示例使用确定性的脚本模型（scripted model）生成两个相同工具轮次，同时仍然经过正常的
 Runner、LLMAgent、工具、插件和 session 路径。
 
+### ToolOutput
+
+`plugin/tooloutput` 下的 `tooloutput.New()` 会对超长的工具结果进行原地压缩，同时保留
+完整内容的可恢复性。达到阈值（默认 10000 字符）的结果会被内容感知的 shaper 确定性地
+压缩到字符预算（默认 6000）内：JSON 保留聚焦 key 与异常值，diff 保留变更 hunk 及上下文，
+搜索结果保留匹配行，代码保留签名行，日志保留头尾区间。原始内容以 SHA-256 摘要为键存入
+有界且带 TTL 的 `CCRStore`，模型可见结果中带有一个 `⟦ccr:<sha256>⟧` 句柄，并附带两个
+零 LLM 恢复工具：`tool_result_retrieve`（按行/字节范围读取）与 `output_search`
+（regex、gjson 路径、HTML 链接/标题、BM25 块排序查询）。
+
+该插件还支持工具的可选 `result_focus` 字符串参数：存在时，shaper 保留匹配 focus 的行或
+JSON key，而不是通用头尾压缩；该参数会在模型看到前从可见参数中剥除。
+
+可配置项：`WithName`、`WithThreshold`、`WithMaxChars`、`WithMaxEntries`、`WithTTL`
+（CCRStore 容量与过期）、`WithStore` / `WithOutputStore`（自定义存储）以及
+`WithShaperRegistry`（自定义或附加 shaper）。该插件为可选启用，不产生额外模型调用，
+必须在 `Runner` 上注册；其自带的两个恢复工具自身豁免压缩，读取的分块不会被再次压缩。
+
+```go
+import (
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/plugin/tooloutput"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+runnerInstance := runner.NewRunner(
+	"my-app",
+	llmagent.New("my-agent", llmagent.WithModel(openai.New("gpt-4o-mini"))),
+	runner.WithPlugins(tooloutput.New(
+		tooloutput.WithThreshold(8000),
+		tooloutput.WithMaxChars(4000),
+	)),
+)
+defer runnerInstance.Close()
+```
+
 ### ToolCallID
 
 `plugin/toolcallid` 下的 `toolcallid.New()` 用于在模型返回最终 `ToolCall.ID` 后统一改写为框架使用的 tool call ID。当 provider / model 不能稳定保证 `ToolCall.ID` 足够唯一时，可以启用这个插件。
