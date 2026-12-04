@@ -434,3 +434,101 @@ func TestTimeRequestProcessor_InvalidTimezone(t *testing.T) {
 		t.Errorf("Expected UTC fallback, got: %s", result)
 	}
 }
+
+func TestTimeRequestProcessor_ProcessRequest_PinsInvocationTimeAcrossTurns(t *testing.T) {
+	ticks := []time.Time{
+		time.Date(2026, 12, 3, 23, 59, 59, 0, time.UTC),
+		time.Date(2026, 12, 4, 0, 0, 5, 0, time.UTC),
+		time.Date(2026, 12, 4, 0, 0, 10, 0, time.UTC),
+	}
+	idx := 0
+	processor := NewTimeRequestProcessor(
+		WithAddCurrentTime(true),
+		WithTimezone("UTC"),
+		WithTimeFormat("2006-01-02 15:04:05"),
+	)
+	processor.nowFn = func() time.Time {
+		cur := ticks[idx]
+		if idx < len(ticks)-1 {
+			idx++
+		}
+		return cur
+	}
+
+	inv := agent.NewInvocation()
+	req1 := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Stable system"),
+			model.NewUserMessage("Turn 1"),
+		},
+	}
+	processor.ProcessRequest(context.Background(), inv, req1, nil)
+	firstSystem := req1.Messages[0].Content
+	if !strings.Contains(firstSystem, "2026-12-03 23:59:59") {
+		t.Fatalf("expected initial timestamp in system prompt, got %q", firstSystem)
+	}
+
+	// Second call in the same invocation (e.g. after tool execution) and
+	// compaction rebuild must keep the system message byte-identical.
+	req2 := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Stable system"),
+			model.NewUserMessage("Turn 1"),
+		},
+	}
+	processor.ProcessRequest(context.Background(), inv, req2, nil)
+	if req2.Messages[0].Content != firstSystem {
+		t.Fatalf("expected system message timestamp to stay pinned within invocation, got %q vs %q", req2.Messages[0].Content, firstSystem)
+	}
+
+	reqRebuild := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Stable system"),
+		},
+	}
+	processor.RebuildRequestForContextCompaction(context.Background(), inv, reqRebuild)
+	if reqRebuild.Messages[0].Content != firstSystem {
+		t.Fatalf("expected compaction rebuild to reuse pinned invocation time, got %q vs %q", reqRebuild.Messages[0].Content, firstSystem)
+	}
+
+	// A new invocation captures a fresh timestamp.
+	inv2 := agent.NewInvocation()
+	reqNextInv := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("Stable system"),
+		},
+	}
+	processor.ProcessRequest(context.Background(), inv2, reqNextInv, nil)
+	if !strings.Contains(reqNextInv.Messages[0].Content, "2026-12-04 00:00:05") {
+		t.Fatalf("expected fresh invocation to advance timestamp, got %q", reqNextInv.Messages[0].Content)
+	}
+}
+
+func TestTimeRequestProcessor_ProcessRequest_DateRolloverPinnedWithinInvocation(t *testing.T) {
+	ticks := []time.Time{
+		time.Date(2026, 12, 3, 23, 59, 59, 0, time.UTC),
+		time.Date(2026, 12, 4, 0, 0, 1, 0, time.UTC),
+	}
+	idx := 0
+	processor := NewTimeRequestProcessor(
+		WithAddCurrentTime(true),
+		WithTimezone("UTC"),
+	)
+	processor.nowFn = func() time.Time {
+		cur := ticks[idx]
+		if idx < len(ticks)-1 {
+			idx++
+		}
+		return cur
+	}
+
+	inv := agent.NewInvocation()
+	req1 := &model.Request{Messages: []model.Message{model.NewSystemMessage("System")}}
+	processor.ProcessRequest(context.Background(), inv, req1, nil)
+
+	req2 := &model.Request{Messages: []model.Message{model.NewSystemMessage("System")}}
+	processor.ProcessRequest(context.Background(), inv, req2, nil)
+	if req1.Messages[0].Content != req2.Messages[0].Content {
+		t.Fatalf("expected midnight rollover within one invocation to preserve date prefix: %q vs %q", req1.Messages[0].Content, req2.Messages[0].Content)
+	}
+}
