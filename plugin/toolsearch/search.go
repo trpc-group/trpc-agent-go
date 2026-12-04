@@ -252,15 +252,8 @@ func (p *Plugin) searchToolsByQueries(namespace string, queries []string, maxRes
 
 	exactNames, prepared, exactName := p.prepareKeywordQueries(candidates, queries, allAllowed)
 	if exactName != "" {
-		if decider := p.effectiveAbstentionDecider(); decider != nil {
-			desc := ""
-			if meta := p.metaByName[exactName]; meta != nil {
-				desc = meta.Description
-			}
-			decided := decider.ApplyAbstention([]ScoredCandidate{{Name: exactName, Score: 1, Description: desc}}, queries)
-			if len(decided) == 0 {
-				return nil, nil
-			}
+		if p.exactNameAbstained(exactName, queries) {
+			return nil, nil
 		}
 		return []string{exactName}, nil
 	}
@@ -361,6 +354,25 @@ func filterGroupedNames[K comparable, G ~map[K][]string](
 		filteredRanks = append(filteredRanks, key)
 	}
 	return G(keptGroups), filteredRanks, total
+}
+
+// exactNameAbstained reports whether the configured abstention decider rejects
+// a single-query exact tool-name match. The tool_names loading path is not a
+// query and stays un-gated.
+func (p *Plugin) exactNameAbstained(exactName string, queries []string) bool {
+	decider := p.effectiveAbstentionDecider()
+	if decider == nil {
+		return false
+	}
+	desc := ""
+	if meta := p.metaByName[exactName]; meta != nil {
+		desc = meta.Description
+	}
+	decided := decider.ApplyAbstention(
+		[]ScoredCandidate{{Name: exactName, Score: 1, Description: desc}},
+		queries,
+	)
+	return len(decided) == 0
 }
 
 // prepareKeywordQueries separates exact names from queries that need lexical

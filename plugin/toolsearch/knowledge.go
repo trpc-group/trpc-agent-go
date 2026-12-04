@@ -398,70 +398,28 @@ func (p *Plugin) searchToolsByEmbedding(
 	// Fetch the full candidate pool per query (limit=len) so the merge, not a
 	// per-query cap, decides the final cut.
 	decider := p.effectiveAbstentionDecider()
-	bestRank := make(map[string]int, len(candidateIDs))
-	bestScore := make(map[string]float64, len(candidateIDs))
-	acceptedScore := make(map[string]float64, len(candidateIDs))
-	anyAccepted := false
-	for _, q := range req.queries {
-		if q = strings.TrimSpace(q); q == "" {
-			continue
-		}
-		scored, serr := p.semanticIndex.searchScored(ctx, q, candidateIDs, len(candidateIDs), usage)
-		if serr != nil {
-			return nil, nil, "", fmt.Errorf("tool search: semantic search: %w", serr)
-		}
-		// Queries keep OR semantics: the decider gates each query's ranked
-		// candidates independently, and a tool accepted by any query is kept.
-		// Gating the merged best scores once would reject tools that each
-		// query matches clearly in a different family (merged scores close
-		// together) and abstain the whole request.
-		kept := scored
-		if decider != nil {
-			kept = decider.ApplyAbstention(p.scoredForQuery(scored, candidateTools), []string{q})
-		}
-		for _, s := range kept {
-			if cur, ok := acceptedScore[s.Name]; !ok || s.Score > cur {
-				acceptedScore[s.Name] = s.Score
-				anyAccepted = true
-			}
-		}
-		for rank, s := range scored {
-			if cur, ok := bestRank[s.Name]; !ok || rank < cur {
-				bestRank[s.Name] = rank
-			}
-			if curScore, ok := bestScore[s.Name]; !ok || s.Score > curScore {
-				bestScore[s.Name] = s.Score
-			}
-		}
+	merged, err := p.gatherQueryScores(ctx, req.queries, candidateIDs, candidateTools, decider, usage)
+	if err != nil {
+		return nil, nil, "", err
 	}
-	if len(bestRank) == 0 {
+	if len(merged.bestRank) == 0 {
 		return nil, nil, "", nil
 	}
 	if decider != nil {
-		if !anyAccepted {
+		if len(merged.acceptedScore) == 0 {
 			return nil, nil, "", nil
 		}
-		ranked := make([]string, 0, len(acceptedScore))
-		for name := range acceptedScore {
-			ranked = append(ranked, name)
-		}
-		sort.Slice(ranked, func(i, j int) bool {
-			if bestScore[ranked[i]] != bestScore[ranked[j]] {
-				return bestScore[ranked[i]] > bestScore[ranked[j]]
-			}
-			return ranked[i] < ranked[j]
-		})
-		selected, overflow = splitByCap(ranked, req.maxResults)
+		selected, overflow = rankByScoreDesc(merged.acceptedScore, merged.bestScore, req.maxResults)
 		return selected, overflow, "", nil
 	}
 
-	ranked := make([]string, 0, len(bestRank))
-	for name := range bestRank {
+	ranked := make([]string, 0, len(merged.bestRank))
+	for name := range merged.bestRank {
 		ranked = append(ranked, name)
 	}
 	sort.Slice(ranked, func(i, j int) bool {
-		if bestRank[ranked[i]] != bestRank[ranked[j]] {
-			return bestRank[ranked[i]] < bestRank[ranked[j]]
+		if merged.bestRank[ranked[i]] != merged.bestRank[ranked[j]] {
+			return merged.bestRank[ranked[i]] < merged.bestRank[ranked[j]]
 		}
 		return ranked[i] < ranked[j]
 	})
@@ -496,6 +454,79 @@ func (p *Plugin) scoredForQuery(
 		out = append(out, s)
 	}
 	return out
+}
+
+// queryScoreMerge accumulates per-query search results across the queries of
+// one embedding search: bestRank/bestScore merge every query (the non-abstention
+// path), acceptedScore keeps only candidates a decider-gated query accepted.
+type queryScoreMerge struct {
+	bestRank      map[string]int
+	bestScore     map[string]float64
+	acceptedScore map[string]float64
+}
+
+// gatherQueryScores runs one embedding search per query and merges the
+// results. Queries keep OR semantics: the decider, when configured, gates
+// each query's ranked candidates independently and a tool accepted by any
+// query is kept. Gating the merged best scores once would reject tools that
+// each query matches clearly in a different family (merged scores close
+// together) and abstain the whole request.
+func (p *Plugin) gatherQueryScores(
+	ctx context.Context,
+	queries []string,
+	candidateIDs []string,
+	candidateTools map[string]candidateTool,
+	decider AbstentionDecider,
+	usage *model.Usage,
+) (merged queryScoreMerge, err error) {
+	merged = queryScoreMerge{
+		bestRank:      make(map[string]int, len(candidateIDs)),
+		bestScore:     make(map[string]float64, len(candidateIDs)),
+		acceptedScore: make(map[string]float64, len(candidateIDs)),
+	}
+	for _, q := range queries {
+		if q = strings.TrimSpace(q); q == "" {
+			continue
+		}
+		scored, serr := p.semanticIndex.searchScored(ctx, q, candidateIDs, len(candidateIDs), usage)
+		if serr != nil {
+			return merged, fmt.Errorf("tool search: semantic search: %w", serr)
+		}
+		kept := scored
+		if decider != nil {
+			kept = decider.ApplyAbstention(p.scoredForQuery(scored, candidateTools), []string{q})
+		}
+		for _, s := range kept {
+			if cur, ok := merged.acceptedScore[s.Name]; !ok || s.Score > cur {
+				merged.acceptedScore[s.Name] = s.Score
+			}
+		}
+		for rank, s := range scored {
+			if cur, ok := merged.bestRank[s.Name]; !ok || rank < cur {
+				merged.bestRank[s.Name] = rank
+			}
+			if curScore, ok := merged.bestScore[s.Name]; !ok || s.Score > curScore {
+				merged.bestScore[s.Name] = s.Score
+			}
+		}
+	}
+	return merged, nil
+}
+
+// rankByScoreDesc caps the accepted names by descending best score, with the
+// name as a stable tiebreaker.
+func rankByScoreDesc(acceptedScore, bestScore map[string]float64, maxResults int) (selected, overflow []string) {
+	ranked := make([]string, 0, len(acceptedScore))
+	for name := range acceptedScore {
+		ranked = append(ranked, name)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if bestScore[ranked[i]] != bestScore[ranked[j]] {
+			return bestScore[ranked[i]] > bestScore[ranked[j]]
+		}
+		return ranked[i] < ranked[j]
+	})
+	return splitByCap(ranked, maxResults)
 }
 
 // embeddingCandidates resolves candidate tools for an embedding search under
