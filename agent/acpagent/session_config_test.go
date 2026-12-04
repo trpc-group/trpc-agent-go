@@ -139,6 +139,14 @@ func TestSessionConfigOptionsWithoutBinding(t *testing.T) {
 		SessionID: "missing",
 	})
 	require.False(t, ok)
+
+	zero := &ACPAgent{}
+	_, ok = zero.SessionConfigSelectOptions(session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "zero",
+	})
+	require.False(t, ok)
 }
 
 func TestSetSessionConfigSelectOption(t *testing.T) {
@@ -328,6 +336,69 @@ func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("config setter did not stop after cancellation")
 	}
+}
+
+func TestSetSessionConfigOptionPreservesCancellationAfterRPC(t *testing.T) {
+	t.Parallel()
+
+	marker := t.TempDir() + "/config-set"
+	acpAgent := newHelperAgentWithConfig(
+		t,
+		"config_set_hang",
+		io.Discard,
+		false,
+		func(config *processConfig) {
+			config.Env = append(
+				config.Env,
+				"ACP_HELPER_CONFIG_SET_MARKER="+marker,
+			)
+		},
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "config-cancel-after-rpc",
+	}
+	_, err := acpAgent.acquireSession(
+		context.Background(),
+		newSessionInvocation(t, service, key),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- acpAgent.SetSessionConfigSelectOption(
+			ctx,
+			key,
+			"model",
+			"model-2",
+		)
+	}()
+	requireFileEventually(t, marker)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("config setter did not stop after RPC cancellation")
+	}
+}
+
+func TestSessionConfigOptionsIgnoreRetiredBinding(t *testing.T) {
+	t.Parallel()
+
+	acpAgent, key := newConfigTestAgent(t, "wait")
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
+	binding.retire()
+
+	_, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.False(t, ok)
+	_, ok = acpAgent.SessionConfigBooleanOptions(key)
+	require.False(t, ok)
 }
 
 func TestSetSessionConfigOptionUnknownSessionRetiresBindingAndRecovers(t *testing.T) {

@@ -135,7 +135,7 @@ func (s *processStderr) writeLogLinesLocked(p []byte) []string {
 		if index < 0 {
 			break
 		}
-		lines = append(lines, string(s.pending[:index]))
+		lines = append(lines, truncateStderrLine(string(s.pending[:index])))
 		s.pending = s.pending[index+1:]
 	}
 	for len(s.pending) > maxPendingStderrLineBytes {
@@ -144,6 +144,13 @@ func (s *processStderr) writeLogLinesLocked(p []byte) []string {
 		lines = append(lines, line+" [line truncated]")
 	}
 	return lines
+}
+
+func truncateStderrLine(line string) string {
+	if len(line) <= maxPendingStderrLineBytes {
+		return line
+	}
+	return line[:maxPendingStderrLineBytes] + " [line truncated]"
 }
 
 func logStderrLines(sink stderrLineSink, name string, lines []string) {

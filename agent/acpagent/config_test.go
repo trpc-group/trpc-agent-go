@@ -289,6 +289,20 @@ func TestMergeEnvironment(t *testing.T) {
 		[]string{"A=3", "C=4", "B=5"},
 	)
 	require.Equal(t, []string{"A=3", "B=5", "C=4"}, got)
+
+	caseSensitive := mergeEnvironmentForOS(
+		[]string{"Path=A", "HOME=one"},
+		[]string{"PATH=B", "Path=C", "HOME=two"},
+		false,
+	)
+	require.Equal(t, []string{"Path=C", "HOME=two", "PATH=B"}, caseSensitive)
+
+	caseInsensitive := mergeEnvironmentForOS(
+		[]string{"Path=A", "HOME=one"},
+		[]string{"PATH=B", "Path=C", "HOME=two"},
+		true,
+	)
+	require.Equal(t, []string{"Path=C", "HOME=two"}, caseInsensitive)
 }
 
 func TestOptionAdaptersAcceptTypedAndNilCallbacks(t *testing.T) {

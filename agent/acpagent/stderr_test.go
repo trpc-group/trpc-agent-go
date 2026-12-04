@@ -76,6 +76,12 @@ func TestProcessStderrBoundsTailAndLongPendingLines(t *testing.T) {
 
 	writer.Flush()
 	require.Len(t, lines, 2)
+
+	lines = nil
+	_, err = writer.Write([]byte(line + "\n"))
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	require.Contains(t, lines[0], "[line truncated]")
 }
 
 func TestProcessFailureErrorIncludesStderrTail(t *testing.T) {

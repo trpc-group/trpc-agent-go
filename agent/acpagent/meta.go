@@ -124,6 +124,9 @@ func (e *metaProviderError) Unwrap() error {
 // framework session or invocation identity. Session operations include the
 // applicable session identifiers.
 //
+// MetaProvider is not called for terminal authentication. Terminal login
+// metadata comes from the advertised AuthMethod and AuthSelection.Meta.
+//
 // For a callback associated with an active prompt turn, ctx carries the
 // invocation context and is canceled when either the invocation or the inbound
 // ACP request ends.

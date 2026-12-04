@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -199,6 +200,28 @@ func (m *connectionManager) connectWithStartup(
 		return nil, err
 	}
 	if err := m.initialize(startupCtx, process); err != nil {
+		m.stopStartedProcess(process)
+		m.mu.Lock()
+		closed := m.closed
+		if !closed {
+			m.state = lifecycleStopped
+		}
+		m.mu.Unlock()
+		if closed {
+			return nil, errAgentClosed
+		}
+		return nil, process.withStderr(err)
+	}
+
+	return m.publishStartedProcess(ctx, process, startupCtx)
+}
+
+func (m *connectionManager) publishStartedProcess(
+	ctx context.Context,
+	process *processConnection,
+	startupCtx context.Context,
+) (*processConnection, error) {
+	if err := startupCtx.Err(); err != nil {
 		m.stopStartedProcess(process)
 		m.mu.Lock()
 		closed := m.closed
@@ -510,24 +533,48 @@ func (p *processConnection) failureWithin(timeout time.Duration) error {
 }
 
 func mergeEnvironment(base, overrides []string) []string {
+	return mergeEnvironmentForOS(
+		base,
+		overrides,
+		environmentNamesCaseInsensitive(),
+	)
+}
+
+func mergeEnvironmentForOS(
+	base []string,
+	overrides []string,
+	caseInsensitive bool,
+) []string {
 	merged := append([]string(nil), base...)
 	indexes := make(map[string]int, len(merged))
 	for i, entry := range merged {
 		key, _, ok := strings.Cut(entry, "=")
 		if ok {
-			indexes[key] = i
+			indexes[normalizeEnvironmentKey(key, caseInsensitive)] = i
 		}
 	}
 	for _, entry := range overrides {
 		key, _, _ := strings.Cut(entry, "=")
-		if index, ok := indexes[key]; ok {
+		normalizedKey := normalizeEnvironmentKey(key, caseInsensitive)
+		if index, ok := indexes[normalizedKey]; ok {
 			merged[index] = entry
 			continue
 		}
-		indexes[key] = len(merged)
+		indexes[normalizedKey] = len(merged)
 		merged = append(merged, entry)
 	}
 	return merged
+}
+
+func normalizeEnvironmentKey(key string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return strings.ToUpper(key)
+	}
+	return key
+}
+
+func environmentNamesCaseInsensitive() bool {
+	return runtime.GOOS == "windows"
 }
 
 func (p *processConnection) flushStderr() {

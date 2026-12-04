@@ -205,6 +205,43 @@ func TestAgentStartupWaiterHonorsCancellation(t *testing.T) {
 	require.NoError(t, acpAgent.Close())
 }
 
+func TestPublishStartedProcessRejectsExpiredStartup(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+	process := &processConnection{
+		cmd:    cmd,
+		stdin:  stdin,
+		ctx:    processCtx,
+		cancel: cancelProcess,
+		done:   make(chan struct{}),
+	}
+	manager := &connectionManager{state: lifecycleStarting}
+	startupCtx, cancelStartup := context.WithCancel(context.Background())
+	cancelStartup()
+
+	published, err := manager.publishStartedProcess(
+		context.Background(),
+		process,
+		startupCtx,
+	)
+	require.Nil(t, published)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, lifecycleStopped, manager.state)
+	require.Nil(t, manager.current)
+	select {
+	case <-process.done:
+	case <-time.After(time.Second):
+		t.Fatal("expired startup process was not stopped")
+	}
+}
+
 func TestAgentProcessAbnormalExit(t *testing.T) {
 	t.Parallel()
 
