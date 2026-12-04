@@ -10,6 +10,7 @@
 package jsonrepair
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -395,12 +396,48 @@ func TestRegularRepairer_Repair_MatchesCases(t *testing.T) {
 		{input: "002e3", want: "\"002e3\""},
 		{input: "[0789]", want: "[\"0789\"]"},
 		{input: "{value:0789}", want: "{\"value\":\"0789\"}"},
+		{input: "-0789", want: "\"-0789\""},
+		{input: "-001.2", want: "\"-001.2\""},
+		{input: "[-0789]", want: "[\"-0789\"]"},
+		{input: "{value:-0789}", want: "{\"value\":\"-0789\"}"},
+		{input: ".5", want: "0.5"},
+		{input: ".25", want: "0.25"},
+		{input: "-.5", want: "-0.5"},
+		{input: ".", want: "0.0"},
+		{input: "-.", want: "-0.0"},
+		{input: "[.5]", want: "[0.5]"},
+		{input: "{value:.5}", want: "{\"value\":0.5}"},
+		{input: "{value:-.5}", want: "{\"value\":-0.5}"},
+		{input: "e", want: "\"e\""},
+		{input: "E5", want: "\"E5\""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got, err := Repair([]byte(tt.input))
 			require.NoError(t, err, "input=%q", tt.input)
 			require.Equal(t, tt.want, string(got), "input=%q", tt.input)
+		})
+	}
+}
+
+// TestRepair_NumberTokensProduceValidJSON verifies that repairing a number token never
+// pairs a nil error with output that is not valid JSON. Numbers are the only token type
+// the parser rewrites instead of quoting, so a gap in a repair rule turns straight into a
+// decode failure for the caller.
+func TestRepair_NumberTokensProduceValidJSON(t *testing.T) {
+	inputs := []string{
+		"0", "-0", "0.5", "-0.5", "1.", "-1.", "1e", "1E", "-",
+		"01", "-01", "00", "-00", "0789", "-0789", "001.2", "-001.2", "002e3", "-002e3",
+		".5", ".25", ".", "-.5", "-.", "-.0",
+		"1e+", "1e-", "-1e", "e", "E", "E5", "e5",
+		"[.5]", "[-01]", "[-.5,-01,e]",
+		`{"a":.5}`, `{"a":-01}`, `{"a":e}`,
+	}
+	for _, input := range inputs {
+		t.Run(input, func(t *testing.T) {
+			got, err := Repair([]byte(input))
+			require.NoError(t, err, "input=%q", input)
+			require.True(t, json.Valid(got), "input=%q produced invalid JSON %q", input, string(got))
 		})
 	}
 }
