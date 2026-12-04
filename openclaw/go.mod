@@ -52,7 +52,7 @@ require (
 	golang.org/x/net v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
 	trpc.group/trpc-go/trpc-a2a-go v0.2.6-0.20260721084546-18c8244d0acb
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
 	trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore/elasticsearch v1.8.0
 	trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore/pgvector v1.8.0
 	trpc.group/trpc-go/trpc-agent-go/memory/mysql v1.8.0
@@ -74,7 +74,7 @@ require (
 	trpc.group/trpc-go/trpc-agent-go/tool/email v1.8.0
 	trpc.group/trpc-go/trpc-agent-go/tool/google v1.8.0
 	trpc.group/trpc-go/trpc-agent-go/tool/openapi v1.8.0
-	trpc.group/trpc-go/trpc-agent-go/tool/webfetch/httpfetch v1.8.0
+	trpc.group/trpc-go/trpc-agent-go/tool/webfetch/httpfetch v1.12.0
 	trpc.group/trpc-go/trpc-agent-go/tool/wikipedia v1.8.0
 	trpc.group/trpc-go/trpc-mcp-go v0.0.10
 )

@@ -12,7 +12,7 @@ replace (
 
 require (
 	github.com/openai/openai-go v1.12.0
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
 	trpc.group/trpc-go/trpc-agent-go/agent/extension/toolpipe v0.0.0
 	trpc.group/trpc-go/trpc-agent-go/tool/webfetch/httpfetch v0.0.0
 )
