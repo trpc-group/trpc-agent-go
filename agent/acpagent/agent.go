@@ -99,6 +99,11 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 }
 
 // Run implements agent.Agent.
+//
+// Validation, prompt-content preparation, and session acquisition errors are
+// returned synchronously with a nil event channel. Errors that occur after the
+// prompt starts are delivered as terminal error events, after which the event
+// channel is closed.
 func (a *ACPAgent) Run(
 	ctx context.Context,
 	invocation *agent.Invocation,

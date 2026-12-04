@@ -139,7 +139,7 @@ func (a *ACPAgent) acquireSession(
 	}
 	fields = append(fields, "session_acquire_timeout", acquireTimeout)
 	debugContext(ctx, "acpagent: acquiring ACP session", fields...)
-	flightKey := sessionFlightKey(key)
+	flightKey := sessionFlightKey(key, process.generation)
 	result := a.sessions.acquire.DoChan(flightKey, func() (any, error) {
 		sharedCtx, cancelShared := mergeContextsWithTimeout(
 			context.WithoutCancel(ctx),
@@ -192,9 +192,10 @@ func acquiredSessionFromResult(
 	return binding, nil
 }
 
-func sessionFlightKey(key session.Key) string {
+func sessionFlightKey(key session.Key, generation uint64) string {
 	return fmt.Sprintf(
-		"%d:%s%d:%s%d:%s",
+		"%d:%d:%s%d:%s%d:%s",
+		generation,
 		len(key.AppName), key.AppName,
 		len(key.UserID), key.UserID,
 		len(key.SessionID), key.SessionID,
@@ -1149,8 +1150,15 @@ func isUnknownSessionRecoveryError(err error) bool {
 
 func computeLaunchFingerprint(config processConfig) (string, error) {
 	envKeys := make([]string, 0, len(config.Env))
+	seen := make(map[string]struct{}, len(config.Env))
+	caseInsensitive := environmentNamesCaseInsensitive()
 	for _, entry := range config.Env {
 		key, _, _ := strings.Cut(entry, "=")
+		key = normalizeEnvironmentKey(key, caseInsensitive)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
 		envKeys = append(envKeys, key)
 	}
 	sort.Strings(envKeys)

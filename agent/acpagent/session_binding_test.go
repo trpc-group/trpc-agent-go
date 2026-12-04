@@ -392,7 +392,8 @@ func TestSessionFlightKeyDistinguishesEmbeddedNUL(t *testing.T) {
 		SessionID: "suffix",
 	}
 
-	require.NotEqual(t, sessionFlightKey(first), sessionFlightKey(second))
+	require.NotEqual(t, sessionFlightKey(first, 1), sessionFlightKey(second, 1))
+	require.NotEqual(t, sessionFlightKey(first, 1), sessionFlightKey(first, 2))
 }
 
 func TestAcquiredSessionFromResultRejectsDifferentSessionInstance(t *testing.T) {
@@ -791,6 +792,12 @@ func TestComputeLaunchFingerprintExcludesEnvValues(t *testing.T) {
 	second, err := computeLaunchFingerprint(sameNames)
 	require.NoError(t, err)
 	require.Equal(t, first, second)
+
+	duplicateNames := base
+	duplicateNames.Env = []string{"TOKEN=old", "TOKEN=new", "MODE=test"}
+	fifth, err := computeLaunchFingerprint(duplicateNames)
+	require.NoError(t, err)
+	require.Equal(t, first, fifth)
 
 	differentEnvName := base
 	differentEnvName.Env = []string{"TOKEN=secret", "REGION=test"}
