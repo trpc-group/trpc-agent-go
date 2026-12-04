@@ -154,12 +154,7 @@ func (f *fileToolSet) searchContentByFilePatternRef(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true, nil
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		path,
-	)
-	return []*fileMatch{match}, true, nil
+	return []*fileMatch{f.boundedFileMatch(match)}, true, nil
 }
 
 func (f *fileToolSet) searchContentByPath(
@@ -294,12 +289,7 @@ func (f *fileToolSet) searchSinglePath(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		path,
-	)
-	return []*fileMatch{match}, true
+	return []*fileMatch{f.boundedFileMatch(match)}, true
 }
 
 func (f *fileToolSet) searchSingleLocalFile(
@@ -375,12 +365,7 @@ func (f *fileToolSet) searchSkillCache(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		candidate,
-	)
-	return []*fileMatch{match}, true
+	return []*fileMatch{f.boundedFileMatch(match)}, true
 }
 
 func (f *fileToolSet) searchWorkspaceContent(
@@ -429,12 +414,7 @@ func (f *fileToolSet) searchWorkspaceContent(
 		if len(match.Matches) == 0 {
 			continue
 		}
-		match.Message = fmt.Sprintf(
-			"Found %d matches in file '%s'",
-			len(match.Matches),
-			path,
-		)
-		out = append(out, match)
+		out = append(out, f.boundedFileMatch(match))
 	}
 	slices.SortFunc(out, func(a, b *fileMatch) int {
 		return strings.Compare(a.FilePath, b.FilePath)
@@ -465,6 +445,37 @@ func searchTextContent(
 		}
 	}
 	return matches
+}
+
+// boundedFileMatch applies the set's per-file match cap to a match produced by
+// any content source (disk, artifact, workspace, skill cache) and renders the
+// same message shape as the disk path, so every source honors
+// WithMaxMatchesPerFile. A non-positive cap leaves the result unbounded.
+func (f *fileToolSet) boundedFileMatch(match *fileMatch) *fileMatch {
+	if match == nil {
+		return match
+	}
+	maxMatches := 0
+	if f != nil {
+		maxMatches = f.maxMatchesPerFile
+	}
+	total := len(match.Matches)
+	if maxMatches > 0 && total > maxMatches {
+		match.Matches = match.Matches[:maxMatches]
+		match.Message = fmt.Sprintf(
+			"Found %d matches in file '%s' (showing first %d; refine content_pattern for more specific matches)",
+			total,
+			match.FilePath,
+			maxMatches,
+		)
+		return match
+	}
+	match.Message = fmt.Sprintf(
+		"Found %d matches in file '%s'",
+		total,
+		match.FilePath,
+	)
+	return match
 }
 
 // searchContentTool returns a callable tool for searching content.

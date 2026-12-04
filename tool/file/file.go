@@ -559,7 +559,7 @@ func (f *fileToolSet) matchFiles(
 			continue
 		}
 		slashed := filepath.ToSlash(match)
-		if slashed == ".git" || strings.HasPrefix(slashed, ".git/") || strings.Contains(slashed, "/.git/") {
+		if isGitPath(slashed) {
 			continue
 		}
 		files = append(files, match)
