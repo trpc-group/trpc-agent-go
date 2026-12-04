@@ -1123,10 +1123,22 @@ must be present, while a `null` branch permits a JSON `null` value. Tool
 arguments are forwarded without type coercion, and the MCP server is
 responsible for validating them.
 
-Schema conversion supports a subset of JSON Schema. Explicit remote `anyOf`
-keywords and root-level `default`, `enum`, `items`, and `additionalProperties`
-are not imported. The selected model adapter and endpoint must support the
-emitted schema.
+Schema conversion runs `tool.NormalizeSchema` over the decoded schema before
+the final decode into `tool.Schema`, so every keyword `tool.Schema` can hold
+survives at every nesting level: root and nested `default`, `enum`, `items`,
+`additionalProperties`, `$defs`, and explicit remote `anyOf` are all
+imported. Rewrites keep the constraint as close as possible: `oneOf` branches
+become `anyOf` branches (the difference — at most one match — cannot be
+expressed), `const` becomes a one-value enum, tuple `items` and `prefixItems`
+collapse into a single `items` choice, and `allOf` members merge (properties
+union by name, a conflicting name becomes an `anyOf` choice, `required` lists
+union, enums intersect, a member's annotation fills in when the node has none).
+A keyword with the wrong JSON shape is dropped without failing the rest of
+the schema, and a boolean `true` schema becomes the empty schema. The MCP
+server still validates every call, so a widened constraint becomes a normal
+tool error the model can fix instead of a dropped tool. Keywords `tool.Schema`
+has no field for, such as numeric bounds, are preserved by `NormalizeSchema`
+but only reach the model once `tool.Schema` grows the corresponding fields.
 
 ### MCP Annotations and Permission Metadata
 

@@ -78,7 +78,7 @@ func TestConvertMCPSchema_TypeArraysAtSupportedPositions(t *testing.T) {
 		"default": 1,
 		"enum": ["root"],
 		"items": {"type": ["null", "string"]},
-		"anyOf": [{"type": "integer", "pattern": "^ignored$"}],
+		"anyOf": [{"type": "integer", "pattern": "^[0-9]+$"}],
 		"required": ["anchor"],
 		"properties": {
 			"anchor": {"type": "string"},
@@ -93,7 +93,7 @@ func TestConvertMCPSchema_TypeArraysAtSupportedPositions(t *testing.T) {
 				"type": ["array", "null"],
 				"items": {
 					"type": ["object", "null"],
-					"default": "lost-on-items",
+					"default": "kept-on-items",
 					"properties": {"count": {"type": ["null", "integer"]}}
 				}
 			},
@@ -103,12 +103,13 @@ func TestConvertMCPSchema_TypeArraysAtSupportedPositions(t *testing.T) {
 			"Value": {
 				"type": ["null", "array"],
 				"items": {"type": ["null", "string"]},
-				"default": "lost",
+				"default": "kept",
 				"additionalProperties": false
 			}
 		}
 	}`, `{
 		"type": "object",
+		"anyOf": [{"type": "integer", "pattern": "^[0-9]+$"}],
 		"required": ["anchor"],
 		"properties": {
 			"anchor": {"type": "string"},
@@ -118,29 +119,152 @@ func TestConvertMCPSchema_TypeArraysAtSupportedPositions(t *testing.T) {
 				"enum": [null, 50, 100]
 			},
 			"options": {
-				"anyOf": [{"type": "object"}, {"type": "null"}],
-				"required": ["name"],
-				"properties": {
-					"name": {
-						"anyOf": [{"type": "string"}, {"type": "null"}],
-						"pattern": "^[a-z]+$"
-					}
-				}
+				"anyOf": [
+					{
+						"type": "object",
+						"required": ["name"],
+						"properties": {
+							"name": {"anyOf": [{"type": "string", "pattern": "^[a-z]+$"}, {"type": "null"}]}
+						}
+					},
+					{"type": "null"}
+				]
 			},
 			"reference": {"$ref": "#/$defs/Value"},
 			"rows": {
-				"anyOf": [{"type": "array"}, {"type": "null"}],
-				"items": {
-					"anyOf": [{"type": "object"}, {"type": "null"}],
-					"properties": {
-						"count": {"anyOf": [{"type": "null"}, {"type": "integer"}]}
-					}
-				}
+				"anyOf": [
+					{
+						"type": "array",
+						"items": {
+							"anyOf": [
+								{
+									"type": "object",
+									"properties": {"count": {"anyOf": [{"type": "null"}, {"type": "integer"}]}}
+								},
+								{"type": "null"}
+							],
+							"default": "kept-on-items"
+						}
+					},
+					{"type": "null"}
+				]
 			},
 			"title": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
 		},
-		"$defs": {"Value": {"anyOf": [{"type": "null"}, {"type": "array"}]}}
+		"items": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+		"additionalProperties": false,
+		"default": 1,
+		"enum": ["root"],
+		"$defs": {
+			"Value": {
+				"anyOf": [{"type": "null"}, {"type": "array", "items": {"anyOf": [{"type": "null"}, {"type": "string"}]}}],
+				"default": "kept"
+			}
+		}
 	}`)
+}
+
+func TestConvertMCPSchema_TypeListKeywordSplit(t *testing.T) {
+	// Keywords that belong to one type move into that type's branch.
+	requireConvertedJSON(t,
+		`{"type": ["array", "string"], "items": {"type": "integer"}, "pattern": "^x$"}`,
+		`{"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "string", "pattern": "^x$"}]}`)
+	// The transplant set covers child schemas. Bounds and counts are preserved
+	// by NormalizeSchema but only reach the model once tool.Schema grows the
+	// corresponding fields (see open PR #2508); with the current Schema they
+	// are dropped by the final decode.
+	requireConvertedJSON(t,
+		`{"type": ["string", "number"], "minLength": 2, "minimum": 0}`,
+		`{"anyOf": [{"type": "string"}, {"type": "number"}]}`)
+	// A single-type list keeps the node's keywords in place.
+	requireConvertedJSON(t,
+		`{"type": ["array"], "items": {"type": "integer"}}`,
+		`{"anyOf": [{"type": "array"}], "items": {"type": "integer"}}`)
+	// A keyword for a type the list does not contain can never apply, so it is
+	// dropped instead of hanging beside the branches. minLength is preserved
+	// by NormalizeSchema but only reaches the model once tool.Schema grows the
+	// corresponding fields (see open PR #2508).
+	requireConvertedJSON(t,
+		`{"type": ["string", "array"], "properties": {"a": {"type": "integer"}}, "minLength": 2}`,
+		`{"anyOf": [{"type": "string"}, {"type": "array"}]}`)
+}
+
+func TestConvertMCPSchema_MalformedValueShapesDropped(t *testing.T) {
+	// Bounds and counts must decode into Schema's typed fields; a value of the
+	// wrong shape is dropped so the rest of the schema still converts.
+	requireConvertedJSON(t,
+		`{"type": "string", "minLength": -1}`,
+		`{"type": "string"}`)
+	requireConvertedJSON(t,
+		`{"type": "string", "maxLength": 1.5}`,
+		`{"type": "string"}`)
+	requireConvertedJSON(t,
+		`{"type": "number", "minimum": "3"}`,
+		`{"type": "number"}`)
+	requireConvertedJSON(t,
+		`{"type": "string", "format": ["email"]}`,
+		`{"type": "string"}`)
+	// Draft-4 boolean exclusives take their numeric draft-6+ form: true moves
+	// the guarded bound across, false just disappears. The moved numeric bound
+	// only reaches the model once tool.Schema grows the corresponding fields
+	// (see open PR #2508).
+	requireConvertedJSON(t,
+		`{"type": "number", "minimum": 0, "exclusiveMinimum": true}`,
+		`{"type": "number"}`)
+	requireConvertedJSON(t,
+		`{"type": "number", "maximum": 5, "exclusiveMaximum": false}`,
+		`{"type": "number"}`)
+	// A draft-3 "required": true on a property moves into the parent's
+	// required list, keeping existing names and listing added ones in order.
+	requireConvertedJSON(t,
+		`{"type": "object", "required": ["z"], "properties": {"b": {"type": "string", "required": true}, "a": {"type": "integer", "required": true}, "o": {"type": "string", "required": false}}}`,
+		`{"type": "object", "required": ["z", "a", "b"], "properties": {"a": {"type": "integer"}, "b": {"type": "string"}, "o": {"type": "string"}}}`)
+}
+
+func TestConvertMCPSchema_ConstantWholeNumberTypesAsInteger(t *testing.T) {
+	// JSON has one number type; JSON Schema calls a whole number an integer.
+	requireConvertedJSON(t,
+		`{"const": 5}`,
+		`{"type": "integer", "enum": [5]}`)
+	requireConvertedJSON(t,
+		`{"const": 5.5}`,
+		`{"type": "number", "enum": [5.5]}`)
+}
+
+func TestNormalizeSchemaReportsChanges(t *testing.T) {
+	input := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"mode": map[string]any{"oneOf": []any{map[string]any{"type": "string"}}},
+			"rows": map[string]any{"type": "array", "items": []any{map[string]any{"type": "string"}}},
+			"bad":  map[string]any{"items": "x"},
+			"free": true,
+		},
+	}
+	out, changes := tool.NormalizeSchema(input)
+	require.NotNil(t, out)
+	require.ElementsMatch(t, []tool.SchemaChange{
+		{Path: "properties.mode", Kind: tool.SchemaChangeOneOf, Keys: []string{"oneOf"}},
+		{Path: "properties.rows.items", Kind: tool.SchemaChangeTuple, Keys: []string{"items"}},
+		{Path: "properties.bad.items", Kind: tool.SchemaChangeMalformed, Keys: []string{"items"}},
+		{Path: "properties.free", Kind: tool.SchemaChangeBoolean},
+	}, changes)
+	// The caller's map is unchanged.
+	require.Contains(t, input["properties"].(map[string]any)["mode"].(map[string]any), "oneOf")
+}
+
+func TestNormalizeSchemaReportsDraftForms(t *testing.T) {
+	input := map[string]any{
+		"type":             "object",
+		"properties":       map[string]any{"id": map[string]any{"type": "string", "required": true}},
+		"minimum":          3.0,
+		"exclusiveMinimum": true,
+	}
+	_, changes := tool.NormalizeSchema(input)
+	require.ElementsMatch(t, []tool.SchemaChange{
+		{Path: "properties.id", Kind: tool.SchemaChangeDraft, Keys: []string{"required", "type"}},
+		{Path: "", Kind: tool.SchemaChangeDraft, Keys: []string{"exclusiveMinimum", "minimum", "properties", "required", "type"}},
+	}, changes)
 }
 
 func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
@@ -163,7 +287,7 @@ func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
 				"pattern": "^root$",
 				"default": 1,
 				"enum": ["a"],
-				"items": {"type": "string", "default": "lost"},
+				"items": {"type": "string", "default": "kept"},
 				"additionalProperties": false,
 				"anyOf": [{"type": "string", "pattern": "^[a-z]+$"}, {"type": "null"}],
 				"required": ["name", "count"],
@@ -206,7 +330,7 @@ func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
 						"items": {
 							"type": "string",
 							"description": "tag",
-							"default": "lost-on-items",
+							"default": "kept-on-items",
 							"enum": ["a"],
 							"items": {"type": "number"},
 							"additionalProperties": false,
@@ -220,6 +344,7 @@ func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
 			want: `{
 				"type": "object",
 				"description": "root",
+				"anyOf": [{"type": "string", "pattern": "^[a-z]+$"}, {"type": "null"}],
 				"pattern": "^root$",
 				"required": ["name", "count"],
 				"properties": {
@@ -233,6 +358,7 @@ func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
 					"name": {
 						"type": "string",
 						"description": "name",
+						"anyOf": [{"type": "null"}],
 						"pattern": "^[a-z]+$",
 						"default": "ada",
 						"enum": ["ada", "grace"]
@@ -245,19 +371,33 @@ func TestConvertMCPSchema_BaselineSingleTypeJSON(t *testing.T) {
 						"items": {
 							"type": "string",
 							"description": "tag",
-							"pattern": "^[a-z]$"
+							"anyOf": [{"type": "null"}],
+							"pattern": "^[a-z]$",
+							"items": {"type": "number"},
+							"additionalProperties": false,
+							"default": "kept-on-items",
+							"enum": ["a"]
 						}
 					}
 				},
+				"items": {"type": "string", "default": "kept"},
+				"additionalProperties": false,
+				"default": 1,
+				"enum": ["a"],
 				"$ref": "#/$defs/Root",
 				"$defs": {
 					"Item": {
 						"type": "object",
 						"description": "item def",
+						"anyOf": [{"type": "null"}],
 						"required": ["label"],
 						"properties": {
 							"label": {"type": "string", "default": "n", "enum": ["n", "y"]}
-						}
+						},
+						"items": {"type": "integer"},
+						"additionalProperties": false,
+						"default": "nope",
+						"enum": ["x"]
 					}
 				}
 			}`,
@@ -310,7 +450,151 @@ func TestConvertMCPSchema_Basic(t *testing.T) {
 }
 
 func TestConvertProperties_Nil(t *testing.T) {
-	require.Nil(t, convertProperties(nil))
+	schema := convertMCPSchemaToSchema(map[string]any{"type": "object"})
+	require.Nil(t, schema.Properties)
+}
+
+func TestConvertMCPSchema_OneOfMergedIntoAnyOf(t *testing.T) {
+	requireConvertedJSON(t, `{
+		"type": "object",
+		"properties": {
+			"mode": {"oneOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "integer"}]}
+		}
+	}`, `{
+		"type": "object",
+		"properties": {
+			"mode": {"anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "integer"}]}
+		}
+	}`)
+
+	// Keyword anyOf branches come first, oneOf branches append after.
+	requireConvertedJSON(t, `{
+		"description": "d",
+		"oneOf": [{"type": "integer"}],
+		"anyOf": [{"type": "string"}]
+	}`, `{
+		"description": "d",
+		"anyOf": [{"type": "string"}, {"type": "integer"}]
+	}`)
+}
+
+func TestConvertMCPSchema_ConstBecomesEnum(t *testing.T) {
+	// const is a one-value enum; the type comes from the value when absent.
+	requireConvertedJSON(t, `{"const": "US"}`, `{"type": "string", "enum": ["US"]}`)
+	requireConvertedJSON(t,
+		`{"type": "integer", "description": "d", "const": 5}`,
+		`{"type": "integer", "description": "d", "enum": [5]}`)
+	requireConvertedJSON(t, `{"const": true}`, `{"type": "boolean", "enum": [true]}`)
+	requireConvertedJSON(t, `{"const": null}`, `{"type": "null", "enum": [null]}`)
+	// An explicit enum wins over const.
+	requireConvertedJSON(t,
+		`{"const": "US", "enum": ["US", "CA"]}`,
+		`{"type": "string", "enum": ["US", "CA"]}`)
+}
+
+func TestConvertMCPSchema_TupleAndPrefixItems(t *testing.T) {
+	requireConvertedJSON(t, `{
+		"type": "array",
+		"items": [{"type": "string"}, {"type": "integer"}]
+	}`, `{
+		"type": "array",
+		"items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+	}`)
+
+	requireConvertedJSON(t, `{
+		"type": "array",
+		"prefixItems": [{"type": "string"}],
+		"items": {"type": "number"}
+	}`, `{
+		"type": "array",
+		"items": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+	}`)
+}
+
+func TestConvertMCPSchema_NestedArrayItemsKept(t *testing.T) {
+	requireConvertedJSON(t, `{
+		"type": "array",
+		"items": {"type": "array", "items": {"type": "string", "enum": ["x", "y"], "default": "x"}}
+	}`, `{
+		"type": "array",
+		"items": {"type": "array", "items": {"type": "string", "default": "x", "enum": ["x", "y"]}}
+	}`)
+}
+
+func TestConvertMCPSchema_AllOfMerged(t *testing.T) {
+	// Members merge: properties union, required union, absent keywords fill in.
+	requireConvertedJSON(t, `{
+		"description": "own",
+		"allOf": [
+			{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+			{"properties": {"b": {"type": "integer"}}}
+		]
+	}`, `{
+		"type": "object",
+		"description": "own",
+		"required": ["a"],
+		"properties": {"a": {"type": "string"}, "b": {"type": "integer"}}
+	}`)
+
+	// Two schemas for the same property become a choice.
+	requireConvertedJSON(t, `{
+		"allOf": [
+			{"properties": {"x": {"type": "string"}}},
+			{"properties": {"x": {"type": "integer"}}}
+		]
+	}`, `{
+		"properties": {"x": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}
+	}`)
+
+	// Enums intersect.
+	requireConvertedJSON(t,
+		`{"enum": ["a", "b", "c"], "allOf": [{"enum": ["b", "c", "d"]}]}`,
+		`{"enum": ["b", "c"]}`)
+
+	// Bounds keep the stricter of two values; both must hold, so that is exact.
+	// The numeric bounds are preserved by NormalizeSchema but only reach the
+	// model once tool.Schema grows the corresponding fields (see open PR #2508).
+	requireConvertedJSON(t,
+		`{"minLength": 1, "maxLength": 30, "allOf": [{"minLength": 5, "maxLength": 20}]}`,
+		`{}`)
+	requireConvertedJSON(t,
+		`{"minimum": 0, "allOf": [{"minimum": 3, "exclusiveMaximum": 10}]}`,
+		`{}`)
+
+	// The required union is sorted, so the merge is stable no matter which
+	// member listed a name.
+	requireConvertedJSON(t,
+		`{"required": ["b"], "allOf": [{"required": ["a", "c"]}]}`,
+		`{"required": ["a", "b", "c"]}`)
+
+	// Annotations never conflict; the node's own text wins.
+	requireConvertedJSON(t,
+		`{"description": "own", "allOf": [{"description": "member", "type": "string"}]}`,
+		`{"type": "string", "description": "own"}`)
+}
+
+func TestConvertMCPSchema_MalformedKeywordsDropped(t *testing.T) {
+	// A malformed keyword must never fail the whole schema. Booleans: true is
+	// the empty schema (any value); false and non-schema shapes are dropped.
+	requireConvertedJSON(t, `{
+		"type": "object",
+		"properties": {"good": {"type": "string"}, "gone": false, "anything": true},
+		"required": ["good", 5, "also-good"],
+		"items": "not a schema"
+	}`, `{
+		"type": "object",
+		"required": ["good", "also-good"],
+		"properties": {"anything": {}, "good": {"type": "string"}}
+	}`)
+
+	// Boolean anyOf members cannot be represented and are dropped.
+	requireConvertedJSON(t,
+		`{"anyOf": [{"type": "string"}, true, false]}`,
+		`{"anyOf": [{"type": "string"}]}`)
+
+	// items: false means "only the empty array"; tool.Schema cannot say that,
+	// so the keyword is dropped rather than failing conversion.
+	requireConvertedJSON(t, `{"type": "array", "items": false}`, `{"type": "array"}`)
 }
 
 func TestConvertMCPSchema_InvalidJSON(t *testing.T) {
