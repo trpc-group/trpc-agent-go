@@ -31,8 +31,13 @@ func agentToolExample(t *testing.T, f fixture) {
 		"-show-tool=true",
 	)
 	f.requireProxyOK(t)
-	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "math-specialist" }); !ok {
-		t.Fatalf("expected math-specialist tool roundtrip in recorded proxy traffic:\n%s", f.proxy.Summary())
+	// The example uses agenttool.WithSkipSummarization(true): the child result is
+	// surfaced directly, so the parent intentionally does not send a follow-up
+	// request with a role="tool" message for math-specialist. Verify the parent
+	// delegation call instead, and keep the strict roundtrip for the child's
+	// calculator call.
+	if _, ok := f.proxy.HasToolCall(func(tc recordedToolCall) bool { return tc.Name == "math-specialist" }); !ok {
+		t.Fatalf("expected math-specialist delegation in recorded proxy traffic:\n%s", f.proxy.Summary())
 	}
 	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "calculator" }); !ok {
 		t.Fatalf("expected inner calculator tool roundtrip in recorded proxy traffic:\n%s", f.proxy.Summary())
@@ -457,7 +462,7 @@ func todoEnforcerExample(t *testing.T, f fixture) {
 		"-model", f.chat["MODEL_NAME"],
 		"-enforce=true",
 		"-prefill-todos=true",
-		"-seed", "Continue working on the existing checklist: keep both original titles exactly, mark both tasks completed using todo_write, and summarize.",
+		"-seed", "Continue working on the existing checklist. The investigation evidence is in: pod checkout-7d9f was OOMKilled at 210Mi while its memory limit was 128Mi. The root cause is the low memory limit and the fix is to raise it to 256Mi. The investigation is complete. Keep both original titles exactly, mark both tasks completed using todo_write, and summarize. Do not declare a blocker.",
 	)
 	f.requireProxyOK(t)
 	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "todo_write" }); !ok {

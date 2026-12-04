@@ -597,8 +597,8 @@ func (p *recordingProxy) Summary() string {
 		if ex.ForwardedModel != "" && ex.ForwardedModel != ex.RequestModel {
 			modelDesc = ex.RequestModel + "->" + ex.ForwardedModel
 		}
-		fmt.Fprintf(&b, "  #%d kind=%s path=%s status=%d stream=%t model=%s msgs=%d emb=%d schema=%t(%s) tools=%v tool_calls=%v err=%q text=%q\n",
-			ex.Seq, ex.Kind, ex.Path, ex.StatusCode, ex.Stream, modelDesc,
+		fmt.Fprintf(&b, "  #%d kind=%s path=%s status=%d dur=%s stream=%t model=%s msgs=%d emb=%d schema=%t(%s) tools=%v tool_calls=%v err=%q text=%q\n",
+			ex.Seq, ex.Kind, ex.Path, ex.StatusCode, ex.Duration.Round(time.Millisecond), ex.Stream, modelDesc,
 			len(ex.Messages), ex.EmbeddingCount, ex.HasSchema, ex.ResponseFormatType, ex.ToolNames, callNames, ex.Err, snippet)
 	}
 	return b.String()

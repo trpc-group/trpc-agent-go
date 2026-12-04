@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -44,6 +45,7 @@ func mysqlDSN() string {
 func evalMySQL(t *testing.T, f fixture) {
 	requireTCPService(t, "mysql", mysqlAddr())
 	prefix := "smoke_" + strings.ToLower(strings.ReplaceAll(randomSmokeToken(t, "ev"), "-", "_"))
+	seedEvalMySQL(t, prefix)
 	out := f.execute(
 		t,
 		"evaluation/mysql",
@@ -59,6 +61,82 @@ func evalMySQL(t *testing.T, f fixture) {
 			t.Fatalf("expected %q in evaluation/mysql output:\n%s", want, f.diagnostic([]byte(out)))
 		}
 	}
+}
+
+// evalMySQLSeedPrefix is the prefix the examplesmoke dependency setup seeds
+// with the math-basic eval set, cases, and metric. The scenario runs under an
+// isolated random prefix, so copy those rows before starting the example.
+const evalMySQLSeedPrefix = "evaluation_example"
+
+var evalMySQLTableSuffixes = []string{
+	"evaluation_eval_sets",
+	"evaluation_eval_cases",
+	"evaluation_metrics",
+	"evaluation_eval_set_results",
+}
+
+func seedEvalMySQL(t *testing.T, prefix string) {
+	t.Helper()
+	client := mysqlClientPath(t)
+	var stmts []string
+	for _, suffix := range evalMySQLTableSuffixes {
+		src := evalMySQLSeedPrefix + "_" + suffix
+		dst := prefix + "_" + suffix
+		stmts = append(stmts,
+			"DROP TABLE IF EXISTS `"+dst+"`",
+			"CREATE TABLE `"+dst+"` LIKE `"+src+"`",
+		)
+		if suffix != "evaluation_eval_set_results" {
+			stmts = append(stmts, "INSERT INTO `"+dst+"` SELECT * FROM `"+src+"`")
+		}
+	}
+	out, err := execMySQLClient(client, strings.Join(stmts, "; "))
+	if err != nil {
+		t.Fatalf("seed evaluation MySQL tables: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		var drops []string
+		for _, suffix := range evalMySQLTableSuffixes {
+			drops = append(drops, "DROP TABLE IF EXISTS `"+prefix+"_"+suffix+"`")
+		}
+		if out, err := execMySQLClient(client, strings.Join(drops, "; ")); err != nil {
+			t.Logf("drop evaluation MySQL tables: %v\n%s", err, out)
+		}
+	})
+}
+
+func mysqlClientPath(t *testing.T) string {
+	t.Helper()
+	var failures []string
+	// The CI setup may install a runnable copy as mysql-examplesmoke when the
+	// system mysql client cannot execute from its original location.
+	for _, name := range []string{"mysql-examplesmoke", "mysql"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(path, "--version").CombinedOutput()
+		if err == nil {
+			return path
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v\n%s", path, err, out))
+	}
+	t.Fatalf("no runnable mysql client in PATH:\n%s", strings.Join(failures, "\n"))
+	return ""
+}
+
+func execMySQLClient(client, statements string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	args := []string{
+		"-h", envOrDefault("MYSQL_HOST", "127.0.0.1"),
+		"-P", envOrDefault("MYSQL_PORT", "3306"),
+		"-u", envOrDefault("MYSQL_USER", "root"),
+		"-p" + envOrDefault("MYSQL_PASSWORD", "root"),
+		envOrDefault("MYSQL_DATABASE", "trpc_agent_go"),
+		"-e", statements,
+	}
+	return exec.CommandContext(ctx, client, args...).CombinedOutput()
 }
 
 func sessionMySQL(t *testing.T, f fixture) {

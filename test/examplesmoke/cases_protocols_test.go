@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -183,6 +184,15 @@ func acpServerClientFiles(t *testing.T, f fixture) {
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The client launches its server with `go run ./server`. Build it first so
+	// compilation is not charged to the scenario's 3-minute model budget.
+	prebuildACPServer(t, f)
+	started := time.Now()
+	defer func() {
+		if t.Failed() {
+			t.Logf("ACP clientfiles scenario elapsed=%s", time.Since(started).Round(time.Millisecond))
+		}
+	}()
 	out := f.execute(
 		t,
 		"acpserver/clientfiles/client",
@@ -220,5 +230,18 @@ func acpServerClientFiles(t *testing.T, f fixture) {
 	})
 	if !foundCopied {
 		t.Fatalf("expected non-empty copied.txt artifact under %s:\n%s", workDir, f.diagnostic([]byte(out)))
+	}
+}
+
+// prebuildACPServer warms the build cache for the server the ACP client starts
+// with `go run ./server`, keeping compile time outside the scenario budget.
+func prebuildACPServer(t *testing.T, f fixture) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(t.TempDir(), "acp-server"), "./server")
+	cmd.Dir = f.exampleDir(t, "acpserver/clientfiles")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("prebuild acpserver/clientfiles/server: %v\n%s", err, out)
 	}
 }
