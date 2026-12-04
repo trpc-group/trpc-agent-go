@@ -23,6 +23,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
+	"trpc.group/trpc-go/trpc-agent-go/internal/toolcache"
 )
 
 func TestV2_ParityWithV1_ReadSearchAndGlob(t *testing.T) {
@@ -569,3 +572,83 @@ func TestV2_ReviewFixes(t *testing.T) {
 }
 
 func intPtr(i int) *int { return &i }
+
+func TestV2_MaxMatchesAllContentPaths(t *testing.T) {
+	// Six matching lines in one stored workspace file; the cap must apply to
+	// the skill-run workspace search, the skill-cache single-path search, and
+	// the workspace content listing, with the same truncation message as the
+	// disk path, and a non-positive cap leaves results unbounded.
+	newStoredCtx := func(t *testing.T) context.Context {
+		inv := agent.NewInvocation()
+		content := "needle 1\nplain\nneedle 2\nneedle 3\nneedle 4\nneedle 5\nneedle 6\n"
+		toolcache.StoreSkillRunOutputFiles(inv, []codeexecutor.File{
+			{Name: ".", Content: "ignored", MIMEType: "text/plain"},
+			{Name: "report.txt", Content: content, MIMEType: "text/plain"},
+		})
+		return agent.NewInvocationContext(context.Background(), inv)
+	}
+	req := &searchContentRequest{
+		FilePattern:          "workspace://report.txt",
+		ContentPattern:       "needle",
+		FileCaseSensitive:    true,
+		ContentCaseSensitive: true,
+	}
+
+	t.Run("workspace single-path search is capped", func(t *testing.T) {
+		tsV2, err := NewToolSetV2(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
+		require.NoError(t, err)
+		fV2 := tsV2.(*fileToolSet)
+		sc, err := fV2.searchContent(newStoredCtx(t), req)
+		require.NoError(t, err)
+		require.NotEmpty(t, sc.FileMatches)
+		for _, fm := range sc.FileMatches {
+			require.LessOrEqual(t, len(fm.Matches), 2, "workspace path result must be capped")
+			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
+		}
+	})
+
+	t.Run("skill-cache search is capped", func(t *testing.T) {
+		tsV1, err := NewToolSet(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
+		require.NoError(t, err)
+		fV1 := tsV1.(*fileToolSet)
+		sc, err := fV1.searchContent(newStoredCtx(t), req)
+		require.NoError(t, err)
+		require.NotEmpty(t, sc.FileMatches)
+		for _, fm := range sc.FileMatches {
+			require.LessOrEqual(t, len(fm.Matches), 2, "skill-cache path result must be capped")
+			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
+		}
+	})
+
+	t.Run("workspace content listing is capped", func(t *testing.T) {
+		tsV1, err := NewToolSet(WithBaseDir(t.TempDir()), WithMaxMatchesPerFile(2))
+		require.NoError(t, err)
+		fV1 := tsV1.(*fileToolSet)
+		ctx := newStoredCtx(t)
+		listReq := &searchContentRequest{
+			FilePattern:          "*.txt",
+			ContentPattern:       "needle",
+			FileCaseSensitive:    true,
+			ContentCaseSensitive: true,
+		}
+		matches := fV1.searchWorkspaceContent(ctx, "", listReq, regexp.MustCompile(`needle`))
+		require.NotEmpty(t, matches)
+		for _, fm := range matches {
+			require.LessOrEqual(t, len(fm.Matches), 2, "workspace listing result must be capped")
+			assert.Contains(t, fm.Message, "showing first 2", "truncation message must match the disk path")
+		}
+	})
+
+	t.Run("zero cap leaves results unbounded", func(t *testing.T) {
+		tsV2, err := NewToolSetV2(WithBaseDir(t.TempDir()))
+		require.NoError(t, err)
+		fV2 := tsV2.(*fileToolSet)
+		sc, err := fV2.searchContent(newStoredCtx(t), req)
+		require.NoError(t, err)
+		require.NotEmpty(t, sc.FileMatches)
+		for _, fm := range sc.FileMatches {
+			assert.Len(t, fm.Matches, 6, "uncapped result keeps every match")
+			assert.Contains(t, fm.Message, "Found 6 matches")
+		}
+	})
+}
