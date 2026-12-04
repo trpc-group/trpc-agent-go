@@ -398,6 +398,8 @@ func TestRegularRepairer_Repair_MatchesCases(t *testing.T) {
 		{input: "{value:0789}", want: "{\"value\":\"0789\"}"},
 		{input: "-0789", want: "\"-0789\""},
 		{input: "-001.2", want: "\"-001.2\""},
+		{input: "01.", want: "\"01.0\""},
+		{input: "-01.", want: "\"-01.0\""},
 		{input: "[-0789]", want: "[\"-0789\"]"},
 		{input: "{value:-0789}", want: "{\"value\":\"-0789\"}"},
 		{input: ".5", want: "0.5"},

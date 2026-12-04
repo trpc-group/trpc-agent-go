@@ -780,9 +780,6 @@ func (p *regularParser) parseNumber() bool {
 		p.i = start
 		return false
 	}
-	if p.i <= start {
-		return false
-	}
 	p.appendNumberToken(start, p.i, false)
 	return true
 }
