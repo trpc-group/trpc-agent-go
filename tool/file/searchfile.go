@@ -74,28 +74,7 @@ func (f *fileToolSet) searchFile(
 		return rsp, errors.New("searching artifact:// is not supported")
 	}
 	if ref.Scheme == fileref.SchemeWorkspace {
-		rsp.Path = fileref.WorkspaceRef(ref.Path)
-		files, folders, err := matchWorkspacePaths(
-			ctx,
-			ref.Path,
-			req.Pattern,
-			req.CaseSensitive,
-		)
-		if err != nil {
-			rsp.Message = fmt.Sprintf("Error: %v", err)
-			return rsp, err
-		}
-		rsp.Files = files
-		rsp.Folders = folders
-		rsp.Message = fmt.Sprintf(
-			"Found %d files and %d folders matching pattern "+
-				"'%s' in %s",
-			len(rsp.Files),
-			len(rsp.Folders),
-			req.Pattern,
-			rsp.Path,
-		)
-		return rsp, nil
+		return f.searchFileWorkspace(rsp, ctx, req, ref)
 	}
 
 	reqPath := strings.TrimSpace(req.Path)
@@ -112,32 +91,7 @@ func (f *fileToolSet) searchFile(
 		if os.IsNotExist(err) {
 			wsFiles, wsFolders := listWorkspaceEntries(ctx, reqPath)
 			if len(wsFiles) > 0 || len(wsFolders) > 0 {
-				clean := filepath.Clean(reqPath)
-				if clean == "." {
-					clean = ""
-				}
-				rsp.Path = fileref.WorkspaceRef(clean)
-				files, folders, err := matchWorkspacePaths(
-					ctx,
-					reqPath,
-					req.Pattern,
-					req.CaseSensitive,
-				)
-				if err != nil {
-					rsp.Message = fmt.Sprintf("Error: %v", err)
-					return rsp, err
-				}
-				rsp.Files = files
-				rsp.Folders = folders
-				rsp.Message = fmt.Sprintf(
-					"Found %d files and %d folders matching "+
-						"pattern '%s' in %s",
-					len(rsp.Files),
-					len(rsp.Folders),
-					req.Pattern,
-					rsp.Path,
-				)
-				return rsp, nil
+				return f.searchFileWorkspace(rsp, ctx, req, ref)
 			}
 		}
 		rsp.Message = fmt.Sprintf(
@@ -188,20 +142,7 @@ func (f *fileToolSet) searchFile(
 		return rsp, err
 	}
 	// Separate files and folders.
-	for _, match := range matches {
-		fullPath := filepath.Join(targetPath, match)
-		stat, err := os.Stat(fullPath)
-		if err != nil {
-			// Skip entries that can't be stat.
-			continue
-		}
-		relativePath := filepath.Join(reqPath, match)
-		if stat.IsDir() {
-			rsp.Folders = append(rsp.Folders, relativePath)
-		} else {
-			rsp.Files = append(rsp.Files, relativePath)
-		}
-	}
+	classifyV1Matches(rsp, targetPath, reqPath, matches)
 	rsp.Message = fmt.Sprintf(
 		"Found %d files and %d folders matching '%s' in %s",
 		len(rsp.Files),
@@ -222,4 +163,60 @@ func (f *fileToolSet) searchFileTool() tool.CallableTool {
 				"Supports workspace:// paths.",
 		),
 	)
+}
+
+// classifyV1Matches sorts the v1 glob matches of one search_file into the
+// response's Files and Folders lists, skipping entries that cannot be stat.
+func classifyV1Matches(rsp *searchFileResponse, targetPath, reqPath string, matches []string) {
+	for _, match := range matches {
+		stat, err := os.Stat(filepath.Join(targetPath, match))
+		if err != nil {
+			// Skip entries that can't be stat.
+			continue
+		}
+		relativePath := filepath.Join(reqPath, match)
+		if stat.IsDir() {
+			rsp.Folders = append(rsp.Folders, relativePath)
+		} else {
+			rsp.Files = append(rsp.Files, relativePath)
+		}
+	}
+}
+
+// searchFileWorkspace fills rsp with the workspace-scoped search result for a
+// workspace:// request (or a missing local path that resolves inside the
+// workspace). The workspace path comes from the parsed reference for
+// workspace-scheme requests and from the trimmed request path otherwise.
+func (f *fileToolSet) searchFileWorkspace(
+	rsp *searchFileResponse,
+	ctx context.Context,
+	req *searchFileRequest,
+	ref fileref.Ref,
+) (*searchFileResponse, error) {
+	searchPath := ref.Path
+	if ref.Scheme != fileref.SchemeWorkspace {
+		searchPath = strings.TrimSpace(req.Path)
+	}
+	rsp.Path = fileref.WorkspaceRef(searchPath)
+	files, folders, err := matchWorkspacePaths(
+		ctx,
+		searchPath,
+		req.Pattern,
+		req.CaseSensitive,
+	)
+	if err != nil {
+		rsp.Message = fmt.Sprintf("Error: %v", err)
+		return rsp, err
+	}
+	rsp.Files = files
+	rsp.Folders = folders
+	rsp.Message = fmt.Sprintf(
+		"Found %d files and %d folders matching pattern "+
+			"'%s' in %s",
+		len(rsp.Files),
+		len(rsp.Folders),
+		req.Pattern,
+		rsp.Path,
+	)
+	return rsp, nil
 }

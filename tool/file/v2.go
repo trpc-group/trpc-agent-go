@@ -129,58 +129,24 @@ func (f *fileToolSet) matchFilesWithTypeV2(
 	conf := fastwalk.Config{
 		Follow: false,
 	}
+	walker := &v2PatternWalker{
+		cleanRoot:      cleanRoot,
+		rootPrefix:     rootPrefix,
+		matchPattern:   matchPattern,
+		caseSensitive:  caseSensitive,
+		isTopLevelOnly: isTopLevelOnly,
+	}
 	walkErr := fastwalk.Walk(&conf, cleanRoot, func(fullPath string, d iofs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if fullPath == cleanRoot {
-			return nil
+		matched, skip := walker.visit(fullPath, d)
+		if matched != nil {
+			mu.Lock()
+			matches = append(matches, *matched)
+			mu.Unlock()
 		}
-		name := d.Name()
-		isDir := d.IsDir()
-		if isDir && name == ".git" {
-			return fastwalk.SkipDir
-		}
-		if d.Type()&iofs.ModeSymlink != 0 {
-			if st, statErr := os.Stat(fullPath); statErr == nil {
-				isDir = st.IsDir()
-			}
-		}
-
-		rel := strings.TrimPrefix(fullPath, rootPrefix)
-		if rel == "" || rel == "." || rel == ".." {
-			return nil
-		}
-		slashed := filepath.ToSlash(rel)
-		if slashed == ".git" || strings.HasPrefix(slashed, ".git/") || strings.Contains(slashed, "/.git/") {
-			if isDir {
-				return fastwalk.SkipDir
-			}
-			return nil
-		}
-
-		candidate := slashed
-		if !caseSensitive {
-			candidate = strings.ToLower(slashed)
-		}
-		ok, matchErr := doublestar.Match(matchPattern, candidate)
-		if matchErr != nil || !ok {
-			if isDir && isTopLevelOnly {
-				return fastwalk.SkipDir
-			}
-			return nil
-		}
-
-		mu.Lock()
-		matches = append(matches, v2MatchedEntry{
-			relPath: rel,
-			isDir:   isDir,
-		})
-		mu.Unlock()
-		if isDir && isTopLevelOnly {
-			return fastwalk.SkipDir
-		}
-		return nil
+		return skip
 	})
 	if walkErr != nil {
 		return nil, fmt.Errorf(
@@ -194,6 +160,122 @@ func (f *fileToolSet) matchFilesWithTypeV2(
 		return strings.Compare(a.relPath, b.relPath)
 	})
 	return matches, nil
+}
+
+// v2PatternWalker holds the per-walk matching decisions for one
+// matchFilesWithTypeV2 invocation so the fastwalk callback stays small.
+type v2PatternWalker struct {
+	cleanRoot      string
+	rootPrefix     string
+	matchPattern   string
+	caseSensitive  bool
+	isTopLevelOnly bool
+}
+
+// visit applies the walk rules to one directory entry: skip the root and
+// .git trees, resolve symlinks to their real type, drop non-matching entries,
+// and report a match. skip is the fastwalk directive for the entry (nil to
+// continue); matched is non-nil only for entries that match the pattern.
+func (w *v2PatternWalker) visit(fullPath string, d iofs.DirEntry) (matched *v2MatchedEntry, skip error) {
+	if fullPath == w.cleanRoot {
+		return nil, nil
+	}
+	isDir := d.IsDir()
+	if isDir && d.Name() == ".git" {
+		return nil, fastwalk.SkipDir
+	}
+	if d.Type()&iofs.ModeSymlink != 0 {
+		if st, statErr := os.Stat(fullPath); statErr == nil {
+			isDir = st.IsDir()
+		}
+	}
+
+	rel := strings.TrimPrefix(fullPath, w.rootPrefix)
+	if rel == "" || rel == "." || rel == ".." {
+		return nil, nil
+	}
+	slashed := filepath.ToSlash(rel)
+	if isGitPath(slashed) {
+		if isDir {
+			return nil, fastwalk.SkipDir
+		}
+		return nil, nil
+	}
+
+	candidate := slashed
+	if !w.caseSensitive {
+		candidate = strings.ToLower(slashed)
+	}
+	ok, matchErr := doublestar.Match(w.matchPattern, candidate)
+	if matchErr != nil || !ok {
+		if isDir && w.isTopLevelOnly {
+			return nil, fastwalk.SkipDir
+		}
+		return nil, nil
+	}
+
+	if isDir && w.isTopLevelOnly {
+		return &v2MatchedEntry{relPath: rel, isDir: isDir}, fastwalk.SkipDir
+	}
+	return &v2MatchedEntry{relPath: rel, isDir: isDir}, nil
+}
+
+// isGitPath reports whether a slashed relative path is inside or is a .git
+// directory, which file search never descends into.
+func isGitPath(slashed string) bool {
+	return slashed == ".git" ||
+		strings.HasPrefix(slashed, ".git/") ||
+		strings.Contains(slashed, "/.git/")
+}
+
+// v2CheckSniffedText rejects a sniffed prefix that detects as a non-text
+// MIME type or contains a NUL byte, reporting the detected MIME type.
+func v2CheckSniffedText(sniff []byte) error {
+	if len(sniff) == 0 {
+		return nil
+	}
+	mimeType := http.DetectContentType(sniff)
+	if strings.TrimSpace(mimeType) != "" && !codeexecutor.IsTextMIME(mimeType) {
+		return notTextFileErr(mimeType)
+	}
+	if bytes.IndexByte(sniff, 0) >= 0 {
+		return notTextFileErr(mimeType)
+	}
+	return nil
+}
+
+// v2LineWindow captures the lines of one start_line/num_lines range from a
+// streamSliceFileV2 scan, enforcing the maxFileSize cap on the returned slice.
+type v2LineWindow struct {
+	start       int
+	endTarget   int // 0 means through EOF
+	maxSize     int64
+	builder     strings.Builder
+	capturedEnd int
+}
+
+// append captures line if it falls inside the requested range, joining
+// captured lines with newlines and enforcing the size cap on the output.
+func (w *v2LineWindow) append(line []byte, lineNum int, sniff []byte) error {
+	if lineNum < w.start || (w.endTarget != 0 && lineNum > w.endTarget) {
+		return nil
+	}
+	if bytes.IndexByte(line, 0) >= 0 {
+		return notTextFileErr(http.DetectContentType(sniff))
+	}
+	if w.capturedEnd > 0 {
+		w.builder.WriteByte('\n')
+	}
+	if w.maxSize > 0 && int64(w.builder.Len()+len(line)) > w.maxSize {
+		return fmt.Errorf(
+			"file is too large: %d > %d",
+			w.builder.Len()+len(line),
+			w.maxSize,
+		)
+	}
+	w.builder.Write(line)
+	w.capturedEnd = lineNum
+	return nil
 }
 
 // readFileFromDiskOrCacheV2 implements streaming line-windowed file reading
@@ -311,59 +393,24 @@ func (f *fileToolSet) streamSliceFileV2(
 	if sniffErr != nil && sniffErr != io.EOF && sniffErr != bufio.ErrBufferFull {
 		return "", 0, 0, 0, fmt.Errorf("reading file: %w", sniffErr)
 	}
-	if len(sniff) > 0 {
-		mimeType := http.DetectContentType(sniff)
-		if strings.TrimSpace(mimeType) != "" && !codeexecutor.IsTextMIME(mimeType) {
-			return "", 0, 0, 0, notTextFileErr(mimeType)
-		}
-		if bytes.IndexByte(sniff, 0) >= 0 {
-			return "", 0, 0, 0, notTextFileErr(mimeType)
-		}
+	if err := v2CheckSniffedText(sniff); err != nil {
+		return "", 0, 0, 0, err
 	}
 
-	start := 1
-	if req.StartLine != nil {
-		start = *req.StartLine
-	}
-	limit := 0 // 0 means through EOF
-	if req.NumLines != nil {
-		limit = *req.NumLines
-	} else if f != nil && f.maxLinesPerRead > 0 {
-		limit = f.maxLinesPerRead
-	}
-	endTarget := 0
-	if limit > 0 {
-		endTarget = start + limit - 1
-	}
+	start, endTarget := v2ReadRange(req, f)
 
-	var (
-		builder       strings.Builder
-		currentLine   = 1
-		capturedEnd   = 0
-		endedWithNL   = false
-		longLineParts []byte
-	)
-
-	appendLine := func(line []byte) error {
-		if currentLine >= start && (endTarget == 0 || currentLine <= endTarget) {
-			if bytes.IndexByte(line, 0) >= 0 {
-				return notTextFileErr(http.DetectContentType(sniff))
-			}
-			if capturedEnd > 0 {
-				builder.WriteByte('\n')
-			}
-			if f != nil && f.maxFileSize > 0 && int64(builder.Len()+len(line)) > f.maxFileSize {
-				return fmt.Errorf(
-					"file is too large: %d > %d",
-					builder.Len()+len(line),
-					f.maxFileSize,
-				)
-			}
-			builder.Write(line)
-			capturedEnd = currentLine
-		}
-		return nil
+	var maxSize int64
+	if f != nil {
+		maxSize = f.maxFileSize
 	}
+	window := &v2LineWindow{
+		start:     start,
+		endTarget: endTarget,
+		maxSize:   maxSize,
+	}
+	currentLine := 1
+	endedWithNL := false
+	var longLineParts []byte
 
 	for {
 		frag, readErr := br.ReadSlice('\n')
@@ -371,11 +418,7 @@ func (f *fileToolSet) streamSliceFileV2(
 			if bytes.IndexByte(frag, 0) >= 0 {
 				return "", 0, 0, 0, notTextFileErr(http.DetectContentType(sniff))
 			}
-			if currentLine >= start && (endTarget == 0 || currentLine <= endTarget) {
-				longLineParts = append(longLineParts, frag...)
-			} else {
-				longLineParts = append(longLineParts[:0], byte('x'))
-			}
+			longLineParts = v2BufferLongFragment(longLineParts, frag, currentLine, start, endTarget)
 			continue
 		}
 
@@ -383,26 +426,11 @@ func (f *fileToolSet) streamSliceFileV2(
 			break
 		}
 
-		hasNL := len(frag) > 0 && frag[len(frag)-1] == '\n'
-		lineBytes := frag
-		if hasNL {
-			lineBytes = frag[:len(frag)-1]
-			endedWithNL = true
-		} else {
-			endedWithNL = false
-		}
+		lineBytes, hasNL := v2SplitLineFragment(frag, longLineParts, currentLine, start, endTarget)
+		endedWithNL = hasNL
+		longLineParts = longLineParts[:0]
 
-		if len(longLineParts) > 0 {
-			if currentLine >= start && (endTarget == 0 || currentLine <= endTarget) {
-				longLineParts = append(longLineParts, lineBytes...)
-				lineBytes = longLineParts
-			} else {
-				lineBytes = nil
-			}
-			longLineParts = longLineParts[:0]
-		}
-
-		if err := appendLine(lineBytes); err != nil {
+		if err := window.append(lineBytes, currentLine, sniff); err != nil {
 			return "", 0, 0, 0, err
 		}
 
@@ -420,7 +448,7 @@ func (f *fileToolSet) streamSliceFileV2(
 	// empty line index before hitting EOF.
 	totalLines := currentLine
 	if endedWithNL {
-		if err := appendLine(nil); err != nil {
+		if err := window.append(nil, currentLine, sniff); err != nil {
 			return "", 0, 0, 0, err
 		}
 	}
@@ -433,10 +461,62 @@ func (f *fileToolSet) streamSliceFileV2(
 			totalLines,
 		)
 	}
+	capturedEnd := window.capturedEnd
 	if capturedEnd == 0 {
 		capturedEnd = totalLines
 	}
-	return builder.String(), start, capturedEnd, totalLines, nil
+	return window.builder.String(), start, capturedEnd, totalLines, nil
+}
+
+// v2ReadRange resolves the start_line/num_lines window of a ranged read: an
+// explicit num_lines wins, then the set's default line cap, then unbounded.
+func v2ReadRange(req *readFileRequest, f *fileToolSet) (start, endTarget int) {
+	start = 1
+	if req.StartLine != nil {
+		start = *req.StartLine
+	}
+	limit := 0 // 0 means through EOF
+	if req.NumLines != nil {
+		limit = *req.NumLines
+	} else if f != nil && f.maxLinesPerRead > 0 {
+		limit = f.maxLinesPerRead
+	}
+	if limit > 0 {
+		endTarget = start + limit - 1
+	}
+	return start, endTarget
+}
+
+// v2BufferLongFragment accumulates one buffer-sized fragment of a line longer
+// than the pooled reader. Fragments of lines inside the range are kept; a line
+// outside keeps a one-byte placeholder so the loop still detects a pending
+// long line without holding its content.
+func v2BufferLongFragment(longLineParts, frag []byte, lineNum, start, endTarget int) []byte {
+	if lineNum >= start && (endTarget == 0 || lineNum <= endTarget) {
+		return append(longLineParts, frag...)
+	}
+	return append(longLineParts[:0], byte('x'))
+}
+
+// v2SplitLineFragment strips the trailing newline of a ReadSlice fragment and
+// joins it with any buffered long-line parts. Lines outside the capture range
+// keep a one-byte placeholder in longLineParts (so the loop still detects a
+// pending long line) but are not captured.
+func v2SplitLineFragment(frag, longLineParts []byte, lineNum, start, endTarget int) (line []byte, endedWithNL bool) {
+	endedWithNL = len(frag) > 0 && frag[len(frag)-1] == '\n'
+	line = frag
+	if endedWithNL {
+		line = frag[:len(frag)-1]
+	}
+	if len(longLineParts) == 0 {
+		return line, endedWithNL
+	}
+	if lineNum >= start && (endTarget == 0 || lineNum <= endTarget) {
+		line = append(longLineParts, line...)
+	} else {
+		line = nil
+	}
+	return line, endedWithNL
 }
 
 // searchContentLocalV2 combines parallel fastwalk directory traversal with
@@ -501,43 +581,27 @@ func (f *fileToolSet) searchContentLocalV2(
 	conf := fastwalk.Config{
 		Follow: false,
 	}
+	searcher := &v2ContentSearcher{
+		f:              f,
+		req:            req,
+		reqPath:        reqPath,
+		re:             re,
+		cleanRoot:      cleanRoot,
+		rootPrefix:     rootPrefix,
+		matchPattern:   matchPattern,
+		isTopLevelOnly: isTopLevelOnly,
+	}
 	walkErr := fastwalk.Walk(&conf, cleanRoot, func(fullPath string, d iofs.DirEntry, err error) error {
-		if err != nil || fullPath == cleanRoot {
+		if err != nil {
 			return nil
 		}
-		if d.IsDir() {
-			if d.Name() == ".git" || isTopLevelOnly {
-				return fastwalk.SkipDir
-			}
-			return nil
+		match, skip := searcher.visit(fullPath, d)
+		if match != nil {
+			mu.Lock()
+			fileMatches = append(fileMatches, match)
+			mu.Unlock()
 		}
-		rel := strings.TrimPrefix(fullPath, rootPrefix)
-		if rel == "" || rel == "." || rel == ".." {
-			return nil
-		}
-		slashed := filepath.ToSlash(rel)
-		if slashed == ".git" || strings.HasPrefix(slashed, ".git/") || strings.Contains(slashed, "/.git/") {
-			return nil
-		}
-
-		candidate := slashed
-		if !req.FileCaseSensitive {
-			candidate = strings.ToLower(slashed)
-		}
-		ok, matchErr := doublestar.Match(matchPattern, candidate)
-		if matchErr != nil || !ok {
-			return nil
-		}
-
-		relPath := filepath.Join(reqPath, rel)
-		match, searchErr := f.searchFileContentStreamingV2(fullPath, relPath, re)
-		if searchErr != nil || match == nil || len(match.Matches) == 0 {
-			return nil
-		}
-		mu.Lock()
-		fileMatches = append(fileMatches, match)
-		mu.Unlock()
-		return nil
+		return skip
 	})
 	if walkErr != nil {
 		return nil, fmt.Errorf(
@@ -547,6 +611,59 @@ func (f *fileToolSet) searchContentLocalV2(
 		)
 	}
 	return fileMatches, nil
+}
+
+// v2ContentSearcher holds the per-file decisions of one search_content walk
+// so the fastwalk callback stays small.
+type v2ContentSearcher struct {
+	f              *fileToolSet
+	req            *searchContentRequest
+	reqPath        string
+	re             *regexp.Regexp
+	cleanRoot      string
+	rootPrefix     string
+	matchPattern   string
+	isTopLevelOnly bool
+}
+
+// visit applies the walk rules to one entry: prune .git and, for top-level
+// patterns, every subdirectory; match the file pattern; and stream-search
+// matching files. skip is the fastwalk directive for the entry; match is
+// non-nil only for files that matched and produced results.
+func (s *v2ContentSearcher) visit(fullPath string, d iofs.DirEntry) (match *fileMatch, skip error) {
+	if fullPath == s.cleanRoot {
+		return nil, nil
+	}
+	if d.IsDir() {
+		if d.Name() == ".git" || s.isTopLevelOnly {
+			return nil, fastwalk.SkipDir
+		}
+		return nil, nil
+	}
+	rel := strings.TrimPrefix(fullPath, s.rootPrefix)
+	if rel == "" || rel == "." || rel == ".." {
+		return nil, nil
+	}
+	slashed := filepath.ToSlash(rel)
+	if isGitPath(slashed) {
+		return nil, nil
+	}
+
+	candidate := slashed
+	if !s.req.FileCaseSensitive {
+		candidate = strings.ToLower(slashed)
+	}
+	ok, matchErr := doublestar.Match(s.matchPattern, candidate)
+	if matchErr != nil || !ok {
+		return nil, nil
+	}
+
+	relPath := filepath.Join(s.reqPath, rel)
+	result, searchErr := s.f.searchFileContentStreamingV2(fullPath, relPath, s.re)
+	if searchErr != nil || result == nil || len(result.Matches) == 0 {
+		return nil, nil
+	}
+	return result, nil
 }
 
 func (f *fileToolSet) searchSingleLocalFileV2(
@@ -602,72 +719,21 @@ func (f *fileToolSet) searchFileContentStreamingV2(
 	}
 
 	if info.Size() == 0 {
-		out := &fileMatch{
-			FilePath: relPath,
-			Matches:  []*lineMatch{},
-		}
-		if re.Match(nil) {
-			out.Matches = append(out.Matches, &lineMatch{
-				LineNumber:  1,
-				LineContent: "",
-			})
-			out.Message = fmt.Sprintf("Found 1 matches in file '%s'", relPath)
-		}
-		return out, nil
+		return v2EmptyFileMatch(relPath, re), nil
 	}
 
 	br := acquireV2Reader(file)
 	defer releaseV2Reader(br)
 
-	// Binary NUL sniff on first <=512 bytes.
-	sniff, sniffErr := br.Peek(512)
-	if sniffErr != nil && sniffErr != io.EOF && sniffErr != bufio.ErrBufferFull {
-		return nil, sniffErr
-	}
-	if bytes.IndexByte(sniff, 0) >= 0 {
-		return &fileMatch{FilePath: relPath, Matches: []*lineMatch{}}, nil
+	match, err := v2SniffSkipBinary(br, relPath)
+	if match != nil || err != nil {
+		return match, err
 	}
 
-	var (
-		matches       []*lineMatch
-		totalMatches  = 0
-		lineNum       = 1
-		endedWithNL   = false
-		longLineParts []byte
-	)
-
-	litPrefix, litComplete := re.LiteralPrefix()
-	var litPrefixBytes []byte
-	if len(litPrefix) > 0 {
-		litPrefixBytes = []byte(litPrefix)
-	}
-
-	checkLine := func(line []byte) {
-		if len(litPrefixBytes) > 0 {
-			if !bytes.Contains(line, litPrefixBytes) {
-				return
-			}
-			if litComplete {
-				totalMatches++
-				if maxMatches <= 0 || len(matches) < maxMatches {
-					matches = append(matches, &lineMatch{
-						LineNumber:  lineNum,
-						LineContent: string(line),
-					})
-				}
-				return
-			}
-		}
-		if re.Match(line) {
-			totalMatches++
-			if maxMatches <= 0 || len(matches) < maxMatches {
-				matches = append(matches, &lineMatch{
-					LineNumber:  lineNum,
-					LineContent: string(line),
-				})
-			}
-		}
-	}
+	collector := newV2MatchCollector(re, maxMatches)
+	lineNum := 1
+	endedWithNL := false
+	var longLineParts []byte
 
 	for {
 		frag, readErr := br.ReadSlice('\n')
@@ -680,22 +746,11 @@ func (f *fileToolSet) searchFileContentStreamingV2(
 			break
 		}
 
-		hasNL := len(frag) > 0 && frag[len(frag)-1] == '\n'
-		lineBytes := frag
-		if hasNL {
-			lineBytes = frag[:len(frag)-1]
-			endedWithNL = true
-		} else {
-			endedWithNL = false
-		}
+		lineBytes, hasNL := v2StripLineFragment(frag, longLineParts)
+		endedWithNL = hasNL
+		longLineParts = longLineParts[:0]
 
-		if len(longLineParts) > 0 {
-			longLineParts = append(longLineParts, lineBytes...)
-			lineBytes = longLineParts
-			longLineParts = longLineParts[:0]
-		}
-
-		checkLine(lineBytes)
+		collector.check(lineBytes, lineNum)
 
 		if readErr != nil {
 			if readErr == io.EOF {
@@ -707,30 +762,133 @@ func (f *fileToolSet) searchFileContentStreamingV2(
 	}
 
 	if endedWithNL {
-		checkLine(nil)
+		collector.check(nil, lineNum)
 	}
 
-	if totalMatches == 0 {
+	return collector.fileMatch(relPath), nil
+}
+
+// v2StripLineFragment strips the trailing newline of a ReadSlice fragment and
+// joins it with any buffered long-line parts.
+func v2StripLineFragment(frag, longLineParts []byte) (line []byte, endedWithNL bool) {
+	endedWithNL = len(frag) > 0 && frag[len(frag)-1] == '\n'
+	line = frag
+	if endedWithNL {
+		line = frag[:len(frag)-1]
+	}
+	if len(longLineParts) == 0 {
+		return line, endedWithNL
+	}
+	return append(longLineParts, line...), endedWithNL
+}
+
+// v2SniffSkipBinary peeks the first bytes of br and returns a no-match result
+// when they contain a NUL byte (a binary file). A nil match with nil error
+// means the scan should proceed.
+func v2SniffSkipBinary(br *bufio.Reader, relPath string) (*fileMatch, error) {
+	sniff, sniffErr := br.Peek(512)
+	if sniffErr != nil && sniffErr != io.EOF && sniffErr != bufio.ErrBufferFull {
+		return nil, sniffErr
+	}
+	if bytes.IndexByte(sniff, 0) >= 0 {
 		return &fileMatch{FilePath: relPath, Matches: []*lineMatch{}}, nil
 	}
+	return nil, nil
+}
 
+// v2EmptyFileMatch builds the result of scanning a zero-byte file: a regex
+// matching the empty string matches the (single, empty) line 1.
+func v2EmptyFileMatch(relPath string, re *regexp.Regexp) *fileMatch {
 	out := &fileMatch{
 		FilePath: relPath,
-		Matches:  matches,
+		Matches:  []*lineMatch{},
 	}
-	if maxMatches > 0 && totalMatches > maxMatches {
+	if re.Match(nil) {
+		out.Matches = append(out.Matches, &lineMatch{
+			LineNumber:  1,
+			LineContent: "",
+		})
+		out.Message = fmt.Sprintf("Found 1 matches in file '%s'", relPath)
+	}
+	return out
+}
+
+// v2MatchCollector counts regex matches across a streaming file scan and
+// keeps at most maxMatches of them (0 means unbounded).
+type v2MatchCollector struct {
+	re             *regexp.Regexp
+	maxMatches     int
+	matches        []*lineMatch
+	totalMatches   int
+	litPrefixBytes []byte
+	litComplete    bool
+}
+
+// newV2MatchCollector prepares the LiteralPrefix prefilter of re so
+// non-matching lines skip the full regex entirely.
+func newV2MatchCollector(re *regexp.Regexp, maxMatches int) *v2MatchCollector {
+	litPrefix, litComplete := re.LiteralPrefix()
+	c := &v2MatchCollector{
+		re:          re,
+		maxMatches:  maxMatches,
+		litComplete: litComplete,
+	}
+	if len(litPrefix) > 0 {
+		c.litPrefixBytes = []byte(litPrefix)
+	}
+	return c
+}
+
+// check tests one line against the regex, counting every match and keeping
+// the line string only for the first maxMatches matches.
+func (c *v2MatchCollector) check(line []byte, lineNum int) {
+	if len(c.litPrefixBytes) > 0 {
+		if !bytes.Contains(line, c.litPrefixBytes) {
+			return
+		}
+		if c.litComplete {
+			c.record(line, lineNum)
+			return
+		}
+	}
+	if c.re.Match(line) {
+		c.record(line, lineNum)
+	}
+}
+
+func (c *v2MatchCollector) record(line []byte, lineNum int) {
+	c.totalMatches++
+	if c.maxMatches <= 0 || len(c.matches) < c.maxMatches {
+		c.matches = append(c.matches, &lineMatch{
+			LineNumber:  lineNum,
+			LineContent: string(line),
+		})
+	}
+}
+
+// fileMatch assembles the scan result, including the truncation note when
+// more matches were found than kept.
+func (c *v2MatchCollector) fileMatch(relPath string) *fileMatch {
+	if c.totalMatches == 0 {
+		return &fileMatch{FilePath: relPath, Matches: []*lineMatch{}}
+	}
+	out := &fileMatch{
+		FilePath: relPath,
+		Matches:  c.matches,
+	}
+	if c.maxMatches > 0 && c.totalMatches > c.maxMatches {
 		out.Message = fmt.Sprintf(
 			"Found %d matches in file '%s' (showing first %d; refine content_pattern for more specific matches)",
-			totalMatches,
+			c.totalMatches,
 			relPath,
-			maxMatches,
+			c.maxMatches,
 		)
-		return out, nil
+		return out
 	}
 	out.Message = fmt.Sprintf(
 		"Found %d matches in file '%s'",
-		totalMatches,
+		c.totalMatches,
 		relPath,
 	)
-	return out, nil
+	return out
 }
