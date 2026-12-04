@@ -33,6 +33,8 @@ type Model struct {
 	client                    openai.Client
 	name                      string
 	store                     bool
+	useWebSocket              bool
+	steerCallback             SteerSessionCallback
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	extraFields               map[string]any
@@ -62,6 +64,8 @@ func New(name string, opts ...Option) *Model {
 		client:                    openai.NewClient(clientOpts...),
 		name:                      name,
 		store:                     o.store,
+		useWebSocket:              o.useWebSocket,
+		steerCallback:             o.steerCallback,
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
@@ -162,7 +166,11 @@ func (m *Model) GenerateContent(
 			}
 		}
 		if request.Stream {
-			m.handleStreaming(ctx, params, tools, reqOpts, emit)
+			if m.useWebSocket {
+				m.handleWebSocketStreaming(ctx, params, tools, reqOpts, emit)
+			} else {
+				m.handleStreaming(ctx, params, tools, reqOpts, emit)
+			}
 			return
 		}
 		m.handleNonStreaming(ctx, params, tools, reqOpts, emit)
