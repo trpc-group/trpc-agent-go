@@ -481,7 +481,7 @@ func (a *ACPAgent) SessionConfigSelectOptions(
 	if a == nil || key.CheckSessionKey() != nil {
 		return nil, false
 	}
-	binding := a.sessions.lookup(key)
+	binding := a.liveSessionConfigBinding(key)
 	if binding == nil {
 		return nil, false
 	}
@@ -498,11 +498,22 @@ func (a *ACPAgent) SessionConfigBooleanOptions(
 	if a == nil || key.CheckSessionKey() != nil {
 		return nil, false
 	}
-	binding := a.sessions.lookup(key)
+	binding := a.liveSessionConfigBinding(key)
 	if binding == nil {
 		return nil, false
 	}
 	return binding.sessionConfigSnapshot().booleanOptions(), true
+}
+
+func (a *ACPAgent) liveSessionConfigBinding(key session.Key) *acpSession {
+	if a == nil || a.sessions == nil {
+		return nil
+	}
+	binding := a.sessions.lookup(key)
+	if !a.promptBindingCurrent(binding) {
+		return nil
+	}
+	return binding
 }
 
 // SetSessionConfigSelectOption sets a select value for an active ACP session.
@@ -619,6 +630,9 @@ func (a *ACPAgent) setSessionConfigOption(
 	}
 	response, err := binding.process.connection.SetSessionConfigOption(ctx, request)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
+		}
 		if isUnknownSessionError(err) {
 			binding.retire()
 			a.sessions.remove(key, binding)

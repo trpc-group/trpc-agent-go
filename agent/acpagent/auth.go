@@ -57,11 +57,14 @@ type AuthChallenge struct {
 type AuthSelection struct {
 	// MethodID is the advertised authentication method identifier.
 	MethodID string
-	// Meta contains method-specific opaque parameters for authenticate.
+	// Meta contains method-specific opaque parameters for authentication.
 	//
-	// Meta is merged with MetaProvider output. Meta takes precedence when both
-	// provide the same top-level key. Because authentication is process-scoped,
-	// Meta must not depend on a framework session or invocation.
+	// Agent authentication merges Meta with MetaProvider output for the
+	// authenticate RPC. Terminal authentication does not call MetaProvider; it
+	// merges Meta over the advertised terminal method metadata passed to the
+	// terminal handler. Meta takes precedence on top-level key conflicts.
+	// Because authentication is process-scoped, Meta must not depend on a
+	// framework session or invocation.
 	Meta map[string]any
 }
 

@@ -398,6 +398,12 @@ func TestACPHelperProcess(t *testing.T) {
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionSetConfigOption:
+			if marker := os.Getenv("ACP_HELPER_CONFIG_SET_MARKER"); marker != "" {
+				_ = os.WriteFile(marker, []byte("received"), 0o600)
+			}
+			if mode == "config_set_hang" {
+				continue
+			}
 			var params acpsdk.SetSessionConfigOptionRequest
 			if err := json.Unmarshal(request.Params, &params); err != nil {
 				writeHelperError(request.ID, acpsdk.NewInvalidParams(err.Error()))
