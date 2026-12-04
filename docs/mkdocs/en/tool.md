@@ -1134,11 +1134,16 @@ collapse into a single `items` choice, and `allOf` members merge (properties
 union by name, a conflicting name becomes an `anyOf` choice, `required` lists
 union, enums intersect, a member's annotation fills in when the node has none).
 A keyword with the wrong JSON shape is dropped without failing the rest of
-the schema, and a boolean `true` schema becomes the empty schema. The MCP
-server still validates every call, so a widened constraint becomes a normal
-tool error the model can fix instead of a dropped tool. Keywords `tool.Schema`
-has no field for, such as numeric bounds, are preserved by `NormalizeSchema`
-but only reach the model once `tool.Schema` grows the corresponding fields.
+the schema, and a boolean `true` schema becomes the empty schema (a `true`
+branch in an `anyOf`/`oneOf` list stays as the empty schema so the alternative
+it offers is not lost). The MCP server still validates every call, so a widened
+constraint becomes a normal tool error the model can fix instead of a dropped
+tool. Keywords `tool.Schema` has no field for, such as numeric bounds on typed
+`items`/`properties` nodes, are preserved by `NormalizeSchema` but only reach
+the model once `tool.Schema` grows the corresponding fields; the generic
+`additionalProperties` map is the exception — a schema object written there
+round-trips through serialization as-is. Numbers keep their exact JSON token,
+so integer values above 2^53 (for example in `const`/`enum`) are not rounded.
 
 ### MCP Annotations and Permission Metadata
 

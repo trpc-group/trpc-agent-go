@@ -486,10 +486,11 @@ func TestConvertMCPSchema_ConstBecomesEnum(t *testing.T) {
 		`{"type": "integer", "description": "d", "enum": [5]}`)
 	requireConvertedJSON(t, `{"const": true}`, `{"type": "boolean", "enum": [true]}`)
 	requireConvertedJSON(t, `{"const": null}`, `{"type": "null", "enum": [null]}`)
-	// An explicit enum wins over const.
+	// A sibling enum is intersected with the const singleton: the source
+	// accepts only the value both allow.
 	requireConvertedJSON(t,
 		`{"const": "US", "enum": ["US", "CA"]}`,
-		`{"type": "string", "enum": ["US", "CA"]}`)
+		`{"type": "string", "enum": ["US"]}`)
 }
 
 func TestConvertMCPSchema_TupleAndPrefixItems(t *testing.T) {
@@ -587,10 +588,11 @@ func TestConvertMCPSchema_MalformedKeywordsDropped(t *testing.T) {
 		"properties": {"anything": {}, "good": {"type": "string"}}
 	}`)
 
-	// Boolean anyOf members cannot be represented and are dropped.
+	// A boolean true anyOf member means any value and is kept as the empty
+	// schema; false has no representable form and is dropped.
 	requireConvertedJSON(t,
 		`{"anyOf": [{"type": "string"}, true, false]}`,
-		`{"anyOf": [{"type": "string"}]}`)
+		`{"anyOf": [{"type": "string"}, {}]}`)
 
 	// items: false means "only the empty array"; tool.Schema cannot say that,
 	// so the keyword is dropped rather than failing conversion.

@@ -1,7 +1,7 @@
 //
 // Tencent is pleased to support the open source community by making trpc-agent-go available.
 //
-// Copyright (C) 2025 Tencent.  All rights reserved.
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
@@ -10,11 +10,13 @@
 package tool
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // SchemaChangeKind names one rewrite NormalizeSchema made to a JSON Schema.
@@ -78,33 +80,111 @@ type SchemaChange struct {
 // that ARE meaningful (oneOf, const, allOf, type lists, tuple items) survive
 // conversion in the closest representable form instead of vanishing.
 //
-// The input is never modified: the returned map is a copy. A boolean true
-// schema value becomes the empty schema (any value); false and malformed
-// keyword values are dropped, which widens the constraint, and the server that
-// produced the schema still validates every call. If the input cannot be
+// The input is never modified: the returned map is a copy. Numbers in the
+// returned map are json.Number values carrying the exact JSON token, so
+// integers above 2^53 are not rounded through float64. A boolean true
+// schema value becomes the empty schema (any value), including inside
+// anyOf/oneOf branch lists so the alternative it offers is not lost; false
+// and malformed keyword values are dropped, which widens the constraint, and
+// the server that produced the schema still validates every call. Local
+// $ref targets keep resolving: a type-list split does not move a subschema
+// that another location in the document references. If the input cannot be
 // JSON-encoded it is returned unchanged with no changes reported.
 func NormalizeSchema(schema map[string]any) (map[string]any, []SchemaChange) {
 	encoded, err := json.Marshal(schema)
 	if err != nil {
 		return schema, nil
 	}
+	// Decode with UseNumber so numbers keep their exact JSON token:
+	// integers above 2^53 must not silently round through float64, or the
+	// normalized const/enum/bound would reject the original value.
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
 	var decoded map[string]any
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
+	if err := decoder.Decode(&decoded); err != nil {
 		return schema, nil
 	}
-	normalizer := &schemaNormalizer{}
+	normalizer := &schemaNormalizer{referencedPaths: collectReferencedPaths(decoded)}
 	return normalizer.node(decoded, ""), normalizer.changes
 }
 
 // schemaNormalizer carries the change log of one NormalizeSchema run.
 type schemaNormalizer struct {
 	changes []SchemaChange
+	// referencedPaths records every JSON-pointer prefix a local $ref in the
+	// document targets, so rewrites can avoid moving a subschema that another
+	// location still points at. Keys are dotted schema paths.
+	referencedPaths map[string]bool
+}
+
+// collectReferencedPaths walks a decoded schema and records the dotted-path
+// expansion of every local JSON pointer referenced by a $ref, plus every
+// ancestor of those pointers (a rewrite may move any node on the way).
+func collectReferencedPaths(root map[string]any) map[string]bool {
+	refs := map[string]bool{}
+	var walk func(node any)
+	walk = func(node any) {
+		switch v := node.(type) {
+		case map[string]any:
+			if ref, ok := v["$ref"].(string); ok && strings.HasPrefix(ref, "#/") {
+				refs[dottedPointerPath(ref)] = true
+			}
+			for _, value := range v {
+				walk(value)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+	// Mark every ancestor of a referenced path too: moving any ancestor
+	// (e.g. splitting options' type list) would also strand the pointer.
+	expanded := map[string]bool{}
+	for ref := range refs {
+		for path := ref; path != ""; {
+			expanded[path] = true
+			idx := strings.LastIndex(path, ".")
+			if idx < 0 {
+				break
+			}
+			path = path[:idx]
+		}
+	}
+	return expanded
+}
+
+// dottedPointerPath converts a local JSON pointer like "#/properties/options"
+// to the normalizer's dotted path form, keeping array indices as segments
+// ("anyOf[0]" stays one segment).
+func dottedPointerPath(pointer string) string {
+	segments := strings.Split(strings.TrimPrefix(pointer, "#/"), "/")
+	parts := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		seg = strings.ReplaceAll(seg, "~1", "/")
+		seg = strings.ReplaceAll(seg, "~0", "~")
+		// A numeric segment indexes into the previous list keyword.
+		if idx, err := strconv.Atoi(seg); err == nil && len(parts) > 0 {
+			parts[len(parts)-1] = parts[len(parts)-1] + "[" + strconv.Itoa(idx) + "]"
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	return strings.Join(parts, ".")
 }
 
 // record appends one change at path. original is the node as it looked before
 // the rewrite; only its key names are kept, never values. It may be nil.
 func (n *schemaNormalizer) record(path string, kind SchemaChangeKind, original map[string]any) {
-	if last := len(n.changes) - 1; last >= 0 && n.changes[last].Path == path && n.changes[last].Kind == kind {
+	last := len(n.changes) - 1
+	if last >= 0 && n.changes[last].Path == path && n.changes[last].Kind == kind {
+		// Same path and kind: merge the keyword sets so one rewrite does not
+		// hide another's keys (two conflicting keywords reusing one record
+		// would otherwise depend on map iteration order).
+		if original != nil {
+			n.changes[last].Keys = mergeKeyNames(n.changes[last].Keys, original)
+		}
 		return
 	}
 	change := SchemaChange{Path: path, Kind: kind}
@@ -112,6 +192,23 @@ func (n *schemaNormalizer) record(path string, kind SchemaChangeKind, original m
 		change.Keys = keyNames(original)
 	}
 	n.changes = append(n.changes, change)
+}
+
+// mergeKeyNames unions the recorded keys with original's keys, sorted.
+func mergeKeyNames(recorded []string, original map[string]any) []string {
+	set := make(map[string]bool, len(recorded)+len(original))
+	for _, key := range recorded {
+		set[key] = true
+	}
+	for key := range original {
+		set[key] = true
+	}
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // keyNames returns a node's keyword names in order.
@@ -163,6 +260,16 @@ func (n *schemaNormalizer) node(node map[string]any, path string) map[string]any
 	n.rewriteConst(node, path)
 	n.rewriteTypeList(node, path)
 	n.sanitizeKeywords(node, path)
+	// Keywords moved into type-list branches escaped the parent's
+	// sanitization: a moved keyword with the wrong JSON shape would fail the
+	// final Schema decode and lose the whole schema, so each generated branch
+	// is sanitized at its own path.
+	anyOf, _ := node["anyOf"].([]any)
+	for i, raw := range anyOf {
+		if branch, ok := raw.(map[string]any); ok && len(branch) > 1 {
+			n.sanitizeKeywords(branch, branchPath(joinPath(path, "anyOf"), i))
+		}
+	}
 	return node
 }
 
@@ -216,46 +323,66 @@ func (n *schemaNormalizer) normalizeObjectMap(node map[string]any, path, key str
 // Tuple form (items as a list) and prefixItems describe positions, which
 // Schema cannot express, so the positions collapse into one items schema
 // whose anyOf accepts any position; this widens the constraint but keeps
-// every position's type visible to the model. Boolean or malformed items are
-// dropped: true allows anything, and false (only the empty array) has no
-// representable form.
+// every position's type visible to the model. When the tuple's trailing
+// items are unrestricted (items: true, or items absent) the tail accepts any
+// value, so the collapsed schema must stay unconstrained rather than apply
+// the prefix constraints to the tail. Boolean or malformed items are dropped:
+// false (only the empty array) has no representable form.
 func (n *schemaNormalizer) normalizeItems(node map[string]any, path string) {
 	prefix := n.takeObjectList(node, path, "prefixItems")
 	raw := node["items"]
 	itemsPath := joinPath(path, "items")
-	if len(prefix) == 0 {
-		switch v := raw.(type) {
-		case map[string]any:
-			node["items"] = n.node(v, itemsPath)
-		case []any:
-			positions := n.normalizedObjects(v, itemsPath)
-			if len(positions) == 0 {
-				delete(node, "items")
-				n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
-				return
-			}
+	unrestrictedTail := false
+	switch v := raw.(type) {
+	case bool:
+		unrestrictedTail = v
+		// items: false means only the empty array, which Schema cannot express;
+		// items: true allows anything, which the empty schema already says.
+		delete(node, "items")
+		if !v {
+			n.record(itemsPath, SchemaChangeBoolean, oneKeyword("items", raw))
+		}
+	case map[string]any:
+		node["items"] = n.node(v, itemsPath)
+	case []any:
+		positions := n.normalizedObjects(v, itemsPath)
+		if len(positions) == 0 {
+			delete(node, "items")
+			n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
+		} else {
 			node["items"] = map[string]any{"anyOf": positions}
 			n.record(itemsPath, SchemaChangeTuple, oneKeyword("items", raw))
-		case bool:
-			delete(node, "items")
-			n.record(itemsPath, SchemaChangeBoolean, oneKeyword("items", raw))
-		default:
-			if raw != nil {
-				delete(node, "items")
-				n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
-			}
 		}
+	case nil:
+		// No explicit tail schema.
+	default:
+		delete(node, "items")
+		n.record(itemsPath, SchemaChangeMalformed, oneKeyword("items", raw))
+	}
+	if len(prefix) == 0 {
 		return
 	}
-	positions := prefix
-	switch v := raw.(type) {
-	case map[string]any:
-		positions = append(positions, n.node(v, itemsPath))
-	case []any:
-		positions = append(positions, n.normalizedObjects(v, itemsPath)...)
+
+	if unrestrictedTail {
+		// The prefix constrains its positions, but the tail accepts any value:
+		// keep the prefix visible as an anyOf choice beside an unconstrained
+		// items schema, which the final decode represents as the empty schema.
+		delete(node, "items")
+		existing, _ := node["anyOf"].([]any)
+		node["anyOf"] = append(existing, map[string]any{
+			"items": map[string]any{"anyOf": prefix},
+		}, map[string]any{})
+		n.record(itemsPath, SchemaChangeTuple, map[string]any{"prefixItems": prefix})
+		return
 	}
-	node["items"] = map[string]any{"anyOf": positions}
-	n.record(itemsPath, SchemaChangeTuple, map[string]any{"items": raw, "prefixItems": prefix})
+	if tail, ok := node["items"].(map[string]any); ok && len(tail) > 0 {
+		// A closed tail schema applies to every trailing position; include it
+		// as one more alternative so its constraint is not lost.
+		node["items"] = map[string]any{"anyOf": append(prefix, tail)}
+	} else {
+		node["items"] = map[string]any{"anyOf": prefix}
+	}
+	n.record(itemsPath, SchemaChangeTuple, map[string]any{"prefixItems": prefix})
 }
 
 // normalizeAdditionalProperties keeps boolean values, normalizes the schema
@@ -274,8 +401,10 @@ func (n *schemaNormalizer) normalizeAdditionalProperties(node map[string]any, pa
 }
 
 // normalizeBranchList normalizes each object branch of an anyOf or oneOf
-// keyword and drops branches that are not schema objects, including booleans,
-// which Schema cannot represent.
+// keyword and drops branches that are not schema objects. A boolean true
+// branch means any value and becomes the empty schema so the alternative it
+// offers survives; false and other non-object entries are dropped, and the
+// rewrite is reported for the shape it actually had.
 func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, key string) {
 	raw, ok := node[key].([]any)
 	if !ok {
@@ -285,15 +414,54 @@ func (n *schemaNormalizer) normalizeBranchList(node map[string]any, path, key st
 		}
 		return
 	}
-	branches := n.normalizedObjects(raw, joinPath(path, key))
-	if len(branches) != len(raw) {
-		n.record(joinPath(path, key), SchemaChangeBoolean, oneKeyword(key, raw))
+	branches := make([]any, 0, len(raw))
+	dropped := false
+	droppedBooleans := false
+	for i, entry := range raw {
+		switch v := entry.(type) {
+		case map[string]any:
+			branches = append(branches, n.node(v, branchPath(joinPath(path, key), i)))
+		case bool:
+			if v {
+				branches = append(branches, map[string]any{})
+			} else {
+				dropped = true
+			}
+			droppedBooleans = true
+		default:
+			if entry != nil {
+				dropped = true
+			}
+		}
+	}
+	if dropped {
+		if droppedBooleans {
+			n.record(joinPath(path, key), SchemaChangeBoolean, oneKeyword(key, raw))
+		}
+		if !onlyDroppedBooleans(raw) {
+			n.record(joinPath(path, key), SchemaChangeMalformed, oneKeyword(key, raw))
+		}
 	}
 	if len(branches) == 0 {
 		delete(node, key)
 		return
 	}
 	node[key] = branches
+}
+
+// onlyDroppedBooleans reports whether every non-object entry of list is a
+// boolean, so a dropped entry can be classified as a boolean-schema rewrite
+// rather than malformed.
+func onlyDroppedBooleans(list []any) bool {
+	for _, entry := range list {
+		if _, ok := entry.(map[string]any); ok {
+			continue
+		}
+		if _, ok := entry.(bool); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // takeObjectList removes key from node and returns its object entries,
@@ -404,10 +572,17 @@ func pickStricterNumber(existing, incoming any, pick func(float64, float64) floa
 	return pick(x, y)
 }
 
-// jsonNumber reads a decoded JSON number.
+// jsonNumber reads a decoded JSON number for ordering. A whole-number
+// json.Number is parsed exactly when it fits a float64; otherwise it compares
+// by its big.Rat magnitude so bounds above 2^53 keep the stricter value.
 func jsonNumber(value any) (float64, bool) {
-	if v, ok := value.(float64); ok {
+	switch v := value.(type) {
+	case float64:
 		return v, true
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f, true
+		}
 	}
 	return 0, false
 }
@@ -471,11 +646,17 @@ func keyNamesBool(set map[string]bool) []string {
 // intersectEnums keeps the values both enum lists contain, in the node's
 // order. allOf requires both, so the intersection is exact. A non-list member
 // enum leaves the node's list untouched.
+// intersectEnums returns the values present in both lists. A malformed
+// left operand is treated as absent so a valid member enum survives an
+// allOf merge; a malformed right operand keeps the left one unchanged.
 func intersectEnums(existing, value any) any {
-	left, _ := existing.([]any)
+	left, leftOK := existing.([]any)
 	right, ok := value.([]any)
 	if !ok {
 		return existing
+	}
+	if !leftOK {
+		return right
 	}
 	out := make([]any, 0, len(left))
 	for _, item := range left {
@@ -489,9 +670,16 @@ func intersectEnums(existing, value any) any {
 	return out
 }
 
-// mergeOneOfIntoAnyOf appends oneOf branches to anyOf. The two differ only in
-// that oneOf forbids matching more than one branch, which Schema cannot
-// express.
+// mergeOneOfIntoAnyOf folds oneOf branches into anyOf. The two keywords differ
+// only in that oneOf forbids matching more than one branch, which Schema cannot
+// express. With no sibling anyOf the oneOf branches become anyOf branches
+// unchanged. With both keywords present, a value must satisfy one anyOf branch
+// AND one oneOf branch, so simply appending both lists would admit values
+// neither keyword allowed: each oneOf branch is intersected with the anyOf
+// branch it can pair with (same declared type, or either side untyped), and
+// pairs whose types are incompatible are dropped because no value could match
+// both. Branch-level keyword merging keeps the narrower constraint of each
+// pair where both carry one.
 func (n *schemaNormalizer) mergeOneOfIntoAnyOf(node map[string]any, path string) {
 	oneOf, ok := node["oneOf"].([]any)
 	if !ok {
@@ -499,14 +687,87 @@ func (n *schemaNormalizer) mergeOneOfIntoAnyOf(node map[string]any, path string)
 	}
 	original := shallowCopy(node)
 	delete(node, "oneOf")
-	existing, _ := node["anyOf"].([]any)
-	node["anyOf"] = append(existing, oneOf...)
+	existing, hasAnyOf := node["anyOf"].([]any)
+	if !hasAnyOf || len(existing) == 0 {
+		node["anyOf"] = oneOf
+		n.record(path, SchemaChangeOneOf, original)
+		return
+	}
+	merged := make([]any, 0, len(oneOf))
+	allPaired := true
+	for _, oneRaw := range oneOf {
+		one, ok := oneRaw.(map[string]any)
+		if !ok {
+			allPaired = false
+			continue
+		}
+		paired := false
+		for _, anyRaw := range existing {
+			anyBranch, ok := anyRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			oneType, _ := one["type"].(string)
+			anyType, _ := anyBranch["type"].(string)
+			if oneType != "" && anyType != "" && oneType != anyType {
+				// No value can satisfy branches of different declared types.
+				continue
+			}
+			pair := shallowCopy(one)
+			for key, value := range anyBranch {
+				if key == "type" {
+					continue
+				}
+				if cur, exists := pair[key]; exists {
+					pair[key] = intersectKeywordValues(key, cur, value)
+				} else {
+					pair[key] = value
+				}
+			}
+			merged = append(merged, pair)
+			paired = true
+			break
+		}
+		if !paired {
+			allPaired = false
+		}
+	}
+	if !allPaired {
+		// Some oneOf branch cannot be paired, so the exact intersection is
+		// not representable: Schema cannot express an empty alternative set,
+		// and keeping only the paired subset would silently invent a new,
+		// narrower contract. Fall back to the widening union of both lists.
+		node["anyOf"] = append(existing, oneOf...)
+		n.record(path, SchemaChangeOneOf, original)
+		return
+	}
+	node["anyOf"] = merged
 	n.record(path, SchemaChangeOneOf, original)
 }
 
+// intersectKeywordValues keeps the narrower of two keyword values on a paired
+// oneOf/anyOf branch: numeric bounds keep the stricter side (both must hold),
+// and any other shared keyword keeps the oneOf branch's own value, which was
+// already normalized and whose enum/const rewrites ran first.
+func intersectKeywordValues(key string, existing, incoming any) any {
+	if lowerBoundKeyword[key] {
+		return pickStricterNumber(existing, incoming, math.Max)
+	}
+	if upperBoundKeyword[key] {
+		return pickStricterNumber(existing, incoming, math.Min)
+	}
+	if existing == nil || reflect.DeepEqual(existing, incoming) {
+		return incoming
+	}
+	return existing
+}
+
 // rewriteConst rewrites const as a one-value enum: the two are the same
-// constraint. The type comes from the const value when the node has none, so
-// a const-only node stays typed.
+// constraint. A valid sibling enum is intersected with the singleton so the
+// result keeps exactly the values both allow; a malformed sibling enum is
+// replaced by the singleton rather than silently widening it. The type comes
+// from the const value when the node has none, so a const-only node stays
+// typed.
 func (n *schemaNormalizer) rewriteConst(node map[string]any, path string) {
 	value, ok := node["const"]
 	if !ok {
@@ -514,8 +775,13 @@ func (n *schemaNormalizer) rewriteConst(node map[string]any, path string) {
 	}
 	original := shallowCopy(node)
 	delete(node, "const")
-	if _, has := node["enum"]; !has {
+	existing, hasEnum := node["enum"]
+	_, existingIsList := existing.([]any)
+	switch {
+	case !hasEnum || !existingIsList:
 		node["enum"] = []any{value}
+	default:
+		node["enum"] = intersectEnums(existing, []any{value})
 	}
 	if _, has := node["type"]; !has {
 		if t := jsonTypeOf(value); t != "" {
@@ -536,6 +802,15 @@ func jsonTypeOf(value any) string {
 		return "boolean"
 	case float64:
 		if v == math.Trunc(v) {
+			return "integer"
+		}
+		return "number"
+	case json.Number:
+		// An exact token: whole numbers are integers, the rest numbers.
+		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return "integer"
+		}
+		if f, err := v.Float64(); err == nil && f == math.Trunc(f) {
 			return "integer"
 		}
 		return "number"
@@ -624,13 +899,23 @@ var typeSpecificKeyword = func() map[string]bool {
 	return out
 }()
 
+// childSchemaKeywords are type-specific keywords whose values are subschemas
+// (or maps/lists of them). When the document references a path inside such a
+// keyword's value, the keyword is copied into the branch instead of moved so
+// the $ref target stays resolvable at its original location.
+var childSchemaKeywords = map[string]bool{
+	"items": true, "prefixItems": true, "properties": true, "additionalProperties": true,
+}
+
 // rewriteTypeList rewrites a type list, such as ["string", "null"], as anyOf
 // branches, one per type, appended after any existing anyOf branches. With
 // several types, each branch receives the keywords that belong to its type,
 // and keywords owned by types the list does not contain are dropped, since no
-// value of a listed type could ever satisfy them. With a single type the
-// node's keywords stay in place. Members that are not type-name strings are
-// ignored.
+// value of a listed type could ever satisfy them. Scalar keywords move into
+// the branch; a child-schema keyword moves too unless a local $ref targets a
+// path inside its value, in which case the original is kept (and copied into
+// the branch) so the pointer stays resolvable. With a single type the node's
+// keywords stay in place. Members that are not type-name strings are ignored.
 func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path string) {
 	raw, ok := node["type"].([]any)
 	if !ok {
@@ -664,11 +949,17 @@ func (n *schemaNormalizer) rewriteTypeList(node map[string]any, path string) {
 		branches = append(branches, branch)
 	}
 	for key := range claimed {
+		if childSchemaKeywords[key] && n.referencedPaths[joinPath(path, key)] {
+			// A local $ref targets a path inside this keyword's value; keep
+			// the original so the pointer stays resolvable.
+			continue
+		}
 		delete(node, key)
 	}
 	if len(names) > 1 {
 		// A keyword owned by a type the list does not contain can never apply;
 		// leaving it beside the branches would let it survive as orphan data.
+		// Copied child-schema keywords stay: they keep their $ref targets.
 		for key := range typeSpecificKeyword {
 			if !claimed[key] {
 				delete(node, key)
@@ -700,14 +991,27 @@ var keywordValueShape = map[string]func(any) bool{
 // isStringValue reports whether v is a JSON string.
 func isStringValue(v any) bool { _, ok := v.(string); return ok }
 
-// isNumberValue reports whether v is a JSON number.
-func isNumberValue(v any) bool { _, ok := v.(float64); return ok }
+// isNumberValue reports whether v is a JSON number, keeping the exact token
+// for json.Number values.
+func isNumberValue(v any) bool {
+	switch v.(type) {
+	case float64, json.Number:
+		return true
+	}
+	return false
+}
 
 // isCountValue reports whether v is a whole, non-negative JSON number, which
 // Schema stores as an unsigned integer.
 func isCountValue(v any) bool {
-	n, ok := v.(float64)
-	return ok && n >= 0 && n == math.Trunc(n)
+	switch n := v.(type) {
+	case float64:
+		return n >= 0 && n == math.Trunc(n)
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && f >= 0 && f == math.Trunc(f)
+	}
+	return false
 }
 
 // sanitizeKeywords drops keywords whose value shape would fail Schema

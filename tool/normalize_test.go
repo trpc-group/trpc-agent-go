@@ -116,6 +116,21 @@ func TestNormalizeSchema_TypeListKeywordSplit(t *testing.T) {
 		[]SchemaChange{{Path: "", Kind: SchemaChangeTypeList, Keys: []string{"items", "pattern", "type"}}})
 }
 
+func TestNormalizeSchema_TypeListKeepsRefTargetResolvable(t *testing.T) {
+	// A sibling $ref points at properties.options.properties.name; splitting
+	// options' type list must not move that target to a new pointer.
+	requireNormalizedJSON(t,
+		`{"properties": {
+			"options": {"type": ["object", "null"], "properties": {"name": {"type": "string"}}},
+			"alias": {"$ref": "#/properties/options/properties/name"}
+		}}`,
+		`{"properties": {
+			"options": {"anyOf": [{"type": "object", "properties": {"name": {"type": "string"}}}, {"type": "null"}], "properties": {"name": {"type": "string"}}},
+			"alias": {"$ref": "#/properties/options/properties/name"}
+		}}`,
+		[]SchemaChange{{Path: "properties.options", Kind: SchemaChangeTypeList, Keys: []string{"properties", "type"}}})
+}
+
 func TestNormalizeSchema_TypeListDropsForeignKeywords(t *testing.T) {
 	// A keyword for a type the list does not contain can never apply to a
 	// value, so it is dropped instead of hanging beside the branches.
@@ -218,4 +233,125 @@ func TestNormalizeSchema_DeduplicatesConsecutiveSameKindChanges(t *testing.T) {
 	require.Len(t, changes, 2)
 	assert.Equal(t, "properties.a.pattern", changes[0].Path)
 	assert.Equal(t, "properties.b.pattern", changes[1].Path)
+}
+
+func TestNormalizeSchema_MergesKeywordsOfRepeatedSamePathReports(t *testing.T) {
+	// Two conflicting keywords at one path reuse a single record whose Keys
+	// union both keywords, so the report does not depend on map order.
+	normalized, changes := NormalizeSchema(map[string]any{
+		"type":    "string",
+		"pattern": "^x$",
+		"allOf": []any{
+			map[string]any{"type": "integer"},
+			map[string]any{"pattern": "^y$"},
+		},
+	})
+	assert.Equal(t, "string", normalized["type"])
+	require.NotEmpty(t, changes)
+	var conflict *SchemaChange
+	for i := range changes {
+		if changes[i].Kind == SchemaChangeAllOfConflict {
+			conflict = &changes[i]
+			break
+		}
+	}
+	require.NotNil(t, conflict, "an allOf conflict must be recorded")
+	assert.Contains(t, conflict.Keys, "type")
+	assert.Contains(t, conflict.Keys, "pattern")
+}
+
+func TestNormalizeSchema_RequiredKeepsValidEntriesAndReportsOncePerPath(t *testing.T) {
+	// A required list with one valid and two invalid entries keeps the valid
+	// name and reports the malformed keyword once for that path.
+	requireNormalizedJSON(t,
+		`{"type": "object", "required": ["ok", 3, 4]}`,
+		`{"type": "object", "required": ["ok"]}`,
+		[]SchemaChange{{Path: "required", Kind: SchemaChangeMalformed, Keys: []string{"required"}}})
+}
+
+func TestNormalizeSchema_PreservesExactLargeIntegerConst(t *testing.T) {
+	// Numbers keep their exact JSON token: an integer above 2^53 must not
+	// round through float64, or the normalized const would reject the value
+	// the source accepts.
+	requireNormalizedJSON(t,
+		`{"const": 9007199254740993}`,
+		`{"enum": [9007199254740993], "type": "integer"}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeConst, Keys: []string{"const"}}})
+	normalized, _ := NormalizeSchema(map[string]any{"minimum": 9007199254740993})
+	assert.Equal(t, "9007199254740993", normalized["minimum"].(json.Number).String())
+}
+
+func TestNormalizeSchema_ConstIntersectsSiblingEnum(t *testing.T) {
+	requireNormalizedJSON(t,
+		`{"const": "US", "enum": ["US", "CA"]}`,
+		`{"enum": ["US"], "type": "string"}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeConst, Keys: []string{"const", "enum"}}})
+}
+
+func TestNormalizeSchema_ConstReplacesMalformedSiblingEnum(t *testing.T) {
+	requireNormalizedJSON(t,
+		`{"const": "US", "enum": "invalid"}`,
+		`{"enum": ["US"], "type": "string"}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeConst, Keys: []string{"const", "enum"}}})
+}
+
+func TestNormalizeSchema_AllOfKeepsValidEnumWhenParentEnumMalformed(t *testing.T) {
+	requireNormalizedJSON(t,
+		`{"enum": "invalid", "allOf": [{"enum": ["x"]}]}`,
+		`{"enum": ["x"]}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeAllOfMerge, Keys: []string{"allOf", "enum"}}})
+}
+
+func TestNormalizeSchema_TrueBranchStaysInBranchList(t *testing.T) {
+	// A boolean true branch accepts any value; dropping it would narrow the
+	// schema, so it becomes the empty schema instead.
+	requireNormalizedJSON(t,
+		`{"anyOf": [{"type": "string"}, true, false]}`,
+		`{"anyOf": [{"type": "string"}, {}]}`,
+		[]SchemaChange{{Path: "anyOf", Kind: SchemaChangeBoolean, Keys: []string{"anyOf"}}})
+}
+
+func TestNormalizeSchema_MalformedBranchReportedAsMalformed(t *testing.T) {
+	_, changes := NormalizeSchema(map[string]any{
+		"anyOf": []any{map[string]any{"type": "string"}, 7},
+	})
+	kinds := map[SchemaChangeKind]bool{}
+	for _, ch := range changes {
+		kinds[ch.Kind] = true
+	}
+	assert.True(t, kinds[SchemaChangeMalformed], "a numeric branch is malformed, not a boolean schema")
+}
+
+func TestNormalizeSchema_TuplePrefixKeepsUnrestrictedTail(t *testing.T) {
+	// items: true means the trailing positions accept any value; the prefix
+	// constraints must not apply to them.
+	requireNormalizedJSON(t,
+		`{"type": "array", "prefixItems": [{"type": "string"}], "items": true}`,
+		`{"type": "array", "anyOf": [{"items": {"anyOf": [{"type": "string"}]}}, {}]}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
+}
+
+func TestNormalizeSchema_TupleClosedTailJoinsPositions(t *testing.T) {
+	requireNormalizedJSON(t,
+		`{"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "number"}}`,
+		`{"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}}`,
+		[]SchemaChange{{Path: "items", Kind: SchemaChangeTuple, Keys: []string{"prefixItems"}}})
+}
+
+func TestNormalizeSchema_SiblingOneOfAnyOfIntersectsWhenPairable(t *testing.T) {
+	// Both keywords must hold: every oneOf branch pairs with an anyOf branch,
+	// so the merge keeps only the intersections.
+	requireNormalizedJSON(t,
+		`{"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 3}], "oneOf": [{"type": "string", "pattern": "^x$"}, {"type": "integer", "maximum": 10}]}`,
+		`{"anyOf": [{"type": "string", "pattern": "^x$"}, {"type": "integer", "minimum": 3, "maximum": 10}]}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
+}
+
+func TestNormalizeSchema_SiblingOneOfAnyOfFallsBackToUnionWhenUnpairable(t *testing.T) {
+	// No oneOf branch pairs with any anyOf branch; the exact intersection is
+	// empty and unrepresentable, so the merge widens to the union.
+	requireNormalizedJSON(t,
+		`{"anyOf": [{"type": "string"}], "oneOf": [{"type": "integer"}]}`,
+		`{"anyOf": [{"type": "string"}, {"type": "integer"}]}`,
+		[]SchemaChange{{Path: "", Kind: SchemaChangeOneOf, Keys: []string{"anyOf", "oneOf"}}})
 }
