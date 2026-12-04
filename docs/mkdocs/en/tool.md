@@ -1397,6 +1397,11 @@ The main difference is **when** remote MCP tools become visible:
   - the model discovers servers, then tools, then inspects selected schemas, then calls a concrete tool
   - exposes broker tools such as `mcp_call`; remote tool annotations are not automatically reflected in `PermissionRequest.Metadata`
 
+Both integrations follow `tools/list` pagination. If a ToolSet refresh fails
+partway through, it continues exposing the last complete catalog. Broker list
+and inspection operations return an error on an incomplete catalog. When
+validating a call, `mcp_call` reads only as far as the selected tool's page.
+
 You can think of them as:
 
 - `MCP ToolSet`: directly mount remote tools
