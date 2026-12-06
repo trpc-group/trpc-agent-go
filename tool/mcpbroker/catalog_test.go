@@ -12,6 +12,7 @@ package mcpbroker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -24,6 +25,31 @@ import (
 	mcpcfg "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 	tmcp "trpc.group/trpc-go/trpc-mcp-go"
 )
+
+func TestCatalogHeaderInjectionFailureStopsBeforeConnecting(t *testing.T) {
+	server := startBrokerHTTPServer(t)
+	t.Cleanup(server.Close)
+	injectionErr := errors.New("credentials unavailable")
+	for _, phase := range []string{PhaseListTools, PhaseInspectTools} {
+		t.Run(phase, func(t *testing.T) {
+			broker := New(WithAllowAdHocHTTP(true), WithHTTPHeaderInjector(
+				func(_ context.Context, req *HeaderInjectRequest) (map[string]string, error) {
+					require.Equal(t, phase, req.Phase)
+					return nil, injectionErr
+				},
+			))
+			ctx := context.Background()
+			if phase == PhaseListTools {
+				_, err := broker.listTools(ctx, listToolsInput{Selector: server.URL})
+				require.ErrorIs(t, err, injectionErr)
+			} else {
+				_, err := broker.inspectTools(ctx, inspectToolsInput{Selector: server.URL, Tools: []string{"echo"}})
+				require.ErrorIs(t, err, injectionErr)
+			}
+			require.Zero(t, server.MethodCount("initialize"))
+		})
+	}
+}
 
 func TestPaginatedCatalogAcrossToolSetAndBroker(t *testing.T) {
 	var lastPageReads atomic.Int32
