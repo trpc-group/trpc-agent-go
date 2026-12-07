@@ -119,8 +119,7 @@ func TestInvocation_NoticeStoreConcurrentSyncViewReceiver(t *testing.T) {
 		wg.Wait()
 
 		require.Same(t, origStore, inv.notice.Load())
-		_, open := <-k1Ch
-		require.False(t, open)
+		requireNoticeChannelClosed(t, k1Ch)
 	}
 }
 
@@ -166,16 +165,13 @@ func TestInvocation_NoticeStoreSyncViewPreservesDeliveryAndCleanup(t *testing.T)
 		// Notifications must reach both pre-existing and concurrently-added waiters.
 		require.Same(t, origStore, inv.notice.Load())
 		require.NotNil(t, k3Ch)
-		_, open := <-k2Ch
-		require.False(t, open)
+		requireNoticeChannelClosed(t, k2Ch)
 		require.NoError(t, inv.NotifyCompletion(ctx, "k3"))
-		_, open = <-k3Ch
-		require.False(t, open)
+		requireNoticeChannelClosed(t, k3Ch)
 
 		// CleanupNotice must still close all remaining channels on the original store.
 		inv.CleanupNotice(ctx)
-		_, open = <-k1Ch
-		require.False(t, open)
+		requireNoticeChannelClosed(t, k1Ch)
 		require.Empty(t, origStore.channels)
 	}
 }
@@ -192,8 +188,7 @@ func TestInvocation_NoticeStoreSharedAcrossCleanup(t *testing.T) {
 	require.Same(t, inv.notice.Load(), clone.notice.Load())
 
 	inv.CleanupNotice(ctx)
-	_, open := <-chBefore
-	require.False(t, open)
+	requireNoticeChannelClosed(t, chBefore)
 	require.Empty(t, inv.notice.Load().channels)
 	require.Empty(t, view.notice.Load().channels)
 	require.Empty(t, clone.notice.Load().channels)
@@ -206,8 +201,17 @@ func TestInvocation_NoticeStoreSharedAcrossCleanup(t *testing.T) {
 	chAfter := clone.AddNoticeChannel(ctx, "after")
 	require.NotNil(t, chAfter)
 	require.NoError(t, inv.NotifyCompletion(ctx, "after"))
-	_, open = <-chAfter
-	require.False(t, open)
+	requireNoticeChannelClosed(t, chAfter)
+}
+
+func requireNoticeChannelClosed(t *testing.T, ch <-chan any) {
+	t.Helper()
+	select {
+	case _, open := <-ch:
+		require.False(t, open)
+	default:
+		require.Fail(t, "expected notice channel to be closed")
+	}
 }
 
 func TestInvocation_NoticeStoreNilAndUninitialized(t *testing.T) {

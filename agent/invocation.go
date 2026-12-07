@@ -1665,6 +1665,12 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 }
 
 // SyncView copies execution-visible state from a view while preserving RunOptions.
+//
+// Notice-store ownership is preserved on an already-initialized receiver:
+// SyncView adopts view's notice store only when the receiver has none (nil).
+// Ordinary inv.SyncView(inv.View()) calls continue to share the same notice
+// store, whereas independently constructed invocations do not start sharing
+// notifications via SyncView (derive via View or Clone instead).
 func (inv *Invocation) SyncView(view *Invocation) {
 	if inv == nil || view == nil || inv == view {
 		return
