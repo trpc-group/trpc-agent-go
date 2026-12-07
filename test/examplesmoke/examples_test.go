@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -231,22 +232,33 @@ func buildExampleBinary(t *testing.T, entry string) string {
 	return cb.bin
 }
 
-func matchesGroupFilter(group string) bool {
-	if strings.TrimSpace(*groupFilter) == "" {
-		return true
+func parseGroupFilter(raw string) (map[string]bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
-	for _, g := range strings.Split(*groupFilter, ",") {
-		if strings.TrimSpace(g) == group {
-			return true
+	known := make(map[string]bool)
+	for _, s := range scenarios {
+		known[s.group] = true
+	}
+	selected := make(map[string]bool)
+	for _, item := range strings.Split(raw, ",") {
+		group := strings.TrimSpace(item)
+		if !known[group] {
+			return nil, fmt.Errorf("unknown -smoke-group %q (valid groups: %s)", group, strings.Join(slices.Sorted(maps.Keys(known)), ", "))
 		}
+		selected[group] = true
 	}
-	return false
+	return selected, nil
 }
 
 func TestExamples(t *testing.T) {
+	groups, err := parseGroupFilter(*groupFilter)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, s := range scenarios {
 		t.Run(s.name, func(t *testing.T) {
-			if !matchesGroupFilter(s.group) {
+			if groups != nil && !groups[s.group] {
 				t.Skipf("group %q filtered out by -smoke-group=%q", s.group, *groupFilter)
 			}
 			f := fixture{binaries: map[string]string{}, dir: t.TempDir()}
@@ -490,6 +502,8 @@ func (f fixture) diagnostic(out []byte) string {
 		f.upstreamEmbedding["OPENAI_API_KEY"],
 		os.Getenv("OPENAI_API_KEY"),
 		os.Getenv("OPENAI_EMBEDDING_API_KEY"),
+		os.Getenv("CHROMA_API_KEY"),
+		os.Getenv("ELASTICSEARCH_API_KEY"),
 	} {
 		if key != "" {
 			s = strings.ReplaceAll(s, key, "[redacted]")

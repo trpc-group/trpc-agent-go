@@ -271,8 +271,6 @@ func crossProcessMemoryRecalled(outB string, exsB []recordedExchange, token stri
 }
 
 func knowledgeChroma(t *testing.T, f fixture) {
-	chromaHost := strings.TrimPrefix(strings.TrimPrefix(envOrDefault("CHROMA_URL", "http://127.0.0.1:8000"), "http://"), "https://")
-	requireTCPService(t, "chroma", chromaHost)
 	env := map[string]string{
 		"CHROMA_COLLECTION": "smoke_" + strings.ToLower(strings.ReplaceAll(randomSmokeToken(t, "chr"), "-", "_")),
 	}
@@ -318,9 +316,6 @@ func knowledgePGVector(t *testing.T, f fixture) {
 }
 
 func knowledgeElasticsearch(t *testing.T, f fixture) {
-	esHost := strings.TrimPrefix(strings.TrimPrefix(envOrDefault("ELASTICSEARCH_HOSTS", "http://127.0.0.1:9200"), "http://"), "https://")
-	esHost, _, _ = strings.Cut(esHost, ",")
-	requireTCPService(t, "elasticsearch", esHost)
 	env := map[string]string{
 		"ELASTICSEARCH_INDEX_NAME": "smoke_" + strings.ToLower(strings.ReplaceAll(randomSmokeToken(t, "es"), "-", "_")),
 	}

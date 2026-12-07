@@ -95,6 +95,20 @@ func TestCatalog(t *testing.T) {
 	t.Logf("discovered_entries=%d registered_entries=%d unregistered_entries=%d scenarios=%d", len(entries), registered, len(entries)-registered, len(names))
 }
 
+func TestGroupFilter(t *testing.T) {
+	if groups, err := parseGroupFilter(" "); err != nil || groups != nil {
+		t.Fatalf("blank filter: got %v, %v", groups, err)
+	}
+	if groups, err := parseGroupFilter(" graph, protocol, graph "); err != nil || len(groups) != 2 || !groups["graph"] || !groups["protocol"] {
+		t.Fatalf("multiple groups: got %v, %v", groups, err)
+	}
+	for _, raw := range []string{"protcol", "protocol,protcol"} {
+		if _, err := parseGroupFilter(raw); err == nil || !strings.Contains(err.Error(), `"protcol"`) {
+			t.Errorf("filter %q: expected error naming the unknown group, got %v", raw, err)
+		}
+	}
+}
+
 func TestChatSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "quickeval.env")
 	if err := os.WriteFile(path, []byte("export MODEL_NAME='chat'\nMODEL_NAME=embedding\nOPENAI_API_KEY='local-test'\n"), 0600); err != nil {
