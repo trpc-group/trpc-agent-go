@@ -10,8 +10,8 @@ replace (
 require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tencent/vectordatabase-sdk-go v1.8.0
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
-	trpc.group/trpc-go/trpc-agent-go/storage/tcvector v0.0.4
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/storage/tcvector v1.12.0
 )
 
 require (

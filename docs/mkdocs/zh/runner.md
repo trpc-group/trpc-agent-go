@@ -628,6 +628,16 @@ Runner 会取以下两者中较早的时间作为真正的超时上限：
 - 父 `ctx` 的 deadline（如果存在）
 - `MaxRunDuration`（如果设置了）
 
+> **说明**
+>
+> 通过 [ACP 服务端](acp-server.md) 提供服务的 prompt 不支持 detached
+> cancellation。ACP 服务端会让 prompt 始终保持与请求 `ctx` 关联，并覆盖通过
+> `WithRunOptions` 或 `WithRunOptionsFunc` 配置的
+> `agent.WithDetachedCancel(true)`。这样可以保证 ACP 取消既能阻止 prompt
+> 在启动前继续执行，也能停止正在运行的 prompt。只有直接调用 Runner，或取消
+> 契约允许父 `ctx` 取消后继续后台执行的其他集成方式，才应使用 detached
+> cancellation。
+
 #### 持久化被中断的 Assistant 文本（显式开启）
 
 默认情况下，取消一个 streaming run 不会把 partial assistant chunk 写入
