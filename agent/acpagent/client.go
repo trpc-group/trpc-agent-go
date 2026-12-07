@@ -89,12 +89,18 @@ func (c *protocolClient) SessionUpdate(
 		}
 	}
 	if update := notification.Update.ConfigOptionUpdate; update != nil {
-		if binding != nil {
-			binding.applySessionConfigNotification(update.ConfigOptions)
-		} else {
+		handled := false
+		if c.sessions != nil {
+			handled = c.sessions.applyOrStageSessionConfig(
+				c.process,
+				notification.SessionId,
+				update.ConfigOptions,
+			)
+		}
+		if !handled {
 			debugContext(
 				ctx,
-				"acpagent: session config update dropped without a matching session binding",
+				"acpagent: session config update dropped without an active session acquisition",
 				"session_id", string(notification.SessionId),
 			)
 		}

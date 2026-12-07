@@ -374,6 +374,8 @@ configuration rejections keep the binding available.
 arrive while a setter is in flight can therefore add, remove, update, or reorder
 options. Setter responses are merged against the request snapshot and the latest
 notification snapshot; newer removals and ordering remain authoritative.
+Notifications received during session creation or recovery are retained and
+applied when the ACP session binding is published.
 
 ## Diagnostics
 

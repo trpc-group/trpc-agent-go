@@ -33,6 +33,7 @@ import (
 const (
 	defaultSessionCloseTimeout         = 5 * time.Second
 	defaultSessionStateRollbackTimeout = 5 * time.Second
+	maxPendingSessionConfigs           = 64
 )
 
 var (
@@ -61,12 +62,24 @@ type acpSession struct {
 }
 
 type acpSessionStore struct {
-	mu           sync.RWMutex
-	byKey        map[session.Key]*acpSession
-	byID         map[acpsdk.SessionId]*acpSession
-	acquire      singleflight.Group
-	stateLocksMu sync.Mutex
-	stateLocks   map[session.Key]*sessionStateLock
+	mu                       sync.RWMutex
+	byKey                    map[session.Key]*acpSession
+	byID                     map[acpsdk.SessionId]*acpSession
+	acquire                  singleflight.Group
+	stateLocksMu             sync.Mutex
+	stateLocks               map[session.Key]*sessionStateLock
+	activeConfigAcquisitions map[*processConnection]int
+	pendingConfigs           map[pendingSessionConfigKey]pendingSessionConfig
+}
+
+type pendingSessionConfigKey struct {
+	process   *processConnection
+	sessionID acpsdk.SessionId
+}
+
+type pendingSessionConfig struct {
+	config   sessionConfiguration
+	stagedAt time.Time
 }
 
 type sessionStateLock struct {
@@ -82,9 +95,11 @@ type acpSessionStateKeys struct {
 
 func newACPSessionStore() *acpSessionStore {
 	return &acpSessionStore{
-		byKey:      make(map[session.Key]*acpSession),
-		byID:       make(map[acpsdk.SessionId]*acpSession),
-		stateLocks: make(map[session.Key]*sessionStateLock),
+		byKey:                    make(map[session.Key]*acpSession),
+		byID:                     make(map[acpsdk.SessionId]*acpSession),
+		stateLocks:               make(map[session.Key]*sessionStateLock),
+		activeConfigAcquisitions: make(map[*processConnection]int),
+		pendingConfigs:           make(map[pendingSessionConfigKey]pendingSessionConfig),
 	}
 }
 
@@ -336,11 +351,18 @@ func (a *ACPAgent) acquireSessionOnce(
 		}
 	}
 
+	a.sessions.beginSessionConfigAcquisition(process)
+	stagedSessionIDs := make(map[acpsdk.SessionId]struct{}, 2)
+	defer func() {
+		a.sessions.endSessionConfigAcquisition(process, stagedSessionIDs)
+	}()
+
 	sessionID := sessionIDHint
 	if sessionID == "" {
 		sessionID = a.persistedSessionID(invocation.Session)
 	}
 	if sessionID != "" {
+		stagedSessionIDs[sessionID] = struct{}{}
 		debugContext(
 			ctx,
 			"acpagent: restoring ACP session",
@@ -446,6 +468,7 @@ func (a *ACPAgent) acquireSessionOnce(
 		MetaSourceResponse,
 		response.Meta,
 	)
+	stagedSessionIDs[response.SessionId] = struct{}{}
 
 	state := a.sessionState(response.SessionId, process)
 	binding := a.newSessionBinding(
@@ -901,6 +924,117 @@ func (a *ACPAgent) sessionState(
 	}
 }
 
+func (s *acpSessionStore) beginSessionConfigAcquisition(process *processConnection) {
+	if s == nil || process == nil || processContextDone(process) {
+		return
+	}
+	s.mu.Lock()
+	if s.activeConfigAcquisitions == nil {
+		s.activeConfigAcquisitions = make(map[*processConnection]int)
+	}
+	s.activeConfigAcquisitions[process]++
+	s.mu.Unlock()
+}
+
+func (s *acpSessionStore) endSessionConfigAcquisition(
+	process *processConnection,
+	sessionIDs map[acpsdk.SessionId]struct{},
+) {
+	if s == nil || process == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sessionID := range sessionIDs {
+		delete(s.pendingConfigs, pendingSessionConfigKey{
+			process:   process,
+			sessionID: sessionID,
+		})
+	}
+	count := s.activeConfigAcquisitions[process]
+	if count <= 1 {
+		delete(s.activeConfigAcquisitions, process)
+		s.clearPendingConfigsForProcessLocked(process)
+		return
+	}
+	s.activeConfigAcquisitions[process] = count - 1
+}
+
+func (s *acpSessionStore) applyOrStageSessionConfig(
+	process *processConnection,
+	sessionID acpsdk.SessionId,
+	raw []acpsdk.SessionConfigOption,
+) bool {
+	if s == nil || process == nil || processContextDone(process) {
+		return false
+	}
+	config := newSessionConfiguration(raw)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if binding := s.byID[sessionID]; binding != nil && binding.process == process {
+		binding.applySessionConfig(config)
+		return true
+	}
+	if s.activeConfigAcquisitions[process] == 0 {
+		return false
+	}
+	key := pendingSessionConfigKey{
+		process:   process,
+		sessionID: sessionID,
+	}
+	if _, exists := s.pendingConfigs[key]; !exists &&
+		len(s.pendingConfigs) >= maxPendingSessionConfigs {
+		s.evictOldestPendingConfigLocked()
+	}
+	if s.pendingConfigs == nil {
+		s.pendingConfigs = make(map[pendingSessionConfigKey]pendingSessionConfig)
+	}
+	s.pendingConfigs[key] = pendingSessionConfig{
+		config:   config,
+		stagedAt: now,
+	}
+	return true
+}
+
+func (s *acpSessionStore) evictOldestPendingConfigLocked() {
+	var (
+		oldestKey  pendingSessionConfigKey
+		oldestTime time.Time
+		found      bool
+	)
+	for key, pending := range s.pendingConfigs {
+		if !found || pending.stagedAt.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = pending.stagedAt
+			found = true
+		}
+	}
+	if !found {
+		return
+	}
+	delete(s.pendingConfigs, oldestKey)
+	warnContext(
+		context.Background(),
+		"acpagent: evicted pending session config at capacity",
+		"session_id", string(oldestKey.sessionID),
+	)
+}
+
+func (s *acpSessionStore) clearPendingConfigsForProcessLocked(
+	process *processConnection,
+) {
+	for key := range s.pendingConfigs {
+		if key.process == process {
+			delete(s.pendingConfigs, key)
+		}
+	}
+}
+
+func processContextDone(process *processConnection) bool {
+	return process != nil && process.ctx != nil && process.ctx.Err() != nil
+}
+
 func (s *acpSessionStore) lookup(key session.Key) *acpSession {
 	s.mu.RLock()
 	binding := s.byKey[key]
@@ -968,6 +1102,12 @@ func (s *acpSessionStore) remove(key session.Key, binding *acpSession) {
 	if binding != nil && s.byID[binding.id] == binding {
 		delete(s.byID, binding.id)
 	}
+	if binding != nil {
+		delete(s.pendingConfigs, pendingSessionConfigKey{
+			process:   binding.process,
+			sessionID: binding.id,
+		})
+	}
 	s.mu.Unlock()
 }
 
@@ -976,6 +1116,14 @@ func (s *acpSessionStore) put(binding *acpSession) {
 		return
 	}
 	s.mu.Lock()
+	pendingKey := pendingSessionConfigKey{
+		process:   binding.process,
+		sessionID: binding.id,
+	}
+	if pending, ok := s.pendingConfigs[pendingKey]; ok {
+		binding.applySessionConfig(pending.config)
+		delete(s.pendingConfigs, pendingKey)
+	}
 	if existing := s.byKey[binding.key]; existing != nil && existing != binding {
 		existing.retire()
 		if s.byID[existing.id] == existing {
@@ -1002,6 +1150,8 @@ func (s *acpSessionStore) retireProcess(process *processConnection) {
 		return
 	}
 	s.mu.Lock()
+	delete(s.activeConfigAcquisitions, process)
+	s.clearPendingConfigsForProcessLocked(process)
 	for key, binding := range s.byKey {
 		if binding == nil || binding.process != process {
 			continue

@@ -319,6 +319,7 @@ Session。其他配置拒绝错误仍保留 binding。
 `config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
 删除、更新或重排配置。Setter response 会与请求快照及最新通知快照合并，较新的删除和
 排序保持权威。
+Session 创建或恢复期间收到的通知会暂存，并在 ACP Session binding 发布时应用。
 
 ## 诊断
 
