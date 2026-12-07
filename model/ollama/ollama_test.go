@@ -509,6 +509,36 @@ func Test_convertTools(t *testing.T) {
 	assert.Equal(t, "get_weather", result[1].Function.Name)
 }
 
+// Test_convertTools_OmitsEmptyPropertyType verifies that untyped properties
+// omit the type key on the wire while typed properties retain it.
+func Test_convertTools_OmitsEmptyPropertyType(t *testing.T) {
+	toolsMap := map[string]tool.Tool{
+		"any-prop": stubTool{
+			decl: &tool.Declaration{
+				Name: "search_with_filter",
+				InputSchema: &tool.Schema{
+					Type: "object",
+					Properties: map[string]*tool.Schema{
+						"value": {Description: "Any JSON value"},
+						"name":  {Type: "string"},
+					},
+				},
+			},
+		},
+	}
+
+	result := convertTools(toolsMap)
+	require.Len(t, result, 1)
+
+	encoded, err := json.Marshal(result[0].Function.Parameters.Properties)
+	require.NoError(t, err)
+	var properties map[string]map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &properties))
+	assert.Equal(t, "Any JSON value", properties["value"]["description"])
+	assert.NotContains(t, properties["value"], "type")
+	assert.Equal(t, "string", properties["name"]["type"])
+}
+
 // Test_buildToolDescription tests tool description building.
 func Test_buildToolDescription(t *testing.T) {
 	tests := []struct {
