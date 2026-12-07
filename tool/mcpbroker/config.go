@@ -92,6 +92,7 @@ func normalizeConnectionConfig(cfg mcpcfg.ConnectionConfig, adHoc bool) (mcpcfg.
 		Headers:     cloneStringMap(cfg.Headers),
 		Command:     command,
 		Args:        cloneStringSlice(cfg.Args),
+		Env:         cloneStringMap(cfg.Env),
 		Timeout:     cfg.Timeout,
 		Description: strings.TrimSpace(cfg.Description),
 		ClientInfo:  cfg.ClientInfo,
@@ -170,13 +171,14 @@ func normalizeTransport(raw string, hasCommand, hasURL, adHoc bool) (string, tra
 }
 
 // cloneConnectionConfig returns a defensive copy of cfg. Scalar fields are duplicated by Go
-// value semantics; the Headers map and Args slice are deep-cloned via cloneStringMap and
-// cloneStringSlice. Mutations to the returned config (including its Headers / Args) therefore
-// do not propagate back to the source. Callers that hand the clone to external callbacks (such
-// as ClientOptionsProvider) rely on this contract.
+// value semantics; the Headers and Env maps and Args slice are deep-cloned. Mutations to the
+// returned config (including its Headers / Env / Args) therefore do not propagate back to the
+// source. Callers that hand the clone to external callbacks (such as ClientOptionsProvider) rely
+// on this contract.
 func cloneConnectionConfig(cfg mcpcfg.ConnectionConfig) mcpcfg.ConnectionConfig {
 	cfg.Headers = cloneStringMap(cfg.Headers)
 	cfg.Args = cloneStringSlice(cfg.Args)
+	cfg.Env = cloneStringMap(cfg.Env)
 	return cfg
 }
 

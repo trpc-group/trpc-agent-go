@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/util"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 )
 
@@ -41,6 +42,10 @@ type BeforeToolCallback = func(
 ) (any, error)
 
 // AfterToolCallback is called after a tool is executed.
+// It is not a finally hook paired with BeforeTool: before-callback short circuits,
+// permission failures, and cancellation checks that reject the first tool attempt
+// can bypass it. Cancellation after an attempt starts preserves the usual
+// after-callback chain, including its error and override handling.
 // Returns (customResult, error).
 // - customResult: if not nil, this result will be used instead of the actual tool result.
 // - error: if not nil, this error will be returned.
@@ -73,6 +78,8 @@ type BeforeToolArgs struct {
 // BeforeToolResult contains the return value for before tool callback.
 type BeforeToolResult struct {
 	// Context if not nil, will be used by the framework for subsequent operations.
+	// Its cancellation and deadline control subsequent dispatch. Derive it from
+	// the callback input to preserve cancellation propagation.
 	Context context.Context
 	// CustomResult if not nil, will skip tool execution and return this result.
 	CustomResult any
@@ -124,9 +131,10 @@ type AfterToolResult struct {
 	// CustomResult if not nil, will replace the original result.
 	// Empty maps, slices, and strings are still replacements.
 	CustomResult any
-	// SkipResultFormatter requests default JSON serialization for CustomResult
+	// SkipResultFormatter requests default result conversion for CustomResult
 	// instead of applying the tool's configured result formatter. It is ignored
-	// when CustomResult is nil.
+	// when CustomResult is nil. model.ToolResultContent is preserved; other
+	// results use JSON serialization.
 	SkipResultFormatter bool
 	// SkipStateDelta requests skipping the tool's state-delta provider for
 	// CustomResult. It is ignored when CustomResult is nil.
@@ -136,13 +144,17 @@ type AfterToolResult struct {
 }
 
 // AfterToolCallbackStructured is called after a tool is executed.
+// It is not a finally hook paired with BeforeTool: before-callback short circuits,
+// permission failures, and cancellation checks that reject the first tool attempt
+// can bypass it. Cancellation after an attempt starts preserves the usual
+// after-callback chain, including its error and override handling.
 // Returns (result, error).
 // - result: contains optional custom result and context for subsequent operations.
 //   - CustomResult: if not nil, this result will be used instead of the actual tool result.
 //   - Context: if not nil, will be used by the framework for subsequent operations.
 //   - SkipResultFormatter: if true and CustomResult is non-nil, the framework
-//     serializes CustomResult with its default JSON representation instead of
-//     applying the tool's configured result formatter.
+//     uses default result conversion instead of the tool's configured result
+//     formatter, preserving model.ToolResultContent and using JSON for other values.
 //   - SkipStateDelta: if true and CustomResult is non-nil, the framework will
 //     not invoke the tool's state-delta provider for that result.
 //   - SkipSummarization: if true, the framework will skip the extra
@@ -360,52 +372,57 @@ func (c *Callbacks) handleCallbackError(err error, firstErr *error) (shouldStop 
 	return false
 }
 
-// processBeforeToolResult processes before tool callback result and updates context/arguments.
+// processBeforeToolResult merges a before tool callback result into acc and updates ctx/arguments.
 // Returns whether to stop execution immediately.
 func (c *Callbacks) processBeforeToolResult(
 	result *BeforeToolResult,
 	ctx *context.Context,
 	args *BeforeToolArgs,
-	lastResult **BeforeToolResult,
+	acc *BeforeToolResult,
+	hasResult *bool,
 ) (shouldStop bool) {
 	if result == nil {
 		return false
 	}
+	*hasResult = true
 	if result.Context != nil {
 		*ctx = result.Context
+		acc.Context = result.Context
 	}
 	if result.ModifiedArguments != nil {
-		args.Arguments = result.ModifiedArguments
+		if args != nil {
+			args.Arguments = result.ModifiedArguments
+		}
+		acc.ModifiedArguments = result.ModifiedArguments
 	}
 	if result.CustomResult != nil {
-		*lastResult = result
+		acc.CustomResult = result.CustomResult
+		acc.SkipStateDelta = result.SkipStateDelta
 		if !c.continueOnResponse {
 			return true
 		}
-	} else {
-		*lastResult = result
 	}
 	return false
 }
 
 // finalizeBeforeToolResult determines the final return value for before tool callbacks.
 func (c *Callbacks) finalizeBeforeToolResult(
-	lastResult *BeforeToolResult,
+	acc BeforeToolResult,
+	hasResult bool,
 	firstErr error,
 ) (*BeforeToolResult, error) {
-	if lastResult != nil && lastResult.CustomResult != nil {
-		if c.continueOnError && firstErr != nil {
-			return lastResult, firstErr
-		}
-		return lastResult, nil
-	}
 	if c.continueOnError && firstErr != nil {
-		return lastResult, firstErr
+		if !hasResult {
+			return nil, firstErr
+		}
+		out := acc
+		return &out, firstErr
 	}
-	if lastResult != nil && lastResult.Context == nil && lastResult.CustomResult == nil && lastResult.ModifiedArguments == nil {
+	if !hasResult || (acc.Context == nil && acc.CustomResult == nil && acc.ModifiedArguments == nil) {
 		return nil, nil
 	}
-	return lastResult, nil
+	out := acc
+	return &out, nil
 }
 
 func recoverToolCallbackPanic(
@@ -456,68 +473,72 @@ func (c *Callbacks) runBeforeToolCallback(
 
 // RunBeforeTool runs all before tool callbacks in order.
 // This method uses the new structured callback interface.
-// If a callback returns a non-nil Context in the result, it will be used for subsequent callbacks.
+// Unless execution stops on a callback error, non-nil Context,
+// ModifiedArguments, and CustomResult (paired with SkipStateDelta) values are
+// accumulated across callbacks so later empty, legacy, or partial results
+// preserve earlier values. Callback-owned result structs are never mutated and
+// their top-level fields are copied into the returned result; referenced
+// payloads and argument buffers are not deep-copied.
 func (c *Callbacks) RunBeforeTool(
 	ctx context.Context,
 	args *BeforeToolArgs,
 ) (*BeforeToolResult, error) {
-	var lastResult *BeforeToolResult
+	tracker := util.CallbackContextTrackerFromContext(ctx)
+	var acc BeforeToolResult
+	var hasResult bool
 	var firstErr error
 
 	for _, cb := range c.BeforeTool {
 		result, err := c.runBeforeToolCallback(ctx, cb, args)
 
 		if c.handleCallbackError(err, &firstErr) {
+			if result != nil && result.Context != nil {
+				tracker.Set(result.Context)
+			}
 			return result, err
 		}
 
-		if c.processBeforeToolResult(result, &ctx, args, &lastResult) {
+		stop := c.processBeforeToolResult(result, &ctx, args, &acc, &hasResult)
+		tracker.Set(acc.Context)
+		if stop {
+			out := acc
 			if c.continueOnError && firstErr != nil {
-				return result, firstErr
+				return &out, firstErr
 			}
-			return result, nil
+			return &out, nil
 		}
 	}
 
-	return c.finalizeBeforeToolResult(lastResult, firstErr)
+	return c.finalizeBeforeToolResult(acc, hasResult, firstErr)
 }
 
-// processAfterToolResult processes after tool callback result and updates context.
+// processAfterToolResult merges an after tool callback result into acc and updates ctx.
 // Returns whether to stop execution immediately.
 func (c *Callbacks) processAfterToolResult(
 	result *AfterToolResult,
 	ctx *context.Context,
-	lastResult **AfterToolResult,
+	acc *AfterToolResult,
+	hasResult *bool,
 ) (shouldStop bool) {
 	if result == nil {
 		return false
 	}
+	*hasResult = true
 	if result.Context != nil {
 		*ctx = result.Context
+		acc.Context = result.Context
 	}
-	if *lastResult != nil {
-		merged := *result
-		if merged.Context == nil {
-			merged.Context = (*lastResult).Context
-		}
-		if merged.CustomResult == nil {
-			// Result-handling preferences belong to the retained custom result.
-			merged.CustomResult = (*lastResult).CustomResult
-			merged.SkipResultFormatter =
-				(*lastResult).SkipResultFormatter
-			merged.SkipStateDelta = (*lastResult).SkipStateDelta
-		}
-		merged.SkipSummarization = merged.SkipSummarization ||
-			(*lastResult).SkipSummarization
-		result = &merged
+	if result.SkipSummarization {
+		acc.SkipSummarization = true
 	}
 	if result.CustomResult != nil {
-		*lastResult = result
+		// Result-handling preferences belong to the retained custom result.
+		acc.CustomResult = result.CustomResult
+		acc.SkipResultFormatter = result.SkipResultFormatter
+		acc.SkipStateDelta = result.SkipStateDelta
 		if !c.continueOnResponse {
 			return true
 		}
-	} else {
-		*lastResult = result
 	}
 	return false
 }
@@ -529,20 +550,19 @@ func (c *Callbacks) processAfterToolResult(
 // but none produced a CustomResult, CustomResult stays nil so plugin
 // dispatchers treat that as pass-through rather than an override.
 func (c *Callbacks) finalizeAfterToolResult(
-	lastResult *AfterToolResult,
+	acc AfterToolResult,
+	hasResult bool,
 	firstErr error,
 	args *AfterToolArgs,
 ) (*AfterToolResult, error) {
-	if lastResult != nil && lastResult.CustomResult != nil {
-		if c.continueOnError && firstErr != nil {
-			return lastResult, firstErr
-		}
-		return lastResult, nil
-	}
 	if c.continueOnError && firstErr != nil {
-		return lastResult, firstErr
+		if !hasResult {
+			return nil, firstErr
+		}
+		out := acc
+		return &out, firstErr
 	}
-	if lastResult == nil {
+	if !hasResult {
 		if len(c.AfterTool) == 0 && args != nil && args.Result != nil {
 			return &AfterToolResult{
 				CustomResult: args.Result,
@@ -550,7 +570,8 @@ func (c *Callbacks) finalizeAfterToolResult(
 		}
 		return &AfterToolResult{}, nil
 	}
-	return lastResult, nil
+	out := acc
+	return &out, nil
 }
 
 func (c *Callbacks) runAfterToolCallback(
@@ -598,7 +619,12 @@ func normalizeAfterToolArgsResult(args *AfterToolArgs) func() {
 
 // RunAfterTool runs all after tool callbacks in order.
 // This method uses the new structured callback interface.
-// If a callback returns a non-nil Context in the result, it will be used for subsequent callbacks.
+// Unless execution stops on a callback error, non-nil Context,
+// SkipSummarization (logical OR), and CustomResult (paired with
+// SkipResultFormatter and SkipStateDelta) values are accumulated across
+// callbacks, including on early response stops. Callback-owned result structs
+// are never mutated and their top-level fields are copied into the returned
+// result; referenced payloads are not deep-copied.
 // If no AfterTool callbacks are registered, CustomResult is args.Result.
 // If callbacks ran but none returned a CustomResult, CustomResult is nil and
 // callers should keep using the original tool result.
@@ -606,7 +632,8 @@ func (c *Callbacks) RunAfterTool(
 	ctx context.Context,
 	args *AfterToolArgs,
 ) (*AfterToolResult, error) {
-	var lastResult *AfterToolResult
+	var acc AfterToolResult
+	var hasResult bool
 	var firstErr error
 
 	for _, cb := range c.AfterTool {
@@ -616,13 +643,14 @@ func (c *Callbacks) RunAfterTool(
 			return result, err
 		}
 
-		if c.processAfterToolResult(result, &ctx, &lastResult) {
+		if c.processAfterToolResult(result, &ctx, &acc, &hasResult) {
+			out := acc
 			if c.continueOnError && firstErr != nil {
-				return result, firstErr
+				return &out, firstErr
 			}
-			return result, nil
+			return &out, nil
 		}
 	}
 
-	return c.finalizeAfterToolResult(lastResult, firstErr, args)
+	return c.finalizeAfterToolResult(acc, hasResult, firstErr, args)
 }

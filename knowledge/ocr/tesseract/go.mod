@@ -6,5 +6,5 @@ replace trpc.group/trpc-go/trpc-agent-go => ../../../
 
 require (
 	github.com/otiai10/gosseract/v2 v2.4.1
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
 )
