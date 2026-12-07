@@ -106,7 +106,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("run agent: %v", err)
 	}
-	drainEvents(events)
+	if err := drainEvents(events); err != nil {
+		log.Fatalf("drain events: %v", err)
+	}
 
 	fmt.Println(strings.Repeat("-", 60))
 	fmt.Println("Skill store after invocation:")
@@ -236,21 +238,27 @@ func (s *directorySink) Save(
 	return nil
 }
 
-func drainEvents(events <-chan *event.Event) {
+// drainEvents consumes the event stream until the runner closes it.
+// Returning on the first done event would race with post-run callbacks:
+// AfterAgent still mirrors the workspace files into the sink, and the
+// process would exit before the second file lands.
+func drainEvents(events <-chan *event.Event) error {
+	var firstErr error
 	for ev := range events {
 		if ev.Error != nil {
 			log.Printf("agent error: %s", ev.Error.Message)
-		}
-		if len(ev.Response.Choices) > 0 {
-			c := ev.Response.Choices[0]
-			if c.Message.Content != "" {
-				fmt.Printf("[assistant] %s\n", c.Message.Content)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("agent error: %s", ev.Error.Message)
 			}
 		}
-		if ev.Done {
-			return
+		if ev.Response == nil || len(ev.Response.Choices) == 0 {
+			continue
+		}
+		if c := ev.Response.Choices[0]; c.Message.Content != "" {
+			fmt.Printf("[assistant] %s\n", c.Message.Content)
 		}
 	}
+	return firstErr
 }
 
 func listStore(root string) {

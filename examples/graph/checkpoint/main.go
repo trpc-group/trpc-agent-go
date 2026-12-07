@@ -764,8 +764,12 @@ func (w *checkpointWorkflow) branchCheckpoint(ctx context.Context, lineageID, ch
 		return fmt.Errorf("executor not available")
 	}
 
-	// Create config for the source checkpoint.
-	config := graph.NewCheckpointConfig(lineageID).WithCheckpointID(checkpointID)
+	// Create config for the source checkpoint in the workflow namespace.
+	// Without the namespace the fork looks in the default namespace and
+	// reports the checkpoint as missing.
+	config := graph.NewCheckpointConfig(lineageID).
+		WithCheckpointID(checkpointID).
+		WithNamespace(w.currentNamespace)
 
 	// Fork the checkpoint (keeps same lineage_id).
 	branchedConfig, err := executor.Fork(ctx, config.ToMap())
@@ -906,9 +910,9 @@ func (w *checkpointWorkflow) listCheckpoints(ctx context.Context, lineageID stri
 	fmt.Printf("\n📜 Checkpoints for lineage: %s\n", lineageID)
 	fmt.Println(strings.Repeat("-", 80))
 
-	// Create config for the lineage.
-	config := graph.NewCheckpointConfig(lineageID)
-	config.Namespace = "checkpoint-demo"
+	// Query the namespace the workflows actually run in. The default config
+	// namespace is empty, so omitting it hides every saved checkpoint.
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 
 	// List checkpoints with a filter.
 	manager := w.graphAgent.Executor().CheckpointManager()
@@ -928,38 +932,43 @@ func (w *checkpointWorkflow) listCheckpoints(ctx context.Context, lineageID stri
 
 	// Display checkpoints.
 	for i, tuple := range checkpoints {
-		checkpointID := tuple.Checkpoint.ID
-		if checkpointID == "" {
-			checkpointID = "<none>"
-		}
-		namespace := graph.GetNamespace(tuple.Config)
-		if namespace == "" {
-			namespace = "<empty>"
-		}
-		fmt.Printf("%d. ID: %s\n", i+1, checkpointID)
-		fmt.Printf("   Namespace: %s\n", namespace)
-		fmt.Printf("   Created: %s | Source: %s | Step: %d\n",
-			tuple.Checkpoint.Timestamp.Format("15:04:05"),
-			tuple.Metadata.Source,
-			tuple.Metadata.Step)
-
-		// Show state summary.
-		if state := w.extractRootState(tuple.Checkpoint); state != nil {
-			if counter, ok := state[stateKeyCounter]; ok {
-				fmt.Printf("   State: counter=%v", counter)
-			}
-			if stepCount, ok := state[stateKeyStepCount]; ok {
-				fmt.Printf(", steps=%v", stepCount)
-			}
-			if lastAction, ok := state[stateKeyLastAction]; ok {
-				fmt.Printf(", last_action=%v", lastAction)
-			}
-			fmt.Println()
-		}
+		w.printCheckpoint(i+1, tuple)
 	}
 
 	fmt.Println(strings.Repeat("-", 80))
 	return nil
+}
+
+// printCheckpoint prints one checkpoint entry in the list layout.
+func (w *checkpointWorkflow) printCheckpoint(index int, tuple *graph.CheckpointTuple) {
+	checkpointID := tuple.Checkpoint.ID
+	if checkpointID == "" {
+		checkpointID = "<none>"
+	}
+	namespace := graph.GetNamespace(tuple.Config)
+	if namespace == "" {
+		namespace = "<empty>"
+	}
+	fmt.Printf("%d. ID: %s\n", index, checkpointID)
+	fmt.Printf("   Namespace: %s\n", namespace)
+	fmt.Printf("   Created: %s | Source: %s | Step: %d\n",
+		tuple.Checkpoint.Timestamp.Format("15:04:05"),
+		tuple.Metadata.Source,
+		tuple.Metadata.Step)
+
+	// Show state summary.
+	if state := w.extractRootState(tuple.Checkpoint); state != nil {
+		if counter, ok := state[stateKeyCounter]; ok {
+			fmt.Printf("   State: counter=%v", counter)
+		}
+		if stepCount, ok := state[stateKeyStepCount]; ok {
+			fmt.Printf(", steps=%v", stepCount)
+		}
+		if lastAction, ok := state[stateKeyLastAction]; ok {
+			fmt.Printf(", last_action=%v", lastAction)
+		}
+		fmt.Println()
+	}
 }
 
 // showLatestCheckpoint displays the latest checkpoint for a lineage.
@@ -976,7 +985,7 @@ func (w *checkpointWorkflow) showLatestCheckpoint(ctx context.Context, lineageID
 	if manager == nil {
 		return fmt.Errorf("checkpoint manager not configured")
 	}
-	config := graph.NewCheckpointConfig(lineageID)
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 	tuple, err := manager.GetTuple(ctx, config.ToMap())
 	if err != nil {
 		return fmt.Errorf("failed to get latest checkpoint: %w", err)
@@ -1032,7 +1041,7 @@ func (w *checkpointWorkflow) showHistory(ctx context.Context, lineageID string) 
 	fmt.Println(strings.Repeat("=", 80))
 
 	// List all checkpoints.
-	config := graph.NewCheckpointConfig(lineageID)
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 	checkpoints, err := w.manager.ListCheckpoints(ctx, config.ToMap(), nil)
 	if err != nil {
 		return fmt.Errorf("failed to list checkpoints: %w", err)
@@ -1165,43 +1174,61 @@ func (w *checkpointWorkflow) runDemo(ctx context.Context) error {
 	// Step 6: Create a branch within same lineage.
 	fmt.Println("\n6️⃣ Creating a branch from checkpoint...")
 
-	// Get the latest checkpoint ID for branching.
 	manager := w.graphAgent.Executor().CheckpointManager()
 	if manager == nil {
 		return fmt.Errorf("checkpoint manager not configured")
 	}
-	config := graph.NewCheckpointConfig(demoLineage)
-	tuple, err := manager.GetTuple(ctx, config.ToMap())
+
+	// Query the lineage in the namespace the workflow wrote under. The default
+	// config namespace is empty, so omitting it finds no checkpoint at all.
+	config := graph.NewCheckpointConfig(demoLineage).WithNamespace(w.currentNamespace)
+	checkpoints, err := manager.ListCheckpoints(
+		ctx, config.ToMap(), graph.NewCheckpointFilter().WithLimit(50),
+	)
 	if err != nil {
-		return fmt.Errorf("failed to get checkpoint for branch: %w", err)
+		return fmt.Errorf("failed to list checkpoints for branch: %w", err)
 	}
 
-	if tuple != nil && tuple.Checkpoint != nil {
-		// Use the checkpoint's actual ID.
-		checkpointID := tuple.Checkpoint.ID
-		if checkpointID == "" {
-			checkpointID = "auto"
+	// Branch from the step 1 checkpoint. The terminal checkpoint has no pending
+	// node, so resuming a fork of it would execute nothing and the demo would
+	// silently skip the branch-and-resume it exists to show.
+	branchIndex, source := -1, (*graph.CheckpointTuple)(nil)
+	for i, tuple := range checkpoints {
+		if tuple.Metadata != nil && tuple.Metadata.Step == 1 {
+			branchIndex, source = i, tuple
+			break
 		}
-
-		fmt.Printf("   Using checkpoint: %s\n", checkpointID)
-		if err := w.branchCheckpoint(ctx, demoLineage, checkpointID); err != nil {
-			return err
-		}
-
-		// Resume from the branched checkpoint.
-		fmt.Println("\n7️⃣ Resuming from branched checkpoint...")
-		// Get the latest checkpoint (which should be the branch).
-		branchTuple, err := manager.GetTuple(ctx, config.ToMap())
-		if err != nil {
-			return fmt.Errorf("failed to get branched checkpoint: %w", err)
-		}
-		if branchTuple != nil && branchTuple.Checkpoint != nil {
-			if err := w.resumeWorkflow(ctx, demoLineage, branchTuple.Checkpoint.ID, ""); err != nil {
-				return err
-			}
-		}
-	} else {
+	}
+	if source == nil {
 		fmt.Println("   No checkpoint found for branching")
+		fmt.Println("\n✅ Demo completed successfully!")
+		fmt.Println(strings.Repeat("=", 50))
+		return nil
+	}
+
+	w.printCheckpoint(branchIndex+1, source)
+	checkpointID := source.Checkpoint.ID
+	if checkpointID == "" {
+		return fmt.Errorf("step 1 checkpoint has no ID")
+	}
+
+	fmt.Printf("   Using checkpoint: %s\n", checkpointID)
+	if err := w.branchCheckpoint(ctx, demoLineage, checkpointID); err != nil {
+		return err
+	}
+
+	// Step 7: Resume from the branched checkpoint.
+	fmt.Println("\n7️⃣ Resuming from branched checkpoint...")
+	// The fork was just written, so it is the newest checkpoint of the lineage.
+	branchTuple, err := manager.GetTuple(ctx, config.ToMap())
+	if err != nil {
+		return fmt.Errorf("failed to get branched checkpoint: %w", err)
+	}
+	if branchTuple == nil || branchTuple.Checkpoint == nil {
+		return fmt.Errorf("branched checkpoint not found for lineage %s", demoLineage)
+	}
+	if err := w.resumeWorkflow(ctx, demoLineage, branchTuple.Checkpoint.ID, ""); err != nil {
+		return err
 	}
 
 	fmt.Println("\n✅ Demo completed successfully!")
