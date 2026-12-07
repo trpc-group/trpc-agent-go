@@ -481,6 +481,78 @@ func TestSessionUpdateTranslatorBuildsSingleFinalResponse(t *testing.T) {
 	require.Equal(t, 8, final.Response.Usage.TotalTokens)
 }
 
+func TestSessionUpdateTranslatorExposesOtherKnownUpdates(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		kind   string
+		update acpsdk.SessionUpdate
+	}{
+		{
+			kind:   "user_message_chunk",
+			update: acpsdk.UpdateUserMessageText("hello"),
+		},
+		{
+			kind: "plan_update",
+			update: acpsdk.SessionUpdate{PlanUpdate: &acpsdk.SessionPlanUpdate{
+				Plan: acpsdk.PlanUpdateContent{
+					Markdown: &acpsdk.PlanUpdateContentMarkdown{
+						Type:    "markdown",
+						PlanId:  "plan-1",
+						Content: "# Plan",
+					},
+				},
+			}},
+		},
+		{
+			kind:   "plan_removed",
+			update: acpsdk.SessionUpdate{PlanRemoved: &acpsdk.SessionUpdatePlanRemoved{}},
+		},
+		{
+			kind: "available_commands_update",
+			update: acpsdk.SessionUpdate{
+				AvailableCommandsUpdate: &acpsdk.SessionAvailableCommandsUpdate{},
+			},
+		},
+		{
+			kind: "current_mode_update",
+			update: acpsdk.SessionUpdate{
+				CurrentModeUpdate: &acpsdk.SessionCurrentModeUpdate{},
+			},
+		},
+		{
+			kind: "session_info_update",
+			update: acpsdk.SessionUpdate{
+				SessionInfoUpdate: &acpsdk.SessionSessionInfoUpdate{},
+			},
+		},
+		{
+			kind: "usage_update",
+			update: acpsdk.SessionUpdate{
+				UsageUpdate: &acpsdk.SessionUsageUpdate{},
+			},
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.kind, func(t *testing.T) {
+			t.Parallel()
+			translator := newSessionUpdateTranslator("invocation-1", "agent")
+			events, err := translator.translate(acpsdk.SessionNotification{
+				Update: test.update,
+			})
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			raw, ok := events[0].Extensions[acpSessionUpdateExtension]
+			require.True(t, ok)
+			var payload sessionUpdateExtensionPayload
+			require.NoError(t, json.Unmarshal(raw, &payload))
+			require.Equal(t, test.kind, payload.Kind)
+			require.NotEmpty(t, payload.Update)
+		})
+	}
+}
+
 func TestSessionUpdateTranslatorMapsStopReason(t *testing.T) {
 	t.Parallel()
 

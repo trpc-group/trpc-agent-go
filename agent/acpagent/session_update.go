@@ -28,7 +28,13 @@ const (
 	acpToolUpdateExtension    = "trpc_agent.acp.tool_call"
 	acpPlanExtension          = "trpc_agent.acp.plan"
 	acpSessionConfigExtension = "trpc_agent.acp.session_config"
+	acpSessionUpdateExtension = "trpc_agent.acp.session_update"
 )
+
+type sessionUpdateExtensionPayload struct {
+	Kind   string          `json:"kind"`
+	Update json.RawMessage `json:"update"`
+}
 
 type observedToolCall struct {
 	name              string
@@ -97,7 +103,11 @@ func (t *sessionUpdateTranslator) translate(
 	case update.ConfigOptionUpdate != nil:
 		return t.configOptionUpdateEvent(update.ConfigOptionUpdate)
 	default:
-		return nil, nil
+		kind := sessionUpdateKind(update)
+		if kind == "unknown" {
+			return nil, nil
+		}
+		return t.genericSessionUpdateEvent(kind, update)
 	}
 }
 
@@ -406,6 +416,33 @@ func (t *sessionUpdateTranslator) configOptionUpdateEvent(
 	evt := event.NewResponseEvent(t.invocationID, t.author, response)
 	evt.Extensions = map[string]json.RawMessage{
 		acpSessionConfigExtension: raw,
+	}
+	return []*event.Event{evt}, nil
+}
+
+func (t *sessionUpdateTranslator) genericSessionUpdateEvent(
+	kind string,
+	update acpsdk.SessionUpdate,
+) ([]*event.Event, error) {
+	rawUpdate, err := json.Marshal(update)
+	if err != nil {
+		return nil, fmt.Errorf("acpagent: marshal %s update: %w", kind, err)
+	}
+	rawPayload, err := json.Marshal(sessionUpdateExtensionPayload{
+		Kind:   kind,
+		Update: rawUpdate,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("acpagent: marshal %s extension: %w", kind, err)
+	}
+	response := &model.Response{
+		Object:    model.ObjectTypeChatCompletionChunk,
+		Done:      false,
+		IsPartial: true,
+	}
+	evt := event.NewResponseEvent(t.invocationID, t.author, response)
+	evt.Extensions = map[string]json.RawMessage{
+		acpSessionUpdateExtension: rawPayload,
 	}
 	return []*event.Event{evt}, nil
 }

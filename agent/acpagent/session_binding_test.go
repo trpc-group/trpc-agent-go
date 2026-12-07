@@ -835,7 +835,7 @@ func TestCloseACPSessionTimeoutRetiresBlockedProcess(t *testing.T) {
 	}
 }
 
-func TestComputeLaunchFingerprintExcludesEnvValues(t *testing.T) {
+func TestComputeLaunchFingerprintIncludesEffectiveEnvValues(t *testing.T) {
 	t.Parallel()
 
 	base := processConfig{
@@ -849,17 +849,29 @@ func TestComputeLaunchFingerprintExcludesEnvValues(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, first, "secret")
 
-	sameNames := base
-	sameNames.Env = []string{"MODE=changed", "TOKEN=also-secret"}
-	second, err := computeLaunchFingerprint(sameNames)
+	changedValues := base
+	changedValues.Env = []string{"MODE=changed", "TOKEN=also-secret"}
+	second, err := computeLaunchFingerprint(changedValues)
 	require.NoError(t, err)
-	require.Equal(t, first, second)
+	require.NotEqual(t, first, second)
 
-	duplicateNames := base
-	duplicateNames.Env = []string{"TOKEN=old", "TOKEN=new", "MODE=test"}
-	fifth, err := computeLaunchFingerprint(duplicateNames)
+	reordered := base
+	reordered.Env = []string{"MODE=test", "TOKEN=secret"}
+	reorderedFingerprint, err := computeLaunchFingerprint(reordered)
 	require.NoError(t, err)
-	require.Equal(t, first, fifth)
+	require.Equal(t, first, reorderedFingerprint)
+
+	duplicateChanged := base
+	duplicateChanged.Env = []string{"TOKEN=old", "TOKEN=new", "MODE=test"}
+	fifth, err := computeLaunchFingerprint(duplicateChanged)
+	require.NoError(t, err)
+	require.NotEqual(t, first, fifth)
+
+	duplicateEffectiveSame := base
+	duplicateEffectiveSame.Env = []string{"TOKEN=old", "TOKEN=secret", "MODE=test"}
+	sixth, err := computeLaunchFingerprint(duplicateEffectiveSame)
+	require.NoError(t, err)
+	require.Equal(t, first, sixth)
 
 	differentEnvName := base
 	differentEnvName.Env = []string{"TOKEN=secret", "REGION=test"}

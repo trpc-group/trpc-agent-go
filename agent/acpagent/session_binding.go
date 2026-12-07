@@ -1390,29 +1390,36 @@ func isUnknownSessionRecoveryError(err error) bool {
 }
 
 func computeLaunchFingerprint(config processConfig) (string, error) {
-	envKeys := make([]string, 0, len(config.Env))
-	seen := make(map[string]struct{}, len(config.Env))
+	envValues := make(map[string]string, len(config.Env))
 	caseInsensitive := environmentNamesCaseInsensitive()
 	for _, entry := range config.Env {
-		key, _, _ := strings.Cut(entry, "=")
+		key, value, _ := strings.Cut(entry, "=")
 		key = normalizeEnvironmentKey(key, caseInsensitive)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
+		envValues[key] = value
+	}
+	envKeys := make([]string, 0, len(envValues))
+	for key := range envValues {
 		envKeys = append(envKeys, key)
 	}
 	sort.Strings(envKeys)
+	type envEntry struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	env := make([]envEntry, 0, len(envKeys))
+	for _, key := range envKeys {
+		env = append(env, envEntry{Key: key, Value: envValues[key]})
+	}
 	payload, err := json.Marshal(struct {
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
-		WorkDir string   `json:"work_dir"`
-		EnvKeys []string `json:"env_keys"`
+		Command string     `json:"command"`
+		Args    []string   `json:"args"`
+		WorkDir string     `json:"work_dir"`
+		Env     []envEntry `json:"env"`
 	}{
 		Command: config.Command,
 		Args:    config.Args,
 		WorkDir: config.WorkDir,
-		EnvKeys: envKeys,
+		Env:     env,
 	})
 	if err != nil {
 		return "", err
