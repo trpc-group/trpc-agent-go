@@ -26,7 +26,7 @@ func TestInvocation_NoticeChannelsConcurrentCleanupAndCopy(t *testing.T) {
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
-		wg.Add(6)
+		wg.Add(7)
 		go func() {
 			defer wg.Done()
 			<-start
@@ -57,9 +57,17 @@ func TestInvocation_NoticeChannelsConcurrentCleanupAndCopy(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
+			uninit := &Invocation{}
+			uninit.SyncView(inv)
+			require.Same(t, store, uninit.notice.Load())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
 			other := NewInvocation()
+			otherStore := other.notice.Load()
 			other.SyncView(inv)
-			require.Same(t, store, other.notice.Load())
+			require.Same(t, otherStore, other.notice.Load())
 		}()
 		close(start)
 		wg.Wait()
@@ -70,9 +78,12 @@ func TestInvocation_NoticeStoreConcurrentSyncViewReceiver(t *testing.T) {
 	ctx := context.Background()
 	for i := 0; i < 64; i++ {
 		inv := NewInvocation()
+		origStore := inv.notice.Load()
 		sameStoreView := inv.View()
 		otherStoreView := NewInvocation()
-		_ = inv.AddNoticeChannel(ctx, "k1")
+		uninitView := &Invocation{}
+		k1Ch := inv.AddNoticeChannel(ctx, "k1")
+		require.NotNil(t, k1Ch)
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -95,14 +106,77 @@ func TestInvocation_NoticeStoreConcurrentSyncViewReceiver(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if i%2 == 0 {
+			switch i % 3 {
+			case 0:
 				inv.SyncView(sameStoreView)
-			} else {
+			case 1:
 				inv.SyncView(otherStoreView)
+			default:
+				inv.SyncView(uninitView)
 			}
 		}()
 		close(start)
 		wg.Wait()
+
+		require.Same(t, origStore, inv.notice.Load())
+		_, open := <-k1Ch
+		require.False(t, open)
+	}
+}
+
+func TestInvocation_NoticeStoreSyncViewPreservesDeliveryAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	for i := 0; i < 64; i++ {
+		inv := NewInvocation()
+		origStore := inv.notice.Load()
+		otherView := NewInvocation()
+		uninitView := &Invocation{}
+
+		k1Ch := inv.AddNoticeChannel(ctx, "k1")
+		k2Ch := inv.AddNoticeChannel(ctx, "k2")
+		require.NotNil(t, k1Ch)
+		require.NotNil(t, k2Ch)
+
+		var k3Ch chan any
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			if i%2 == 0 {
+				inv.SyncView(otherView)
+			} else {
+				inv.SyncView(uninitView)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			k3Ch = inv.AddNoticeChannel(ctx, "k3")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			require.NoError(t, inv.NotifyCompletion(ctx, "k2"))
+		}()
+		close(start)
+		wg.Wait()
+
+		// Notifications must reach both pre-existing and concurrently-added waiters.
+		require.Same(t, origStore, inv.notice.Load())
+		require.NotNil(t, k3Ch)
+		_, open := <-k2Ch
+		require.False(t, open)
+		require.NoError(t, inv.NotifyCompletion(ctx, "k3"))
+		_, open = <-k3Ch
+		require.False(t, open)
+
+		// CleanupNotice must still close all remaining channels on the original store.
+		inv.CleanupNotice(ctx)
+		_, open = <-k1Ch
+		require.False(t, open)
+		require.Empty(t, origStore.channels)
 	}
 }
 
@@ -149,7 +223,15 @@ func TestInvocation_NoticeStoreNilAndUninitialized(t *testing.T) {
 	require.Nil(t, uninit.Clone().notice.Load())
 	require.Nil(t, uninit.View().notice.Load())
 
+	// SyncView from an uninitialized view must not clear an initialized receiver's store.
 	dst := NewInvocation()
+	origStore := dst.notice.Load()
 	dst.SyncView(uninit)
-	require.Nil(t, dst.notice.Load())
+	require.Same(t, origStore, dst.notice.Load())
+
+	// SyncView into an uninitialized receiver adopts the view's store once.
+	uninitDst := &Invocation{}
+	src := NewInvocation()
+	uninitDst.SyncView(src)
+	require.Same(t, src.notice.Load(), uninitDst.notice.Load())
 }

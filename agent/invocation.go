@@ -1686,7 +1686,9 @@ func (inv *Invocation) SyncView(view *Invocation) {
 	inv.MemoryService = view.MemoryService
 	inv.MemoryReader = view.MemoryReader
 	inv.ArtifactService = view.ArtifactService
-	inv.notice.Store(view.notice.Load())
+	if viewNotice := view.notice.Load(); viewNotice != nil {
+		inv.notice.CompareAndSwap(nil, viewNotice)
+	}
 	inv.eventFilterKey = view.eventFilterKey
 	inv.parent = view.parent
 	traceCapture, traceNodeID := view.executionTraceFields()
