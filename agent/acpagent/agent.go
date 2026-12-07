@@ -126,16 +126,24 @@ func (a *ACPAgent) Run(
 		warnContext(ctx, "acpagent: invalid invocation", "error", err)
 		return nil, err
 	}
+	a.setupInvocation(invocation)
+	ctx, telemetry := newACPInvokeTelemetry(
+		ctx,
+		invocation,
+		a.config.Description,
+	)
 	fields := invocationLogFields(invocation)
 	fields = append(fields, "content_parts", len(invocation.Message.ContentParts))
 	debugContext(ctx, "acpagent: starting invocation", fields...)
 	if err := validatePromptMessage(invocation.Message); err != nil {
 		fields = append(fields, "error", err)
 		warnContext(ctx, "acpagent: failed to build prompt", fields...)
+		telemetry.finish(err)
 		return nil, err
 	}
 	session, err := a.acquireSession(ctx, invocation)
 	if err != nil {
+		telemetry.finish(err)
 		return nil, err
 	}
 	content, err := promptContentFromMessage(
@@ -147,6 +155,7 @@ func (a *ACPAgent) Run(
 	if err != nil {
 		fields = append(fields, "error", err)
 		warnContext(ctx, "acpagent: failed to build prompt", fields...)
+		telemetry.finish(err)
 		return nil, err
 	}
 	runCtx := agent.CloneContext(ctx)
@@ -155,11 +164,23 @@ func (a *ACPAgent) Run(
 		bufferSize = override
 	}
 	out := make(chan *event.Event, bufferSize)
-	delivery := newPromptDelivery(a, runCtx, invocation, session, out)
+	delivery := newPromptDelivery(
+		a,
+		runCtx,
+		invocation,
+		session,
+		out,
+		telemetry,
+	)
 	go func() {
 		a.runPrompt(runCtx, invocation, session, content, delivery)
 	}()
 	return out, nil
+}
+
+func (a *ACPAgent) setupInvocation(invocation *agent.Invocation) {
+	invocation.Agent = a
+	invocation.AgentName = a.config.Name
 }
 
 // Tools implements agent.Agent.

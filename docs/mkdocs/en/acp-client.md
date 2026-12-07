@@ -429,6 +429,23 @@ remain fully inspectable.
 The framework does not close or flush the writer, and the writer may be called
 from an internal goroutine while the process is running.
 
+## Observability
+
+Each `Run` participates in framework agent telemetry. When tracing is enabled,
+the adapter creates an `invoke_agent <name>` span and records the input prompt,
+final response, finish reason, token usage, time to first token, and terminal
+error. Prompt events are observed before delivery, so a slow event consumer or
+dropped partial event does not change the recorded ACP execution result.
+
+The adapter also records invoke-agent request count, operation duration, time to
+first token, and input/output token usage through the configured OpenTelemetry
+meter provider. Token metrics are emitted only for usage reported by the ACP
+agent. `agent.WithDisableTracing(true)` disables spans for this run but does not
+disable metrics.
+
+Synchronous prompt validation and session acquisition failures are recorded as
+failed invocations in both traces and metrics.
+
 ## Constructor options
 
 | Option | Description |
