@@ -152,15 +152,26 @@ func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
 	require.Len(t, respY.Response.Choices, 1)
 	assert.Equal(t, "call_y", respY.Response.Choices[0].Message.ToolID)
 
-	// Re-running rearrangement on the same snapshot must stay idempotent
-	// without duplicating choices from prior passes.
+	// Re-running latest rearrangement on the same snapshot must stay idempotent
+	// without mutating respX or duplicating choices from prior passes.
 	snapshot := []event.Event{call, respX, respY}
-	first := p.rearrangeAsyncFuncRespHist(snapshot)
-	second := p.rearrangeAsyncFuncRespHist(snapshot)
-	require.Len(t, first, 2)
-	require.Len(t, second, 2)
-	assert.Equal(t, []string{"call_x", "call_y"}, first[1].GetToolResultIDs())
-	assert.Equal(t, []string{"call_x", "call_y"}, second[1].GetToolResultIDs())
+	firstLatest := p.rearrangeLatestFuncResp(snapshot)
+	secondLatest := p.rearrangeLatestFuncResp(snapshot)
+	require.Len(t, firstLatest, 2)
+	require.Len(t, secondLatest, 2)
+	assert.NotSame(t, respX.Response, firstLatest[1].Response)
+	assert.Equal(t, []string{"call_x", "call_y"}, firstLatest[1].GetToolResultIDs())
+	assert.Equal(t, []string{"call_x", "call_y"}, secondLatest[1].GetToolResultIDs())
+	require.Len(t, respX.Response.Choices, 1)
+
+	// Running async rearrangement after latest rearrangement (and directly on
+	// the original snapshot) must also keep original events untouched.
+	firstAsync := p.rearrangeAsyncFuncRespHist(firstLatest)
+	secondAsync := p.rearrangeAsyncFuncRespHist(snapshot)
+	require.Len(t, firstAsync, 2)
+	require.Len(t, secondAsync, 2)
+	assert.Equal(t, []string{"call_x", "call_y"}, firstAsync[1].GetToolResultIDs())
+	assert.Equal(t, []string{"call_x", "call_y"}, secondAsync[1].GetToolResultIDs())
 	require.Len(t, respX.Response.Choices, 1)
 }
 
@@ -171,6 +182,8 @@ func Test_mergeFunctionResponseEvents_HandlesNilResponse(t *testing.T) {
 	respEvt := event.Event{
 		Author: "assistant",
 		Response: &model.Response{
+			Object: model.ObjectTypeToolResponse,
+			Model:  "test-model",
 			Choices: []model.Choice{
 				{
 					Message: model.Message{
@@ -185,8 +198,14 @@ func Test_mergeFunctionResponseEvents_HandlesNilResponse(t *testing.T) {
 
 	merged := p.mergeFunctionResponseEvents([]event.Event{nilEvt, respEvt})
 	require.NotNil(t, merged.Response)
+	assert.NotSame(t, respEvt.Response, merged.Response)
+	assert.Equal(t, model.ObjectTypeToolResponse, merged.Response.Object)
+	assert.Equal(t, "test-model", merged.Response.Model)
 	assert.Equal(t, []string{"tool_a"}, merged.GetToolResultIDs())
 	assert.Nil(t, nilEvt.Response)
+
+	allNilMerged := p.mergeFunctionResponseEvents([]event.Event{nilEvt})
+	assert.Nil(t, allNilMerged.Response)
 }
 
 func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {

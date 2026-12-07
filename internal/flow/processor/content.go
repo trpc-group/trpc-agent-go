@@ -4417,9 +4417,13 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 
 	// Collect all tool response messages, preserving each individual ToolID.
 	var allChoices []model.Choice
+	var baseResponse *model.Response
 	for _, evt := range functionResponseEvents {
 		if evt.Response == nil {
 			continue
+		}
+		if baseResponse == nil {
+			baseResponse = evt.Response
 		}
 		for _, choice := range evt.Choices {
 			message := choice.Message
@@ -4433,14 +4437,14 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	}
 
 	if len(allChoices) > 0 {
-		// Clone the base Response so merging does not mutate the original
-		// session event's shared Response pointer.
-		if mergedEvent.Response != nil {
-			mergedEvent.Response = mergedEvent.Response.Clone()
-		} else {
-			mergedEvent.Response = &model.Response{}
-		}
-		mergedEvent.Response.Choices = allChoices
+		// Clone only the base Response metadata (with Choices cleared) so
+		// merging does not mutate the original session event's shared Response
+		// pointer or redundantly clone Choices that are immediately replaced.
+		response := *baseResponse
+		response.Choices = nil
+		clonedResponse := response.Clone()
+		clonedResponse.Choices = allChoices
+		mergedEvent.Response = clonedResponse
 	}
 
 	return mergedEvent
