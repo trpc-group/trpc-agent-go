@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,7 +34,7 @@ const (
 
 	parallelToolCalls = 2
 	toolDuration      = 150 * time.Millisecond
-	cancelAfter       = 120 * time.Millisecond
+	cancelAfterStart  = 30 * time.Millisecond
 	timeoutAfter      = 120 * time.Millisecond
 )
 
@@ -54,7 +55,7 @@ func main() {
 
 func demoManagedCancel() error {
 	fmt.Println("Demo 1: ManagedRunner.Cancel while parallel slow tools are in flight")
-	r, toolDone := newDemoRunner()
+	r, tracker := newDemoRunner()
 	defer r.Close()
 
 	managedRunner, ok := r.(runner.ManagedRunner)
@@ -75,22 +76,45 @@ func demoManagedCancel() error {
 		return err
 	}
 
+	cancelWaitCtx, stopCancelWait := context.WithCancel(context.Background())
+	defer stopCancelWait()
 	go func() {
-		time.Sleep(cancelAfter)
-		canceled := managedRunner.Cancel(reqID)
-		fmt.Printf("  -> ManagedRunner.Cancel(%q) = %v at %s\n", reqID, canceled, time.Since(start).Round(time.Millisecond))
+		if !tracker.waitStarted(cancelWaitCtx, parallelToolCalls) {
+			return
+		}
+		timer := time.NewTimer(cancelAfterStart)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			canceled := managedRunner.Cancel(reqID)
+			fmt.Printf(
+				"  -> ManagedRunner.Cancel(%q) = %v at %s\n",
+				reqID,
+				canceled,
+				time.Since(start).Round(time.Millisecond),
+			)
+		case <-cancelWaitCtx.Done():
+		}
 	}()
 
 	count := drainEvents(eventCh)
-	// Wait for in-flight tool goroutines to finish their post-cancel cleanup.
-	waitTools(toolDone, parallelToolCalls)
-	fmt.Printf("  -> event stream closed after %s (%d events)\n\n", time.Since(start).Round(time.Millisecond), count)
+	streamClosedAfter := time.Since(start).Round(time.Millisecond)
+	stopCancelWait()
+	// Wait only for tool callbacks that actually started to finish post-cancel cleanup.
+	completed := tracker.waitInFlight()
+	fmt.Printf(
+		"  -> event stream closed after %s (%d events); %d in-flight tool(s) finished by %s\n\n",
+		streamClosedAfter,
+		count,
+		completed,
+		time.Since(start).Round(time.Millisecond),
+	)
 	return nil
 }
 
 func demoContextTimeout() error {
 	fmt.Println("Demo 2: context.WithTimeout while parallel slow tools are in flight")
-	r, toolDone := newDemoRunner()
+	r, tracker := newDemoRunner()
 	defer r.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutAfter)
@@ -109,23 +133,25 @@ func demoContextTimeout() error {
 	}
 
 	count := drainEvents(eventCh)
-	waitTools(toolDone, parallelToolCalls)
+	streamClosedAfter := time.Since(start).Round(time.Millisecond)
+	completed := tracker.waitInFlight()
 	fmt.Printf(
-		"  -> event stream closed after %s (%d events, ctx.Err=%v)\n",
-		time.Since(start).Round(time.Millisecond),
+		"  -> event stream closed after %s (%d events, ctx.Err=%v); %d in-flight tool(s) finished by %s\n",
+		streamClosedAfter,
 		count,
 		ctx.Err(),
+		completed,
+		time.Since(start).Round(time.Millisecond),
 	)
 	return nil
 }
 
-func newDemoRunner() (runner.Runner, <-chan struct{}) {
-	toolDone := make(chan struct{}, parallelToolCalls)
+func newDemoRunner() (runner.Runner, *toolTracker) {
+	tracker := newToolTracker(parallelToolCalls)
 	slowSearchTool := function.NewFunctionTool(
 		func(ctx context.Context, args queryArgs) (string, error) {
-			defer func() {
-				toolDone <- struct{}{}
-			}()
+			tracker.onStart()
+			defer tracker.onDone()
 
 			fmt.Printf("  [tool] %s(%q) started\n", toolName, args.Keyword)
 			// Simulate an external HTTP/DB call that completes shortly after cancellation.
@@ -143,13 +169,7 @@ func newDemoRunner() (runner.Runner, <-chan struct{}) {
 		llmagent.WithTools([]tool.Tool{slowSearchTool}),
 		llmagent.WithEnableParallelTools(true),
 	)
-	return runner.NewRunner(appName, ag), toolDone
-}
-
-func waitTools(toolDone <-chan struct{}, n int) {
-	for i := 0; i < n; i++ {
-		<-toolDone
-	}
+	return runner.NewRunner(appName, ag), tracker
 }
 
 func drainEvents(eventCh <-chan *event.Event) int {
@@ -161,6 +181,65 @@ func drainEvents(eventCh <-chan *event.Event) int {
 		count++
 	}
 	return count
+}
+
+type toolTracker struct {
+	mu        sync.Mutex
+	started   int
+	done      int
+	notifyCh  chan struct{}
+	startedCh chan struct{}
+}
+
+func newToolTracker(expected int) *toolTracker {
+	return &toolTracker{
+		notifyCh:  make(chan struct{}, 1),
+		startedCh: make(chan struct{}, expected),
+	}
+}
+
+func (t *toolTracker) onStart() {
+	t.mu.Lock()
+	t.started++
+	t.mu.Unlock()
+	select {
+	case t.startedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (t *toolTracker) onDone() {
+	t.mu.Lock()
+	t.done++
+	t.mu.Unlock()
+	select {
+	case t.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (t *toolTracker) waitStarted(ctx context.Context, n int) bool {
+	for i := 0; i < n; i++ {
+		select {
+		case <-t.startedCh:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+func (t *toolTracker) waitInFlight() int {
+	for {
+		t.mu.Lock()
+		pending := t.started - t.done
+		completed := t.done
+		t.mu.Unlock()
+		if pending <= 0 {
+			return completed
+		}
+		<-t.notifyCh
+	}
 }
 
 // toolCallingModel is a self-contained model.Model stub that issues two parallel
