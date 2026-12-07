@@ -245,13 +245,18 @@ func (s *directorySink) Save(
 func drainEvents(events <-chan *event.Event) error {
 	var firstErr error
 	for ev := range events {
+		// Error is promoted from the embedded *model.Response, so the
+		// response has to be checked before it is read.
+		if ev == nil || ev.Response == nil {
+			continue
+		}
 		if ev.Error != nil {
 			log.Printf("agent error: %s", ev.Error.Message)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("agent error: %s", ev.Error.Message)
 			}
 		}
-		if ev.Response == nil || len(ev.Response.Choices) == 0 {
+		if len(ev.Response.Choices) == 0 {
 			continue
 		}
 		if c := ev.Response.Choices[0]; c.Message.Content != "" {
