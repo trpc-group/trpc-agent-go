@@ -4337,6 +4337,304 @@ func TestContentRequestProcessor_getIncrementMessages_SkipsResumeTailWhenPostCut
 		assert.Equal(t, "call_1", messages[1].ToolCalls[0].ID)
 		assert.True(t, model.MessagesEqual(toolResult1, messages[2]))
 	})
+
+	makeSummarySession := func(extraEvents ...event.Event) (*session.Session, summaryHistoryCutoff) {
+		cutoff := summaryHistoryCutoff{
+			at:          baseTime.Add(2 * time.Second),
+			lastEventID: "tool-result-1",
+		}
+		sess := &session.Session{
+			Summaries: map[string]*session.Summary{
+				"test-agent": {
+					Summary:   "step 1 summary",
+					UpdatedAt: cutoff.at,
+					Boundary: session.NewSummaryBoundaryWithEventID(
+						"test-agent",
+						cutoff.at,
+						cutoff.lastEventID,
+					),
+				},
+			},
+			Events: append(makeBaseEvents(), extraEvents...),
+		}
+		return sess, cutoff
+	}
+
+	t.Run("skips nil-response post-cutoff event without panicking and restores resume tail", func(t *testing.T) {
+		nilRespEvt := event.Event{
+			ID:           "nil-response-evt",
+			Author:       "test-agent",
+			RequestID:    "req1",
+			InvocationID: "inv1",
+			FilterKey:    "test-agent",
+			Timestamp:    baseTime.Add(3 * time.Second),
+			Version:      event.CurrentVersion,
+		}
+		sess, cutoff := makeSummarySession(nilRespEvt)
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(sess),
+			agent.WithInvocationID("inv1"),
+			agent.WithInvocationEventFilterKey("test-agent"),
+			agent.WithInvocationMessage(userMsg),
+			agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+		)
+		inv.AgentName = "test-agent"
+
+		p := NewContentRequestProcessor(
+			WithAddSessionSummary(true),
+			WithEnableContextCompaction(true),
+			WithContextCompactionToolResultMaxTokens(10),
+		)
+		req := &model.Request{
+			Messages: []model.Message{model.NewSystemMessage("sys")},
+		}
+		require.NotPanics(t, func() {
+			p.ProcessRequest(context.Background(), inv, req, nil)
+		})
+		require.Len(t, req.Messages, 4)
+		assert.Equal(t, model.RoleSystem, req.Messages[0].Role)
+		assert.True(t, model.MessagesEqual(userMsg, req.Messages[1]))
+		assert.Equal(t, "call_1", req.Messages[2].ToolCalls[0].ID)
+		assert.Equal(t, model.RoleTool, req.Messages[3].Role)
+		assert.Contains(t, req.Messages[3].Content, compactedToolResultPlaceholder)
+
+		raw, ok := inv.GetState(contentHasCompactedToolResultsStateKey)
+		require.True(t, ok)
+		assert.Equal(t, true, raw)
+		assert.True(t, p.hasCompactedCurrentInvocationToolResultsAfterCutoff(inv, cutoff))
+
+		// Adding a valid post-cutoff tool round alongside the nil-response event
+		// still suppresses the pre-cutoff resume tail.
+		sess.Events = append(sess.Events,
+			event.Event{
+				ID:           "tool-call-2",
+				Author:       "test-agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "test-agent",
+				Timestamp:    baseTime.Add(4 * time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Choices: []model.Choice{{Index: 0, Message: toolCall2}},
+				},
+			},
+			event.Event{
+				ID:           "tool-result-2",
+				Author:       "test-agent",
+				RequestID:    "req1",
+				InvocationID: "inv1",
+				FilterKey:    "test-agent",
+				Timestamp:    baseTime.Add(5 * time.Second),
+				Version:      event.CurrentVersion,
+				Response: &model.Response{
+					Done:    true,
+					Object:  model.ObjectTypeToolResponse,
+					Choices: []model.Choice{{Index: 0, Message: toolResult2}},
+				},
+			},
+		)
+		inv2 := agent.NewInvocation(
+			agent.WithInvocationSession(sess),
+			agent.WithInvocationID("inv1"),
+			agent.WithInvocationEventFilterKey("test-agent"),
+			agent.WithInvocationMessage(userMsg),
+			agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+		)
+		inv2.AgentName = "test-agent"
+		req2 := &model.Request{
+			Messages: []model.Message{model.NewSystemMessage("sys")},
+		}
+		p.ProcessRequest(context.Background(), inv2, req2, nil)
+		require.Len(t, req2.Messages, 4)
+		assert.Equal(t, "call_2", req2.Messages[2].ToolCalls[0].ID)
+		assert.True(t, model.MessagesEqual(toolResult2, req2.Messages[3]))
+		_, ok = inv2.GetState(contentHasCompactedToolResultsStateKey)
+		assert.False(t, ok)
+		assert.False(t, p.hasCompactedCurrentInvocationToolResultsAfterCutoff(inv2, cutoff))
+	})
+
+	t.Run("restores resume tail when only post-cutoff event is reasoning-only assistant message", func(t *testing.T) {
+		reasoningOnly := event.Event{
+			ID:           "reasoning-only-evt",
+			Author:       "test-agent",
+			RequestID:    "req1",
+			InvocationID: "inv1",
+			FilterKey:    "test-agent",
+			Timestamp:    baseTime.Add(3 * time.Second),
+			Version:      event.CurrentVersion,
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Index: 0,
+					Message: model.Message{
+						Role:             model.RoleAssistant,
+						ReasoningContent: "I should continue with step two.",
+					},
+				}},
+			},
+		}
+		sess, cutoff := makeSummarySession(reasoningOnly)
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(sess),
+			agent.WithInvocationID("inv1"),
+			agent.WithInvocationEventFilterKey("test-agent"),
+			agent.WithInvocationMessage(userMsg),
+			agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+		)
+		inv.AgentName = "test-agent"
+
+		p := NewContentRequestProcessor(
+			WithAddSessionSummary(true),
+			WithEnableContextCompaction(true),
+			WithContextCompactionToolResultMaxTokens(10),
+		)
+		req := &model.Request{
+			Messages: []model.Message{model.NewSystemMessage("sys")},
+		}
+		p.ProcessRequest(context.Background(), inv, req, nil)
+		require.Len(t, req.Messages, 4)
+		assert.Equal(t, model.RoleSystem, req.Messages[0].Role)
+		assert.True(t, model.MessagesEqual(userMsg, req.Messages[1]))
+		assert.Equal(t, "call_1", req.Messages[2].ToolCalls[0].ID)
+		assert.Equal(t, model.RoleTool, req.Messages[3].Role)
+		assert.Contains(t, req.Messages[3].Content, compactedToolResultPlaceholder)
+
+		raw, ok := inv.GetState(contentHasCompactedToolResultsStateKey)
+		require.True(t, ok)
+		assert.Equal(t, true, raw)
+		assert.True(t, p.hasCompactedCurrentInvocationToolResultsAfterCutoff(inv, cutoff))
+	})
+
+	t.Run("restores resume tail when EventMessageProjector clears assistant text and runs projector once", func(t *testing.T) {
+		clearedAssistant := event.Event{
+			ID:           "assistant-cleared",
+			Author:       "test-agent",
+			RequestID:    "req1",
+			InvocationID: "inv1",
+			FilterKey:    "test-agent",
+			Timestamp:    baseTime.Add(3 * time.Second),
+			Version:      event.CurrentVersion,
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Index:   0,
+					Message: model.NewAssistantMessage("transient status"),
+				}},
+			},
+		}
+		sess, cutoff := makeSummarySession(clearedAssistant)
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(sess),
+			agent.WithInvocationID("inv1"),
+			agent.WithInvocationEventFilterKey("test-agent"),
+			agent.WithInvocationMessage(userMsg),
+			agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+		)
+		inv.AgentName = "test-agent"
+
+		projectorCalls := make(map[string]int)
+		p := NewContentRequestProcessor(
+			WithAddSessionSummary(true),
+			WithEnableContextCompaction(true),
+			WithContextCompactionToolResultMaxTokens(10),
+			WithEventMessageProjector(func(
+				_ *agent.Invocation,
+				evt event.Event,
+				msg model.Message,
+			) model.Message {
+				projectorCalls[evt.ID]++
+				if evt.ID == "assistant-cleared" {
+					msg.Content = ""
+				}
+				return msg
+			}),
+		)
+		req := &model.Request{
+			Messages: []model.Message{model.NewSystemMessage("sys")},
+		}
+		p.ProcessRequest(context.Background(), inv, req, nil)
+		require.Len(t, req.Messages, 4)
+		assert.Equal(t, model.RoleSystem, req.Messages[0].Role)
+		assert.True(t, model.MessagesEqual(userMsg, req.Messages[1]))
+		assert.Equal(t, "call_1", req.Messages[2].ToolCalls[0].ID)
+		assert.Equal(t, model.RoleTool, req.Messages[3].Role)
+		assert.Contains(t, req.Messages[3].Content, compactedToolResultPlaceholder)
+
+		raw, ok := inv.GetState(contentHasCompactedToolResultsStateKey)
+		require.True(t, ok)
+		assert.Equal(t, true, raw)
+		assert.Equal(t, map[string]int{
+			"user-1":            1,
+			"tool-call-1":       1,
+			"tool-result-1":     1,
+			"assistant-cleared": 1,
+		}, projectorCalls)
+		assert.True(t, p.hasCompactedCurrentInvocationToolResultsAfterCutoff(inv, cutoff))
+	})
+
+	t.Run("omits resume tail when EventMessageProjector preserves assistant text and runs projector once", func(t *testing.T) {
+		keptAssistant := event.Event{
+			ID:           "assistant-kept",
+			Author:       "test-agent",
+			RequestID:    "req1",
+			InvocationID: "inv1",
+			FilterKey:    "test-agent",
+			Timestamp:    baseTime.Add(3 * time.Second),
+			Version:      event.CurrentVersion,
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Index:   0,
+					Message: model.NewAssistantMessage("step 2 plan"),
+				}},
+			},
+		}
+		sess, cutoff := makeSummarySession(keptAssistant)
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(sess),
+			agent.WithInvocationID("inv1"),
+			agent.WithInvocationEventFilterKey("test-agent"),
+			agent.WithInvocationMessage(userMsg),
+			agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req1"}),
+		)
+		inv.AgentName = "test-agent"
+
+		projectorCalls := make(map[string]int)
+		p := NewContentRequestProcessor(
+			WithAddSessionSummary(true),
+			WithEnableContextCompaction(true),
+			WithContextCompactionToolResultMaxTokens(10),
+			WithEventMessageProjector(func(
+				_ *agent.Invocation,
+				evt event.Event,
+				msg model.Message,
+			) model.Message {
+				projectorCalls[evt.ID]++
+				if evt.ID == "assistant-kept" {
+					msg.Content = "projected continuation"
+				}
+				return msg
+			}),
+		)
+		req := &model.Request{
+			Messages: []model.Message{model.NewSystemMessage("sys")},
+		}
+		p.ProcessRequest(context.Background(), inv, req, nil)
+		require.Len(t, req.Messages, 3)
+		assert.Equal(t, model.RoleSystem, req.Messages[0].Role)
+		assert.True(t, model.MessagesEqual(userMsg, req.Messages[1]))
+		assert.Equal(t, model.RoleAssistant, req.Messages[2].Role)
+		assert.Equal(t, "projected continuation", req.Messages[2].Content)
+
+		_, ok := inv.GetState(contentHasCompactedToolResultsStateKey)
+		assert.False(t, ok)
+		assert.Equal(t, map[string]int{
+			"user-1":         1,
+			"assistant-kept": 1,
+		}, projectorCalls)
+		assert.False(t, p.hasCompactedCurrentInvocationToolResultsAfterCutoff(inv, cutoff))
+	})
 }
 
 func TestContentRequestProcessor_getIncrementMessages_CurrentTurnSkipsResumeTailCompaction(

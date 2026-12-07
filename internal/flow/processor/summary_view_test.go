@@ -376,6 +376,8 @@ func TestContentRequestProcessorSummaryViewOmitsPreCutoffResumeTailWhenPostCutof
 	// post-cutoff round (evt-call-2/evt-res-2).
 	require.Len(t, view.Items, 3)
 	require.True(t, view.Items[0].Boundary.IsZero())
+	require.Equal(t, model.RoleUser, view.Items[0].Message.Role)
+	require.Contains(t, view.Items[0].Message.Content, userMsg.Content)
 	require.Equal(t, "evt-call-2", view.Items[1].Boundary.EventID)
 	require.Equal(t, "evt-res-2", view.Items[2].Boundary.EventID)
 }
