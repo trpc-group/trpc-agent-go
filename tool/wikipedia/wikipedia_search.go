@@ -198,7 +198,7 @@ func createWikipediaSearchTool(wikipediaClient *client.Client, cfg *config) tool
 		}
 
 		startTime := time.Now()
-		response, err := wikipediaClient.DetailedSearch(req.Query, limit, req.IncludeAll)
+		response, err := wikipediaClient.DetailedSearchContext(ctx, req.Query, limit, req.IncludeAll)
 		searchDuration := time.Since(startTime)
 
 		if err != nil {
