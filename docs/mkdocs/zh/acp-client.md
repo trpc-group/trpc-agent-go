@@ -361,6 +361,19 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 
 框架不会关闭或 flush 该 writer。进程运行期间，内部 goroutine 可能调用该 writer。
 
+## 可观测性
+
+每次 `Run` 都会接入框架 Agent telemetry。开启 tracing 时，适配器创建
+`invoke_agent <name>` span，并记录输入 Prompt、最终响应、finish reason、token usage、
+time to first token 和终止错误。Prompt 事件在进入投递队列时即被观测，因此消费者读取
+较慢或 partial event 被丢弃不会改变 ACP 执行结果的记录。
+
+适配器还会通过配置的 OpenTelemetry meter provider 记录 invoke-agent 请求数、执行耗时、
+time to first token 以及输入/输出 token usage。只有 ACP Agent 上报 usage 时才会产生
+token 指标。`agent.WithDisableTracing(true)` 只关闭本次 Run 的 span，不会关闭 metrics。
+
+同步的 Prompt 校验失败和 Session 获取失败也会作为失败调用记录到 trace 和 metrics。
+
 ## 构造选项
 
 | Option | 说明 |

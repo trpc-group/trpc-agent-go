@@ -30,6 +30,7 @@ func TestPromptDeliveryPreservesFinalWithSmallBuffer(t *testing.T) {
 		&agent.Invocation{InvocationID: "invocation-1"},
 		&acpSession{},
 		out,
+		nil,
 	)
 	first := deliveryTestEvent("first", false)
 	second := deliveryTestEvent("second", false)

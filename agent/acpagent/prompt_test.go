@@ -1120,6 +1120,7 @@ func TestDrainPromptResultUpdatesReportsOverflow(t *testing.T) {
 		invocation,
 		&acpSession{},
 		out,
+		nil,
 	)
 	stopped := acpAgent.drainPromptResultUpdates(
 		turn,
@@ -1229,6 +1230,7 @@ func TestPromptDeliveryStopsAfterContextCancellation(t *testing.T) {
 		&agent.Invocation{InvocationID: "invocation-1"},
 		&acpSession{},
 		out,
+		nil,
 	)
 	cancel()
 	delivery.close()

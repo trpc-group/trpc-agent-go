@@ -34,6 +34,7 @@ type promptDelivery struct {
 	ctx        context.Context
 	invocation *agent.Invocation
 	session    *acpSession
+	telemetry  *acpInvokeTelemetry
 	out        chan *event.Event
 	updates    chan *event.Event
 	terminal   chan *event.Event
@@ -51,12 +52,14 @@ func newPromptDelivery(
 	invocation *agent.Invocation,
 	session *acpSession,
 	out chan *event.Event,
+	telemetry *acpInvokeTelemetry,
 ) *promptDelivery {
 	delivery := &promptDelivery{
 		agent:      agent,
 		ctx:        ctx,
 		invocation: invocation,
 		session:    session,
+		telemetry:  telemetry,
 		out:        out,
 		updates:    make(chan *event.Event, defaultPromptDeliveryQueueSize),
 		terminal:   make(chan *event.Event, 1),
@@ -67,6 +70,9 @@ func newPromptDelivery(
 }
 
 func (d *promptDelivery) update(evt *event.Event) {
+	if d != nil {
+		d.telemetry.observe(evt)
+	}
 	if d == nil || evt == nil || d.finished.Load() || d.stalled.Load() {
 		if d != nil && evt != nil {
 			d.dropped.Add(1)
@@ -102,6 +108,7 @@ func (d *promptDelivery) finish(evt *event.Event) {
 		return
 	}
 	d.finishOnce.Do(func() {
+		d.telemetry.observe(evt)
 		if evt != nil {
 			d.terminal <- evt
 		}
@@ -111,7 +118,10 @@ func (d *promptDelivery) finish(evt *event.Event) {
 }
 
 func (d *promptDelivery) run() {
-	defer close(d.out)
+	defer func() {
+		d.telemetry.finish(nil)
+		close(d.out)
+	}()
 	for {
 		select {
 		case evt := <-d.updates:
