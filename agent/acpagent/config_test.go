@@ -132,6 +132,15 @@ func TestNewValidatesOptions(t *testing.T) {
 			want: "session acquire timeout must be positive",
 		},
 		{
+			name: "negative prompt inline resource max bytes",
+			options: []Option{
+				WithCommand("agent"),
+				WithWorkDir(workDir),
+				WithPromptInlineResourceMaxBytes(-1),
+			},
+			want: "prompt inline resource max bytes must not be negative",
+		},
+		{
 			name: "env without equals",
 			options: []Option{
 				WithCommand("agent"),
@@ -251,6 +260,36 @@ func TestNewUsesDefaultSessionAcquireTimeout(t *testing.T) {
 	acpAgent, err := New(name, options...)
 	require.NoError(t, err)
 	require.Equal(t, defaultSessionAcquireTimeout, acpAgent.sessionAcquireTimeout)
+	require.NoError(t, acpAgent.Close())
+}
+
+func TestNewPromptInlineResourceMaxBytes(t *testing.T) {
+	t.Parallel()
+
+	name, options := validACPOptions(t)
+	acpAgent, err := New(name, options...)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		defaultPromptInlineResourceMaxBytes,
+		acpAgent.promptInlineResourceMaxBytes,
+	)
+	require.NoError(t, acpAgent.Close())
+
+	acpAgent, err = New(
+		name,
+		append(options, WithPromptInlineResourceMaxBytes(2048))...,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 2048, acpAgent.promptInlineResourceMaxBytes)
+	require.NoError(t, acpAgent.Close())
+
+	acpAgent, err = New(
+		name,
+		append(options, WithPromptInlineResourceMaxBytes(0))...,
+	)
+	require.NoError(t, err)
+	require.Zero(t, acpAgent.promptInlineResourceMaxBytes)
 	require.NoError(t, acpAgent.Close())
 }
 

@@ -107,7 +107,7 @@ change.
 | `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; reattaches to a saved pi session file via `~/.pi/pi-acp/session-map.json`. Requires an absolute `cwd` and a known session ID. |
 | `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; image blocks are forwarded to pi. |
 | `agentCapabilities.promptCapabilities` | `audio` | ✗ | `false`. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✗ | `false` by default; opt in with `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true`. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✗ | `false` by default; data-only files are dropped with a warning. Opt in with `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true`. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✗ | `false` for ACP-provided servers; pi's own `mcp.json` is unaffected. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✗ | `false` for ACP-provided servers; pi's own `mcp.json` is unaffected. |
 | `agentCapabilities.mcpCapabilities` | `acp` (unstable) | ✗ | Not advertised. |

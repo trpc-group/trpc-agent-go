@@ -215,8 +215,8 @@ exercised on the verification host because the CLI returned
 | Baseline session | `session/cancel` | ✓ | ACP baseline cancellation. |
 | Baseline session | `session/update` | ✓ | Streams messages, tool calls, plans, commands, and configuration changes. The shared example output surfaces messages and tool calls. |
 | `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; `acpagent` uses it to recover a saved session after a process restart when `session/resume` is unavailable. |
-| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` rejects image content parts instead of sending them. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends file parts as resource links rather than embedded resources. |
+| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` sends image blocks for inline image data and data URLs, and resource links for other image URLs. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends data-only file parts as embedded resources and URL-backed files as resource links. |
 | `agentCapabilities.promptCapabilities` | `audio` | ✗ | Not advertised. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✓ | `true`; streamable HTTP MCP servers are supported by CodeBuddy. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✓ | `true`; SSE MCP servers are supported by CodeBuddy. |

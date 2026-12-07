@@ -198,13 +198,13 @@ example or `acpagent` does not use a supported capability.
 | Initialization | `initialize` | ✓ | Protocol v1; returns `agentInfo`, four `authMethods`, and `agentCapabilities`. |
 | Transport | newline-delimited JSON-RPC over stdio | ✓ | One ACP process can serve multiple sessions; stdout carries protocol traffic only. |
 | Baseline session | `session/new` | ✓ | Requires an absolute `cwd`; returns available modes and models plus the current mode and model. |
-| Baseline session | `session/prompt` | ✓ | Accepts text, images, audio, embedded context, and resource links, including Gemini CLI slash commands. `acpagent` sends text and file resource links only. |
+| Baseline session | `session/prompt` | ✓ | Accepts text, images, audio, embedded context, and resource links, including Gemini CLI slash commands. `acpagent` sends advertised image/audio blocks and embedded data-only files. |
 | Baseline session | `session/cancel` | ✓ | Cancels an active prompt and returns `stopReason: "cancelled"`. |
 | Baseline session | `session/update` | ✓ | Streams message chunks, thought chunks, tool-call lifecycle updates, and available-command updates. The current `acpagent` translator handles messages, thoughts, and tool calls but ignores available-command updates. |
 | `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; restores saved history for the session ID and original `cwd`. Preferred by `acpagent` after `session/resume` is found unavailable. |
-| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` does not currently send image content parts. |
-| `agentCapabilities.promptCapabilities` | `audio` | ✓ | `true`; `acpagent` does not currently send audio content parts. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends file parts as resource links rather than embedded resources. |
+| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` sends inline image data as image blocks and other image URLs as resource links. |
+| `agentCapabilities.promptCapabilities` | `audio` | ✓ | `true`; `acpagent` sends inline audio data as audio blocks and other audio URLs as resource links. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends data-only file parts as embedded resources and URL-backed files as resource links. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✓ | `true`; Streamable HTTP MCP servers declared in session lifecycle requests are supported. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✓ | `true`; SSE MCP servers are supported. |
 | `agentCapabilities.mcpCapabilities` | `acp` | ✗ | Not advertised; MCP over the existing ACP connection is unsupported. |

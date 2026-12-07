@@ -11,12 +11,15 @@ package acpagent
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -28,6 +31,91 @@ import (
 )
 
 const integrationTestTimeout = 5 * time.Second
+
+func TestRunSendsAdvertisedPromptBlocks(t *testing.T) {
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_media_echo",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "prompt-media",
+	})
+	invocation.Message = model.NewUserMessage("inspect")
+	invocation.Message.AddImageData([]byte("image-bytes"), "", "png")
+	invocation.Message.AddAudioData([]byte("audio-bytes"), "wav")
+	invocation.Message.AddFileData("notes.txt", []byte("file-bytes"), "text/plain")
+
+	events, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	got := collectEventsBounded(t, events)
+	requirePromptSuccess(t, got)
+
+	var content string
+	for _, evt := range got {
+		if evt.Response != nil &&
+			evt.Response.Done &&
+			!evt.Response.IsPartial &&
+			len(evt.Response.Choices) > 0 {
+			content = evt.Response.Choices[0].Message.Content
+		}
+	}
+	require.NotEmpty(t, content)
+	var blocks []acpsdk.ContentBlock
+	require.NoError(t, json.Unmarshal([]byte(content), &blocks))
+	require.Len(t, blocks, 4)
+	require.Equal(t, "inspect", blocks[0].Text.Text)
+	require.NotNil(t, blocks[1].Image)
+	require.Equal(t,
+		base64.StdEncoding.EncodeToString([]byte("image-bytes")),
+		blocks[1].Image.Data)
+	require.Equal(t, "image/png", blocks[1].Image.MimeType)
+	require.NotNil(t, blocks[2].Audio)
+	require.Equal(t,
+		base64.StdEncoding.EncodeToString([]byte("audio-bytes")),
+		blocks[2].Audio.Data)
+	require.Equal(t, "audio/wav", blocks[2].Audio.MimeType)
+	require.NotNil(t, blocks[3].Resource)
+	resource := blocks[3].Resource.Resource.TextResourceContents
+	require.NotNil(t, resource)
+	require.Equal(t, "file:///notes.txt", resource.Uri)
+	require.Equal(t, "file-bytes", resource.Text)
+	require.NotNil(t, resource.MimeType)
+	require.Equal(t, "text/plain", *resource.MimeType)
+}
+
+func TestRunWarnsAndDropsUnadvertisedPromptContent(t *testing.T) {
+	logs := captureACPWarnLogs(t)
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"prompt_stream",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "unsupported-media",
+	})
+	invocation.Message = model.NewUserMessage("inspect")
+	invocation.Message.AddImageData([]byte("image-bytes"), "", "png")
+	invocation.Message.AddFileData("notes.txt", []byte("file-bytes"), "text/plain")
+
+	events, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, events))
+	require.Contains(t, logs.String(), "prompt media is not supported by agent")
+	require.Contains(t, logs.String(), "media_type=image")
+	require.Contains(t, logs.String(), "inline file resource is not supported by agent")
+	require.Contains(t, logs.String(), "capability=embeddedContext")
+}
 
 func TestRunStreamsPromptUpdatesAndEmitsSingleFinalEvent(t *testing.T) {
 	t.Parallel()

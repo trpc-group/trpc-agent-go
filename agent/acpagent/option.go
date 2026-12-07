@@ -18,33 +18,36 @@ import (
 type Option func(*options)
 
 const (
-	defaultInitializeTimeout      = time.Minute
-	defaultSessionAcquireTimeout  = 5 * time.Minute
-	defaultEventChannelBufferSize = 256
+	defaultInitializeTimeout            = time.Minute
+	defaultSessionAcquireTimeout        = 5 * time.Minute
+	defaultEventChannelBufferSize       = 256
+	defaultPromptInlineResourceMaxBytes = int64(1 << 20)
 )
 
 type options struct {
-	description            string
-	command                string
-	args                   []string
-	env                    []string
-	workDir                string
-	initializeTimeout      time.Duration
-	sessionAcquireTimeout  time.Duration
-	eventChannelBufferSize int
-	authMethodSelector     AuthMethodSelector
-	terminalAuthHandler    TerminalAuthHandler
-	metaProvider           MetaProvider
-	metaObserver           MetaObserver
-	extensionHandler       ExtensionMethodHandler
-	stderr                 io.Writer
+	description                  string
+	command                      string
+	args                         []string
+	env                          []string
+	workDir                      string
+	initializeTimeout            time.Duration
+	sessionAcquireTimeout        time.Duration
+	eventChannelBufferSize       int
+	promptInlineResourceMaxBytes int64
+	authMethodSelector           AuthMethodSelector
+	terminalAuthHandler          TerminalAuthHandler
+	metaProvider                 MetaProvider
+	metaObserver                 MetaObserver
+	extensionHandler             ExtensionMethodHandler
+	stderr                       io.Writer
 }
 
 var defaultOptions = options{
-	stderr:                 platformStderrWriter{},
-	initializeTimeout:      defaultInitializeTimeout,
-	sessionAcquireTimeout:  defaultSessionAcquireTimeout,
-	eventChannelBufferSize: defaultEventChannelBufferSize,
+	stderr:                       platformStderrWriter{},
+	initializeTimeout:            defaultInitializeTimeout,
+	sessionAcquireTimeout:        defaultSessionAcquireTimeout,
+	eventChannelBufferSize:       defaultEventChannelBufferSize,
+	promptInlineResourceMaxBytes: defaultPromptInlineResourceMaxBytes,
 }
 
 // WithDescription sets the agent description reported to the framework.
@@ -115,6 +118,18 @@ func WithEventChannelBufferSize(size int) Option {
 			size = defaultEventChannelBufferSize
 		}
 		options.eventChannelBufferSize = size
+	}
+}
+
+// WithPromptInlineResourceMaxBytes sets the maximum raw byte size of an inline
+// file resource sent as an ACP embedded resource.
+//
+// A zero value disables inline file resources. A negative value is rejected
+// during construction. URL-backed files are sent as resource links and do not
+// count toward this limit.
+func WithPromptInlineResourceMaxBytes(maxBytes int64) Option {
+	return func(options *options) {
+		options.promptInlineResourceMaxBytes = maxBytes
 	}
 }
 

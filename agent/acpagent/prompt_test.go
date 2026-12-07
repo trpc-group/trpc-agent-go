@@ -44,12 +44,18 @@ func TestPromptContentFromMessageSupportsTextAndResourceLinks(t *testing.T) {
 				File: &model.File{
 					Name:     "notes.txt",
 					URL:      "file:///tmp/notes.txt",
+					Data:     []byte("inline data must not replace the link"),
 					MimeType: "text/plain",
 				},
 			},
 		},
 	}
-	blocks, err := promptContentFromMessage(message)
+	blocks, err := promptContentFromMessage(
+		context.Background(),
+		message,
+		acpsdk.PromptCapabilities{EmbeddedContext: true},
+		defaultPromptInlineResourceMaxBytes,
+	)
 	require.NoError(t, err)
 	require.Len(t, blocks, 3)
 	require.Equal(t, "first part", blocks[0].Text.Text)
@@ -59,24 +65,304 @@ func TestPromptContentFromMessageSupportsTextAndResourceLinks(t *testing.T) {
 	require.Equal(t, "text/plain", *blocks[2].ResourceLink.MimeType)
 }
 
+func TestPromptContentFromMessageSupportsEmbeddedContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("text resource", func(t *testing.T) {
+		t.Parallel()
+
+		message := model.Message{
+			ContentParts: []model.ContentPart{{
+				Type: model.ContentTypeFile,
+				File: &model.File{
+					Name:     "notes/readme.txt",
+					URL:      "  ",
+					Data:     []byte("# notes"),
+					MimeType: "text/plain",
+				},
+			}},
+		}
+		blocks, err := promptContentFromMessage(
+			context.Background(),
+			message,
+			acpsdk.PromptCapabilities{EmbeddedContext: true},
+			defaultPromptInlineResourceMaxBytes,
+		)
+		require.NoError(t, err)
+		require.Len(t, blocks, 1)
+		require.NotNil(t, blocks[0].Resource)
+		resource := blocks[0].Resource.Resource.TextResourceContents
+		require.NotNil(t, resource)
+		require.Equal(t, "file:///notes/readme.txt", resource.Uri)
+		require.Equal(t, "# notes", resource.Text)
+		require.NotNil(t, resource.MimeType)
+		require.Equal(t, "text/plain", *resource.MimeType)
+	})
+
+	t.Run("binary resource", func(t *testing.T) {
+		t.Parallel()
+
+		data := []byte{0x25, 0x50, 0x44, 0x46}
+		message := model.Message{
+			ContentParts: []model.ContentPart{{
+				Type: model.ContentTypeFile,
+				File: &model.File{
+					Name:     "report.pdf",
+					Data:     data,
+					MimeType: "application/pdf",
+				},
+			}},
+		}
+		blocks, err := promptContentFromMessage(
+			context.Background(),
+			message,
+			acpsdk.PromptCapabilities{EmbeddedContext: true},
+			defaultPromptInlineResourceMaxBytes,
+		)
+		require.NoError(t, err)
+		require.Len(t, blocks, 1)
+		require.NotNil(t, blocks[0].Resource)
+		resource := blocks[0].Resource.Resource.BlobResourceContents
+		require.NotNil(t, resource)
+		require.Equal(t, "file:///report.pdf", resource.Uri)
+		require.Equal(t, base64.StdEncoding.EncodeToString(data), resource.Blob)
+		require.NotNil(t, resource.MimeType)
+		require.Equal(t, "application/pdf", *resource.MimeType)
+	})
+}
+
+func TestPromptContentFromMessageWarnsAndDropsUnavailableInlineFiles(t *testing.T) {
+	logs := captureACPWarnLogs(t)
+
+	tests := []struct {
+		name         string
+		capabilities acpsdk.PromptCapabilities
+		maxBytes     int64
+		data         []byte
+		wantLog      string
+	}{
+		{
+			name:    "capability disabled",
+			data:    []byte("inline"),
+			wantLog: "inline file resource is not supported by agent",
+		},
+		{
+			name:         "inline resources disabled",
+			capabilities: acpsdk.PromptCapabilities{EmbeddedContext: true},
+			data:         []byte("inline"),
+			wantLog:      "inline file resource exceeds limit",
+		},
+		{
+			name:         "over limit",
+			capabilities: acpsdk.PromptCapabilities{EmbeddedContext: true},
+			maxBytes:     3,
+			data:         []byte("inline"),
+			wantLog:      "inline file resource exceeds limit",
+		},
+	}
+	for _, test := range tests {
+		message := model.Message{
+			Content: "inspect",
+			ContentParts: []model.ContentPart{{
+				Type: model.ContentTypeFile,
+				File: &model.File{
+					Name:     "notes.txt",
+					Data:     test.data,
+					MimeType: "text/plain",
+				},
+			}},
+		}
+		blocks, err := promptContentFromMessage(
+			context.Background(),
+			message,
+			test.capabilities,
+			test.maxBytes,
+		)
+		require.NoError(t, err, test.name)
+		require.Len(t, blocks, 1, test.name)
+		require.Equal(t, "inspect", blocks[0].Text.Text, test.name)
+		require.Contains(t, logs.String(), test.wantLog, test.name)
+		logs.reset()
+	}
+}
+
+func TestPromptContentFromMessageSupportsAdvertisedMedia(t *testing.T) {
+	t.Parallel()
+
+	imageData := []byte("image-bytes")
+	audioData := []byte("audio-bytes")
+	message := model.Message{
+		Content: "inspect",
+		ContentParts: []model.ContentPart{
+			{
+				Type:  model.ContentTypeImage,
+				Image: &model.Image{Data: imageData, Format: "png"},
+			},
+			{
+				Type:  model.ContentTypeAudio,
+				Audio: &model.Audio{Data: audioData, Format: "wav"},
+			},
+		},
+	}
+	blocks, err := promptContentFromMessage(
+		context.Background(),
+		message,
+		acpsdk.PromptCapabilities{Image: true, Audio: true},
+		defaultPromptInlineResourceMaxBytes,
+	)
+	require.NoError(t, err)
+	require.Len(t, blocks, 3)
+	require.Equal(t, "inspect", blocks[0].Text.Text)
+	require.NotNil(t, blocks[1].Image)
+	require.Equal(t, base64.StdEncoding.EncodeToString(imageData), blocks[1].Image.Data)
+	require.Equal(t, "image/png", blocks[1].Image.MimeType)
+	require.NotNil(t, blocks[2].Audio)
+	require.Equal(t, base64.StdEncoding.EncodeToString(audioData), blocks[2].Audio.Data)
+	require.Equal(t, "audio/wav", blocks[2].Audio.MimeType)
+}
+
+func TestPromptContentFromMessageConvertsURLMedia(t *testing.T) {
+	t.Parallel()
+
+	t.Run("data URL", func(t *testing.T) {
+		t.Parallel()
+
+		message := model.Message{
+			ContentParts: []model.ContentPart{
+				{
+					Type: model.ContentTypeImage,
+					Image: &model.Image{
+						URL: "data:image/png;base64," +
+							base64.StdEncoding.EncodeToString([]byte("image-bytes")),
+					},
+				},
+				{
+					Type: model.ContentTypeAudio,
+					Audio: &model.Audio{
+						URL: "data:audio/wav;base64," +
+							base64.StdEncoding.EncodeToString([]byte("audio-bytes")),
+					},
+				},
+			},
+		}
+		blocks, err := promptContentFromMessage(
+			context.Background(),
+			message,
+			acpsdk.PromptCapabilities{Image: true, Audio: true},
+			defaultPromptInlineResourceMaxBytes,
+		)
+		require.NoError(t, err)
+		require.Len(t, blocks, 2)
+		require.Equal(t,
+			base64.StdEncoding.EncodeToString([]byte("image-bytes")),
+			blocks[0].Image.Data)
+		require.Equal(t, "image/png", blocks[0].Image.MimeType)
+		require.Equal(t,
+			base64.StdEncoding.EncodeToString([]byte("audio-bytes")),
+			blocks[1].Audio.Data)
+		require.Equal(t, "audio/wav", blocks[1].Audio.MimeType)
+	})
+
+	t.Run("remote URL", func(t *testing.T) {
+		t.Parallel()
+
+		message := model.Message{
+			ContentParts: []model.ContentPart{
+				{
+					Type:  model.ContentTypeImage,
+					Image: &model.Image{URL: "https://example.test/image.png"},
+				},
+				{
+					Type:  model.ContentTypeAudio,
+					Audio: &model.Audio{URL: "https://example.test/audio.mp3"},
+				},
+			},
+		}
+		blocks, err := promptContentFromMessage(
+			context.Background(),
+			message,
+			acpsdk.PromptCapabilities{Image: true, Audio: true},
+			defaultPromptInlineResourceMaxBytes,
+		)
+		require.NoError(t, err)
+		require.Len(t, blocks, 2)
+		require.Equal(t, "image.png", blocks[0].ResourceLink.Name)
+		require.Equal(t, "https://example.test/image.png", blocks[0].ResourceLink.Uri)
+		require.Equal(t, "audio.mp3", blocks[1].ResourceLink.Name)
+		require.Equal(t, "https://example.test/audio.mp3", blocks[1].ResourceLink.Uri)
+	})
+}
+
+func TestPromptContentFromMessageWarnsAndDropsUnadvertisedMedia(t *testing.T) {
+	logs := captureACPWarnLogs(t)
+
+	message := model.Message{
+		Content: "inspect",
+		ContentParts: []model.ContentPart{
+			{
+				Type:  model.ContentTypeImage,
+				Image: &model.Image{URL: "https://example.test/image.png"},
+			},
+			{
+				Type:  model.ContentTypeAudio,
+				Audio: &model.Audio{URL: "https://example.test/audio.mp3"},
+			},
+		},
+	}
+	blocks, err := promptContentFromMessage(
+		context.Background(),
+		message,
+		acpsdk.PromptCapabilities{},
+		defaultPromptInlineResourceMaxBytes,
+	)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+	require.Equal(t, "inspect", blocks[0].Text.Text)
+	require.Contains(t, logs.String(), "prompt media is not supported by agent")
+	require.Contains(t, logs.String(), "media_type=image")
+	require.Contains(t, logs.String(), "media_type=audio")
+}
+
 func TestPromptContentFromMessageRejectsUnsupportedContent(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		message model.Message
-		want    string
+		name         string
+		message      model.Message
+		capabilities acpsdk.PromptCapabilities
+		want         string
 	}{
 		{name: "empty", want: "prompt is empty"},
 		{
-			name: "image",
+			name: "video",
 			message: model.Message{
 				ContentParts: []model.ContentPart{{
-					Type:  model.ContentTypeImage,
-					Image: &model.Image{URL: "https://example.test/image.png"},
+					Type:  model.ContentTypeVideo,
+					Video: &model.Video{URL: "https://example.test/video.mp4"},
 				}},
 			},
 			want: "is not supported",
+		},
+		{
+			name: "nil image",
+			message: model.Message{
+				ContentParts: []model.ContentPart{{
+					Type: model.ContentTypeImage,
+				}},
+			},
+			capabilities: acpsdk.PromptCapabilities{Image: true},
+			want:         "has no image",
+		},
+		{
+			name: "empty image",
+			message: model.Message{
+				ContentParts: []model.ContentPart{{
+					Type:  model.ContentTypeImage,
+					Image: &model.Image{},
+				}},
+			},
+			capabilities: acpsdk.PromptCapabilities{Image: true},
+			want:         "image content is empty",
 		},
 		{
 			name: "file without URL",
@@ -86,7 +372,7 @@ func TestPromptContentFromMessageRejectsUnsupportedContent(t *testing.T) {
 					File: &model.File{Name: "notes.txt"},
 				}},
 			},
-			want: "resource link URL",
+			want: "has no URL or data",
 		},
 		{
 			name: "nil file",
@@ -102,7 +388,12 @@ func TestPromptContentFromMessageRejectsUnsupportedContent(t *testing.T) {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := promptContentFromMessage(test.message)
+			_, err := promptContentFromMessage(
+				context.Background(),
+				test.message,
+				test.capabilities,
+				defaultPromptInlineResourceMaxBytes,
+			)
 			require.ErrorContains(t, err, test.want)
 		})
 	}

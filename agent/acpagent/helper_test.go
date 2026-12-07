@@ -249,6 +249,17 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			promptCount++
+			if mode == "prompt_media_echo" {
+				encoded, err := json.Marshal(params.Prompt)
+				if err != nil {
+					writeHelperError(request.ID, acpsdk.NewInternalError(err.Error()))
+					continue
+				}
+				writeHelperNotification(
+					params.SessionId,
+					acpsdk.UpdateAgentMessageText(string(encoded)),
+				)
+			}
 			if mode == "prompt_process_exit" {
 				exitMarker := os.Getenv("ACP_HELPER_PROCESS_EXIT_MARKER")
 				if exitMarker == "" {
@@ -559,10 +570,17 @@ func helperInitializeResponseForMode(mode string) acpsdk.InitializeResponse {
 	if mode == "new_only" {
 		loadSession = false
 	}
+	promptCapabilities := acpsdk.PromptCapabilities{}
+	if mode == "prompt_media_echo" {
+		promptCapabilities.Image = true
+		promptCapabilities.Audio = true
+		promptCapabilities.EmbeddedContext = true
+	}
 	return acpsdk.InitializeResponse{
 		ProtocolVersion: supportedProtocolVersion,
 		AgentCapabilities: acpsdk.AgentCapabilities{
 			LoadSession:         loadSession,
+			PromptCapabilities:  promptCapabilities,
 			SessionCapabilities: sessionCapabilities,
 		},
 		AgentInfo: &acpsdk.Implementation{

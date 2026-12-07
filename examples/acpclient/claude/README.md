@@ -96,12 +96,12 @@ Rows marked *unstable* are non-final ACP extensions and may change.
 | Initialization | `initialize` | ✓ | Protocol v1; returns `agentInfo`, `authMethods`, and `agentCapabilities`. |
 | Transport | newline-delimited JSON-RPC over stdio | ✓ | One adapter process can serve multiple ACP sessions and starts the bundled Claude Code CLI through the Claude Agent SDK. |
 | Baseline session | `session/new` | ✓ | Requires an absolute `cwd`; creates a Claude SDK session. Missing credentials may first fail on `session/prompt`, not here. |
-| Baseline session | `session/prompt` | ✓ | Accepts text, images, embedded context, resource links, and slash commands. `acpagent` sends text and file resource links only. |
+| Baseline session | `session/prompt` | ✓ | Accepts text, images, embedded context, resource links, and slash commands. `acpagent` sends text, URL-backed file links, and data-only embedded files. |
 | Baseline session | `session/cancel` | ✓ | Cancels the active Claude turn. |
 | Baseline session | `session/update` | ✓ | Streams messages, thoughts, tool calls, plans, and config-option changes; final usage is read from the prompt response. |
 | `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; replays stored history and starts a new query for the saved session. Used only when `session/resume` is unavailable. |
-| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` rejects image content parts instead of sending them. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends file parts as resource links, not embedded resources. |
+| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; `acpagent` sends image blocks for inline image data and data URLs, and resource links for other image URLs. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `acpagent` sends data-only file parts as embedded resources and URL-backed files as resource links. |
 | `agentCapabilities.promptCapabilities` | `audio` | ✗ | `false`. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✓ | `true`; streamable HTTP MCP servers are supported. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✓ | `true`; SSE MCP servers are supported. |

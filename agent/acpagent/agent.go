@@ -23,16 +23,17 @@ import (
 
 // ACPAgent adapts an external ACP agent process to agent.Agent.
 type ACPAgent struct {
-	config                 processConfig
-	authMethodSelector     AuthMethodSelector
-	terminalAuthHandler    TerminalAuthHandler
-	sessions               *acpSessionStore
-	sessionAcquireTimeout  time.Duration
-	eventChannelBufferSize int
-	launchFingerprint      string
-	connections            *connectionManager
-	closeOnce              sync.Once
-	closeErr               error
+	config                       processConfig
+	authMethodSelector           AuthMethodSelector
+	terminalAuthHandler          TerminalAuthHandler
+	sessions                     *acpSessionStore
+	sessionAcquireTimeout        time.Duration
+	eventChannelBufferSize       int
+	promptInlineResourceMaxBytes int64
+	launchFingerprint            string
+	connections                  *connectionManager
+	closeOnce                    sync.Once
+	closeErr                     error
 }
 
 var _ agent.Agent = (*ACPAgent)(nil)
@@ -47,6 +48,9 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 	}
 	if options.sessionAcquireTimeout <= 0 {
 		return nil, errors.New("acpagent: session acquire timeout must be positive")
+	}
+	if options.promptInlineResourceMaxBytes < 0 {
+		return nil, errors.New("acpagent: prompt inline resource max bytes must not be negative")
 	}
 	config := processConfig{
 		Name:              name,
@@ -75,19 +79,21 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"initialize_timeout", config.InitializeTimeout,
 		"session_acquire_timeout", options.sessionAcquireTimeout,
 		"event_channel_buffer_size", options.eventChannelBufferSize,
+		"prompt_inline_resource_max_bytes", options.promptInlineResourceMaxBytes,
 		"terminal_auth", options.terminalAuthHandler != nil,
 		"auth_selector", options.authMethodSelector != nil,
 		"launch_fingerprint", launchFingerprint,
 	)
 	sessions := newACPSessionStore()
 	return &ACPAgent{
-		config:                 config,
-		authMethodSelector:     options.authMethodSelector,
-		terminalAuthHandler:    options.terminalAuthHandler,
-		sessions:               sessions,
-		sessionAcquireTimeout:  options.sessionAcquireTimeout,
-		eventChannelBufferSize: options.eventChannelBufferSize,
-		launchFingerprint:      launchFingerprint,
+		config:                       config,
+		authMethodSelector:           options.authMethodSelector,
+		terminalAuthHandler:          options.terminalAuthHandler,
+		sessions:                     sessions,
+		sessionAcquireTimeout:        options.sessionAcquireTimeout,
+		eventChannelBufferSize:       options.eventChannelBufferSize,
+		promptInlineResourceMaxBytes: options.promptInlineResourceMaxBytes,
+		launchFingerprint:            launchFingerprint,
 		connections: newConnectionManager(
 			config,
 			options.stderr,
@@ -123,14 +129,24 @@ func (a *ACPAgent) Run(
 	fields := invocationLogFields(invocation)
 	fields = append(fields, "content_parts", len(invocation.Message.ContentParts))
 	debugContext(ctx, "acpagent: starting invocation", fields...)
-	content, err := promptContentFromMessage(invocation.Message)
-	if err != nil {
+	if err := validatePromptMessage(invocation.Message); err != nil {
 		fields = append(fields, "error", err)
 		warnContext(ctx, "acpagent: failed to build prompt", fields...)
 		return nil, err
 	}
 	session, err := a.acquireSession(ctx, invocation)
 	if err != nil {
+		return nil, err
+	}
+	content, err := promptContentFromMessage(
+		ctx,
+		invocation.Message,
+		session.process.agentDescriptor.agentCapabilities.PromptCapabilities,
+		a.promptInlineResourceMaxBytes,
+	)
+	if err != nil {
+		fields = append(fields, "error", err)
+		warnContext(ctx, "acpagent: failed to build prompt", fields...)
 		return nil, err
 	}
 	runCtx := agent.CloneContext(ctx)
