@@ -77,7 +77,7 @@ func managedRunnerCompleted(out string) bool {
 func graphCheckpoint(t *testing.T, f fixture) {
 	out := f.execute(t, "graph/checkpoint", "demo\nexit\n", "-storage", "memory")
 	if !checkpointRestored(out) {
-		t.Fatalf("expected the fork to resume only the final node with counter=3, steps=4:\n%s", f.diagnostic([]byte(out)))
+		t.Fatalf("expected a fork from step 1 to resume and finish with counter=3, steps=4:\n%s", f.diagnostic([]byte(out)))
 	}
 }
 
@@ -87,9 +87,15 @@ func checkpointRestored(out string) bool {
 	if !ok || ids == nil || ids[1] == ids[2] || !strings.Contains(branch, "   Using checkpoint: "+ids[2]+"\n") || strings.Contains(out, "❌") {
 		return false
 	}
+	// Match the fork's parent against the checkpoint listed for step 1.
+	parent := regexp.MustCompile(`(?m)^\d+\. ID: (\S+)\n   Namespace: [^\n]+\n   Created: [^\n]+ \| Source: loop \| Step: 1$`).FindStringSubmatch(branch)
+	if parent == nil || parent[1] != ids[2] {
+		return false
+	}
 	_, execution, ok := strings.Cut(resume, "Resuming workflow from lineage: "+ids[3]+", checkpoint: "+ids[1]+"\n")
 	return ok && strings.Contains(execution, "🔄 Resuming workflow from checkpoint\n") &&
-		strings.Count(execution, "🔧 Executing node: ") == 1 &&
+		!strings.Contains(execution, "🔧 Executing node: increment1\n") &&
+		!strings.Contains(execution, "🔧 Executing node: increment2\n") &&
 		strings.Contains(execution, "✅ final: Workflow complete, counter=3, total steps=4\n") &&
 		strings.Contains(execution, "✅ Demo completed successfully!")
 }

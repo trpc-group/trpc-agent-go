@@ -50,7 +50,7 @@ go test -count=1 -v -run '^TestCatalog$' . -smoke-inventory
 以下记录均为**未修改的官方示例**本身存在的真实问题（本套件不改 `examples/`，留待独立 PR 修复）：
 
 1. **`examples/graph/checkpoint/main.go`（对应场景 `graph_checkpoint`，未修复原示例下必红）**
-   - **根因**：`runDemo()`（第 `1173` 行）与 `branchCheckpoint()`（第 `768` 行）构造 `graph.NewCheckpointConfig(demoLineage)` 时漏传当前 `Namespace`（`checkpoint-demo`），导致 `GetTuple` 返回空；同时分支应从终态的父 checkpoint 分叉而非已结束的终态节点。
+   - **根因**：`runDemo()`（第 `1173` 行）与 `branchCheckpoint()`（第 `768` 行）构造 `graph.NewCheckpointConfig(demoLineage)` 时漏传当前 `Namespace`（`checkpoint-demo`），导致 `GetTuple` 返回空；示例 README 约定从 step 1 的 checkpoint 分叉，随后从新分支恢复到完成。
    - **现象**：示例打印 `No checkpoint found for branching` 跳过分支恢复，随后仍打印 `✅ Demo completed successfully!`；冒烟测试 `graph_checkpoint` 已将其有效拦截为 FAIL。
 2. **`examples/context_compaction_recovery/main.go`（对应场景 `compaction_recovery`，未修复原示例下必红）**
    - **根因**：第 `477` 行（`verifyCapturedRequests`）及第 `420` 行（`verifyOriginalToolResult`）仍硬编码匹配旧占位符 `"Historical tool result omitted to save context"`，而框架已改为 `"[elided] Previous tool call ..."`。

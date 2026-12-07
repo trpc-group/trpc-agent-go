@@ -23,7 +23,8 @@ import (
 // Keep known false positives reproducible without a provider or model credentials.
 func TestExampleEvidence(t *testing.T) {
 	const tag = "SMOKE-123"
-	const checkpoint = "   Using checkpoint: parent\n   Branched checkpoint ID: fork\n   Parent checkpoint ID: parent\n   Lineage ID (unchanged): lineage\n7️⃣ Resuming from branched checkpoint...\n🔄 Resuming workflow from lineage: lineage, checkpoint: fork\n🔄 Resuming workflow from checkpoint\n🔧 Executing node: final\n✅ final: Workflow complete, counter=3, total steps=4\n✅ Demo completed successfully!\n"
+	const checkpoint = "3. ID: parent\n   Namespace: checkpoint-demo\n   Created: 10:01:21 | Source: loop | Step: 1\n" +
+		"   Using checkpoint: parent\n   Branched checkpoint ID: fork\n   Parent checkpoint ID: parent\n   Lineage ID (unchanged): lineage\n7️⃣ Resuming from branched checkpoint...\n🔄 Resuming workflow from lineage: lineage, checkpoint: fork\n🔄 Resuming workflow from checkpoint\n🔧 Executing node: increment3\n🔧 Executing node: final\n✅ final: Workflow complete, counter=3, total steps=4\n✅ Demo completed successfully!\n"
 	const todo = "Assistant:   [tool-call] todo_write {}\nYou: ----- Current checklist -----\n- [x] Check logs\n- [ ] Deploy patch\n-----------------------------\n"
 	const steer = "Queued steer message: " + tag + "\n[steer] queued extra user message\n[tool] loading brief for Atlas\n[assistant] Approved: " + tag + "\n[run] runner completion\n"
 	const add = "   • memory_add (ID: write)\n✅ Memory tool response (ID: write): {\"memory\":\"" + tag + "\"}\n"
@@ -130,6 +131,9 @@ func TestExampleEvidence(t *testing.T) {
 		{"checkpoint", checkpointRestored, checkpoint, []string{
 			"Workflow completed with counter: 3\nNo checkpoint found for branching\n✅ Demo completed successfully!",
 			strings.Replace(checkpoint, "checkpoint: fork", "checkpoint: parent", 1),
+			strings.Replace(checkpoint, "3. ID: parent", "3. ID: another", 1),
+			strings.Replace(checkpoint, "Step: 1", "Step: 3", 1),
+			strings.Replace(checkpoint, "counter=3, total steps=4", "counter=2, total steps=3", 1),
 			strings.Replace(checkpoint, "🔧 Executing node: final", "🔧 Executing node: increment1\n🔧 Executing node: final", 1),
 		}},
 		{"todo", checklistSaved, todo, []string{

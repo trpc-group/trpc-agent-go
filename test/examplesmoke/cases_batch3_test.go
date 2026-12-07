@@ -10,7 +10,9 @@
 package examplesmoke
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -252,14 +254,25 @@ func externalToolResumed(out string) bool {
 
 func summaryExample(t *testing.T, f fixture) {
 	token := randomSmokeToken(t, "SUM")
-	stdin := "Record this project code: " + token + ". Reply OK.\n" +
-		"/summary\n" +
-		"/show\n" +
-		"/exit\n"
-	out := f.execute(
-		t,
-		"summary",
-		stdin,
+	out := f.executeInteractive(t, "summary", f.dir, nil, func(ctx context.Context, stdin io.Writer) error {
+		if _, err := fmt.Fprintf(stdin, "Record this project code: %s. Reply OK.\n", token); err != nil {
+			return err
+		}
+		// The chat is streamed; the automatic summary is a non-streaming request.
+		// Finish that exchange before issuing a forced summary and exiting.
+		if err := f.proxy.WaitFor(ctx, func(exs []recordedExchange) bool {
+			for _, ex := range exs {
+				if ex.Kind == "chat" && (!ex.Stream || ex.Err != "" || ex.StatusCode >= 400) {
+					return true
+				}
+			}
+			return false
+		}); err != nil {
+			return fmt.Errorf("wait for automatic session summary: %w", err)
+		}
+		_, err := io.WriteString(stdin, "/summary\n/show\n/exit\n")
+		return err
+	},
 		"-model", f.chat["MODEL_NAME"],
 		"-events", "1",
 	)
