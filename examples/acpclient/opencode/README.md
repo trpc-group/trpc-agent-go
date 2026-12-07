@@ -129,13 +129,13 @@ marked *unstable* are non-final ACP extensions and may change.
 | Initialization | `initialize` | ✓ | Protocol v1; returns `agentInfo`, `authMethods`, and `agentCapabilities`, plus OpenCode `_meta` extensions. |
 | Transport | newline-delimited JSON-RPC over stdio | ✓ | One process serves many ACP sessions; uses a private server, opens no network port, and exits when stdin closes. |
 | Baseline session | `session/new` | ✓ | Requires an absolute `cwd`; loads that directory's models, agents, commands, skills, plugins, and MCP config. |
-| Baseline session | `session/prompt` | ✓ | Accepts text, images, embedded resources, and resource links; `/<command>` runs an available command. `acpagent` sends only text and file resource links. |
+| Baseline session | `session/prompt` | ✓ | Accepts text, images, embedded resources, and resource links; `/<command>` runs an available command. `acpagent` sends advertised image blocks and embedded data-only files. |
 | Baseline session | `session/cancel` | ✓ | Ends the active prompt with `stopReason: "cancelled"`; `$/cancel_request` does the same. |
 | Baseline session | `session/update` | ✓ | Sends message, tool-call, command, usage, session-info, and child-session updates; this example surfaces only messages, reasoning, tool calls, plans, and config changes. |
 | `agentCapabilities` | `loadSession` / `session/load` | ✓ | `true`; replays saved messages and requires the session's original `cwd`. `acpagent` uses it only after `session/resume` is unavailable. |
-| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; image `data` is attached, and image `uri` is handled as a resource link. `acpagent` rejects image content parts instead of sending them. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `resource` blocks and assistant-audience text are treated as context. `acpagent` sends file parts as resource links. |
-| `agentCapabilities.promptCapabilities` | `audio` | ✗ | `false`; audio blocks are ignored, and `acpagent` rejects audio content parts. |
+| `agentCapabilities.promptCapabilities` | `image` | ✓ | `true`; image `data` is attached as an image block, and image `uri` is handled as a resource link. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✓ | `true`; `resource` blocks and assistant-audience text are treated as context. `acpagent` sends data-only file parts as embedded resources. |
+| `agentCapabilities.promptCapabilities` | `audio` | ✗ | `false`; `acpagent` drops audio content parts with a warning. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✓ | `true`; stdio and HTTP servers may be passed in session lifecycle requests; HTTP headers are forwarded without OAuth. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✗ | `false`. |
 | `agentCapabilities.mcpCapabilities` | `acp` (unstable) | ✗ | Not advertised; MCP over ACP is unsupported. |

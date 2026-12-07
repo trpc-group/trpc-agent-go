@@ -236,7 +236,7 @@ example or `acpagent` does not use a supported capability.
 | `agentCapabilities` | `loadSession` / `session/load` | ✗ | Not advertised; use `session/resume`. |
 | `agentCapabilities.promptCapabilities` | `image` | ✗ | `false` in the verified profile; image support depends on the configured route and attachment store. |
 | `agentCapabilities.promptCapabilities` | `audio` | ✗ | `false`. |
-| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✗ | `false`; `acpagent` sends file parts as resource links. |
+| `agentCapabilities.promptCapabilities` | `embeddedContext` | ✗ | `false`; URL-backed files use resource links and data-only files are dropped with a warning. |
 | `agentCapabilities.mcpCapabilities` | `http` | ✓ | `true`; Streamable HTTP MCP servers are supported. |
 | `agentCapabilities.mcpCapabilities` | `sse` | ✗ | Not advertised. |
 | `agentCapabilities.mcpCapabilities` | `acp` | ✗ | Not advertised; MCP over the existing ACP connection is unsupported. |

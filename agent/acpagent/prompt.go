@@ -11,9 +11,16 @@ package acpagent
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -34,7 +41,50 @@ type promptResult struct {
 	err      error
 }
 
-func promptContentFromMessage(message model.Message) ([]acpsdk.ContentBlock, error) {
+func validatePromptMessage(message model.Message) error {
+	hasContent := message.Content != ""
+	for index, part := range message.ContentParts {
+		switch part.Type {
+		case model.ContentTypeText:
+			if part.Text != nil && *part.Text != "" {
+				hasContent = true
+			}
+		case model.ContentTypeImage, model.ContentTypeAudio:
+			hasContent = true
+		case model.ContentTypeFile:
+			hasContent = true
+			if part.File == nil {
+				return fmt.Errorf("acpagent: content part %d has no file", index)
+			}
+			if strings.TrimSpace(part.File.URL) == "" && len(part.File.Data) == 0 {
+				return fmt.Errorf(
+					"acpagent: content part %d file has no URL or data",
+					index,
+				)
+			}
+		default:
+			return fmt.Errorf(
+				"acpagent: content part %d type %q is not supported",
+				index,
+				part.Type,
+			)
+		}
+	}
+	if !hasContent {
+		return errors.New("acpagent: invocation prompt is empty")
+	}
+	return nil
+}
+
+func promptContentFromMessage(
+	ctx context.Context,
+	message model.Message,
+	capabilities acpsdk.PromptCapabilities,
+	inlineResourceMaxBytes int64,
+) ([]acpsdk.ContentBlock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	blocks := make([]acpsdk.ContentBlock, 0, 1+len(message.ContentParts))
 	if message.Content != "" {
 		blocks = append(blocks, acpsdk.TextBlock(message.Content))
@@ -45,24 +95,67 @@ func promptContentFromMessage(message model.Message) ([]acpsdk.ContentBlock, err
 			if part.Text != nil && *part.Text != "" {
 				blocks = append(blocks, acpsdk.TextBlock(*part.Text))
 			}
+		case model.ContentTypeImage:
+			if !capabilities.Image {
+				warnUnsupportedPromptMedia(ctx, index, model.ContentTypeImage)
+				continue
+			}
+			block, err := imagePromptBlock(index, part.Image)
+			if err != nil {
+				return nil, err
+			}
+			blocks = append(blocks, block)
+		case model.ContentTypeAudio:
+			if !capabilities.Audio {
+				warnUnsupportedPromptMedia(ctx, index, model.ContentTypeAudio)
+				continue
+			}
+			block, err := audioPromptBlock(index, part.Audio)
+			if err != nil {
+				return nil, err
+			}
+			blocks = append(blocks, block)
 		case model.ContentTypeFile:
 			if part.File == nil {
 				return nil, fmt.Errorf("acpagent: content part %d has no file", index)
 			}
-			if part.File.URL == "" {
+			fileURL := strings.TrimSpace(part.File.URL)
+			if fileURL != "" {
+				name := part.File.Name
+				if name == "" {
+					name = fileURL
+				}
+				block := acpsdk.ResourceLinkBlock(name, fileURL)
+				if part.File.MimeType != "" {
+					mimeType := part.File.MimeType
+					block.ResourceLink.MimeType = &mimeType
+				}
+				blocks = append(blocks, block)
+				continue
+			}
+			if len(part.File.Data) == 0 {
 				return nil, fmt.Errorf(
-					"acpagent: content part %d file has no resource link URL",
+					"acpagent: content part %d file has no URL or data",
 					index,
 				)
 			}
-			name := part.File.Name
-			if name == "" {
-				name = part.File.URL
+			if !capabilities.EmbeddedContext {
+				warnUnsupportedInlineResource(ctx, index)
+				continue
 			}
-			block := acpsdk.ResourceLinkBlock(name, part.File.URL)
-			if part.File.MimeType != "" {
-				mimeType := part.File.MimeType
-				block.ResourceLink.MimeType = &mimeType
+			if inlineResourceMaxBytes == 0 ||
+				int64(len(part.File.Data)) > inlineResourceMaxBytes {
+				warnInlineResourceTooLarge(
+					ctx,
+					index,
+					int64(len(part.File.Data)),
+					inlineResourceMaxBytes,
+				)
+				continue
+			}
+			block, err := embeddedFilePromptBlock(index, part.File)
+			if err != nil {
+				return nil, err
 			}
 			blocks = append(blocks, block)
 		default:
@@ -77,6 +170,352 @@ func promptContentFromMessage(message model.Message) ([]acpsdk.ContentBlock, err
 		return nil, errors.New("acpagent: invocation prompt is empty")
 	}
 	return blocks, nil
+}
+
+func warnUnsupportedPromptMedia(
+	ctx context.Context,
+	index int,
+	contentType model.ContentType,
+) {
+	warnContext(
+		ctx,
+		"acpagent: prompt media is not supported by agent",
+		"content_part", index,
+		"media_type", contentType,
+	)
+}
+
+func warnUnsupportedInlineResource(ctx context.Context, index int) {
+	warnContext(
+		ctx,
+		"acpagent: inline file resource is not supported by agent",
+		"content_part", index,
+		"capability", "embeddedContext",
+	)
+}
+
+func warnInlineResourceTooLarge(
+	ctx context.Context,
+	index int,
+	sizeBytes int64,
+	maxBytes int64,
+) {
+	warnContext(
+		ctx,
+		"acpagent: inline file resource exceeds limit",
+		"content_part", index,
+		"size_bytes", sizeBytes,
+		"max_bytes", maxBytes,
+	)
+}
+
+func embeddedFilePromptBlock(index int, file *model.File) (acpsdk.ContentBlock, error) {
+	if file == nil {
+		return acpsdk.ContentBlock{}, fmt.Errorf("acpagent: content part %d has no file", index)
+	}
+	if len(file.Data) == 0 {
+		return acpsdk.ContentBlock{}, fmt.Errorf(
+			"acpagent: content part %d file content is empty",
+			index,
+		)
+	}
+	resource := acpsdk.EmbeddedResourceResource{}
+	uri := promptInlineResourceURI(file.Name)
+	mimeType := promptFileMIMEType(file.MimeType)
+	if utf8.Valid(file.Data) && isTextResourceMIMEType(mimeType) {
+		textResource := &acpsdk.TextResourceContents{
+			Uri:  uri,
+			Text: string(file.Data),
+		}
+		if mimeType != "" {
+			textResource.MimeType = &mimeType
+		}
+		resource.TextResourceContents = textResource
+	} else {
+		blobResource := &acpsdk.BlobResourceContents{
+			Uri:  uri,
+			Blob: base64.StdEncoding.EncodeToString(file.Data),
+		}
+		if mimeType != "" {
+			blobResource.MimeType = &mimeType
+		}
+		resource.BlobResourceContents = blobResource
+	}
+	return acpsdk.ResourceBlock(resource), nil
+}
+
+func promptInlineResourceURI(name string) string {
+	name = strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	name = strings.TrimLeft(name, "/")
+	if name == "" {
+		name = "attachment"
+	}
+	resourcePath := path.Clean("/" + name)
+	if resourcePath == "/" {
+		resourcePath = "/attachment"
+	}
+	return (&url.URL{Scheme: "file", Path: resourcePath}).String()
+}
+
+func promptFileMIMEType(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if mediaType, _, err := mime.ParseMediaType(value); err == nil {
+		return strings.ToLower(mediaType)
+	}
+	return strings.ToLower(value)
+}
+
+func isTextResourceMIMEType(mediaType string) bool {
+	if strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	switch mediaType {
+	case "application/ecmascript",
+		"application/graphql",
+		"application/javascript",
+		"application/json",
+		"application/sql",
+		"application/toml",
+		"application/x-javascript",
+		"application/x-ndjson",
+		"application/x-yaml",
+		"application/xml",
+		"application/yaml":
+		return true
+	}
+	return strings.HasSuffix(mediaType, "+json") ||
+		strings.HasSuffix(mediaType, "+xml")
+}
+
+func imagePromptBlock(index int, image *model.Image) (acpsdk.ContentBlock, error) {
+	if image == nil {
+		return acpsdk.ContentBlock{}, fmt.Errorf("acpagent: content part %d has no image", index)
+	}
+	rawURL := strings.TrimSpace(image.URL)
+	mediaType := promptMediaMIMEType(image.Format, model.ContentTypeImage)
+	if rawURL != "" {
+		data, dataURLMIMEType, isDataURL, err := decodePromptDataURL(rawURL)
+		if err != nil {
+			return acpsdk.ContentBlock{}, fmt.Errorf(
+				"acpagent: content part %d image data URL: %w",
+				index,
+				err,
+			)
+		}
+		if isDataURL {
+			if mediaType == "" {
+				mediaType = normalizePromptMediaMIMEType(
+					dataURLMIMEType,
+					model.ContentTypeImage,
+				)
+			}
+			if mediaType == "" {
+				mediaType = detectedPromptMediaMIMEType(data, model.ContentTypeImage)
+			}
+			if mediaType == "" {
+				return acpsdk.ContentBlock{}, fmt.Errorf(
+					"acpagent: content part %d image MIME type is empty",
+					index,
+				)
+			}
+			return acpsdk.ImageBlock(
+				base64.StdEncoding.EncodeToString(data),
+				mediaType,
+			), nil
+		}
+		return promptMediaResourceLink(rawURL, mediaType), nil
+	}
+	if len(image.Data) == 0 {
+		return acpsdk.ContentBlock{}, fmt.Errorf("acpagent: content part %d image content is empty", index)
+	}
+	if mediaType == "" {
+		mediaType = detectedPromptMediaMIMEType(image.Data, model.ContentTypeImage)
+	}
+	if mediaType == "" {
+		return acpsdk.ContentBlock{}, fmt.Errorf(
+			"acpagent: content part %d image MIME type is empty",
+			index,
+		)
+	}
+	return acpsdk.ImageBlock(
+		base64.StdEncoding.EncodeToString(image.Data),
+		mediaType,
+	), nil
+}
+
+func audioPromptBlock(index int, audio *model.Audio) (acpsdk.ContentBlock, error) {
+	if audio == nil {
+		return acpsdk.ContentBlock{}, fmt.Errorf("acpagent: content part %d has no audio", index)
+	}
+	rawURL := strings.TrimSpace(audio.URL)
+	mediaType := promptMediaMIMEType(audio.Format, model.ContentTypeAudio)
+	if rawURL != "" {
+		data, dataURLMIMEType, isDataURL, err := decodePromptDataURL(rawURL)
+		if err != nil {
+			return acpsdk.ContentBlock{}, fmt.Errorf(
+				"acpagent: content part %d audio data URL: %w",
+				index,
+				err,
+			)
+		}
+		if isDataURL {
+			if mediaType == "" {
+				mediaType = normalizePromptMediaMIMEType(
+					dataURLMIMEType,
+					model.ContentTypeAudio,
+				)
+			}
+			if mediaType == "" {
+				mediaType = detectedPromptMediaMIMEType(data, model.ContentTypeAudio)
+			}
+			if mediaType == "" {
+				return acpsdk.ContentBlock{}, fmt.Errorf(
+					"acpagent: content part %d audio MIME type is empty",
+					index,
+				)
+			}
+			return acpsdk.AudioBlock(
+				base64.StdEncoding.EncodeToString(data),
+				mediaType,
+			), nil
+		}
+		return promptMediaResourceLink(rawURL, mediaType), nil
+	}
+	if len(audio.Data) == 0 {
+		return acpsdk.ContentBlock{}, fmt.Errorf("acpagent: content part %d audio content is empty", index)
+	}
+	if mediaType == "" {
+		mediaType = detectedPromptMediaMIMEType(audio.Data, model.ContentTypeAudio)
+	}
+	if mediaType == "" {
+		return acpsdk.ContentBlock{}, fmt.Errorf(
+			"acpagent: content part %d audio MIME type is empty",
+			index,
+		)
+	}
+	return acpsdk.AudioBlock(
+		base64.StdEncoding.EncodeToString(audio.Data),
+		mediaType,
+	), nil
+}
+
+func promptMediaResourceLink(rawURL, mediaType string) acpsdk.ContentBlock {
+	block := acpsdk.ResourceLinkBlock(promptResourceName(rawURL), rawURL)
+	if mediaType != "" {
+		block.ResourceLink.MimeType = &mediaType
+	}
+	return block
+}
+
+func promptResourceName(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err == nil {
+		if name := path.Base(parsed.Path); name != "." && name != "/" && name != "" {
+			return name
+		}
+	}
+	return rawURL
+}
+
+func promptMediaMIMEType(format string, contentType model.ContentType) string {
+	value := strings.TrimSpace(format)
+	if value == "" {
+		return ""
+	}
+	if strings.Contains(value, "/") {
+		if mediaType, _, err := mime.ParseMediaType(value); err == nil {
+			return normalizePromptMediaMIMEType(mediaType, contentType)
+		}
+		return normalizePromptMediaMIMEType(value, contentType)
+	}
+	value = strings.TrimPrefix(strings.ToLower(value), ".")
+	switch contentType {
+	case model.ContentTypeImage:
+		switch value {
+		case "jpg", "jpeg":
+			return "image/jpeg"
+		case "svg":
+			return "image/svg+xml"
+		case "tif":
+			return "image/tiff"
+		default:
+			return "image/" + value
+		}
+	case model.ContentTypeAudio:
+		switch value {
+		case "mp3", "mpeg":
+			return "audio/mpeg"
+		case "wave":
+			return "audio/wav"
+		case "m4a":
+			return "audio/mp4"
+		default:
+			return "audio/" + value
+		}
+	default:
+		return ""
+	}
+}
+
+func normalizePromptMediaMIMEType(
+	mediaType string,
+	contentType model.ContentType,
+) string {
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	switch contentType {
+	case model.ContentTypeImage:
+		if mediaType == "image/jpg" {
+			return "image/jpeg"
+		}
+	case model.ContentTypeAudio:
+		if mediaType == "audio/mp3" {
+			return "audio/mpeg"
+		}
+	}
+	return mediaType
+}
+
+func detectedPromptMediaMIMEType(data []byte, contentType model.ContentType) string {
+	mediaType := strings.ToLower(strings.TrimSpace(http.DetectContentType(data)))
+	if !strings.HasPrefix(mediaType, string(contentType)+"/") {
+		return ""
+	}
+	return mediaType
+}
+
+func decodePromptDataURL(raw string) ([]byte, string, bool, error) {
+	if !strings.HasPrefix(strings.ToLower(raw), "data:") {
+		return nil, "", false, nil
+	}
+	comma := strings.IndexByte(raw, ',')
+	if comma < 0 {
+		return nil, "", true, errors.New("missing comma")
+	}
+	header := raw[len("data:"):comma]
+	parts := strings.Split(header, ";")
+	mediaType := strings.TrimSpace(parts[0])
+	isBase64 := false
+	for _, part := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(part), "base64") {
+			isBase64 = true
+			break
+		}
+	}
+	if !isBase64 {
+		return nil, "", true, errors.New("payload is not base64 encoded")
+	}
+	payload := raw[comma+1:]
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(payload)
+	}
+	if err != nil {
+		return nil, "", true, fmt.Errorf("decode base64 payload: %w", err)
+	}
+	return data, strings.ToLower(mediaType), true, nil
 }
 
 func (a *ACPAgent) runPrompt(

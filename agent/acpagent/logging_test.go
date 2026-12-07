@@ -133,6 +133,11 @@ type capturedErrorLogs struct {
 	messages []string
 }
 
+type capturedWarnLogs struct {
+	mu       sync.Mutex
+	messages []string
+}
+
 func captureACPErrorLogs(t *testing.T) *capturedErrorLogs {
 	t.Helper()
 
@@ -149,8 +154,36 @@ func captureACPErrorLogs(t *testing.T) *capturedErrorLogs {
 	return capture
 }
 
+func captureACPWarnLogs(t *testing.T) *capturedWarnLogs {
+	t.Helper()
+
+	capture := &capturedWarnLogs{}
+	original := log.WarnContext
+	log.WarnContext = func(_ context.Context, args ...any) {
+		capture.mu.Lock()
+		capture.messages = append(capture.messages, fmt.Sprint(args...))
+		capture.mu.Unlock()
+	}
+	t.Cleanup(func() {
+		log.WarnContext = original
+	})
+	return capture
+}
+
 func (c *capturedErrorLogs) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.Join(c.messages, "\n")
+}
+
+func (c *capturedWarnLogs) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(c.messages, "\n")
+}
+
+func (c *capturedWarnLogs) reset() {
+	c.mu.Lock()
+	c.messages = nil
+	c.mu.Unlock()
 }

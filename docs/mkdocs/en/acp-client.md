@@ -160,9 +160,28 @@ The current adapter converts:
 
 - message text to ACP text blocks
 - file content parts with a URL to ACP resource links
+- data-only file content parts to ACP embedded resources when the Agent
+  advertises `promptCapabilities.embeddedContext`
+- image and audio content parts when the Agent advertises the corresponding
+  `promptCapabilities`
 
-Images, audio, embedded binary resources, and other content part types are not
-sent. An empty prompt or unsupported content part returns an error.
+Inline image or audio bytes, and base64 data URLs, become ACP image or audio
+blocks. Other URL-backed image or audio content becomes an ACP resource link,
+because ACP image and audio blocks carry inline media. When the Agent does not
+advertise the matching prompt capability, that media part is dropped and a
+warning is logged so the remaining text can still be sent.
+
+URL-backed file parts always use ACP resource links. A file part with no URL is
+embedded only when it has data and the Agent advertises `embeddedContext`.
+Textual MIME types use embedded text resources; other payloads use base64 blob
+resources. Inline file resources default to a 1 MiB raw-data limit and are
+dropped with a warning when `embeddedContext` is unavailable or the data exceeds
+the limit. Configure the limit with `WithPromptInlineResourceMaxBytes`; zero
+disables inline file resources.
+
+Malformed advertised media and other unsupported content part types return an
+error. A prompt that has no sendable content after unsupported media or files
+are dropped also returns an error.
 
 Agent message chunks preserve text. Image and audio blocks become framework
 image and audio content parts; embedded text or binary resources become file
@@ -421,6 +440,7 @@ from an internal goroutine while the process is running.
 | `WithWorkDir` | Sets the required absolute working directory. |
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithSessionAcquireTimeout` | Bounds one shared Session acquisition; defaults to five minutes. |
+| `WithPromptInlineResourceMaxBytes` | Sets the raw inline file resource limit; defaults to 1 MiB, zero disables embedded files. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |
 | `WithTerminalAuthHandler` | Enables application-owned terminal authentication; a non-nil handler advertises `auth.terminal`. |

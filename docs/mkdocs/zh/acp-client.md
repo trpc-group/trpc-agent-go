@@ -136,9 +136,24 @@ partial 事件可能在有限投递超时后被丢弃；final response 或 termi
 
 - 消息文本转换为 ACP text block
 - 带 URL 的 file content part 转换为 ACP resource link
+- Agent 声明 `promptCapabilities.embeddedContext` 时，无 URL 且有 data 的 file
+  content part 转换为 ACP embedded resource
+- Agent 声明对应 `promptCapabilities` 时，把 image/audio content part
+  转换为 ACP image/audio block
 
-图片、音频、内嵌二进制资源和其他 content part 类型不会发送。空 Prompt 或不受支持的
-content part 会返回错误。
+inline image/audio 数据和 base64 data URL 会转换为 ACP image/audio block。其他带 URL
+的 image/audio content part 会转换为 ACP resource link，因为 ACP image/audio block
+承载 inline media。Agent 未声明对应 prompt capability 时，该 media part 会被丢弃并
+记录 warning，剩余文本仍可继续发送。
+
+带 URL 的 file content part 始终使用 ACP resource link。无 URL 的 file 只有在包含
+data 且 Agent 声明 `embeddedContext` 时才会内嵌：文本类 MIME 使用 embedded text
+resource，其他 payload 使用 base64 blob resource。inline file resource 默认限制为
+1 MiB 原始数据；capability 不可用或超过限制时会丢弃并记录 warning。可通过
+`WithPromptInlineResourceMaxBytes` 调整上限，设置为 0 会禁用 embedded file。
+
+Agent 已声明能力但 media payload 无效，以及其他不支持的 content part 类型，会返回
+错误。丢弃不支持的 media/file 后没有可发送内容时，也会返回空 Prompt 错误。
 
 Agent message chunk 会保留文本；图片和音频 block 会转换为框架 image/audio content part，
 内嵌文本或二进制资源会转换为 file content part。无效 payload 会使 Prompt 失败，而不是
@@ -357,6 +372,7 @@ writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
 | `WithWorkDir` | 设置必填的绝对工作目录。 |
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithSessionAcquireTimeout` | 限制单次共享 Session 获取；默认五分钟。 |
+| `WithPromptInlineResourceMaxBytes` | 设置 inline file resource 原始数据上限；默认 1 MiB，0 表示禁用 embedded file。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
 | `WithTerminalAuthHandler` | 启用应用侧 Terminal 认证；非 nil handler 会宣告 `auth.terminal`。 |
