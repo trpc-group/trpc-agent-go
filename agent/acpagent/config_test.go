@@ -245,6 +245,27 @@ func TestNewUsesDefaultSessionAcquireTimeout(t *testing.T) {
 	require.NoError(t, acpAgent.Close())
 }
 
+func TestNewEventChannelBufferSize(t *testing.T) {
+	t.Parallel()
+
+	name, options := validACPOptions(t)
+	acpAgent, err := New(
+		name,
+		append(options, WithEventChannelBufferSize(8))...,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 8, acpAgent.eventChannelBufferSize)
+	require.NoError(t, acpAgent.Close())
+
+	acpAgent, err = New(
+		name,
+		append(options, WithEventChannelBufferSize(-1))...,
+	)
+	require.NoError(t, err)
+	require.Equal(t, defaultEventChannelBufferSize, acpAgent.eventChannelBufferSize)
+	require.NoError(t, acpAgent.Close())
+}
+
 func TestNewStderrDefaultsToFrameworkLog(t *testing.T) {
 	t.Parallel()
 

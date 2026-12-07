@@ -18,30 +18,33 @@ import (
 type Option func(*options)
 
 const (
-	defaultInitializeTimeout     = time.Minute
-	defaultSessionAcquireTimeout = 5 * time.Minute
+	defaultInitializeTimeout      = time.Minute
+	defaultSessionAcquireTimeout  = 5 * time.Minute
+	defaultEventChannelBufferSize = 256
 )
 
 type options struct {
-	description           string
-	command               string
-	args                  []string
-	env                   []string
-	workDir               string
-	initializeTimeout     time.Duration
-	sessionAcquireTimeout time.Duration
-	authMethodSelector    AuthMethodSelector
-	terminalAuthHandler   TerminalAuthHandler
-	metaProvider          MetaProvider
-	metaObserver          MetaObserver
-	extensionHandler      ExtensionMethodHandler
-	stderr                io.Writer
+	description            string
+	command                string
+	args                   []string
+	env                    []string
+	workDir                string
+	initializeTimeout      time.Duration
+	sessionAcquireTimeout  time.Duration
+	eventChannelBufferSize int
+	authMethodSelector     AuthMethodSelector
+	terminalAuthHandler    TerminalAuthHandler
+	metaProvider           MetaProvider
+	metaObserver           MetaObserver
+	extensionHandler       ExtensionMethodHandler
+	stderr                 io.Writer
 }
 
 var defaultOptions = options{
-	stderr:                platformStderrWriter{},
-	initializeTimeout:     defaultInitializeTimeout,
-	sessionAcquireTimeout: defaultSessionAcquireTimeout,
+	stderr:                 platformStderrWriter{},
+	initializeTimeout:      defaultInitializeTimeout,
+	sessionAcquireTimeout:  defaultSessionAcquireTimeout,
+	eventChannelBufferSize: defaultEventChannelBufferSize,
 }
 
 // WithDescription sets the agent description reported to the framework.
@@ -98,6 +101,20 @@ func WithInitializeTimeout(timeout time.Duration) Option {
 func WithSessionAcquireTimeout(timeout time.Duration) Option {
 	return func(options *options) {
 		options.sessionAcquireTimeout = timeout
+	}
+}
+
+// WithEventChannelBufferSize sets the default buffer size for event channels
+// returned by Run.
+//
+// A negative size uses the default. Per-run agent.WithEventChannelBufferSize
+// values greater than zero override this setting.
+func WithEventChannelBufferSize(size int) Option {
+	return func(options *options) {
+		if size < 0 {
+			size = defaultEventChannelBufferSize
+		}
+		options.eventChannelBufferSize = size
 	}
 }
 

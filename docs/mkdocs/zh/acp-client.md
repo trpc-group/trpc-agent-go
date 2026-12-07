@@ -118,8 +118,13 @@ Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受
 如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
 完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役
 ACP process，等待中的调用会通过新 process 重新获取 Session。调用方不读取事件
-channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。正常 Prompt 完成时的最终
-事件交付也有时间上限，因此停止读取事件的调用方不能无限持有 ACP Session gate。
+channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。
+
+每次 `Run` 都通过独立投递路径发送事件，对外的 event channel 默认带 256 个缓冲槽，
+可通过 `WithEventChannelBufferSize` 或 `agent.WithEventChannelBufferSize` 调整。
+Prompt 清理和 ACP Session gate 不会因等待事件消费者而无限占用。若消费者停止读取，
+partial 事件可能在有限投递超时后被丢弃；final response 或 terminal error 会单独尝试
+投递，partial 或终态事件被丢弃时会记录 warning。
 
 ## Prompt 内容
 
