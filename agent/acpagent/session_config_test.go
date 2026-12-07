@@ -12,6 +12,7 @@ package acpagent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -51,6 +52,23 @@ func TestSessionConfigOptionsFromNewSession(t *testing.T) {
 	require.Equal(t, "Model 1", again[0].Values[0].Name)
 }
 
+func TestSessionConfigUpdateBeforeNewSessionResponse(t *testing.T) {
+	t.Parallel()
+
+	acpAgent, key := newConfigTestAgent(t, "session_new_config_update")
+	selectOptions, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.True(t, ok)
+	require.Equal(t, "model-2", selectOptions[0].CurrentValue)
+	booleanOptions, ok := acpAgent.SessionConfigBooleanOptions(key)
+	require.True(t, ok)
+	require.True(t, booleanOptions[0].CurrentValue)
+
+	acpAgent.sessions.mu.RLock()
+	require.Empty(t, acpAgent.sessions.pendingConfigs)
+	require.Empty(t, acpAgent.sessions.activeConfigAcquisitions)
+	acpAgent.sessions.mu.RUnlock()
+}
+
 func TestSessionConfigOptionsFromLoadedSession(t *testing.T) {
 	t.Parallel()
 
@@ -74,6 +92,115 @@ func TestSessionConfigOptionsFromLoadedSession(t *testing.T) {
 	options, ok := acpAgent.SessionConfigSelectOptions(key)
 	require.True(t, ok)
 	require.Equal(t, "model-1", options[0].CurrentValue)
+}
+
+func TestSessionConfigUpdateBeforeLoadSessionResponse(t *testing.T) {
+	t.Parallel()
+
+	acpAgent := newHelperAgentWithOptions(
+		t,
+		"load_config_update",
+		io.Discard,
+		false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "config-load-update",
+	}
+	invocation := newSessionInvocation(t, service, key)
+	setPersistedSessionState(
+		t,
+		acpAgent,
+		invocation.Session,
+		acpsdk.SessionId("persisted-session"),
+	)
+
+	_, err := acpAgent.acquireSession(context.Background(), invocation)
+	require.NoError(t, err)
+	options, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.True(t, ok)
+	require.Equal(t, "model-2", options[0].CurrentValue)
+	booleanOptions, ok := acpAgent.SessionConfigBooleanOptions(key)
+	require.True(t, ok)
+	require.True(t, booleanOptions[0].CurrentValue)
+}
+
+func TestPendingSessionConfigIsProcessScopedAndBounded(t *testing.T) {
+	t.Parallel()
+
+	store := newACPSessionStore()
+	firstProcess := &processConnection{generation: 1, ctx: context.Background()}
+	secondProcess := &processConnection{generation: 1, ctx: context.Background()}
+	sessionID := acpsdk.SessionId("shared-session-id")
+	store.beginSessionConfigAcquisition(firstProcess)
+	store.beginSessionConfigAcquisition(secondProcess)
+
+	require.True(t, store.applyOrStageSessionConfig(
+		firstProcess,
+		sessionID,
+		helperSessionConfigOptions("model-2", true),
+	))
+	require.True(t, store.applyOrStageSessionConfig(
+		secondProcess,
+		sessionID,
+		helperSessionConfigOptions("model-1", false),
+	))
+
+	first := &acpSession{
+		key:        session.Key{AppName: "app", UserID: "user", SessionID: "first"},
+		id:         sessionID,
+		generation: firstProcess.generation,
+		process:    firstProcess,
+		config: newSessionConfiguration(
+			helperSessionConfigOptions("model-1", false),
+		),
+	}
+	store.put(first)
+	firstConfig := first.sessionConfigSnapshot()
+	require.Equal(t, "model-2", firstConfig.selectOptions()[0].CurrentValue)
+	require.True(t, firstConfig.booleanOptions()[0].CurrentValue)
+
+	store.mu.RLock()
+	require.Len(t, store.pendingConfigs, 1)
+	for key := range store.pendingConfigs {
+		require.Same(t, secondProcess, key.process)
+	}
+	store.mu.RUnlock()
+
+	store.retireProcess(firstProcess)
+	store.mu.RLock()
+	require.Len(t, store.pendingConfigs, 1)
+	store.mu.RUnlock()
+	store.retireProcess(secondProcess)
+	store.mu.RLock()
+	require.Empty(t, store.pendingConfigs)
+	store.mu.RUnlock()
+
+	thirdProcess := &processConnection{generation: 2, ctx: context.Background()}
+	require.False(t, store.applyOrStageSessionConfig(
+		thirdProcess,
+		"inactive",
+		helperSessionConfigOptions("model-2", true),
+	))
+	store.beginSessionConfigAcquisition(thirdProcess)
+	for index := 0; index < maxPendingSessionConfigs+8; index++ {
+		require.True(t, store.applyOrStageSessionConfig(
+			thirdProcess,
+			acpsdk.SessionId(fmt.Sprintf("pending-%d", index)),
+			helperSessionConfigOptions("model-2", true),
+		))
+	}
+	store.mu.RLock()
+	require.LessOrEqual(t, len(store.pendingConfigs), maxPendingSessionConfigs)
+	store.mu.RUnlock()
+	store.endSessionConfigAcquisition(thirdProcess, nil)
+	store.mu.RLock()
+	require.Empty(t, store.pendingConfigs)
+	require.Empty(t, store.activeConfigAcquisitions)
+	store.mu.RUnlock()
 }
 
 func TestSessionConfigGroupedSelectValues(t *testing.T) {

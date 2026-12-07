@@ -187,6 +187,13 @@ func TestACPHelperProcess(t *testing.T) {
 			sessionCount++
 			sessionID := acpsdk.SessionId(fmt.Sprintf("helper-session-%d", sessionCount))
 			sessions[sessionID] = struct{}{}
+			if mode == "session_new_config_update" {
+				writeHelperNotification(sessionID, acpsdk.SessionUpdate{
+					ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{
+						ConfigOptions: helperSessionConfigOptions("model-2", true),
+					},
+				})
+			}
 			writeHelperResult(request.ID, acpsdk.NewSessionResponse{
 				SessionId:     sessionID,
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
@@ -393,6 +400,13 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			sessions[params.SessionId] = struct{}{}
+			if mode == "load_config_update" {
+				writeHelperNotification(params.SessionId, acpsdk.SessionUpdate{
+					ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{
+						ConfigOptions: helperSessionConfigOptions("model-2", true),
+					},
+				})
+			}
 			writeHelperResult(request.ID, acpsdk.LoadSessionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),

@@ -302,10 +302,14 @@ func (o sessionConfigOption) allowsSelectValue(value string) bool {
 }
 
 func (s *acpSession) applySessionConfigNotification(raw []acpsdk.SessionConfigOption) {
+	s.applySessionConfig(newSessionConfiguration(raw))
+}
+
+func (s *acpSession) applySessionConfig(config sessionConfiguration) {
 	if s == nil {
 		return
 	}
-	config := newSessionConfiguration(raw)
+	config = config.clone()
 	s.configMu.Lock()
 	s.configRevision++
 	s.config = config
