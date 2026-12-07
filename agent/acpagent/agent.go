@@ -23,15 +23,16 @@ import (
 
 // ACPAgent adapts an external ACP agent process to agent.Agent.
 type ACPAgent struct {
-	config                processConfig
-	authMethodSelector    AuthMethodSelector
-	terminalAuthHandler   TerminalAuthHandler
-	sessions              *acpSessionStore
-	sessionAcquireTimeout time.Duration
-	launchFingerprint     string
-	connections           *connectionManager
-	closeOnce             sync.Once
-	closeErr              error
+	config                 processConfig
+	authMethodSelector     AuthMethodSelector
+	terminalAuthHandler    TerminalAuthHandler
+	sessions               *acpSessionStore
+	sessionAcquireTimeout  time.Duration
+	eventChannelBufferSize int
+	launchFingerprint      string
+	connections            *connectionManager
+	closeOnce              sync.Once
+	closeErr               error
 }
 
 var _ agent.Agent = (*ACPAgent)(nil)
@@ -73,18 +74,20 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"env_count", len(config.Env),
 		"initialize_timeout", config.InitializeTimeout,
 		"session_acquire_timeout", options.sessionAcquireTimeout,
+		"event_channel_buffer_size", options.eventChannelBufferSize,
 		"terminal_auth", options.terminalAuthHandler != nil,
 		"auth_selector", options.authMethodSelector != nil,
 		"launch_fingerprint", launchFingerprint,
 	)
 	sessions := newACPSessionStore()
 	return &ACPAgent{
-		config:                config,
-		authMethodSelector:    options.authMethodSelector,
-		terminalAuthHandler:   options.terminalAuthHandler,
-		sessions:              sessions,
-		sessionAcquireTimeout: options.sessionAcquireTimeout,
-		launchFingerprint:     launchFingerprint,
+		config:                 config,
+		authMethodSelector:     options.authMethodSelector,
+		terminalAuthHandler:    options.terminalAuthHandler,
+		sessions:               sessions,
+		sessionAcquireTimeout:  options.sessionAcquireTimeout,
+		eventChannelBufferSize: options.eventChannelBufferSize,
+		launchFingerprint:      launchFingerprint,
 		connections: newConnectionManager(
 			config,
 			options.stderr,
@@ -101,9 +104,10 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 // Run implements agent.Agent.
 //
 // Validation, prompt-content preparation, and session acquisition errors are
-// returned synchronously with a nil event channel. Errors that occur after the
-// prompt starts are delivered as terminal error events, after which the event
-// channel is closed.
+// returned synchronously with a nil event channel. Events returned after the
+// prompt starts use a per-run buffered delivery channel. A consumer that stops
+// draining may lose partial events; terminal delivery is attempted separately
+// before the channel is closed.
 func (a *ACPAgent) Run(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -130,9 +134,14 @@ func (a *ACPAgent) Run(
 		return nil, err
 	}
 	runCtx := agent.CloneContext(ctx)
-	out := make(chan *event.Event)
+	bufferSize := a.eventChannelBufferSize
+	if override := agent.GetEventChannelBufferSize(invocation); override > 0 {
+		bufferSize = override
+	}
+	out := make(chan *event.Event, bufferSize)
+	delivery := newPromptDelivery(a, runCtx, invocation, session, out)
 	go func() {
-		a.runPrompt(runCtx, invocation, session, content, out)
+		a.runPrompt(runCtx, invocation, session, content, delivery)
 	}()
 	return out, nil
 }

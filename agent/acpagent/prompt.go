@@ -25,7 +25,6 @@ import (
 const (
 	defaultTerminalEventTimeout = 500 * time.Millisecond
 	defaultPromptCancelTimeout  = time.Second
-	defaultPromptDeliveryStop   = 500 * time.Millisecond
 )
 
 var errPromptCancelUnconfirmed = errors.New("acpagent: prompt cancellation was not confirmed")
@@ -85,9 +84,9 @@ func (a *ACPAgent) runPrompt(
 	invocation *agent.Invocation,
 	session *acpSession,
 	content []acpsdk.ContentBlock,
-	out chan<- *event.Event,
+	delivery *promptDelivery,
 ) {
-	defer close(out)
+	defer delivery.close()
 	started := time.Now()
 	fields := acpSessionLogFields(session)
 	if invocation != nil {
@@ -100,7 +99,7 @@ func (a *ACPAgent) runPrompt(
 	)
 	session, err := a.acquirePromptSession(ctx, invocation, session)
 	if err != nil {
-		a.emitTerminalError(ctx, invocation, session, out, err)
+		delivery.fail(err)
 		return
 	}
 	defer session.releasePrompt()
@@ -119,7 +118,6 @@ func (a *ACPAgent) runPrompt(
 		cancel()
 	}()
 	promptResults := make(chan promptResult, 1)
-	promptDone := make(chan struct{})
 	promptStarted := false
 	promptCompleted := false
 	defer func() {
@@ -139,18 +137,6 @@ func (a *ACPAgent) runPrompt(
 		}
 		promptCancel()
 	}()
-	deliveryCtx, deliveryCancel := context.WithCancel(ctx)
-	deliveryWatcherDone := watchPromptDelivery(
-		deliveryCtx,
-		turn,
-		session.process.ctx,
-		promptDone,
-		deliveryCancel,
-	)
-	defer func() {
-		deliveryCancel()
-		<-deliveryWatcherDone
-	}()
 	cancelOverflowedPrompt := func(emitTerminal bool) {
 		cancel()
 		if err := a.cancelPromptAndWait(
@@ -167,7 +153,7 @@ func (a *ACPAgent) runPrompt(
 		}
 		promptCompleted = true
 		if emitTerminal {
-			a.emitTerminalError(ctx, invocation, session, out, errSessionUpdateOverflow)
+			delivery.fail(errSessionUpdateOverflow)
 		}
 	}
 
@@ -180,11 +166,11 @@ func (a *ACPAgent) runPrompt(
 		MetaTargetRequest,
 	)
 	if err != nil {
-		a.emitTerminalError(ctx, invocation, session, out, err)
+		delivery.fail(err)
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		a.emitTerminalError(ctx, invocation, session, out, err)
+		delivery.fail(err)
 		return
 	}
 	promptStarted = true
@@ -195,7 +181,6 @@ func (a *ACPAgent) runPrompt(
 			Meta:      meta,
 		})
 		promptResults <- promptResult{response: response, err: err}
-		close(promptDone)
 	}()
 
 	translator := newSessionUpdateTranslator(
@@ -205,7 +190,7 @@ func (a *ACPAgent) runPrompt(
 	for {
 		select {
 		case <-ctx.Done():
-			a.emitTerminalError(ctx, invocation, session, out, promptContextError(ctx))
+			delivery.fail(promptContextError(ctx))
 			return
 		case <-turn.overflowed():
 			cancelOverflowedPrompt(true)
@@ -213,34 +198,22 @@ func (a *ACPAgent) runPrompt(
 		case notification := <-turn.updates:
 			updates, err := translator.translate(notification)
 			if err != nil {
-				a.emitTerminalError(ctx, invocation, session, out, err)
+				delivery.fail(err)
 				return
 			}
 			for _, update := range updates {
-				if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
-					if promptSignalClosed(promptDone) {
-						promptCompleted = true
-					}
-					if turn.hasOverflowed() {
-						cancelOverflowedPrompt(true)
-					}
-					return
-				}
+				delivery.update(update)
 			}
 		case result := <-promptResults:
 			promptCompleted = true
 			if ctx.Err() != nil {
-				a.emitTerminalError(ctx, invocation, session, out, promptContextError(ctx))
+				delivery.fail(promptContextError(ctx))
 				return
 			}
 			if a.drainPromptResultUpdates(
-				ctx,
-				deliveryCtx,
-				invocation,
-				session,
 				turn,
 				translator,
-				out,
+				delivery,
 			) {
 				return
 			}
@@ -256,7 +229,7 @@ func (a *ACPAgent) runPrompt(
 				if turnErr := turn.failureError(); turnErr != nil {
 					terminalErr = turnErr
 				}
-				a.emitTerminalError(ctx, invocation, session, out, terminalErr)
+				delivery.fail(terminalErr)
 				return
 			}
 			a.connections.observerMeta(
@@ -267,9 +240,7 @@ func (a *ACPAgent) runPrompt(
 				result.response.Meta,
 			)
 			final := translator.finalEvent(result.response)
-			if err := a.emitEvent(deliveryCtx, invocation, session, out, final); err != nil {
-				return
-			}
+			delivery.complete(final)
 			completionFields := append(
 				fields,
 				"duration", time.Since(started),
@@ -293,45 +264,24 @@ func (a *ACPAgent) runPrompt(
 }
 
 func (a *ACPAgent) drainPromptResultUpdates(
-	ctx context.Context,
-	deliveryCtx context.Context,
-	invocation *agent.Invocation,
-	session *acpSession,
 	turn *activeTurn,
 	translator *sessionUpdateTranslator,
-	out chan<- *event.Event,
+	delivery *promptDelivery,
 ) bool {
 	for {
 		select {
 		case notification := <-turn.updates:
 			updates, err := translator.translate(notification)
 			if err != nil {
-				a.emitTerminalError(ctx, invocation, session, out, err)
+				delivery.fail(err)
 				return true
 			}
 			for _, update := range updates {
-				if err := a.emitEvent(deliveryCtx, invocation, session, out, update); err != nil {
-					if turn.hasOverflowed() {
-						a.emitTerminalError(
-							ctx,
-							invocation,
-							session,
-							out,
-							errSessionUpdateOverflow,
-						)
-					}
-					return true
-				}
+				delivery.update(update)
 			}
 		default:
 			if turn.hasOverflowed() {
-				a.emitTerminalError(
-					ctx,
-					invocation,
-					session,
-					out,
-					errSessionUpdateOverflow,
-				)
+				delivery.fail(errSessionUpdateOverflow)
 				return true
 			}
 			return false
@@ -555,57 +505,6 @@ func promptContextError(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func watchPromptDelivery(
-	deliveryCtx context.Context,
-	turn *activeTurn,
-	processCtx context.Context,
-	promptDone <-chan struct{},
-	cancel context.CancelFunc,
-) <-chan struct{} {
-	done := make(chan struct{})
-	var processDone <-chan struct{}
-	if processCtx != nil {
-		processDone = processCtx.Done()
-	}
-	go func() {
-		defer close(done)
-		select {
-		case <-deliveryCtx.Done():
-			return
-		case <-turn.overflowed():
-			cancel()
-			return
-		case <-processDone:
-			cancel()
-			return
-		case <-promptDone:
-		}
-
-		timer := time.NewTimer(defaultPromptDeliveryStop)
-		defer timer.Stop()
-		select {
-		case <-deliveryCtx.Done():
-			return
-		case <-turn.overflowed():
-			cancel()
-		case <-processDone:
-			cancel()
-		case <-timer.C:
-			cancel()
-		}
-	}()
-	return done
-}
-
-func promptSignalClosed(signal <-chan struct{}) bool {
-	select {
-	case <-signal:
-		return true
-	default:
-		return false
-	}
-}
-
 func (a *ACPAgent) emitEvent(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -638,6 +537,25 @@ func (a *ACPAgent) emitTerminalError(
 	out chan<- *event.Event,
 	err error,
 ) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.logPromptTerminal(ctx, invocation, session, err)
+	evt := a.promptTerminalErrorEvent(invocation, err)
+	terminalCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		defaultTerminalEventTimeout,
+	)
+	defer cancel()
+	_ = a.emitEvent(terminalCtx, invocation, session, out, evt)
+}
+
+func (a *ACPAgent) logPromptTerminal(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	session *acpSession,
+	err error,
+) {
 	if err == nil {
 		err = errors.New("acpagent: prompt failed")
 	}
@@ -657,16 +575,19 @@ func (a *ACPAgent) emitTerminalError(
 	default:
 		errorContext(ctx, "acpagent: prompt failed", fields...)
 	}
-	evt := event.NewErrorEvent(
+}
+
+func (a *ACPAgent) promptTerminalErrorEvent(
+	invocation *agent.Invocation,
+	err error,
+) *event.Event {
+	if err == nil {
+		err = errors.New("acpagent: prompt failed")
+	}
+	return event.NewErrorEvent(
 		invocation.InvocationID,
 		a.config.Name,
 		model.ErrorTypeRunError,
 		err.Error(),
 	)
-	terminalCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		defaultTerminalEventTimeout,
-	)
-	defer cancel()
-	_ = a.emitEvent(terminalCtx, invocation, session, out, evt)
 }

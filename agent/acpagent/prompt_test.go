@@ -731,7 +731,7 @@ func TestCancelPromptAndWaitReturnsCompletedResult(t *testing.T) {
 	))
 }
 
-func TestDrainPromptResultUpdatesReportsOverflowWhenDeliveryCanceled(t *testing.T) {
+func TestDrainPromptResultUpdatesReportsOverflow(t *testing.T) {
 	t.Parallel()
 
 	turn := newActiveTurn(
@@ -748,29 +748,33 @@ func TestDrainPromptResultUpdatesReportsOverflowWhenDeliveryCanceled(t *testing.
 		Update: acpsdk.UpdateAgentMessageText("overflow"),
 	}), errSessionUpdateOverflow)
 
-	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
-	cancelDelivery()
-	out := make(chan *event.Event, 1)
+	out := make(chan *event.Event, defaultPromptDeliveryQueueSize+1)
 	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
 	invocation := &agent.Invocation{InvocationID: "invocation-1"}
-	stopped := acpAgent.drainPromptResultUpdates(
+	delivery := newPromptDelivery(
+		acpAgent,
 		context.Background(),
-		deliveryCtx,
 		invocation,
 		&acpSession{},
-		turn,
-		newSessionUpdateTranslator("invocation-1", "test-agent"),
 		out,
 	)
+	stopped := acpAgent.drainPromptResultUpdates(
+		turn,
+		newSessionUpdateTranslator("invocation-1", "test-agent"),
+		delivery,
+	)
 	require.True(t, stopped)
+	delivery.close()
 
-	select {
-	case evt := <-out:
+	for evt := range out {
+		if evt.Error == nil {
+			continue
+		}
 		require.NotNil(t, evt.Error)
 		require.Equal(t, errSessionUpdateOverflow.Error(), evt.Error.Message)
-	case <-time.After(time.Second):
-		t.Fatal("overflow terminal event was not emitted")
+		return
 	}
+	t.Fatal("overflow terminal event was not emitted")
 }
 
 func TestEmitTerminalErrorPreservesStateDeltaOnlyForLiveBinding(t *testing.T) {
@@ -851,33 +855,25 @@ func TestClearPromptSessionStateIgnoresUnavailableOrReplacedSession(t *testing.T
 	))
 }
 
-func TestPromptRPCContextAndDeliveryStopFollowProcessLifetime(t *testing.T) {
+func TestPromptDeliveryStopsAfterContextCancellation(t *testing.T) {
 	t.Parallel()
 
-	rpcCtx, cancelRPC := promptRPCContext(context.Background(), nil)
-	cancelRPC()
-	require.ErrorIs(t, rpcCtx.Err(), context.Canceled)
-
-	processCtx, cancelProcess := context.WithCancel(context.Background())
-	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
-	turn := newActiveTurn(context.Background(), nil, func() {})
-	done := watchPromptDelivery(
-		deliveryCtx,
-		turn,
-		processCtx,
-		make(chan struct{}),
-		cancelDelivery,
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan *event.Event, 1)
+	delivery := newPromptDelivery(
+		&ACPAgent{config: processConfig{Name: "test-agent"}},
+		ctx,
+		&agent.Invocation{InvocationID: "invocation-1"},
+		&acpSession{},
+		out,
 	)
-	cancelProcess()
+	cancel()
+	delivery.close()
 	select {
-	case <-deliveryCtx.Done():
+	case _, ok := <-out:
+		require.False(t, ok)
 	case <-time.After(time.Second):
-		t.Fatal("prompt delivery did not stop after process exit")
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("prompt delivery watcher did not stop")
+		t.Fatal("prompt delivery did not close after context cancellation")
 	}
 }
 

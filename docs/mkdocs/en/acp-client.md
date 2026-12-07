@@ -138,9 +138,16 @@ turn and does not admit another prompt on the same ACP Session until the
 cancellation is confirmed. If confirmation does not arrive within the bounded
 timeout, the ACP process is retired and the waiting invocation reacquires the
 Session through a new process. Backpressure from an unread event channel cannot
-prevent overflow handling or prompt cleanup. Normal prompt completion also has a
-bounded finalization window, so a consumer that stops reading cannot hold the
-ACP Session gate indefinitely.
+prevent overflow handling or prompt cleanup.
+
+Each `Run` delivers events through an independent delivery path with a buffered
+public event channel. The default buffer is 256 and can be changed with
+`WithEventChannelBufferSize` or `agent.WithEventChannelBufferSize`. Prompt
+cleanup and the ACP Session gate are not held while waiting for the event
+consumer. If a consumer stops draining, partial events may be dropped after a
+bounded delivery timeout; the final response or terminal error is attempted
+separately, and a warning is logged when partial or terminal events are
+dropped.
 
 ## Prompt content
 
