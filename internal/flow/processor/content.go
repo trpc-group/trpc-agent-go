@@ -4418,6 +4418,9 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	// Collect all tool response messages, preserving each individual ToolID.
 	var allChoices []model.Choice
 	for _, evt := range functionResponseEvents {
+		if evt.Response == nil {
+			continue
+		}
 		for _, choice := range evt.Choices {
 			message := choice.Message
 			if message.ToolID == "" {
@@ -4430,6 +4433,13 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	}
 
 	if len(allChoices) > 0 {
+		// Clone the base Response so merging does not mutate the original
+		// session event's shared Response pointer.
+		if mergedEvent.Response != nil {
+			mergedEvent.Response = mergedEvent.Response.Clone()
+		} else {
+			mergedEvent.Response = &model.Response{}
+		}
 		mergedEvent.Response.Choices = allChoices
 	}
 

@@ -92,6 +92,103 @@ func Test_mergeFunctionResponseEvents_FiltersAndPreservesToolIDs(t *testing.T) {
 	assert.ElementsMatch(t, []string{"A ok", "B ok", "C ok"}, contents)
 }
 
+func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
+	p := NewContentRequestProcessor()
+
+	call := event.Event{
+		Author: "assistant",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{
+							{ID: "call_x", Type: "function", Function: model.FunctionDefinitionParam{Name: "fn_x"}},
+							{ID: "call_y", Type: "function", Function: model.FunctionDefinitionParam{Name: "fn_y"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	respX := event.Event{
+		Author: "assistant",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleTool,
+						ToolID:  "call_x",
+						Content: "x ok",
+					},
+				},
+			},
+		},
+	}
+	respY := event.Event{
+		Author: "assistant",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleTool,
+						ToolID:  "call_y",
+						Content: "y ok",
+					},
+				},
+			},
+		},
+	}
+
+	merged := p.mergeFunctionResponseEvents([]event.Event{respX, respY})
+	require.NotNil(t, merged.Response)
+	assert.NotSame(t, respX.Response, merged.Response)
+	require.Len(t, merged.Response.Choices, 2)
+	assert.Equal(t, []string{"call_x", "call_y"}, merged.GetToolResultIDs())
+
+	// Original events must remain untouched.
+	require.Len(t, respX.Response.Choices, 1)
+	assert.Equal(t, "call_x", respX.Response.Choices[0].Message.ToolID)
+	require.Len(t, respY.Response.Choices, 1)
+	assert.Equal(t, "call_y", respY.Response.Choices[0].Message.ToolID)
+
+	// Re-running rearrangement on the same snapshot must stay idempotent
+	// without duplicating choices from prior passes.
+	snapshot := []event.Event{call, respX, respY}
+	first := p.rearrangeAsyncFuncRespHist(snapshot)
+	second := p.rearrangeAsyncFuncRespHist(snapshot)
+	require.Len(t, first, 2)
+	require.Len(t, second, 2)
+	assert.Equal(t, []string{"call_x", "call_y"}, first[1].GetToolResultIDs())
+	assert.Equal(t, []string{"call_x", "call_y"}, second[1].GetToolResultIDs())
+	require.Len(t, respX.Response.Choices, 1)
+}
+
+func Test_mergeFunctionResponseEvents_HandlesNilResponse(t *testing.T) {
+	p := NewContentRequestProcessor()
+
+	nilEvt := event.Event{Author: "assistant"}
+	respEvt := event.Event{
+		Author: "assistant",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleTool,
+						ToolID:  "tool_a",
+						Content: "A ok",
+					},
+				},
+			},
+		},
+	}
+
+	merged := p.mergeFunctionResponseEvents([]event.Event{nilEvt, respEvt})
+	require.NotNil(t, merged.Response)
+	assert.Equal(t, []string{"tool_a"}, merged.GetToolResultIDs())
+	assert.Nil(t, nilEvt.Response)
+}
+
 func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
 	p := NewContentRequestProcessor()
 
