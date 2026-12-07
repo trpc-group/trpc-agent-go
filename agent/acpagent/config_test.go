@@ -71,6 +71,15 @@ func TestNewValidatesOptions(t *testing.T) {
 			want: "command contains a NUL byte",
 		},
 		{
+			name: "arg with NUL",
+			options: []Option{
+				WithCommand("agent"),
+				WithArgs("--safe", "bad\x00arg"),
+				WithWorkDir(workDir),
+			},
+			want: "arg 1 contains a NUL byte",
+		},
+		{
 			name: "relative work directory",
 			options: []Option{
 				WithCommand("agent"),

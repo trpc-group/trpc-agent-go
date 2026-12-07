@@ -89,6 +89,11 @@ creates a replacement ACP Session. The framework `session.Key` is preserved,
 but conversation history is not restored and previous prompts are not replayed.
 Only the current prompt is sent to the replacement session.
 
+Persisted ACP sessions are invalidated when the effective launch configuration
+changes. The launch fingerprint includes the command, arguments, working
+directory, and the final `KEY=VALUE` environment overrides. Environment values
+are hashed and are not written to session state.
+
 `ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
 idempotent for an unmapped session. Persisted ACP session state is always
 retained for later recovery. Any error after attempting the remote close retires
@@ -168,6 +173,12 @@ When a tool call reaches `completed` or `failed`, the adapter emits a complete
 assistant tool-call event and a standard tool-result event. This makes tool IDs,
 arguments, status, raw output, and textual content available in framework
 Session history.
+
+Known ACP updates without a dedicated framework mapping, such as available
+commands, current mode, session info, usage, user message chunks, and unstable
+plan updates, are emitted as partial extension events under
+`trpc_agent.acp.session_update`. The payload contains the update kind and raw ACP
+update object.
 
 Final prompt events map ACP stop reasons without losing information:
 

@@ -83,6 +83,10 @@ name、command 和绝对工作目录为必填项。ACP 传输错误、不支持�
 ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历史，也不会重放之前的
 Prompt；只有当前 Prompt 会发送到替代 Session。
 
+最终生效的启动配置发生变化时，持久化的 ACP Session 会失效。launch fingerprint
+包含 command、args、work directory 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
+环境变量值只进入哈希，不写入 Session 状态。
+
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
 是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。只要发起了关闭请求，任何错误
 都会使本地 binding 退役，因为关闭结果无法确认。缺少关闭能力，或在发送前的请求 metadata
@@ -143,6 +147,11 @@ Agent message chunk 会保留文本；图片和音频 block 会转换为框架 i
 ACP 工具调用执行期间会以 partial assistant tool-call 事件流式输出。工具进入
 `completed` 或 `failed` 状态时，适配器会同时产生完整的 assistant tool-call 事件和标准
 tool-result 事件，使工具 ID、参数、状态、原始输出和文本结果进入框架 Session 历史。
+
+没有专门框架映射的已知 ACP update，例如 available commands、current mode、
+session info、usage、user message chunk 和不稳定 plan update，会作为 partial
+extension event 输出到 `trpc_agent.acp.session_update`。payload 包含 update kind
+和原始 ACP update 对象。
 
 最终 Prompt 事件会无碰撞地映射 ACP stop reason：
 

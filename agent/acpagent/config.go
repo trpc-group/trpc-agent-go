@@ -44,6 +44,11 @@ func (c processConfig) validate() error {
 	if strings.ContainsRune(c.Command, '\x00') {
 		return errors.New("acpagent: command contains a NUL byte")
 	}
+	for i, arg := range c.Args {
+		if strings.ContainsRune(arg, '\x00') {
+			return fmt.Errorf("acpagent: arg %d contains a NUL byte", i)
+		}
+	}
 	if c.WorkDir == "" {
 		return errors.New("acpagent: work directory is required")
 	}

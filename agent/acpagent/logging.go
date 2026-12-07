@@ -184,8 +184,22 @@ func sessionUpdateKind(update acpsdk.SessionUpdate) string {
 		return "tool_call_update"
 	case update.Plan != nil:
 		return "plan"
+	case update.PlanUpdate != nil:
+		return "plan_update"
+	case update.PlanRemoved != nil:
+		return "plan_removed"
 	case update.ConfigOptionUpdate != nil:
 		return "config_option_update"
+	case update.UserMessageChunk != nil:
+		return "user_message_chunk"
+	case update.AvailableCommandsUpdate != nil:
+		return "available_commands_update"
+	case update.CurrentModeUpdate != nil:
+		return "current_mode_update"
+	case update.SessionInfoUpdate != nil:
+		return "session_info_update"
+	case update.UsageUpdate != nil:
+		return "usage_update"
 	default:
 		return "unknown"
 	}
