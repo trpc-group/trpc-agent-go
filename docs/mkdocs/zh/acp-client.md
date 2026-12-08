@@ -87,6 +87,10 @@ Prompt；只有当前 Prompt 会发送到替代 Session。
 包含 command、args、work directory 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
 环境变量值只进入哈希，不写入 Session 状态。
 
+ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。Prompt
+事件不会再把该 identity 写入 `StateDelta`，因此旧 binding 的迟到事件不能覆盖较新的
+持久化 Session 映射。
+
 `ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
 是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。只要发起了关闭请求，任何错误
 都会使本地 binding 退役，因为关闭结果无法确认。缺少关闭能力，或在发送前的请求 metadata

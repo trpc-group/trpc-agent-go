@@ -26,7 +26,6 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
-	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -52,9 +51,7 @@ type acpSession struct {
 	process    *processConnection
 	promptGate chan struct{}
 	createdAt  time.Time
-	stateDelta session.StateMap
-	stateMu    sync.Mutex
-	stateSent  bool
+	boundState session.StateMap
 	configMu   sync.RWMutex
 	config     sessionConfiguration
 	retired    atomic.Bool
@@ -870,7 +867,7 @@ func (a *ACPAgent) newSessionBinding(
 	sessionID acpsdk.SessionId,
 	process *processConnection,
 	createdAt time.Time,
-	stateDelta session.StateMap,
+	boundState session.StateMap,
 	config sessionConfiguration,
 ) *acpSession {
 	binding := &acpSession{
@@ -880,7 +877,7 @@ func (a *ACPAgent) newSessionBinding(
 		process:    process,
 		promptGate: make(chan struct{}, 1),
 		createdAt:  createdAt,
-		stateDelta: stateDelta,
+		boundState: boundState,
 		config:     config.clone(),
 	}
 	binding.promptGate <- struct{}{}
@@ -1170,36 +1167,9 @@ func (s *acpSession) applySessionState(target *session.Session) {
 	if s == nil || target == nil {
 		return
 	}
-	for key, value := range s.stateDelta {
+	for key, value := range s.boundState {
 		target.SetState(key, value)
 	}
-}
-
-func (s *acpSession) applyStateDelta(target *event.Event) bool {
-	if s == nil || target == nil {
-		return false
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.retired.Load() || s.stateSent || len(s.stateDelta) == 0 {
-		return false
-	}
-	if target.StateDelta == nil {
-		target.StateDelta = make(session.StateMap, len(s.stateDelta))
-	}
-	for key, value := range s.stateDelta {
-		target.StateDelta[key] = append([]byte(nil), value...)
-	}
-	return true
-}
-
-func (s *acpSession) markStateDeltaDelivered() {
-	if s == nil {
-		return
-	}
-	s.stateMu.Lock()
-	s.stateSent = true
-	s.stateMu.Unlock()
 }
 
 func (s *acpSession) retire() {

@@ -954,11 +954,7 @@ func (a *ACPAgent) emitEvent(
 	if evt == nil {
 		return nil
 	}
-	statePending := session.applyStateDelta(evt)
 	err := agent.EmitEvent(ctx, invocation, out, evt)
-	if err == nil && statePending {
-		session.markStateDeltaDelivered()
-	}
 	if err != nil {
 		fields := acpSessionLogFields(session)
 		if invocation != nil {

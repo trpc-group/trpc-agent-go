@@ -94,6 +94,10 @@ changes. The launch fingerprint includes the command, arguments, working
 directory, and the final `KEY=VALUE` environment overrides. Environment values
 are hashed and are not written to session state.
 
+ACP session identity is persisted only through `SessionService.UpdateSessionState`.
+Prompt events do not copy that identity into `StateDelta`, so a delayed event
+from an older binding cannot overwrite a newer persisted session mapping.
+
 `ACPAgent.CloseSession` closes the ACP Session for a framework Session key. It is
 idempotent for an unmapped session. Persisted ACP session state is always
 retained for later recovery. Any error after attempting the remote close retires
