@@ -44,6 +44,7 @@ func TestExampleEvidence(t *testing.T) {
 	const mcpWeatherResult = "like get_weather via an MCP STDIO server.\n🔧 MCP tool calls:\n   • get_weather (ID: m1)\n     Args: {\"location\":\"Tokyo\"}\n✅ Tool response (ID: m1): {\"location\":\"Tokyo\",\"temp\":22}\n"
 	const mcpWeatherAnswer = "Tokyo is 22C."
 	const mcpWeather = mcpWeatherResult + "🤖 Assistant: " + mcpWeatherAnswer + "\n"
+	const twoWeatherResults = mcpWeatherResult + "🔧 MCP tool calls:\n   • get_weather (ID: m2)\n     Args: {\"location\":\"Tokyo\"}\n✅ Tool response (ID: m2): {\"location\":\"Tokyo\",\"temp\":22}\n"
 	const failover = "Primary model: dead-primary (http://127.0.0.1:1/v1)\nBackup model: glm-5\n🤖 Assistant: " + tag + "\n"
 	const policy = "Banner\nYou: Tool result: {\"notebook\":12,\"pen\":30}\nAssistant: 12\nYou: Tool result: Error: viewer role cannot change inventory\nAssistant: Denied\nYou: Tool result: {\"notebook\":12,\"pen\":30}\nAssistant: Still 12\nYou: "
 	const interrupt = "   • external_search (ID: ext-1) args={\"query\":\"trpc\"}\n--- External tool executed by caller ---\n✅ Tool result (ID: ext-1): {\"summary\":\"trpc-agent-go\"}\n🤖 Assistant: trpc-agent-go is an agent framework.\n👤 You:"
@@ -206,6 +207,9 @@ func TestExampleEvidence(t *testing.T) {
 			mcpWeatherResult + "📄 Request: 👋 Goodbye!\n",
 		}},
 		{"graph_mcptool_no_assistant_prefix", checkMCPWeather, mcpWeatherResult + mcpWeatherAnswer + "\n📄 Request: 👋 Goodbye!\n", nil},
+		{"graph_mcptool_two_results", func(out string) bool { return mcpWeatherExecuted(out, "Tokyo") }, twoWeatherResults + "Tokyo\n📄 Request: 👋 Goodbye!\n", []string{
+			twoWeatherResults + "📄 Request: 👋 Goodbye!\n",
+		}},
 		{"model_failover", func(out string) bool { return failoverSucceeded(out, tag) }, failover, []string{
 			"Primary model: dead-primary\n❌ Error: connection refused\n" + tag,
 			strings.Replace(failover, "🤖 Assistant: "+tag, "🤖 Assistant: wrong", 1),

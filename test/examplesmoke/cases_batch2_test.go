@@ -292,6 +292,9 @@ func mcpWeatherExecuted(out, finalAnswer string) bool {
 	}
 	turn, _, _ := strings.Cut(afterResp, "\n📄 Request: ")
 	respLine, displayed, _ := strings.Cut(turn, "\n")
+	if last := strings.LastIndex(turn, "\n✅ Tool response (ID: "); last >= 0 {
+		_, displayed, _ = strings.Cut(turn[last+1:], "\n")
+	}
 	return strings.Contains(strings.ToLower(respLine), "tokyo") &&
 		finalAnswer != "" && strings.Contains(displayed, finalAnswer)
 }
