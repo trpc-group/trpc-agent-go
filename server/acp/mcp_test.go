@@ -53,7 +53,7 @@ func TestNormalizeMCPServerName(t *testing.T) {
 
 func TestValidateMCPServer(t *testing.T) {
 	usedNames := make(map[string]struct{})
-	stdio, normalized, err := validateMCPServer(acpsdk.McpServer{
+	stdio, err := validateMCPServer(acpsdk.McpServer{
 		Stdio: &acpsdk.McpServerStdio{
 			Name:    "Demo Server",
 			Command: "server",
@@ -64,9 +64,31 @@ func TestValidateMCPServer(t *testing.T) {
 		},
 	}, usedNames)
 	require.NoError(t, err)
-	assert.Equal(t, "Demo Server", stdio.Name)
-	assert.Equal(t, "demo_server", normalized)
-	assert.Equal(t, map[string]string{"TOKEN": "secret"}, mcpEnv(stdio.Env))
+	assert.Equal(t, "Demo Server", stdio.stdio.Name)
+	assert.Equal(t, "demo_server", stdio.name)
+	assert.Equal(t, "stdio", stdio.transport())
+	assert.Equal(t, map[string]string{"TOKEN": "secret"}, mcpEnv(stdio.stdio.Env))
+
+	httpConfig, err := validateMCPServer(acpsdk.McpServer{
+		Http: &acpsdk.McpServerHttpInline{
+			Name: "Remote API",
+			Url:  "https://example.com/mcp",
+			Headers: []acpsdk.HttpHeader{
+				{Name: "Authorization", Value: "Bearer secret"},
+				{Name: "X-API-Key", Value: "key"},
+			},
+		},
+	}, usedNames)
+	require.NoError(t, err)
+	assert.Equal(t, "remote_api", httpConfig.name)
+	assert.Equal(t, "http", httpConfig.transport())
+	connectionConfig := httpConfig.connectionConfig()
+	assert.Equal(t, "streamable", connectionConfig.Transport)
+	assert.Equal(t, "https://example.com/mcp", connectionConfig.ServerURL)
+	assert.Equal(t, map[string]string{
+		"Authorization": "Bearer secret",
+		"X-API-Key":     "key",
+	}, connectionConfig.Headers)
 
 	tests := []struct {
 		name           string
@@ -79,7 +101,7 @@ func TestValidateMCPServer(t *testing.T) {
 			name:           "missing transport",
 			server:         acpsdk.McpServer{},
 			wantCode:       jsonRPCInvalidParamsCode,
-			wantErrorMatch: "only stdio MCP servers are supported",
+			wantErrorMatch: "exactly one MCP transport must be specified",
 		},
 		{
 			name: "multiple transports",
@@ -105,6 +127,67 @@ func TestValidateMCPServer(t *testing.T) {
 			},
 			wantCode:       jsonRPCInvalidParamsCode,
 			wantErrorMatch: "MCP server command is required",
+		},
+		{
+			name: "missing HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{Name: "server"},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "MCP server URL is required",
+		},
+		{
+			name: "relative HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "server",
+					Url:  "example.com/mcp",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "absolute HTTP or HTTPS URL",
+		},
+		{
+			name: "non-HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "server",
+					Url:  "ftp://example.com/mcp",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "absolute HTTP or HTTPS URL",
+		},
+		{
+			name: "missing HTTP header name",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name:    "server",
+					Url:     "https://example.com/mcp",
+					Headers: []acpsdk.HttpHeader{{Value: "secret"}},
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "HTTP header name is required",
+		},
+		{
+			name: "SSE transport",
+			server: acpsdk.McpServer{
+				Sse: &acpsdk.McpServerSseInline{
+					Name: "server",
+					Url:  "https://example.com/sse",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "unsupported MCP transport",
+		},
+		{
+			name: "ACP transport",
+			server: acpsdk.McpServer{
+				Acp: &acpsdk.McpServerAcpInline{Name: "server"},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "unsupported MCP transport",
 		},
 		{
 			name: "missing env name",
@@ -133,7 +216,7 @@ func TestValidateMCPServer(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, err := validateMCPServer(test.server, test.usedNames)
+			_, err := validateMCPServer(test.server, test.usedNames)
 			require.Error(t, err)
 			var requestError *acpsdk.RequestError
 			require.True(t, errors.As(err, &requestError))
@@ -141,6 +224,17 @@ func TestValidateMCPServer(t *testing.T) {
 			assert.Contains(t, err.Error(), test.wantErrorMatch)
 		})
 	}
+}
+
+func TestMCPHeaders(t *testing.T) {
+	assert.Nil(t, mcpHeaders(nil))
+	assert.Equal(t, map[string]string{
+		"Authorization": "Bearer secret",
+		"X-API-Key":     "key",
+	}, mcpHeaders([]acpsdk.HttpHeader{
+		{Name: "Authorization", Value: "Bearer secret"},
+		{Name: " X-API-Key ", Value: "key"},
+	}))
 }
 
 func TestMCPEnv(t *testing.T) {
