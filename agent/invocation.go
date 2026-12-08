@@ -177,9 +177,9 @@ type Invocation struct {
 	// ArtifactService is the service for managing artifacts.
 	ArtifactService artifact.Service
 
-	// noticeChannels is used to signal when events are written to the session.
-	noticeChannels map[string]chan any
-	noticeMu       *sync.Mutex
+	// notice stores the shared notice channels used to signal when events are
+	// written to the session.
+	notice atomic.Pointer[noticeChannelStore]
 
 	// eventFilterKey is used to filter events for flow or agent
 	eventFilterKey string
@@ -1534,10 +1534,9 @@ func ShouldPropagateChildAgentErrors(inv *Invocation) bool {
 // NewInvocation create a new invocation
 func NewInvocation(invocationOpts ...InvocationOptions) *Invocation {
 	inv := &Invocation{
-		InvocationID:   uuid.NewString(),
-		noticeMu:       &sync.Mutex{},
-		noticeChannels: make(map[string]chan any),
+		InvocationID: uuid.NewString(),
 	}
+	inv.notice.Store(newNoticeChannelStore())
 
 	for _, opt := range invocationOpts {
 		opt(inv)
@@ -1580,12 +1579,11 @@ func (inv *Invocation) Clone(invocationOpts ...InvocationOptions) *Invocation {
 		MemoryReader:    inv.MemoryReader,
 		ArtifactService: inv.ArtifactService,
 		Plugins:         inv.Plugins,
-		noticeMu:        inv.noticeMu,
-		noticeChannels:  inv.noticeChannels,
 		eventFilterKey:  inv.eventFilterKey,
 		parent:          inv,
 		state:           inv.cloneState(),
 	}
+	newInv.notice.Store(inv.notice.Load())
 
 	for _, opt := range invocationOpts {
 		opt(newInv)
@@ -1644,8 +1642,6 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 		MemoryService:        inv.MemoryService,
 		MemoryReader:         inv.MemoryReader,
 		ArtifactService:      inv.ArtifactService,
-		noticeChannels:       inv.noticeChannels,
-		noticeMu:             inv.noticeMu,
 		eventFilterKey:       inv.eventFilterKey,
 		parent:               inv.parent,
 		traceCapture:         traceCapture,
@@ -1660,6 +1656,7 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 		llmCallCount:       inv.llmCallCount,
 		toolIterationCount: inv.toolIterationCount,
 	}
+	view.notice.Store(inv.notice.Load())
 	view.workspaceRegistries.Store(inv.workspaceRegistryState())
 	for _, opt := range invocationOpts {
 		opt(view)
@@ -1668,6 +1665,12 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 }
 
 // SyncView copies execution-visible state from a view while preserving RunOptions.
+//
+// Notice-store ownership is preserved on an already-initialized receiver:
+// SyncView adopts view's notice store only when the receiver has none (nil).
+// Ordinary inv.SyncView(inv.View()) calls continue to share the same notice
+// store, whereas independently constructed invocations do not start sharing
+// notifications via SyncView (derive via View or Clone instead).
 func (inv *Invocation) SyncView(view *Invocation) {
 	if inv == nil || view == nil || inv == view {
 		return
@@ -1689,8 +1692,9 @@ func (inv *Invocation) SyncView(view *Invocation) {
 	inv.MemoryService = view.MemoryService
 	inv.MemoryReader = view.MemoryReader
 	inv.ArtifactService = view.ArtifactService
-	inv.noticeChannels = view.noticeChannels
-	inv.noticeMu = view.noticeMu
+	if viewNotice := view.notice.Load(); viewNotice != nil {
+		inv.notice.CompareAndSwap(nil, viewNotice)
+	}
 	inv.eventFilterKey = view.eventFilterKey
 	inv.parent = view.parent
 	traceCapture, traceNodeID := view.executionTraceFields()
@@ -2312,63 +2316,25 @@ func (inv *Invocation) AddNoticeChannelAndWait(ctx context.Context, key string, 
 	return nil
 }
 
-// AddNoticeChannel add a new notice channel
-func (inv *Invocation) AddNoticeChannel(ctx context.Context, key string) chan any {
-	if inv == nil || inv.noticeMu == nil {
-		log.ErrorContext(
-			ctx,
-			"noticeMu is uninitialized, please use agent.NewInvocation or "+
-				"Clone method to create Invocation",
-		)
-		return nil
-	}
-	inv.noticeMu.Lock()
-	defer inv.noticeMu.Unlock()
-
-	if ch, ok := inv.noticeChannels[key]; ok {
-		return ch
-	}
-
-	ch := make(chan any)
-	if inv.noticeChannels == nil {
-		inv.noticeChannels = make(map[string]chan any)
-	}
-	inv.noticeChannels[key] = ch
-
-	return ch
+type noticeChannelStore struct {
+	mu       sync.Mutex
+	channels map[string]chan any
 }
 
-// NotifyCompletion notify completion signal to waiting task
-func (inv *Invocation) NotifyCompletion(ctx context.Context, key string) error {
-	if inv == nil || inv.noticeMu == nil {
-		log.ErrorContext(
-			ctx,
-			"noticeMu is uninitialized, please use agent.NewInvocation or "+
-				"Clone method to create Invocation",
-		)
-		return fmt.Errorf(
-			"noticeMu is uninitialized, please use agent.NewInvocation or "+
-				"Clone method to create Invocation key:%s",
-			key,
-		)
+func newNoticeChannelStore() *noticeChannelStore {
+	return &noticeChannelStore{
+		channels: make(map[string]chan any),
 	}
-	inv.noticeMu.Lock()
-	defer inv.noticeMu.Unlock()
+}
 
-	ch, ok := inv.noticeChannels[key]
-	// channel not found, create a new one and close it.
-	// May involve notification followed by waiting.
-	if !ok {
-		ch = make(chan any)
-		if inv.noticeChannels == nil {
-			inv.noticeChannels = make(map[string]chan any)
-		}
-		inv.noticeChannels[key] = ch
-		close(ch)
+func (inv *Invocation) noticeStore() *noticeChannelStore {
+	if inv == nil {
 		return nil
 	}
+	return inv.notice.Load()
+}
 
-	// channel found, close it if it's not closed
+func closeNoticeChannel(ch chan any) {
 	select {
 	case _, isOpen := <-ch:
 		if isOpen {
@@ -2377,36 +2343,92 @@ func (inv *Invocation) NotifyCompletion(ctx context.Context, key string) error {
 	default:
 		close(ch)
 	}
+}
+
+// AddNoticeChannel add a new notice channel
+func (inv *Invocation) AddNoticeChannel(ctx context.Context, key string) chan any {
+	store := inv.noticeStore()
+	if store == nil {
+		log.ErrorContext(
+			ctx,
+			"notice channel store is uninitialized, please use agent.NewInvocation or "+
+				"Clone method to create Invocation",
+		)
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if ch, ok := store.channels[key]; ok {
+		return ch
+	}
+
+	ch := make(chan any)
+	if store.channels == nil {
+		store.channels = make(map[string]chan any)
+	}
+	store.channels[key] = ch
+
+	return ch
+}
+
+// NotifyCompletion notify completion signal to waiting task
+func (inv *Invocation) NotifyCompletion(ctx context.Context, key string) error {
+	store := inv.noticeStore()
+	if store == nil {
+		log.ErrorContext(
+			ctx,
+			"notice channel store is uninitialized, please use agent.NewInvocation or "+
+				"Clone method to create Invocation",
+		)
+		return fmt.Errorf(
+			"notice channel store is uninitialized, please use agent.NewInvocation or "+
+				"Clone method to create Invocation key:%s",
+			key,
+		)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	ch, ok := store.channels[key]
+	// channel not found, create a new one and close it.
+	// May involve notification followed by waiting.
+	if !ok {
+		ch = make(chan any)
+		if store.channels == nil {
+			store.channels = make(map[string]chan any)
+		}
+		store.channels[key] = ch
+		close(ch)
+		return nil
+	}
+
+	// channel found, close it if it's not closed
+	closeNoticeChannel(ch)
 
 	return nil
 }
 
 // CleanupNotice cleanup all notice channel
-// The 'Invocation' instance created via the NewInvocation method ​​should be disposed​​
+// The 'Invocation' instance created via the NewInvocation method should be disposed
 // upon completion to prevent resource leaks.
 func (inv *Invocation) CleanupNotice(ctx context.Context) {
-	if inv == nil || inv.noticeMu == nil {
+	store := inv.noticeStore()
+	if store == nil {
 		log.ErrorContext(
 			ctx,
-			"noticeMu is uninitialized, please use agent.NewInvocation or "+
+			"notice channel store is uninitialized, please use agent.NewInvocation or "+
 				"Clone method to create Invocation",
 		)
 		return
 	}
-	inv.noticeMu.Lock()
-	defer inv.noticeMu.Unlock()
+	store.mu.Lock()
+	defer store.mu.Unlock()
 
-	for _, ch := range inv.noticeChannels {
-		select {
-		case _, isOpen := <-ch:
-			if isOpen {
-				close(ch)
-			}
-		default:
-			close(ch)
-		}
+	for _, ch := range store.channels {
+		closeNoticeChannel(ch)
 	}
-	inv.noticeChannels = nil
+	store.channels = nil
 }
 
 // GetCustomAgentConfig retrieves configuration for a specific custom agent type.
