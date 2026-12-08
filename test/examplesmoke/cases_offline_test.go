@@ -10,9 +10,11 @@
 package examplesmoke
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -201,32 +203,80 @@ func identityInjected(out string) bool {
 
 func sessionExternalization(t *testing.T, f fixture) {
 	out := f.execute(t, "session/externalization", "")
+	if strings.Contains(out, "session externalization example failed:") {
+		t.Fatalf("session/externalization reported a failure:\n%s", f.diagnostic([]byte(out)))
+	}
+	first, rest, ok := strings.Cut(out, "Persisted session event:")
+	if !ok {
+		t.Fatalf("expected first model request and persisted session views:\n%s", f.diagnostic([]byte(out)))
+	}
+	persisted, second, ok := strings.Cut(rest, "Second model request after hydrate:")
+	if !ok {
+		t.Fatalf("expected a hydrated second model request view:\n%s", f.diagnostic([]byte(out)))
+	}
 	for _, want := range []string{
 		"Step 1: enable session content externalization",
 		"Step 2: first user turn stores compact session content",
 		"Step 3: second user turn hydrates history for model request",
-		"- image bytes len: 0",
-		"- image artifact ref: artifact://",
-		"- file artifact ref: artifact://",
-		"- contains ContentRef: false",
+		"First model request:",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in session/externalization output:\n%s", want, f.diagnostic([]byte(out)))
 		}
 	}
+	if imageBytesLen(first) == 0 || !strings.Contains(first, "- file data URL present: true") || !strings.Contains(first, "- contains ContentRef: false") {
+		t.Fatalf("expected the first model request to carry inline image/file content:\n%s", f.diagnostic([]byte(first)))
+	}
+	for _, want := range []string{
+		"- image bytes len: 0",
+		"- image artifact ref: artifact://",
+		"- file URL len: 0",
+		"- file artifact ref: artifact://",
+	} {
+		if !strings.Contains(persisted, want) {
+			t.Fatalf("expected %q in persisted session view:\n%s", want, f.diagnostic([]byte(persisted)))
+		}
+	}
+	if imageBytesLen(second) == 0 || !strings.Contains(second, "- contains ContentRef: false") {
+		t.Fatalf("expected the second model request to hydrate inline image content:\n%s", f.diagnostic([]byte(second)))
+	}
+}
+
+func imageBytesLen(section string) int {
+	m := regexp.MustCompile(`- image bytes len: (\d+)`).FindStringSubmatch(section)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
 }
 
 func taskRunExample(t *testing.T, f fixture) {
 	storePath := filepath.Join(f.dir, "taskrun-store.json")
 	out := f.execute(t, "taskrun", "", "-store", storePath)
 	runMatch := regexp.MustCompile(`(?m)^spawned run: (\S+)$`).FindStringSubmatch(out)
-	if runMatch == nil || !strings.Contains(out, "status: completed") || !regexp.MustCompile(`(?m)^result: \S+`).MatchString(out) {
+	if runMatch == nil || !regexp.MustCompile(`(?m)^status: completed$`).MatchString(out) || !regexp.MustCompile(`(?m)^result: \S+`).MatchString(out) {
 		t.Fatalf("expected spawned run ID, completed status, and non-empty result:\n%s", f.diagnostic([]byte(out)))
 	}
 	raw, err := os.ReadFile(storePath)
-	if err != nil || !strings.Contains(string(raw), runMatch[1]) || !strings.Contains(string(raw), "completed") {
-		t.Fatalf("expected persisted taskrun store %s to contain run %s and completed status (err=%v, raw=%q)", storePath, runMatch[1], err, string(raw))
+	if err != nil {
+		t.Fatalf("read persisted taskrun store %s: %v", storePath, err)
 	}
+	var store struct {
+		Runs []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &store); err != nil {
+		t.Fatalf("parse persisted taskrun store %s: %v (raw=%q)", storePath, err, string(raw))
+	}
+	for _, run := range store.Runs {
+		if run.ID == runMatch[1] && run.Status == "completed" {
+			return
+		}
+	}
+	t.Fatalf("expected persisted store %s to contain run %s with status completed (raw=%q)", storePath, runMatch[1], string(raw))
 }
 
 func skillLoadMode(t *testing.T, f fixture) {

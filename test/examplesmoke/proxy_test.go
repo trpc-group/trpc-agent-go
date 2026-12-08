@@ -100,6 +100,7 @@ type recordingProxy struct {
 	mu                sync.Mutex
 	inFlight          sync.WaitGroup
 	exchanges         []recordedExchange
+	nextSeq           int
 	notify            chan struct{}
 	activeChat        int
 	maxConcurrentChat int
@@ -111,11 +112,11 @@ type recordingProxy struct {
 
 func startRecordingProxy(t *testing.T, chatCfg, embCfg map[string]string) *recordingProxy {
 	t.Helper()
-	chatBase := strings.TrimRight(chatCfg["OPENAI_BASE_URL"], "/")
+	chatBase := chatCfg["OPENAI_BASE_URL"]
 	if chatBase == "" {
 		chatBase = "https://api.openai.com/v1"
 	}
-	embBase := strings.TrimRight(embCfg["OPENAI_BASE_URL"], "/")
+	embBase := embCfg["OPENAI_BASE_URL"]
 	if embBase == "" {
 		embBase = chatBase
 	}
@@ -236,7 +237,12 @@ func (p *recordingProxy) handle(client *http.Client, w http.ResponseWriter, r *h
 	p.inFlight.Add(1)
 	defer p.inFlight.Done()
 	started := time.Now()
+	p.mu.Lock()
+	p.nextSeq++
+	seq := p.nextSeq
+	p.mu.Unlock()
 	ex := recordedExchange{
+		Seq:       seq,
 		Path:      r.URL.Path,
 		Kind:      classifyOpenAIPath(r.URL.Path),
 		StartedAt: started,
@@ -293,11 +299,7 @@ func (p *recordingProxy) handle(client *http.Client, w http.ResponseWriter, r *h
 	}
 	ex.ForwardedReq = append([]byte(nil), forwardBytes...)
 
-	reqPath := r.URL.Path
-	if strings.HasSuffix(targetBase, "/v1") && strings.HasPrefix(reqPath, "/v1/") {
-		reqPath = strings.TrimPrefix(reqPath, "/v1")
-	}
-	targetURL, err := url.Parse(targetBase + reqPath)
+	targetURL, err := url.Parse(targetBase)
 	if err != nil {
 		ex.StatusCode = http.StatusBadGateway
 		ex.Err = "parse target URL: " + err.Error()
@@ -306,7 +308,21 @@ func (p *recordingProxy) handle(client *http.Client, w http.ResponseWriter, r *h
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	targetURL.RawQuery = r.URL.RawQuery
+	basePath := strings.TrimRight(targetURL.EscapedPath(), "/")
+	reqPath := r.URL.EscapedPath()
+	if strings.HasSuffix(basePath, "/v1") && strings.HasPrefix(reqPath, "/v1/") {
+		reqPath = strings.TrimPrefix(reqPath, "/v1")
+	}
+	// Join paths instead of concatenating strings so gateway base URLs that
+	// carry a query string (e.g. ?api-version=...) stay intact.
+	targetURL.RawPath = basePath + reqPath
+	// Both parts came from EscapedPath and contain valid URL escapes.
+	targetURL.Path, _ = url.PathUnescape(targetURL.RawPath)
+	if targetURL.RawQuery == "" {
+		targetURL.RawQuery = r.URL.RawQuery
+	} else if r.URL.RawQuery != "" {
+		targetURL.RawQuery += "&" + r.URL.RawQuery
+	}
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(forwardBytes))
 	if err != nil {
@@ -385,7 +401,6 @@ func (p *recordingProxy) handle(client *http.Client, w http.ResponseWriter, r *h
 
 func (p *recordingProxy) appendExchange(ex recordedExchange) {
 	p.mu.Lock()
-	ex.Seq = len(p.exchanges) + 1
 	p.exchanges = append(p.exchanges, ex)
 	ch := p.notify
 	p.notify = make(chan struct{})
@@ -405,8 +420,12 @@ func (p *recordingProxy) Exchanges() []recordedExchange {
 		return nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]recordedExchange(nil), p.exchanges...)
+	out := append([]recordedExchange(nil), p.exchanges...)
+	p.mu.Unlock()
+	// Exchanges are appended on completion; restore request order so callers can
+	// rely on Seq to identify the call that preceded a tool result.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	return out
 }
 
 func (p *recordingProxy) ChatExchanges() []recordedExchange {
@@ -589,7 +608,9 @@ func (p *recordingProxy) Summary() string {
 		for _, tc := range ex.ToolCalls {
 			callNames = append(callNames, tc.Name+"("+tc.ID+")")
 		}
-		snippet := strings.ReplaceAll(strings.TrimSpace(ex.AssistantText), "\n", " ")
+		// Redact before truncating so a key crossing the 120-rune boundary
+		// cannot leave a recognizable prefix in the log.
+		snippet := strings.ReplaceAll(strings.TrimSpace(redactSensitive(ex.AssistantText, p.chatKey, p.embedKey)), "\n", " ")
 		if r := []rune(snippet); len(r) > 120 {
 			snippet = string(r[:120]) + "..."
 		}
@@ -599,9 +620,10 @@ func (p *recordingProxy) Summary() string {
 		}
 		fmt.Fprintf(&b, "  #%d kind=%s path=%s status=%d dur=%s stream=%t model=%s msgs=%d emb=%d schema=%t(%s) tools=%v tool_calls=%v err=%q text=%q\n",
 			ex.Seq, ex.Kind, ex.Path, ex.StatusCode, ex.Duration.Round(time.Millisecond), ex.Stream, modelDesc,
-			len(ex.Messages), ex.EmbeddingCount, ex.HasSchema, ex.ResponseFormatType, ex.ToolNames, callNames, ex.Err, snippet)
+			len(ex.Messages), ex.EmbeddingCount, ex.HasSchema, ex.ResponseFormatType, ex.ToolNames, callNames,
+			redactSensitive(ex.Err, p.chatKey, p.embedKey), snippet)
 	}
-	return b.String()
+	return redactSensitive(b.String(), p.chatKey, p.embedKey)
 }
 
 func classifyOpenAIPath(path string) string {
@@ -870,6 +892,51 @@ func isSSEPayload(contentType string, raw []byte) bool {
 	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))
 }
 
+// scanSSEData aggregates the data: lines of each SSE event (events are
+// separated by a blank line) and invokes handle with the joined payload.
+// Multi-line data fields are joined with "\n" as required by the SSE spec.
+func scanSSEData(raw []byte, handle func(payload string)) error {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var data []string
+	flush := func() {
+		if len(data) == 0 {
+			return
+		}
+		payload := strings.Join(data, "\n")
+		data = data[:0]
+		handle(payload)
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		value := strings.TrimPrefix(line, "data:")
+		value = strings.TrimPrefix(value, " ")
+		data = append(data, value)
+	}
+	flush()
+	return sc.Err()
+}
+
+// recordSSEDecodeError records the first malformed JSON SSE payload. Plain
+// non-JSON payloads (e.g. keepalive text) are ignored.
+func recordSSEDecodeError(ex *recordedExchange, payload string, err error) {
+	if ex.Err != "" {
+		return
+	}
+	trimmed := strings.TrimSpace(payload)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return
+	}
+	ex.Err = "decode SSE event: " + err.Error()
+}
+
 func parseChatResponse(contentType string, raw []byte, ex *recordedExchange) {
 	if !isSSEPayload(contentType, raw) {
 		var resp struct {
@@ -910,16 +977,10 @@ func parseChatResponse(contentType string, raw []byte, ex *recordedExchange) {
 	callsByIdx := map[int]*accCall{}
 	var text strings.Builder
 
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	err := scanSSEData(raw, func(payload string) {
+		payload = strings.TrimSpace(payload)
 		if payload == "" || payload == "[DONE]" {
-			continue
+			return
 		}
 		var chunk struct {
 			Choices []struct {
@@ -947,8 +1008,12 @@ func parseChatResponse(contentType string, raw []byte, ex *recordedExchange) {
 				} `json:"message"`
 			} `json:"choices"`
 		}
-		if json.Unmarshal([]byte(payload), &chunk) != nil || len(chunk.Choices) == 0 {
-			continue
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			recordSSEDecodeError(ex, payload, err)
+			return
+		}
+		if len(chunk.Choices) == 0 {
+			return
 		}
 		c := chunk.Choices[0]
 		if c.FinishReason != "" {
@@ -986,6 +1051,9 @@ func parseChatResponse(contentType string, raw []byte, ex *recordedExchange) {
 				callsByIdx[idx] = acc
 			}
 		}
+	})
+	if err != nil && ex.Err == "" {
+		ex.Err = "scan SSE: " + err.Error()
 	}
 	ex.AssistantText = text.String()
 	indices := make([]int, 0, len(callsByIdx))
@@ -1014,6 +1082,10 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 			Text string `json:"text"`
 		} `json:"content"`
 	}) {
+		knownIDs := map[string]bool{}
+		for _, tc := range ex.ToolCalls {
+			knownIDs[tc.ID] = true
+		}
 		var textParts []string
 		for _, item := range items {
 			switch item.Type {
@@ -1022,6 +1094,10 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 				if id == "" {
 					id = item.ID
 				}
+				if knownIDs[id] {
+					continue
+				}
+				knownIDs[id] = true
 				ex.ToolCalls = append(ex.ToolCalls, recordedToolCall{
 					ID:        id,
 					Name:      item.Name,
@@ -1063,17 +1139,12 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 	}
 
 	var deltaText strings.Builder
+	var doneText strings.Builder
 	seenCallIDs := map[string]bool{}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	err := scanSSEData(raw, func(payload string) {
+		payload = strings.TrimSpace(payload)
 		if payload == "" || payload == "[DONE]" {
-			continue
+			return
 		}
 		var evt struct {
 			Type  string `json:"type"`
@@ -1084,6 +1155,9 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 				CallID    string `json:"call_id"`
 				Name      string `json:"name"`
 				Arguments string `json:"arguments"`
+				Content   []struct {
+					Text string `json:"text"`
+				} `json:"content"`
 			} `json:"item"`
 			Response *struct {
 				Status string `json:"status"`
@@ -1099,14 +1173,19 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 				} `json:"output"`
 			} `json:"response"`
 		}
-		if json.Unmarshal([]byte(payload), &evt) != nil {
-			continue
+		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+			recordSSEDecodeError(ex, payload, err)
+			return
 		}
 		switch evt.Type {
 		case "response.output_text.delta":
 			deltaText.WriteString(evt.Delta)
 		case "response.output_item.done":
-			if evt.Item != nil && evt.Item.Type == "function_call" {
+			if evt.Item == nil {
+				return
+			}
+			switch evt.Item.Type {
+			case "function_call":
 				id := evt.Item.CallID
 				if id == "" {
 					id = evt.Item.ID
@@ -1119,17 +1198,27 @@ func parseResponsesResponse(contentType string, raw []byte, ex *recordedExchange
 						Arguments: evt.Item.Arguments,
 					})
 				}
+			case "message":
+				// Text can arrive without output_text.delta events; keep the
+				// completed item text as a fallback.
+				for _, c := range evt.Item.Content {
+					doneText.WriteString(c.Text)
+				}
 			}
 		case "response.completed":
 			if evt.Response != nil {
 				ex.FinishReason = evt.Response.Status
-				if len(ex.ToolCalls) == 0 {
-					parseOutputItems(evt.Response.Output)
-				}
+				parseOutputItems(evt.Response.Output)
 			}
 		}
+	})
+	if err != nil && ex.Err == "" {
+		ex.Err = "scan SSE: " + err.Error()
 	}
-	if deltaText.Len() > 0 {
+	switch {
+	case deltaText.Len() > 0:
 		ex.AssistantText = deltaText.String()
+	case ex.AssistantText == "" && doneText.Len() > 0:
+		ex.AssistantText = doneText.String()
 	}
 }

@@ -10,6 +10,7 @@
 package examplesmoke
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -89,10 +90,10 @@ func TestCatalog(t *testing.T) {
 			if status == "" {
 				status = "unregistered"
 			}
-			t.Logf("%s\t%s", entry, status)
+			fmt.Printf("%s\t%s\n", entry, status)
 		}
+		fmt.Printf("discovered_entries=%d registered_entries=%d unregistered_entries=%d scenarios=%d\n", len(entries), registered, len(entries)-registered, len(names))
 	}
-	t.Logf("discovered_entries=%d registered_entries=%d unregistered_entries=%d scenarios=%d", len(entries), registered, len(entries)-registered, len(names))
 }
 
 func TestGroupFilter(t *testing.T) {

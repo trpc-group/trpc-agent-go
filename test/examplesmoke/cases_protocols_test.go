@@ -78,6 +78,7 @@ func openaiServerRoundtrip(t *testing.T, f fixture) {
 
 func (f fixture) startTCPServerInDir(t *testing.T, entry, workDir, addr string, args ...string) (stop func(), logs func() string) {
 	t.Helper()
+	requireFreeAddr(t, addr)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	cmd := f.commandWith(ctx, entry, workDir, nil, args...)
 	var logBuf bytes.Buffer
@@ -118,6 +119,7 @@ func (f fixture) startTCPServerInDir(t *testing.T, entry, workDir, addr string, 
 		case <-done:
 			t.Fatalf("%s exited during startup: %v\n%s", entry, serverErr, f.diagnostic(logBuf.Bytes()))
 		case <-readyCtx.Done():
+			cleanup()
 			t.Fatalf("%s readiness on %s: %v\n%s", entry, addr, readyCtx.Err(), f.diagnostic(logBuf.Bytes()))
 		case <-time.After(50 * time.Millisecond):
 		}

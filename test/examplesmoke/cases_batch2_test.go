@@ -87,28 +87,42 @@ func sessionSimple(t *testing.T, f fixture) {
 		"-session", "inmemory",
 	)
 	f.requireProxyOK(t)
-	if exs := f.proxy.ChatExchanges(); len(exs) < 2 || !messagesContainText(exs[1].Messages, token) {
+	exs := f.proxy.ChatExchanges()
+	if len(exs) < 2 || !messagesContainText(exs[1].Messages, token) {
 		t.Fatalf("expected session/simple Turn 2 model request to carry Turn 1 token %s:\n%s", token, f.proxy.Summary())
 	}
-	if !sessionSimpleRecalled(out, token) {
+	if len(exs) < 3 || !sessionRepliesShown(out, exs[1].AssistantText, exs[len(exs)-1].AssistantText, token) {
 		t.Fatalf("expected session/simple Turn 2 and /history to recall %s:\n%s", token, f.diagnostic([]byte(out)))
 	}
 }
 
-func sessionSimpleRecalled(out, token string) bool {
+// Both scripts send one setup command before the recall and /history turns.
+func sessionRepliesShown(out, recall, history, token string) bool {
+	const prompt = "\nYou: "
 	if strings.Contains(out, "\nError:") {
 		return false
 	}
-	parts := strings.Split(out, "You: ")
-	// parts[0]=banner, parts[1]=Turn1, parts[2]=Turn2, parts[3]=Turn3(/history)
-	if len(parts) < 4 {
+	_, out, ok := strings.Cut(out, prompt)
+	if !ok {
 		return false
 	}
-	turn2 := parts[2]
-	turn3 := parts[3]
-	_, reply2, ok2 := strings.Cut(turn2, "Assistant: ")
-	_, reply3, ok3 := strings.Cut(turn3, "Assistant: ")
-	return ok2 && ok3 && strings.Contains(reply2, token) && strings.Contains(reply3, token)
+	for _, reply := range []string{recall, history} {
+		_, turn, ok := strings.Cut(out, prompt)
+		if !ok || !strings.Contains(reply, token) {
+			return false
+		}
+		// Consume the full recorded reply before looking for the next prompt.
+		// A history recap can itself contain a line beginning with "You: ".
+		before, printed, shown := strings.Cut(turn, "Assistant: ")
+		if !shown || strings.Contains(before, prompt) {
+			return false
+		}
+		out, ok = strings.CutPrefix(printed, reply)
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func memorySimple(t *testing.T, f fixture) {
@@ -257,6 +271,10 @@ func graphMCPTool(t *testing.T, f fixture) {
 	if !mcpWeatherExecuted(out) {
 		t.Fatalf("expected STDIO MCP get_weather tool call, matching response, and Tokyo answer:\n%s", f.diagnostic([]byte(out)))
 	}
+	exs := f.proxy.ChatExchanges()
+	if len(exs) < 2 || !strings.Contains(strings.ToLower(exs[len(exs)-1].AssistantText), "tokyo") {
+		t.Fatalf("expected final assistant reply mentioning Tokyo in recorded proxy traffic:\n%s", f.proxy.Summary())
+	}
 }
 
 func mcpWeatherExecuted(out string) bool {
@@ -272,12 +290,8 @@ func mcpWeatherExecuted(out string) bool {
 	if !ok {
 		return false
 	}
-	respLine, rest, _ := strings.Cut(afterResp, "\n")
-	if strings.TrimSpace(respLine) == "" || !strings.Contains(strings.ToLower(respLine), "tokyo") {
-		return false
-	}
-	_, reply, okReply := strings.Cut(rest, "🤖 Assistant: ")
-	return okReply && strings.Contains(strings.ToLower(reply), "tokyo")
+	respLine, _, _ := strings.Cut(afterResp, "\n")
+	return strings.TrimSpace(respLine) != "" && strings.Contains(strings.ToLower(respLine), "tokyo")
 }
 
 func aguiRoundtrip(t *testing.T, f fixture) {

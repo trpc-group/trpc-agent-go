@@ -11,6 +11,7 @@ package examplesmoke
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -64,8 +65,9 @@ func evalMySQL(t *testing.T, f fixture) {
 }
 
 // evalMySQLSeedPrefix is the prefix the examplesmoke dependency setup seeds
-// with the math-basic eval set, cases, and metric. The scenario runs under an
-// isolated random prefix, so copy those rows before starting the example.
+// with the math-basic eval set, cases, and metric (see the SQL in
+// examples/evaluation/mysql/README.md). The scenario runs under an isolated
+// random prefix, so copy those rows before starting the example.
 const evalMySQLSeedPrefix = "evaluation_example"
 
 var evalMySQLTableSuffixes = []string{
@@ -90,19 +92,21 @@ func seedEvalMySQL(t *testing.T, prefix string) {
 			stmts = append(stmts, "INSERT INTO `"+dst+"` SELECT * FROM `"+src+"`")
 		}
 	}
-	out, err := execMySQLClient(client, strings.Join(stmts, "; "))
-	if err != nil {
-		t.Fatalf("seed evaluation MySQL tables: %v\n%s", err, out)
-	}
+	// Register cleanup before running any SQL so a partial seed failure still
+	// drops the temporary tables that were created.
 	t.Cleanup(func() {
 		var drops []string
 		for _, suffix := range evalMySQLTableSuffixes {
 			drops = append(drops, "DROP TABLE IF EXISTS `"+prefix+"_"+suffix+"`")
 		}
 		if out, err := execMySQLClient(client, strings.Join(drops, "; ")); err != nil {
-			t.Logf("drop evaluation MySQL tables: %v\n%s", err, out)
+			t.Logf("drop evaluation MySQL tables: %v\n%s", err, redactSensitive(string(out)))
 		}
 	})
+	out, err := execMySQLClient(client, strings.Join(stmts, "; "))
+	if err != nil {
+		t.Fatalf("seed evaluation MySQL tables: %v\n%s", err, redactSensitive(string(out)))
+	}
 }
 
 func mysqlClientPath(t *testing.T) string {
@@ -132,11 +136,20 @@ func execMySQLClient(client, statements string) ([]byte, error) {
 		"-h", envOrDefault("MYSQL_HOST", "127.0.0.1"),
 		"-P", envOrDefault("MYSQL_PORT", "3306"),
 		"-u", envOrDefault("MYSQL_USER", "root"),
-		"-p" + envOrDefault("MYSQL_PASSWORD", "root"),
 		envOrDefault("MYSQL_DATABASE", "trpc_agent_go"),
 		"-e", statements,
 	}
-	return exec.CommandContext(ctx, client, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, client, args...)
+	// Pass the password through the environment so it is not exposed in the
+	// process list.
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "MYSQL_PWD=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env, "MYSQL_PWD="+envOrDefault("MYSQL_PASSWORD", "root"))
+	return cmd.CombinedOutput()
 }
 
 func sessionMySQL(t *testing.T, f fixture) {
@@ -193,7 +206,7 @@ func runCrossProcessSessionPersistence(t *testing.T, f fixture, backend, prefix 
 }
 
 func crossProcessSessionRecalled(outB string, exsB []recordedExchange, sessID, token string) bool {
-	if strings.Contains(outB, "\nError:") || !strings.Contains(outB, "Switched to session "+sessID) || len(exsB) == 0 {
+	if !strings.Contains(outB, "Switched to session "+sessID) || len(exsB) < 2 {
 		return false
 	}
 	hydratedFromStore := false
@@ -206,14 +219,7 @@ func crossProcessSessionRecalled(outB string, exsB []recordedExchange, sessID, t
 	if !hydratedFromStore {
 		return false
 	}
-	parts := strings.Split(outB, "You: ")
-	// parts[0]=banner, parts[1]=/use, parts[2]=recall turn, parts[3]=/history
-	if len(parts) < 4 {
-		return false
-	}
-	_, replyRecall, ok1 := strings.Cut(parts[2], "Assistant: ")
-	_, replyHistory, ok2 := strings.Cut(parts[3], "Assistant: ")
-	return ok1 && ok2 && strings.Contains(replyRecall, token) && strings.Contains(replyHistory, token)
+	return sessionRepliesShown(outB, exsB[0].AssistantText, exsB[len(exsB)-1].AssistantText, token)
 }
 
 func memoryRedis(t *testing.T, f fixture) {
@@ -255,11 +261,47 @@ func crossProcessMemoryRecalled(outB string, exsB []recordedExchange, token stri
 	if len(exsB) == 0 || !strings.Contains(strings.TrimSpace(exsB[len(exsB)-1].AssistantText), token) {
 		return false
 	}
-	if _, toolMsg, ok := exchangesHaveToolRoundtrip(exsB, func(tc recordedToolCall) bool { return tc.Name == "memory_search" }); !ok || !strings.Contains(toolMsg.Content, token) {
+	callID, ok := exchangesHaveToolRoundtripContaining(exsB, "memory_search", token)
+	if !ok {
 		return false
 	}
+	return memorySearchRecalled(outB, callID, token)
+}
+
+// exchangesHaveToolRoundtripContaining returns the ID of any matching tool call
+// whose later request carries the needle, not just the first call of that tool.
+func exchangesHaveToolRoundtripContaining(exs []recordedExchange, name, needle string) (string, bool) {
+	for i, ex := range exs {
+		if ex.Err != "" || ex.StatusCode < 200 || ex.StatusCode >= 300 {
+			continue
+		}
+		for _, tc := range ex.ToolCalls {
+			if tc.Name != name || tc.ID == "" {
+				continue
+			}
+			for j := i + 1; j < len(exs); j++ {
+				if msg, ok := findExactToolResultMessage(exs[j].Messages, tc.ID); ok && strings.Contains(msg.Content, needle) {
+					return tc.ID, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func memorySearchRecalled(out, callID, token string) bool {
+	marker := "   • memory_search (ID: " + callID + ")\n"
+	_, after, ok := strings.Cut(out, marker)
+	if !ok {
+		return false
+	}
+	_, raw, ok := strings.Cut(after, "\n✅ Memory tool response (ID: "+callID+"): ")
+	if !ok {
+		return false
+	}
+	line, _, _ := strings.Cut(raw, "\n")
 	var recalled struct{ Results []struct{ Memory string } }
-	if !memoryToolResult(outB, "memory_search", &recalled) {
+	if json.Unmarshal([]byte(line), &recalled) != nil {
 		return false
 	}
 	for _, item := range recalled.Results {

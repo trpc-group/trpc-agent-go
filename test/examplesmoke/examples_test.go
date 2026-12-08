@@ -31,7 +31,7 @@ import (
 
 var (
 	live          = flag.Bool("smoke-live", false, "also run examples that call a live chat model")
-	depsEnabled   = flag.Bool("smoke-deps", false, "also run examples that require external DB/vectorstore services (e.g. docker/examples-deps)")
+	depsEnabled   = flag.Bool("smoke-deps", false, "also run examples that require external DB/vectorstore services (see each example README)")
 	groupFilter   = flag.String("smoke-group", "", "run only scenarios matching this comma-separated group list")
 	envFile       = flag.String("smoke-env", "", "read chat and embedding settings from this file instead of the environment")
 	modelOverride = flag.String("smoke-model", "", "override MODEL_NAME for live examples")
@@ -136,7 +136,7 @@ var scenarios = []scenario{
 	{"memory_auto", "memory", []string{"memory/auto"}, true, false, memoryAutoExample},
 	{"guardrail_prompt_injection", "safety", []string{"guardrail/promptinjection"}, true, false, guardrailPromptInjection},
 
-	// External DB / VectorStore scenarios (require -smoke-live -smoke-deps + docker/examples-deps).
+	// External DB / VectorStore scenarios (require -smoke-live -smoke-deps + matching services).
 	{"eval_mysql", "deps", []string{"evaluation/mysql"}, true, true, evalMySQL},
 	{"session_mysql", "deps", []string{"session/simple"}, true, true, sessionMySQL},
 	{"session_redis", "deps", []string{"session/simple"}, true, true, sessionRedis},
@@ -213,12 +213,12 @@ func buildExampleBinary(t *testing.T, entry string) string {
 	buildCacheMu.Unlock()
 
 	cb.once.Do(func() {
-		dir := buildCacheDir
-		if dir == "" {
-			dir = t.TempDir()
+		if buildCacheDir == "" {
+			cb.err = fmt.Errorf("temporary build directory is unavailable")
+			return
 		}
 		safe := strings.ReplaceAll(entry, "/", "_")
-		bin := filepath.Join(dir, safe)
+		bin := filepath.Join(buildCacheDir, safe)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", bin, ".")
@@ -352,34 +352,83 @@ func (f fixture) executeWith(t *testing.T, entry, workDir string, envOverrides m
 	return string(out)
 }
 
+// lockedBuffer is an io.Writer that can be read concurrently while a child
+// process is still writing to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *lockedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+// waitForOutput polls the live child output until pred is satisfied or the
+// timeout elapses.
+func waitForOutput(ctx context.Context, timeout time.Duration, output func() string, pred func(string) bool) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if pred(output()) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s", timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // executeInteractive runs an example with a live stdin pipe so the test can
-// synchronize follow-up CLI commands with recorded proxy exchanges (e.g. waiting
-// for background async memory extraction to complete before sending /memory).
-func (f fixture) executeInteractive(t *testing.T, entry, workDir string, envOverrides map[string]string, driver func(ctx context.Context, stdin io.Writer) error, args ...string) string {
+// synchronize follow-up CLI commands with recorded proxy exchanges and the
+// child's live stdout (e.g. waiting for async memory extraction to complete or
+// for a checkpoint ID to be printed).
+func (f fixture) executeInteractive(t *testing.T, entry, workDir string, envOverrides map[string]string, driver func(ctx context.Context, stdin io.Writer, output func() string) error, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cmd := f.commandWith(ctx, entry, workDir, envOverrides, args...)
-	pr, pw := io.Pipe()
-	cmd.Stdin = pr
-	var out bytes.Buffer
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("open stdin for %s: %v", entry, err)
+	}
+	var out lockedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
+		_ = stdin.Close()
 		t.Fatalf("start %s: %v", entry, err)
 	}
 
+	driverCtx, stopDriver := context.WithCancel(ctx)
+	defer stopDriver()
 	driverErrCh := make(chan error, 1)
 	go func() {
-		err := driver(ctx, pw)
-		_ = pw.Close()
+		err := driver(driverCtx, stdin, out.String)
+		_ = stdin.Close()
 		driverErrCh <- err
 	}()
 
 	waitErr := cmd.Wait()
-	_ = pr.Close()
+	// Unblock the driver if the child exited before it finished waiting.
+	stopDriver()
 	driverErr := <-driverErrCh
 	if ctx.Err() != nil {
 		t.Fatalf("run %s: %v\n%s", entry, ctx.Err(), f.diagnostic(out.Bytes()))
@@ -417,7 +466,7 @@ func requireTCPService(t *testing.T, name, addr string) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
 	if err != nil {
-		t.Fatalf("required external service %s (%s) is unreachable (%v); start docker/examples-deps/start.sh first", name, addr, err)
+		t.Fatalf("required external service %s (%s) is unreachable (%v); start it as described in the corresponding example README first", name, addr, err)
 	}
 	_ = conn.Close()
 }
@@ -444,8 +493,22 @@ func reserveLocalAddr(t *testing.T) string {
 	return addr
 }
 
+// requireFreeAddr fails fast when a fixed example port is already taken, so a
+// readiness probe cannot be satisfied by an unrelated local service.
+func requireFreeAddr(t *testing.T, addr string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("required address %s is already in use: %v", addr, err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release required address %s: %v", addr, err)
+	}
+}
+
 func (f fixture) startTCPServer(t *testing.T, entry, addr string, args ...string) (stop func()) {
 	t.Helper()
+	requireFreeAddr(t, addr)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	cmd := f.command(ctx, entry, args...)
 	var logBuf bytes.Buffer
@@ -482,6 +545,7 @@ func (f fixture) startTCPServer(t *testing.T, entry, addr string, args ...string
 		case <-done:
 			t.Fatalf("%s exited during startup: %v\n%s", entry, serverErr, f.diagnostic(logBuf.Bytes()))
 		case <-readyCtx.Done():
+			cleanup()
 			t.Fatalf("%s readiness on %s: %v\n%s", entry, addr, readyCtx.Err(), f.diagnostic(logBuf.Bytes()))
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -494,26 +558,39 @@ func (f fixture) startTCPServer(t *testing.T, entry, addr string, args ...string
 }
 
 func (f fixture) diagnostic(out []byte) string {
-	s := string(out)
-	for _, key := range []string{
+	s := redactSensitive(string(out),
 		f.chat["OPENAI_API_KEY"],
 		f.embedding["OPENAI_API_KEY"],
 		f.upstreamChat["OPENAI_API_KEY"],
 		f.upstreamEmbedding["OPENAI_API_KEY"],
-		os.Getenv("OPENAI_API_KEY"),
-		os.Getenv("OPENAI_EMBEDDING_API_KEY"),
-		os.Getenv("CHROMA_API_KEY"),
-		os.Getenv("ELASTICSEARCH_API_KEY"),
-	} {
-		if key != "" {
-			s = strings.ReplaceAll(s, key, "[redacted]")
-		}
-	}
+	)
 	r := []rune(s)
 	if len(r) > 3000 {
 		r = r[len(r)-3000:]
 	}
 	return string(r)
+}
+
+// redactSensitive masks model credentials and database DSNs that examples may
+// echo back in diagnostics.
+func redactSensitive(s string, extra ...string) string {
+	secrets := append([]string{}, extra...)
+	secrets = append(secrets,
+		os.Getenv("OPENAI_API_KEY"),
+		os.Getenv("OPENAI_EMBEDDING_API_KEY"),
+		os.Getenv("CHROMA_API_KEY"),
+		os.Getenv("ELASTICSEARCH_API_KEY"),
+		os.Getenv("MYSQL_PASSWORD"),
+		os.Getenv("MYSQL_PWD"),
+		mysqlDSN(),
+		os.Getenv("CLICKHOUSE_DSN"),
+	)
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
 }
 
 func parseEnvFile(path string, keys []string, allowDuplicate map[string]bool) (map[string]string, error) {

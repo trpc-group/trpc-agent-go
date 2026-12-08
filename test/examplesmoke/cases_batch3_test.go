@@ -254,7 +254,7 @@ func externalToolResumed(out string) bool {
 
 func summaryExample(t *testing.T, f fixture) {
 	token := randomSmokeToken(t, "SUM")
-	out := f.executeInteractive(t, "summary", f.dir, nil, func(ctx context.Context, stdin io.Writer) error {
+	out := f.executeInteractive(t, "summary", f.dir, nil, func(ctx context.Context, stdin io.Writer, _ func() string) error {
 		if _, err := fmt.Fprintf(stdin, "Record this project code: %s. Reply OK.\n", token); err != nil {
 			return err
 		}

@@ -255,12 +255,8 @@ func outputKeySubstituted(exs []recordedExchange, out, tag string) bool {
 		strings.Contains(writerSys, "Based on the research findings: ,") {
 		return false
 	}
-	// At least a substantial snippet of Research Agent's reply (or tag) must appear inside writer's system prompt.
-	snippet := researchOut
-	if r := []rune(snippet); len(r) > 32 {
-		snippet = string(r[:32])
-	}
-	if !strings.Contains(writerSys, snippet) && !strings.Contains(writerSys, tag) {
+	// The writer must receive the complete Research Agent output, not a prefix.
+	if !strings.Contains(writerSys, researchOut) {
 		return false
 	}
 	_, afterResearch, ok1 := strings.Cut(out, "🔬 Research Agent: ")
@@ -357,7 +353,7 @@ func placeholderExample(t *testing.T, f fixture) {
 }
 
 func timeAwareExample(t *testing.T, f fixture) {
-	todayUTC := time.Now().UTC().Format("2006-01-02")
+	beforeUTC := time.Now().UTC().Format("2006-01-02")
 	out := f.execute(
 		t,
 		"timeaware",
@@ -367,25 +363,31 @@ func timeAwareExample(t *testing.T, f fixture) {
 		"-add-time=true",
 	)
 	f.requireProxyOK(t)
+	afterUTC := time.Now().UTC().Format("2006-01-02")
 	if strings.Contains(out, "❌ Error:") {
 		t.Fatalf("timeaware reported error:\n%s", f.diagnostic([]byte(out)))
 	}
 	exs := f.proxy.ChatExchanges()
-	injectedTime := false
+	injectedDate := ""
 	if len(exs) > 0 {
-		for _, m := range exs[0].Messages {
-			if (m.Role == "system" || m.Role == "developer") && strings.Contains(m.Content, todayUTC) {
-				injectedTime = true
+		for _, date := range []string{beforeUTC, afterUTC} {
+			for _, m := range exs[0].Messages {
+				if (m.Role == "system" || m.Role == "developer") && strings.Contains(m.Content, date) {
+					injectedDate = date
+					break
+				}
+			}
+			if injectedDate != "" {
 				break
 			}
 		}
 	}
-	if !injectedTime {
-		t.Fatalf("expected current UTC date %s injected into upstream system prompt:\n%s", todayUTC, f.proxy.Summary())
+	if injectedDate == "" {
+		t.Fatalf("expected the injected UTC date (%s or %s) in the upstream system prompt:\n%s", beforeUTC, afterUTC, f.proxy.Summary())
 	}
 	_, reply, ok := strings.Cut(out, "🤖 Assistant: ")
-	if !ok || !strings.Contains(reply, todayUTC) {
-		t.Fatalf("expected current UTC date %s in timeaware reply:\n%s", todayUTC, f.diagnostic([]byte(out)))
+	if !ok || !strings.Contains(reply, injectedDate) {
+		t.Fatalf("expected the injected UTC date %s in timeaware reply:\n%s", injectedDate, f.diagnostic([]byte(out)))
 	}
 }
 
@@ -510,31 +512,35 @@ func memoryAutoExample(t *testing.T, f fixture) {
 		"memory/auto",
 		f.dir,
 		nil,
-		func(ctx context.Context, stdin io.Writer) error {
+		func(ctx context.Context, stdin io.Writer, output func() string) error {
 			if _, err := fmt.Fprintf(stdin, "My preferred observability stack is %s and I use Go daily.\n", tag); err != nil {
 				return err
 			}
-			// Wait for both the Turn 1 chat completion AND the async background memory extractor call.
+			// Wait for the async background memory extractor call.
 			waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
-			if err := f.proxy.WaitFor(waitCtx, func(exs []recordedExchange) bool {
-				chatCount := 0
-				for _, ex := range exs {
-					if ex.Kind == "chat" || ex.Kind == "responses" {
-						chatCount++
-					}
-				}
-				return chatCount >= 2
-			}); err != nil {
+			if err := f.proxy.WaitFor(waitCtx, memoryExtractorRequested); err != nil {
 				return fmt.Errorf("wait for async memory extraction model call: %w", err)
 			}
-			// Allow in-memory store write after HTTP 200 and check /memory twice in case of a second extractor step.
-			time.Sleep(500 * time.Millisecond)
-			if _, err := io.WriteString(stdin, "/memory\n"); err != nil {
-				return err
+			f.proxy.WaitIdle()
+			// Poll /memory until the store actually lists this run's token.
+			pollCtx, pollCancel := context.WithTimeout(ctx, 60*time.Second)
+			defer pollCancel()
+			for {
+				if _, err := io.WriteString(stdin, "/memory\n"); err != nil {
+					return err
+				}
+				err := waitForOutput(pollCtx, 5*time.Second, output, func(s string) bool {
+					return autoMemoryStored(s, tag)
+				})
+				if err == nil {
+					break
+				}
+				if pollCtx.Err() != nil {
+					return fmt.Errorf("wait for /memory to list %s: %w", tag, err)
+				}
 			}
-			time.Sleep(1 * time.Second)
-			_, err := io.WriteString(stdin, "/memory\n/exit\n")
+			_, err := io.WriteString(stdin, "/exit\n")
 			return err
 		},
 		"-model", f.chat["MODEL_NAME"],
@@ -546,6 +552,22 @@ func memoryAutoExample(t *testing.T, f fixture) {
 	if !autoMemoryStored(out, tag) {
 		t.Fatalf("expected background extractor to store %s and appear under /memory:\n%s", tag, f.diagnostic([]byte(out)))
 	}
+}
+
+// memoryExtractorRequested matches the memory extractor prompt, which the main
+// agent's own memory_search calls do not use.
+func memoryExtractorRequested(exs []recordedExchange) bool {
+	for _, ex := range exs {
+		if ex.Kind != "chat" && ex.Kind != "responses" {
+			continue
+		}
+		for _, m := range ex.Messages {
+			if strings.Contains(m.Content, "You are a Memory Manager") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func autoMemoryStored(out, tag string) bool {

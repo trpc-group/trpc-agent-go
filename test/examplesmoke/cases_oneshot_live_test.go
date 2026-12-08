@@ -10,14 +10,23 @@
 package examplesmoke
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"trpc.group/trpc-go/trpc-agent-go/knowledge"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/searchfilter"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/source"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/source/file"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore/inmemory"
 )
 
 func evalInMemory(t *testing.T, f fixture) {
@@ -155,7 +164,7 @@ func knowledgeSearchAnswered(out string) bool {
 			continue
 		}
 		answer := strings.TrimSpace(docs[end[1]:])
-		if answer != "" && !strings.Contains(answer, "🔧 Tool Calls:") {
+		if answer != "" && !strings.Contains(answer, "🔧 Tool Calls:") && !strings.Contains(answer, "📦 Tool Response") {
 			return true
 		}
 	}
@@ -171,12 +180,12 @@ func knowledgeAgenticFilter(t *testing.T, f fixture) {
 	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "knowledge_search_with_agentic_filter" }); !ok {
 		t.Fatalf("expected knowledge_search_with_agentic_filter roundtrip in proxy:\n%s", f.proxy.Summary())
 	}
-	if !agenticQueriesAnswered(out) {
+	if !agenticQueriesAnswered(t.Context(), newAgenticFilterStore(t), out) {
 		t.Fatalf("expected matching filters, retrieved documents and answers for all three queries:\n%s", f.diagnostic([]byte(out)))
 	}
 }
 
-func agenticQueriesAnswered(out string) bool {
+func agenticQueriesAnswered(ctx context.Context, store *inmemory.VectorStore, out string) bool {
 	if strings.Contains(out, "Event error:") || strings.Contains(out, "Query failed:") {
 		return false
 	}
@@ -185,19 +194,19 @@ func agenticQueriesAnswered(out string) bool {
 		return false
 	}
 	for i, topic := range []string{"programming", "machine_learning", "programming"} {
-		if !filteredQueryAnswered(turns[i+1], topic) {
+		if !filteredQueryAnswered(ctx, store, turns[i+1], topic) {
 			return false
 		}
 	}
 	return true
 }
 
-func filteredQueryAnswered(turn, topic string) bool {
+func filteredQueryAnswered(ctx context.Context, store *inmemory.VectorStore, turn, topic string) bool {
 	const toolName = "knowledge_search_with_agentic_filter"
 	calls := regexp.MustCompile(`(?m)^  - ID: (\S+)\n    Function: `+toolName+`\n    Arguments: (.+)$`).FindAllStringSubmatch(turn, -1)
 	for _, call := range calls {
 		var args struct{ Filter json.RawMessage }
-		if json.Unmarshal([]byte(call[2]), &args) != nil || !filterTargetsTopic(args.Filter, topic) {
+		if json.Unmarshal([]byte(call[2]), &args) != nil || !filterTargetsTopic(ctx, store, args.Filter, topic) {
 			continue
 		}
 		_, afterCall, _ := strings.Cut(turn, call[0])
@@ -206,7 +215,8 @@ func filteredQueryAnswered(turn, topic string) bool {
 			continue
 		}
 		end := regexp.MustCompile(`(?m)^Message: Found [1-9][0-9]* relevant document\(s\)\n`).FindStringIndex(result)
-		if end == nil || strings.TrimSpace(result[end[1]:]) == "" || strings.Contains(result[end[1]:], "🔧 Tool Calls:") {
+		if end == nil || strings.TrimSpace(result[end[1]:]) == "" || strings.Contains(result[end[1]:], "🔧 Tool Calls:") ||
+			strings.Contains(result[end[1]:], "📦 Tool Response") {
 			continue
 		}
 		metas := regexp.MustCompile(`(?m)^    meta: (.+)$`).FindAllStringSubmatch(result[:end[0]], -1)
@@ -226,46 +236,71 @@ func filteredQueryAnswered(turn, topic string) bool {
 	return false
 }
 
-func filterTargetsTopic(raw json.RawMessage, topic string) bool {
-	var cond struct {
-		Field, Operator string
-		Value           json.RawMessage
+// Filter-only searches do not score embeddings. A constant vector lets the
+// example's normal knowledge loader index the files without a model service.
+type filterFixtureEmbedder struct{}
+
+func (filterFixtureEmbedder) GetDimensions() int { return 1 }
+
+func (filterFixtureEmbedder) GetEmbedding(context.Context, string) ([]float64, error) {
+	return []float64{1}, nil
+}
+
+func (filterFixtureEmbedder) GetEmbeddingWithUsage(context.Context, string) ([]float64, map[string]any, error) {
+	return []float64{1}, nil, nil
+}
+
+func newAgenticFilterStore(t *testing.T) *inmemory.VectorStore {
+	t.Helper()
+	dir := fixture{}.exampleDir(t, "knowledge/exampledata/file")
+	fileSource := func(filename, name, topic, contentType string) *file.Source {
+		return file.New([]string{filepath.Join(dir, filename)},
+			file.WithName(name),
+			file.WithMetadataValue("category", "documentation"),
+			file.WithMetadataValue("topic", topic),
+			file.WithMetadataValue("content_type", contentType),
+		)
 	}
-	if json.Unmarshal(raw, &cond) != nil {
+	store := inmemory.New()
+	kb := knowledge.New(
+		knowledge.WithVectorStore(store),
+		knowledge.WithEmbedder(filterFixtureEmbedder{}),
+		knowledge.WithSources([]source.Source{
+			fileSource("llm.md", "LLM Docs", "machine_learning", "llm"),
+			fileSource("golang.md", "Golang Docs", "programming", "golang"),
+		}),
+	)
+	t.Cleanup(func() {
+		if err := kb.Close(); err != nil {
+			t.Errorf("close filter fixture: %v", err)
+		}
+	})
+	if err := kb.Load(t.Context()); err != nil {
+		t.Fatalf("load agentic-filter example sources: %v", err)
+	}
+	return store
+}
+
+func filterTargetsTopic(ctx context.Context, store *inmemory.VectorStore, raw json.RawMessage, topic string) bool {
+	var condition searchfilter.UniversalFilterCondition
+	if json.Unmarshal(raw, &condition) != nil || condition.Operator == "" {
 		return false
 	}
-	if cond.Operator == "and" || cond.Operator == "or" {
-		var children []json.RawMessage
-		if json.Unmarshal(cond.Value, &children) != nil || len(children) == 0 {
+	result, err := store.Search(ctx, &vectorstore.SearchQuery{
+		SearchMode: vectorstore.SearchModeFilter,
+		Filter:     &vectorstore.SearchFilter{FilterCondition: &condition},
+		// Check every matching chunk, even when both sources match.
+		Limit: math.MaxInt,
+	})
+	if err != nil || len(result.Results) == 0 {
+		return false
+	}
+	for _, hit := range result.Results {
+		if hit.Document.Metadata["topic"] != topic {
 			return false
 		}
-		for _, child := range children {
-			restrictsTopic := filterTargetsTopic(child, topic)
-			if cond.Operator == "and" && restrictsTopic {
-				return true
-			}
-			if cond.Operator == "or" && !restrictsTopic {
-				return false
-			}
-		}
-		return cond.Operator == "or"
 	}
-	field := strings.TrimPrefix(cond.Field, "metadata.")
-	value := topic
-	if field == "content_type" {
-		value = "golang"
-		if topic == "machine_learning" {
-			value = "llm"
-		}
-	} else if field != "topic" {
-		return false
-	}
-	var scalar string
-	if cond.Operator == "eq" {
-		return json.Unmarshal(cond.Value, &scalar) == nil && scalar == value
-	}
-	var list []string
-	return cond.Operator == "in" && json.Unmarshal(cond.Value, &list) == nil && len(list) == 1 && list[0] == value
+	return true
 }
 
 func pluginMessageMerger(t *testing.T, f fixture) {
@@ -317,12 +352,15 @@ func promptLateContext(t *testing.T, f fixture) {
 	if len(f.proxy.ChatExchanges()) < 2 {
 		t.Fatalf("expected at least 2 recorded chat turns:\n%s", f.proxy.Summary())
 	}
-	if !lateContextApplied(out, tag) {
+	if !lateContextApplied(out, tag, [2]string{
+		"Summarize the change in one sentence.",
+		"Now answer again, same question.",
+	}) {
 		t.Fatalf("expected one per-turn rule immediately before the newest user message and the token in both answers:\n%s", f.diagnostic([]byte(out)))
 	}
 }
 
-func lateContextApplied(out, tag string) bool {
+func lateContextApplied(out, tag string, expectedUsers [2]string) bool {
 	_, dumps, first := strings.Cut(out, "=== turn1 (late context run=1) ===\n")
 	one, two, second := strings.Cut(dumps, "=== turn2 (late context run=2) ===\n")
 	if !first || !second {
@@ -335,7 +373,10 @@ func lateContextApplied(out, tag string) bool {
 		}
 		rule, user := rows[len(rows)-2], rows[len(rows)-1]
 		current := fmt.Sprintf("(run=%d; injected via WithLateContextMessages;", i+1)
-		if rule[1] != "user" || !strings.Contains(rule[2], current) || !strings.Contains(rule[2], tag) || user[1] != "user" {
+		// The final row must be this turn's expected user message, not a rule or
+		// a stale user message.
+		if rule[1] != "user" || !strings.Contains(rule[2], current) || !strings.Contains(rule[2], tag) ||
+			user[1] != "user" || strings.TrimSpace(user[2]) != expectedUsers[i] {
 			return false
 		}
 		for _, row := range rows[:len(rows)-2] {
@@ -518,8 +559,8 @@ func sessionEventLimit(t *testing.T, f fixture) {
 			t.Fatalf("session event count %d exceeded configured limit 4:\n%s", n, f.diagnostic([]byte(out)))
 		}
 	}
-	if maxSeen < 2 {
-		t.Fatalf("expected session events to accumulate up to limit, maxSeen=%d:\n%s", maxSeen, f.diagnostic([]byte(out)))
+	if maxSeen < 4 {
+		t.Fatalf("expected session events to accumulate up to limit 4, maxSeen=%d:\n%s", maxSeen, f.diagnostic([]byte(out)))
 	}
 	if !slidingWindowEvictedEarliest(out, f.proxy.ChatExchanges()) {
 		t.Fatalf("expected earliest turn ('My name is Alice.') to be evicted from session window and Phase 3 model requests:\n%s\n%s",
@@ -568,4 +609,43 @@ func slidingWindowEvictedEarliest(out string, exs []recordedExchange) bool {
 		}
 	}
 	return sawColorQuestionWithRetainedContext
+}
+
+func TestFilterTargetsTopicSemantics(t *testing.T) {
+	store := newAgenticFilterStore(t)
+	cases := []struct {
+		name  string
+		raw   string
+		topic string
+		want  bool
+	}{
+		{"golang source filename", `{"field":"metadata.trpc_agent_go_file_name","operator":"eq","value":"golang.md"}`, "programming", true},
+		{"llm source filename", `{"field":"metadata.trpc_agent_go_file_name","operator":"eq","value":"llm.md"}`, "machine_learning", true},
+		{"filename selects the other topic", `{"field":"metadata.trpc_agent_go_file_name","operator":"eq","value":"llm.md"}`, "programming", false},
+		{"eq target", `{"field":"metadata.topic","operator":"eq","value":"programming"}`, "programming", true},
+		{"ne excludes control", `{"field":"metadata.topic","operator":"ne","value":"machine_learning"}`, "programming", true},
+		{"ne excludes target", `{"field":"metadata.topic","operator":"ne","value":"programming"}`, "programming", false},
+		{"ne unrelated keeps both", `{"field":"metadata.topic","operator":"ne","value":"unrelated"}`, "programming", false},
+		{"in target", `{"field":"metadata.topic","operator":"in","value":["programming"]}`, "programming", true},
+		{"in both topics", `{"field":"metadata.topic","operator":"in","value":["programming","machine_learning"]}`, "programming", false},
+		{"in tolerates duplicates", `{"field":"metadata.topic","operator":"in","value":["programming","programming"]}`, "programming", true},
+		{"in with absent topic", `{"field":"metadata.topic","operator":"in","value":["programming","unknown"]}`, "programming", true},
+		{"not in excludes control topic", `{"field":"metadata.topic","operator":"not in","value":["machine_learning"]}`, "programming", true},
+		{"not in excludes target topic", `{"field":"metadata.topic","operator":"not in","value":["programming"]}`, "programming", false},
+		{"not in excludes unrelated only", `{"field":"metadata.topic","operator":"not in","value":["unrelated"]}`, "programming", false},
+		{"unsupported not_in alias", `{"field":"metadata.topic","operator":"not_in","value":["machine_learning"]}`, "programming", false},
+		{"unsupported nin alias", `{"field":"metadata.topic","operator":"nin","value":["machine_learning"]}`, "programming", false},
+		{"not in content type excludes control", `{"field":"metadata.content_type","operator":"not in","value":["llm"]}`, "programming", true},
+		{"not in content type excludes target", `{"field":"metadata.content_type","operator":"not in","value":["golang"]}`, "programming", false},
+		{"and topic and category", `{"operator":"and","value":[{"field":"metadata.topic","operator":"eq","value":"programming"},{"field":"metadata.category","operator":"eq","value":"documentation"}]}`, "programming", true},
+		{"or both topics", `{"operator":"or","value":[{"field":"metadata.topic","operator":"eq","value":"programming"},{"field":"metadata.topic","operator":"eq","value":"machine_learning"}]}`, "programming", false},
+		{"or with absent filename", `{"operator":"or","value":[{"field":"metadata.topic","operator":"eq","value":"programming"},{"field":"metadata.trpc_agent_go_file_name","operator":"eq","value":"absent.md"}]}`, "programming", true},
+		{"like target", `{"field":"metadata.topic","operator":"like","value":"program%"}`, "programming", true},
+		{"like unrelated", `{"field":"metadata.topic","operator":"like","value":"%unrelated%"}`, "programming", false},
+	}
+	for _, tc := range cases {
+		if got := filterTargetsTopic(t.Context(), store, json.RawMessage(tc.raw), tc.topic); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

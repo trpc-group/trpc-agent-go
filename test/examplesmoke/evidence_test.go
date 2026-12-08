@@ -10,10 +10,13 @@
 package examplesmoke
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -35,7 +38,8 @@ func TestExampleEvidence(t *testing.T) {
 	const denial = "🤖 Assistant: 🔧 Tool calls:\n  - hostexec_kill_session\n    args: {\"session_id\":\"demo-1\"}\n📦 Tool results:\n  - hostexec_kill_session\n    result: tool \"hostexec_kill_session\" is denied by approval policy\n"
 	const managed = "Demo 1: detached cancellation + max runtime\n  observed requestID: demo-run-detached\n  -> parent ctx cancelled\n[2s] runner completion\nDemo 2: cancel a run by requestID\n  observed requestID: demo-run-manual-cancel\n  -> managed cancel called\n[1s] runner completion\nDemo 3: earlier of parent deadline and max runtime\n  observed requestID: demo-run-min-deadline\n[1s] runner completion\n"
 	const responsesCalc = "OpenAI Responses with a local calculator.\nTool call: calculator (ID: rc-1)\n  Args: {\"operation\":\"multiply\",\"a\":17,\"b\":23}\nTool result: calculator (ID: rc-1): {\"value\":391}\nAssistant: 391\nYou: "
-	const sessSimple = "Banner\nYou: Assistant: OK\nYou: Assistant: " + tag + "\nYou: Assistant: We talked about " + tag + "\nYou: "
+	const history = "We talked about\nYou: remember " + tag
+	const sessSimple = "Banner\nYou: Assistant: OK\nYou: Assistant: " + tag + "\nYou: Assistant: " + history + "\nYou: "
 	const skillLoad = "🔧 CallableTool calls initiated:\n   • skill_load (ID: sk-1)\n✅ CallableTool response (ID: sk-1): loaded\n"
 	const mcpWeather = "like get_weather via an MCP STDIO server.\n🔧 MCP tool calls:\n   • get_weather (ID: m1)\n     Args: {\"location\":\"Tokyo\"}\n✅ Tool response (ID: m1): {\"location\":\"Tokyo\",\"temp\":22}\n🤖 Assistant: Tokyo is 22C.\n"
 	const failover = "Primary model: dead-primary (http://127.0.0.1:1/v1)\nBackup model: glm-5\n🤖 Assistant: " + tag + "\n"
@@ -57,7 +61,7 @@ func TestExampleEvidence(t *testing.T) {
 	const late1 = "=== turn1 (late context run=1) ===\n01 user      Rules (run=1; injected via WithLateContextMessages; this run only): SMOKE-123\n02 user      Summarize\nSMOKE-123\n"
 	const late2 = "=== turn2 (late context run=2) ===\n03 assistant SMOKE-123\n04 user      Rules (run=2; injected via WithLateContextMessages; this run only): SMOKE-123\n05 user      Answer again\nSMOKE-123\n"
 	const chroma = "Vector search (top 1):\n    - chroma-demo-doc score=0.93\nFilter search (category=chroma-demo, 1 hit):\n    - chroma-demo-doc content=\"vector\"\n🔍 Querying knowledge from Chroma...\n🤖 Response: \n🔧 Tool Calls:\n  - ID: c\n    Function: knowledge_search\n📦 Tool Response (Tool Call ID: c, Tool: knowledge_search):\nDocuments:\n  #1 score=1\n    text: LLM docs\nMessage: Found 1 relevant document(s)\nA language model.\n✅ Data persisted"
-	const programming = "1. 🔍 Query: programming\n  - ID: call\n    Function: knowledge_search_with_agentic_filter\n    Arguments: {\"filter\":{\"field\":\"topic\",\"operator\":\"eq\",\"value\":\"programming\"}}\n📦 Tool Response (Tool Call ID: call, Tool: knowledge_search_with_agentic_filter):\nDocuments:\n  #1 score=0.9\n    meta: topic=programming\nMessage: Found 1 relevant document(s)\nGo documentation\n"
+	const programming = "1. 🔍 Query: programming\n  - ID: call\n    Function: knowledge_search_with_agentic_filter\n    Arguments: {\"filter\":{\"field\":\"metadata.topic\",\"operator\":\"eq\",\"value\":\"programming\"}}\n📦 Tool Response (Tool Call ID: call, Tool: knowledge_search_with_agentic_filter):\nDocuments:\n  #1 score=0.9\n    meta: topic=programming\nMessage: Found 1 relevant document(s)\nGo documentation\n"
 	machine := strings.ReplaceAll(strings.Replace(programming, "1. 🔍", "2. 🔍", 1), "programming", "machine_learning")
 	knowledge := programming + machine + strings.Replace(programming, "1. 🔍", "3. 🔍", 1)
 
@@ -71,6 +75,7 @@ func TestExampleEvidence(t *testing.T) {
 	if !designerConsulted(firstConsultation+"\n"+team, tag) {
 		t.Fatal("valid second consultation rejected")
 	}
+	filterStore := newAgenticFilterStore(t)
 	for _, tc := range []struct {
 		name  string
 		check func(string) bool
@@ -125,8 +130,14 @@ func TestExampleEvidence(t *testing.T) {
 		{"cycle", cycleScored, cycle, []string{"Available tools: record_score\n🤖 Cycle Response:", strings.Replace(cycle, "record_score", "solution_store", 1)}},
 		{"output_schema", beijingWeather, weather, []string{"🌤️  Weather Agent: {\"unexpected\":true}", strings.Replace(weather, "windy", "purple", 1), strings.Replace(weather, `"temperature":0,`, "", 1)}},
 		{"tool_id", toolCallIDPropagated, toolID, []string{"Tool Call ID Plugin Demo\n[assistant] 391", strings.Replace(toolID, "call_id=trpc-agent-go-toolcall:1 operation", "call_id=other operation", 1)}},
-		{"late_context", func(out string) bool { return lateContextApplied(out, tag) }, late1 + late2, []string{late1 + strings.TrimSuffix(late2, "SMOKE-123\n") + "unrelated\n", late1 + strings.Replace(late2, "03 assistant", "02 user      (run=1; injected via WithLateContextMessages; stale)\n03 assistant", 1)}},
-		{"filter_search", agenticQueriesAnswered, knowledge, []string{programming, strings.Replace(knowledge, "meta: topic=programming", "meta: topic=machine_learning", 1), strings.Replace(knowledge, `"value":"programming"`, `"value":"wrong"`, 1), strings.Replace(knowledge, "Go documentation\n", "", 1), strings.Replace(knowledge, "Found 1", "Found 0", 1)}},
+		{"late_context", func(out string) bool {
+			return lateContextApplied(out, tag, [2]string{"Summarize", "Answer again"})
+		}, late1 + late2, []string{
+			late1 + strings.TrimSuffix(late2, "SMOKE-123\n") + "unrelated\n",
+			late1 + strings.Replace(late2, "03 assistant", "02 user      (run=1; injected via WithLateContextMessages; stale)\n03 assistant", 1),
+			late1 + strings.Replace(late2, "05 user      Answer again", "05 user      stale message", 1),
+		}},
+		{"filter_search", func(out string) bool { return agenticQueriesAnswered(t.Context(), filterStore, out) }, knowledge, []string{programming, strings.Replace(knowledge, "meta: topic=programming", "meta: topic=machine_learning", 1), strings.Replace(knowledge, `"value":"programming"`, `"value":"wrong"`, 1), strings.Replace(knowledge, "Go documentation\n", "", 1), strings.Replace(knowledge, "Found 1", "Found 0", 1)}},
 		{"chroma", chromaRetrieved, chroma, []string{strings.Replace(chroma, "top 1", "top 0", 1), strings.Replace(chroma, "chroma-demo-doc content", "wrong content", 1), strings.Replace(chroma, "A language model.", "", 1), chroma + "❌ Event error: offline"}},
 		{"checkpoint", checkpointRestored, checkpoint, []string{
 			"Workflow completed with counter: 3\nNo checkpoint found for branching\n✅ Demo completed successfully!",
@@ -176,9 +187,11 @@ func TestExampleEvidence(t *testing.T) {
 			strings.Replace(responsesCalc, "ID: rc-1): {\"value\":391}", "ID: other): {\"value\":391}", 1),
 			strings.Replace(responsesCalc, "Assistant: 391", "Assistant: 392", 1),
 		}},
-		{"session_simple", func(out string) bool { return sessionSimpleRecalled(out, tag) }, sessSimple, []string{
+		{"session_simple", func(out string) bool { return sessionRepliesShown(out, tag, history, tag) }, sessSimple, []string{
 			"Banner\nYou: Assistant: OK " + tag + "\nYou: Assistant: I forgot\nYou: Assistant: " + tag + "\nYou: ",
-			strings.Replace(sessSimple, "We talked about "+tag, "Nothing", 1),
+			strings.Replace(sessSimple, history, "Nothing", 1),
+			strings.Replace(sessSimple, "Assistant: "+tag, "Assistant: ", 1),
+			"Banner\nYou: \nYou: \nYou: \nYou: ",
 		}},
 		{"skill_load", skillLoadExecuted, skillLoad, []string{
 			"Use skill_load to load skills",
@@ -419,7 +432,14 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 			t.Fatal("valid canonicalized tool roundtrip rejected")
 		}
 		// Unchanged ID (plugin did not rewrite) must be rejected.
-		if _, _, ok := exchangesHaveCanonicalizedToolRoundtrip(exs, func(tc recordedToolCall) bool { return tc.Name == "calculator" }, "provider_raw_1"); ok {
+		unchanged := []recordedExchange{
+			{StatusCode: 200, Kind: "chat", ToolCalls: []recordedToolCall{{ID: "provider_raw_1", Name: "calculator"}}},
+			{StatusCode: 200, Kind: "chat", Messages: []recordedMessage{
+				{Role: "assistant", ToolCalls: []recordedToolCall{{ID: "provider_raw_1", Name: "calculator"}}},
+				{Role: "tool", ToolCallID: "provider_raw_1", Content: `{"result":391}`},
+			}},
+		}
+		if _, _, ok := exchangesHaveCanonicalizedToolRoundtrip(unchanged, func(tc recordedToolCall) bool { return tc.Name == "calculator" }, "provider_raw_1"); ok {
 			t.Fatal("accepted unrewritten provider ID as canonicalized")
 		}
 		// Missing matching role=tool result must be rejected.
@@ -555,12 +575,21 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 
 	t.Run("cross_process_session_recalled", func(t *testing.T) {
 		goodOut := "Banner\nYou: Switched to session smoke-1\nYou: Assistant: TOK-1\nYou: Assistant: History TOK-1\nYou: "
-		goodExs := []recordedExchange{{StatusCode: 200, Messages: []recordedMessage{{Role: "user", Content: "Remember TOK-1"}, {Role: "user", Content: "What codename?"}}}}
+		goodExs := []recordedExchange{
+			{StatusCode: 200, Messages: []recordedMessage{{Role: "user", Content: "Remember TOK-1"}, {Role: "user", Content: "What codename?"}}, AssistantText: "TOK-1"},
+			{StatusCode: 200, AssistantText: "History TOK-1"},
+		}
 		if !crossProcessSessionRecalled(goodOut, goodExs, "smoke-1", "TOK-1") {
 			t.Fatal("valid cross-process session recall rejected")
 		}
+		if crossProcessSessionRecalled(strings.Replace(goodOut, "Assistant: TOK-1", "Assistant: ", 1), goodExs, "smoke-1", "TOK-1") {
+			t.Fatal("accepted cross-process recall with an unprinted reply")
+		}
 		// Process B did not hydrate Turn 1 from DB -> must fail.
-		emptyExs := []recordedExchange{{StatusCode: 200, Messages: []recordedMessage{{Role: "user", Content: "What codename?"}}}}
+		emptyExs := []recordedExchange{
+			{StatusCode: 200, Messages: []recordedMessage{{Role: "user", Content: "What codename?"}}, AssistantText: "TOK-1"},
+			{StatusCode: 200, AssistantText: "History TOK-1"},
+		}
 		if crossProcessSessionRecalled(goodOut, emptyExs, "smoke-1", "TOK-1") {
 			t.Fatal("accepted cross-process recall without DB-hydrated Turn 1 history")
 		}
@@ -711,6 +740,49 @@ func TestRecordingProxy(t *testing.T) {
 	}
 }
 
+func TestRecordingProxyGatewayPath(t *testing.T) {
+	for _, tc := range []struct{ base, want string }{
+		{"/tenant%2Fpool/v1", "/tenant%2Fpool/v1/chat/completions?stream=true"},
+		{"/v1/?api-version=preview", "/v1/chat/completions?api-version=preview&stream=true"},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.RequestURI != tc.want {
+					t.Errorf("upstream request URI = %q, want %q", r.RequestURI, tc.want)
+				}
+				_, _ = io.WriteString(w, `{"choices":[]}`)
+			}))
+			defer upstream.Close()
+			proxy := startRecordingProxy(t, map[string]string{"OPENAI_BASE_URL": upstream.URL + tc.base}, nil)
+			resp, err := http.Post(proxy.URL()+"/v1/chat/completions?stream=true", "application/json", strings.NewReader("{}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("unexpected proxy status: %s", resp.Status)
+			}
+		})
+	}
+}
+
+func TestInteractiveDriverCanceledOnExit(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := fixture{binaries: map[string]string{"child": bin}}
+	// Running no tests makes the child exit successfully without reading stdin.
+	f.executeInteractive(t, "child", t.TempDir(), nil, func(ctx context.Context, _ io.Writer, _ func() string) error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(10 * time.Second):
+			return fmt.Errorf("driver still waiting after child exit")
+		}
+	}, "-test.run=^$")
+}
+
 func TestProxyConcurrencyGate(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -758,4 +830,64 @@ func TestProxyConcurrencyGate(t *testing.T) {
 	if pSerial.MaxConcurrentChat() != 1 {
 		t.Fatalf("expected serial callers to have MaxConcurrentChat == 1, got %d", pSerial.MaxConcurrentChat())
 	}
+}
+
+func TestProxySummaryRedactsBeforeTruncation(t *testing.T) {
+	const key = "SECRET-KEY-1234567890"
+	p := &recordingProxy{chatKey: key}
+	p.exchanges = []recordedExchange{{
+		StatusCode:    200,
+		AssistantText: strings.Repeat("a", 110) + key + "tail",
+	}}
+	if summary := p.Summary(); strings.Contains(summary, key[:10]) {
+		t.Fatalf("summary leaks a key prefix across the truncation boundary: %s", summary)
+	}
+}
+
+func TestSSEMultiLineData(t *testing.T) {
+	t.Run("chat_text_and_tool_call", func(t *testing.T) {
+		raw := []byte("data: {\"choices\":[{\"delta\":\n" +
+			"data: {\"content\":\"Hi \",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\n" +
+			"data: \"function\":{\"name\":\"calc\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+			"data: [DONE]\n\n")
+		var ex recordedExchange
+		parseChatResponse("text/event-stream", raw, &ex)
+		if ex.AssistantText != "Hi " || len(ex.ToolCalls) != 1 ||
+			ex.ToolCalls[0].ID != "call_1" || ex.ToolCalls[0].Name != "calc" {
+			t.Fatalf("multi-line chat SSE lost text or tool call: %+v", ex)
+		}
+	})
+	t.Run("responses_text", func(t *testing.T) {
+		raw := []byte("data: {\"type\":\"response.output_text.delta\",\n" +
+			"data: \"delta\":\"hello\"}\n\n")
+		var ex recordedExchange
+		parseResponsesResponse("text/event-stream", raw, &ex)
+		if ex.AssistantText != "hello" {
+			t.Fatalf("multi-line responses SSE lost text: %+v", ex)
+		}
+	})
+}
+
+func TestSSEDecodeErrors(t *testing.T) {
+	t.Run("chat_malformed_json", func(t *testing.T) {
+		var ex recordedExchange
+		parseChatResponse("text/event-stream", []byte("data: {broken-json}\n\n"), &ex)
+		if !strings.Contains(ex.Err, "decode SSE event") {
+			t.Fatalf("expected a recorded chat decode error, got %q", ex.Err)
+		}
+	})
+	t.Run("responses_malformed_json", func(t *testing.T) {
+		var ex recordedExchange
+		parseResponsesResponse("text/event-stream", []byte("data: {broken-json}\n\n"), &ex)
+		if !strings.Contains(ex.Err, "decode SSE event") {
+			t.Fatalf("expected a recorded responses decode error, got %q", ex.Err)
+		}
+	})
+	t.Run("non_json_keepalive_ignored", func(t *testing.T) {
+		var ex recordedExchange
+		parseResponsesResponse("text/event-stream", []byte("data: ping\n\n"), &ex)
+		if ex.Err != "" {
+			t.Fatalf("keepalive payload should not be reported as a decode error: %q", ex.Err)
+		}
+	})
 }
