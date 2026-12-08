@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -79,6 +80,8 @@ const (
 	cmdExit    = "exit"
 	cmdQuit    = "quit"
 )
+
+var errWorkflowInterrupted = errors.New("workflow interrupted")
 
 var (
 	modelName = flag.String("model", defaultModelName,
@@ -466,9 +469,7 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 			if len(parts) > 1 {
 				lineageID = parts[1]
 			}
-			if err := w.runWorkflow(ctx, lineageID); err != nil {
-				fmt.Printf("❌ Error: %v\n", err)
-			}
+			reportWorkflowResult("Error", w.runWorkflow(ctx, lineageID))
 
 		case cmdList:
 			lineageID := w.currentLineageID
@@ -505,9 +506,7 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 				additionalInput = strings.Join(parts[3:], " ")
 				additionalInput = strings.Trim(additionalInput, "\"'")
 			}
-			if err := w.resumeWorkflow(ctx, lineageID, checkpointID, additionalInput); err != nil {
-				fmt.Printf("❌ Error: %v\n", err)
-			}
+			reportWorkflowResult("Error", w.resumeWorkflow(ctx, lineageID, checkpointID, additionalInput))
 
 		case cmdBranch:
 			if len(parts) < 3 {
@@ -546,9 +545,7 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 			}
 
 		case cmdDemo:
-			if err := w.runDemo(ctx); err != nil {
-				fmt.Printf("❌ Demo failed: %v\n", err)
-			}
+			reportWorkflowResult("Demo failed", w.runDemo(ctx))
 
 		default:
 			fmt.Printf("❌ Unknown command: %s (type 'help' for commands)\n", command)
@@ -559,6 +556,15 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 		return fmt.Errorf("input scanner error: %w", err)
 	}
 	return nil
+}
+
+func reportWorkflowResult(label string, err error) {
+	switch {
+	case errors.Is(err, errWorkflowInterrupted):
+		fmt.Printf("⚠️  %v\n", err)
+	case err != nil:
+		fmt.Printf("❌ %s: %v\n", label, err)
+	}
 }
 
 // runWorkflow executes the workflow with the given lineage ID.
@@ -616,7 +622,9 @@ func (w *checkpointWorkflow) runWorkflow(ctx context.Context, lineageID string) 
 	// Process streaming response.
 	fmt.Printf("🔧 DEBUG: About to process streaming response, eventChan: %v\n", eventChan != nil)
 	if err := w.processStreamingResponse(eventChan); err != nil {
-		w.logger.Errorf("Failed during workflow processing for lineage %s: %v", lineageID, err)
+		if !errors.Is(err, errWorkflowInterrupted) {
+			w.logger.Errorf("Failed during workflow processing for lineage %s: %v", lineageID, err)
+		}
 		return err
 	}
 	fmt.Printf("🔧 DEBUG: Finished processing streaming response\n")
@@ -737,7 +745,9 @@ func (w *checkpointWorkflow) resumeWorkflow(
 
 	// Process streaming response.
 	if err := w.processStreamingResponse(eventChan); err != nil {
-		w.logger.Errorf("Failed during workflow resume processing for lineage %s: %v", lineageID, err)
+		if !errors.Is(err, errWorkflowInterrupted) {
+			w.logger.Errorf("Failed during workflow resume processing for lineage %s: %v", lineageID, err)
+		}
 		return err
 	}
 
@@ -1253,7 +1263,8 @@ func stepCheckpointForBranch(
 func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Event) error {
 	var lastNodeExecuted string
 	var interrupted bool
-	var sawDone bool
+	var savedInterruptCheckpoint bool
+	var completion *event.Event
 	var firstErr error
 	var nodeExecutionCount int
 	var currentState map[string]any
@@ -1353,19 +1364,44 @@ func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Ev
 			}
 		}
 
-		// The runner can still emit events after Done.
-		sawDone = sawDone || event.Done
+		if event.IsRunnerCompletion() {
+			completion = event
+		}
+		switch event.Object {
+		case graph.ObjectTypeGraphCheckpointInterrupt:
+			// The executor emits this event only after persisting the interrupt checkpoint.
+			savedInterruptCheckpoint = true
+		case graph.ObjectTypeGraphPregelStep:
+			var step graph.PregelStepMetadata
+			if raw := event.StateDelta[graph.MetadataKeyPregel]; len(raw) > 0 && json.Unmarshal(raw, &step) == nil {
+				interrupted = interrupted || step.InterruptKey != "" || step.InterruptValue != nil
+			}
+		}
 	}
-	if firstErr != nil || !sawDone {
+	if firstErr != nil {
 		return firstErr
 	}
-	w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d, interrupted=%v",
-		lastNodeExecuted, nodeExecutionCount, interrupted)
-
+	if completion != nil && completion.RunOutcome != nil {
+		switch completion.RunOutcome.Status {
+		case event.RunOutcomeStatusCancelled:
+			return context.Canceled
+		case event.RunOutcomeStatusTimedOut:
+			return context.DeadlineExceeded
+		}
+	}
+	if savedInterruptCheckpoint {
+		return fmt.Errorf("%w - checkpoint saved", errWorkflowInterrupted)
+	}
 	if interrupted {
-		fmt.Println("⚠️  Workflow interrupted - checkpoint saved")
-		fmt.Printf("   Last node: %s\n", lastNodeExecuted)
-	} else if lastNodeExecuted != "" {
+		return errWorkflowInterrupted
+	}
+	if completion == nil {
+		return errors.New("event stream closed before runner completion")
+	}
+	w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d",
+		lastNodeExecuted, nodeExecutionCount)
+
+	if lastNodeExecuted != "" {
 		fmt.Println("✅ Workflow execution finished")
 		fmt.Printf("   Last node: %s\n", lastNodeExecuted)
 		if w.verbose && currentState != nil {

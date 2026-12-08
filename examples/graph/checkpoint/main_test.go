@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"regexp"
@@ -20,10 +21,13 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent/graphagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	checkpointinmemory "trpc.group/trpc-go/trpc-agent-go/graph/checkpoint/inmemory"
 	agentlog "trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
 )
 
 func TestStepCheckpointForBranch(t *testing.T) {
@@ -148,6 +152,101 @@ func TestStreamingResponseReturnsFirstErrorAfterDone(t *testing.T) {
 	}
 	if strings.Contains(out, "✅ Workflow execution finished") {
 		t.Fatalf("reported success for a failed stream: %s", out)
+	}
+}
+
+func TestStreamingResponseTerminalStates(t *testing.T) {
+	completion := func(status event.RunOutcomeStatus) *event.Event {
+		ev := &event.Event{Response: &model.Response{Object: model.ObjectTypeRunnerCompletion, Done: true}}
+		if status != "" {
+			ev.RunOutcome = &event.RunOutcome{Status: status}
+		}
+		return ev
+	}
+	interrupt := graph.NewPregelInterruptEvent(graph.WithPregelEventInterruptKey("approval"))
+	saved := graph.NewCheckpointInterruptEvent(graph.WithCheckpointEventCheckpointID("checkpoint"))
+	for _, tc := range []struct {
+		name     string
+		events   []*event.Event
+		wantErr  error
+		wantText string
+		saved    bool
+	}{
+		{name: "closed after ordinary event", events: []*event.Event{{Response: &model.Response{}}}, wantText: "before runner completion"},
+		{name: "closed after intermediate done", events: []*event.Event{{Response: &model.Response{Done: true}}}, wantText: "before runner completion"},
+		{name: "interrupt without completion", events: []*event.Event{interrupt}, wantErr: errWorkflowInterrupted},
+		{name: "interrupt followed by completion", events: []*event.Event{interrupt, completion("")}, wantErr: errWorkflowInterrupted},
+		{name: "persisted interrupt", events: []*event.Event{saved, interrupt, completion("")}, wantErr: errWorkflowInterrupted, saved: true},
+		{name: "cancelled", events: []*event.Event{completion(event.RunOutcomeStatusCancelled)}, wantErr: context.Canceled},
+		{name: "timed out", events: []*event.Event{completion(event.RunOutcomeStatusTimedOut)}, wantErr: context.DeadlineExceeded},
+		{name: "error before timeout", events: []*event.Event{
+			{Response: &model.Response{Error: &model.ResponseError{Message: "node failed"}}}, completion(event.RunOutcomeStatusTimedOut),
+		}, wantText: "node failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan *event.Event, len(tc.events))
+			for _, ev := range tc.events {
+				events <- ev
+			}
+			close(events)
+
+			w := &checkpointWorkflow{logger: agentlog.Default}
+			var err error
+			out := captureStdout(t, func() error {
+				err = w.processStreamingResponse(events)
+				reportWorkflowResult("Error", err)
+				return nil
+			})
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantText != "" && (err == nil || !strings.Contains(err.Error(), tc.wantText)) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.wantText)
+			}
+			if strings.Contains(out, "✅ Workflow execution finished") || strings.Contains(out, "checkpoint saved") != tc.saved {
+				t.Fatalf("unexpected summary: %s", out)
+			}
+		})
+	}
+}
+
+func TestRunDemoStopsOnInterruptedBranch(t *testing.T) {
+	w := &checkpointWorkflow{logger: agentlog.Default, currentNamespace: "checkpoint-demo", saver: checkpointinmemory.NewSaver()}
+	noop := func(context.Context, graph.State) (any, error) { return graph.State{}, nil }
+	visited := false
+	workflow := graph.NewStateGraph(graph.NewStateSchema()).
+		AddNode("one", noop).
+		AddNode("two", noop).
+		AddNode("approval", func(ctx context.Context, state graph.State) (any, error) {
+			if visited {
+				return graph.Interrupt(ctx, state, "approval", "approve the branch")
+			}
+			visited = true
+			return graph.State{}, nil
+		}).
+		SetEntryPoint("one").AddEdge("one", "two").AddEdge("two", "approval").SetFinishPoint("approval")
+	agt, err := graphagent.New("test", workflow.MustCompile(), graphagent.WithCheckpointSaver(w.saver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.graphAgent = agt
+	w.manager = agt.Executor().CheckpointManager()
+	w.runner = runner.NewRunner(defaultAppName, agt)
+	defer w.runner.Close()
+	out := captureStdout(t, func() error {
+		err = w.runDemo(context.Background())
+		reportWorkflowResult("Demo failed", err)
+		return nil
+	})
+	if !errors.Is(err, errWorkflowInterrupted) {
+		t.Fatalf("expected a paused demo, got %v\n%s", err, out)
+	}
+	_, resume, ok := strings.Cut(out, "Resuming from branched checkpoint")
+	if !ok || !strings.Contains(resume, "⚠️  workflow interrupted") {
+		t.Fatalf("missing interrupt on branch resume:\n%s", out)
+	}
+	if strings.Contains(resume, "Demo completed successfully!") || strings.Contains(resume, "Demo failed") {
+		t.Fatalf("unexpected final status for paused demo:\n%s", resume)
 	}
 }
 

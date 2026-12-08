@@ -206,6 +206,8 @@ Branch points: 1
 
 ## Demo Mode
 
+The demo waits for runner completion before reporting success. An interrupt pauses the demo. Cancellation, timeout, or an incomplete event stream ends it with an error.
+
 Run the comprehensive demo to see all features in action:
 
 ```bash
