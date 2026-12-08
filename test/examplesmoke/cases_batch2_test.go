@@ -268,16 +268,16 @@ func graphMCPTool(t *testing.T, f fixture) {
 	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "get_weather" }); !ok {
 		t.Fatalf("expected MCP get_weather tool roundtrip in recorded proxy traffic:\n%s", f.proxy.Summary())
 	}
-	if !mcpWeatherExecuted(out) {
-		t.Fatalf("expected STDIO MCP get_weather tool call, matching response, and Tokyo answer:\n%s", f.diagnostic([]byte(out)))
-	}
 	exs := f.proxy.ChatExchanges()
 	if len(exs) < 2 || !strings.Contains(strings.ToLower(exs[len(exs)-1].AssistantText), "tokyo") {
 		t.Fatalf("expected final assistant reply mentioning Tokyo in recorded proxy traffic:\n%s", f.proxy.Summary())
 	}
+	if !mcpWeatherExecuted(out, exs[len(exs)-1].AssistantText) {
+		t.Fatalf("expected STDIO MCP get_weather tool call, matching response, and displayed final answer:\n%s", f.diagnostic([]byte(out)))
+	}
 }
 
-func mcpWeatherExecuted(out string) bool {
+func mcpWeatherExecuted(out, finalAnswer string) bool {
 	if strings.Contains(out, "❌ Error:") {
 		return false
 	}
@@ -290,8 +290,10 @@ func mcpWeatherExecuted(out string) bool {
 	if !ok {
 		return false
 	}
-	respLine, _, _ := strings.Cut(afterResp, "\n")
-	return strings.TrimSpace(respLine) != "" && strings.Contains(strings.ToLower(respLine), "tokyo")
+	turn, _, _ := strings.Cut(afterResp, "\n📄 Request: ")
+	respLine, displayed, _ := strings.Cut(turn, "\n")
+	return strings.Contains(strings.ToLower(respLine), "tokyo") &&
+		finalAnswer != "" && strings.Contains(displayed, finalAnswer)
 }
 
 func aguiRoundtrip(t *testing.T, f fixture) {
