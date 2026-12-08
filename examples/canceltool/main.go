@@ -55,7 +55,7 @@ func main() {
 
 func demoManagedCancel() error {
 	fmt.Println("Demo 1: ManagedRunner.Cancel while parallel slow tools are in flight")
-	r, tracker := newDemoRunner()
+	r, tracker, agentDone := newDemoRunner()
 	defer r.Close()
 
 	managedRunner, ok := r.(runner.ManagedRunner)
@@ -100,10 +100,12 @@ func demoManagedCancel() error {
 	count := drainEvents(eventCh)
 	streamClosedAfter := time.Since(start).Round(time.Millisecond)
 	stopCancelWait()
-	// Wait only for tool callbacks that actually started to finish post-cancel cleanup.
+	// Wait for both in-flight tool callbacks and the underlying agent flow
+	// post-processing (e.g. tool result assembly / state-delta views) to exit.
+	<-agentDone
 	completed := tracker.waitInFlight()
 	fmt.Printf(
-		"  -> event stream closed after %s (%d events); %d in-flight tool(s) finished by %s\n\n",
+		"  -> event stream closed after %s (%d events); %d in-flight tool(s) and post-processing finished by %s\n\n",
 		streamClosedAfter,
 		count,
 		completed,
@@ -114,7 +116,7 @@ func demoManagedCancel() error {
 
 func demoContextTimeout() error {
 	fmt.Println("Demo 2: context.WithTimeout while parallel slow tools are in flight")
-	r, tracker := newDemoRunner()
+	r, tracker, agentDone := newDemoRunner()
 	defer r.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutAfter)
@@ -134,9 +136,10 @@ func demoContextTimeout() error {
 
 	count := drainEvents(eventCh)
 	streamClosedAfter := time.Since(start).Round(time.Millisecond)
+	<-agentDone
 	completed := tracker.waitInFlight()
 	fmt.Printf(
-		"  -> event stream closed after %s (%d events, ctx.Err=%v); %d in-flight tool(s) finished by %s\n",
+		"  -> event stream closed after %s (%d events, ctx.Err=%v); %d in-flight tool(s) and post-processing finished by %s\n",
 		streamClosedAfter,
 		count,
 		ctx.Err(),
@@ -146,7 +149,7 @@ func demoContextTimeout() error {
 	return nil
 }
 
-func newDemoRunner() (runner.Runner, *toolTracker) {
+func newDemoRunner() (runner.Runner, *toolTracker, <-chan struct{}) {
 	tracker := newToolTracker(parallelToolCalls)
 	slowSearchTool := function.NewFunctionTool(
 		func(ctx context.Context, args queryArgs) (string, error) {
@@ -169,7 +172,59 @@ func newDemoRunner() (runner.Runner, *toolTracker) {
 		llmagent.WithTools([]tool.Tool{slowSearchTool}),
 		llmagent.WithEnableParallelTools(true),
 	)
-	return runner.NewRunner(appName, ag), tracker
+	trackedAgent, agentDone := newTrackingAgent(ag)
+	return runner.NewRunner(appName, trackedAgent), tracker, agentDone
+}
+
+// trackingAgent wraps an agent.Agent so callers can wait until the underlying
+// agent event stream closes after all parallel tool workers and flow
+// post-processing (such as tool result assembly) have completed.
+type trackingAgent struct {
+	agent.Agent
+	done chan struct{}
+	once sync.Once
+}
+
+func newTrackingAgent(inner agent.Agent) (*trackingAgent, <-chan struct{}) {
+	done := make(chan struct{})
+	return &trackingAgent{
+		Agent: inner,
+		done:  done,
+	}, done
+}
+
+func (a *trackingAgent) markDone() {
+	a.once.Do(func() {
+		close(a.done)
+	})
+}
+
+func (a *trackingAgent) Run(
+	ctx context.Context,
+	inv *agent.Invocation,
+) (<-chan *event.Event, error) {
+	rawCh, err := a.Agent.Run(ctx, inv)
+	if err != nil {
+		a.markDone()
+		return nil, err
+	}
+	out := make(chan *event.Event, cap(rawCh))
+	go func() {
+		defer a.markDone()
+		defer close(out)
+		for evt := range rawCh {
+			select {
+			case out <- evt:
+			case <-ctx.Done():
+				// Runner stopped consuming; keep draining rawCh until the
+				// underlying agent flow finishes post-processing and closes it.
+				for range rawCh {
+				}
+				return
+			}
+		}
+	}()
+	return out, nil
 }
 
 func drainEvents(eventCh <-chan *event.Event) int {

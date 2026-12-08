@@ -9,7 +9,7 @@ This example demonstrates canceling an `LLMAgent` run while parallel slow tools 
 
 When a run is canceled, `runner`'s event loop exits immediately and calls `invocation.CleanupNotice(ctx)`. Meanwhile, in-flight tool goroutines may finish shortly afterward and still create derived invocation views (`invocation.View()` / `invocation.Clone()`) while assembling tool result events or state-delta snapshots.
 
-This example uses a self-contained stub `model.Model` (no external API keys required) so you can run it directly—including under the Go race detector—to verify safe concurrent teardown.
+This example uses a self-contained stub `model.Model` (no external API keys required) and waits for both in-flight tool callbacks and the underlying agent flow post-processing to finish before exiting. It illustrates the end-to-end cancellation scenario under `go run -race .`; deterministic unit-level race regression coverage lives in `agent/invocation_notice_race_test.go`.
 
 ## Run it
 
