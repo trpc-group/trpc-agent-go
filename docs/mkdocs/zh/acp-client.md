@@ -127,8 +127,11 @@ channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。
 每次 `Run` 都通过独立投递路径发送事件，对外的 event channel 默认带 256 个缓冲槽，
 可通过 `WithEventChannelBufferSize` 或 `agent.WithEventChannelBufferSize` 调整。
 Prompt 清理和 ACP Session gate 不会因等待事件消费者而无限占用。若消费者停止读取，
-partial 事件可能在有限投递超时后被丢弃；final response 或 terminal error 会单独尝试
-投递，partial 或终态事件被丢弃时会记录 warning。
+partial 事件可能在有限投递超时后被丢弃。完整 tool-call 和 tool-result 事件使用独立的
+durable 投递路径，不会因为 partial 事件积压而被丢弃。如果 durable 事件在限定时间内
+仍无法投递，成功 final response 会被替换为明确的 delivery-incomplete terminal
+error。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
+会记录 warning。
 
 ## Prompt 内容
 
@@ -343,11 +346,13 @@ Session。
 
 如果 setter 收到对端明确返回的 Unknown Session 错误，适配器会退役并移除本地 ACP
 binding，同时保留持久化 Session 状态。下一次 Prompt 可以恢复原 Session 或创建替代
-Session。其他配置拒绝错误仍保留 binding。
+Session。其他配置拒绝错误仍保留 binding。请求发送前取消或超时同样保留 binding；
+请求发送后的取消或超时表示远端结果不确定，适配器会退役本地 binding，但不会关闭
+远端 Session。下一次 Prompt 会恢复 Session 和完整配置快照。
 
 `config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
-删除、更新或重排配置。Setter response 会与请求快照及最新通知快照合并，较新的删除和
-排序保持权威。
+删除、更新或重排配置。适配器不会合并不同快照的字段。成功 response 会原子替换此前
+已处理的通知快照；response 之后处理的通知会原子替换 response 快照。
 Session 创建或恢复期间收到的通知会暂存，并在 ACP Session binding 发布时应用。
 
 ## 诊断

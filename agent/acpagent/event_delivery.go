@@ -19,6 +19,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 const (
@@ -29,6 +30,11 @@ const (
 
 var errPromptDeliveryIncomplete = errors.New("acpagent: prompt event delivery incomplete")
 
+type promptDeliveryItem struct {
+	sequence uint64
+	event    *event.Event
+}
+
 type promptDelivery struct {
 	agent      *ACPAgent
 	ctx        context.Context
@@ -36,14 +42,18 @@ type promptDelivery struct {
 	session    *acpSession
 	telemetry  *acpInvokeTelemetry
 	out        chan *event.Event
-	updates    chan *event.Event
-	terminal   chan *event.Event
+	updates    chan promptDeliveryItem
+	durable    chan promptDeliveryItem
+	terminal   chan promptDeliveryItem
 	done       chan struct{}
 
-	finishOnce sync.Once
-	finished   atomic.Bool
-	stalled    atomic.Bool
-	dropped    atomic.Int64
+	nextSequence   atomic.Uint64
+	finishOnce     sync.Once
+	finished       atomic.Bool
+	stalled        atomic.Bool
+	durableFailed  atomic.Bool
+	dropped        atomic.Int64
+	durableDropped atomic.Int64
 }
 
 func newPromptDelivery(
@@ -61,8 +71,9 @@ func newPromptDelivery(
 		session:    session,
 		telemetry:  telemetry,
 		out:        out,
-		updates:    make(chan *event.Event, defaultPromptDeliveryQueueSize),
-		terminal:   make(chan *event.Event, 1),
+		updates:    make(chan promptDeliveryItem, defaultPromptDeliveryQueueSize),
+		durable:    make(chan promptDeliveryItem, defaultPromptDeliveryQueueSize),
+		terminal:   make(chan promptDeliveryItem, 1),
 		done:       make(chan struct{}),
 	}
 	go delivery.run()
@@ -73,14 +84,32 @@ func (d *promptDelivery) update(evt *event.Event) {
 	if d != nil {
 		d.telemetry.observe(evt)
 	}
-	if d == nil || evt == nil || d.finished.Load() || d.stalled.Load() {
+	if d == nil || evt == nil || d.finished.Load() {
 		if d != nil && evt != nil {
 			d.dropped.Add(1)
 		}
 		return
 	}
+	item := promptDeliveryItem{
+		sequence: d.nextSequence.Add(1),
+		event:    evt,
+	}
+	if isDurablePromptEvent(evt) {
+		select {
+		case d.durable <- item:
+		default:
+			d.durableFailed.Store(true)
+			d.dropped.Add(1)
+			d.durableDropped.Add(1)
+		}
+		return
+	}
+	if d.stalled.Load() {
+		d.dropped.Add(1)
+		return
+	}
 	select {
-	case d.updates <- evt:
+	case d.updates <- item:
 	default:
 		d.stalled.Store(true)
 		d.dropped.Add(1)
@@ -108,9 +137,11 @@ func (d *promptDelivery) finish(evt *event.Event) {
 		return
 	}
 	d.finishOnce.Do(func() {
-		d.telemetry.observe(evt)
 		if evt != nil {
-			d.terminal <- evt
+			d.terminal <- promptDeliveryItem{
+				sequence: d.nextSequence.Add(1),
+				event:    evt,
+			}
 		}
 		d.finished.Store(true)
 		close(d.done)
@@ -122,34 +153,106 @@ func (d *promptDelivery) run() {
 		d.telemetry.finish(nil)
 		close(d.out)
 	}()
+	var (
+		updateItem   *promptDeliveryItem
+		durableItem  *promptDeliveryItem
+		terminalItem *promptDeliveryItem
+	)
 	for {
-		select {
-		case evt := <-d.updates:
-			d.deliverUpdate(evt)
-			continue
-		default:
+		if updateItem == nil {
+			select {
+			case item := <-d.updates:
+				selected := item
+				updateItem = &selected
+			default:
+			}
 		}
-		select {
-		case evt := <-d.terminal:
-			d.deliverTerminal(evt)
+		if durableItem == nil {
+			select {
+			case item := <-d.durable:
+				selected := item
+				durableItem = &selected
+			default:
+			}
+		}
+		if terminalItem == nil {
+			select {
+			case item := <-d.terminal:
+				selected := item
+				terminalItem = &selected
+			default:
+			}
+		}
+
+		switch {
+		case terminalItem != nil &&
+			(updateItem == nil || terminalItem.sequence < updateItem.sequence) &&
+			(durableItem == nil || terminalItem.sequence < durableItem.sequence):
+			d.deliverTerminal(terminalItem.event)
 			return
-		default:
+		case durableItem != nil &&
+			(updateItem == nil || durableItem.sequence < updateItem.sequence):
+			d.deliverDurable(durableItem.event)
+			durableItem = nil
+			continue
+		case updateItem != nil:
+			d.deliverUpdate(updateItem.event)
+			updateItem = nil
+			continue
+		}
+
+		if d.ctx.Err() != nil {
+			d.handleContextDone()
+			return
 		}
 		if d.finished.Load() {
 			return
 		}
 		select {
-		case evt := <-d.updates:
-			d.deliverUpdate(evt)
-		case evt := <-d.terminal:
-			d.deliverTerminal(evt)
-			return
+		case item := <-d.updates:
+			selected := item
+			updateItem = &selected
+		case item := <-d.durable:
+			selected := item
+			durableItem = &selected
+		case item := <-d.terminal:
+			selected := item
+			terminalItem = &selected
 		case <-d.done:
 		case <-d.ctx.Done():
-			d.handleContextDone()
-			return
 		}
 	}
+}
+
+func isDurablePromptEvent(evt *event.Event) bool {
+	if evt == nil || evt.Response == nil || evt.Response.IsPartial {
+		return false
+	}
+	return evt.Response.IsToolCallResponse() ||
+		evt.Response.Object == model.ObjectTypeToolResponse
+}
+
+func (d *promptDelivery) deliverDurable(evt *event.Event) {
+	if evt == nil {
+		return
+	}
+	if d.durableFailed.Load() {
+		d.dropped.Add(1)
+		d.durableDropped.Add(1)
+		return
+	}
+	sendCtx, cancel := context.WithTimeout(
+		d.ctx,
+		defaultPromptFinalDeliveryTimeout,
+	)
+	err := d.agent.emitEvent(sendCtx, d.invocation, d.session, d.out, evt)
+	cancel()
+	if err == nil {
+		return
+	}
+	d.durableFailed.Store(true)
+	d.dropped.Add(1)
+	d.durableDropped.Add(1)
 }
 
 func (d *promptDelivery) deliverUpdate(evt *event.Event) {
@@ -174,6 +277,24 @@ func (d *promptDelivery) deliverTerminal(evt *event.Event) {
 	if evt == nil {
 		return
 	}
+	if !evt.IsError() &&
+		(d.durableFailed.Load() || d.durableDropped.Load() > 0) {
+		deliveryErr := fmt.Errorf(
+			"%w: durable tool events were lost",
+			errPromptDeliveryIncomplete,
+		)
+		d.agent.logPromptTerminal(
+			d.ctx,
+			d.invocation,
+			d.session,
+			deliveryErr,
+		)
+		evt = d.agent.promptTerminalErrorEvent(
+			d.invocation,
+			deliveryErr,
+		)
+	}
+	d.telemetry.observe(evt)
 	sendCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(d.ctx),
 		defaultPromptFinalDeliveryTimeout,
@@ -214,17 +335,22 @@ func (d *promptDelivery) deliverTerminal(evt *event.Event) {
 func (d *promptDelivery) handleContextDone() {
 	d.stalled.Store(true)
 	d.drainUpdates()
+	d.drainDurable()
 	timer := time.NewTimer(defaultPromptFinalDeliveryTimeout)
 	defer timer.Stop()
 	for {
 		select {
 		case evt := <-d.terminal:
-			d.deliverTerminal(evt)
+			d.drainUpdates()
+			d.drainDurable()
+			d.deliverTerminal(evt.event)
 			return
 		case <-d.done:
 			select {
 			case evt := <-d.terminal:
-				d.deliverTerminal(evt)
+				d.drainUpdates()
+				d.drainDurable()
+				d.deliverTerminal(evt.event)
 			default:
 			}
 			return
@@ -246,12 +372,28 @@ func (d *promptDelivery) drainUpdates() {
 	}
 }
 
+func (d *promptDelivery) drainDurable() {
+	for {
+		select {
+		case <-d.durable:
+			d.dropped.Add(1)
+			d.durableDropped.Add(1)
+		default:
+			return
+		}
+	}
+}
+
 func (d *promptDelivery) logDropped(err error) {
 	fields := acpSessionLogFields(d.session)
 	if d.invocation != nil {
 		fields = append(fields, "invocation_id", d.invocation.InvocationID)
 	}
-	fields = append(fields, "dropped_events", d.dropped.Load())
+	fields = append(
+		fields,
+		"dropped_events", d.dropped.Load(),
+		"durable_events_dropped", d.durableDropped.Load(),
+	)
 	if err != nil {
 		fields = append(fields, "error", err)
 	}

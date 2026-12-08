@@ -150,9 +150,12 @@ public event channel. The default buffer is 256 and can be changed with
 `WithEventChannelBufferSize` or `agent.WithEventChannelBufferSize`. Prompt
 cleanup and the ACP Session gate are not held while waiting for the event
 consumer. If a consumer stops draining, partial events may be dropped after a
-bounded delivery timeout; the final response or terminal error is attempted
-separately, and a warning is logged when partial or terminal events are
-dropped.
+bounded delivery timeout. Complete tool-call and tool-result events use a
+separate durable delivery path and are not discarded because of a partial-event
+backlog. If a durable event cannot be delivered within its bounded timeout, the
+successful final response is replaced by an explicit delivery-incomplete
+terminal error. The final response or terminal error is attempted separately,
+and a warning is logged when partial or terminal events are dropped.
 
 ## Prompt content
 
@@ -405,12 +408,17 @@ recovers the session.
 If a setter receives a peer-confirmed Unknown Session error, the adapter retires
 and removes the local ACP binding while preserving persisted session state. The
 next prompt can recover the previous session or create a replacement. Other
-configuration rejections keep the binding available.
+configuration rejections keep the binding available. Cancellation or timeout
+before the request is sent also keeps the binding. If cancellation or timeout
+occurs after the request has been sent, the remote outcome is unknown, so the
+adapter retires the local binding without closing the remote session. The next
+prompt recovers the session and its complete configuration snapshot.
 
 `config_option_update` carries a complete option collection. Notifications that
 arrive while a setter is in flight can therefore add, remove, update, or reorder
-options. Setter responses are merged against the request snapshot and the latest
-notification snapshot; newer removals and ordering remain authoritative.
+options. The adapter never combines fields from different snapshots. A
+successful response atomically replaces any notification processed before it;
+a notification processed after the response atomically replaces the response.
 Notifications received during session creation or recovery are retained and
 applied when the ACP session binding is published.
 
