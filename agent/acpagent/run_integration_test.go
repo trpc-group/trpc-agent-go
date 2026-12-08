@@ -175,7 +175,7 @@ func TestRunStreamsPromptUpdatesAndEmitsSingleFinalEvent(t *testing.T) {
 	require.Equal(t, 8, finals[0].Response.Usage.TotalTokens)
 	require.Equal(t, 1, toolEvents)
 	require.Equal(t, 1, planEvents)
-	require.Equal(t, 1, stateDeltas)
+	require.Zero(t, stateDeltas)
 }
 
 func TestRunUsesEventChannelBufferSize(t *testing.T) {

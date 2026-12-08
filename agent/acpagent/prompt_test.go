@@ -876,41 +876,31 @@ func TestSessionUpdateTranslatorMapsStopReason(t *testing.T) {
 	require.Nil(t, final.Choices[0].FinishReason)
 }
 
-func TestEmitEventKeepsStateDeltaPendingUntilDelivered(t *testing.T) {
+func TestEmitEventDoesNotWriteBindingState(t *testing.T) {
 	t.Parallel()
 
 	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
 	binding := &acpSession{
-		stateDelta: session.StateMap{
+		boundState: session.StateMap{
 			"state-key": []byte("state-value"),
 		},
 	}
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	first := event.New("invocation-1", "test-agent")
-	err := acpAgent.emitEvent(
-		canceledCtx,
-		nil,
-		binding,
-		make(chan *event.Event),
-		first,
-	)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, []byte("state-value"), first.StateDelta["state-key"])
-
 	out := make(chan *event.Event, 1)
-	second := event.New("invocation-1", "test-agent")
+	evt := event.New("invocation-1", "test-agent")
 	require.NoError(t, acpAgent.emitEvent(
 		context.Background(),
 		nil,
 		binding,
 		out,
-		second,
+		evt,
 	))
-	require.Equal(t, []byte("state-value"), second.StateDelta["state-key"])
+	require.Empty(t, evt.StateDelta)
 
-	third := event.New("invocation-1", "test-agent")
-	require.False(t, binding.applyStateDelta(third))
+	local := &session.Session{}
+	binding.applySessionState(local)
+	value, ok := local.GetState("state-key")
+	require.True(t, ok)
+	require.Equal(t, []byte("state-value"), value)
 }
 
 func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
@@ -1141,14 +1131,14 @@ func TestDrainPromptResultUpdatesReportsOverflow(t *testing.T) {
 	t.Fatal("overflow terminal event was not emitted")
 }
 
-func TestEmitTerminalErrorPreservesStateDeltaOnlyForLiveBinding(t *testing.T) {
+func TestEmitTerminalErrorDoesNotWriteBindingState(t *testing.T) {
 	t.Parallel()
 
 	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
 	invocation := &agent.Invocation{InvocationID: "invocation-1"}
 	newBinding := func() *acpSession {
 		return &acpSession{
-			stateDelta: session.StateMap{
+			boundState: session.StateMap{
 				"session-id": []byte("remote-session"),
 			},
 		}
@@ -1163,7 +1153,7 @@ func TestEmitTerminalErrorPreservesStateDeltaOnlyForLiveBinding(t *testing.T) {
 		errSessionUpdateOverflow,
 	)
 	liveEvent := <-liveOut
-	require.Equal(t, []byte("remote-session"), liveEvent.StateDelta["session-id"])
+	require.Empty(t, liveEvent.StateDelta)
 
 	retiredBinding := newBinding()
 	retiredBinding.retire()

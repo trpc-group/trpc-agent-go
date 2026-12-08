@@ -69,19 +69,77 @@ func TestAcquireSessionMapsFullKeyAndPersistsState(t *testing.T) {
 		string(firstState[stateKeys.launchFingerprint]))
 	require.Equal(t, "1.2.3", string(firstState[stateKeys.agentVersion]))
 
-	evt := &event.Event{}
-	firstBinding.applyStateDelta(evt)
-	require.Len(t, evt.StateDelta, 3)
-	require.Equal(t, firstState[stateKeys.sessionID], evt.StateDelta[stateKeys.sessionID])
-	require.Equal(t, firstState[stateKeys.launchFingerprint],
-		evt.StateDelta[stateKeys.launchFingerprint])
-	require.Equal(t, firstState[stateKeys.agentVersion],
-		evt.StateDelta[stateKeys.agentVersion])
-
 	again, err := acpAgent.acquireSession(context.Background(), first)
 	require.NoError(t, err)
 	require.Same(t, firstBinding, again)
 	require.Len(t, acpAgent.sessions.byKey, 2)
+}
+
+func TestDelayedBindingEventDoesNotOverwritePersistedSessionState(t *testing.T) {
+	t.Parallel()
+
+	service := inmemory.NewSessionService()
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "delayed-state-write",
+	}
+	_, err := service.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+
+	stateKeys := newACPSessionStateKeys("test-agent")
+	stateA := session.StateMap{
+		stateKeys.sessionID:         []byte("session-a"),
+		stateKeys.launchFingerprint: []byte("fingerprint-a"),
+		stateKeys.agentVersion:      []byte("version-a"),
+	}
+	stateB := session.StateMap{
+		stateKeys.sessionID:         []byte("session-b"),
+		stateKeys.launchFingerprint: []byte("fingerprint-b"),
+		stateKeys.agentVersion:      []byte("version-b"),
+	}
+	require.NoError(t, service.UpdateSessionState(
+		context.Background(),
+		key,
+		stateA,
+	))
+
+	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
+	bindingA := &acpSession{
+		key:        key,
+		id:         "session-a",
+		boundState: stateA,
+	}
+	out := make(chan *event.Event, 1)
+	delayed := event.New("invocation-a", "test-agent")
+	require.NoError(t, acpAgent.emitEvent(
+		context.Background(),
+		nil,
+		bindingA,
+		out,
+		delayed,
+	))
+	delayed = <-out
+	require.Empty(t, delayed.StateDelta)
+
+	require.NoError(t, service.UpdateSessionState(
+		context.Background(),
+		key,
+		stateB,
+	))
+	stored, err := service.GetSession(context.Background(), key)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.NoError(t, service.AppendEvent(
+		context.Background(),
+		stored,
+		delayed,
+	))
+
+	persisted := loadSessionState(t, service, stored)
+	require.Equal(t, stateB[stateKeys.sessionID], persisted[stateKeys.sessionID])
+	require.Equal(t, stateB[stateKeys.launchFingerprint], persisted[stateKeys.launchFingerprint])
+	require.Equal(t, stateB[stateKeys.agentVersion], persisted[stateKeys.agentVersion])
 }
 
 func TestAcquireSessionRedactsSessionNewErrorFromLog(t *testing.T) {
