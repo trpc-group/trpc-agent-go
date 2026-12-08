@@ -103,8 +103,8 @@ func TestGroupFilter(t *testing.T) {
 	if groups, err := parseGroupFilter(" graph, protocol, graph "); err != nil || len(groups) != 2 || !groups["graph"] || !groups["protocol"] {
 		t.Fatalf("multiple groups: got %v, %v", groups, err)
 	}
-	for _, raw := range []string{"protcol", "protocol,protcol"} {
-		if _, err := parseGroupFilter(raw); err == nil || !strings.Contains(err.Error(), `"protcol"`) {
+	for _, raw := range []string{"unknown-group", "protocol,unknown-group"} {
+		if _, err := parseGroupFilter(raw); err == nil || !strings.Contains(err.Error(), `"unknown-group"`) {
 			t.Errorf("filter %q: expected error naming the unknown group, got %v", raw, err)
 		}
 	}
