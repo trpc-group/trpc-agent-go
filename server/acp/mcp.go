@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ const (
 
 type mcpServerConfig struct {
 	stdio *acpsdk.McpServerStdio
+	http  *acpsdk.McpServerHttpInline
 	name  string
 }
 
@@ -50,14 +52,11 @@ func initializeMCPServersWithTimeout(
 	configs := make([]mcpServerConfig, 0, len(servers))
 	usedNames := make(map[string]struct{}, len(servers))
 	for _, server := range servers {
-		stdio, normalizedName, err := validateMCPServer(server, usedNames)
+		config, err := validateMCPServer(server, usedNames)
 		if err != nil {
 			return nil, nil, err
 		}
-		configs = append(configs, mcpServerConfig{
-			stdio: stdio,
-			name:  normalizedName,
-		})
+		configs = append(configs, config)
 	}
 
 	var tools []tool.Tool
@@ -66,21 +65,14 @@ func initializeMCPServersWithTimeout(
 	for _, config := range configs {
 		log.DebugContext(
 			ctx,
-			"Starting ACP stdio MCP server",
+			"Starting ACP MCP server",
 			"mcp_server",
 			config.name,
+			"transport",
+			config.transport(),
 		)
 		toolSet := toolmcp.NewMCPToolSet(
-			toolmcp.ConnectionConfig{
-				Transport: "stdio",
-				Command:   config.stdio.Command,
-				Args:      append([]string(nil), config.stdio.Args...),
-				Env:       mcpEnv(config.stdio.Env),
-				// trpc-mcp-go requires a positive stdio timeout. Initialization
-				// and listing are bounded by initCtx; tool calls are governed by
-				// the prompt context, with this value as a transport safety net.
-				Timeout: maxMCPTransportTimeout,
-			},
+			config.connectionConfig(),
 			toolmcp.WithName(config.name),
 		)
 		toolSets = append(toolSets, toolSet)
@@ -97,13 +89,15 @@ func initializeMCPServersWithTimeout(
 				"Failed to initialize ACP MCP server",
 				"mcp_server",
 				config.name,
+				"transport",
+				config.transport(),
 				"error",
 				err,
 			)
 			closeMCPServers(ctx, toolSets, defaultShutdownTimeout)
 			return nil, nil, acpsdk.NewInternalError(map[string]any{
 				"mcpServer": config.name,
-				"reason":    "failed to initialize stdio MCP server",
+				"reason":    fmt.Sprintf("failed to initialize %s MCP server", config.transport()),
 			})
 		}
 		if err := validateMCPToolNames(config.name, serverTools, usedToolNames); err != nil {
@@ -112,6 +106,8 @@ func initializeMCPServersWithTimeout(
 				"Rejected ACP MCP server with conflicting tool names",
 				"mcp_server",
 				config.name,
+				"transport",
+				config.transport(),
 				"error",
 				err,
 			)
@@ -124,6 +120,8 @@ func initializeMCPServersWithTimeout(
 			"ACP MCP server initialized",
 			"mcp_server",
 			config.name,
+			"transport",
+			config.transport(),
 			"tool_count",
 			len(serverTools),
 		)
@@ -186,49 +184,139 @@ func validateSessionToolNames(tools []tool.Tool) error {
 func validateMCPServer(
 	server acpsdk.McpServer,
 	usedNames map[string]struct{},
-) (*acpsdk.McpServerStdio, string, error) {
-	if server.Stdio == nil {
-		return nil, "", acpsdk.NewInvalidParams(map[string]any{
-			"mcpServers": "only stdio MCP servers are supported",
-		})
+) (mcpServerConfig, error) {
+	transportCount := 0
+	for _, specified := range []bool{
+		server.Stdio != nil,
+		server.Http != nil,
+		server.Sse != nil,
+		server.Acp != nil,
+	} {
+		if specified {
+			transportCount++
+		}
 	}
-	if server.Http != nil || server.Sse != nil || server.Acp != nil {
-		return nil, "", acpsdk.NewInvalidParams(map[string]any{
+	if transportCount != 1 {
+		return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
 			"mcpServers": "exactly one MCP transport must be specified",
 		})
 	}
-	stdio := server.Stdio
-	if strings.TrimSpace(stdio.Name) == "" {
-		return nil, "", acpsdk.NewInvalidParams(map[string]any{
+
+	var config mcpServerConfig
+	var name string
+	switch {
+	case server.Stdio != nil:
+		config.stdio = server.Stdio
+		name = server.Stdio.Name
+	case server.Http != nil:
+		config.http = server.Http
+		name = server.Http.Name
+	default:
+		transport := "sse"
+		if server.Acp != nil {
+			transport = "acp"
+		}
+		return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+			"mcpServers": "unsupported MCP transport",
+			"transport":  transport,
+		})
+	}
+
+	if strings.TrimSpace(name) == "" {
+		return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
 			"mcpServers": "MCP server name is required",
 		})
 	}
-	if strings.TrimSpace(stdio.Command) == "" {
-		return nil, "", acpsdk.NewInvalidParams(map[string]any{
-			"mcpServer": stdio.Name,
-			"command":   "MCP server command is required",
-		})
-	}
-	for _, env := range stdio.Env {
-		if strings.TrimSpace(env.Name) == "" {
-			return nil, "", acpsdk.NewInvalidParams(map[string]any{
-				"mcpServer": stdio.Name,
-				"env":       "environment variable name is required",
+
+	if config.stdio != nil {
+		if strings.TrimSpace(config.stdio.Command) == "" {
+			return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+				"mcpServer": name,
+				"command":   "MCP server command is required",
 			})
 		}
+		for _, env := range config.stdio.Env {
+			if strings.TrimSpace(env.Name) == "" {
+				return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+					"mcpServer": name,
+					"env":       "environment variable name is required",
+				})
+			}
+		}
 	}
-	normalizedName, err := normalizeMCPServerName(stdio.Name)
+	if config.http != nil {
+		if err := validateMCPHTTPURL(name, config.http.Url); err != nil {
+			return mcpServerConfig{}, err
+		}
+		for _, header := range config.http.Headers {
+			if strings.TrimSpace(header.Name) == "" {
+				return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+					"mcpServer": name,
+					"header":    "HTTP header name is required",
+				})
+			}
+		}
+	}
+
+	normalizedName, err := normalizeMCPServerName(name)
 	if err != nil {
-		return nil, "", err
+		return mcpServerConfig{}, err
 	}
 	if _, exists := usedNames[normalizedName]; exists {
-		return nil, "", acpsdk.NewInvalidParams(map[string]any{
-			"mcpServer": stdio.Name,
+		return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+			"mcpServer": name,
 			"name":      "MCP server name conflicts after normalization",
 		})
 	}
 	usedNames[normalizedName] = struct{}{}
-	return stdio, normalizedName, nil
+	config.name = normalizedName
+	return config, nil
+}
+
+func validateMCPHTTPURL(serverName, rawURL string) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return acpsdk.NewInvalidParams(map[string]any{
+			"mcpServer": serverName,
+			"url":       "MCP server URL is required",
+		})
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return acpsdk.NewInvalidParams(map[string]any{
+			"mcpServer": serverName,
+			"url":       "MCP server URL must be an absolute HTTP or HTTPS URL",
+		})
+	}
+	return nil
+}
+
+func (c mcpServerConfig) transport() string {
+	if c.http != nil {
+		return "http"
+	}
+	return "stdio"
+}
+
+func (c mcpServerConfig) connectionConfig() toolmcp.ConnectionConfig {
+	if c.http != nil {
+		return toolmcp.ConnectionConfig{
+			Transport: "streamable",
+			ServerURL: strings.TrimSpace(c.http.Url),
+			Headers:   mcpHeaders(c.http.Headers),
+			// Initialization and listing are bounded by initCtx; tool calls are
+			// governed by the prompt context, with this value as a safety net.
+			Timeout: maxMCPTransportTimeout,
+		}
+	}
+	return toolmcp.ConnectionConfig{
+		Transport: "stdio",
+		Command:   c.stdio.Command,
+		Args:      append([]string(nil), c.stdio.Args...),
+		Env:       mcpEnv(c.stdio.Env),
+		// trpc-mcp-go requires a positive stdio timeout.
+		Timeout: maxMCPTransportTimeout,
+	}
 }
 
 func normalizeMCPServerName(name string) (string, error) {
@@ -264,6 +352,17 @@ func mcpEnv(env []acpsdk.EnvVariable) map[string]string {
 	result := make(map[string]string, len(env))
 	for _, variable := range env {
 		result[variable.Name] = variable.Value
+	}
+	return result
+}
+
+func mcpHeaders(headers []acpsdk.HttpHeader) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(headers))
+	for _, header := range headers {
+		result[strings.TrimSpace(header.Name)] = header.Value
 	}
 	return result
 }

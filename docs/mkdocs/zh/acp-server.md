@@ -6,7 +6,7 @@
 
 Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如何启动 Agent 进程、创建会话、发送 prompt、接收流式更新以及取消正在执行的任务。
 
-`server/acp` 将已有的 `runner.Runner` 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP 进程和可选的 ACP 客户端文件工具。
+`server/acp` 将已有的 `runner.Runner` 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP server 和可选的 ACP 客户端文件工具。
 
 ## ACP v1 能力对照
 
@@ -72,7 +72,7 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 | ACP v1 MCP transport | 支持 | 说明 |
 | --- | :---: | --- |
 | stdio | ✓ | 在 `session/new` 中支持会话级 stdio MCP server。 |
-| HTTP | × | 不支持 HTTP MCP server。 |
+| HTTP | ✓ | 在 `session/new` 中支持会话级 Streamable HTTP MCP server。 |
 | SSE | × | 不支持 SSE MCP server。 |
 | ACP | × | 不支持 ACP-based MCP server。 |
 
@@ -118,7 +118,7 @@ if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil &&
 完整可运行示例参见：
 
 - [基础 ACP 服务端](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver)
-- [会话级 stdio MCP](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
+- [会话级 stdio 和 HTTP MCP 混合示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
 - [ACP 客户端文件工具](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles)
 
 ## 核心概念
@@ -152,7 +152,7 @@ type Session struct {
 
 ACP 客户端在 `session/new` 中提供的 `cwd` 必须是绝对路径。当前不支持附加目录。服务端使用 session ID 保持 Runner 会话连续性，并使用 `cwd` 校验客户端文件路径和生成请求级 Runner 选项。
 
-关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP 进程。这些等待都有上限。`session/close` 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP 进程失败或超过上限，`session/close` 会返回内部错误，`data.reason` 为 `session_close_failed`，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。
+关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP server。这些等待都有上限。`session/close` 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP server 失败或超过上限，`session/close` 会返回内部错误，`data.reason` 为 `session_close_failed`，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。
 
 ### Prompt Lifecycle
 
@@ -216,23 +216,23 @@ ACP 取消是 prompt 生命周期的一部分。客户端取消 prompt 时，服
 
 ## Session MCP Server
 
-ACP 客户端可以在 `session/new` 中传入会话级 MCP server 配置。当前仅支持 stdio MCP server。
+ACP 客户端可以在 `session/new` 中传入会话级 MCP server 配置。当前支持 stdio 和 Streamable HTTP MCP server。
 
 对于每个受支持的 MCP server，ACP 服务端会：
 
-- 为当前会话启动独立 MCP 进程
-- 传递配置的环境变量
+- 为 stdio 启动独立 MCP 进程，或连接 HTTP 配置的 URL
+- 为 stdio 传递配置的环境变量，或为 HTTP 传递配置的 headers
 - 初始化 MCP 客户端并发现工具
 - 将工具注入该会话的每次 prompt
-- 在会话或 ACP 连接关闭时关闭 MCP 进程
+- 在会话或 ACP 连接关闭时关闭 MCP 客户端及 stdio 进程
 
-关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close` 才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能将该响应视为 MCP 进程已经退出的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。
+关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close` 才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能将该响应视为全部 MCP 资源已经释放的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。
 
 Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的 server 前缀暴露。例如，名为 `demo` 的 MCP server 提供 `greet` 工具时，模型看到的工具名称为 `demo_greet`。
 
 所有会话 MCP server 和 ACP 客户端文件工具之间的工具名称也必须唯一。发现重名时会拒绝创建会话，并关闭已经启动的 MCP server。
 
-不支持 HTTP、SSE 和 ACP-based MCP transport。
+ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。HTTP header value 会按凭据处理，不会出现在日志或错误响应中。
 
 ## 客户端文件工具
 

@@ -6,7 +6,7 @@
 
 Agent Client Protocol (ACP) defines how an editor or other agent client starts an agent process, creates sessions, sends prompts, receives streaming updates, and cancels active work.
 
-`server/acp` exposes an existing `runner.Runner` as an ACP v1 agent over line-delimited JSON-RPC on standard input and output. The server translates prompt content into a Runner message, converts Runner events into ACP session updates, and manages session-scoped MCP processes and optional client file tools.
+`server/acp` exposes an existing `runner.Runner` as an ACP v1 agent over line-delimited JSON-RPC on standard input and output. The server translates prompt content into a Runner message, converts Runner events into ACP session updates, and manages session-scoped MCP servers and optional client file tools.
 
 ## ACP v1 Capability Matrix
 
@@ -72,7 +72,7 @@ The matrix below uses the [ACP v1 protocol overview](https://agentclientprotocol
 | ACP v1 MCP transport | Supported | Description |
 | --- | :---: | --- |
 | stdio | ✓ | Session-scoped stdio MCP servers are supported in `session/new`. |
-| HTTP | × | HTTP MCP servers are not supported. |
+| HTTP | ✓ | Session-scoped Streamable HTTP MCP servers are supported in `session/new`. |
 | SSE | × | SSE MCP servers are not supported. |
 | ACP | × | ACP-based MCP servers are not supported. |
 
@@ -118,7 +118,7 @@ When `Serve` writes the JSON-RPC stream to standard output, framework logs must 
 For runnable examples, see:
 
 - [Basic ACP server](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver)
-- [Session-scoped stdio MCP](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
+- [Session-scoped mixed stdio and HTTP MCP](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
 - [ACP client file tools](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles)
 
 ## Core Concepts
@@ -152,7 +152,7 @@ type Session struct {
 
 The `cwd` supplied by the ACP client in `session/new` must be an absolute path. Additional directories are not supported. The server uses the session ID for Runner session continuity and uses `cwd` for client file path validation and request-scoped run options.
 
-Closing a session asks its active prompt to stop and releases resources owned by that session, including session-scoped MCP processes. Those waits are bounded. A successful `session/close` response means the prompt was stopped and all session-owned toolsets reported successful closure. If stopping the prompt or closing an MCP process fails or exceeds the limit, `session/close` returns an internal error with `data.reason` set to `session_close_failed`; it does not claim that the resources were released. Closing the ACP connection applies the same cleanup to every remaining session without returning a per-session response.
+Closing a session asks its active prompt to stop and releases resources owned by that session, including session-scoped MCP servers. Those waits are bounded. A successful `session/close` response means the prompt was stopped and all session-owned toolsets reported successful closure. If stopping the prompt or closing an MCP server fails or exceeds the limit, `session/close` returns an internal error with `data.reason` set to `session_close_failed`; it does not claim that the resources were released. Closing the ACP connection applies the same cleanup to every remaining session without returning a per-session response.
 
 ### Prompt Lifecycle
 
@@ -216,23 +216,23 @@ ACP cancellation is part of the prompt lifecycle. When a client cancels a prompt
 
 ## Session MCP Servers
 
-An ACP client can pass session-scoped MCP server definitions in `session/new`. The adapter supports stdio MCP servers only.
+An ACP client can pass session-scoped MCP server definitions in `session/new`. The adapter supports stdio and Streamable HTTP MCP servers.
 
 For each supported server, the ACP server:
 
-- starts a separate MCP process for the session
-- forwards configured environment variables
+- starts a separate MCP process for stdio, or connects to the configured URL for HTTP
+- forwards configured environment variables for stdio or HTTP headers for HTTP
 - initializes the MCP client and discovers its tools
 - injects the tools into every prompt in that session
-- closes the MCP process when the session or ACP connection closes
+- closes the MCP client and any stdio process when the session or ACP connection closes
 
-The close wait is bounded. `session/close` returns successfully only after all session MCP toolsets report successful closure. A close failure or timeout returns `session_close_failed`, so the client must not treat that response as confirmation that the MCP processes have exited. Connection shutdown applies the same cleanup without returning a per-session response.
+The close wait is bounded. `session/close` returns successfully only after all session MCP toolsets report successful closure. A close failure or timeout returns `session_close_failed`, so the client must not treat that response as confirmation that all MCP resources have been released. Connection shutdown applies the same cleanup without returning a per-session response.
 
 Server names are normalized and must be unique within a session. Tool names are exposed through the normalized server prefix. For example, an MCP server named `demo` with a `greet` tool exposes `demo_greet` to the model.
 
 Tool names must also be unique across all session MCP servers and ACP client file tools. A collision rejects session creation and closes any MCP servers that were already started.
 
-HTTP, SSE, and ACP-based MCP transports are not supported.
+ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP transports are not supported. HTTP header values are treated as credentials and are not included in logs or error responses.
 
 ## Client File Tools
 
