@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -147,6 +148,52 @@ func TestRunDisableTracingStillRecordsMetrics(t *testing.T) {
 	require.Nil(t, events)
 	require.ErrorContains(t, err, "prompt is empty")
 	require.Empty(t, recorder.Ended())
+
+	resourceMetrics := collectACPInvokeAgentMetrics(t, reader)
+	require.True(t, hasACPInvokeAgentMetricAttribute(
+		resourceMetrics,
+		metrics.MetricTRPCAgentGoClientRequestCnt,
+		semconvtrace.KeyErrorType,
+		model.ErrorTypeRunError,
+	))
+}
+
+func TestPromptDeliveryTelemetryRecordsLostDurableEvents(t *testing.T) {
+	reader := setupACPInvokeAgentMetricCapture(t)
+	recorder := useACPSpanRecorder(t)
+	invocation := &agent.Invocation{
+		InvocationID: "telemetry-delivery",
+		AgentName:    "acp",
+	}
+	ctx, telemetry := newACPInvokeTelemetry(
+		context.Background(),
+		invocation,
+		"test-agent",
+	)
+	deliveryCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	out := make(chan *event.Event, 4)
+	delivery := newPromptDelivery(
+		&ACPAgent{config: processConfig{Name: "test-agent"}},
+		deliveryCtx,
+		invocation,
+		&acpSession{},
+		out,
+		telemetry,
+	)
+	delivery.update(deliveryToolCallTestEvent())
+	delivery.complete(deliveryTestEvent("final", true))
+
+	var got []*event.Event
+	for evt := range out {
+		got = append(got, evt)
+	}
+	require.Len(t, got, 1)
+	require.True(t, got[0].IsError())
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
 
 	resourceMetrics := collectACPInvokeAgentMetrics(t, reader)
 	require.True(t, hasACPInvokeAgentMetricAttribute(

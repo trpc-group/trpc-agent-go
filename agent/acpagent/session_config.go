@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -311,25 +310,18 @@ func (s *acpSession) applySessionConfig(config sessionConfiguration) {
 	}
 	config = config.clone()
 	s.configMu.Lock()
-	s.configRevision++
 	s.config = config
 	s.configMu.Unlock()
 }
 
 func (s *acpSession) applySessionConfigResponse(
 	raw []acpsdk.SessionConfigOption,
-	requestConfig sessionConfiguration,
-	requestRevision uint64,
 ) {
 	if s == nil {
 		return
 	}
 	config := newSessionConfiguration(raw)
 	s.configMu.Lock()
-	if s.configRevision != requestRevision {
-		config = mergeSessionConfigResponse(config, s.config, requestConfig)
-	}
-	s.configRevision++
 	s.config = config
 	s.configMu.Unlock()
 }
@@ -342,137 +334,6 @@ func (s *acpSession) sessionConfigSnapshot() sessionConfiguration {
 	config := s.config.clone()
 	s.configMu.RUnlock()
 	return config
-}
-
-func (s *acpSession) sessionConfigState() (sessionConfiguration, uint64) {
-	if s == nil {
-		return sessionConfiguration{}, 0
-	}
-	s.configMu.RLock()
-	config := s.config.clone()
-	revision := s.configRevision
-	s.configMu.RUnlock()
-	return config, revision
-}
-
-func mergeSessionConfigResponse(
-	response sessionConfiguration,
-	current sessionConfiguration,
-	request sessionConfiguration,
-) sessionConfiguration {
-	if sameSessionConfiguration(current, request) {
-		return response.clone()
-	}
-
-	currentByID := make(map[string]sessionConfigOption, len(current.options))
-	for _, option := range current.options {
-		currentByID[option.id] = option
-	}
-	requestByID := make(map[string]sessionConfigOption, len(request.options))
-	for _, option := range request.options {
-		requestByID[option.id] = option
-	}
-	responseByID := make(map[string]sessionConfigOption, len(response.options))
-	for _, option := range response.options {
-		responseByID[option.id] = option
-	}
-
-	authoritative := make(map[string]sessionConfigOption)
-	for id := range sessionConfigOptionIDs(response, current, request) {
-		currentOption, currentOK := currentByID[id]
-		requestOption, requestOK := requestByID[id]
-		localChanged := currentOK != requestOK ||
-			(currentOK && requestOK &&
-				!sameSessionConfigOption(currentOption, requestOption))
-		if localChanged {
-			if currentOK {
-				authoritative[id] = currentOption
-			}
-			continue
-		}
-		if responseOption, ok := responseByID[id]; ok {
-			authoritative[id] = responseOption
-		}
-	}
-
-	merged := sessionConfiguration{
-		options: make([]sessionConfigOption, 0, len(authoritative)),
-	}
-	included := make(map[string]struct{}, len(authoritative))
-	for _, option := range current.options {
-		authoritativeOption, ok := authoritative[option.id]
-		if !ok {
-			continue
-		}
-		included[option.id] = struct{}{}
-		merged.options = append(
-			merged.options,
-			cloneSessionConfigOption(authoritativeOption),
-		)
-	}
-	for _, option := range response.options {
-		authoritativeOption, ok := authoritative[option.id]
-		if !ok {
-			continue
-		}
-		if _, ok := included[option.id]; ok {
-			continue
-		}
-		merged.options = append(
-			merged.options,
-			cloneSessionConfigOption(authoritativeOption),
-		)
-	}
-	merged.setOptionOrder()
-	return merged
-}
-
-func sameSessionConfiguration(first, second sessionConfiguration) bool {
-	if len(first.options) != len(second.options) {
-		return false
-	}
-	for index := range first.options {
-		if !sameSessionConfigOption(first.options[index], second.options[index]) {
-			return false
-		}
-	}
-	return true
-}
-
-func sessionConfigOptionIDs(configs ...sessionConfiguration) map[string]struct{} {
-	ids := make(map[string]struct{})
-	for _, config := range configs {
-		for _, option := range config.options {
-			ids[option.id] = struct{}{}
-		}
-	}
-	return ids
-}
-
-func (c *sessionConfiguration) setOptionOrder() {
-	if c == nil {
-		return
-	}
-	for index := range c.options {
-		c.options[index].order = index
-	}
-}
-
-func sameSessionConfigOption(first, second sessionConfigOption) bool {
-	return first.id == second.id &&
-		first.name == second.name &&
-		first.description == second.description &&
-		first.category == second.category &&
-		first.kind == second.kind &&
-		first.selectValue == second.selectValue &&
-		first.booleanValue == second.booleanValue &&
-		first.order == second.order &&
-		slices.Equal(first.values, second.values)
-}
-
-func cloneSessionConfigOption(option sessionConfigOption) sessionConfigOption {
-	option.values = append([]SessionConfigSelectValue(nil), option.values...)
-	return option
 }
 
 // SessionConfigSelectOptions returns the select config options for an active ACP session.
@@ -589,7 +450,7 @@ func (a *ACPAgent) setSessionConfigOption(
 	}
 	defer release()
 
-	config, configRevision := binding.sessionConfigState()
+	config := binding.sessionConfigSnapshot()
 	option, ok := config.find(configID)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrSessionConfigOptionNotFound, configID)
@@ -636,6 +497,14 @@ func (a *ACPAgent) setSessionConfigOption(
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = errors.Join(err, ctxErr)
+			binding.retire()
+			a.sessions.remove(key, binding)
+			warnContext(
+				ctx,
+				"acpagent: config update outcome is unknown; binding retired",
+				append(acpSessionLogFields(binding), "error", err)...,
+			)
+			return fmt.Errorf("acpagent: set session config option: %w", err)
 		}
 		if isUnknownSessionError(err) {
 			binding.retire()
@@ -650,8 +519,6 @@ func (a *ACPAgent) setSessionConfigOption(
 	}
 	binding.applySessionConfigResponse(
 		response.ConfigOptions,
-		config,
-		configRevision,
 	)
 	a.connections.observerMeta(
 		ctx,

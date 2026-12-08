@@ -427,6 +427,8 @@ func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
 	t.Parallel()
 
 	acpAgent, key := newConfigTestAgent(t, "wait")
+	binding := acpAgent.sessions.lookup(key)
+	require.NotNil(t, binding)
 	providerStarted := make(chan struct{})
 	var startedOnce sync.Once
 	acpAgent.connections.metaProvider = MetaProviderFunc(func(
@@ -463,6 +465,10 @@ func TestSetSessionConfigOptionChecksCancellationAfterMetadata(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("config setter did not stop after cancellation")
 	}
+	require.False(t, binding.retired.Load())
+	require.Same(t, binding, acpAgent.sessions.lookup(key))
+	_, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.True(t, ok)
 }
 
 func TestSetSessionConfigOptionPreservesCancellationAfterRPC(t *testing.T) {
@@ -488,11 +494,12 @@ func TestSetSessionConfigOptionPreservesCancellationAfterRPC(t *testing.T) {
 		UserID:    "user",
 		SessionID: "config-cancel-after-rpc",
 	}
-	_, err := acpAgent.acquireSession(
+	binding, err := acpAgent.acquireSession(
 		context.Background(),
 		newSessionInvocation(t, service, key),
 	)
 	require.NoError(t, err)
+	require.NotNil(t, binding)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
@@ -512,6 +519,17 @@ func TestSetSessionConfigOptionPreservesCancellationAfterRPC(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("config setter did not stop after RPC cancellation")
 	}
+	require.True(t, binding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	_, ok := acpAgent.SessionConfigSelectOptions(key)
+	require.False(t, ok)
+	err = acpAgent.SetSessionConfigSelectOption(
+		context.Background(),
+		key,
+		"model",
+		"model-2",
+	)
+	require.ErrorIs(t, err, ErrSessionNotActive)
 }
 
 func TestSessionConfigOptionsIgnoreRetiredBinding(t *testing.T) {
@@ -652,7 +670,7 @@ func TestSessionConfigUpdateCachesWithoutActiveTurn(t *testing.T) {
 	require.Equal(t, "model-2", observedModel)
 }
 
-func TestSessionConfigResponseDoesNotOverwriteNewerNotification(t *testing.T) {
+func TestSessionConfigResponseAtomicallySupersedesEarlierNotification(t *testing.T) {
 	t.Parallel()
 
 	binding := &acpSession{
@@ -660,22 +678,19 @@ func TestSessionConfigResponseDoesNotOverwriteNewerNotification(t *testing.T) {
 			helperSessionConfigOptions("model-1", false),
 		),
 	}
-	requestConfig, requestRevision := binding.sessionConfigState()
 	binding.applySessionConfigNotification(
-		helperSessionConfigOptions("model-2", true),
+		helperSessionConfigOptions("model-1", true),
 	)
 	binding.applySessionConfigResponse(
-		helperSessionConfigOptions("model-1", false),
-		requestConfig,
-		requestRevision,
+		helperSessionConfigOptions("model-2", false),
 	)
 
 	config := binding.sessionConfigSnapshot()
 	require.Equal(t, "model-2", config.selectOptions()[0].CurrentValue)
-	require.True(t, config.booleanOptions()[0].CurrentValue)
+	require.False(t, config.booleanOptions()[0].CurrentValue)
 }
 
-func TestSessionConfigResponseDoesNotResurrectRemovedOptions(t *testing.T) {
+func TestSessionConfigNotificationAfterResponseAtomicallySupersedesSnapshot(t *testing.T) {
 	t.Parallel()
 
 	binding := &acpSession{
@@ -683,55 +698,26 @@ func TestSessionConfigResponseDoesNotResurrectRemovedOptions(t *testing.T) {
 			helperSessionConfigOptions("model-1", false),
 		),
 	}
-	requestConfig, requestRevision := binding.sessionConfigState()
-	binding.applySessionConfigNotification(nil)
 	binding.applySessionConfigResponse(
-		helperSessionConfigOptions("model-1", false),
-		requestConfig,
-		requestRevision,
+		helperSessionConfigOptions("model-2", false),
 	)
-
-	require.Empty(t, binding.sessionConfigSnapshot().options)
-}
-
-func TestSessionConfigResponseAppliesDeleteAndUpdateAfterNotification(t *testing.T) {
-	t.Parallel()
-
-	requestConfig := newSessionConfiguration(
-		helperSessionConfigOptions("model-1", false),
-	)
-	currentOptions := helperSessionConfigOptions("model-2", false)[:1]
-	binding := &acpSession{config: requestConfig.clone()}
-	_, requestRevision := binding.sessionConfigState()
-	binding.applySessionConfigNotification(currentOptions)
-	binding.applySessionConfigResponse(
-		helperSessionConfigOptions("model-1", false),
-		requestConfig,
-		requestRevision,
+	binding.applySessionConfigNotification(
+		helperSessionConfigOptions("model-3", true),
 	)
 
 	config := binding.sessionConfigSnapshot()
-	require.Len(t, config.options, 1)
-	require.Equal(t, "model", config.options[0].id)
-	require.Equal(t, "model-2", config.options[0].selectValue)
-	require.Equal(t, 0, config.options[0].order)
+	require.Equal(t, "model-3", config.selectOptions()[0].CurrentValue)
+	require.True(t, config.booleanOptions()[0].CurrentValue)
 }
 
-func TestSessionConfigMergePreservesNotificationOrder(t *testing.T) {
+func TestSessionConfigResponseAtomicallyControlsRemovalAndOrder(t *testing.T) {
 	t.Parallel()
 
 	requestOptions := helperSessionConfigOptions("model-1", false)
-	requestConfig := newSessionConfiguration(requestOptions)
-	binding := &acpSession{config: requestConfig.clone()}
-	_, requestRevision := binding.sessionConfigState()
-	binding.applySessionConfigNotification([]acpsdk.SessionConfigOption{
-		requestOptions[1],
-		requestOptions[0],
-	})
+	binding := &acpSession{config: newSessionConfiguration(requestOptions)}
+	binding.applySessionConfigNotification(nil)
 	binding.applySessionConfigResponse(
-		requestOptions,
-		requestConfig,
-		requestRevision,
+		[]acpsdk.SessionConfigOption{requestOptions[1], requestOptions[0]},
 	)
 
 	config := binding.sessionConfigSnapshot()
@@ -742,18 +728,18 @@ func TestSessionConfigMergePreservesNotificationOrder(t *testing.T) {
 	require.Equal(t, 1, config.options[1].order)
 }
 
-func TestSessionConfigResponseDeletionAppliesWithoutNotification(t *testing.T) {
+func TestSessionConfigNotificationAfterResponseAtomicallyRemovesOptions(t *testing.T) {
 	t.Parallel()
 
-	requestConfig := newSessionConfiguration(
-		helperSessionConfigOptions("model-1", false),
+	binding := &acpSession{
+		config: newSessionConfiguration(
+			helperSessionConfigOptions("model-1", false),
+		),
+	}
+	binding.applySessionConfigResponse(
+		helperSessionConfigOptions("model-2", false),
 	)
-	binding := &acpSession{config: requestConfig.clone()}
-	_, requestRevision := binding.sessionConfigState()
-	binding.applySessionConfigNotification(
-		helperSessionConfigOptions("model-1", false),
-	)
-	binding.applySessionConfigResponse(nil, requestConfig, requestRevision)
+	binding.applySessionConfigNotification(nil)
 
 	require.Empty(t, binding.sessionConfigSnapshot().options)
 }
