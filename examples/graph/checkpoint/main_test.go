@@ -18,7 +18,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
+
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	agentlog "trpc.group/trpc-go/trpc-agent-go/log"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 func TestStepCheckpointForBranch(t *testing.T) {
@@ -116,6 +121,75 @@ func TestRunDemoBranchesFromStepOne(t *testing.T) {
 		if !strings.Contains(resume, want) {
 			t.Fatalf("resume output is missing %q:\n%s", want, resume)
 		}
+	}
+}
+
+func TestStreamingResponseReturnsFirstErrorAfterDone(t *testing.T) {
+	w := &checkpointWorkflow{logger: agentlog.Default}
+	events := make(chan *event.Event, 5)
+	events <- &event.Event{Response: &model.Response{Done: true}}
+	events <- nil
+	events <- &event.Event{}
+	for _, message := range []string{"first failure", "later failure"} {
+		events <- &event.Event{Author: "test-node", Response: &model.Response{Error: &model.ResponseError{Message: message}}}
+	}
+	close(events)
+
+	var streamErr error
+	out := captureStdout(t, func() error {
+		streamErr = w.processStreamingResponse(events)
+		return nil
+	})
+	if streamErr == nil || !strings.Contains(streamErr.Error(), "first failure") {
+		t.Fatalf("expected first failure, got %v", streamErr)
+	}
+	if len(events) != 0 || !strings.Contains(out, "later failure") {
+		t.Fatalf("did not consume the later error: %s", out)
+	}
+	if strings.Contains(out, "✅ Workflow execution finished") {
+		t.Fatalf("reported success for a failed stream: %s", out)
+	}
+}
+
+func TestShowTreeUsesCurrentNamespaceWithRedis(t *testing.T) {
+	server := miniredis.RunT(t)
+	w := &checkpointWorkflow{
+		storageType:      "redis",
+		redisClientURL:   "redis://" + server.Addr(),
+		currentNamespace: "test-namespace",
+	}
+	if err := w.setup(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.saver.Close()
+	defer w.runner.Close()
+
+	ctx := context.Background()
+	const lineage = "tree-test"
+	createRoot := func(namespace string) string {
+		t.Helper()
+		config := graph.NewCheckpointConfig(lineage).WithNamespace(namespace)
+		root, err := w.manager.CreateCheckpoint(ctx, config.ToMap(), graph.State{}, "input", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return root.ID
+	}
+	rootID := createRoot(w.currentNamespace)
+	otherID := createRoot("other-namespace")
+	forkID, err := w.branchCheckpoint(ctx, lineage, rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStdout(t, func() error { return w.showTree(ctx, lineage) })
+	for _, want := range []string{rootID[:8], "└── 📍 " + forkID[:8], "Total checkpoints: 2"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("tree output is missing %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, otherID[:8]) {
+		t.Fatalf("tree includes a checkpoint from another namespace: %s", out)
 	}
 }
 

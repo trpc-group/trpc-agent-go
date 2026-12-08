@@ -78,7 +78,7 @@ The example provides a comprehensive CLI for checkpoint management:
 - `latest [lineage-id]` - Show detailed information about the latest checkpoint
 - `history [lineage-id]` - Display complete execution history
 - `branch <lineage-id> <checkpoint-id>` - Create a branch within the same lineage
-- `tree <lineage-id>` - Display checkpoint tree showing branches
+- `tree <lineage-id>` - Display the checkpoint tree and branches in the current namespace
 
 ### Management
 

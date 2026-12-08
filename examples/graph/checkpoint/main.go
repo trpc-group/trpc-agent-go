@@ -792,6 +792,18 @@ func (w *checkpointWorkflow) branchCheckpoint(ctx context.Context, lineageID, ch
 	return branchedCheckpointID, nil
 }
 
+// GetCheckpointTree lists by lineage alone. Scope that read to the workflow's
+// namespace while using the manager's existing tree construction and ordering.
+type treeSaver struct {
+	graph.CheckpointSaver
+	namespace string
+}
+
+func (s treeSaver) List(ctx context.Context, config map[string]any, filter *graph.CheckpointFilter) ([]*graph.CheckpointTuple, error) {
+	scoped := graph.NewCheckpointConfig(graph.GetLineageID(config)).WithNamespace(s.namespace)
+	return s.CheckpointSaver.List(ctx, scoped.ToMap(), filter)
+}
+
 // showTree displays the checkpoint tree for a lineage.
 func (w *checkpointWorkflow) showTree(ctx context.Context, lineageID string) error {
 	if lineageID == "" {
@@ -802,13 +814,10 @@ func (w *checkpointWorkflow) showTree(ctx context.Context, lineageID string) err
 	fmt.Printf("\n🌳 Checkpoint Tree for lineage: %s\n", lineageID)
 	fmt.Println(strings.Repeat("-", 80))
 
-	// Get the checkpoint manager.
-	manager := w.graphAgent.Executor().CheckpointManager()
-	if manager == nil {
-		return fmt.Errorf("checkpoint manager not configured")
+	if w.saver == nil {
+		return fmt.Errorf("checkpoint saver not configured")
 	}
-
-	// Get the checkpoint tree.
+	manager := graph.NewCheckpointManager(treeSaver{CheckpointSaver: w.saver, namespace: w.currentNamespace})
 	tree, err := manager.GetCheckpointTree(ctx, lineageID)
 	if err != nil {
 		return fmt.Errorf("failed to get checkpoint tree: %w", err)
@@ -1244,6 +1253,8 @@ func stepCheckpointForBranch(
 func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Event) error {
 	var lastNodeExecuted string
 	var interrupted bool
+	var sawDone bool
+	var firstErr error
 	var nodeExecutionCount int
 	var currentState map[string]any
 
@@ -1251,8 +1262,13 @@ func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Ev
 	w.logger.Debug("Starting to process streaming response events")
 
 	for event := range eventChan {
-		// Handle errors.
+		if event == nil || event.Response == nil {
+			continue
+		}
 		if event.Error != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("workflow error from %s: %s", event.Author, event.Error.Message)
+			}
 			w.logger.Errorf("Received error event from %s: %s", event.Author, event.Error.Message)
 			fmt.Printf("❌ Error: %s\n", event.Error.Message)
 			continue
@@ -1337,31 +1353,32 @@ func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Ev
 			}
 		}
 
-		// Handle completion.
-		if event.Done {
-			w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d, interrupted=%v",
-				lastNodeExecuted, nodeExecutionCount, interrupted)
+		// The runner can still emit events after Done.
+		sawDone = sawDone || event.Done
+	}
+	if firstErr != nil || !sawDone {
+		return firstErr
+	}
+	w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d, interrupted=%v",
+		lastNodeExecuted, nodeExecutionCount, interrupted)
 
-			if interrupted {
-				fmt.Println("⚠️  Workflow interrupted - checkpoint saved")
-				fmt.Printf("   Last node: %s\n", lastNodeExecuted)
-			} else if lastNodeExecuted != "" {
-				fmt.Println("✅ Workflow execution finished")
-				fmt.Printf("   Last node: %s\n", lastNodeExecuted)
-				if w.verbose && currentState != nil {
-					if counter, ok := currentState[stateKeyCounter]; ok {
-						fmt.Printf("   Final counter: %v\n", counter)
-					}
-					if stepCount, ok := currentState[stateKeyStepCount]; ok {
-						fmt.Printf("   Total steps: %v\n", stepCount)
-					}
-				}
-			} else {
-				fmt.Println("✅ Workflow execution finished")
-				fmt.Println("   (No nodes executed)")
+	if interrupted {
+		fmt.Println("⚠️  Workflow interrupted - checkpoint saved")
+		fmt.Printf("   Last node: %s\n", lastNodeExecuted)
+	} else if lastNodeExecuted != "" {
+		fmt.Println("✅ Workflow execution finished")
+		fmt.Printf("   Last node: %s\n", lastNodeExecuted)
+		if w.verbose && currentState != nil {
+			if counter, ok := currentState[stateKeyCounter]; ok {
+				fmt.Printf("   Final counter: %v\n", counter)
 			}
-			break
+			if stepCount, ok := currentState[stateKeyStepCount]; ok {
+				fmt.Printf("   Total steps: %v\n", stepCount)
+			}
 		}
+	} else {
+		fmt.Println("✅ Workflow execution finished")
+		fmt.Println("   (No nodes executed)")
 	}
 	return nil
 }
