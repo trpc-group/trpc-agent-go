@@ -16,11 +16,48 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 const pendingFunctionCallEvents = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_pending","status":"in_progress","call_id":"call_pending","name":"lookup","arguments":""}}`
+
+func TestHTTPErrorWithoutMessageUsesStatusSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+	}{
+		{"plain text", "text/plain", "private gateway diagnostic"},
+		{"blank provider message", "application/json", `{"error":{"message":" \t ","detail":"private gateway diagnostic"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			m := New("test-model", WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0)))
+			for _, mode := range []struct {
+				name   string
+				stream bool
+			}{{"non-streaming", false}, {"streaming", true}} {
+				t.Run(mode.name, func(t *testing.T) {
+					ch, err := m.GenerateContent(context.Background(), &model.Request{
+						Messages:         []model.Message{model.NewUserMessage("hi")},
+						GenerationConfig: model.GenerationConfig{Stream: mode.stream},
+					})
+					require.NoError(t, err)
+					got := collect(t, ch)
+					require.Len(t, got, 1)
+					respErr := requireTerminalError(t, got)
+					require.Equal(t, "OpenAI API error: 502 Bad Gateway", respErr.Message)
+					require.Equal(t, model.ErrorTypeAPIError, respErr.Type)
+				})
+			}
+		})
+	}
+}
 
 func TestStreamErrorEventPreservesCodeAndParam(t *testing.T) {
 	for _, tc := range []struct {
