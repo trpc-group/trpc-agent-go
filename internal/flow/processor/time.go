@@ -22,6 +22,11 @@ import (
 
 const (
 	defaultCurrentDateFormat = "2006-01-02"
+
+	// invocationTimeStateKey caches the wall-clock instant captured on the
+	// first model request of an agent.Invocation so multi-turn tool loops and
+	// compaction rebuilds keep prompt prefixes byte-identical for KV caching.
+	invocationTimeStateKey = "__trpc_agent_internal_invocation_time__"
 )
 
 // TimeRequestProcessor implements time processing logic.
@@ -38,6 +43,8 @@ type TimeRequestProcessor struct {
 	// CurrentTimeToolAvailable controls whether the system prompt should guide
 	// the model to call CurrentTimeToolName for exact time.
 	CurrentTimeToolAvailable bool
+
+	nowFn func() time.Time
 }
 
 // TimeOption is a function that can be used to configure the time request processor.
@@ -117,8 +124,10 @@ func (p *TimeRequestProcessor) ProcessRequest(
 		agentName,
 	)
 
-	// Get current time with timezone support.
-	currentTime := p.getCurrentTime()
+	// Get current time with timezone support, pinned per invocation so
+	// multi-turn tool loops and compaction rebuilds do not mutate the prompt
+	// timestamp mid-invocation and invalidate provider KV prefix caches.
+	currentTime := p.getCurrentTimeForInvocation(invocation)
 	timeContent := p.formatTimePrompt(currentTime)
 
 	// Add time information to the system message.
@@ -143,8 +152,38 @@ func (p *TimeRequestProcessor) RebuildRequestForContextCompaction(
 	p.ProcessRequest(ctx, invocation, req, nil)
 }
 
+// getCurrentTimeForInvocation returns the formatted time string for invocation,
+// pinning the wall-clock instant on the invocation across subsequent turns.
+func (p *TimeRequestProcessor) getCurrentTimeForInvocation(invocation *agent.Invocation) string {
+	return p.formatTime(p.invocationTime(invocation))
+}
+
+func (p *TimeRequestProcessor) invocationTime(invocation *agent.Invocation) time.Time {
+	if invocation != nil {
+		if cached, ok := agent.GetStateValue[time.Time](invocation, invocationTimeStateKey); ok && !cached.IsZero() {
+			return cached
+		}
+	}
+	now := p.now()
+	if invocation != nil && !now.IsZero() {
+		invocation.SetState(invocationTimeStateKey, now)
+	}
+	return now
+}
+
+func (p *TimeRequestProcessor) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
 // getCurrentTime returns the current time string with timezone support.
 func (p *TimeRequestProcessor) getCurrentTime() string {
+	return p.formatTime(p.now())
+}
+
+func (p *TimeRequestProcessor) formatTime(now time.Time) string {
 	var loc *time.Location
 	var err error
 
@@ -158,13 +197,12 @@ func (p *TimeRequestProcessor) getCurrentTime() string {
 		loc = time.Local
 	}
 
-	now := time.Now().In(loc)
 	format := p.TimeFormat
 	if format == "" {
 		format = defaultCurrentDateFormat
 	}
 
-	return now.Format(format)
+	return now.In(loc).Format(format)
 }
 
 func (p *TimeRequestProcessor) formatTimePrompt(currentTime string) string {
@@ -223,7 +261,9 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 
 // containsTimeInfo checks if the given content already contains the time information.
 func containsTimeInfo(content, timeInfo string) bool {
-	// Extract just the time part for comparison.
+	// Extract just the time part for comparison. The date-labeled context is
+	// compared with its label intact so an unrelated date elsewhere in the
+	// content is not mistaken for injected clock context.
 	timePart := strings.TrimPrefix(timeInfo, "The current time is: ")
 	return strings.Contains(content, timePart)
 }
