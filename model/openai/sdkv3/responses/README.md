@@ -76,6 +76,22 @@ background execution, approval interactions, `conversation`,
 `previous_response_id`, and provider compaction are outside this initial
 contract. Unsupported Chat-specific parameters fail validation.
 
+### Invalid function arguments
+
+A completed native `function_call` must have a name, a call ID and a string
+`arguments` field. If that string does not contain a JSON object, the adapter
+still returns the complete response, including its text and sibling calls.
+LLMAgent and the graph tools node return a tool error under the original call
+ID without running that local tool; other calls can proceed. A later model
+step can send a corrected call. Direct model consumers are responsible for
+validation before execution.
+
+Native Responses history replays the **original string** with its tool result.
+It is not replaced with `{}` or heuristically repaired. A compatible endpoint
+may still reject that history. Conversion to Chat Completions or Gemini
+remains strict and reports the offending call instead of inventing arguments.
+Manually imported non-native history keeps its existing validation.
+
 ## Tool search
 
 [Tool search](https://developers.openai.com/api/docs/guides/tools-tool-search)
@@ -198,7 +214,9 @@ top-level function name fails the request. After an `AfterModel` payload edit,
 the flow uses `ProjectProviderDataWithRequest` to resolve namespaced calls
 against the request's tool bindings, including original-name ToolSets. An edit
 to function arguments preserves the executor selected for that call ID,
-namespace, and function name. If a callback introduces a call such as
+namespace, and function name. A callback cannot introduce malformed arguments
+into a new or changed call; an unchanged malformed argument string from the
+model survives unrelated edits. If a callback introduces a call such as
 `weather.weather` that could select two executors, reprojection reports
 ambiguity before execution. To explicitly select a top-level function, use
 its name with an empty namespace. Direct
