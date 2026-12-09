@@ -111,6 +111,24 @@ func (q *Queue) Close() {
 	q.closed = true
 }
 
+// CloseIfEmpty closes the queue only when nothing is pending, checking and
+// closing under one lock so no Enqueue can slip in between. It reports whether
+// the queue is closed. When it returns false, messages are still queued and the
+// queue stays open for the caller to drain.
+func (q *Queue) CloseIfEmpty() bool {
+	if q == nil {
+		return true
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.messages) > 0 {
+		return false
+	}
+	q.closed = true
+	return true
+}
+
 // Attach binds a queue to the invocation. The invocation owns the queue: a
 // subsequent Close (or Clear) closes it.
 func Attach(inv *agent.Invocation, queue *Queue) {
@@ -178,6 +196,24 @@ func Close(inv *agent.Invocation) {
 	if ok && queue != nil {
 		queue.Close()
 	}
+}
+
+// CloseIfEmpty closes the invocation queue only when no message is pending. It
+// returns false when queued messages remain, so the caller can drain them
+// before closing. With no queue attached, or a borrowed attachment (which this
+// invocation must not close), there is nothing to hold back and it returns true.
+func CloseIfEmpty(inv *agent.Invocation) bool {
+	if inv == nil || isBorrowed(inv) {
+		return true
+	}
+	queue, ok := agent.GetStateValue[*Queue](
+		inv,
+		StateKeyQueuedUserMessages,
+	)
+	if !ok || queue == nil {
+		return true
+	}
+	return queue.CloseIfEmpty()
 }
 
 // Clear closes the queue (unless borrowed) and removes it from the invocation.
