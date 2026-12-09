@@ -10,11 +10,11 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 
 ## ACP v1 能力对照
 
-下表以 [ACP v1 协议总览](https://agentclientprotocol.com/protocol/v1/overview) 为基准。`✓` 表示当前 `server/acp` 支持，`×` 表示不支持。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 `initialize` 中声明对应 capability。
+下表以 [ACP v1 协议总览](https://agentclientprotocol.com/protocol/v1/overview) 为基准。`✓` 表示当前 `server/acp` 支持，`×` 表示不支持，`规划中` 表示计划支持但尚未实现。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 `initialize` 中声明对应 capability。
 
 ### 核心方法
 
-| ACP v1 方法 | 支持 | 说明 |
+| ACP v1 方法 | 状态 | 说明 |
 | --- | :---: | --- |
 | `initialize` | ✓ | 协商 ACP v1 协议版本并交换能力。 |
 | `authenticate` | × | 不声明认证方法，调用返回 method not found。 |
@@ -23,16 +23,16 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 | `session/cancel` | ✓ | 取消当前会话的活动 prompt。 |
 | `session/close` | ✓ | 停止活动 prompt 并释放会话资源。 |
 | `session/load` | × | 不支持加载已有会话。 |
-| `session/list` | × | 不支持列出会话。 |
-| `session/delete` | × | 不支持删除会话。 |
-| `session/resume` | × | 不支持恢复会话。 |
+| `session/list` | 规划中 | 通过 Runner Session 服务列出会话。 |
+| `session/delete` | 规划中 | 删除持久化会话并关闭活跃会话资源。 |
+| `session/resume` | 规划中 | 在不重放历史的情况下重新附着已有会话。 |
 | `logout` | × | 不支持登出。 |
 | `session/set_mode` | × | 不支持切换会话模式。 |
 | `session/set_config_option` | × | 不支持设置会话配置项。 |
 
 ### 客户端回调
 
-| ACP v1 方法 | 支持 | 说明 |
+| ACP v1 方法 | 状态 | 说明 |
 | --- | :---: | --- |
 | `session/request_permission` | ✓ | 在 ACP 客户端文件写入前请求权限。 |
 | `fs/read_text_file` | ✓ | 可选；需启用 `WithClientFileReadEnabled` 且客户端声明读取能力。 |
@@ -47,13 +47,13 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 
 ### Prompt 内容与会话更新
 
-| ACP v1 能力 | 支持 | 说明 |
+| ACP v1 能力 | 状态 | 说明 |
 | --- | :---: | --- |
 | 文本 prompt | ✓ | 基础文本内容块。 |
 | resource link prompt | ✓ | 将 resource link 转换为 Runner 消息内容。 |
-| image prompt | × | 不接收 image 内容块。 |
-| audio prompt | × | 不接收 audio 内容块。 |
-| embedded resource prompt | × | 不接收 embedded resource 内容块。 |
+| image prompt | 规划中 | 转换 image 内容块并验证模型 provider 兼容性。 |
+| audio prompt | 规划中 | 转换 audio 内容块并验证模型 provider 兼容性。 |
+| embedded resource prompt | 规划中 | 转换 embedded text 和二进制 resource 内容块。 |
 | 附加目录 | × | 会话只使用 `session/new` 提供的 `cwd`。 |
 | `session/update` 通知 | ✓ | 发送 assistant 文本、thought、tool call 和 tool call update。 |
 | agent message chunks | ✓ | 流式发送 assistant 文本。 |
@@ -69,7 +69,7 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 
 ### MCP Transport
 
-| ACP v1 MCP transport | 支持 | 说明 |
+| ACP v1 MCP transport | 状态 | 说明 |
 | --- | :---: | --- |
 | stdio | ✓ | 在 `session/new` 中支持会话级 stdio MCP server。 |
 | HTTP | ✓ | 在 `session/new` 中支持会话级 Streamable HTTP MCP server。 |
