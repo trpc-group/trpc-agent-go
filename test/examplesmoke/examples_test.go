@@ -144,7 +144,7 @@ var scenarios = []scenario{
 	{"knowledge_chroma", "deps", []string{"knowledge/vectorstores/chroma"}, true, true, knowledgeChroma},
 	{"knowledge_pgvector", "deps", []string{"knowledge/sources/file-source"}, true, true, knowledgePGVector},
 	{"knowledge_elasticsearch", "deps", []string{"knowledge/vectorstores/elasticsearch"}, true, true, knowledgeElasticsearch},
-	{"knowledge_clickhouse", "deps", []string{"knowledge/vectorstores/clickhouse"}, true, true, knowledgeClickHouse},
+	{"knowledge_clickhouse", "deps", []string{"knowledge/vectorstores/clickhouse"}, false, true, knowledgeClickHouse},
 
 	// Protocol / server gap-fill scenarios.
 	{"openai_server_roundtrip", "protocol", []string{"openaiserver"}, true, false, openaiServerRoundtrip},
