@@ -41,6 +41,17 @@ const (
 	mcpHelperBlockEnv  = "ACP_TEST_MCP_BLOCK_FILE"
 )
 
+type applicationHTTPReqHandler struct{}
+
+func (applicationHTTPReqHandler) Handle(
+	ctx context.Context,
+	client *http.Client,
+	request *http.Request,
+) (*http.Response, error) {
+	request.Header.Set("X-Application-Handler", "applied")
+	return client.Do(request.WithContext(ctx))
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv(mcpHelperEnv) == "1" {
 		runMCPTestServer()
@@ -261,6 +272,17 @@ func TestMCPMultipleServersUsePrefixedIsolatedTools(t *testing.T) {
 }
 
 func TestMCPHTTPToolsAndHeaders(t *testing.T) {
+	originalFactory := mcp.NewHTTPReqHandler
+	t.Cleanup(func() {
+		mcp.NewHTTPReqHandler = originalFactory
+	})
+	mcp.NewHTTPReqHandler = func(
+		string,
+		...mcp.HTTPReqHandlerOption,
+	) mcp.HTTPReqHandler {
+		return applicationHTTPReqHandler{}
+	}
+
 	const (
 		authorization = "Bearer acp-http-secret"
 		apiKey        = "acp-http-api-key"
@@ -286,6 +308,7 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 		features := request.Header.Values("X-Feature")
 		if request.Header.Get("Authorization") != authorization ||
 			request.Header.Get("X-API-Key") != apiKey ||
+			request.Header.Get("X-Application-Handler") != "applied" ||
 			len(features) != 2 ||
 			features[0] != featureFirst ||
 			features[1] != featureSecond {
