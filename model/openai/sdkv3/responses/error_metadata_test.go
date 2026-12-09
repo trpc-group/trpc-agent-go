@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,45 @@ import (
 )
 
 const pendingFunctionCallEvents = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_pending","status":"in_progress","call_id":"call_pending","name":"lookup","arguments":""}}`
+
+func TestUntypedStreamErrorEnvelope(t *testing.T) {
+	const (
+		preview   = `{"type":"response.output_text.delta","delta":"partial"}`
+		extension = `{"type":"response.vendor.notice","error":{"message":"vendor notice"}}`
+		completed = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"finished"}]}]}}`
+	)
+	noType := model.ResponseError{Message: "openai/responses: stream event has no type", Type: model.ErrorTypeAPIError}
+	for _, tc := range []struct {
+		name  string
+		frame string
+		want  model.ResponseError
+	}{
+		{"structured error", `{"error":{"message":"input unavailable","type":"invalid_request_error","code":"invalid_input","param":"input","detail":"not projected"}}`,
+			model.ResponseError{Message: "input unavailable", Type: "invalid_request_error", Code: strPtr("invalid_input"), Param: strPtr("input")}},
+		{"code without a message", `{"error":{"code":"upstream_error","param":null}}`,
+			model.ResponseError{Message: "responses stream did not complete", Type: model.ErrorTypeAPIError, Code: strPtr("upstream_error")}},
+		{"message only", `{"error":{"message":"upstream unavailable"}}`, model.ResponseError{Message: "upstream unavailable", Type: model.ErrorTypeAPIError}},
+		{"error type only", `{"error":{"type":"upstream_error"}}`, model.ResponseError{Message: "responses stream did not complete", Type: "upstream_error"}},
+		{"null error", `{"error":null}`, noType},
+		{"non-object error", `{"error":"plain diagnostic"}`, noType},
+		{"unrecognized error fields", `{"error":{"detail":"not projected"}}`, noType},
+		{"invalid type is not omitted", `{"type":null,"error":{"message":"not an untyped envelope"}}`, noType},
+		{"oversized envelope", `{"error":{"message":"` + strings.Repeat("x", 16<<10) + `"}}`, noType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectStream(t, extension, preview, pendingFunctionCallEvents, tc.frame, completed)
+			require.Len(t, got, 2, "only the preview and the terminal error may be emitted")
+			require.True(t, got[0].IsPartial)
+			require.Equal(t, "partial", got[0].Choices[0].Delta.Content)
+			require.Equal(t, tc.want, *requireTerminalError(t, got))
+		})
+	}
+	t.Run("non-JSON data remains a decoding error", func(t *testing.T) {
+		got := collectStream(t, "unavailable", completed)
+		require.Len(t, got, 1)
+		require.Contains(t, requireTerminalError(t, got).Message, "decode stream event")
+	})
+}
 
 func TestStreamErrorEventPreservesCodeAndParam(t *testing.T) {
 	for _, tc := range []struct {

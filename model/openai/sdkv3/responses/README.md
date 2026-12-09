@@ -882,6 +882,12 @@ and the
 Terminal API failures preserve the reported error code and, for stream error
 events, the parameter name in `Response.Error.Code` and `Response.Error.Param`.
 Missing values remain nil; an error without a message uses a fallback message.
+If a compatible endpoint sends a top-level `{"error":{...}}` data frame
+without an event `type`, the adapter also recognizes the provider message,
+code, and error type. At least one must be present. This compatibility path
+only considers frames of up to 16 KiB and exposes those fields plus the
+optional parameter. Larger or unrecognized untyped frames remain protocol
+errors; they are never treated as successful completions.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.

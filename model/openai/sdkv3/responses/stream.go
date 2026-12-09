@@ -85,7 +85,7 @@ func (m *Model) handleStreaming(
 			return
 		}
 		if event.Type == "" {
-			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
+			emit(untypedStreamError(data))
 			return
 		}
 		terminal, keepGoing := handleStreamEvent(m.name, acc, &event, emit)
@@ -101,6 +101,31 @@ func (m *Model) handleStreaming(
 		return
 	}
 	emit(apiErrorResponse(errors.New("openai/responses: stream ended before a terminal response event")))
+}
+
+// Only the compatibility path re-decodes an untyped frame. Bound both that
+// work and the amount of provider text exposed in the terminal error.
+func untypedStreamError(data []byte) *model.Response {
+	const maxEnvelopeBytes = 16 << 10
+	var envelope struct {
+		Type  json.RawMessage `json:"type"`
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
+		} `json:"error"`
+	}
+	if len(data) > maxEnvelopeBytes || json.Unmarshal(data, &envelope) != nil || envelope.Type != nil ||
+		(envelope.Error.Message == "" && envelope.Error.Type == "" && envelope.Error.Code == "") {
+		return apiErrorResponse(errors.New("openai/responses: stream event has no type"))
+	}
+	detail := envelope.Error
+	result := streamErrorResponse(detail.Message, detail.Code, detail.Param)
+	if detail.Type != "" {
+		result.Error.Type = detail.Type
+	}
+	return result
 }
 
 var errNilStreamBody = errors.New("openai/responses: empty stream body")
@@ -221,17 +246,20 @@ func handleTerminalStreamEvent(
 		if event.Response.Status != "" {
 			return true, emit(responseStatusError(&event.Response))
 		}
-		message := event.Message
-		if message == "" {
-			message = "responses stream did not complete"
-		}
-		result := apiErrorResponse(errors.New(message))
-		result.Error.Code = strPtr(event.Code)
-		result.Error.Param = strPtr(event.Param)
-		return true, emit(result)
+		return true, emit(streamErrorResponse(event.Message, event.Code, event.Param))
 	default:
 		return false, true
 	}
+}
+
+func streamErrorResponse(message, code, param string) *model.Response {
+	if message == "" {
+		message = "responses stream did not complete"
+	}
+	result := apiErrorResponse(errors.New(message))
+	result.Error.Code = strPtr(code)
+	result.Error.Param = strPtr(param)
+	return result
 }
 
 // completedStreamItems validates the terminal snapshot and selects replayable
