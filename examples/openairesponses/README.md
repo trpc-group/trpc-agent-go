@@ -154,6 +154,12 @@ JSON text. Replace the local lookup with your application's image-ID resolver
 or authenticated download as needed; pass raw bytes rather than encoding them
 again. For an existing image URL or data URL, use `Message.AddImageURL` instead.
 
+To bound the number of screenshots in a long tool loop, pass `-keep-images 2`.
+The model sees only the newest two image parts from `read_image`; an older
+image becomes a text placeholder in the same tool result. The default (a
+negative value) keeps all images, and zero replaces all matching images.
+This changes the outgoing request, not the session or the user's own images.
+
 The [tool image documentation](../../model/openai/sdkv3/responses/README.md#images-returned-by-local-tools)
 describes ordering, text compatibility, and history behavior.
 
