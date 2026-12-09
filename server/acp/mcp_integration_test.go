@@ -264,6 +264,8 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 	const (
 		authorization = "Bearer acp-http-secret"
 		apiKey        = "acp-http-api-key"
+		featureFirst  = "first-feature"
+		featureSecond = "second-feature"
 	)
 	mcpServer := mcp.NewServer(
 		"acp-http-test",
@@ -281,8 +283,12 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 	)
 	mcpHandler := mcpServer.HTTPHandler()
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		features := request.Header.Values("X-Feature")
 		if request.Header.Get("Authorization") != authorization ||
-			request.Header.Get("X-API-Key") != apiKey {
+			request.Header.Get("X-API-Key") != apiKey ||
+			len(features) != 2 ||
+			features[0] != featureFirst ||
+			features[1] != featureSecond {
 			http.Error(w, "missing MCP credentials", http.StatusUnauthorized)
 			return
 		}
@@ -309,6 +315,8 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 					Headers: []acpsdk.HttpHeader{
 						{Name: "Authorization", Value: authorization},
 						{Name: "X-API-Key", Value: apiKey},
+						{Name: "X-Feature", Value: featureFirst},
+						{Name: "X-Feature", Value: featureSecond},
 					},
 				},
 			}},

@@ -336,7 +336,6 @@ func (c mcpServerConfig) connectionConfig() toolmcp.ConnectionConfig {
 		return toolmcp.ConnectionConfig{
 			Transport: "streamable",
 			ServerURL: strings.TrimSpace(c.http.Url),
-			Headers:   mcpHeaders(c.http.Headers),
 			// Initialization and listing are bounded by initCtx; tool calls are
 			// governed by the prompt context, with this value as a safety net.
 			Timeout: maxMCPTransportTimeout,
@@ -354,11 +353,19 @@ func (c mcpServerConfig) connectionConfig() toolmcp.ConnectionConfig {
 
 func (c mcpServerConfig) toolSetOptions() []toolmcp.ToolSetOption {
 	options := []toolmcp.ToolSetOption{toolmcp.WithName(c.name)}
-	if c.http != nil && len(c.http.Headers) > 0 {
-		options = append(options, toolmcp.WithMCPOptions(
-			tmcp.WithHTTPReqHandler(sameOriginHTTPReqHandler{}),
-		))
+	if c.http == nil {
+		return options
 	}
+	mcpOptions := []tmcp.ClientOption{
+		tmcp.WithClientGetSSEEnabled(false),
+	}
+	if headers := mcpHeaders(c.http.Headers); len(headers) > 0 {
+		mcpOptions = append(mcpOptions,
+			tmcp.WithHTTPHeaders(headers),
+			tmcp.WithHTTPReqHandler(sameOriginHTTPReqHandler{}),
+		)
+	}
+	options = append(options, toolmcp.WithMCPOptions(mcpOptions...))
 	return options
 }
 
@@ -422,13 +429,13 @@ func mcpEnv(env []acpsdk.EnvVariable) map[string]string {
 	return result
 }
 
-func mcpHeaders(headers []acpsdk.HttpHeader) map[string]string {
+func mcpHeaders(headers []acpsdk.HttpHeader) http.Header {
 	if len(headers) == 0 {
 		return nil
 	}
-	result := make(map[string]string, len(headers))
+	result := make(http.Header, len(headers))
 	for _, header := range headers {
-		result[strings.TrimSpace(header.Name)] = header.Value
+		result.Add(strings.TrimSpace(header.Name), header.Value)
 	}
 	return result
 }

@@ -89,10 +89,9 @@ func TestValidateMCPServer(t *testing.T) {
 	connectionConfig := httpConfig.connectionConfig()
 	assert.Equal(t, "streamable", connectionConfig.Transport)
 	assert.Equal(t, "https://example.com/mcp", connectionConfig.ServerURL)
-	assert.Equal(t, map[string]string{
-		"Authorization": "Bearer secret",
-		"X-API-Key":     "key",
-	}, connectionConfig.Headers)
+	assert.Nil(t, connectionConfig.Headers)
+	assert.Equal(t, []string{"Bearer secret"}, mcpHeaders(httpConfig.http.Headers).Values("Authorization"))
+	assert.Equal(t, []string{"key"}, mcpHeaders(httpConfig.http.Headers).Values("X-API-Key"))
 
 	tests := []struct {
 		name           string
@@ -232,13 +231,15 @@ func TestValidateMCPServer(t *testing.T) {
 
 func TestMCPHeaders(t *testing.T) {
 	assert.Nil(t, mcpHeaders(nil))
-	assert.Equal(t, map[string]string{
-		"Authorization": "Bearer secret",
-		"X-API-Key":     "key",
-	}, mcpHeaders([]acpsdk.HttpHeader{
+	headers := mcpHeaders([]acpsdk.HttpHeader{
 		{Name: "Authorization", Value: "Bearer secret"},
 		{Name: " X-API-Key ", Value: "key"},
-	}))
+		{Name: "X-Feature", Value: "first"},
+		{Name: "x-feature", Value: "second"},
+	})
+	assert.Equal(t, []string{"Bearer secret"}, headers.Values("Authorization"))
+	assert.Equal(t, []string{"key"}, headers.Values("X-API-Key"))
+	assert.Equal(t, []string{"first", "second"}, headers.Values("X-Feature"))
 }
 
 func TestSameOriginHTTPReqHandler(t *testing.T) {
