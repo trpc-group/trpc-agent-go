@@ -10,7 +10,11 @@
 package acp
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -235,6 +239,113 @@ func TestMCPHeaders(t *testing.T) {
 		{Name: "Authorization", Value: "Bearer secret"},
 		{Name: " X-API-Key ", Value: "key"},
 	}))
+}
+
+func TestSameOriginHTTPReqHandler(t *testing.T) {
+	crossOriginHits := 0
+	crossOriginServer := httptest.NewServer(http.HandlerFunc(
+		func(response http.ResponseWriter, _ *http.Request) {
+			crossOriginHits++
+			response.WriteHeader(http.StatusNoContent)
+		},
+	))
+	defer crossOriginServer.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(
+		func(response http.ResponseWriter, request *http.Request) {
+			switch request.URL.Path {
+			case "/same-origin":
+				http.Redirect(response, request, "/final", http.StatusTemporaryRedirect)
+			case "/cross-origin":
+				http.Redirect(
+					response,
+					request,
+					crossOriginServer.URL+"/final",
+					http.StatusTemporaryRedirect,
+				)
+			default:
+				response.WriteHeader(http.StatusNoContent)
+			}
+		},
+	))
+	defer server.Close()
+
+	handler := sameOriginHTTPReqHandler{}
+	client := &http.Client{}
+	send := func(path string) error {
+		request, err := http.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			server.URL+path,
+			nil,
+		)
+		require.NoError(t, err)
+		response, err := handler.Handle(context.Background(), client, request)
+		if response != nil {
+			require.NoError(t, response.Body.Close())
+		}
+		return err
+	}
+
+	require.NoError(t, send("/direct"))
+	require.NoError(t, send("/same-origin"))
+	require.ErrorIs(t, send("/cross-origin"), errMCPCrossOriginRedirect)
+	assert.Zero(t, crossOriginHits)
+}
+
+func TestSameHTTPOrigin(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  string
+		second string
+		want   bool
+	}{
+		{
+			name:   "same origin",
+			first:  "https://example.com/mcp",
+			second: "https://example.com/redirected",
+			want:   true,
+		},
+		{
+			name:   "default HTTPS port",
+			first:  "https://example.com/mcp",
+			second: "https://example.com:443/redirected",
+			want:   true,
+		},
+		{
+			name:   "host case",
+			first:  "https://EXAMPLE.com/mcp",
+			second: "https://example.COM/redirected",
+			want:   true,
+		},
+		{
+			name:   "different host",
+			first:  "https://example.com/mcp",
+			second: "https://api.example.com/redirected",
+			want:   false,
+		},
+		{
+			name:   "different scheme",
+			first:  "http://example.com/mcp",
+			second: "https://example.com/redirected",
+			want:   false,
+		},
+		{
+			name:   "different port",
+			first:  "https://example.com/mcp",
+			second: "https://example.com:8443/redirected",
+			want:   false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			first, err := url.Parse(test.first)
+			require.NoError(t, err)
+			second, err := url.Parse(test.second)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, sameHTTPOrigin(first, second))
+		})
+	}
 }
 
 func TestMCPEnv(t *testing.T) {

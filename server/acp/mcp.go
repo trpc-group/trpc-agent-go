@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	toolmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
+	tmcp "trpc.group/trpc-go/trpc-mcp-go"
 )
 
 const (
@@ -34,6 +36,37 @@ type mcpServerConfig struct {
 	stdio *acpsdk.McpServerStdio
 	http  *acpsdk.McpServerHttpInline
 	name  string
+}
+
+var errMCPCrossOriginRedirect = errors.New(
+	"cross-origin MCP HTTP redirect is not allowed",
+)
+
+type sameOriginHTTPReqHandler struct{}
+
+func (sameOriginHTTPReqHandler) Handle(
+	ctx context.Context,
+	client *http.Client,
+	request *http.Request,
+) (*http.Response, error) {
+	clientCopy := *client
+	configuredCheckRedirect := client.CheckRedirect
+	clientCopy.CheckRedirect = func(
+		redirect *http.Request,
+		via []*http.Request,
+	) error {
+		if !sameHTTPOrigin(request.URL, redirect.URL) {
+			return errMCPCrossOriginRedirect
+		}
+		if configuredCheckRedirect != nil {
+			return configuredCheckRedirect(redirect, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return tmcp.NewDefaultHTTPReqHandler().Handle(ctx, &clientCopy, request)
 }
 
 func initializeMCPServers(
@@ -73,7 +106,7 @@ func initializeMCPServersWithTimeout(
 		)
 		toolSet := toolmcp.NewMCPToolSet(
 			config.connectionConfig(),
-			toolmcp.WithName(config.name),
+			config.toolSetOptions()...,
 		)
 		toolSets = append(toolSets, toolSet)
 		initCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -316,6 +349,39 @@ func (c mcpServerConfig) connectionConfig() toolmcp.ConnectionConfig {
 		Env:       mcpEnv(c.stdio.Env),
 		// trpc-mcp-go requires a positive stdio timeout.
 		Timeout: maxMCPTransportTimeout,
+	}
+}
+
+func (c mcpServerConfig) toolSetOptions() []toolmcp.ToolSetOption {
+	options := []toolmcp.ToolSetOption{toolmcp.WithName(c.name)}
+	if c.http != nil && len(c.http.Headers) > 0 {
+		options = append(options, toolmcp.WithMCPOptions(
+			tmcp.WithHTTPReqHandler(sameOriginHTTPReqHandler{}),
+		))
+	}
+	return options
+}
+
+func sameHTTPOrigin(first, second *url.URL) bool {
+	if first == nil || second == nil {
+		return false
+	}
+	return strings.EqualFold(first.Scheme, second.Scheme) &&
+		strings.EqualFold(first.Hostname(), second.Hostname()) &&
+		httpURLPort(first) == httpURLPort(second)
+}
+
+func httpURLPort(serverURL *url.URL) string {
+	if port := serverURL.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(serverURL.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
 	}
 }
 
