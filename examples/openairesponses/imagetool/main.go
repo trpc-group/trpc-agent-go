@@ -50,7 +50,7 @@ func main() {
 	modelName := flag.String("model", "gpt-5", "Responses model that supports images in tool outputs")
 	filename := flag.String("image", "", "PNG, JPEG, static GIF, or WebP file to expose as image ID sample")
 	prompt := flag.String("prompt", "Read the visible text and describe the image.", "Question to answer using the image")
-	keepImages := flag.Int("keep-images", -1, "Keep the latest N read_image images in each model request (default: all; 0: text only)")
+	keepImages := flag.Int("keep-images", -1, "Number of latest read_image images to send (negative: all; 0: none, including the latest)")
 	flag.Parse()
 	if err := run(context.Background(), *modelName, *filename, *prompt, *keepImages); err != nil {
 		log.Fatal(err)
@@ -60,6 +60,13 @@ func main() {
 func run(ctx context.Context, modelName, filename, prompt string, keepImages int) error {
 	if filename == "" {
 		return fmt.Errorf("-image is required")
+	}
+	instruction := "Call read_image with image_id sample before answering. Answer using the returned image."
+	toolDescription := "Read image sample so you can inspect it directly."
+	if keepImages == 0 {
+		instruction = "Call read_image once with image_id sample. Only the tool's text will be visible. " +
+			"If it does not answer the question, say so without guessing or calling the tool again."
+		toolDescription = "Read image sample. Its image is replaced by a text placeholder in this mode."
 	}
 	readImage := function.NewFunctionTool(
 		func(ctx context.Context, args readImageArgs) (*readImageResult, error) {
@@ -74,7 +81,7 @@ func run(ctx context.Context, modelName, filename, prompt string, keepImages int
 			return loadImage(filename)
 		},
 		function.WithName(readImageName),
-		function.WithDescription("Read image sample so you can inspect it directly."),
+		function.WithDescription(toolDescription),
 	)
 	callbacks := tool.NewCallbacks().RegisterToolResultMessages(imageResultMessages)
 	var modelCallbacks *model.Callbacks
@@ -89,7 +96,7 @@ func run(ctx context.Context, modelName, filename, prompt string, keepImages int
 	imageAgent := llmagent.New(
 		"responses-image-agent",
 		llmagent.WithModel(responses.New(modelName)),
-		llmagent.WithInstruction("Call read_image with image_id sample before answering. Answer using the returned image."),
+		llmagent.WithInstruction(instruction),
 		llmagent.WithTools([]tool.Tool{readImage}),
 		llmagent.WithToolCallbacks(callbacks),
 		llmagent.WithModelCallbacks(modelCallbacks),

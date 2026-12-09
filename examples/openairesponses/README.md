@@ -155,10 +155,12 @@ or authenticated download as needed; pass raw bytes rather than encoding them
 again. For an existing image URL or data URL, use `Message.AddImageURL` instead.
 
 To bound the number of screenshots in a long tool loop, pass `-keep-images 2`.
-The model sees only the newest two image parts from `read_image`; an older
-image becomes a text placeholder in the same tool result. The default (a
-negative value) keeps all images, and zero replaces all matching images.
-This changes the outgoing request, not the session or the user's own images.
+The limit counts individual images, not calls, and includes the latest tool
+result. An older image is replaced by a text placeholder under the same call
+ID. The default (a negative value) keeps all images. With `-keep-images 0`
+the model gets even the latest `read_image` result as text only, so it cannot
+answer a visual question from that result. The window changes outbound
+requests, not the session, user images, or other tools' outputs.
 
 The [tool image documentation](../../model/openai/sdkv3/responses/README.md#images-returned-by-local-tools)
 describes ordering, text compatibility, and history behavior.

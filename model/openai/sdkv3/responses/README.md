@@ -533,11 +533,12 @@ from the first replaced image onward; earlier unchanged input can still be
 eligible for prompt caching.
 
 Standalone [session summaries](../../../../docs/mkdocs/en/session/summary.md)
-use a text prompt, so put a short description in the tool result's `Content`
-if it should survive summarization. With `summary.WithCacheSafeForking(true)`,
-a summary can instead reuse a parent request containing images. Use a separate
-`summary.WithModelCallbacks` policy for that request or use standalone
-summaries when images must not be sent. Do not rewrite opaque `ProviderData`
+use a text prompt. The default tool-result formatter reads `Message.Content`,
+not image parts. Put any description the summarizer needs in that field.
+With `summary.WithCacheSafeForking(true)`, a summary can instead reuse a
+parent request containing images. Set `summary.WithModelCallbacks` on the
+summarizer for a separate image policy, or use standalone summaries when
+images must not be sent. Do not rewrite opaque `ProviderData`
 to enforce an image window for ordinary local tool results.
 
 ## Unknown field, event, and item compatibility
@@ -943,17 +944,32 @@ events, err := r.Run(ctx, userID, sessionID, message,
     agent.WithModelRequestHeaders(map[string]string{"X-Request-ID": requestID}))
 ```
 
-Here `agent` is the root module's `agent` package. To compute a header for
-each model step instead, set `args.Request.Headers` in a structured
-`BeforeModel` callback registered with `llmagent.WithModelCallbacks`. Both
-approaches leave the configured model and its optional capabilities intact.
+Here `agent` is the root module's `agent` package. For a header that changes
+with each model call, pass a callback to `llmagent.WithModelCallbacks` when
+constructing the agent. Set just the key you own to preserve run-level
+headers such as `X-Request-ID`:
+
+```go
+callbacks := model.NewCallbacks().RegisterBeforeModel(
+    func(ctx context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+        if args.Request.Headers == nil {
+            args.Request.Headers = make(map[string]string)
+        }
+        args.Request.Headers["X-Step-ID"] = newStepID(ctx) // supplied by the application
+        return nil, nil
+    },
+)
+```
+
+Neither approach wraps the model or changes its optional capabilities.
 
 If a wrapper is needed, embedding `model.Model` exposes only
 `GenerateContent` and `Info`. Forward capabilities deliberately:
 
 | Capability not forwarded | Observable effect |
 | --- | --- |
-| `ProviderDataProjector` / `ProviderDataRequestProjector` | Editing native output in `AfterModel` requires projection. Without a projector, the edit fails. Missing function results after an interruption do not get request-only placeholders. Namespaced calls need the request-aware projector. |
+| `ProviderDataProjector` | An `AfterModel` edit to the native payload fails because its display fields cannot be rebuilt. Missing native function results after an interruption also lose their request-only placeholders. |
+| `ProviderDataRequestProjector` (basic projector still present) | Ordinary function calls can still be projected. The Responses adapter needs the original request's tool bindings to project namespaced calls. |
 | `ProviderHistoryConsumer` | Completed native history must match the current protocol **and** producer model name; same-protocol history from a different model no longer suffices. |
 | `ProviderActionCompleter` | A model response requesting client tool search ends the invocation with an error; ordinary responses do not require this capability. |
 
