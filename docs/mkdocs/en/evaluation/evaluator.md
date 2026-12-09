@@ -414,6 +414,62 @@ Example metric configuration using `judgeModel`:
 
 If you inject a judge runner with `evaluation.WithJudgeRunner(...)`, you can keep `llmJudge` as an empty object in the metric file, as shown in the full example. See [examples/evaluation/llm/hallucination](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/evaluation/llm/hallucination) for a complete runnable example. That example includes both a normal passing path and a `-force-hallucination` failing path for local validation.
 
+### Decision-backed Hallucination Evaluator
+
+`decisionhallucination.New` creates an opt-in hallucination evaluator backed by a `decision.Decider`. It uses the configured LLM judge to split the final answer into claims, then sends the claims to the decider in one batch per invocation. Supported and non-factual claims score 1. Unsupported, contradictory, and disputed claims score 0. The invocation score is the average over the claims that were judged.
+
+Register the evaluator and supply an LLM judge Runner:
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation"
+    decisionhallucination "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
+    "trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+func newDecisionEvaluation(appName string, agentRunner, judgeRunner runner.Runner,
+    decider decision.Decider) (evaluation.AgentEvaluator, error) {
+    e, err := decisionhallucination.New(decider)
+    if err != nil {
+        return nil, err
+    }
+    reg := registry.New()
+    if err := reg.Register(e.Name(), e); err != nil {
+        return nil, err
+    }
+    return evaluation.New(appName, agentRunner,
+        evaluation.WithRegistry(reg),
+        evaluation.WithJudgeRunner(judgeRunner),
+    )
+}
+```
+
+For a supplied judge Runner, a metric configuration can use an empty `llmJudge` object:
+
+```json
+[
+  {
+    "metricName": "decision_hallucinations",
+    "threshold": 0.8,
+    "criterion": {"llmJudge": {}}
+  }
+]
+```
+
+Before calling the decider, the evaluator checks that the segmented claims reproduce the entire final answer in order. It ignores whitespace at sentence boundaries and at the start and end of the answer. If the judge changes punctuation, drops a character, or reorders sentences, the evaluator skips the decider call, marks the invocation as `NotEvaluated`, and excludes it from the metric average.
+
+The judge must use one sample. Refused or unavailable claims are excluded from the invocation score. Result details record the number of judged claims and the total number, identify refused or unavailable claims, and include the original claim text and labels without model-generated explanations. If every claim is refused or unavailable, the invocation is `NotEvaluated`. Known truncation and unsupported content parts also mark the invocation as `NotEvaluated`.
+
+For example, if two of three claims receive scores of 1 and 0 and the third is refused, the invocation score is (1 + 0) / 2 = 0.5. The details show that 2 of 3 claims were judged and identify the refused claim and its original text.
+
+For text-only input, if the final answer is missing, empty, or contains only whitespace, the evaluator assigns the invocation a score of 0 without calling the decider. This 0 counts toward the metric average and fails any threshold greater than 0.
+
+The metric score is the equally weighted average of invocations with scores, including invocations that scored 0, and is compared with the threshold. If no invocation has a score, the metric is `NotEvaluated`.
+
+The local evaluation service passes only turns that select the metric to the evaluator. Evidence from an unselected earlier turn can therefore be missing. For cross-turn evaluation, ensure the relevant evidence is present in the selected turns or their context messages.
+
 ### LLM Pairwise Comparison Evaluator
 
 The LLM pairwise comparison evaluator uses the evaluator name `llm_verifier_pairwise` and belongs to the LLM Judge evaluator family. It compares the quality of two final responses on the actual side and expected side, and is suitable for use with `bestofn.SelectionModePairwise` in online Best-of-N candidate selection.
