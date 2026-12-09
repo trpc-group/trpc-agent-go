@@ -1518,7 +1518,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	var events []event.Event
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
-	rounds := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
+	rounds := p.bindSupersededToolRounds(inv, filter, sessionEvents, projector)
 	eventCutoff := newEventHistoryCutoff(sessionEvents, cutoff)
 	toolCallIDsToRestoreByEvent := p.toolCallIDsToRestoreByEvent(
 		sessionEvents,
@@ -1590,7 +1590,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
 	resultEvents := p.applyToolTranscriptMode(events, inv)
 	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	resultEvents = p.rearrangeAsyncFuncRespHistWithInterrupted(resultEvents, rounds)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
@@ -1641,7 +1641,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	history = history.withInterruptedToolResults(rounds)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {
-		if _, ok := rounds[history.items[i].EffectiveEvent.ID]; ok {
+		if rounds.isNativeRound(history.items[i].EffectiveEvent.ID) {
 			history.messages[i].ToolCalls = history.items[i].Message.ToolCalls
 		}
 		history.items[i].Message = annotateUserMessageWithAttachedFiles(
@@ -4051,6 +4051,13 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 	events []event.Event,
 ) []event.Event {
+	return p.rearrangeAsyncFuncRespHistWithInterrupted(events, nil)
+}
+
+func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithInterrupted(
+	events []event.Event,
+	rounds supersededToolRounds,
+) []event.Event {
 	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
 	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent)
 
@@ -4082,7 +4089,8 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 				responseMatches,
 			)
 			if !allToolCallIDsMatched(callIDs, events, responseMatches) &&
-				perToolCallResultRound {
+				perToolCallResultRound &&
+				!rounds.isSupersededOrdinary(evt.ID) {
 				// Keep persisted events for audit, but do not project a
 				// provider-invalid partial tool round into a later model
 				// request. Preserve assistant payload unrelated to the calls.
