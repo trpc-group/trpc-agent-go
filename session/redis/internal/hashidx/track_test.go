@@ -441,3 +441,26 @@ func TestListTracksForSession_UnmarshalError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unmarshal session meta")
 }
+
+// Two clients can both start from an empty track index. Replaying the stale
+// snapshots sequentially exercises the same overwrite without timing races.
+func TestAppendTracksFromIndependentSessionSnapshots(t *testing.T) {
+	_, rdb := setupMiniredis(t)
+	c := NewClient(rdb, defaultConfig())
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "stale"}
+	_, err := c.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	for _, name := range []session.Track{"left", "right", "left"} {
+		raw, err := json.Marshal([]session.Track{name})
+		require.NoError(t, err)
+		require.NoError(t, c.AppendTrackEvent(ctx, key, &session.TrackEvent{Track: name, Timestamp: time.Now()}, raw))
+	}
+	sess, err := c.GetSession(ctx, key, 0, time.Time{})
+	require.NoError(t, err)
+	names, err := session.TracksFromState(sess.State)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []session.Track{"left", "right"}, names)
+	require.Len(t, sess.Tracks["left"].Events, 2)
+	require.Len(t, sess.Tracks["right"].Events, 1)
+}
