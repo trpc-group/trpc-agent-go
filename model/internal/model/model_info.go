@@ -549,6 +549,7 @@ var ModelContextWindows = map[string]int{
 	"moonshot-v1-128k-vision-preview": 131072,
 
 	// MiniMax — https://platform.minimax.io/docs/guides/text-generation
+	"minimax-m4":             1000000,
 	"minimax-m3.1-flash":     1000000,
 	"minimax-m3":             1000000,
 	"minimax-m2.7":           204800,
@@ -793,6 +794,7 @@ var ModelMaxOutputTokens = map[string]int{
 	"deepseek-v4-flash": 393216,
 
 	// MiniMax — https://platform.minimax.io/docs/api-reference/text-chat-openai
+	"minimax-m4":         262144,
 	"minimax-m3.1-flash": 524288,
 	"minimax-m3":         32768,
 }
