@@ -42,9 +42,11 @@ var errMCPCrossOriginRedirect = errors.New(
 	"cross-origin MCP HTTP redirect is not allowed",
 )
 
-type sameOriginHTTPReqHandler struct{}
+type sameOriginHTTPReqHandler struct {
+	next tmcp.HTTPReqHandler
+}
 
-func (sameOriginHTTPReqHandler) Handle(
+func (h sameOriginHTTPReqHandler) Handle(
 	ctx context.Context,
 	client *http.Client,
 	request *http.Request,
@@ -66,7 +68,11 @@ func (sameOriginHTTPReqHandler) Handle(
 		}
 		return nil
 	}
-	return tmcp.NewDefaultHTTPReqHandler().Handle(ctx, &clientCopy, request)
+	next := h.next
+	if next == nil {
+		next = tmcp.NewDefaultHTTPReqHandler()
+	}
+	return next.Handle(ctx, &clientCopy, request)
 }
 
 func initializeMCPServers(
@@ -362,11 +368,19 @@ func (c mcpServerConfig) toolSetOptions() []toolmcp.ToolSetOption {
 	if headers := mcpHeaders(c.http.Headers); len(headers) > 0 {
 		mcpOptions = append(mcpOptions,
 			tmcp.WithHTTPHeaders(headers),
-			tmcp.WithHTTPReqHandler(sameOriginHTTPReqHandler{}),
+			tmcp.WithHTTPReqHandler(newSameOriginHTTPReqHandler()),
 		)
 	}
 	options = append(options, toolmcp.WithMCPOptions(mcpOptions...))
 	return options
+}
+
+func newSameOriginHTTPReqHandler() sameOriginHTTPReqHandler {
+	// ACP does not customize the MCP service name or HTTP handler options, so
+	// these arguments match the transport's default factory invocation.
+	return sameOriginHTTPReqHandler{
+		next: tmcp.NewHTTPReqHandler(""),
+	}
 }
 
 func sameHTTPOrigin(first, second *url.URL) bool {
