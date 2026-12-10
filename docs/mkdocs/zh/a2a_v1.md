@@ -261,6 +261,16 @@ for event := range events {
 
 除非业务显式覆盖，否则 A2AAgent 会根据 Agent Card 自动选择流式或阻塞调用。它处理的是一次普通 Agent invocation；需要 Task 查询、取消或重新订阅时，应直接使用底层 `trpc-a2a-go/v2/client`。
 
+### 观察调用结果
+
+在 `a2aagent.New` 中传入 `a2aagent.WithCallCompletionCallback` 可以观察
+`SendMessage` 和 `SendStreamingMessage`。每次调用触发一次回调，提供操作名、
+耗时、完成时间、HTTP 响应码、最后观察到的 Task 状态及错误。通过 Task 状态区分
+已完成、等待输入和等待认证等结果。收到直接消息时 Task 状态为空；没有收到 HTTP
+响应或使用自定义 A2A HTTP 请求处理器时，响应码为 `0`。
+
+回调在调用协程内同步执行，需要快速返回并支持并发调用。传入的上下文可能已经取消。
+
 ### 运行普通 Agent 调用示例
 
 示例使用支持 session 的 LLMAgent，并配置了 `current_time` 工具。先设置模型配置：
@@ -402,6 +412,7 @@ A2AAgent 的常用配置如下：
 | `WithTransferStateKey` | 选择需要通过 Message metadata 传递的 invocation `RuntimeState` |
 | `WithA2AClientExtraOptions` | 向底层 A2A 客户端传递配置 |
 | `WithBuildMessageHook` | 在发送前改写 A2A Message |
+| `WithCallCompletionCallback` | 观察每次出站 A2A 消息调用的结果 |
 
 入站 Message metadata 属于调用方可控输入。服务端应通过 `WithProcessMessageHook` 安装自定义 processor，并在调用内置 processor 前过滤 metadata；客户端应将 `WithTransferStateKey` 限制为非安全敏感键。tenant、role、policy 等授权状态必须来自已认证或不可变的服务端上下文。
 

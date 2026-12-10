@@ -80,7 +80,8 @@ type A2AAgent struct {
 	userIDHeader        string                 // HTTP header name to send UserID to A2A server
 	enableStreaming     *bool                  // Explicitly set streaming mode; nil means use agent card capability
 
-	a2aClient *client.A2AClient
+	callCompletionCallback func(context.Context, CallCompletion)
+	a2aClient              *client.A2AClient
 }
 
 // New creates a new A2AAgent.
@@ -168,6 +169,10 @@ func New(opts ...Option) (*A2AAgent, error) {
 	}
 	if len(agent.agentCard.Signatures) == 0 {
 		agent.agentCard.URL = resolvedURL
+	}
+	if agent.callCompletionCallback != nil {
+		// Install the observing default before explicit HTTP handler options.
+		clientOptions = append([]client.Option{client.WithHTTPReqHandler(observingHTTPHandler{})}, clientOptions...)
 	}
 	a2aClient, err := client.NewA2AClient(resolvedURL, clientOptions...)
 	if err != nil {
@@ -523,6 +528,10 @@ func (r *A2AAgent) executeStreaming(ctx context.Context, invocation *agent.Invoc
 
 	requestOpts := r.buildRequestOptions(ctx, invocation)
 	streamCtx, cancelStream := context.WithCancel(ctx)
+	streamCtx, call := r.observeCall(streamCtx, protocol.MethodMessageStream)
+	if call != nil {
+		defer r.completeCall(ctx, call)
+	}
 	defer cancelStream()
 	streamChan, err := r.a2aClient.StreamMessage(
 		streamCtx,
@@ -530,16 +539,11 @@ func (r *A2AAgent) executeStreaming(ctx context.Context, invocation *agent.Invoc
 		requestOpts...,
 	)
 	if err != nil {
-		r.sendErrorEvent(
-			ctx,
-			eventChan,
-			invocation,
-			fmt.Errorf(
-				"A2A streaming request failed to %s: %w",
-				r.agentCard.URL,
-				err,
-			),
-		)
+		err = fmt.Errorf("A2A streaming request failed to %s: %w", r.agentCard.URL, err)
+		if call != nil {
+			call.finishRequestError(err)
+		}
+		r.sendErrorEvent(ctx, eventChan, invocation, err)
 		return
 	}
 
@@ -549,6 +553,10 @@ func (r *A2AAgent) executeStreaming(ctx context.Context, invocation *agent.Invoc
 		eventChan,
 		streamChan,
 	)
+	if call != nil {
+		call.TaskState = streamResult.taskState
+		call.finish(streamResult.completionError(streamCtx, call.body))
+	}
 	if streamResult.terminalError != nil || streamResult.aborted {
 		return
 	}
@@ -591,9 +599,12 @@ type streamingEventResult struct {
 	aggregatedContent      string
 	aggregatedContentParts []model.ContentPart
 	terminalError          *model.ResponseError
+	callErr                error
 	aborted                bool
 	sawTask                bool
 	sawTaskEnd             bool
+	sawMessage             bool
+	taskState              protocol.TaskState
 }
 
 // processStreamingEvents processes streaming events and aggregates content.
@@ -628,13 +639,12 @@ func (r *A2AAgent) processStreamingEvents(
 
 		events, err := r.eventConverter.ConvertStreamingToEvents(streamEvent, r.name, invocation)
 		if err != nil {
-			result.terminalError = r.sendErrorEvent(
-				ctx,
-				eventChan,
-				invocation,
-				fmt.Errorf("custom event converter failed: %w", err),
-			)
+			result.callErr = fmt.Errorf("custom event converter failed: %w", err)
+			result.terminalError = r.sendErrorEvent(ctx, eventChan, invocation, result.callErr)
 			return result
+		}
+		if r.callCompletionCallback != nil && result.callErr == nil {
+			result.callErr = callResponseError(streamEvent.Result, events)
 		}
 
 		for _, evt := range events {
@@ -852,27 +862,30 @@ func (r *A2AAgent) aggregateArtifactMessageContent(
 
 func (r *streamingEventResult) observeTaskLifecycle(streamEvent protocol.StreamEvent) {
 	switch value := streamEvent.(type) {
+	case *protocol.Message:
+		r.sawMessage = r.sawMessage || value != nil
 	case *protocol.Task:
-		if value == nil {
-			return
-		}
-		r.sawTask = true
-		if taskRoundEnded(value.Status.State) {
-			r.sawTaskEnd = true
+		if value != nil {
+			r.observeTaskState(value.Status.State)
 		}
 	case *protocol.TaskArtifactUpdateEvent:
 		if value != nil {
 			r.sawTask = true
 		}
 	case *protocol.TaskStatusUpdateEvent:
-		if value == nil {
-			return
-		}
-		r.sawTask = true
-		if taskRoundEnded(value.Status.State) {
-			r.sawTaskEnd = true
+		if value != nil {
+			r.observeTaskState(value.Status.State)
 		}
 	}
+}
+
+func (r *streamingEventResult) observeTaskState(state protocol.TaskState) {
+	r.sawTask = true
+	ended := taskRoundEnded(state)
+	if ended || !r.sawTaskEnd {
+		r.taskState = state
+	}
+	r.sawTaskEnd = r.sawTaskEnd || ended
 }
 
 func taskRoundEnded(state protocol.TaskState) bool {
@@ -1020,37 +1033,49 @@ func (r *A2AAgent) runNonStreaming(ctx context.Context, invocation *agent.Invoca
 			},
 		}
 		requestOpts := r.buildRequestOptions(ctx, invocation)
-		result, err := r.a2aClient.SendMessage(ctx, params, requestOpts...)
+		callCtx, call := r.observeCall(ctx, protocol.MethodMessageSend)
+		if call != nil {
+			defer r.completeCall(ctx, call)
+		}
+		result, err := r.a2aClient.SendMessage(callCtx, params, requestOpts...)
 		if err != nil {
-			r.sendErrorEvent(
-				ctx,
-				eventChan,
-				invocation,
-				fmt.Errorf(
-					"A2A request failed to %s: %w",
-					r.agentCard.URL,
-					err,
-				),
-			)
+			err = fmt.Errorf("A2A request failed to %s: %w", r.agentCard.URL, err)
+			if call != nil {
+				call.finishRequestError(err)
+			}
+			r.sendErrorEvent(ctx, eventChan, invocation, err)
 			return
 		}
 
 		// Convert A2A response to multiple events
 		var msgResult protocol.SendMessageResponse
+		var callErr error
 		if result != nil {
 			msgResult.Result = result.Result
 		}
+		if call != nil {
+			if task := msgResult.GetTask(); task != nil {
+				call.TaskState = task.Status.State
+			} else if msgResult.GetMessage() == nil {
+				callErr = errors.New("A2A response has no message or task")
+			}
+		}
 		events, err := r.eventConverter.ConvertToEvents(msgResult, r.name, invocation)
 		if err != nil {
-			r.sendErrorEvent(
-				ctx,
-				eventChan,
-				invocation,
-				fmt.Errorf("custom event converter failed: %w", err),
-			)
+			err = fmt.Errorf("custom event converter failed: %w", err)
+			if call != nil {
+				call.finish(err)
+			}
+			r.sendErrorEvent(ctx, eventChan, invocation, err)
 			return
 		}
 
+		if call != nil {
+			if callErr == nil {
+				callErr = callResponseError(msgResult.Result, events)
+			}
+			call.finish(callErr)
+		}
 		// Emit all events
 		for _, evt := range events {
 			agent.EmitEvent(ctx, invocation, eventChan, evt)

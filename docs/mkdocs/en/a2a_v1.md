@@ -261,6 +261,19 @@ The adapter maps:
 
 Unless explicitly overridden, A2AAgent selects streaming or blocking invocation from the Agent Card. It handles one normal Agent invocation; applications that need Task lookup, cancellation, or resubscription should use the underlying `trpc-a2a-go/v2/client` directly.
 
+### Observe completed calls
+
+Pass `a2aagent.WithCallCompletionCallback` to `a2aagent.New` to observe
+`SendMessage` and `SendStreamingMessage`. The callback runs once per call and
+receives the method, elapsed time, completion time, HTTP response status, last
+observed task state, and error. Inspect the task state separately to distinguish
+completed tasks from tasks waiting for input or authentication. A direct
+message has an empty task state. HTTP status is zero when no response arrived
+or a custom A2A HTTP request handler is in use.
+
+The callback runs synchronously on the invocation goroutine. Keep it fast and
+safe for concurrent calls. Its context may already be canceled.
+
 ### Run the normal Agent invocation example
 
 The example uses a session-aware LLMAgent with a `current_time` tool. Configure a model first:
@@ -436,6 +449,7 @@ Common A2AAgent options are:
 | `WithTransferStateKey` | Select invocation `RuntimeState` values to transfer in Message metadata |
 | `WithA2AClientExtraOptions` | Pass options to the underlying A2A client |
 | `WithBuildMessageHook` | Rewrite the outbound A2A Message before sending |
+| `WithCallCompletionCallback` | Observe the result of each outbound A2A message call |
 
 Inbound Message metadata is caller-controlled input. On the Server, use a custom processor installed with `WithProcessMessageHook` to filter it before calling the built-in processor; on the Client, limit `WithTransferStateKey` to non-security-sensitive keys. Tenant, role, policy, and other authorization state must come from authenticated or immutable server-side context.
 
