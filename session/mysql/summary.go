@@ -51,6 +51,18 @@ func (s *Service) CreateSessionSummary(
 	ctx, att := isummary.BeginAttempt(ctx, sess, filterKey)
 	defer att.Report()
 
+	var expectedGeneration []time.Time
+	var checkpoint *summaryCheckpointGuard
+	if summaryview.IsPreTailoring(ctx) {
+		expected, ok := isummary.PreTailoringExpectedSummary(ctx)
+		if !ok {
+			att.Persisted(isummary.PersistStale)
+			return nil
+		}
+		expectedGeneration = []time.Time{sess.CreatedAt}
+		checkpoint = &summaryCheckpointGuard{prior: expected}
+	}
+
 	updated, err := isummary.SummarizeSession(ctx, s.opts.summarizer, sess, filterKey, force)
 	att.Summarized(updated, err)
 	if err != nil || !updated {
@@ -69,16 +81,13 @@ func (s *Service) CreateSessionSummary(
 	if err != nil {
 		return att.RecordWrite(fmt.Errorf("marshal summary failed: %w", err))
 	}
-	var expectedGeneration []time.Time
-	if summaryview.IsPreTailoring(ctx) {
-		expectedGeneration = []time.Time{sess.CreatedAt}
-	}
-	result, err := s.upsertSessionSummary(
+	result, err := s.upsertSessionSummaryWithCheckpoint(
 		ctx,
 		key,
 		filterKey,
 		summaryBytes,
 		sum.UpdatedAt,
+		checkpoint,
 		expectedGeneration...,
 	)
 	if err != nil {
@@ -101,6 +110,23 @@ func (s *Service) upsertSessionSummary(
 	updatedAt time.Time,
 	expectedGeneration ...time.Time,
 ) (isummary.PersistResult, error) {
+	return s.upsertSessionSummaryWithCheckpoint(ctx, key, filterKey, summaryBytes, updatedAt, nil, expectedGeneration...)
+}
+
+// A non-nil guard whose prior is nil expects that no active summary exists.
+type summaryCheckpointGuard struct {
+	prior *session.Summary
+}
+
+func (s *Service) upsertSessionSummaryWithCheckpoint(
+	ctx context.Context,
+	key session.Key,
+	filterKey string,
+	summaryBytes []byte,
+	updatedAt time.Time,
+	checkpoint *summaryCheckpointGuard,
+	expectedGeneration ...time.Time,
+) (isummary.PersistResult, error) {
 	result := isummary.PersistStored
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
 		if err := s.lockActiveSessionForSummary(ctx, tx, key, expectedGeneration...); err != nil {
@@ -111,9 +137,19 @@ func (s *Service) upsertSessionSummary(
 			return err
 		}
 
-		persistedUpdatedAt, exists, err := s.latestActiveSummaryUpdatedAtForUpdate(
-			ctx, tx, key, filterKey,
-		)
+		var persistedUpdatedAt time.Time
+		var exists bool
+		var err error
+		if checkpoint != nil {
+			var matches bool
+			persistedUpdatedAt, exists, matches, err = s.checkSummaryCheckpointForUpdate(ctx, tx, key, filterKey, checkpoint.prior)
+			if err == nil && !matches {
+				result = isummary.PersistStale
+				return nil
+			}
+		} else {
+			persistedUpdatedAt, exists, err = s.latestActiveSummaryUpdatedAtForUpdate(ctx, tx, key, filterKey)
+		}
 		if err != nil {
 			return err
 		}
@@ -237,6 +273,47 @@ func (s *Service) latestActiveSummaryUpdatedAtForUpdate(
 		return time.Time{}, false, fmt.Errorf("lock active summaries failed: %w", err)
 	}
 	return updatedAt, true, nil
+}
+
+// checkSummaryCheckpointForUpdate reads the same most recent active row as
+// the ordinary path, including its payload only for a guarded async write.
+func (s *Service) checkSummaryCheckpointForUpdate(
+	ctx context.Context, tx *sql.Tx, key session.Key, filterKey string, expected *session.Summary,
+) (updatedAt time.Time, exists bool, matches bool, err error) {
+	var raw []byte
+	err = tx.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT updated_at, summary FROM %s
+			WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ?
+			AND deleted_at IS NULL
+			ORDER BY updated_at DESC, id DESC
+			LIMIT 1
+			FOR UPDATE`, s.tableSessionSummaries),
+		key.AppName, key.UserID, key.SessionID, filterKey,
+	).Scan(&updatedAt, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, expected == nil, nil
+	}
+	if err != nil {
+		return time.Time{}, false, false, fmt.Errorf("lock active summary checkpoint failed: %w", err)
+	}
+	if expected == nil {
+		return updatedAt, true, false, nil
+	}
+	var actual *session.Summary
+	if err := json.Unmarshal(raw, &actual); err != nil || actual == nil {
+		return updatedAt, true, false, nil
+	}
+	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) {
+		return updatedAt, true, false, nil
+	}
+	actualBoundary, expectedBoundary := actual.CutoffBoundary(), expected.CutoffBoundary()
+	if actualBoundary == nil || expectedBoundary == nil {
+		return updatedAt, true, actualBoundary == nil && expectedBoundary == nil, nil
+	}
+	return updatedAt, true, actualBoundary.Version == expectedBoundary.Version &&
+		actualBoundary.FilterKey == expectedBoundary.FilterKey &&
+		actualBoundary.LastEventID == expectedBoundary.LastEventID &&
+		actualBoundary.CutoffAt.Equal(expectedBoundary.CutoffAt), nil
 }
 
 // EnqueueSummaryJob enqueues a summary job for asynchronous processing.

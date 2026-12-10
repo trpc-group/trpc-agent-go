@@ -39,19 +39,24 @@ import (
 // only the summary model, making async behavior observable without timing
 // assumptions about when the worker starts.
 func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
-	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false) })
-	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false) })
-	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true) })
+	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false) })
+	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true) })
+	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false) })
+	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false) })
 }
 
-func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite bool) {
+func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool) {
 	t.Helper()
 	dsn := mysqlIntegrationDSN(t)
 	ctx := summaryIntegrationContext(t)
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	const primaryBudget, summaryBudget = 400, 2100
+	const primaryBudget = 400
+	summaryBudget := 2100
+	if fitsRaw {
+		summaryBudget = 14000
+	}
 	mainHTTP, summaryHTTP := make(chan []model.Message, 4), make(chan []model.Message, 4)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -174,10 +179,16 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite bool) {
 		t.Fatal(ctx.Err())
 	}
 	text := summaryRequest[len(summaryRequest)-1].Content
-	for _, want := range []string{"A user fact", "Called tool: lookup", "START FACT", "END FACT", "middle omitted", "OLD ROUND END"} {
+	for _, want := range []string{"A user fact", "Called tool: lookup", "START FACT", "END FACT", "OLD ROUND END"} {
 		require.Contains(t, text, want)
 	}
-	require.NotContains(t, text, "MIDDLE MUST NOT REACH MODEL")
+	if fitsRaw {
+		require.Contains(t, text, "MIDDLE MUST NOT REACH MODEL")
+		require.NotContains(t, text, "middle omitted")
+	} else {
+		require.Contains(t, text, "middle omitted")
+		require.NotContains(t, text, "MIDDLE MUST NOT REACH MODEL")
+	}
 	require.Less(t, strings.Index(text, "Called tool: lookup"), strings.Index(text, "START FACT"))
 	require.Less(t, strings.Index(text, "END FACT"), strings.Index(text, "OLD ROUND END"))
 	before, err := svc.GetSession(ctx, key)
@@ -335,4 +346,250 @@ func TestMinimalAsyncSummaryMySQLRejectsStaleGenerationAndCutoff(t *testing.T) {
 	got = read()
 	require.NotNil(t, got)
 	require.Equal(t, "new generation", got.Summary)
+}
+
+func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
+	dsn := mysqlIntegrationDSN(t)
+	ctx := summaryIntegrationContext(t)
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	svc := newSummaryIntegrationService(t, dsn, prepareSummaryIntegrationSchema(t, db, dsn))
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "expected-checkpoint"}
+	_, err = svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	current, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	mk := func(text, eventID string, offset time.Duration) *session.Summary {
+		cutoff := current.CreatedAt.Add(offset)
+		return &session.Summary{Summary: text, UpdatedAt: cutoff,
+			Boundary: session.NewSummaryBoundaryWithEventID(key.AppName, cutoff, eventID)}
+	}
+	write := func(prior, next *session.Summary, desired isummary.PersistResult) {
+		t.Helper()
+		nextRaw, err := json.Marshal(next)
+		require.NoError(t, err)
+		got, err := svc.upsertSessionSummaryWithCheckpoint(ctx, key, key.AppName, nextRaw,
+			next.UpdatedAt, &summaryCheckpointGuard{prior: prior}, current.CreatedAt)
+		require.NoError(t, err)
+		require.Equal(t, desired, got)
+	}
+	first := mk("first", "id-1", time.Microsecond)
+	second := mk("second", "id-2", 2*time.Microsecond)
+	third := mk("third", "id-3", 3*time.Microsecond)
+	write(first, second, isummary.PersistStale) // Expected checkpoint is missing.
+	write(nil, first, isummary.PersistStored)
+	write(nil, second, isummary.PersistStale) // Another writer installed a checkpoint.
+	wrongText := *first
+	wrongText.Summary = "concurrent replacement"
+	write(&wrongText, second, isummary.PersistStale)
+	wrongBoundary := *first
+	wrongBoundary.Boundary = first.Boundary.Clone()
+	wrongBoundary.Boundary.LastEventID = "other-id"
+	write(&wrongBoundary, second, isummary.PersistStale)
+	wrongBoundary.Boundary.LastEventID = first.Boundary.LastEventID
+	wrongBoundary.Boundary.CutoffAt = first.UpdatedAt.Add(-time.Microsecond)
+	write(&wrongBoundary, second, isummary.PersistStale)
+	write(first, second, isummary.PersistStored)
+	write(first, third, isummary.PersistStale) // Newer proposed cutoff cannot bypass a stale dependency.
+	write(second, third, isummary.PersistStored)
+}
+
+func TestBoundedAsyncSummaryMySQLSegments(t *testing.T) {
+	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "public cap of one"} {
+		t.Run(mode, func(t *testing.T) { assertBoundedAsyncMySQLSegments(t, mode) })
+	}
+}
+
+func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
+	t.Helper()
+	dsn := mysqlIntegrationDSN(t)
+	ctx := summaryIntegrationContext(t)
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	const mainBudget, summaryBudget = 400, 2050
+	mainRequests := make(chan []model.Message, 4)
+	segmentRequests := make(chan string, 4)
+	releaseSecond := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(releaseSecond) }) }
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string          `json:"model"`
+			Messages []model.Message `json:"messages"`
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" ||
+			json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) == 0 {
+			http.Error(w, "bad chat request", http.StatusBadRequest)
+			return
+		}
+		limit := mainBudget
+		if req.Model == "gpt-4o" {
+			limit = summaryBudget
+		}
+		count, err := model.NewSimpleTokenCounter().CountTokensRange(r.Context(), req.Messages, 0, len(req.Messages))
+		if err != nil || count > limit {
+			http.Error(w, fmt.Sprintf("input budget exceeded: %d > %d", count, limit), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Model == "gpt-4o-mini" {
+			select {
+			case mainRequests <- req.Messages:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"main","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"main answer"},"finish_reason":"stop"}]}`)
+			return
+		} else if req.Model != "gpt-4o" {
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+			return
+		}
+		part := attempts.Add(1)
+		select {
+		case segmentRequests <- req.Messages[len(req.Messages)-1].Content:
+		case <-r.Context().Done():
+			return
+		}
+		if part == 2 {
+			select {
+			case <-releaseSecond:
+			case <-r.Context().Done():
+				return
+			}
+			if mode == "second model error" {
+				http.Error(w, `{"error":{"message":"deliberate second segment error","type":"invalid_request_error"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = fmt.Fprintf(w, `{"id":"summary","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"checkpoint %d"},"finish_reason":"stop"}]}`, part)
+	}))
+	t.Cleanup(func() { unblock(); server.Close() })
+
+	callBudget := 2
+	if mode == "public cap of one" {
+		callBudget = 1
+	}
+
+	svc, err := NewService(
+		WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)),
+		WithPreTailoringSummaryMaxCalls(callBudget),
+		WithSummarizer(summary.NewSummarizer(
+			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
+			summary.WithEventThreshold(1), summary.WithRequestInputTokenBudget(summaryBudget),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { unblock(); require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "segment-test"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	appendMsg := func(turn, author string, message model.Message) string {
+		e := event.New(turn, author)
+		e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", turn
+		e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
+			Choices: []model.Choice{{Message: message}}}
+		require.NoError(t, svc.AppendEvent(ctx, sess, e))
+		return e.ID
+	}
+	appendMsg("round-one", "user", model.NewUserMessage("FIRST ROW "+strings.Repeat("word ", 1000)))
+	firstID := appendMsg("round-one", "agent", model.NewAssistantMessage("FIRST END"))
+	appendMsg("round-two", "user", model.NewUserMessage("SECOND ROW "+strings.Repeat("text ", 1000)))
+	secondID := appendMsg("round-two", "agent", model.NewAssistantMessage("SECOND END"))
+
+	primary := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
+		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithModel(
+			openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))))
+	r := runner.NewRunner(key.AppName, primary, runner.WithSessionService(svc))
+	run := func(text string) []model.Message {
+		t.Helper()
+		results, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(text))
+		require.NoError(t, err)
+		for e := range results {
+			if e.Response != nil {
+				require.Nil(t, e.Response.Error)
+			}
+		}
+		select {
+		case messages := <-mainRequests:
+			return messages
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	nextSegment := func() string {
+		t.Helper()
+		select {
+		case contents := <-segmentRequests:
+			return contents
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return ""
+		}
+	}
+	waitCheckpoint := func(id, text string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			stored, err := svc.GetSession(ctx, key)
+			if err != nil || stored == nil {
+				return false
+			}
+			s := stored.Summaries[key.AppName]
+			return s != nil && s.Boundary != nil && s.Boundary.LastEventID == id && s.Summary == text
+		}, 5*time.Second, 15*time.Millisecond)
+	}
+
+	require.Len(t, run("first new request"), 2)
+	first := nextSegment()
+	require.Contains(t, first, "FIRST ROW")
+	require.NotContains(t, first, "SECOND ROW")
+	if mode == "public cap of one" {
+		svc.asyncWorker.Stop()
+		waitCheckpoint(firstID, "checkpoint 1")
+		require.EqualValues(t, 1, attempts.Load())
+		require.Empty(t, segmentRequests)
+		return
+	}
+	second := nextSegment() // The same worker started this before any new user message.
+	require.Contains(t, second, "checkpoint 1")
+	require.Contains(t, second, "SECOND ROW")
+	require.NotContains(t, second, "FIRST ROW")
+	waitCheckpoint(firstID, "checkpoint 1")
+	if mode == "concurrent checkpoint replacement" {
+		// Simulate an ordinary regenerating writer at exactly the original
+		// checkpoint's cutoff, while the second recovery model is blocked.
+		latest, err := svc.GetSession(ctx, key)
+		require.NoError(t, err)
+		replacement := latest.Summaries[key.AppName].Clone()
+		replacement.Summary = "checkpoint from concurrent writer"
+		data, err := json.Marshal(replacement)
+		require.NoError(t, err)
+		outcome, err := svc.upsertSessionSummary(ctx, key, key.AppName, data, replacement.UpdatedAt)
+		require.NoError(t, err)
+		require.Equal(t, isummary.PersistStored, outcome)
+		unblock()
+		svc.asyncWorker.Stop()
+		waitCheckpoint(firstID, "checkpoint from concurrent writer")
+		require.EqualValues(t, 2, attempts.Load())
+		return
+	}
+	if mode == "second model error" {
+		unblock()
+		svc.asyncWorker.Stop()
+		waitCheckpoint(firstID, "checkpoint 1")
+		require.EqualValues(t, 2, attempts.Load())
+		return
+	}
+	follow := run("follow-up while second segment blocked")
+	raw, err := json.Marshal(follow)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "checkpoint 1")
+	require.NotContains(t, string(raw), "checkpoint 2")
+	unblock()
+	waitCheckpoint(secondID, "checkpoint 2")
 }

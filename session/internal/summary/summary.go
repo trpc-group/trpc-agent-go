@@ -234,6 +234,17 @@ func SummarizeSession(
 		return false, nil
 	}
 
+	if summaryview.IsPreTailoring(ctx) {
+		// This path must know which exact prefix reached the summary model.
+		// Legacy/custom boundary fallback is unsafe for starting another segment.
+		confirmed := readLastIncludedBoundary(input.session, filterKey)
+		view, ok := summaryview.FromContext(ctx)
+		if ok && preTailoringBoundaryIndex(view, confirmed) >= 0 && writePreTailoringSummary(base, filterKey, prev, confirmed, text) {
+			return true, nil
+		}
+		recordSummarySkip(ctx, outcomeNoDelta)
+		return false, nil
+	}
 	boundary := selectSummaryBoundary(
 		input.session,
 		filterKey,
@@ -242,13 +253,6 @@ func SummarizeSession(
 		input.hasDelta,
 	)
 	updatedAt := boundary.CutoffTime()
-	if summaryview.IsPreTailoring(ctx) {
-		if writePreTailoringSummary(base, filterKey, prev, boundary, text) {
-			return true, nil
-		}
-		recordSummarySkip(ctx, outcomeNoDelta)
-		return false, nil
-	}
 	writeSummary(
 		base,
 		filterKey,

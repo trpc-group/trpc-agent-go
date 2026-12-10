@@ -49,6 +49,21 @@ func (c *Client) CreateSummary(
 	ttl time.Duration,
 	expectedGeneration ...time.Time,
 ) (write util.SummaryWriteResult, err error) {
+	return c.createSummary(ctx, key, filterKey, sum, ttl, nil, false, expectedGeneration...)
+}
+
+// CreateSummaryIfPrior writes only if the original generation and branch
+// summary still match. A nil prior means the filter entry must not exist.
+func (c *Client) CreateSummaryIfPrior(ctx context.Context, key session.Key, filterKey string,
+	sum *session.Summary, ttl time.Duration, generation time.Time, prior *session.Summary,
+) (util.SummaryWriteResult, error) {
+	return c.createSummary(ctx, key, filterKey, sum, ttl, prior, true, generation)
+}
+
+func (c *Client) createSummary(
+	ctx context.Context, key session.Key, filterKey string, sum *session.Summary,
+	ttl time.Duration, prior *session.Summary, comparePrior bool, expectedGeneration ...time.Time,
+) (write util.SummaryWriteResult, err error) {
 	if sum == nil {
 		return util.SummaryWriteUnknown, errors.New(summaryNilError)
 	}
@@ -75,6 +90,15 @@ func (c *Client) CreateSummary(
 		}
 		keys = append(keys, c.keys.SessionMetaKey(key))
 		args = append(args, expectedGeneration[0].Format(time.RFC3339Nano))
+	}
+	if comparePrior {
+		// JSON null means the branch entry must be absent; an omitted ARGV
+		// leaves ordinary and generation-only callers unchanged.
+		expected, err := json.Marshal(prior)
+		if err != nil {
+			return util.SummaryWriteUnknown, fmt.Errorf("marshal prior summary: %w", err)
+		}
+		args = append(args, string(expected))
 	}
 	result, err := c.runScript(ctx, luaSummarySetIfNewer, keys, args...).Result()
 	if err != nil {

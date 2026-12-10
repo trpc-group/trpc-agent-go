@@ -9,7 +9,10 @@
 
 package zset
 
-import "github.com/redis/go-redis/v9"
+import (
+	"github.com/redis/go-redis/v9"
+	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/util"
+)
 
 // luaSummariesSetIfNewer atomically merges one filterKey summary into the stored
 // JSON map only if the incoming UpdatedAt is newer-or-equal.
@@ -21,7 +24,7 @@ import "github.com/redis/go-redis/v9"
 //
 // Returns 1 if updated, 0 if skipped (existing is newer).
 var luaSummariesSetIfNewer = redis.NewScript(
-	`if ARGV[4] then
+	util.SummaryCASLua + `if ARGV[4] then
     local data = redis.call('HGET', KEYS[2], ARGV[1])
     if not data or cjson.decode(data).createdAt ~= ARGV[4] then return 0 end
 end
@@ -30,6 +33,7 @@ end
 		"local fk = ARGV[2]\n" +
 		"local newSum = cjson.decode(ARGV[3])\n" +
 		"if not cur or cur == '' then\n" +
+		"  if not summary_matches_prior(nil, ARGV[5]) then return 0 end\n" +
 		"  local m = {}\n" +
 		"  m[fk] = newSum\n" +
 		"  redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(m))\n" +
@@ -37,17 +41,13 @@ end
 		"end\n" +
 		"local map = cjson.decode(cur)\n" +
 		"local old = map[fk]\n" +
+		"if not summary_matches_prior(old, ARGV[5]) then return 0 end\n" +
 		"local old_ts = nil\n" +
 		"local new_ts = nil\n" +
 		"if old and old['updated_at'] then old_ts = old['updated_at'] end\n" +
 		"if newSum and newSum['updated_at'] then new_ts = newSum['updated_at'] end\n" +
 		`if ARGV[4] and old then
-  local function stamp(t)
-    local sec, frac = string.match(t or '', '^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)%.?(%d*)Z$')
-    if not sec then return nil end
-    return sec .. string.sub(frac .. '000000000', 1, 9)
-  end
-  local a, b = stamp(old_ts), stamp(new_ts)
+  local a, b = summary_stamp(old_ts), summary_stamp(new_ts)
   if not a or not b or a >= b then return 0 end
 end
 ` +

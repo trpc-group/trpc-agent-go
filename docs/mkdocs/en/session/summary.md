@@ -1530,8 +1530,19 @@ projection. Oversized paired tool results may be shortened in the summary
 copy with an explicit omission marker based on the full rendered budget.
 The original event is not changed.
 
+Use one segment when the whole authorized history fits as-is or with tool
+projection. Otherwise, advance only across a proven safe boundary with complete
+tool groups. Each write saves the summary and cutoff together. Continue only
+after confirmed storage of the expected checkpoint. A stale or ambiguous write,
+or a failed summary request, stops the job without discarding earlier commits.
+
+A job defaults to at most two framework summary model calls. Set one to four
+through `mysql.WithPreTailoringSummaryMaxCalls` or
+`redis.WithPreTailoringSummaryMaxCalls`. The framework's overflow retry shares
+this allowance; transport SDK retries do not count. A subsequent user turn
+can read the latest persisted checkpoint without waiting for a running slice.
 Synchronous summarization is unchanged. Recovery skips a missing or full
-async queue; there is no durable retry after model failure or process restart.
+async queue and does not survive a process restart.
 This path does not apply to custom summary pre-hooks, OpenAI late request
 callbacks, or user-defined SDK/HTTP transport options.
 

@@ -44,6 +44,7 @@ type AsyncSummaryWorker struct {
 type AsyncSummaryConfig struct {
 	// PreTailoringWrites is set only by backends fencing stale cutoffs and session recreation.
 	PreTailoringWrites    bool
+	PreTailoringMaxCalls  int
 	Summarizer            summary.SessionSummarizer
 	AsyncSummaryNum       int
 	SummaryQueueSize      int
@@ -227,17 +228,9 @@ func (w *AsyncSummaryWorker) runJob(job *summaryJob) error {
 	}
 
 	if summaryview.IsPreTailoring(ctx) {
-		if !w.config.SummaryDispatchPolicy.AllowsFilterKey(job.filterKey) {
-			return nil
-		}
-		// This crop is the trigger. Do not cascade a scoped snapshot to the full session.
-		// A stale/no-op storage result must not publish through the live
-		// invocation object. Future turns load a confirmed summary normally.
-		writeSession := job.session.Clone()
-		writeSession.Events = nil
-		ctx = agent.NewInvocationContext(ctx, agent.NewInvocation())
-		return w.config.CreateSummaryFunc(contextWithAsyncSummaryDispatch(ctx), writeSession, job.filterKey, true)
+		return w.runPreTailoringJob(ctx, job)
 	}
+
 	return CreateSessionSummaryWithCascade(ctx, job.session, job.filterKey,
 		job.force, w.config.SummaryDispatchPolicy, w.config.CreateSummaryFunc)
 }

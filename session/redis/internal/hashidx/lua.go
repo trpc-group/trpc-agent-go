@@ -9,7 +9,10 @@
 
 package hashidx
 
-import "github.com/redis/go-redis/v9"
+import (
+	"github.com/redis/go-redis/v9"
+	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/util"
+)
 
 // luaCreateSession atomically creates a session meta key (via SET NX) and registers
 // the session ID in the session index Hash.
@@ -309,7 +312,7 @@ return 1
 // ARGV[3] = TTL (seconds, 0 = no TTL)
 //
 // Returns 1 if updated, 0 if skipped (existing is newer).
-var luaSummarySetIfNewer = redis.NewScript(`
+var luaSummarySetIfNewer = redis.NewScript(util.SummaryCASLua + `
 local sumKey = KEYS[1]
 local fk = ARGV[1]
 local newSum = cjson.decode(ARGV[2])
@@ -329,6 +332,7 @@ end
 
 local cur = redis.call('GET', sumKey)
 if not cur or cur == '' then
+    if not summary_matches_prior(nil, ARGV[5]) then return 0 end
     local m = {}
     m[fk] = newSum
     if ttl > 0 then
@@ -341,18 +345,13 @@ end
 
 local map = cjson.decode(cur)
 local old = map[fk]
+if not summary_matches_prior(old, ARGV[5]) then return 0 end
 
 local old_ts = old and old['updated_at'] or nil
 local new_ts = newSum and newSum['updated_at'] or nil
 
 if ARGV[4] and old then
-    -- Pad the optional fractional UTC part for correct lexical ordering.
-    local function stamp(t)
-        local sec, frac = string.match(t or '', '^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)%.?(%d*)Z$')
-        if not sec then return nil end
-        return sec .. string.sub(frac .. '000000000', 1, 9)
-    end
-    local a, b = stamp(old_ts), stamp(new_ts)
+    local a, b = summary_stamp(old_ts), summary_stamp(new_ts)
     if not a or not b or a >= b then return 0 end
 end
 if not old or ARGV[4] or (old_ts and new_ts and old_ts <= new_ts) then

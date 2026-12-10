@@ -1500,6 +1500,10 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		)
 	}
 
+	if !isummarycontext.CanAttemptModelCall(result.ctx) {
+		return result.ctx, "", result.response, isummarycontext.ErrModelCallBudgetExhausted
+	}
+
 	retryBudget := max(
 		int(float64(result.budget)*summaryRequestRetryRatio),
 		1,
@@ -1701,6 +1705,10 @@ func (s *sessionSummarizer) runSummaryAttempt(
 				"summary request no longer fits after before-model callbacks: %w",
 				fitErr,
 			)
+			return result
+		}
+		if !isummarycontext.ReserveModelCall(ctx) {
+			result.err = isummarycontext.ErrModelCallBudgetExhausted
 			return result
 		}
 		s.recordReportCall(ctx, request, result.mode)
@@ -2422,6 +2430,7 @@ func inheritReportContext(next context.Context, current context.Context) context
 	if next == nil {
 		return current
 	}
+	next = isummarycontext.InheritModelCallBudget(next, current)
 	next = isummarycontext.InheritModelCallRecorder(next, current)
 	next = isummarycontext.InheritTriggerRecorder(next, current)
 	next = isummarycontext.InheritEventSelectionRecorder(next, current)

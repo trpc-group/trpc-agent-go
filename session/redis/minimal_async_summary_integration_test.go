@@ -270,6 +270,68 @@ func TestMinimalAsyncSummaryRealRedisGenerationAndCutoff(t *testing.T) {
 	}
 }
 
+func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
+	url := minimalSummaryRealRedisURL(t)
+	for name, mode := range map[string]CompatMode{"hashidx": CompatModeNone, "zset": CompatModeTransition} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("summary-cas-"+uuid.NewString()), WithCompatMode(mode))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
+			t.Cleanup(func() { require.NoError(t, svc.DeleteSession(context.Background(), key)) })
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+
+			create, read := svc.hashidxClient.CreateSummaryIfPrior, svc.hashidxClient.GetSummary
+			ordinary := svc.hashidxClient.CreateSummary
+			if mode == CompatModeTransition {
+				create, read = svc.zsetClient.CreateSummaryIfPrior, svc.zsetClient.GetSummary
+				ordinary = svc.zsetClient.CreateSummary
+			}
+			filter, cutoff := key.AppName, sess.CreatedAt.UTC().Add(time.Second)
+			makeSummary := func(text, id string, at time.Time) *session.Summary {
+				return &session.Summary{Summary: text, UpdatedAt: at,
+					Boundary: session.NewSummaryBoundaryWithEventID(filter, at, id)}
+			}
+			write := func(next, prior *session.Summary, generation time.Time, want util.SummaryWriteResult) {
+				t.Helper()
+				got, err := create(ctx, key, filter, next, 0, generation, prior)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			first := makeSummary("first", "event-1", cutoff)
+			second := makeSummary("second", "event-2", cutoff.Add(time.Second))
+			write(second, first, sess.CreatedAt, util.SummaryWriteStale)                // missing expected row
+			write(first, nil, sess.CreatedAt.Add(-time.Second), util.SummaryWriteStale) // missing row, wrong generation
+			write(first, nil, sess.CreatedAt, util.SummaryWriteApplied)
+			write(second, nil, sess.CreatedAt, util.SummaryWriteStale) // expected absent, actually present
+			wrongText := first.Clone()
+			wrongText.Summary = "text changed"
+			write(second, wrongText, sess.CreatedAt, util.SummaryWriteStale)
+			wrongID := first.Clone()
+			wrongID.Boundary.LastEventID = "different-event"
+			write(second, wrongID, sess.CreatedAt, util.SummaryWriteStale)
+			wrongTime := first.Clone()
+			wrongTime.Boundary.CutoffAt = cutoff.Add(-time.Nanosecond)
+			write(second, wrongTime, sess.CreatedAt, util.SummaryWriteStale)
+			write(first, first, sess.CreatedAt, util.SummaryWriteStale) // exact expected, not strictly newer
+			write(second, first, sess.CreatedAt, util.SummaryWriteApplied)
+			write(second, first, sess.CreatedAt, util.SummaryWriteStale) // previous epoch won, not rewritten
+			stored, err := read(ctx, key)
+			require.NoError(t, err)
+			require.NotNil(t, stored[filter])
+			require.Equal(t, "second", stored[filter].Summary)
+
+			// The ordinary path is allowed to update at equal time, as before.
+			got, err := ordinary(ctx, key, filter, makeSummary("ordinary equal-time write", "event-2", second.UpdatedAt), 0)
+			require.NoError(t, err)
+			require.Equal(t, util.SummaryWriteApplied, got)
+		})
+	}
+}
+
 func minimalSummaryRealRedisURL(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("TRPC_AGENT_REAL_REDIS_RECOVERY_URL")
@@ -279,7 +341,194 @@ func minimalSummaryRealRedisURL(t *testing.T) string {
 	return url
 }
 
-func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Message, release chan struct{}, mainLimit, summaryLimit int) *httptest.Server {
+func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
+	url := minimalSummaryRealRedisURL(t)
+	for _, tc := range []struct {
+		name     string
+		long     bool
+		fail     bool
+		compete  bool
+		maxCalls int
+	}{
+		{name: "raw one call", maxCalls: 2},
+		{name: "two calls without another input", long: true, maxCalls: 2},
+		{name: "second call failure preserves checkpoint", long: true, fail: true, maxCalls: 2},
+		{name: "one call budget preserves checkpoint", long: true, maxCalls: 1},
+		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true, maxCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			t.Cleanup(cancel)
+			const summaryBudget = 2100
+			primaryBudget, oldWords := 400, 600
+			if tc.long {
+				primaryBudget, oldWords = 1800, 1300
+			}
+			mainHTTP, summaryHTTP := make(chan []model.Message, 4), make(chan []model.Message, 4)
+			reply := make(chan string, 4)
+			server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, nil, primaryBudget, summaryBudget,
+				func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case result := <-reply:
+						if result == "" {
+							http.Error(w, `{"error":{"message":"intentional summary failure","type":"invalid_request_error"}}`, http.StatusBadRequest)
+							return
+						}
+						minimalSummaryReply(w, result)
+					case <-r.Context().Done():
+					}
+				})
+			t.Cleanup(server.Close)
+			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("bounded-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone),
+				WithPreTailoringSummaryMaxCalls(tc.maxCalls), WithCascadeFullSessionSummary(false),
+				WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
+					summary.WithRequestInputTokenBudget(summaryBudget), summary.WithEventThreshold(100))))
+			require.NoError(t, err)
+			key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
+			t.Cleanup(func() {
+				// Unblock the detached worker if an assertion failed before
+				// the test released the simulated summary gateway.
+				close(reply)
+				cancel()
+				svc.asyncWorker.Stop()
+				require.NoError(t, svc.DeleteSession(context.Background(), key))
+				require.NoError(t, svc.Close())
+			})
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+			seed := func(id string) string {
+				appendMsg := func(author string, msg model.Message) string {
+					e := event.New("seed-"+id, author)
+					e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "seed-"+id
+					e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
+						Choices: []model.Choice{{Message: msg}}}
+					require.NoError(t, svc.AppendEvent(ctx, sess, e))
+					return e.ID
+				}
+				appendMsg("user", model.NewUserMessage("old query "+id+": "+strings.Repeat("word ", oldWords)))
+				return appendMsg("agent", model.NewAssistantMessage("old answer "+id))
+			}
+			firstEnd := seed("ONE")
+			lastEnd := firstEnd
+			if tc.long {
+				lastEnd = seed("TWO")
+			}
+			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget))
+			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
+				llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true)), runner.WithSessionService(svc))
+			run := func(q string) []model.Message {
+				events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(q))
+				require.NoError(t, err)
+				for e := range events {
+					if e.Response != nil {
+						require.Nil(t, e.Response.Error)
+					}
+				}
+				select {
+				case req := <-mainHTTP:
+					require.Equal(t, q, req[len(req)-1].Content)
+					return req
+				case <-ctx.Done():
+					t.Fatal("primary request did not reach the server")
+					return nil
+				}
+			}
+			receiveSummary := func() string {
+				t.Helper()
+				select {
+				case messages := <-summaryHTTP:
+					require.NotEmpty(t, messages)
+					return messages[len(messages)-1].Content
+				case <-ctx.Done():
+					t.Fatal("expected another async request without new user input")
+					return ""
+				}
+			}
+			assertPersisted := func(id, text string) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					got, err := svc.GetSession(ctx, key)
+					if err != nil {
+						return false
+					}
+					sum := got.Summaries[key.AppName]
+					return sum != nil && sum.Boundary != nil && sum.Boundary.LastEventID == id && sum.Summary == text
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+
+			first := run("initial")
+			firstWire, err := json.Marshal(first)
+			require.NoError(t, err)
+			if tc.long {
+				require.False(t, strings.Contains(string(firstWire), "old query ONE") &&
+					strings.Contains(string(firstWire), "old query TWO"), "primary did not crop old history")
+			} else {
+				require.False(t, strings.Contains(string(firstWire), "old query ONE"))
+			}
+			firstPrompt := receiveSummary()
+			require.Contains(t, firstPrompt, "old query ONE")
+			require.Contains(t, firstPrompt, "old answer ONE")
+			require.NotContains(t, firstPrompt, "old query TWO")
+			require.NotContains(t, firstPrompt, "middle omitted")
+			reply <- "first checkpoint"
+			assertPersisted(firstEnd, "first checkpoint")
+
+			if tc.long && tc.maxCalls == 2 {
+				// No new user input has been injected since the first request.
+				secondPrompt := receiveSummary()
+				require.Contains(t, secondPrompt, "first checkpoint")
+				require.Contains(t, secondPrompt, "old query TWO")
+				require.Contains(t, secondPrompt, "old answer TWO")
+				require.NotContains(t, secondPrompt, "old query ONE")
+			}
+
+			// The second response is still blocked. Read through a fresh real
+			// primary request and prove that the first successful checkpoint
+			// is visible while the second is not.
+			probe := run("probe")
+			probeWire, err := json.Marshal(probe)
+			require.NoError(t, err)
+			require.Contains(t, string(probeWire), "first checkpoint")
+			require.NotContains(t, string(probeWire), "second checkpoint")
+			require.NotContains(t, string(probeWire), "old query ONE")
+			if tc.long {
+				require.Contains(t, string(probeWire), "old query TWO")
+			}
+
+			wantID, wantText := firstEnd, "first checkpoint"
+			if tc.long && tc.maxCalls == 2 {
+				switch {
+				case tc.fail:
+					reply <- ""
+				case tc.compete:
+					// Rewrite the just-read prior at the same cutoff using
+					// the ordinary write path, before model call #2 exits.
+					// Generation and strictly-newer candidate cutoff alone
+					// would not catch this conflict.
+					stored, err := svc.GetSession(ctx, key)
+					require.NoError(t, err)
+					prior := stored.Summaries[key.AppName].Clone()
+					require.NotNil(t, prior)
+					prior.Summary = "concurrent checkpoint"
+					applied, err := svc.hashidxClient.CreateSummary(ctx, key, key.AppName, prior, 0)
+					require.NoError(t, err)
+					require.Equal(t, util.SummaryWriteApplied, applied)
+					reply <- "second checkpoint"
+					wantText = prior.Summary
+				default:
+					reply <- "second checkpoint"
+					wantID, wantText = lastEnd, "second checkpoint"
+				}
+			}
+			svc.asyncWorker.Stop()
+			assertPersisted(wantID, wantText)
+			require.Empty(t, summaryHTTP, "no extra model calls beyond the job budget")
+		})
+	}
+}
+
+func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Message, release chan struct{}, mainLimit, summaryLimit int, reply ...http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" {
@@ -329,12 +578,20 @@ func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Me
 		case <-r.Context().Done():
 			return
 		}
+		if len(reply) > 0 {
+			reply[0](w, r)
+			return
+		}
 		select {
 		case <-release:
 		case <-r.Context().Done():
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"summary-1","object":"chat.completion","created":1730000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"recovery checkpoint"},"finish_reason":"stop"}]}`)
+		minimalSummaryReply(w, "recovery checkpoint")
 	}))
+}
+
+func minimalSummaryReply(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"id":"summary-1","object":"chat.completion","created":1730000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, text)
 }

@@ -204,6 +204,9 @@ func (a *Attempt) Persisted(result PersistResult) {
 		return
 	}
 	a.persist = result
+	if checkpoint := preTailoringAttemptFromContext(a.ctx); checkpoint != nil {
+		checkpoint.result = result
+	}
 }
 
 // RecordWrite records a completed backend write and returns err unchanged so
