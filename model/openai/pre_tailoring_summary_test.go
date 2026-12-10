@@ -10,7 +10,6 @@ package openai
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,20 +56,17 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 		{name: "custom HeadOut strategy", noProof: true,
 			extra: []Option{WithTailoringStrategy(model.NewHeadOutStrategy(model.NewSimpleTokenCounter()))}},
 		{name: "typed headers"},
-		{name: "audited timeout client middleware"},
-		{name: "audited Do-only client", stream: true},
-		{name: "nil audited client falls back", extra: []Option{WithBytePreservingHTTPClient(nil)}},
-		{name: "typed nil HTTP client falls back", extra: []Option{WithBytePreservingHTTPClient((*http.Client)(nil))}},
-		{name: "typed nil Do client falls back", extra: []Option{WithBytePreservingHTTPClient((*proofDoOnlyClient)(nil))}},
-		{name: "opaque read-only callback", extra: []Option{WithChatRequestCallback(func(context.Context, *sdk.ChatCompletionNewParams) {})}, reason: modelrequest.PreTailoringTransportUnconfirmed},
-		{name: "opaque JSON callback", extra: []Option{WithChatRequestJSONCallback(func(context.Context, []byte, error) {})}, reason: modelrequest.PreTailoringTransportUnconfirmed},
-		{name: "raw SDK option", extra: []Option{WithOpenAIOptions(openaiopt.WithHeader("X-Example", "opaque"))}, reason: modelrequest.PreTailoringTransportUnconfirmed},
+		{name: "raw SDK timeout client and middleware"},
+		{name: "raw SDK Do-only client", stream: true},
+		{name: "opaque read-only callback", extra: []Option{WithChatRequestCallback(func(context.Context, *sdk.ChatCompletionNewParams) {})}},
+		{name: "opaque JSON callback", extra: []Option{WithChatRequestJSONCallback(func(context.Context, []byte, error) {})}},
+		{name: "raw SDK option", extra: []Option{WithOpenAIOptions(openaiopt.WithHeader("X-Example", "opaque"))}},
 		{name: "top-level override", extra: []Option{WithExtraFields(map[string]any{"messages": []any{map[string]any{"role": "user", "content": "explicit override"}}})}, reason: modelrequest.PreTailoringMessagesOverridden, rewrite: true},
 		{name: "nested override", extra: []Option{WithExtraFields(map[string]any{"messages.1.content": "explicit override"})}, reason: modelrequest.PreTailoringMessagesOverridden, rewrite: true},
-		{name: "late typed middleware rewrite", reason: modelrequest.PreTailoringMessagesMismatch, rewrite: true},
+		{name: "late SDK middleware rewrite", rewrite: true},
 		{name: "late callback rewrite", extra: []Option{WithChatRequestCallback(func(_ context.Context, p *sdk.ChatCompletionNewParams) {
 			p.Messages[1] = sdk.UserMessage("actual changed text")
-		})}, reason: modelrequest.PreTailoringTransportUnconfirmed, rewrite: true},
+		})}, rewrite: true},
 		{name: "input changed by wrapper", unapproved: true, reason: modelrequest.PreTailoringMessagesMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,21 +96,21 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					switch tc.name {
 					case "typed headers":
 						options = append(options, WithHeaders(map[string]string{"X-Example": "typed"}))
-					case "audited timeout client middleware":
-						options = append(options, WithBytePreservingHTTPClient(&http.Client{Timeout: time.Second}),
-							WithSDKRequestTimeout(time.Second), WithBytePreservingMiddleware(replayChatProofFixtureBody(false)))
-					case "audited Do-only client":
+					case "raw SDK timeout client and middleware":
+						options = append(options, WithOpenAIOptions(openaiopt.WithHTTPClient(&http.Client{Timeout: time.Second}),
+							openaiopt.WithRequestTimeout(time.Second), openaiopt.WithMiddleware(replayChatProofFixtureBody(false))))
+					case "raw SDK Do-only client":
 						client := &http.Client{Timeout: time.Second}
-						options = append(options,
-							WithBytePreservingHTTPClient(&proofDoOnlyClient{do: func(req *http.Request) (*http.Response, error) {
+						options = append(options, WithOpenAIOptions(
+							openaiopt.WithHTTPClient(&proofDoOnlyClient{do: func(req *http.Request) (*http.Response, error) {
 								req.Header.Set("X-Test-HTTP-Client", "do-only")
 								return client.Do(req)
 							}}),
-							WithSDKRequestTimeout(time.Second),
-							WithBytePreservingMiddleware(replayChatProofFixtureBody(false)),
-						)
-					case "late typed middleware rewrite":
-						options = append(options, WithBytePreservingMiddleware(replayChatProofFixtureBody(true)))
+							openaiopt.WithRequestTimeout(time.Second),
+							openaiopt.WithMiddleware(replayChatProofFixtureBody(false)),
+						))
+					case "late SDK middleware rewrite":
+						options = append(options, WithOpenAIOptions(openaiopt.WithMiddleware(replayChatProofFixtureBody(true))))
 					}
 					m := New("gpt-4o-mini", options...)
 					req := &model.Request{Messages: []model.Message{
@@ -149,7 +145,7 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					if tc.name == "typed headers" {
 						require.Equal(t, "typed", (<-headers).Get("X-Example"))
 					}
-					if tc.name == "audited Do-only client" {
+					if tc.name == "raw SDK Do-only client" {
 						require.Equal(t, "do-only", (<-headers).Get("X-Test-HTTP-Client"))
 					}
 					records := obs.Snapshot()
@@ -180,107 +176,4 @@ func replayChatProofFixtureBody(rewrite bool) openaiopt.Middleware {
 		}
 		return next(req)
 	}
-}
-
-func TestPreTailoringProofJSONRejectsDuplicateMessageKeys(t *testing.T) {
-	decoded, ok := decodeProofJSON([]byte(`[{"role":"user","content":"safe"}]`))
-	require.True(t, ok)
-	for _, body := range []string{
-		`{"model":"fixture","messages":[],"messages":[{"role":"user","content":"safe"}]}`,
-		`{"model":"fixture","messages":[{"role":"user","content":"changed","content":"safe"}]}`,
-	} {
-		req, err := http.NewRequest(http.MethodPost, "https://example.test", strings.NewReader(body))
-		require.NoError(t, err)
-		require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", decoded))
-		raw, err := io.ReadAll(req.Body)
-		require.NoError(t, err)
-		require.Equal(t, body, string(raw))
-		require.True(t, json.Valid(raw))
-	}
-}
-
-func TestPreTailoringSummaryRejectsRewriteOnSDKRetry(t *testing.T) {
-	for _, rewriteFirst := range []bool{false, true} {
-		t.Run(map[bool]string{false: "rewrite second attempt", true: "rewrite first attempt"}[rewriteFirst], func(t *testing.T) {
-			bodies := make(chan string, 2)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					http.Error(w, "bad request", http.StatusBadRequest)
-					return
-				}
-				bodies <- string(body)
-				if r.Header.Get("X-Stainless-Retry-Count") == "0" {
-					w.Header().Set("Retry-After-Ms", "1")
-					http.Error(w, "retry fixture", http.StatusServiceUnavailable)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":"fixture","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
-			}))
-			t.Cleanup(server.Close)
-			m := New("gpt-4o-mini", WithAPIKey("mock"), WithBaseURL(server.URL), WithEnableTokenTailoring(true), WithMaxInputTokens(60),
-				WithBytePreservingMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
-					first := req.Header.Get("X-Stainless-Retry-Count") == "0"
-					return replayChatProofFixtureBody(first == rewriteFirst)(req, next)
-				}))
-			req := &model.Request{Messages: []model.Message{
-				model.NewSystemMessage("instruction"), model.NewUserMessage(strings.Repeat("old question ", 200)),
-				model.NewAssistantMessage("old answer"), model.NewUserMessage("new question"),
-			}}
-			ctx, obs := modelrequest.ObserveTokenTailoring(context.Background(), nil)
-			ctx = modelrequest.WithPreTailoringSummary(ctx, func(*model.Request) bool { return true })
-			responses, err := m.GenerateContent(ctx, req)
-			require.NoError(t, err)
-			for resp := range responses {
-				require.Nil(t, resp.Error)
-			}
-			require.Len(t, bodies, 2)
-			first, second := <-bodies, <-bodies
-			if rewriteFirst {
-				first, second = second, first
-			}
-			require.Contains(t, first, "new question")
-			require.Contains(t, second, "actual changed text")
-			records := obs.Snapshot()
-			require.Len(t, records, 1)
-			require.False(t, records[0].PureBudgetCrop)
-			require.Equal(t, modelrequest.PreTailoringMessagesMismatch, records[0].PreTailoringRejection)
-		})
-	}
-}
-
-func TestPreTailoringProofFailsClosedAndRestoresUnreadTransportBody(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{name: "invalid UTF-8", body: string([]byte{0xff})},
-		{name: "over the read limit", body: strings.Repeat("x", (4<<20)+22)},
-		{name: "JSON without a request object", body: `[]`},
-		{name: "invalid nested value", body: `{"messages":[{"content":]}]}`},
-		{name: "invalid array element", body: `{"messages":[}`},
-		{name: "over the nesting limit", body: strings.Repeat("[", 84) + strings.Repeat("]", 84)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, "https://example.test", strings.NewReader(tc.body))
-			require.NoError(t, err)
-			require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
-			body, err := io.ReadAll(req.Body)
-			require.NoError(t, err)
-			require.Equal(t, tc.body, string(body))
-			require.NoError(t, req.Body.Close())
-		})
-	}
-	req, err := http.NewRequest(http.MethodGet, "https://example.test", nil)
-	require.NoError(t, err)
-	require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
-
-	badBody := io.MultiReader(strings.NewReader("partial body"), proofReadError{io.ErrUnexpectedEOF})
-	req, err = http.NewRequest(http.MethodPost, "https://example.test", badBody)
-	require.NoError(t, err)
-	require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
-	body, err := io.ReadAll(req.Body)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Equal(t, "partial body", string(body))
 }

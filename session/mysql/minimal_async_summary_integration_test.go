@@ -47,17 +47,17 @@ import (
 func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "") })
 	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true, "") })
-	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false, "") })
+	t.Run("no async worker", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false, "") })
 	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false, "") })
-	t.Run("SDK timeout and byte-preserving HTTP stack", func(t *testing.T) {
+	t.Run("existing SDK timeout, logging and Do-only HTTP client", func(t *testing.T) {
 		assertMinimalAsyncSummary(t, true, false, false, "inspect")
 	})
-	t.Run("middleware rewrote the request messages", func(t *testing.T) {
+	t.Run("SDK rewrite stays request scoped", func(t *testing.T) {
 		assertMinimalAsyncSummary(t, true, false, false, "rewrite")
 	})
 }
 
-func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wireMode string) {
+func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireMode string) {
 	t.Helper()
 	dsn := mysqlIntegrationDSN(t)
 	ctx := summaryIntegrationContext(t)
@@ -86,6 +86,10 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 			summary.WithRequestInputTokenBudget(summaryBudget))))
 	require.NoError(t, err)
 	t.Cleanup(func() { unblock(); require.NoError(t, svc.Close()) })
+	if !async {
+		svc.asyncWorker.Stop()
+		svc.asyncWorker = nil
+	}
 	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
@@ -128,42 +132,44 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 			}),
 		}
 		primaryOptions = append(primaryOptions,
-			openai.WithSDKRequestTimeout(sdkTimeout),
-			openai.WithBytePreservingHTTPClient(client),
-			openai.WithBytePreservingMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
-				if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) <= sdkTimeout {
-					sawSDKDeadline.Add(1)
-				}
-				request, err := io.ReadAll(req.Body)
-				if err != nil {
-					return nil, err
-				}
-				if err := req.Body.Close(); err != nil {
-					return nil, err
-				}
-				if !json.Valid(request) {
-					return nil, errors.New("middleware did not observe a valid chat request")
-				}
-				req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(request)), nil }
-				outbound := request
-				if wireMode == "rewrite" {
-					// Keep GetBody pointing at the old JSON: verification must
-					// inspect bytes actually sent, not a stale replay closure.
-					outbound = bytes.ReplaceAll(outbound, []byte("new question"), []byte("MIDDLEWARE REWROTE INPUT"))
-					outbound = bytes.ReplaceAll(outbound, []byte("follow up"), []byte("MIDDLEWARE REWROTE INPUT"))
-				}
-				req.Body = io.NopCloser(bytes.NewReader(outbound))
-				req.ContentLength = int64(len(outbound))
-				req.Header.Set("X-Test-Inspected", "true")
-				sawMiddleware.Add(1)
-				return next(req)
-			}),
+			openai.WithOpenAIOptions(openaiopt.WithRequestTimeout(sdkTimeout),
+				openaiopt.WithHTTPClient(minimalAsyncSummaryDoer(client.Do)),
+				openaiopt.WithMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+					if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) <= sdkTimeout {
+						sawSDKDeadline.Add(1)
+					}
+					request, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					if err := req.Body.Close(); err != nil {
+						return nil, err
+					}
+					if !json.Valid(request) {
+						return nil, errors.New("middleware did not observe a valid chat request")
+					}
+					req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(request)), nil }
+					outbound := request
+					if wireMode == "rewrite" {
+						// Rewrite only this outbound request; the summary must
+						// still use authorised, persisted events.
+						current := "new question"
+						if bytes.Contains(outbound, []byte("follow up")) {
+							current = "follow up"
+						}
+						outbound = bytes.Replace(outbound, []byte(current), []byte("MIDDLEWARE REWROTE INPUT"), 1)
+					}
+					req.Body = io.NopCloser(bytes.NewReader(outbound))
+					req.ContentLength = int64(len(outbound))
+					req.Header.Set("X-Test-Inspected", "true")
+					sawMiddleware.Add(1)
+					return next(req)
+				})),
 		)
 	}
 	primary := openai.New("gpt-4o-mini", primaryOptions...)
 	opts := []llmagent.Option{llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(enabled),
-		llmagent.WithPreTailoringSummaryMaxCalls(3)}
+		llmagent.WithAddSessionSummary(true)}
 	var sawCallbackRewrite atomic.Bool
 	if rewrite {
 		opts = append(opts, llmagent.WithModelCallbacks(model.NewCallbacks().RegisterBeforeModel(
@@ -221,7 +227,7 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 		require.EqualValues(t, 1, sawTransport.Load(), "custom HTTP transport must actually run")
 		require.EqualValues(t, 1, sawSDKDeadline.Load(), "middleware must see the tighter SDK request timeout")
 	}
-	if !enabled || rewrite || wireMode == "rewrite" {
+	if !async || rewrite {
 		// Drain workers so an accidental summary request cannot slip past an
 		// assertion made before asynchronous dispatch.
 		if rewrite {
@@ -235,7 +241,9 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 			t.Fatal(ctx.Err())
 		}
 		unblock()
-		svc.asyncWorker.Stop()
+		if svc.asyncWorker != nil {
+			svc.asyncWorker.Stop()
+		}
 		require.Empty(t, summaryHTTP)
 		current, err := svc.GetSession(ctx, key)
 		require.NoError(t, err)
@@ -250,6 +258,7 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 		t.Fatal(ctx.Err())
 	}
 	text := summaryRequest[len(summaryRequest)-1].Content
+	require.NotContains(t, text, "MIDDLEWARE REWROTE INPUT")
 	for _, want := range []string{"A user fact", "Called tool: lookup", "START FACT", "END FACT", "OLD ROUND END"} {
 		require.Contains(t, text, want)
 	}
@@ -298,6 +307,10 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 		t.Fatal(ctx.Err())
 	}
 }
+
+type minimalAsyncSummaryDoer func(*http.Request) (*http.Response, error)
+
+func (f minimalAsyncSummaryDoer) Do(req *http.Request) (*http.Response, error) { return f(req) }
 
 type minimalAsyncSummaryRoundTripper func(*http.Request) (*http.Response, error)
 
@@ -639,7 +652,7 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	secondID := appendMsg("round-two", "agent", model.NewAssistantMessage("SECOND END"))
 
 	primary := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(callBudget), llmagent.WithModel(
+		llmagent.WithPreTailoringSummaryMaxCalls(callBudget), llmagent.WithModel(
 			openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))))
 	r := runner.NewRunner(key.AppName, primary, runner.WithSessionService(svc))
@@ -803,7 +816,7 @@ func TestBoundedAsyncSummaryMySQLNodeB(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 	a := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(1),
+		llmagent.WithPreTailoringSummaryMaxCalls(1),
 		llmagent.WithModel(openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
 			openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))))
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "segment-test"}
@@ -922,7 +935,7 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
 			r := runner.NewRunner(c.key.AppName, llmagent.New("agent", llmagent.WithModel(primary),
 				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-				llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
+				llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
 				runner.WithSessionService(svc))
 			events, err := r.Run(ctx, c.key.UserID, c.key.SessionID, model.NewUserMessage("new question"))
 			if err == nil {
@@ -1028,8 +1041,7 @@ func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool) {
 	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
 	r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
-		llmagent.WithTools([]tool.Tool{function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		llmagent.WithAddSessionSummary(true), llmagent.WithTools([]tool.Tool{function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
 			return "tool result", nil
 		}, function.WithName("fixture"), function.WithDescription("fixture tool"))})), runner.WithSessionService(svc))
 	results, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("new question"))

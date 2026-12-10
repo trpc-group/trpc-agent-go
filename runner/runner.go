@@ -2844,7 +2844,7 @@ func (r *runner) handleEventPersistence(
 }
 
 func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {
-	// The adapter already reported this opted-in recovery as unsafe; do
+	// The adapter already reported this recovery candidate as unsafe; do
 	// not enqueue the same unbound projection and log it a second time.
 	if summaryview.PreTailoringRejected(invocation) {
 		return

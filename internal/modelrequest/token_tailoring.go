@@ -34,9 +34,8 @@ func HasPreTailoringSummary(ctx context.Context) bool {
 
 // Stable diagnostic values for declining an otherwise eligible recovery.
 const (
-	PreTailoringTransportUnconfirmed = "transport_unconfirmed"
-	PreTailoringMessagesOverridden   = "messages_overridden"
-	PreTailoringMessagesMismatch     = "messages_mismatch"
+	PreTailoringMessagesOverridden = "messages_overridden"
+	PreTailoringMessagesMismatch   = "messages_mismatch"
 )
 
 // MatchesPreTailoringSummary rejects adapter inputs modified by model wrappers.

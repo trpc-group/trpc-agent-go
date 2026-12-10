@@ -58,7 +58,7 @@ func preTailoringMaxCalls(n int) int {
 	return min(n, maxPreTailoringSummaryCalls)
 }
 
-// ReportPreTailoringQueueUnavailable reports a skipped opt-in dispatch without
+// ReportPreTailoringQueueUnavailable reports a skipped recovery dispatch without
 // treating it as a primary request error or logging unknown business context.
 func ReportPreTailoringQueueUnavailable(ctx context.Context, reason string) {
 	if !summaryview.IsPreTailoring(ctx) {

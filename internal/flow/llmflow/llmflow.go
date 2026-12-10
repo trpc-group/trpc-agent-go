@@ -108,16 +108,15 @@ func InvocationFilteredTraceableUserToolNames(invocation *agent.Invocation) ([]s
 
 // Options contains configuration options for creating a Flow.
 type Options struct {
-	ChannelBufferSize                   int // Buffer size for event channels (default: 256).
-	ModelCallbacks                      *model.Callbacks
-	BaseModelResolver                   BaseModelResolver
-	ModelSelector                       agent.ModelSelector
-	SyncSummaryIntraRun                 bool
-	AsyncSummaryFromPreTailoringHistory bool
-	PreTailoringSummaryMaxCalls         int
-	EnableContextCompaction             bool
-	ContextCompactionThresholdRatio     float64
-	ToolActivationApplier               ToolActivationApplier
+	ChannelBufferSize               int // Buffer size for event channels (default: 256).
+	ModelCallbacks                  *model.Callbacks
+	BaseModelResolver               BaseModelResolver
+	ModelSelector                   agent.ModelSelector
+	SyncSummaryIntraRun             bool
+	PreTailoringSummaryMaxCalls     int
+	EnableContextCompaction         bool
+	ContextCompactionThresholdRatio float64
+	ToolActivationApplier           ToolActivationApplier
 }
 
 // ToolActivationApplier applies invocation-specific tool activation.
@@ -140,18 +139,17 @@ type BaseModelResolver func(inv *agent.Invocation) ModelBaseResolution
 
 // Flow provides the basic flow implementation.
 type Flow struct {
-	requestProcessors                   []flow.RequestProcessor
-	responseProcessors                  []flow.ResponseProcessor
-	channelBufferSize                   int
-	modelCallbacks                      *model.Callbacks
-	baseModelResolver                   BaseModelResolver
-	modelSelector                       agent.ModelSelector
-	syncSummaryIntraRun                 bool
-	asyncSummaryFromPreTailoringHistory bool
-	preTailoringSummaryMaxCalls         int
-	enableContextCompaction             bool
-	contextCompactionThresholdRatio     float64
-	toolActivationApplier               ToolActivationApplier
+	requestProcessors               []flow.RequestProcessor
+	responseProcessors              []flow.ResponseProcessor
+	channelBufferSize               int
+	modelCallbacks                  *model.Callbacks
+	baseModelResolver               BaseModelResolver
+	modelSelector                   agent.ModelSelector
+	syncSummaryIntraRun             bool
+	preTailoringSummaryMaxCalls     int
+	enableContextCompaction         bool
+	contextCompactionThresholdRatio float64
+	toolActivationApplier           ToolActivationApplier
 }
 
 type contextCompactionTailProcessor interface {
@@ -188,17 +186,16 @@ func New(
 	opts Options,
 ) *Flow {
 	return &Flow{
-		requestProcessors:                   requestProcessors,
-		responseProcessors:                  responseProcessors,
-		channelBufferSize:                   opts.ChannelBufferSize,
-		modelCallbacks:                      opts.ModelCallbacks,
-		baseModelResolver:                   opts.BaseModelResolver,
-		modelSelector:                       opts.ModelSelector,
-		syncSummaryIntraRun:                 opts.SyncSummaryIntraRun,
-		asyncSummaryFromPreTailoringHistory: opts.AsyncSummaryFromPreTailoringHistory,
-		preTailoringSummaryMaxCalls:         opts.PreTailoringSummaryMaxCalls,
-		enableContextCompaction:             opts.EnableContextCompaction,
-		toolActivationApplier:               opts.ToolActivationApplier,
+		requestProcessors:           requestProcessors,
+		responseProcessors:          responseProcessors,
+		channelBufferSize:           opts.ChannelBufferSize,
+		modelCallbacks:              opts.ModelCallbacks,
+		baseModelResolver:           opts.BaseModelResolver,
+		modelSelector:               opts.ModelSelector,
+		syncSummaryIntraRun:         opts.SyncSummaryIntraRun,
+		preTailoringSummaryMaxCalls: opts.PreTailoringSummaryMaxCalls,
+		enableContextCompaction:     opts.EnableContextCompaction,
+		toolActivationApplier:       opts.ToolActivationApplier,
 		contextCompactionThresholdRatio: normalizeContextCompactionThresholdRatio(
 			opts.ContextCompactionThresholdRatio,
 		),
@@ -233,9 +230,7 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			)
 		}
 
-		if f.asyncSummaryFromPreTailoringHistory {
-			summaryview.StartPreTailoringRun(invocation)
-		}
+		summaryview.StartPreTailoringRun(invocation)
 
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
@@ -2948,8 +2943,8 @@ func tokenTailoringCollapsedHistory(
 }
 
 func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *agent.Invocation) (context.Context, *imodelrequest.TokenTailoringObserver) {
-	recoverPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.CanRetainPreTailoring(invocation)
-	mismatchedPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.HasPreTailoringBindingMismatch(invocation)
+	recoverPreTailoring := summaryview.CanRetainPreTailoring(invocation)
+	mismatchedPreTailoring := summaryview.HasPreTailoringBindingMismatch(invocation)
 	if recoverPreTailoring {
 		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
 			return summaryview.MatchesPreTailoringRequest(invocation, req)
@@ -2969,7 +2964,7 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 					reason = imodelrequest.PreTailoringMessagesMismatch
 				}
 				switch reason {
-				case imodelrequest.PreTailoringTransportUnconfirmed, imodelrequest.PreTailoringMessagesOverridden, imodelrequest.PreTailoringMessagesMismatch:
+				case imodelrequest.PreTailoringMessagesOverridden, imodelrequest.PreTailoringMessagesMismatch:
 					summaryview.MarkPreTailoringRejected(invocation)
 					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, RemainingEvents: -1}.Report(ctx)
 					return

@@ -547,7 +547,7 @@ func IsPreTailoring(ctx context.Context) bool {
 	return v != nil && v.preTailoring
 }
 
-// PreTailoringSummaryMaxCalls returns the opting-in agent's per-job setting.
+// PreTailoringSummaryMaxCalls returns the agent's optional per-job setting.
 // A zero value requests the worker default.
 func (v *View) PreTailoringSummaryMaxCalls() int {
 	if v == nil || !v.preTailoring {

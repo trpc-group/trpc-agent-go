@@ -245,6 +245,11 @@ func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, 
 	if s.asyncWorker != nil {
 		return s.asyncWorker.EnqueueJob(ctx, sess, filterKey, force)
 	}
+	if summaryview.IsPreTailoring(ctx) {
+		// Recovery is async-only; do not enter the legacy synchronous fallback.
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
+		return nil
+	}
 
 	// Fallback to synchronous processing with the same detached context that
 	// async workers use.

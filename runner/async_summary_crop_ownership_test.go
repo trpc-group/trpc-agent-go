@@ -104,8 +104,7 @@ func TestRunnerAsyncPreTailoringHistoryIsRootOnly(t *testing.T) {
 				}},
 			}
 			target := llmagent.New("target", llmagent.WithInstruction("instructions"), llmagent.WithModelCallbacks(cb),
-				llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
-				llmagent.WithModel(openai.New("target-model", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+				llmagent.WithAddSessionSummary(true), llmagent.WithModel(openai.New("target-model", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 					openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(180))))
 			var entry agent.Agent = target
 			if isChild {

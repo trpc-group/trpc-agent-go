@@ -1432,8 +1432,8 @@ llmagent.WithMaxHistoryRuns(10)  // 限制历史轮次
 ### 硬裁剪后的异步摘要
 
 使用根 LLMAgent、OpenAI Chat Completions 的内置 MiddleOut 和 MySQL 或 Redis
-的异步摘要时，可以同时开启 `llmagent.WithAddSessionSummary(true)` 和
-`llmagent.WithAsyncSummaryFromPreTailoringHistory(true)`（后者默认关闭）。
+的异步摘要时，会自动回补，不需要额外开关。
+`llmagent.WithAddSessionSummary(true)` 仍只负责把已经保存的摘要注入之后的模型请求。
 
 当真正的预算裁剪删掉了旧轮次时，主请求照旧发送裁后的消息；后台摘要还能用框架已经筛选、
 绑定的裁前历史，不会重读数据库原始历史。最新用户轮保留原文；不向子 Agent、其他分支、
@@ -1448,21 +1448,20 @@ Worker 才跳过完全相同的任务；失败或部分写入都不会阻止后�
 历史范围或起始游标不同的任务仍按原有的落库校验处理。
 分支首次通过回补成功写入后，同一覆盖终点的后续写入（包括普通摘要）不会替换已保存的正文。
 只有覆盖到更晚的终点才能更新，并继续保留这层保护。没有通过回补写过的旧摘要维持原行为。
+无需迁移数据库，但旧版本的摘要写入不识别同边界保护。共享存储升级或回滚时，
+应先排空旧 worker 再切换，不要让新旧版本同时为同一批会话写摘要。
 
 
 每个异步任务默认最多发起 2 次框架摘要模型调用。可用
 `llmagent.WithPreTailoringSummaryMaxCalls(3)`（示例）设置 1 至 4 次。此设置只影响该 Agent 的任务，
 不会单独开启回补。框架处理超窗的重试占用同一额度，SDK 的网络重试不计入。
-此选项不改变同步摘要和硬裁逻辑：未配置异步 worker 或队列已满时跳过。进程重启后不保证续跑。自定义摘要前置 hook、任意 OpenAI 后置请求回调和无法确认的裁剪不走这条路径。
-
-如果业务只需设置 SDK 超时、请求头，或使用已审查的字节透传中间件与 HTTP 客户端，
-可用 `openai.WithSDKRequestTimeout`、`openai.WithHeaders`、
-`openai.WithBytePreservingMiddleware` 和 `openai.WithBytePreservingHTTPClient`。
-客户端选项接受实现 `Do(*http.Request)` 的 `model.HTTPClient`，包括标准 `*http.Client`。
-传入 nil 或带类型的 nil 时仍使用默认客户端工厂。
-不要把会改写模型请求的实现声明成字节透传。适配器会在 SDK 的发送边界核对实际请求体
-中的模型和 `messages`；HTTP 客户端以下的传输是调用方的透传约定，不是 SDK 核验范围。
-通用 SDK/HTTP 选项仍不自动放行；明确覆盖或消息不匹配时只跳过回补，不影响主请求。
+此选项不改变同步摘要和硬裁逻辑：未配置异步 worker 或队列已满时跳过。进程重启后不保证续跑。
+自定义摘要前置 hook 或裁剪前无法绑定到授权历史的输入不走这条路径。
+既有 SDK 超时、日志中间件和 HTTP 客户端可继续通过 `openai.WithOpenAIOptions` 配置，无需迁移。
+裁剪证据来自内置预算裁剪执行点，不扫描 HTTP 请求体，也不检查后续回调。
+回补以已落盘并完成授权绑定的历史为准；后续回调或传输层对单次请求的临时修改不会改变摘要。
+如果某项变换也必须对摘要生效，请在绑定到授权历史前处理，不要只改发出的请求。
+显式通过框架扩展字段覆盖 `messages` 时不回补。
 
 异常以一条 `Session summary recovery result` 记录：区分输入证明、队列/worker 不可用、
 用完预算仍有积压、没有进展以及提交部分后失败；包含已确认段数、剩余事件和模型调用次数。

@@ -1518,9 +1518,9 @@ If your long sessions frequently contain large tool outputs such as search resul
 ### Asynchronous summary after a budget crop
 
 For a root LLMAgent using OpenAI Chat Completions with the built-in MiddleOut
-strategy and asynchronous MySQL or Redis summaries, enable
-`llmagent.WithAddSessionSummary(true)` and
-`llmagent.WithAsyncSummaryFromPreTailoringHistory(true)`. The latter defaults off.
+strategy and asynchronous MySQL or Redis summaries, recovery runs automatically.
+No additional summary recovery option is required. `llmagent.WithAddSessionSummary(true)`
+still controls whether the saved summary is included in later model requests.
 
 The primary model still receives the budget-tailored request. After a known
 budget-only deletion, the background worker may summarize already authorized
@@ -1543,6 +1543,10 @@ Once recovery has committed a branch checkpoint, later same-cutoff writes
 (including ordinary summaries) keep the first stored text unchanged. A
 strictly later cutoff can still advance it and retains this protection.
 Existing summaries without a recovery commit keep their original behavior.
+The persisted format needs no database migration, but old writers do not honor
+the same-cutoff protection. When deploying or rolling back on a shared store,
+drain old workers before switching, and do not let old and new binaries write
+summaries for the same sessions concurrently.
 
 
 A job defaults to at most two framework summary model calls. Set one to four
@@ -1552,17 +1556,15 @@ this allowance; transport SDK retries do not count. A subsequent user turn
 can read the latest persisted checkpoint without waiting for a running slice.
 Synchronous summarization is unchanged. Recovery skips a missing or full
 async queue and does not survive a process restart.
-This path does not apply to custom summary pre-hooks or arbitrary late
-OpenAI request callbacks. For SDK timeouts, headers and reviewed byte-preserving
-routing, use `openai.WithSDKRequestTimeout`, `openai.WithHeaders`,
-`openai.WithBytePreservingMiddleware` or `openai.WithBytePreservingHTTPClient`.
-The client option accepts `model.HTTPClient` (`Do(*http.Request)`), including
-a standard `*http.Client`; nil and typed nil use the default client factory.
-The adapter checks the actual model and messages at the SDK send boundary.
-Transmission below the HTTP client remains the caller's byte-preserving
-contract. Do not use these options to declare a rewriting transport.
-Generic SDK/HTTP options, a messages override, or an unverified body cannot
-enable recovery and do not block the primary request.
+This path does not apply to custom summary pre-hooks or changes that prevent
+binding the request to authorized history before tailoring. Existing SDK timeouts,
+logging middleware and HTTP clients work without migration, for example through
+`openai.WithOpenAIOptions`. Proof is collected at the built-in budget-cropping step,
+not by inspecting the HTTP body or later request callbacks. Recovery summarizes
+authorized history bound to persisted events. Transport or callback changes to a
+single outbound request are not reflected in that history; apply transformations
+that must also hold for summaries before binding the history. An explicit
+framework-level `messages` override is not eligible for recovery.
 
 The versioned `Session summary recovery result` record logs at most one
 abnormal outcome per recovery attempt, with the confirmed segments, remaining

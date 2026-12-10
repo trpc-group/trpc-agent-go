@@ -282,15 +282,14 @@ func New(name string, opts ...Option) *LLMAgent {
 
 	// Create flow with the provided processors and options.
 	flowOpts := llmflow.Options{
-		ChannelBufferSize:                   options.ChannelBufferSize,
-		ModelCallbacks:                      options.ModelCallbacks,
-		BaseModelResolver:                   a.resolveFlowBaseModel,
-		ModelSelector:                       a.modelSelector,
-		SyncSummaryIntraRun:                 options.SyncSummaryIntraRun,
-		AsyncSummaryFromPreTailoringHistory: options.preTailoringSummaryEnabled(),
-		PreTailoringSummaryMaxCalls:         options.preTailoringSummaryMaxCalls,
-		EnableContextCompaction:             options.EnableContextCompaction,
-		ContextCompactionThresholdRatio:     options.ContextCompactionThresholdRatio,
+		ChannelBufferSize:               options.ChannelBufferSize,
+		ModelCallbacks:                  options.ModelCallbacks,
+		BaseModelResolver:               a.resolveFlowBaseModel,
+		ModelSelector:                   a.modelSelector,
+		SyncSummaryIntraRun:             options.SyncSummaryIntraRun,
+		PreTailoringSummaryMaxCalls:     options.preTailoringSummaryMaxCalls,
+		EnableContextCompaction:         options.EnableContextCompaction,
+		ContextCompactionThresholdRatio: options.ContextCompactionThresholdRatio,
 	}
 	if len(options.toolActivationRules) > 0 {
 		flowOpts.ToolActivationApplier = a.applyToolActivation

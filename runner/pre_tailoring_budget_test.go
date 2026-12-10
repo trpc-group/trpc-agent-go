@@ -32,23 +32,23 @@ type recordPreTailoringBudgetService struct {
 }
 
 func (s *recordPreTailoringBudgetService) EnqueueSummaryJob(ctx context.Context, _ *session.Session, _ string, _ bool) error {
-	if view, ok := summaryview.FromContext(ctx); ok {
+	if view, ok := summaryview.FromContext(ctx); ok && summaryview.IsPreTailoring(ctx) {
 		s.budgets <- view.PreTailoringSummaryMaxCalls()
 	}
 	return nil
 }
 
-func TestRunnerCarriesPreTailoringSummaryBudgetOnlyWithOptIn(t *testing.T) {
+func TestRunnerCarriesOptionalPreTailoringSummaryBudget(t *testing.T) {
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"id":"chat","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
 	}))
 	t.Cleanup(gateway.Close)
 	for _, tc := range []struct {
-		enabled bool
-		want    int
-	}{{true, 3}, {false, 0}} {
-		t.Run(fmt.Sprint(tc.enabled), func(t *testing.T) {
+		limit int
+		want  int
+	}{{3, 3}, {0, 0}} {
+		t.Run(fmt.Sprint(tc.limit), func(t *testing.T) {
 			ctx := context.Background()
 			base := inmemory.NewSessionService()
 			t.Cleanup(func() { require.NoError(t, base.Close()) })
@@ -68,11 +68,15 @@ func TestRunnerCarriesPreTailoringSummaryBudgetOnlyWithOptIn(t *testing.T) {
 				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: m}}}
 				require.NoError(t, base.AppendEvent(ctx, old, e))
 			}
-			r := runner.NewRunner(key.AppName, llmagent.New("agent",
+			opts := []llmagent.Option{
 				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-				llmagent.WithAsyncSummaryFromPreTailoringHistory(tc.enabled), llmagent.WithPreTailoringSummaryMaxCalls(3),
 				llmagent.WithModel(openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(gateway.URL),
-					openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400)))), runner.WithSessionService(svc))
+					openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))),
+			}
+			if tc.limit > 0 {
+				opts = append(opts, llmagent.WithPreTailoringSummaryMaxCalls(tc.limit))
+			}
+			r := runner.NewRunner(key.AppName, llmagent.New("agent", opts...), runner.WithSessionService(svc))
 			out, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("question"))
 			require.NoError(t, err)
 			for e := range out {

@@ -364,9 +364,8 @@ type Options struct {
 
 	// AddSessionSummary controls whether to include the current branch summary
 	// when available (default: false).
-	AddSessionSummary                   bool
-	asyncSummaryFromPreTailoringHistory bool
-	// preTailoringSummaryMaxCalls bounds each opted-in asynchronous recovery job.
+	AddSessionSummary bool
+	// preTailoringSummaryMaxCalls bounds each asynchronous recovery job.
 	preTailoringSummaryMaxCalls int
 	// SessionSummaryInjectionMode controls where session summaries are injected.
 	// Default is "system" (SessionSummaryInjectionSystem). In user mode, the
@@ -1776,17 +1775,6 @@ func WithAddSessionSummary(addSummary bool) Option {
 	return func(opts *Options) {
 		opts.AddSessionSummary = addSummary
 	}
-}
-
-func (o Options) preTailoringSummaryEnabled() bool {
-	return o.AddSessionSummary && o.asyncSummaryFromPreTailoringHistory
-}
-
-// WithAsyncSummaryFromPreTailoringHistory lets a root agent's asynchronous
-// summary use the approved history preceding a verified budget-only crop.
-// Enable session summary injection and an asynchronous summary worker as well.
-func WithAsyncSummaryFromPreTailoringHistory(enable bool) Option {
-	return func(opts *Options) { opts.asyncSummaryFromPreTailoringHistory = enable }
 }
 
 // WithPreTailoringSummaryMaxCalls sets the per-job model call limit for
