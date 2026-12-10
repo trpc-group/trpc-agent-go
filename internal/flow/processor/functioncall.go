@@ -3030,16 +3030,8 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	// Admission failures stop the batch; errors from attempted tools retain
 	// their existing result-message behavior.
 	if err != nil {
-		var rejected *toolAdmissionError
-		if errors.As(err, &rejected) {
-			execution.shouldIgnoreError = false
-			return execution, err
-		}
-		if _, ok := agent.AsStopError(err); ok {
-			execution.shouldIgnoreError = false
-			return execution, err
-		}
-		execution.shouldIgnoreError = true
+		_, stopped := agent.AsStopError(err)
+		execution.shouldIgnoreError = !stopped && !isToolAdmissionError(err)
 		return execution, err
 	}
 	execution.shouldIgnoreError = true

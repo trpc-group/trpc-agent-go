@@ -6189,6 +6189,15 @@ type singleToolCallConfig struct {
 	resultContents     []toolResultOutput
 }
 
+// checkNativeArguments leaves cancellation to the normal graph admission path.
+func (c singleToolCallConfig) checkNativeArguments(ctx context.Context) error {
+	if c.toolCallSourceData == nil || ctx.Err() != nil {
+		return nil
+	}
+	return responseshistory.CheckLocalCallArguments(c.toolCallSourceData.Protocol,
+		c.ToolCall.Function.Name, c.ToolCall.Function.Arguments)
+}
+
 // executeSingleToolCall executes a single tool call with event emission.
 func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (model.Message, error) {
 	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
@@ -6201,13 +6210,10 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 
 	// A rejected argument string is a tool result, not a graph node failure.
 	// No tool started, so no callback, tool-start event or retry is necessary.
-	if data := config.toolCallSourceData; data != nil && ctx.Err() == nil {
-		args := config.ToolCall.Function.Arguments
-		if err := responseshistory.CheckLocalCallArguments(data.Protocol, name, args); err != nil {
-			recordGraphToolExecutionTrace(ctx, originalInvocation, traceStepID, config.TraceRecorder,
-				config.ToolCallIndex, name, id, args, nil, nil, err)
-			return model.NewToolMessage(id, name, err.Error()), nil
-		}
+	if err := config.checkNativeArguments(ctx); err != nil {
+		recordGraphToolExecutionTrace(ctx, originalInvocation, traceStepID, config.TraceRecorder,
+			config.ToolCallIndex, name, id, config.ToolCall.Function.Arguments, nil, nil, err)
+		return model.NewToolMessage(id, name, err.Error()), nil
 	}
 
 	startTime := time.Now()

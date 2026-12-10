@@ -306,7 +306,7 @@ func TestNativeMalformedArgumentsAreNotInventedForAnotherProtocol(t *testing.T) 
 	for _, args := range []string{"", "{", "[]", "null"} {
 		raw, err := json.Marshal(args)
 		require.NoError(t, err)
-		message := responsesHistory(`[{"type":"function_call","call_id":"call","name":"lookup","arguments":` + string(raw) + `}]`)
+		message := responsesHistory(`[{"type":"function_call","id":"item-id","call_id":"call","name":"lookup","arguments":` + string(raw) + `}]`)
 		message.ToolCalls = []model.ToolCall{{ID: "call", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(args)}}}
 		items, err := ReadCompleted(message.ProviderData.Payload)
 		require.NoError(t, err)
@@ -314,7 +314,7 @@ func TestNativeMalformedArgumentsAreNotInventedForAnotherProtocol(t *testing.T) 
 		require.NoError(t, err)
 		require.Equal(t, args, original)
 		_, _, err = new(Projector).ProjectMessage(message)
-		require.ErrorContains(t, err, `function call "call": its original arguments are not a JSON object`)
+		require.EqualError(t, err, `item 0: function_call item "item-id" has invalid JSON arguments`)
 		require.Equal(t, args, string(message.ToolCalls[0].Function.Arguments))
 	}
 }

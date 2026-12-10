@@ -47,15 +47,15 @@ const toolResultNativeMultiOutput = `[
 ]`
 
 type toolResultNativeTransport struct {
-	calls    atomic.Int32
-	requests chan json.RawMessage
-	outputs  []string
+	calls       atomic.Int32
+	requests    chan json.RawMessage
+	firstOutput string
 }
 
-func newToolResultNativeTransport(outputs ...string) *toolResultNativeTransport {
+func newToolResultNativeTransport(firstOutput string) *toolResultNativeTransport {
 	return &toolResultNativeTransport{
-		requests: make(chan json.RawMessage, len(outputs)+2),
-		outputs:  outputs,
+		requests:    make(chan json.RawMessage, 4),
+		firstOutput: firstOutput,
 	}
 }
 
@@ -68,7 +68,7 @@ func (rt *toolResultNativeTransport) RoundTrip(req *http.Request) (*http.Respons
 		return nil, err
 	}
 	call := rt.calls.Add(1)
-	if int(call) > len(rt.outputs)+2 {
+	if call > 3 {
 		return nil, fmt.Errorf("unexpected model request %d", call)
 	}
 	select {
@@ -77,8 +77,8 @@ func (rt *toolResultNativeTransport) RoundTrip(req *http.Request) (*http.Respons
 		return nil, fmt.Errorf("model request capture buffer is full")
 	}
 	responseBody := `{"id":"result_answer","status":"completed","output":[{"type":"message","id":"msg_result_answer","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}]}`
-	if int(call) <= len(rt.outputs) {
-		responseBody = fmt.Sprintf(`{"id":"result_tool_%d","status":"completed","output":%s}`, call, rt.outputs[call-1])
+	if call == 1 {
+		responseBody = `{"id":"result_tool","status":"completed","output":` + rt.firstOutput + `}`
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -456,79 +456,97 @@ func TestToolResultNativeAfterToolMessagesRewriteAndParallelPanicContinueAfterSQ
 }
 
 func TestRunnerRecoversFromMalformedNativeFunctionArguments(t *testing.T) {
-	// A complete output item can carry an incomplete JSON object as a string.
-	// One sibling is valid; the model's next response corrects only the bad call.
+	for _, stream := range []bool{false, true} {
+		for _, parallel := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/parallel=%t", stream, parallel), func(t *testing.T) {
+				testRunnerArgumentRecovery(t, stream, parallel)
+			})
+		}
+	}
+}
+
+func testRunnerArgumentRecovery(t *testing.T, stream, parallel bool) {
+	t.Helper()
+	// These are complete, correlated items. Only their arguments are bad.
+	// One sibling is valid; the next model response corrects one bad call.
 	const batch = `[
 		{"type":"message","id":"msg_plan","role":"assistant","status":"completed","content":[{"type":"output_text","text":"checking both"}]},
 		{"type":"function_call","call_id":"bad","name":"calculator","arguments":"{\"a\":7"},
-		{"type":"function_call","call_id":"good","name":"calculator","arguments":"{\"a\":2}"}
+		{"type":"function_call","call_id":"good","name":"calculator","arguments":"{\"a\":2}"},
+		{"type":"function_call","call_id":"array","name":"calculator","arguments":"[]"}
 	]`
 	const corrected = `[{"type":"function_call","call_id":"fixed","name":"calculator","arguments":"{\"a\":7}"}]`
-	for _, parallel := range []bool{false, true} {
-		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
-			rt := newToolResultNativeTransport(batch, corrected)
-			var executions, before atomic.Int32
-			callbacks := tool.NewCallbacks().RegisterBeforeTool(func(context.Context, *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
-				before.Add(1)
-				return nil, nil
-			})
-			a := llmagent.New("native", llmagent.WithModel(toolResultNativeModel(rt)),
-				llmagent.WithTools([]tool.Tool{integrationCalculator(&executions)}), llmagent.WithEnableParallelTools(parallel),
-				llmagent.WithToolCallbacks(callbacks))
-			path := filepath.Join(t.TempDir(), "args.db")
-			svc := openToolResultNativeSQLite(t, path)
-			r := runner.NewRunner("native", a, runner.WithSessionService(svc))
-			t.Cleanup(func() { _ = r.Close() })
-			events := runToolResultNative(t, r, "calculate both", agent.WithToolCallArgumentsJSONRepairEnabled(true))
-			require.Empty(t, toolResultNativeErrors(events))
-			require.EqualValues(t, 3, rt.calls.Load())
-			require.EqualValues(t, 2, before.Load(), "the rejected call must not enter even a before-tool callback")
-			require.EqualValues(t, 2, executions.Load(), "only the valid sibling and later correction may execute")
-			<-rt.requests
-			check := func(input json.RawMessage, hasCorrection bool) {
-				t.Helper()
-				var items []struct {
-					Type      string `json:"type"`
-					CallID    string `json:"call_id"`
-					Arguments string `json:"arguments"`
-					Output    string `json:"output"`
-				}
-				require.NoError(t, json.Unmarshal(input, &items))
-				calls, results := map[string]string{}, map[string]string{}
-				for _, item := range items {
-					switch item.Type {
-					case "function_call":
-						require.NotContains(t, calls, item.CallID)
-						calls[item.CallID] = item.Arguments
-					case "function_call_output":
-						require.NotContains(t, results, item.CallID)
-						results[item.CallID] = item.Output
-					}
-				}
-				require.Contains(t, string(input), "checking both")
-				require.Equal(t, `{"a":7`, calls["bad"], "never rewrite the original call to an executable object")
-				require.Contains(t, results["bad"], "was not executed: arguments must be a JSON object")
-				require.Equal(t, `{"a":2}`, calls["good"])
-				require.Equal(t, "3", results["good"])
-				if hasCorrection {
-					require.Equal(t, `{"a":7}`, calls["fixed"])
-					require.Equal(t, "8", results["fixed"])
-				} else {
-					require.NotContains(t, calls, "fixed")
-				}
-				require.Len(t, results, len(calls))
+	const answer = `[{"type":"message","id":"msg_done","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done"}]}]`
+	fixture, srv := newSearchServer(t, batch, corrected, answer, answer)
+	var executions, before atomic.Int32
+	callbacks := tool.NewCallbacks().RegisterBeforeTool(func(context.Context, *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+		before.Add(1)
+		return nil, nil
+	})
+	a := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
+		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+		llmagent.WithTools([]tool.Tool{integrationCalculator(&executions)}), llmagent.WithEnableParallelTools(parallel),
+		llmagent.WithToolCallbacks(callbacks))
+	path := filepath.Join(t.TempDir(), "args.db")
+	svc := openToolResultNativeSQLite(t, path)
+	r := runner.NewRunner("native", a, runner.WithSessionService(svc))
+	t.Cleanup(func() { _ = r.Close() })
+	events := runToolResultNative(t, r, "calculate both", agent.WithToolCallArgumentsJSONRepairEnabled(true))
+	require.Empty(t, toolResultNativeErrors(events))
+	require.Equal(t, "done", finalText(events))
+	requests := fixture.requests()
+	require.Len(t, requests, 3)
+	require.EqualValues(t, 2, before.Load(), "the rejected call must not enter even a before-tool callback")
+	require.EqualValues(t, 2, executions.Load(), "only the valid sibling and later correction may execute")
+	check := func(input json.RawMessage, hasCorrection bool) {
+		t.Helper()
+		var items []struct {
+			Type      string `json:"type"`
+			CallID    string `json:"call_id"`
+			Arguments string `json:"arguments"`
+			Output    string `json:"output"`
+		}
+		require.NoError(t, json.Unmarshal(input, &items))
+		calls, results := map[string]string{}, map[string]string{}
+		for _, item := range items {
+			switch item.Type {
+			case "function_call":
+				require.NotContains(t, calls, item.CallID)
+				calls[item.CallID] = item.Arguments
+			case "function_call_output":
+				require.NotContains(t, results, item.CallID)
+				results[item.CallID] = item.Output
 			}
-			check(<-rt.requests, false)
-			check(<-rt.requests, true)
-
-			require.NoError(t, r.Close())
-			require.NoError(t, svc.Close())
-			svc = openToolResultNativeSQLite(t, path)
-			r = runner.NewRunner("native", a, runner.WithSessionService(svc))
-			require.Empty(t, toolResultNativeErrors(runToolResultNative(t, r, "explain")))
-			require.EqualValues(t, 4, rt.calls.Load())
-			check(<-rt.requests, true)
-			require.EqualValues(t, 2, executions.Load(), "replaying history must not re-execute completed calls")
-		})
+		}
+		require.Contains(t, string(input), "checking both")
+		require.Equal(t, `{"a":7`, calls["bad"], "never rewrite the original call to an executable object")
+		require.Contains(t, results["bad"], "was not executed: arguments must be a JSON object")
+		require.Equal(t, "[]", calls["array"])
+		require.Contains(t, results["array"], "was not executed: arguments must be a JSON object")
+		require.Equal(t, `{"a":2}`, calls["good"])
+		require.Equal(t, "3", results["good"])
+		if hasCorrection {
+			require.Len(t, calls, 4)
+			require.Equal(t, `{"a":7}`, calls["fixed"])
+			require.Equal(t, "8", results["fixed"])
+		} else {
+			require.Len(t, calls, 3)
+			require.NotContains(t, calls, "fixed")
+		}
+		require.Len(t, results, len(calls))
 	}
+	check(requests[1]["input"], false)
+	check(requests[2]["input"], true)
+
+	require.NoError(t, r.Close())
+	require.NoError(t, svc.Close())
+	svc = openToolResultNativeSQLite(t, path)
+	r = runner.NewRunner("native", a, runner.WithSessionService(svc))
+	events = runToolResultNative(t, r, "explain")
+	require.Empty(t, toolResultNativeErrors(events))
+	require.Equal(t, "done", finalText(events))
+	requests = fixture.requests()
+	require.Len(t, requests, 4)
+	check(requests[3]["input"], true)
+	require.EqualValues(t, 2, executions.Load(), "replaying history must not re-execute completed calls")
 }
