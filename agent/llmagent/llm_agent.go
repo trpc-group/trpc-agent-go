@@ -288,7 +288,7 @@ func New(name string, opts ...Option) *LLMAgent {
 		ModelSelector:                       a.modelSelector,
 		SyncSummaryIntraRun:                 options.SyncSummaryIntraRun,
 		AsyncSummaryFromPreTailoringHistory: options.preTailoringSummaryEnabled(),
-		PreTailoringSummaryMaxCalls:         options.PreTailoringSummaryMaxCalls,
+		PreTailoringSummaryMaxCalls:         options.preTailoringSummaryMaxCalls,
 		EnableContextCompaction:             options.EnableContextCompaction,
 		ContextCompactionThresholdRatio:     options.ContextCompactionThresholdRatio,
 	}

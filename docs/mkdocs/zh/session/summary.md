@@ -1458,6 +1458,8 @@ Worker 才跳过完全相同的任务；失败或部分写入都不会阻止后�
 如果业务只需设置 SDK 超时、请求头，或使用已审查的字节透传中间件与 HTTP 客户端，
 可用 `openai.WithSDKRequestTimeout`、`openai.WithHeaders`、
 `openai.WithBytePreservingMiddleware` 和 `openai.WithBytePreservingHTTPClient`。
+客户端选项接受实现 `Do(*http.Request)` 的 `model.HTTPClient`，包括标准 `*http.Client`。
+传入 nil 或带类型的 nil 时仍使用默认客户端工厂。
 不要把会改写模型请求的实现声明成字节透传。适配器会在 SDK 的发送边界核对实际请求体
 中的模型和 `messages`；HTTP 客户端以下的传输是调用方的透传约定，不是 SDK 核验范围。
 通用 SDK/HTTP 选项仍不自动放行；明确覆盖或消息不匹配时只跳过回补，不影响主请求。

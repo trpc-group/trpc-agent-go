@@ -12,7 +12,7 @@ package openai
 
 import (
 	"context"
-	"net/http"
+	"reflect"
 	"time"
 
 	openai "github.com/openai/openai-go"
@@ -90,7 +90,7 @@ type options struct {
 	// Options for the OpenAI client.
 	OpenAIOptions            []openaiopt.RequestOption
 	rawOpenAIOptions         bool
-	bytePreservingHTTPClient *http.Client
+	bytePreservingHTTPClient model.HTTPClient
 	// Extra fields to be added to the HTTP request body.
 	ExtraFields map[string]any
 	// Variant for model-specific behavior.
@@ -307,11 +307,23 @@ func WithOpenAIOptions(openaiOpts ...openaiopt.RequestOption) Option {
 }
 
 // WithBytePreservingHTTPClient installs a caller-audited HTTP client. Its
-// Transport and redirects must send the exact supplied JSON body unchanged.
-// The adapter can verify the SDK boundary, not a custom RoundTripper, proxy
-// or gateway. This replaces the default HTTP client factory. Raw
+// Do implementation and any downstream transport or redirects must send the
+// supplied JSON body unchanged. Verification covers the SDK boundary, not
+// a custom client, proxy or gateway. A non-nil client replaces the default
+// HTTP client factory; nil or a typed nil uses that factory. Raw
 // WithOpenAIOptions/WithHTTPClientOptions remain unconfirmed.
-func WithBytePreservingHTTPClient(client *http.Client) Option {
+func WithBytePreservingHTTPClient(client model.HTTPClient) Option {
+	// Preserve the default-client behavior of a nil *http.Client, and
+	// apply it to typed nil implementations of the wider Do interface.
+	if client != nil {
+		value := reflect.ValueOf(client)
+		switch value.Kind() {
+		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+			if value.IsNil() {
+				client = nil
+			}
+		}
+	}
 	return func(opts *options) { opts.bytePreservingHTTPClient = client }
 }
 

@@ -29,6 +29,16 @@ import (
 // nevertheless a caller-provided strategy and cannot establish proof.
 type embeddedMiddleOutStrategy struct{ *model.MiddleOutStrategy }
 
+// proofDoOnlyClient represents named/proxy clients that implement Do without
+// inheriting any other methods from *http.Client.
+type proofDoOnlyClient struct {
+	do func(*http.Request) (*http.Response, error)
+}
+
+func (c *proofDoOnlyClient) Do(r *http.Request) (*http.Response, error) {
+	return c.do(r)
+}
+
 func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -48,6 +58,10 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 			extra: []Option{WithTailoringStrategy(model.NewHeadOutStrategy(model.NewSimpleTokenCounter()))}},
 		{name: "typed headers"},
 		{name: "audited timeout client middleware"},
+		{name: "audited Do-only client", stream: true},
+		{name: "nil audited client falls back", extra: []Option{WithBytePreservingHTTPClient(nil)}},
+		{name: "typed nil HTTP client falls back", extra: []Option{WithBytePreservingHTTPClient((*http.Client)(nil))}},
+		{name: "typed nil Do client falls back", extra: []Option{WithBytePreservingHTTPClient((*proofDoOnlyClient)(nil))}},
 		{name: "opaque read-only callback", extra: []Option{WithChatRequestCallback(func(context.Context, *sdk.ChatCompletionNewParams) {})}, reason: modelrequest.PreTailoringTransportUnconfirmed},
 		{name: "opaque JSON callback", extra: []Option{WithChatRequestJSONCallback(func(context.Context, []byte, error) {})}, reason: modelrequest.PreTailoringTransportUnconfirmed},
 		{name: "raw SDK option", extra: []Option{WithOpenAIOptions(openaiopt.WithHeader("X-Example", "opaque"))}, reason: modelrequest.PreTailoringTransportUnconfirmed},
@@ -89,6 +103,16 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					case "audited timeout client middleware":
 						options = append(options, WithBytePreservingHTTPClient(&http.Client{Timeout: time.Second}),
 							WithSDKRequestTimeout(time.Second), WithBytePreservingMiddleware(replayChatProofFixtureBody(false)))
+					case "audited Do-only client":
+						client := &http.Client{Timeout: time.Second}
+						options = append(options,
+							WithBytePreservingHTTPClient(&proofDoOnlyClient{do: func(req *http.Request) (*http.Response, error) {
+								req.Header.Set("X-Test-HTTP-Client", "do-only")
+								return client.Do(req)
+							}}),
+							WithSDKRequestTimeout(time.Second),
+							WithBytePreservingMiddleware(replayChatProofFixtureBody(false)),
+						)
 					case "late typed middleware rewrite":
 						options = append(options, WithBytePreservingMiddleware(replayChatProofFixtureBody(true)))
 					}
@@ -124,6 +148,9 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					}
 					if tc.name == "typed headers" {
 						require.Equal(t, "typed", (<-headers).Get("X-Example"))
+					}
+					if tc.name == "audited Do-only client" {
+						require.Equal(t, "do-only", (<-headers).Get("X-Test-HTTP-Client"))
 					}
 					records := obs.Snapshot()
 					require.Len(t, records, 1)

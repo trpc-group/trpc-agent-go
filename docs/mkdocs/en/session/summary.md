@@ -1556,6 +1556,8 @@ This path does not apply to custom summary pre-hooks or arbitrary late
 OpenAI request callbacks. For SDK timeouts, headers and reviewed byte-preserving
 routing, use `openai.WithSDKRequestTimeout`, `openai.WithHeaders`,
 `openai.WithBytePreservingMiddleware` or `openai.WithBytePreservingHTTPClient`.
+The client option accepts `model.HTTPClient` (`Do(*http.Request)`), including
+a standard `*http.Client`; nil and typed nil use the default client factory.
 The adapter checks the actual model and messages at the SDK send boundary.
 Transmission below the HTTP client remains the caller's byte-preserving
 contract. Do not use these options to declare a rewriting transport.

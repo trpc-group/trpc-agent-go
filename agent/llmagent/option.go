@@ -365,9 +365,9 @@ type Options struct {
 	// AddSessionSummary controls whether to include the current branch summary
 	// when available (default: false).
 	AddSessionSummary                   bool
-	AsyncSummaryFromPreTailoringHistory bool
-	// PreTailoringSummaryMaxCalls bounds each opted-in asynchronous recovery job.
-	PreTailoringSummaryMaxCalls int
+	asyncSummaryFromPreTailoringHistory bool
+	// preTailoringSummaryMaxCalls bounds each opted-in asynchronous recovery job.
+	preTailoringSummaryMaxCalls int
 	// SessionSummaryInjectionMode controls where session summaries are injected.
 	// Default is "system" (SessionSummaryInjectionSystem). In user mode, the
 	// summary participates in token-budget trimming.
@@ -1779,14 +1779,14 @@ func WithAddSessionSummary(addSummary bool) Option {
 }
 
 func (o Options) preTailoringSummaryEnabled() bool {
-	return o.AddSessionSummary && o.AsyncSummaryFromPreTailoringHistory
+	return o.AddSessionSummary && o.asyncSummaryFromPreTailoringHistory
 }
 
 // WithAsyncSummaryFromPreTailoringHistory lets a root agent's asynchronous
 // summary use the approved history preceding a verified budget-only crop.
 // Enable session summary injection and an asynchronous summary worker as well.
 func WithAsyncSummaryFromPreTailoringHistory(enable bool) Option {
-	return func(opts *Options) { opts.AsyncSummaryFromPreTailoringHistory = enable }
+	return func(opts *Options) { opts.asyncSummaryFromPreTailoringHistory = enable }
 }
 
 // WithPreTailoringSummaryMaxCalls sets the per-job model call limit for
@@ -1794,7 +1794,7 @@ func WithAsyncSummaryFromPreTailoringHistory(enable bool) Option {
 // Values at or below zero use the default (2); values above 4 are capped at 4.
 // Framework overflow retries count toward the limit; SDK retries don't.
 func WithPreTailoringSummaryMaxCalls(n int) Option {
-	return func(opts *Options) { opts.PreTailoringSummaryMaxCalls = n }
+	return func(opts *Options) { opts.preTailoringSummaryMaxCalls = n }
 }
 
 // WithSessionSummaryInjectionMode sets where session summaries are injected.
