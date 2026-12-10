@@ -45,6 +45,17 @@ const (
 	eventError                         = "error"
 )
 
+// Some relays put an SSE keepalive comment inside an unnamed data field.
+// Never treat arbitrary non-JSON data or a named event as a comment.
+func isRelayedKeepalive(eventType string, data []byte) bool {
+	if eventType != "" || len(data) == 0 || data[0] != ':' {
+		return false
+	}
+	label := bytes.Trim(data[1:], " \t")
+	return len(label) == 0 || bytes.EqualFold(label, []byte("ping")) ||
+		bytes.EqualFold(label, []byte("keep-alive"))
+}
+
 func (m *Model) handleStreaming(
 	ctx context.Context,
 	params responses.ResponseNewParams,
@@ -75,8 +86,9 @@ func (m *Model) handleStreaming(
 		if ctx.Err() != nil {
 			return
 		}
-		data := bytes.TrimSpace(decoder.Event().Data)
-		if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		frame := decoder.Event()
+		data := bytes.TrimSpace(frame.Data)
+		if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) || isRelayedKeepalive(frame.Type, data) {
 			continue
 		}
 		var event responses.ResponseStreamEventUnion
