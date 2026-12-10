@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"reflect"
 	"unicode/utf8"
+
+	"trpc.group/trpc-go/trpc-agent-go/model/internal/tailoringproof"
 )
 
 // defaultApproxRunesPerToken is the default approximate runes per token heuristic.
@@ -536,14 +538,12 @@ func startOfUserToolGroup(messages []Message, last int) int {
 // TailorMessages implements middle-out trimming with prefix sum optimization.
 // Preserves system message and last turn, removes messages from the middle.
 func (s *MiddleOutStrategy) TailorMessages(ctx context.Context, messages []Message, maxTokens int) ([]Message, error) {
-	tailored, _, err := s.tailorMessages(ctx, messages, maxTokens, false)
+	observe := tailoringproof.Observer(ctx)
+	tailored, pure, err := s.tailorMessages(ctx, messages, maxTokens, observe != nil)
+	if pure {
+		observe()
+	}
 	return tailored, err
-}
-
-// TailorMessagesWithBudgetCrop also reports whether an actual budget decision
-// removed whole turns without any other change to the surviving messages.
-func (s *MiddleOutStrategy) TailorMessagesWithBudgetCrop(ctx context.Context, messages []Message, maxTokens int) ([]Message, bool, error) {
-	return s.tailorMessages(ctx, messages, maxTokens, true)
 }
 
 func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Message, maxTokens int, observe bool) ([]Message, bool, error) {

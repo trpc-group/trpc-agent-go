@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/model/internal/tailoringproof"
 )
 
 // This is a synthetic mechanism check, not a reconstruction of IMA logs.
@@ -60,8 +61,12 @@ func TestMiddleOutSyntheticIMAShapedBudgetCollapse(t *testing.T) {
 	require.Greater(t, count(source[1:5]), mainBudget, "the oldest complete round must exceed the cap on its own")
 
 	strategy := NewMiddleOutStrategy(counter)
-	outbound, pureCrop, err := strategy.TailorMessagesWithBudgetCrop(ctx, source, mainBudget)
+	pureCrop := false
+	outbound, err := strategy.TailorMessages(tailoringproof.WithObserver(ctx, func() { pureCrop = true }), source, mainBudget)
 	require.NoError(t, err)
+	plain, err := strategy.TailorMessages(ctx, source, mainBudget)
+	require.NoError(t, err)
+	require.Equal(t, plain, outbound)
 	require.True(t, pureCrop)
 	require.Equal(t, []Message{source[0], source[len(source)-1]}, outbound)
 	require.LessOrEqual(t, count(outbound), mainBudget)

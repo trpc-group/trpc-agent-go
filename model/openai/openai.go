@@ -42,6 +42,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	imodel "trpc.group/trpc-go/trpc-agent-go/model/internal/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/internal/modeltailoring"
+	"trpc.group/trpc-go/trpc-agent-go/model/internal/tailoringproof"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -865,13 +866,13 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 	}()
 
 	// Apply token tailoring.
-	var tailored []model.Message
-	var err error
-	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && proof != nil && rejection == "" {
-		tailored, pureBudgetCrop, err = middle.TailorMessagesWithBudgetCrop(ctx, request.Messages, maxInputTokens)
-	} else {
-		tailored, err = m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)
+	tailoringCtx := ctx
+	// Require the exact built-in type. Embedding or delegating to MiddleOut
+	// must not mint proof for an arbitrary strategy that can rewrite input.
+	if _, builtIn := m.tailoringStrategy.(*model.MiddleOutStrategy); builtIn && proof != nil && rejection == "" {
+		tailoringCtx = tailoringproof.WithObserver(ctx, func() { pureBudgetCrop = true })
 	}
+	tailored, err := m.tailoringStrategy.TailorMessages(tailoringCtx, request.Messages, maxInputTokens)
 	if err != nil {
 		pureBudgetCrop = false
 		if len(tailored) > 0 {

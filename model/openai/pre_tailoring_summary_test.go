@@ -25,6 +25,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
+// An embedded implementation returns the same MiddleOut result, but is
+// nevertheless a caller-provided strategy and cannot establish proof.
+type embeddedMiddleOutStrategy struct{ *model.MiddleOutStrategy }
+
 func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -32,8 +36,16 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 		reason     string
 		rewrite    bool
 		unapproved bool
+		noProof    bool
+		stream     bool
 	}{
 		{name: "default"},
+		{name: "stream with proof", stream: true},
+		{name: "stream without proof opt-in", noProof: true, stream: true},
+		{name: "stream with embedded strategy", noProof: true, stream: true,
+			extra: []Option{WithTailoringStrategy(&embeddedMiddleOutStrategy{model.NewMiddleOutStrategy(model.NewSimpleTokenCounter())})}},
+		{name: "custom HeadOut strategy", noProof: true,
+			extra: []Option{WithTailoringStrategy(model.NewHeadOutStrategy(model.NewSimpleTokenCounter()))}},
 		{name: "typed headers"},
 		{name: "audited timeout client middleware"},
 		{name: "opaque read-only callback", extra: []Option{WithChatRequestCallback(func(context.Context, *sdk.ChatCompletionNewParams) {})}, reason: modelrequest.PreTailoringTransportUnconfirmed},
@@ -60,6 +72,11 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 						}
 						bodies <- string(body)
 						headers <- r.Header.Clone()
+						if tc.stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = io.WriteString(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+							return
+						}
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = io.WriteString(w, `{"id":"fixture","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
 					}))
@@ -80,8 +97,11 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 						model.NewSystemMessage("instruction"), model.NewUserMessage(strings.Repeat("old question ", 200)),
 						model.NewAssistantMessage("old answer"), model.NewUserMessage("new question"),
 					}}
+					req.Stream = tc.stream
 					ctx, obs := modelrequest.ObserveTokenTailoring(context.Background(), nil)
-					ctx = modelrequest.WithPreTailoringSummary(ctx, func(*model.Request) bool { return !tc.unapproved })
+					if tc.name != "stream without proof opt-in" {
+						ctx = modelrequest.WithPreTailoringSummary(ctx, func(*model.Request) bool { return !tc.unapproved })
+					}
 					assert := func(resp *model.Response) bool { require.Nil(t, resp.Error); return true }
 					if iter {
 						seq, err := m.GenerateContentIter(ctx, req)
@@ -108,7 +128,7 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					records := obs.Snapshot()
 					require.Len(t, records, 1)
 					require.Equal(t, 2, records[0].AfterMessages)
-					require.Equal(t, tc.reason == "", records[0].PureBudgetCrop)
+					require.Equal(t, tc.reason == "" && !tc.noProof, records[0].PureBudgetCrop)
 					require.Equal(t, tc.reason, records[0].PreTailoringRejection)
 				})
 			}
