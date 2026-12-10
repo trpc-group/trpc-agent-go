@@ -666,10 +666,18 @@ func (in summaryPromptInput) characterCount() int {
 	return len(in.conversationText) + len(in.previousSummary)
 }
 
+func (s *sessionSummarizer) hasSummaryInputHooks() bool {
+	return s.preHook != nil || s.modelCallbacks != nil && len(s.modelCallbacks.BeforeModel) != 0
+}
+
+func (s *sessionSummarizer) hasDefaultToolProjection() bool {
+	return s.modelCallbacks == nil && s.toolResultFormatter == nil && s.toolCallFormatter == nil
+}
+
 // Summarize generates a summary without modifying the session events.
 func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session) (string, error) {
 	preTailoring := summaryview.IsPreTailoring(ctx)
-	if preTailoring && (s.preHook != nil || s.modelCallbacks != nil && len(s.modelCallbacks.BeforeModel) != 0) {
+	if preTailoring && s.hasSummaryInputHooks() {
 		// These hooks can replace the model input or model response without
 		// preserving its approved source mapping. Do not advance a cutoff.
 		return "", errors.New("pre-tailoring summary input hooks are unsupported")
@@ -740,9 +748,8 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		// Pre-summary hooks may rewrite the source text independently of the
 		// event slice. Without an explicit mapping, advancing a partial event
 		// boundary would not prove what the model actually summarized.
-		allowPrefix: s.preHook == nil,
-		allowToolProjection: preTailoring && s.modelCallbacks == nil &&
-			s.toolResultFormatter == nil && s.toolCallFormatter == nil,
+		allowPrefix:         s.preHook == nil,
+		allowToolProjection: preTailoring && s.hasDefaultToolProjection(),
 	}
 	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
 	if err != nil {

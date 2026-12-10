@@ -11,17 +11,25 @@ package modelrequest
 import (
 	"context"
 	"sync"
+
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 type tokenTailoringObserverKey struct{}
 type preTailoringSummaryKey struct{}
 
-func WithPreTailoringSummary(ctx context.Context) context.Context {
-	return context.WithValue(ctx, preTailoringSummaryKey{}, true)
+// WithPreTailoringSummary carries an exact authorized-history check into the adapter.
+func WithPreTailoringSummary(ctx context.Context, approved func(*model.Request) bool) context.Context {
+	return context.WithValue(ctx, preTailoringSummaryKey{}, approved)
 }
 
-func PreTailoringSummaryEnabled(ctx context.Context) bool {
-	return ctx != nil && ctx.Value(preTailoringSummaryKey{}) == true
+// MatchesPreTailoringSummary rejects adapter inputs modified by model wrappers.
+func MatchesPreTailoringSummary(ctx context.Context, req *model.Request) bool {
+	if ctx == nil {
+		return false
+	}
+	approved, _ := ctx.Value(preTailoringSummaryKey{}).(func(*model.Request) bool)
+	return approved != nil && approved(req)
 }
 
 // TokenTailoringRecord describes one provider-side request transformation.

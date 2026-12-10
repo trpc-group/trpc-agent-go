@@ -1532,7 +1532,8 @@ The original event is not changed.
 
 Synchronous summarization is unchanged. Recovery skips a missing or full
 async queue; there is no durable retry after model failure or process restart.
-Custom summary pre-hooks or request callbacks are not used in this path.
+This path does not apply to custom summary pre-hooks, OpenAI late request
+callbacks, or user-defined SDK/HTTP transport options.
 
 ## Summary Format Customization
 

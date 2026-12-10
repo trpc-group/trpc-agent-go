@@ -1776,6 +1776,10 @@ func WithAddSessionSummary(addSummary bool) Option {
 	}
 }
 
+func (o Options) preTailoringSummaryEnabled() bool {
+	return o.AddSessionSummary && o.AsyncSummaryFromPreTailoringHistory
+}
+
 // WithAsyncSummaryFromPreTailoringHistory lets a root agent's asynchronous
 // summary use the approved history preceding a verified budget-only crop.
 // Enable session summary injection and an asynchronous summary worker as well.

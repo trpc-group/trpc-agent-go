@@ -167,9 +167,7 @@ func summaryToolProjections(source *summarySource) []summaryToolProjection {
 			continue
 		}
 		msg := event.Response.Choices[0].Message
-		if msg.Role != model.RoleTool || msg.ToolID == "" || calls[msg.ToolID] != 1 || results[msg.ToolID] != 1 ||
-			len(msg.ContentParts) != 0 || msg.ProviderData != nil || len(msg.ToolCalls) != 0 ||
-			msg.ReasoningContent != "" || msg.ReasoningSignature != "" {
+		if !isPlainToolProjection(msg) || calls[msg.ToolID] != 1 || results[msg.ToolID] != 1 {
 			continue
 		}
 		content := strings.TrimSpace(msg.Content)
@@ -189,6 +187,11 @@ func summaryToolProjections(source *summarySource) []summaryToolProjection {
 	// order preserves earlier work when two candidates have the same size.
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].keep > candidates[j].keep })
 	return candidates
+}
+
+func isPlainToolProjection(m model.Message) bool {
+	return m.Role == model.RoleTool && m.ToolID != "" && len(m.ContentParts) == 0 && m.ProviderData == nil &&
+		len(m.ToolCalls) == 0 && m.ReasoningContent == "" && m.ReasoningSignature == ""
 }
 
 func projectSummaryToolText(text string, keep int) string {

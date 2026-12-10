@@ -287,7 +287,7 @@ func New(name string, opts ...Option) *LLMAgent {
 		BaseModelResolver:                   a.resolveFlowBaseModel,
 		ModelSelector:                       a.modelSelector,
 		SyncSummaryIntraRun:                 options.SyncSummaryIntraRun,
-		AsyncSummaryFromPreTailoringHistory: options.AddSessionSummary && options.AsyncSummaryFromPreTailoringHistory,
+		AsyncSummaryFromPreTailoringHistory: options.preTailoringSummaryEnabled(),
 		EnableContextCompaction:             options.EnableContextCompaction,
 		ContextCompactionThresholdRatio:     options.ContextCompactionThresholdRatio,
 	}

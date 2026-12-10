@@ -573,6 +573,7 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 	headTokens := prefixSum[preservedHead]
 	allRoundsTokens := countTokensForRounds(prefixSum, rounds, keep)
 	currentTotal := headTokens + allRoundsTokens
+	removedRound := false
 
 	lastRoundIdx := len(rounds) - 1
 	// Pre-allocate once, reuse each iteration to avoid repeated allocations.
@@ -598,21 +599,13 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 		removedTokens := countTokensWithPrefixSum(prefixSum, rounds[removeIdx].start, rounds[removeIdx].end)
 		currentTotal -= removedTokens
 		keep[removeIdx] = false
+		removedRound = true
 	}
 
 	result := buildRoundTailoredResult(messages, preservedHead, rounds, keep)
 	final, err := ensureTailoredWithinBudget(ctx, s.tokenCounter, validateAndFixMessageSequence(result), maxTokens)
-	pure := observe && err == nil && len(final) < len(messages) && !slicesAll(keep) && reflect.DeepEqual(result, final)
+	pure := observe && err == nil && len(final) < len(messages) && removedRound && reflect.DeepEqual(result, final)
 	return final, pure, err
-}
-
-func slicesAll(flags []bool) bool {
-	for _, keep := range flags {
-		if !keep {
-			return false
-		}
-	}
-	return true
 }
 
 // HeadOutStrategy deletes messages from the head (oldest first) until within limit.

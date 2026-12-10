@@ -2904,7 +2904,9 @@ func (f *Flow) callLLM(
 	)
 	recoverPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.CanRetainPreTailoring(invocation)
 	if recoverPreTailoring {
-		ctx = imodelrequest.WithPreTailoringSummary(ctx)
+		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
+			return summaryview.MatchesPreTailoringRequest(invocation, req)
+		})
 	}
 	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
 		ctx,

@@ -414,6 +414,7 @@ type Model struct {
 	chatChunkCallback          ChatChunkCallbackFunc
 	chatStreamCompleteCallback ChatStreamCompleteCallbackFunc
 	chatTelemetry              bool
+	hasCustomChatTransport     bool
 	extraFields                map[string]any
 	variant                    Variant
 	variantConfig              variantConfig
@@ -504,6 +505,7 @@ func New(name string, opts ...Option) *Model {
 		chatChunkCallback:          o.ChatChunkCallback,
 		chatStreamCompleteCallback: o.ChatStreamCompleteCallback,
 		chatTelemetry:              o.ChatTelemetry,
+		hasCustomChatTransport:     len(o.OpenAIOptions) > 0 || len(o.HTTPClientOptions) > 0,
 		extraFields:                o.ExtraFields,
 		variant:                    o.Variant,
 		variantConfig:              variantCfg,
@@ -668,7 +670,7 @@ func (m *Model) prepareChatRequest(
 		request = &copyRequest
 	}
 	// Optimize message structure for cache if enabled.
-	canProveCrop := !changed && imodelrequest.PreTailoringSummaryEnabled(ctx)
+	canProveCrop := !changed && m.canProvePreTailoringCrop(ctx, request)
 	if m.optimizeForCache {
 		before := request.Messages
 		request.Messages = m.optimizeMessagesForCache(before)
@@ -693,6 +695,19 @@ func validateLogprobsConfig(request *model.Request) error {
 		return errors.New("openai: top_logprobs requires logprobs to be true")
 	}
 	return nil
+}
+
+// Do not assume that a user-supplied transport or late request callback
+// preserves the framework-approved messages. Those hooks may redact history
+// after the adapter's budget step.
+func (m *Model) canProvePreTailoringCrop(ctx context.Context, request *model.Request) bool {
+	if m.hasCustomChatTransport ||
+		m.chatRequestCallback != nil || m.chatRequestJSONCallback != nil {
+		return false
+	}
+	_, modelOverride := m.extraFields["messages"]
+	_, requestOverride := request.ExtraFields["messages"]
+	return !modelOverride && !requestOverride && imodelrequest.MatchesPreTailoringSummary(ctx, request)
 }
 
 // GenerateContent implements the model.Model interface.
@@ -832,7 +847,7 @@ func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request,
 	// Apply token tailoring.
 	var tailored []model.Message
 	var err error
-	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && len(unchanged) > 0 && unchanged[0] && imodelrequest.PreTailoringSummaryEnabled(ctx) {
+	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && len(unchanged) > 0 && unchanged[0] {
 		tailored, pureBudgetCrop, err = middle.TailorMessagesWithBudgetCrop(ctx, request.Messages, maxInputTokens)
 	} else {
 		tailored, err = m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)

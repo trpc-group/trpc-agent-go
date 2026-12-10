@@ -406,6 +406,22 @@ func CanRetainPreTailoring(inv *agent.Invocation) bool {
 		v.SessionID == inv.Session.ID && v.FilterKey == inv.Session.AppName
 }
 
+// MatchesPreTailoringRequest compares the adapter's input to the already
+// bound history. A model wrapper may have changed it since finalization.
+func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool {
+	if req == nil || !CanRetainPreTailoring(inv) {
+		return false
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	for _, item := range state.view.Items {
+		i := item.RequestIndex
+		if i < 0 || i >= len(req.Messages) || !reflect.DeepEqual(item.Message, req.Messages[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // InvalidateAfterTailoring keeps a proven ordered budget deletion separate
 // from the already-authorized pre-crop history. Unknown mutations discard it.
 func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool) {
