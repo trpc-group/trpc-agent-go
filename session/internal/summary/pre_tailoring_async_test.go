@@ -28,6 +28,7 @@ func asyncApprovedJob(t *testing.T, maxCalls int) (*summaryJob, *summaryview.Vie
 	live := &session.Session{ID: "scope", AppName: "app", UserID: "user"}
 	inv := agent.NewInvocation()
 	inv.Session, inv.AgentName, inv.Branch = live, "root", "root"
+	summaryview.StartPreTailoringRun(inv)
 	history := &summaryview.View{SessionID: live.ID, FilterKey: "app"}
 	var messages []model.Message
 	for i := 0; i < 7; i++ {
@@ -263,4 +264,71 @@ func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
 			require.Contains(t, warn[0], "committed_segments=0, remaining_events=6, model_calls=0")
 		})
 	}
+}
+
+func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
+	job, original := asyncApprovedJob(t, 1)
+	var starts []summaryview.Boundary
+	var expectedTexts []string
+	temporary := errors.New("temporary summary failure")
+	worker := NewAsyncSummaryWorker(AsyncSummaryConfig{
+		PreTailoringWrites: true,
+		CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
+			view, ok := summaryview.FromContext(ctx)
+			require.True(t, ok)
+			starts = append(starts, view.Items[0].Boundary)
+			require.True(t, summarycontext.ReserveModelCall(ctx))
+			prior, ok := PreTailoringExpectedSummary(ctx)
+			require.True(t, ok)
+			text := ""
+			if prior != nil {
+				text = prior.Summary
+			}
+			expectedTexts = append(expectedTexts, text)
+			require.Equal(t, text, view.PreviousSummary)
+			if len(starts) == 1 {
+				return temporary
+			}
+			end := view.Items[1].Boundary
+			sess.Summaries = map[string]*session.Summary{filter: {
+				Summary: fmt.Sprintf("checkpoint-%d", len(starts)), UpdatedAt: end.Timestamp,
+				Boundary: session.NewSummaryBoundaryWithEventID(filter, end.Timestamp, end.EventID),
+			}}
+			_, attempt := BeginAttempt(ctx, sess, filter)
+			attempt.Persisted(PersistStored)
+			return nil
+		},
+	})
+	withEnd := func(n int, sess *session.Session) *summaryJob {
+		view := *original
+		view.Items = view.Items[:n]
+		return &summaryJob{ctx: summaryview.ContextWithView(job.ctx, &view), session: sess, filterKey: job.filterKey}
+	}
+
+	require.ErrorIs(t, worker.runJob(withEnd(2, job.session)), temporary)
+	// An initial failure cannot complete a range. The second attempt covers
+	// and persists the whole range; only then is the identical job skipped.
+	require.NoError(t, worker.runJob(withEnd(2, job.session)))
+	require.NoError(t, worker.runJob(withEnd(2, job.session)))
+	require.Len(t, starts, 2)
+
+	// A different range may advance, but a bounded partial write is not
+	// proof of completion. It must not suppress a later job for that range.
+	require.NoError(t, worker.runJob(withEnd(4, job.session)))
+	require.NoError(t, worker.runJob(withEnd(4, job.session)))
+	require.Len(t, starts, 4)
+	require.Equal(t, original.Items[0].Boundary, starts[2])
+	require.Empty(t, expectedTexts[2])
+
+	// Neither a recreated session nor a different scope inherits this proof.
+	recreated := job.session.Clone()
+	recreated.CreatedAt = recreated.CreatedAt.Add(time.Second)
+	require.NoError(t, worker.runJob(withEnd(2, recreated)))
+	require.Equal(t, original.Items[0].Boundary, starts[4])
+	require.Empty(t, expectedTexts[4])
+	other := job.session.Clone()
+	other.UserID = "another user"
+	require.NoError(t, worker.runJob(withEnd(2, other)))
+	require.Equal(t, original.Items[0].Boundary, starts[5])
+	require.Empty(t, expectedTexts[5])
 }

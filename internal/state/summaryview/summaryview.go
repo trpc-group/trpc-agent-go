@@ -104,6 +104,7 @@ type View struct {
 	exactBinding                bool
 	preTailoring                bool
 	preTailoringSummaryMaxCalls int
+	preTailoringRun             *PreTailoringRun
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -469,6 +470,7 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 		}
 	}
 	retained.preTailoring = true
+	retained.preTailoringRun, _ = agent.GetStateValue[*PreTailoringRun](inv, preTailoringRunKey)
 	retained.preTailoringSummaryMaxCalls = maxCalls
 	retained.BindingReason = BindingReasonPreTailoring
 	next := *state.view

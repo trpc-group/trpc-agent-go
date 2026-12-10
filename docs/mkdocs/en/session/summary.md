@@ -1535,6 +1535,10 @@ projection. Otherwise, advance only across a proven safe boundary with complete
 tool groups. Each write saves the summary and cutoff together. Continue only
 after confirmed storage of the expected checkpoint. A stale or ambiguous write,
 or a failed summary request, stops the job without discarding earlier commits.
+Multiple tool results in one invocation can present the same frozen range and
+starting checkpoint. Only after confirmed storage covers the whole target does the worker skip an
+identical job. A failure or a partial write does not suppress a later attempt.
+A different range or starting checkpoint still uses the normal write checks.
 
 A job defaults to at most two framework summary model calls. Set one to four
 through `llmagent.WithPreTailoringSummaryMaxCalls(3)` (for example). This sets

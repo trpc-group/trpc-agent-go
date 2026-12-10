@@ -10,6 +10,7 @@ package summary
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -83,6 +84,20 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 	// the frozen approved view, never this session object's raw events.
 	writeSession := job.session.Clone()
 	writeSession.Events = nil
+	// The range is immutable; the loop advances its private copy of View.
+	initial := view.Items
+	progress := view.PreTailoringRun()
+	if progress != nil {
+		progress.Lock()
+		defer progress.Unlock()
+		if matchesConfirmedRange(progress, writeSession, job.filterKey, initial) {
+			return nil
+		}
+	}
+	var expected *session.Summary
+	if progress != nil {
+		expected = writeSession.Summaries[job.filterKey].Clone()
+	}
 	ctx = contextWithAsyncSummaryDispatch(agent.NewInvocationContext(ctx, agent.NewInvocation()))
 	limit := preTailoringMaxCalls(view.PreTailoringSummaryMaxCalls())
 	ctx, budget := summarycontext.WithModelCallBudget(ctx, limit)
@@ -120,11 +135,42 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 			return nil
 		}
 		if len(view.Items) == 0 {
+			if progress != nil {
+				recordConfirmedRange(progress, writeSession, job.filterKey, expected, initial)
+			}
 			return nil
 		}
 	}
 	result.Reason = "budget_exhausted"
 	return nil
+}
+
+// matchesConfirmedRange only suppresses an identical old request from this
+// invocation. Different ranges or checkpoints still go through the normal CAS.
+func matchesConfirmedRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, items []summaryview.Item) bool {
+	if len(p.Range) != len(items) || p.Scope != preTailoringSessionKey(sess) ||
+		!p.Generation.Equal(sess.CreatedAt) || p.FilterKey != filterKey ||
+		!reflect.DeepEqual(p.Checkpoint, sess.Summaries[filterKey]) {
+		return false
+	}
+	for i, item := range items {
+		if p.Range[i].EventID != item.Boundary.EventID || !p.Range[i].Timestamp.Equal(item.Boundary.Timestamp) {
+			return false
+		}
+	}
+	return true
+}
+
+func recordConfirmedRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, expected *session.Summary, items []summaryview.Item) {
+	p.Scope, p.Generation, p.FilterKey = preTailoringSessionKey(sess), sess.CreatedAt, filterKey
+	p.Checkpoint, p.Range = expected, make([]summaryview.Boundary, len(items))
+	for i, item := range items {
+		p.Range[i] = item.Boundary
+	}
+}
+
+func preTailoringSessionKey(sess *session.Session) session.Key {
+	return session.Key{AppName: sess.AppName, UserID: sess.UserID, SessionID: sess.ID}
 }
 
 func preTailoringFailure(err error, persist PersistResult, calls int) string {

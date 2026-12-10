@@ -233,6 +233,10 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			)
 		}
 
+		if f.asyncSummaryFromPreTailoringHistory {
+			summaryview.StartPreTailoringRun(invocation)
+		}
+
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
 		// after an assistant tool_call response but before tools executed.

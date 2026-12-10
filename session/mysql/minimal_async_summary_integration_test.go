@@ -35,6 +35,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
 // The primary and summary models use independent budgets. The server blocks
@@ -794,4 +796,120 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 		require.Equal(t, c.expectedID, checkpoint.Boundary.LastEventID, c.owner)
 		require.Equal(t, fmt.Sprint("checkpoint ", c.limit), checkpoint.Summary, c.owner)
 	}
+}
+
+func TestPreTailoringSingleInvocationMultiToolMySQL(t *testing.T) {
+	t.Run("confirmed range suppresses duplicates", func(t *testing.T) {
+		assertPreTailoringMultiToolMySQL(t, false)
+	})
+	t.Run("failed first job permits next attempt", func(t *testing.T) {
+		assertPreTailoringMultiToolMySQL(t, true)
+	})
+}
+
+func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool) {
+	t.Helper()
+	dsn := mysqlIntegrationDSN(t)
+	ctx := summaryIntegrationContext(t)
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	const mainBudget, summaryBudget = 650, 2050
+	mainCalls, summaryCalls := atomic.Int32{}, atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string
+			Messages []model.Message
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Model == "gpt-4o" {
+			n := summaryCalls.Add(1)
+			t.Logf("summary attempt %d: %s", n, summaryPromptTags(req.Messages))
+			if retryFirst && n == 1 {
+				http.Error(w, `{"error":{"message":"deliberate transient fixture failure","type":"invalid_request_error"}}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"sum","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"checkpoint %d"},"finish_reason":"stop"}]}`, n)
+			return
+		}
+		n := mainCalls.Add(1)
+		t.Logf("main attempt %d: %d messages, %s", n, len(req.Messages), summaryPromptTags(req.Messages))
+		if n <= 2 {
+			_, _ = fmt.Fprintf(w, `{"id":"chat-%d","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"checking the tool","tool_calls":[{"id":"call%d","type":"function","function":{"name":"fixture","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, n, n)
+		} else {
+			_, _ = fmt.Fprint(w, `{"id":"chat","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	svc, err := NewService(WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)), WithSummarizer(summary.NewSummarizer(
+		openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
+		summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(summaryBudget))))
+	require.NoError(t, err)
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "multitool"}
+	t.Cleanup(func() { svc.asyncWorker.Stop(); ; require.NoError(t, svc.Close()) })
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	var expectedID string
+	for i := 1; i <= 2; i++ {
+		turn := fmt.Sprintf("seed-%d", i)
+		for _, msg := range []model.Message{
+			model.NewUserMessage(fmt.Sprintf("seedmark%d ", i) + strings.Repeat("word ", 1200)),
+			model.NewAssistantMessage("old answer"),
+		} {
+			author := "agent"
+			if msg.Role == model.RoleUser {
+				author = "user"
+			}
+			e := event.New(turn, author)
+			e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", turn
+			e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
+			require.NoError(t, svc.AppendEvent(ctx, sess, e))
+			expectedID = e.ID
+		}
+	}
+	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
+	r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
+		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
+		llmagent.WithTools([]tool.Tool{function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "tool result", nil
+		}, function.WithName("fixture"), function.WithDescription("fixture tool"))})), runner.WithSessionService(svc))
+	results, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("new question"))
+	require.NoError(t, err)
+	for e := range results {
+		if e.Response != nil {
+			require.Nil(t, e.Response.Error)
+		}
+	}
+	require.EqualValues(t, 3, mainCalls.Load())
+	svc.asyncWorker.Stop()
+	stored, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	s := stored.Summaries[key.AppName]
+	require.NotNil(t, s)
+	require.NotNil(t, s.Boundary)
+	require.Equal(t, expectedID, s.Boundary.LastEventID)
+	t.Logf("summary requests=%d, committed %q", summaryCalls.Load(), s.Summary)
+	want := 2
+	if retryFirst {
+		want = 3
+	}
+	require.EqualValues(t, want, summaryCalls.Load())
+	require.Equal(t, fmt.Sprintf("checkpoint %d", want), s.Summary)
+}
+
+func summaryPromptTags(messages []model.Message) string {
+	var tags []string
+	for _, msg := range messages {
+		for _, tag := range []string{"seedmark1", "seedmark2", "checkpoint 1", "new question"} {
+			if strings.Contains(msg.Content, tag) {
+				tags = append(tags, tag)
+			}
+		}
+	}
+	return strings.Join(tags, " ")
 }
