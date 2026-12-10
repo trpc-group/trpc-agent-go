@@ -538,6 +538,7 @@ func SnapshotForAsyncSummary(inv *agent.Invocation) (*View, bool) {
 	return Snapshot(inv)
 }
 
+// IsPreTailoring reports whether ctx carries an approved pre-tailoring view.
 func IsPreTailoring(ctx context.Context) bool {
 	if ctx == nil {
 		return false
