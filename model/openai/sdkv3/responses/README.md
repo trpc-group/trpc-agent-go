@@ -59,13 +59,21 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  completed response. Its output array determines item order, assistant text,
-  and function names and arguments, even when intermediate events differ.
-  A completed response whose output array is empty is
-  valid only when the stream has not already shown output. Non-empty text,
-  refusal, and reasoning deltas, and native or function-call output events,
-  make that empty completion an error. Earlier previews remain previews; they
-  are not rebuilt into the final message, native items, or tool calls.
+  response. If the terminal event supplies a nonempty output array, it
+  determines order, text, tool names, and arguments even if earlier events
+  disagree. If output is omitted or empty, the adapter can use complete
+  `response.output_item.done` items **after** successful completion. Indexed
+  items must cover every observed slot contiguously from zero, with no
+  duplicate done slot. When all done items omit their index, wire order is
+  used. An unindexed preview must identify its item; an unmatched preview,
+  a missing done, or mixed indexed/unindexed ordering prevents this fallback.
+  Previews are never stitched into executable calls or final text. An empty
+  completion with no observed output remains valid.
+  A `response.completed` envelope with an ID may omit status when it omits
+  the output snapshot and at least one complete done item supplies the output;
+  explicit failure or incomplete signals are not treated
+  as success. For a complete streamed assistant message that omits status,
+  the two completion events supply its completed status for native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
@@ -535,7 +543,7 @@ These three cases have different contracts:
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
   and cannot commit content, tool calls, or ProviderData. Only
-  a known `response.completed` event with a completed status and fully
+  a successful `response.completed` event with fully
   validated supported output commits a response. EOF after unknown events is an
   error.
 - An unknown output-item type or nested message content-part type is a schema

@@ -214,8 +214,88 @@ func TestRunnerExecutesAndReplaysCompletedStreamArguments(t *testing.T) {
 	assertToolProviderDataInput(t, <-nextInput)
 }
 
+// These localhost frames match Codex's ev_function_call, ev_completed and
+// ev_assistant_message shapes: neither output indices nor status are repeated.
+func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var requests, calls atomic.Int32
+	nextInput := make(chan json.RawMessage, 2)
+	const call = `{"type":"function_call","call_id":"call_done","name":"calculator","arguments":"{\"a\":1}"}`
+	const answer = `{"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"result: 2"}],"extra":{"opaque":9007199254740993}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := mustReadJSONBody(t, r)
+		switch requests.Add(1) {
+		case 1:
+			writeSSE(w, `{"type":"response.output_item.done","item":`+call+`}`,
+				`{"type":"response.completed","response":{"id":"r","usage":{"total_tokens":9}}}`)
+		case 2:
+			nextInput <- body["input"]
+			writeSSE(w, `{"type":"response.output_item.done","item":`+answer+`}`,
+				`{"type":"response.completed","response":{"id":"next"}}`)
+		case 3:
+			nextInput <- body["input"]
+			writeSSE(w, `{"type":"response.completed","response":{"id":"last","status":"completed","output":[]}}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	a := llmagent.New("native",
+		llmagent.WithModel(responses.New("gpt-5", responses.WithAPIKey("test"), responses.WithBaseURL(srv.URL))),
+		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+		llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+	r := runner.NewRunner("native", a)
+	defer r.Close()
+	var final string
+	for _, evt := range runIntegration(t, r, ctx, "calculate") {
+		require.Nil(t, evt.Error)
+		for _, c := range evt.Choices {
+			if c.Message.Role == model.RoleAssistant && c.Message.Content != "" {
+				final = c.Message.Content
+				require.NotNil(t, c.Message.ProviderData)
+				require.Contains(t, string(c.Message.ProviderData.Payload), "9007199254740993")
+			}
+		}
+	}
+	require.Equal(t, "result: 2", final)
+	require.EqualValues(t, 1, calls.Load())
+	require.EqualValues(t, 2, requests.Load())
+	var input []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(<-nextInput, &input))
+	var native []map[string]json.RawMessage
+	for _, item := range input {
+		if string(item["type"]) == `"function_call"` || string(item["type"]) == `"function_call_output"` {
+			native = append(native, item)
+		}
+	}
+	require.Len(t, native, 2)
+	raw, err := json.Marshal(native[0])
+	require.NoError(t, err)
+	require.JSONEq(t, call, string(raw))
+	require.Equal(t, `"call_done"`, string(native[1]["call_id"]))
+	require.Equal(t, `"function_call_output"`, string(native[1]["type"]))
+	require.Equal(t, `"2"`, string(native[1]["output"]))
+	for _, evt := range runIntegration(t, r, ctx, "continue") {
+		require.Nil(t, evt.Error)
+	}
+	require.EqualValues(t, 3, requests.Load())
+	require.EqualValues(t, 1, calls.Load())
+	require.NoError(t, json.Unmarshal(<-nextInput, &input))
+	var replayed int
+	for _, item := range input {
+		if string(item["id"]) == `"answer"` {
+			replayed++
+			require.Equal(t, `"completed"`, string(item["status"]))
+			require.JSONEq(t, `[{"type":"output_text","text":"result: 2"}]`, string(item["content"]))
+			require.Contains(t, string(item["extra"]), "9007199254740993")
+		}
+	}
+	require.Equal(t, 1, replayed, "the next user turn must still have native history")
+}
+
 func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
-	for _, terminal := range []string{"eof", "failed", "incomplete", "cancelled"} {
+	for _, terminal := range []string{"eof", "disconnect", "failed", "incomplete", "cancelled", "partial_sibling"} {
 		t.Run(terminal, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -223,10 +303,17 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				writeSSE(w,
 					`{"type":"response.created","response":{"id":"uncommitted","status":"in_progress"}}`,
-					`{"type":"response.output_text.delta","delta":"working"}`,
 					`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_uncommitted","call_id":"uncommitted","status":"completed","name":"calculator","arguments":"{\"a\":1}"}}`,
 				)
-				if terminal != "eof" {
+				switch terminal {
+				case "eof":
+				case "disconnect":
+					// net/http closes the real chunked stream without its terminating chunk.
+					panic(http.ErrAbortHandler)
+				case "partial_sibling":
+					writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"other","delta":"{"}`,
+						`{"type":"response.completed","response":{"id":"uncommitted"}}`)
+				default:
 					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, terminal, terminal))
 				}
 			}))

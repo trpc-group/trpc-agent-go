@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
@@ -107,10 +108,7 @@ type streamAccumulator struct {
 	id        string
 	created   int64
 	reasoning map[string]*reasoningCandidates
-	// outputObserved means a non-empty preview or native output event was
-	// seen. It is evidence only: it is not a transcript, a native item, or a
-	// tool call.
-	outputObserved bool
+	staged    stagedOutput
 	// tools maps namespaced function calls in the completed response back to
 	// request tools.
 	tools *toolPlan
@@ -133,17 +131,17 @@ func handleStreamEvent(
 		if event.Delta == "" {
 			return false, true
 		}
-		acc.outputObserved = true
+		acc.staged.observe(event)
 		return false, emit(projectPartial(modelName, acc, event.Delta, ""))
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
 		if event.Delta == "" {
 			return false, true
 		}
-		acc.outputObserved = true
+		acc.staged.observe(event)
 		return false, emit(projectPartial(modelName, acc, "", event.Delta))
 	case eventResponseOutputItemDone:
 		if outputItemObserved(event.Item) {
-			acc.outputObserved = true
+			acc.staged.observe(event)
 		}
 		acc.recordReasoning(event)
 		return false, true
@@ -153,17 +151,17 @@ func handleStreamEvent(
 		// The item stays private until response.completed. Its presence still
 		// shows that native output was produced.
 		if outputItemObserved(event.Item) {
-			acc.outputObserved = true
+			acc.staged.observe(event)
 		}
 		return false, true
 	case eventResponseFunctionCallArgsDelta:
 		if event.Delta != "" {
-			acc.outputObserved = true
+			acc.staged.observe(event)
 		}
 		return false, true
 	case eventResponseFunctionCallArgsDone:
-		// Arguments stay private until response.completed supplies the complete
-		// item. A call name, argument payload, or item ID still shows that a
+		// Arguments stay private until a successful terminal event.
+		// A call name, argument payload, or item ID still shows that a
 		// function call was produced.
 		var legacy struct {
 			Name string `json:"name"`
@@ -172,11 +170,16 @@ func handleStreamEvent(
 		// detection of output from compatible services that still send it.
 		_ = json.Unmarshal([]byte(event.RawJSON()), &legacy)
 		if legacy.Name != "" || event.Arguments != "" || event.ItemID != "" {
-			acc.outputObserved = true
+			acc.staged.observe(event)
 		}
 		return false, true
 	default:
-		// Non-terminal extension and keepalive events do not affect the projection.
+		// A known item-scoped event (e.g. content_part.added) can reveal a
+		// missing sibling even though it does not produce a visible preview.
+		// Vendor extensions and keepalives cannot claim an output slot.
+		if (event.JSON.OutputIndex.Raw() != "" || event.ItemID != "") && event.AsAny() != nil {
+			acc.staged.observe(event)
+		}
 		return false, true
 	}
 }
@@ -192,13 +195,33 @@ func handleTerminalStreamEvent(
 	switch event.Type {
 	case eventResponseCompleted:
 		resp := event.Response
-		if resp.Status != responses.ResponseStatusCompleted {
+		// A response ID plus successful event may replace the repeated status
+		// only when complete staged items establish that output actually exists.
+		minimal := resp.JSON.Status.Raw() == respjson.Omitted && resp.JSON.ID.Valid() && resp.ID != "" && len(resp.Output) == 0
+		if resp.Status != responses.ResponseStatusCompleted && !minimal {
 			return true, emit(responseStatusError(&resp))
 		}
-		if len(resp.Output) == 0 && acc.outputObserved {
-			return true, emit(apiErrorResponse(errors.New("openai/responses: response.completed output is empty after streamed output")))
+		if len(resp.Output) == 0 {
+			if !absentOrNull(resp.JSON.Error) || !absentOrNull(resp.JSON.IncompleteDetails) {
+				return true, emit(apiErrorResponse(errors.New("openai/responses: response.completed contains error or incomplete details")))
+			}
+			if !resp.JSON.Output.Valid() && resp.JSON.Output.Raw() != "" {
+				return true, emit(apiErrorResponse(errors.New("openai/responses: invalid response.completed output")))
+			}
+			output, err := acc.staged.completed()
+			if err != nil {
+				return true, emit(apiErrorResponse(err))
+			}
+			if minimal {
+				if len(output) == 0 {
+					return true, emit(responseStatusError(&resp))
+				}
+				resp.Status = responses.ResponseStatusCompleted
+			}
+			resp.Output = output
+		} else {
+			acc.selectReplayReasoning(resp.Output)
 		}
-		acc.selectReplayReasoning(resp.Output)
 		final, err := projectRequestResponse(&resp, modelName, acc.tools)
 		if err != nil {
 			return true, emit(apiErrorResponse(err))
@@ -219,6 +242,118 @@ func handleTerminalStreamEvent(
 	default:
 		return false, true
 	}
+}
+
+func absentOrNull(f respjson.Field) bool {
+	return f.Raw() == respjson.Omitted || f.Raw() == respjson.Null
+}
+
+// stagedOutput is used only if response.completed does not replay the output.
+// A nil indexed slot is an observed item for which no full done event arrived.
+type stagedOutput struct {
+	indexed    map[int64]*responses.ResponseOutputItemUnion
+	ordered    []responses.ResponseOutputItemUnion
+	previewIDs map[string]struct{}
+	ambiguous  bool
+}
+
+func (s *stagedOutput) observe(e *responses.ResponseStreamEventUnion) {
+	if s.ambiguous {
+		return
+	}
+	done := e.Type == eventResponseOutputItemDone
+	if e.JSON.OutputIndex.Raw() == "" {
+		if done {
+			s.ordered = append(s.ordered, e.Item)
+			return
+		}
+		id := firstNonEmpty(e.ItemID, e.Item.ID)
+		if id == "" {
+			s.ambiguous = true
+			return
+		}
+		if s.previewIDs == nil {
+			s.previewIDs = make(map[string]struct{})
+		}
+		s.previewIDs[id] = struct{}{}
+		return
+	}
+	if !e.JSON.OutputIndex.Valid() || e.OutputIndex < 0 {
+		s.ambiguous = true
+		return
+	}
+	if s.indexed == nil {
+		s.indexed = make(map[int64]*responses.ResponseOutputItemUnion)
+	}
+	prior, seen := s.indexed[e.OutputIndex]
+	switch {
+	case done && prior != nil:
+		s.ambiguous = true
+	case done:
+		s.indexed[e.OutputIndex] = &e.Item
+	case !seen:
+		s.indexed[e.OutputIndex] = nil
+	}
+}
+
+func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) {
+	const problem = "openai/responses: response.completed output is empty after streamed output"
+	if s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0) {
+		return nil, errors.New(problem + ": ambiguous output item positions")
+	}
+	items := s.ordered
+	if len(s.indexed) != 0 {
+		// Bound allocation by the observed item count, not a wire-provided index.
+		items = make([]responses.ResponseOutputItemUnion, len(s.indexed))
+		for i := range items {
+			item := s.indexed[int64(i)]
+			if item == nil {
+				return nil, fmt.Errorf("%s: missing output_item.done at index %d", problem, i)
+			}
+			items[i] = *item
+		}
+	}
+	for i := range items {
+		delete(s.previewIDs, items[i].ID)
+	}
+	if len(s.previewIDs) != 0 {
+		return nil, errors.New(problem + ": preview without a matching output_item.done")
+	}
+	for i := range items {
+		if items[i].Type == outputTypeMessage {
+			if err := completeDoneMessage(&items[i]); err != nil {
+				return nil, fmt.Errorf("openai/responses: output_item.done at index %d: %w", i, err)
+			}
+		}
+	}
+	return items, nil
+}
+
+func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
+	if !item.JSON.Content.Valid() {
+		return errors.New("message has no content array")
+	}
+	for _, part := range item.Content {
+		if (part.Type == contentTypeOutputText && !part.JSON.Text.Valid()) ||
+			(part.Type == contentTypeRefusal && !part.JSON.Refusal.Valid()) {
+			return fmt.Errorf("incomplete message content part %q", part.Type)
+		}
+	}
+	if item.JSON.Status.Raw() != respjson.Omitted {
+		return nil // projectOutput validates explicit values; never override them.
+	}
+	// The two completion events establish status. Persist only that implied
+	// field so native replay can validate this otherwise unchanged message.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(item.RawJSON()), &fields); err != nil {
+		return err
+	}
+	fields["status"] = json.RawMessage(`"completed"`)
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, item)
 }
 
 // unique is set for a single candidate. A missing or repeated index disables
