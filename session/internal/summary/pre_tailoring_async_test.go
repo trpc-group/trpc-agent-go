@@ -164,6 +164,11 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 		{"successful full completion is quiet", "full", "", "", "", 0, 0, 0, 2},
 		{"bounded backlog", "normal", "bounded_backlog", "budget_exhausted", "warn", 2, 2, 2, 2},
 		{"no update first", "no_update", "no_progress", "no_update", "debug", 0, 6, 1, 2},
+		{"expired job before model", "canceled", "failed", "context_error", "warn", 0, 6, 0, 2},
+		{"worker panic is redacted", "panic", "failed", "worker_panic", "warn", 0, 6, 0, 2},
+		{"budget refused a model call", "budget", "bounded_backlog", "budget_exhausted", "warn", 0, 6, 0, 2},
+		{"persistence failed", "persist_error", "failed", "persistence_error", "warn", 0, 6, 1, 2},
+		{"unmapped stored checkpoint", "unmapped", "partial_failure", "unmapped_boundary", "warn", 1, 6, 1, 2},
 		{"model fails first", "first_fail", "failed", "summary_error", "warn", 0, 6, 1, 2},
 		{"second fails", "second_fail", "partial_failure", "summary_error", "warn", 1, 4, 2, 2},
 		{"second fails before model", "second_preflight", "partial_failure", "summary_input_unavailable", "warn", 1, 4, 1, 2},
@@ -173,10 +178,21 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			job, _ := asyncApprovedJob(t, tc.max)
+			if tc.stop == "canceled" {
+				ctx, cancel := context.WithCancel(job.ctx)
+				cancel()
+				job.ctx = ctx
+			}
 			calls := 0
 			w := NewAsyncSummaryWorker(AsyncSummaryConfig{PreTailoringWrites: true,
 				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
 					calls++
+					switch tc.stop {
+					case "panic":
+						panic(secretErrorText)
+					case "budget":
+						return summarycontext.ErrModelCallBudgetExhausted
+					}
 					ctx, att := BeginAttempt(ctx, sess, filter)
 					defer att.Report() // legacy per-attempt diagnostics must stay silent here.
 					view, _ := summaryview.FromContext(ctx)
@@ -184,6 +200,10 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 						return errors.New(secretErrorText)
 					}
 					require.True(t, summarycontext.ReserveModelCall(ctx))
+					if tc.stop == "persist_error" {
+						att.Persisted(PersistError)
+						return errors.New(secretErrorText)
+					}
 					if tc.stop == "no_update" {
 						return nil
 					}
@@ -195,6 +215,9 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 						pos = len(view.Items) - 1
 					}
 					b := view.Items[pos].Boundary
+					if tc.stop == "unmapped" {
+						b.EventID = "not in the approved view"
+					}
 					sess.Summaries = map[string]*session.Summary{filter: {Summary: secretSummaryText, UpdatedAt: b.Timestamp,
 						Boundary: session.NewSummaryBoundaryWithEventID(filter, b.Timestamp, b.EventID)}}
 					p := PersistStored
@@ -331,4 +354,19 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 	require.NoError(t, worker.runJob(withEnd(2, other)))
 	require.Equal(t, original.Items[0].Boundary, starts[5])
 	require.Empty(t, expectedTexts[5])
+}
+
+func TestPreTailoringWorkerRefusesUnavailableOrMissingProof(t *testing.T) {
+	job, _ := asyncApprovedJob(t, 0)
+	call := func(context.Context, *session.Session, string, bool) error {
+		t.Fatal("no summary call should be dispatched")
+		return nil
+	}
+	disabled := NewAsyncSummaryWorker(AsyncSummaryConfig{CreateSummaryFunc: call})
+	require.NoError(t, disabled.runPreTailoringJob(job.ctx, job))
+
+	active := NewAsyncSummaryWorker(AsyncSummaryConfig{PreTailoringWrites: true, CreateSummaryFunc: call})
+	require.NoError(t, active.runPreTailoringJob(context.Background(), job))
+	_, exists := PreTailoringExpectedSummary(nil)
+	require.False(t, exists)
 }

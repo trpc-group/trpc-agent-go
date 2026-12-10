@@ -249,3 +249,38 @@ func TestPreTailoringSummaryRejectsRewriteOnSDKRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestPreTailoringProofFailsClosedAndRestoresUnreadTransportBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "invalid UTF-8", body: string([]byte{0xff})},
+		{name: "over the read limit", body: strings.Repeat("x", (4<<20)+22)},
+		{name: "JSON without a request object", body: `[]`},
+		{name: "invalid nested value", body: `{"messages":[{"content":]}]}`},
+		{name: "invalid array element", body: `{"messages":[}`},
+		{name: "over the nesting limit", body: strings.Repeat("[", 84) + strings.Repeat("]", 84)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, "https://example.test", strings.NewReader(tc.body))
+			require.NoError(t, err)
+			require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(body))
+			require.NoError(t, req.Body.Close())
+		})
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.test", nil)
+	require.NoError(t, err)
+	require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
+
+	badBody := io.MultiReader(strings.NewReader("partial body"), proofReadError{io.ErrUnexpectedEOF})
+	req, err = http.NewRequest(http.MethodPost, "https://example.test", badBody)
+	require.NoError(t, err)
+	require.Equal(t, modelrequest.PreTailoringTransportUnconfirmed, compareActualChatMessages(req, "fixture", nil))
+	body, err := io.ReadAll(req.Body)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, "partial body", string(body))
+}

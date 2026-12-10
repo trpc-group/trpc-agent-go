@@ -77,3 +77,63 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestPreTailoringRequiresAnExactRootRequestAndKeepsRejectionLocal(t *testing.T) {
+	inv := agent.NewInvocation()
+	MarkPreTailoringRejected(nil)
+	MarkPreTailoringRejected(inv)
+	require.False(t, PreTailoringRejected(nil))
+	require.False(t, PreTailoringRejected(inv))
+	require.False(t, HasPreTailoringBindingMismatch(inv))
+
+	inv.Session = &session.Session{ID: "session", AppName: "app"}
+	inv.AgentName, inv.Branch = "agent", "agent"
+	msg := model.NewUserMessage("approved")
+	view := &View{SessionID: "session", FilterKey: "app", ContentRequestLength: 1, Items: []Item{{Message: msg}}}
+	req := &model.Request{Messages: []model.Message{msg}}
+	AttachProjection(inv, view)
+	require.True(t, HasPreTailoringBindingMismatch(inv))
+	require.False(t, MatchesPreTailoringRequest(inv, nil))
+	Finalize(inv, req, 100)
+	require.True(t, MatchesPreTailoringRequest(inv, req))
+	require.False(t, MatchesPreTailoringRequest(inv, &model.Request{}))
+	require.False(t, MatchesPreTailoringRequest(inv, &model.Request{Messages: []model.Message{model.NewUserMessage("rewrite")}}))
+
+	MarkPreTailoringRejected(inv)
+	MarkPreTailoringRejected(inv)
+	require.True(t, PreTailoringRejected(inv))
+	require.False(t, PreTailoringRejected(agent.NewInvocation()))
+
+	// Even a valid, exact root request cannot recover the latest user turn itself.
+	AttachProjection(inv, view)
+	Finalize(inv, req, 100)
+	InvalidateAfterTailoring(inv, true, 3)
+	async, ok := SnapshotForAsyncSummary(inv)
+	require.True(t, ok)
+	require.False(t, IsPreTailoring(ContextWithView(context.Background(), async)))
+	require.Zero(t, async.PreTailoringSummaryMaxCalls())
+	require.False(t, IsPreTailoring(nil))
+
+	for _, invalid := range []*View{
+		{SessionID: "other", FilterKey: "app"},
+		{SessionID: "session", FilterKey: "foreign"},
+		{SessionID: "session", FilterKey: "app", PreviousSummaryInItems: true},
+	} {
+		AttachProjection(inv, invalid)
+		require.False(t, CanRetainPreTailoring(inv))
+		require.False(t, HasPreTailoringBindingMismatch(inv))
+	}
+}
+
+func TestPreTailoringRequiresClosedToolGroups(t *testing.T) {
+	call := Item{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "call"}}}}
+	reply := Item{Message: model.Message{Role: model.RoleTool, ToolID: "call"}}
+	newTurn := Item{Message: model.NewUserMessage("next turn")}
+	require.True(t, completeToolPairs([]Item{call, reply, newTurn}))
+	require.False(t, completeToolPairs([]Item{call, newTurn, reply}))
+	require.False(t, completeToolPairs([]Item{call, reply, call, reply}))
+	require.False(t, completeToolPairs([]Item{call}))
+	wrongRole := call
+	wrongRole.Message.Role = model.RoleUser
+	require.False(t, completeToolPairs([]Item{wrongRole, reply}))
+}
