@@ -114,6 +114,7 @@ type Options struct {
 	ModelSelector                       agent.ModelSelector
 	SyncSummaryIntraRun                 bool
 	AsyncSummaryFromPreTailoringHistory bool
+	PreTailoringSummaryMaxCalls         int
 	EnableContextCompaction             bool
 	ContextCompactionThresholdRatio     float64
 	ToolActivationApplier               ToolActivationApplier
@@ -147,6 +148,7 @@ type Flow struct {
 	modelSelector                       agent.ModelSelector
 	syncSummaryIntraRun                 bool
 	asyncSummaryFromPreTailoringHistory bool
+	preTailoringSummaryMaxCalls         int
 	enableContextCompaction             bool
 	contextCompactionThresholdRatio     float64
 	toolActivationApplier               ToolActivationApplier
@@ -194,6 +196,7 @@ func New(
 		modelSelector:                       opts.ModelSelector,
 		syncSummaryIntraRun:                 opts.SyncSummaryIntraRun,
 		asyncSummaryFromPreTailoringHistory: opts.AsyncSummaryFromPreTailoringHistory,
+		preTailoringSummaryMaxCalls:         opts.PreTailoringSummaryMaxCalls,
 		enableContextCompaction:             opts.EnableContextCompaction,
 		toolActivationApplier:               opts.ToolActivationApplier,
 		contextCompactionThresholdRatio: normalizeContextCompactionThresholdRatio(
@@ -2954,7 +2957,7 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 			if summaryview.PreTailoringRejected(invocation) {
 				return
 			}
-			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop)
+			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop, f.preTailoringSummaryMaxCalls)
 			summaryfork.Invalidate(invocation)
 			if (recoverPreTailoring || mismatchedPreTailoring) && record.AfterMessages < record.BeforeMessages {
 				reason := record.PreTailoringRejection

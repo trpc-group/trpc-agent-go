@@ -182,12 +182,11 @@ func NewService(options ...ServiceOpt) (*Service, error) {
 	// Start async summary workers if summary generation is configured.
 	if isummary.HasSummarizer(opts.summarizer) && opts.asyncSummaryNum > 0 {
 		s.asyncWorker = isummary.NewAsyncSummaryWorker(isummary.AsyncSummaryConfig{
-			PreTailoringWrites:   true,
-			PreTailoringMaxCalls: opts.preTailoringMaxCalls,
-			Summarizer:           opts.summarizer,
-			AsyncSummaryNum:      opts.asyncSummaryNum,
-			SummaryQueueSize:     opts.summaryQueueSize,
-			SummaryJobTimeout:    opts.summaryJobTimeout,
+			PreTailoringWrites: true,
+			Summarizer:         opts.summarizer,
+			AsyncSummaryNum:    opts.asyncSummaryNum,
+			SummaryQueueSize:   opts.summaryQueueSize,
+			SummaryJobTimeout:  opts.summaryJobTimeout,
 			SummaryDispatchPolicy: isummary.NewSummaryDispatchPolicy(
 				opts.summaryFilterAllowlist,
 				opts.shouldCascadeFullSessionSummary(),

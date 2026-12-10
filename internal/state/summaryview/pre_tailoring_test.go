@@ -59,7 +59,7 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 				msgs[0].Content = "redacted"
 			}
 			Finalize(inv, &model.Request{Messages: msgs}, 100)
-			InvalidateAfterTailoring(inv, mode != "no-budget-proof")
+			InvalidateAfterTailoring(inv, mode != "no-budget-proof", 0)
 			normal, ok := Snapshot(inv)
 			require.True(t, ok)
 			require.False(t, normal.Bound)

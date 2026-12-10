@@ -158,7 +158,8 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wir
 	}
 	primary := openai.New("gpt-4o-mini", primaryOptions...)
 	opts := []llmagent.Option{llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(enabled)}
+		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(enabled),
+		llmagent.WithPreTailoringSummaryMaxCalls(3)}
 	var sawCallbackRewrite atomic.Bool
 	if rewrite {
 		opts = append(opts, llmagent.WithModelCallbacks(model.NewCallbacks().RegisterBeforeModel(
@@ -541,14 +542,13 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	}))
 	t.Cleanup(func() { unblock(); server.Close() })
 
-	callBudget := 2
+	callBudget := 0
 	if mode == "public cap of one" {
 		callBudget = 1
 	}
 
 	svc, err := NewService(
 		WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)),
-		WithPreTailoringSummaryMaxCalls(callBudget),
 		WithSummarizer(summary.NewSummarizer(
 			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
 			summary.WithEventThreshold(1), summary.WithRequestInputTokenBudget(summaryBudget),
@@ -573,7 +573,7 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	secondID := appendMsg("round-two", "agent", model.NewAssistantMessage("SECOND END"))
 
 	primary := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithModel(
+		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(callBudget), llmagent.WithModel(
 			openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))))
 	r := runner.NewRunner(key.AppName, primary, runner.WithSessionService(svc))
@@ -664,4 +664,134 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	require.NotContains(t, string(raw), "checkpoint 2")
 	unblock()
 	waitCheckpoint(secondID, "checkpoint 2")
+}
+
+func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
+	dsn := mysqlIntegrationDSN(t)
+	ctx := summaryIntegrationContext(t)
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	const mainBudget, summaryBudget = 400, 2050
+	type scenario struct {
+		owner      string
+		limit      int
+		calls      atomic.Int32
+		key        session.Key
+		expectedID string
+	}
+	cases := []*scenario{{owner: "ownerone", limit: 1}, {owner: "ownerthree", limit: 3}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string
+			Messages []model.Message
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" ||
+			json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) == 0 {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		count, err := model.NewSimpleTokenCounter().CountTokensRange(r.Context(), req.Messages, 0, len(req.Messages))
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Model {
+		case "gpt-4o-mini":
+			if err != nil || count > mainBudget || len(req.Messages) != 2 {
+				http.Error(w, "primary did not crop to its budget", http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"id":"chat","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
+		case "gpt-4o":
+			prompt := req.Messages[len(req.Messages)-1].Content
+			var owner *scenario
+			for _, c := range cases {
+				if strings.Contains(prompt, c.owner) {
+					if owner != nil {
+						http.Error(w, "cross-session summary", http.StatusBadRequest)
+						return
+					}
+					owner = c
+				}
+			}
+			if err != nil || count > summaryBudget || owner == nil {
+				http.Error(w, "invalid summary input", http.StatusBadRequest)
+				return
+			}
+			n := owner.calls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"id":"sum","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"checkpoint %d"},"finish_reason":"stop"}]}`, n)
+		default:
+			http.Error(w, "unknown model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	svc, err := NewService(WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)),
+		WithAsyncSummaryNum(2), WithSummarizer(summary.NewSummarizer(
+			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
+			summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(summaryBudget))))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		svc.asyncWorker.Stop()
+
+		require.NoError(t, svc.Close())
+	})
+	launch := make(chan struct{})
+	results := make(chan error, len(cases))
+	for _, c := range cases {
+		c.key = session.Key{AppName: "app", UserID: "user", SessionID: c.owner}
+		sess, err := svc.CreateSession(ctx, c.key, nil)
+		require.NoError(t, err)
+		for round := 1; round <= 4; round++ {
+			turn := fmt.Sprint("seed-", round)
+			for _, msg := range []model.Message{
+				model.NewUserMessage(c.owner + " " + strings.Repeat("word ", 1200)),
+				model.NewAssistantMessage("old answer"),
+			} {
+				author := "agent"
+				if msg.Role == model.RoleUser {
+					author = "user"
+				}
+				e := event.New(turn, author)
+				e.FilterKey, e.Branch, e.RequestID = c.key.AppName, "agent", turn
+				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
+				require.NoError(t, svc.AppendEvent(ctx, sess, e))
+				if round == c.limit {
+					c.expectedID = e.ID
+				}
+			}
+		}
+	}
+	for _, c := range cases {
+		go func(c *scenario) {
+			<-launch
+			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
+			r := runner.NewRunner(c.key.AppName, llmagent.New("agent", llmagent.WithModel(primary),
+				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
+				llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
+				runner.WithSessionService(svc))
+			events, err := r.Run(ctx, c.key.UserID, c.key.SessionID, model.NewUserMessage("new question"))
+			if err == nil {
+				for e := range events {
+					if e.Response != nil && e.Response.Error != nil {
+						err = fmt.Errorf("primary model returned an error: %+v", e.Response.Error)
+					}
+				}
+			}
+			results <- err
+		}(c)
+	}
+	close(launch)
+	for range cases {
+		require.NoError(t, <-results)
+	}
+	svc.asyncWorker.Stop()
+	for _, c := range cases {
+		require.EqualValues(t, c.limit, c.calls.Load(), c.owner)
+		got, err := svc.GetSession(ctx, c.key)
+		require.NoError(t, err)
+		checkpoint := got.Summaries[c.key.AppName]
+		require.NotNil(t, checkpoint, c.owner)
+		require.NotNil(t, checkpoint.Boundary, c.owner)
+		require.Equal(t, c.expectedID, checkpoint.Boundary.LastEventID, c.owner)
+		require.Equal(t, fmt.Sprint("checkpoint ", c.limit), checkpoint.Summary, c.owner)
+	}
 }

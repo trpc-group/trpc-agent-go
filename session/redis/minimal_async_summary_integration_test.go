@@ -220,7 +220,8 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	}
 	primary := openai.New("gpt-4o-mini", primaryOpts...)
 	agent := llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(fixture.enabled))
+		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(fixture.enabled),
+		llmagent.WithPreTailoringSummaryMaxCalls(3))
 	r := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
 	run := func(content string) <-chan []string {
 		events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(content))
@@ -477,11 +478,11 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 		compete  bool
 		maxCalls int
 	}{
-		{name: "raw one call", maxCalls: 2},
-		{name: "two calls without another input", long: true, maxCalls: 2},
-		{name: "second call failure preserves checkpoint", long: true, fail: true, maxCalls: 2},
+		{name: "raw one call"},
+		{name: "two calls without another input", long: true},
+		{name: "second call failure preserves checkpoint", long: true, fail: true},
 		{name: "one call budget preserves checkpoint", long: true, maxCalls: 1},
-		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true, maxCalls: 2},
+		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -507,7 +508,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				})
 			t.Cleanup(server.Close)
 			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("bounded-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone),
-				WithPreTailoringSummaryMaxCalls(tc.maxCalls), WithCascadeFullSessionSummary(false),
+				WithCascadeFullSessionSummary(false),
 				WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
 					summary.WithRequestInputTokenBudget(summaryBudget), summary.WithEventThreshold(100))))
 			require.NoError(t, err)
@@ -543,7 +544,8 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget))
 			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-				llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true)), runner.WithSessionService(svc))
+				llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
+				llmagent.WithPreTailoringSummaryMaxCalls(tc.maxCalls)), runner.WithSessionService(svc))
 			run := func(q string) []model.Message {
 				events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(q))
 				require.NoError(t, err)
@@ -601,7 +603,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			reply <- "first checkpoint"
 			assertPersisted(firstEnd, "first checkpoint")
 
-			if tc.long && tc.maxCalls == 2 {
+			if tc.long && tc.maxCalls != 1 {
 				// No new user input has been injected since the first request.
 				secondPrompt := receiveSummary()
 				require.Contains(t, secondPrompt, "first checkpoint")
@@ -624,7 +626,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			}
 
 			wantID, wantText := firstEnd, "first checkpoint"
-			if tc.long && tc.maxCalls == 2 {
+			if tc.long && tc.maxCalls != 1 {
 				switch {
 				case tc.fail:
 					reply <- ""
@@ -721,4 +723,136 @@ func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Me
 func minimalSummaryReply(w http.ResponseWriter, text string) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = fmt.Fprintf(w, `{"id":"summary-1","object":"chat.completion","created":1730000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, text)
+}
+
+func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
+	url := minimalSummaryRealRedisURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	const mainBudget, summaryBudget = 400, 2050
+	type scenario struct {
+		owner      string
+		limit      int
+		calls      atomic.Int32
+		key        session.Key
+		expectedID string
+	}
+	cases := []*scenario{{owner: "ownerone", limit: 1}, {owner: "ownerthree", limit: 3}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string
+			Messages []model.Message
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" ||
+			json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) == 0 {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		count, err := model.NewSimpleTokenCounter().CountTokensRange(r.Context(), req.Messages, 0, len(req.Messages))
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Model {
+		case "gpt-4o-mini":
+			if err != nil || count > mainBudget || len(req.Messages) != 2 {
+				http.Error(w, "primary did not crop to its budget", http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"id":"chat","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
+		case "gpt-4o":
+			prompt := req.Messages[len(req.Messages)-1].Content
+			var owner *scenario
+			for _, c := range cases {
+				if strings.Contains(prompt, c.owner) {
+					if owner != nil {
+						http.Error(w, "cross-session summary", http.StatusBadRequest)
+						return
+					}
+					owner = c
+				}
+			}
+			if err != nil || count > summaryBudget || owner == nil {
+				http.Error(w, "invalid summary input", http.StatusBadRequest)
+				return
+			}
+			n := owner.calls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"id":"sum","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"checkpoint %d"},"finish_reason":"stop"}]}`, n)
+		default:
+			http.Error(w, "unknown model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("per-agent-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone), WithCascadeFullSessionSummary(false),
+		WithAsyncSummaryNum(2), WithSummarizer(summary.NewSummarizer(
+			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
+			summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(summaryBudget))))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		svc.asyncWorker.Stop()
+		for _, c := range cases {
+			if c.key.SessionID != "" {
+				require.NoError(t, svc.DeleteSession(context.Background(), c.key))
+			}
+		}
+		require.NoError(t, svc.Close())
+	})
+	launch := make(chan struct{})
+	results := make(chan error, len(cases))
+	for _, c := range cases {
+		c.key = session.Key{AppName: "app", UserID: "user", SessionID: c.owner}
+		sess, err := svc.CreateSession(ctx, c.key, nil)
+		require.NoError(t, err)
+		for round := 1; round <= 4; round++ {
+			turn := fmt.Sprint("seed-", round)
+			for _, msg := range []model.Message{
+				model.NewUserMessage(c.owner + " " + strings.Repeat("word ", 1200)),
+				model.NewAssistantMessage("old answer"),
+			} {
+				author := "agent"
+				if msg.Role == model.RoleUser {
+					author = "user"
+				}
+				e := event.New(turn, author)
+				e.FilterKey, e.Branch, e.RequestID = c.key.AppName, "agent", turn
+				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
+				require.NoError(t, svc.AppendEvent(ctx, sess, e))
+				if round == c.limit {
+					c.expectedID = e.ID
+				}
+			}
+		}
+	}
+	for _, c := range cases {
+		go func(c *scenario) {
+			<-launch
+			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
+			r := runner.NewRunner(c.key.AppName, llmagent.New("agent", llmagent.WithModel(primary),
+				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
+				llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
+				runner.WithSessionService(svc))
+			events, err := r.Run(ctx, c.key.UserID, c.key.SessionID, model.NewUserMessage("new question"))
+			if err == nil {
+				for e := range events {
+					if e.Response != nil && e.Response.Error != nil {
+						err = fmt.Errorf("primary model returned an error: %+v", e.Response.Error)
+					}
+				}
+			}
+			results <- err
+		}(c)
+	}
+	close(launch)
+	for range cases {
+		require.NoError(t, <-results)
+	}
+	svc.asyncWorker.Stop()
+	for _, c := range cases {
+		require.EqualValues(t, c.limit, c.calls.Load(), c.owner)
+		got, err := svc.GetSession(ctx, c.key)
+		require.NoError(t, err)
+		checkpoint := got.Summaries[c.key.AppName]
+		require.NotNil(t, checkpoint, c.owner)
+		require.NotNil(t, checkpoint.Boundary, c.owner)
+		require.Equal(t, c.expectedID, checkpoint.Boundary.LastEventID, c.owner)
+		require.Equal(t, fmt.Sprint("checkpoint ", c.limit), checkpoint.Summary, c.owner)
+	}
 }

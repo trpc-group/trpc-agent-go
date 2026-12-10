@@ -1537,8 +1537,8 @@ after confirmed storage of the expected checkpoint. A stale or ambiguous write,
 or a failed summary request, stops the job without discarding earlier commits.
 
 A job defaults to at most two framework summary model calls. Set one to four
-through `mysql.WithPreTailoringSummaryMaxCalls` or
-`redis.WithPreTailoringSummaryMaxCalls`. The framework's overflow retry shares
+through `llmagent.WithPreTailoringSummaryMaxCalls(3)` (for example). This sets
+only that agent’s jobs; it does not enable recovery by itself. The framework’s overflow retry shares
 this allowance; transport SDK retries do not count. A subsequent user turn
 can read the latest persisted checkpoint without waiting for a running slice.
 Synchronous summarization is unchanged. Recovery skips a missing or full

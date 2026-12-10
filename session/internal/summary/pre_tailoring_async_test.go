@@ -23,7 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/internal/summarycontext"
 )
 
-func asyncApprovedJob(t *testing.T) (*summaryJob, *summaryview.View) {
+func asyncApprovedJob(t *testing.T, maxCalls int) (*summaryJob, *summaryview.View) {
 	t.Helper()
 	live := &session.Session{ID: "scope", AppName: "app", UserID: "user"}
 	inv := agent.NewInvocation()
@@ -48,13 +48,19 @@ func asyncApprovedJob(t *testing.T) (*summaryJob, *summaryview.View) {
 	history.ContentRequestLength = len(messages)
 	summaryview.AttachProjection(inv, history)
 	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8200)
-	summaryview.InvalidateAfterTailoring(inv, true)
+	summaryview.InvalidateAfterTailoring(inv, true, maxCalls)
 	view, ok := summaryview.SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
 	require.Len(t, view.Items, 6)
 	ctx := summaryview.ContextWithView(agent.NewInvocationContext(context.Background(), inv), view)
 	require.True(t, summaryview.IsPreTailoring(ctx))
 	return &summaryJob{ctx: ctx, filterKey: "app", session: live}, view
+}
+
+func TestPreTailoringModelCallLimitClamps(t *testing.T) {
+	for _, tc := range []struct{ requested, want int }{{-1, 2}, {0, 2}, {1, 1}, {3, 3}, {4, 4}, {99, 4}} {
+		require.Equal(t, tc.want, preTailoringMaxCalls(tc.requested))
+	}
 }
 
 func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {
@@ -77,13 +83,12 @@ func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {
 		{"no update stops", 3, 1, false, []PersistResult{PersistNotAttempted}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job, original := asyncApprovedJob(t)
+			job, original := asyncApprovedJob(t, tc.max)
 			calls := 0
 			var durable *session.Summary
 			jobErr := errors.New("fixture write ACK lost")
 			w := NewAsyncSummaryWorker(AsyncSummaryConfig{
-				PreTailoringWrites:   true,
-				PreTailoringMaxCalls: tc.max,
+				PreTailoringWrites: true,
 				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, key string, force bool) error {
 					calls++
 					require.NotSame(t, job.session, sess)
@@ -138,7 +143,7 @@ func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {
 }
 
 func TestPreTailoringDoesNotCommitUnmappedSummary(t *testing.T) {
-	job, view := asyncApprovedJob(t)
+	job, view := asyncApprovedJob(t, 0)
 	m := &fakeSummarizer{allow: true, out: "not attested to a source prefix"}
 	updated, err := SummarizeSession(job.ctx, m, job.session, job.filterKey, true)
 	require.NoError(t, err)
@@ -166,9 +171,9 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			job, _ := asyncApprovedJob(t)
+			job, _ := asyncApprovedJob(t, tc.max)
 			calls := 0
-			w := NewAsyncSummaryWorker(AsyncSummaryConfig{PreTailoringWrites: true, PreTailoringMaxCalls: tc.max,
+			w := NewAsyncSummaryWorker(AsyncSummaryConfig{PreTailoringWrites: true,
 				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
 					calls++
 					ctx, att := BeginAttempt(ctx, sess, filter)
@@ -237,7 +242,7 @@ func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
 			logs := captureLogs(t)
-			job, _ := asyncApprovedJob(t)
+			job, _ := asyncApprovedJob(t, 0)
 			w := NewAsyncSummaryWorker(AsyncSummaryConfig{
 				PreTailoringWrites: true, Summarizer: &fakeSummarizer{allow: true},
 			})

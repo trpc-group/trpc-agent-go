@@ -1445,8 +1445,8 @@ llmagent.WithMaxHistoryRuns(10)  // 限制历史轮次
 或模型失败时停止，已成功的段保留。新的用户轮照常读持久化的摘要，不等待正在处理的段。
 
 每个异步任务默认最多发起 2 次框架摘要模型调用。可用
-`mysql.WithPreTailoringSummaryMaxCalls` 或 `redis.WithPreTailoringSummaryMaxCalls`
-设置 1 至 4 次；框架处理超窗的重试占用同一额度，SDK 的网络重试不计入。
+`llmagent.WithPreTailoringSummaryMaxCalls(3)`（示例）设置 1 至 4 次。此设置只影响该 Agent 的任务，
+不会单独开启回补。框架处理超窗的重试占用同一额度，SDK 的网络重试不计入。
 此选项不改变同步摘要和硬裁逻辑：未配置异步 worker 或队列已满时跳过。进程重启后不保证续跑。自定义摘要前置 hook、任意 OpenAI 后置请求回调和无法确认的裁剪不走这条路径。
 
 如果业务只需设置 SDK 超时、请求头，或使用已审查的字节透传中间件与 HTTP 客户端，

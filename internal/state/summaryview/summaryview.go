@@ -100,9 +100,10 @@ type View struct {
 	Bound                  bool
 	// BindingReason explains the current value of Bound. It is set at every
 	// stage that decides or invalidates the binding.
-	BindingReason string
-	exactBinding  bool
-	preTailoring  bool
+	BindingReason               string
+	exactBinding                bool
+	preTailoring                bool
+	preTailoringSummaryMaxCalls int
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -439,7 +440,7 @@ func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool 
 
 // InvalidateAfterTailoring keeps a proven ordered budget deletion separate
 // from the already-authorized pre-crop history. Unknown mutations discard it.
-func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool) {
+func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls int) {
 	if !budgetCrop || !CanRetainPreTailoring(inv) {
 		InvalidateBinding(inv)
 		return
@@ -468,6 +469,7 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool) {
 		}
 	}
 	retained.preTailoring = true
+	retained.preTailoringSummaryMaxCalls = maxCalls
 	retained.BindingReason = BindingReasonPreTailoring
 	next := *state.view
 	next.Bound = false
@@ -540,6 +542,15 @@ func IsPreTailoring(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(contextKey{}).(*View)
 	return v != nil && v.preTailoring
+}
+
+// PreTailoringSummaryMaxCalls returns the opting-in agent's per-job setting.
+// A zero value requests the worker default.
+func (v *View) PreTailoringSummaryMaxCalls() int {
+	if v == nil || !v.preTailoring {
+		return 0
+	}
+	return v.preTailoringSummaryMaxCalls
 }
 
 // Snapshot returns an isolated copy of the latest model-visible view.

@@ -84,7 +84,7 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 	writeSession := job.session.Clone()
 	writeSession.Events = nil
 	ctx = contextWithAsyncSummaryDispatch(agent.NewInvocationContext(ctx, agent.NewInvocation()))
-	limit := preTailoringMaxCalls(w.config.PreTailoringMaxCalls)
+	limit := preTailoringMaxCalls(view.PreTailoringSummaryMaxCalls())
 	ctx, budget := summarycontext.WithModelCallBudget(ctx, limit)
 	result := summarydiag.PreTailoringResult{Stage: "worker", ModelCallLimit: limit}
 	defer func() {

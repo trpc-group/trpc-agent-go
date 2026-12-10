@@ -54,7 +54,7 @@ func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session
 	summaryview.AttachProjection(inv, &summaryview.View{SessionID: sess.ID, FilterKey: "app", Items: items})
 	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8000)
 	require.True(t, summaryview.CanRetainPreTailoring(inv))
-	summaryview.InvalidateAfterTailoring(inv, true)
+	summaryview.InvalidateAfterTailoring(inv, true, 0)
 	v, ok := summaryview.SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
 	ctx := summaryview.ContextWithView(context.Background(), v)

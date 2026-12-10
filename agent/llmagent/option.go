@@ -366,6 +366,8 @@ type Options struct {
 	// when available (default: false).
 	AddSessionSummary                   bool
 	AsyncSummaryFromPreTailoringHistory bool
+	// PreTailoringSummaryMaxCalls bounds each opted-in asynchronous recovery job.
+	PreTailoringSummaryMaxCalls int
 	// SessionSummaryInjectionMode controls where session summaries are injected.
 	// Default is "system" (SessionSummaryInjectionSystem). In user mode, the
 	// summary participates in token-budget trimming.
@@ -1785,6 +1787,14 @@ func (o Options) preTailoringSummaryEnabled() bool {
 // Enable session summary injection and an asynchronous summary worker as well.
 func WithAsyncSummaryFromPreTailoringHistory(enable bool) Option {
 	return func(opts *Options) { opts.AsyncSummaryFromPreTailoringHistory = enable }
+}
+
+// WithPreTailoringSummaryMaxCalls sets the per-job model call limit for
+// pre-tailoring async summary recovery. It does not enable recovery.
+// Values at or below zero use the default (2); values above 4 are capped at 4.
+// Framework overflow retries count toward the limit; SDK retries don't.
+func WithPreTailoringSummaryMaxCalls(n int) Option {
+	return func(opts *Options) { opts.PreTailoringSummaryMaxCalls = n }
 }
 
 // WithSessionSummaryInjectionMode sets where session summaries are injected.

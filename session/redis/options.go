@@ -78,8 +78,7 @@ type ServiceOpts struct {
 	// summaryQueueSize is the size of summary job queue.
 	summaryQueueSize int
 	// summaryJobTimeout is the timeout for processing a single summary job.
-	summaryJobTimeout    time.Duration
-	preTailoringMaxCalls int
+	summaryJobTimeout time.Duration
 	// summaryFilterAllowlist restricts which non-empty filterKeys may trigger
 	// branch summaries.
 	summaryFilterAllowlist []string
@@ -240,13 +239,6 @@ func WithSummaryQueueSize(size int) ServiceOpt {
 		}
 		opts.summaryQueueSize = size
 	}
-}
-
-// WithPreTailoringSummaryMaxCalls sets the maximum number of model calls
-// for one asynchronous pre-tailoring recovery job. It does not alter ordinary
-// summary jobs. Non-positive values use the framework default.
-func WithPreTailoringSummaryMaxCalls(n int) ServiceOpt {
-	return func(opts *ServiceOpts) { opts.preTailoringMaxCalls = n }
 }
 
 // WithSummaryJobTimeout sets the timeout for processing a single summary job.

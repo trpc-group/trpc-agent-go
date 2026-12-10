@@ -45,7 +45,6 @@ type AsyncSummaryWorker struct {
 type AsyncSummaryConfig struct {
 	// PreTailoringWrites is set only by backends fencing stale cutoffs and session recreation.
 	PreTailoringWrites    bool
-	PreTailoringMaxCalls  int
 	Summarizer            summary.SessionSummarizer
 	AsyncSummaryNum       int
 	SummaryQueueSize      int
