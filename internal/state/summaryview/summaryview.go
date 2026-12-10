@@ -59,9 +59,10 @@ type contextKey struct{}
 // generic state cloner. Mutations must replace the holder instead of changing
 // the stored view in place.
 type invocationState struct {
-	view               *View
-	bindingInvalidated bool
-	preTailoring       *View
+	view                 *View
+	bindingInvalidated   bool
+	preTailoring         *View
+	preTailoringRejected bool
 }
 
 // Boundary identifies the latest stored event completely represented by the
@@ -393,17 +394,31 @@ func storeInvalidated(inv *agent.Invocation, view *View, reason string) {
 // CanRetainPreTailoring protects eligibility before the adapter runs. The
 // ordinary finalized view still tracks what the primary model saw.
 func CanRetainPreTailoring(inv *agent.Invocation) bool {
+	v := preTailoringRootView(inv)
+	return v != nil && v.Bound && v.exactBinding
+}
+
+// HasPreTailoringBindingMismatch distinguishes a known view whose authorized
+// items no longer match from an absent, unsupported, or child view.
+func HasPreTailoringBindingMismatch(inv *agent.Invocation) bool {
+	v := preTailoringRootView(inv)
+	return v != nil && (!v.Bound || !v.exactBinding)
+}
+
+func preTailoringRootView(inv *agent.Invocation) *View {
 	if inv == nil || inv.Session == nil || inv.ParentMetadata != nil || inv.GetParentInvocation() != nil ||
 		inv.AgentName == "" || inv.Branch != inv.AgentName {
-		return false
+		return nil
 	}
 	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
 	if !ok || state == nil || state.view == nil {
-		return false
+		return nil
 	}
 	v := state.view
-	return v.Bound && v.exactBinding && !v.PreviousSummaryInItems &&
-		v.SessionID == inv.Session.ID && v.FilterKey == inv.Session.AppName
+	if v.PreviousSummaryInItems || v.SessionID != inv.Session.ID || v.FilterKey != inv.Session.AppName {
+		return nil
+	}
+	return v
 }
 
 // MatchesPreTailoringRequest compares the adapter's input to the already
@@ -481,6 +496,30 @@ func completeToolPairs(items []Item) bool {
 		}
 	}
 	return len(pending) == 0
+}
+
+// MarkPreTailoringRejected remembers an input-proof rejection for this
+// invocation only. Runner need not enqueue the already explained unsafe view.
+func MarkPreTailoringRejected(inv *agent.Invocation) {
+	if inv == nil {
+		return
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	if !ok || state == nil || state.preTailoringRejected {
+		return
+	}
+	next := *state
+	next.preTailoringRejected = true
+	inv.SetState(stateKey, &next)
+}
+
+// PreTailoringRejected reports rejection already diagnosed in the same request.
+func PreTailoringRejected(inv *agent.Invocation) bool {
+	if inv == nil {
+		return false
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	return ok && state != nil && state.preTailoringRejected
 }
 
 // SnapshotForAsyncSummary is the sole entry point that may recover the

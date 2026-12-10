@@ -960,6 +960,7 @@ func CreateSessionSummaryWithCascade(
 	if summaryview.IsPreTailoring(ctx) {
 		// Any backend reaching this fallback without an async worker must
 		// not execute the opt-in recovery on the request goroutine.
+		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 	targets := policy.SummaryTargets(filterKey)

@@ -101,6 +101,9 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 	// Slow path: check which storage has the session
 	zsetExists, hashidxExists, err := s.checkSessionExists(ctx, key)
 	if err != nil {
+		if comparePrior {
+			return att.RecordWrite(err)
+		}
 		log.WarnfContext(ctx, "checkSessionExists failed: %v", err)
 	}
 
@@ -113,6 +116,10 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 		return recordWrite(writeHash())
 	}
 
+	if comparePrior {
+		att.Persisted(isummary.PersistStale)
+		return nil
+	}
 	log.WarnfContext(ctx, "session not found when creating summary: %s/%s/%s", key.AppName, key.UserID, key.SessionID)
 	return nil
 }
@@ -222,6 +229,7 @@ func (s *Service) getSummaryFromZSet(ctx context.Context, key session.Key, filte
 // EnqueueSummaryJob enqueues a summary job for asynchronous processing.
 func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, filterKey string, force bool) error {
 	if !isummary.HasSummarizer(s.opts.summarizer) {
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 

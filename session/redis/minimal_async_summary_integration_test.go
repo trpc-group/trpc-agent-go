@@ -10,6 +10,7 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,11 +18,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	openaiopt "github.com/openai/openai-go/option"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -34,12 +38,107 @@ import (
 )
 
 func TestMinimalAsyncSummaryRealRedis(t *testing.T) {
-	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummaryRedis(t, true, true) })
-	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummaryRedis(t, false, true) })
-	t.Run("no async worker", func(t *testing.T) { assertMinimalAsyncSummaryRedis(t, true, false) })
+	t.Run("enabled", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{enabled: true, async: true, expectSummary: true})
+	})
+	t.Run("disabled", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true})
+	})
+	t.Run("no async worker", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{enabled: true})
+	})
+	t.Run("typed timeout and byte-preserving HTTP stack", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{
+			enabled: true, async: true, expectSummary: true, auditedHTTPStack: true,
+		})
+	})
+	t.Run("audited middleware rewriting messages still fails wire proof", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{
+			enabled: true, async: true, auditedHTTPStack: true, rewriteMessages: true,
+		})
+	})
 }
 
-func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
+type minimalAsyncSummaryFixture struct {
+	enabled          bool
+	async            bool
+	expectSummary    bool
+	auditedHTTPStack bool
+	rewriteMessages  bool
+}
+
+const minimalSummaryRewrittenSystem = "system changed by SDK middleware"
+
+type summaryFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f summaryFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// inspectedPrimaryOptions exercises all three typed OpenAI extension points:
+// per-request SDK deadline, middleware that reads/restores the exact bytes,
+// and a supplied HTTP client with a non-rewriting transport. The negative case
+// intentionally violates the middleware declaration to test the wire proof.
+func inspectedPrimaryOptions(t *testing.T, server *httptest.Server, rewrite bool) []openai.Option {
+	t.Helper()
+	var inspections, transports atomic.Int32
+	t.Cleanup(func() {
+		require.GreaterOrEqual(t, inspections.Load(), int32(2))
+		require.GreaterOrEqual(t, transports.Load(), int32(2))
+	})
+	timeout := 3 * time.Second
+	httpClient := *server.Client()
+	base := httpClient.Transport
+	httpClient.Transport = summaryFixtureTransport(func(req *http.Request) (*http.Response, error) {
+		transports.Add(1)
+		if req.Header.Get("X-IMA-Inspected") != "1" {
+			return nil, fmt.Errorf("inspecting SDK middleware did not reach the supplied HTTP client")
+		}
+		deadline, ok := req.Context().Deadline()
+		if !ok || time.Until(deadline) > timeout {
+			return nil, fmt.Errorf("missing or longer-than-configured SDK request deadline")
+		}
+		return base.RoundTrip(req)
+	})
+	return []openai.Option{
+		openai.WithSDKRequestTimeout(timeout),
+		openai.WithBytePreservingHTTPClient(&httpClient),
+		openai.WithBytePreservingMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			if err := req.Body.Close(); err != nil {
+				return nil, err
+			}
+			// Inspect a copy as some business middleware does for tracing.
+			var parsed struct {
+				Messages []model.Message `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Messages) == 0 {
+				return nil, fmt.Errorf("middleware could not inspect outbound messages")
+			}
+			if rewrite {
+				// Same number/roles of messages, no oversize payload: prove
+				// the adapter detects a genuine semantic rewrite, not a size
+				// change or the application rejecting the primary request.
+				if parsed.Messages[0].Role != model.RoleSystem {
+					return nil, fmt.Errorf("expected system message in middleware fixture")
+				}
+				body = bytes.Replace(body, []byte(`"instructions"`), []byte(`"`+minimalSummaryRewrittenSystem+`"`), 1)
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+			req.ContentLength = int64(len(body))
+			req.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			req.Header.Set("X-IMA-Inspected", "1")
+			inspections.Add(1)
+			return next(req)
+		}),
+	}
+}
+
+func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFixture) {
 	t.Helper()
 	url := minimalSummaryRealRedisURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -62,7 +161,7 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
 		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"),
 			openai.WithBaseURL(server.URL)), summary.WithRequestInputTokenBudget(summaryBudget), summary.WithEventThreshold(1))))
 	require.NoError(t, err)
-	if !async {
+	if !fixture.async {
 		// The public worker-count option uses a positive default, so disable the
 		// worker explicitly to exercise the existing sync fallback path.
 		svc.asyncWorker.Stop()
@@ -102,10 +201,26 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
 	toolEventID := appendMsg(model.Message{Role: model.RoleTool, ToolID: "call-large", ToolName: "lookup", Content: original})
 	end := appendMsg(model.NewAssistantMessage("OLD ROUND END"))
 
-	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
-		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget))
+	assertOriginalToolResult := func(stored *session.Session) {
+		t.Helper()
+		for _, evt := range stored.Events {
+			if evt.ID != toolEventID {
+				continue
+			}
+			require.Equal(t, original, evt.Choices[0].Message.Content)
+			return
+		}
+		t.Fatal("the full original tool result must remain in Redis")
+	}
+
+	primaryOpts := []openai.Option{openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget)}
+	if fixture.auditedHTTPStack {
+		primaryOpts = append(primaryOpts, inspectedPrimaryOptions(t, server, fixture.rewriteMessages)...)
+	}
+	primary := openai.New("gpt-4o-mini", primaryOpts...)
 	agent := llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(enabled))
+		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(fixture.enabled))
 	r := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
 	run := func(content string) <-chan []string {
 		events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(content))
@@ -137,17 +252,31 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
 	case first := <-mainHTTP:
 		require.Len(t, first, 2)
 		require.Equal(t, "new question", first[len(first)-1].Content)
+		wantSystem := "instructions"
+		if fixture.rewriteMessages {
+			wantSystem = minimalSummaryRewrittenSystem
+		}
+		require.Equal(t, wantSystem, first[0].Content)
+		for _, m := range first {
+			require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 
-	if !enabled || !async {
+	if !fixture.expectSummary {
 		waitDone(done)
 		waitDone(run("follow up"))
 		select {
 		case second := <-mainHTTP:
 			require.Len(t, second, 2)
 			require.Equal(t, "follow up", second[len(second)-1].Content)
+			if fixture.rewriteMessages {
+				require.Equal(t, minimalSummaryRewrittenSystem, second[0].Content)
+			}
+			for _, m := range second {
+				require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
@@ -158,6 +287,7 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
 		current, err := svc.GetSession(ctx, key)
 		require.NoError(t, err)
 		require.Empty(t, current.Summaries)
+		assertOriginalToolResult(current)
 		return
 	}
 
@@ -183,19 +313,16 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, enabled, async bool) {
 	close(release)
 	require.Eventually(t, func() bool {
 		now, err := svc.GetSession(ctx, key)
-		return err == nil && now.Summaries["app"] != nil && now.Summaries["app"].Boundary.LastEventID == end
+		if err != nil {
+			return false
+		}
+		stored := now.Summaries[key.AppName]
+		return stored != nil && stored.Boundary != nil && stored.Boundary.LastEventID == end
 	}, 6*time.Second, 20*time.Millisecond)
 	current, err := svc.GetSession(ctx, key)
 	require.NoError(t, err)
 
-	toolStillPresent := false
-	for _, evt := range current.Events {
-		if evt.ID == toolEventID {
-			require.Equal(t, original, evt.Choices[0].Message.Content)
-			toolStillPresent = true
-		}
-	}
-	require.True(t, toolStillPresent)
+	assertOriginalToolResult(current)
 	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
 	waitDone(run("follow up"))
 	select {

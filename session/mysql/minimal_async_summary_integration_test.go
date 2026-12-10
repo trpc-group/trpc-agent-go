@@ -10,6 +10,7 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	openaiopt "github.com/openai/openai-go/option"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -39,13 +41,19 @@ import (
 // only the summary model, making async behavior observable without timing
 // assumptions about when the worker starts.
 func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
-	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false) })
-	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true) })
-	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false) })
-	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false) })
+	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "") })
+	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true, "") })
+	t.Run("disabled", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false, "") })
+	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false, "") })
+	t.Run("SDK timeout and byte-preserving HTTP stack", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "inspect")
+	})
+	t.Run("middleware rewrote the request messages", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "rewrite")
+	})
 }
 
-func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool) {
+func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool, wireMode string) {
 	t.Helper()
 	dsn := mysqlIntegrationDSN(t)
 	ctx := summaryIntegrationContext(t)
@@ -99,8 +107,56 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool) {
 	toolEventID := appendMsg(model.Message{Role: model.RoleTool, ToolID: "call-large", ToolName: "lookup", Content: original})
 	end := appendMsg(model.NewAssistantMessage("OLD ROUND END"))
 
-	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
-		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget))
+	primaryOptions := []openai.Option{
+		openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
+		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget),
+	}
+	var sawMiddleware, sawTransport, sawSDKDeadline atomic.Int32
+	if wireMode != "" {
+		const sdkTimeout = 4 * time.Second
+		client := &http.Client{
+			Timeout: 6 * time.Second,
+			Transport: minimalAsyncSummaryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Header.Get("X-Test-Inspected") == "true" {
+					sawTransport.Add(1)
+				}
+				return server.Client().Transport.RoundTrip(req)
+			}),
+		}
+		primaryOptions = append(primaryOptions,
+			openai.WithSDKRequestTimeout(sdkTimeout),
+			openai.WithBytePreservingHTTPClient(client),
+			openai.WithBytePreservingMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+				if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) <= sdkTimeout {
+					sawSDKDeadline.Add(1)
+				}
+				request, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if err := req.Body.Close(); err != nil {
+					return nil, err
+				}
+				if !json.Valid(request) {
+					return nil, errors.New("middleware did not observe a valid chat request")
+				}
+				req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(request)), nil }
+				outbound := request
+				if wireMode == "rewrite" {
+					// Keep GetBody pointing at the old JSON: verification must
+					// inspect bytes actually sent, not a stale replay closure.
+					outbound = bytes.ReplaceAll(outbound, []byte("new question"), []byte("MIDDLEWARE REWROTE INPUT"))
+					outbound = bytes.ReplaceAll(outbound, []byte("follow up"), []byte("MIDDLEWARE REWROTE INPUT"))
+				}
+				req.Body = io.NopCloser(bytes.NewReader(outbound))
+				req.ContentLength = int64(len(outbound))
+				req.Header.Set("X-Test-Inspected", "true")
+				sawMiddleware.Add(1)
+				return next(req)
+			}),
+		)
+	}
+	primary := openai.New("gpt-4o-mini", primaryOptions...)
 	opts := []llmagent.Option{llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
 		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(enabled)}
 	var sawCallbackRewrite atomic.Bool
@@ -146,11 +202,21 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool) {
 	select {
 	case first := <-mainHTTP:
 		require.Len(t, first, 2)
+		expected := "new question"
+		if wireMode == "rewrite" {
+			expected = "MIDDLEWARE REWROTE INPUT"
+		}
+		require.Equal(t, expected, first[len(first)-1].Content)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 
-	if !enabled || rewrite {
+	if wireMode != "" {
+		require.EqualValues(t, 1, sawMiddleware.Load(), "inspection middleware must actually run")
+		require.EqualValues(t, 1, sawTransport.Load(), "custom HTTP transport must actually run")
+		require.EqualValues(t, 1, sawSDKDeadline.Load(), "middleware must see the tighter SDK request timeout")
+	}
+	if !enabled || rewrite || wireMode == "rewrite" {
 		// Drain workers so an accidental summary request cannot slip past an
 		// assertion made before asynchronous dispatch.
 		if rewrite {
@@ -226,6 +292,12 @@ func assertMinimalAsyncSummary(t *testing.T, enabled, rewrite, fitsRaw bool) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+}
+
+type minimalAsyncSummaryRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f minimalAsyncSummaryRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Message, release chan struct{}, mainLimit, summaryLimit int) *httptest.Server {

@@ -2902,40 +2902,7 @@ func (f *Flow) callLLM(
 			finalizationMessage,
 		),
 	)
-	recoverPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.CanRetainPreTailoring(invocation)
-	if recoverPreTailoring {
-		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
-			return summaryview.MatchesPreTailoringRequest(invocation, req)
-		})
-	}
-	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
-		ctx,
-		func(record imodelrequest.TokenTailoringRecord) {
-			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop)
-			summaryfork.Invalidate(invocation)
-			if tokenTailoringCollapsedHistory(record) {
-				log.WarnfContext(
-					ctx,
-					"Model request token tailoring collapsed history: "+
-						"provider=%s, max_input_tokens=%d, messages=%d->%d",
-					record.Provider,
-					record.MaxInputTokens,
-					record.BeforeMessages,
-					record.AfterMessages,
-				)
-				return
-			}
-			log.DebugfContext(
-				ctx,
-				"Model request token tailoring applied: provider=%s, "+
-					"max_input_tokens=%d, messages=%d->%d",
-				record.Provider,
-				record.MaxInputTokens,
-				record.BeforeMessages,
-				record.AfterMessages,
-			)
-		},
-	)
+	ctx, tailoringObserver := f.observeSummaryTokenTailoring(ctx, invocation)
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
@@ -2971,6 +2938,59 @@ func tokenTailoringCollapsedHistory(
 	record imodelrequest.TokenTailoringRecord,
 ) bool {
 	return record.BeforeMessages > 2 && record.AfterMessages <= 2
+}
+
+func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *agent.Invocation) (context.Context, *imodelrequest.TokenTailoringObserver) {
+	recoverPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.CanRetainPreTailoring(invocation)
+	mismatchedPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.HasPreTailoringBindingMismatch(invocation)
+	if recoverPreTailoring {
+		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
+			return summaryview.MatchesPreTailoringRequest(invocation, req)
+		})
+	}
+	return imodelrequest.ObserveTokenTailoring(
+		ctx,
+		func(record imodelrequest.TokenTailoringRecord) {
+			if summaryview.PreTailoringRejected(invocation) {
+				return
+			}
+			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop)
+			summaryfork.Invalidate(invocation)
+			if (recoverPreTailoring || mismatchedPreTailoring) && record.AfterMessages < record.BeforeMessages {
+				reason := record.PreTailoringRejection
+				if mismatchedPreTailoring {
+					reason = imodelrequest.PreTailoringMessagesMismatch
+				}
+				switch reason {
+				case imodelrequest.PreTailoringTransportUnconfirmed, imodelrequest.PreTailoringMessagesOverridden, imodelrequest.PreTailoringMessagesMismatch:
+					summaryview.MarkPreTailoringRejected(invocation)
+					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, RemainingEvents: -1}.Report(ctx)
+					return
+				}
+			}
+			if tokenTailoringCollapsedHistory(record) {
+				log.WarnfContext(
+					ctx,
+					"Model request token tailoring collapsed history: "+
+						"provider=%s, max_input_tokens=%d, messages=%d->%d",
+					record.Provider,
+					record.MaxInputTokens,
+					record.BeforeMessages,
+					record.AfterMessages,
+				)
+				return
+			}
+			log.DebugfContext(
+				ctx,
+				"Model request token tailoring applied: provider=%s, "+
+					"max_input_tokens=%d, messages=%d->%d",
+				record.Provider,
+				record.MaxInputTokens,
+				record.BeforeMessages,
+				record.AfterMessages,
+			)
+		},
+	)
 }
 
 func withResponseSeqFinalizer(

@@ -1447,8 +1447,18 @@ llmagent.WithMaxHistoryRuns(10)  // 限制历史轮次
 每个异步任务默认最多发起 2 次框架摘要模型调用。可用
 `mysql.WithPreTailoringSummaryMaxCalls` 或 `redis.WithPreTailoringSummaryMaxCalls`
 设置 1 至 4 次；框架处理超窗的重试占用同一额度，SDK 的网络重试不计入。
-此选项不改变同步摘要和硬裁逻辑：未配置异步 worker 或队列已满时跳过。进程重启后不保证续跑。自定义摘要前置 hook、OpenAI 后置请求回调、自定义 SDK/HTTP transport，
-以及无法确认的裁剪不走这条路径。
+此选项不改变同步摘要和硬裁逻辑：未配置异步 worker 或队列已满时跳过。进程重启后不保证续跑。自定义摘要前置 hook、任意 OpenAI 后置请求回调和无法确认的裁剪不走这条路径。
+
+如果业务只需设置 SDK 超时、请求头，或使用已审查的字节透传中间件与 HTTP 客户端，
+可用 `openai.WithSDKRequestTimeout`、`openai.WithHeaders`、
+`openai.WithBytePreservingMiddleware` 和 `openai.WithBytePreservingHTTPClient`。
+不要把会改写模型请求的实现声明成字节透传。适配器会在 SDK 的发送边界核对实际请求体
+中的模型和 `messages`；HTTP 客户端以下的传输是调用方的透传约定，不是 SDK 核验范围。
+通用 SDK/HTTP 选项仍不自动放行；明确覆盖或消息不匹配时只跳过回补，不影响主请求。
+
+异常以一条 `Session summary recovery result` 记录：区分输入证明、队列/worker 不可用、
+用完预算仍有积压、没有进展以及提交部分后失败；包含已确认段数、剩余事件和模型调用次数。
+记录不包含源正文、业务标识或原始错误。
 
 ## 摘要格式自定义
 

@@ -1543,8 +1543,21 @@ this allowance; transport SDK retries do not count. A subsequent user turn
 can read the latest persisted checkpoint without waiting for a running slice.
 Synchronous summarization is unchanged. Recovery skips a missing or full
 async queue and does not survive a process restart.
-This path does not apply to custom summary pre-hooks, OpenAI late request
-callbacks, or user-defined SDK/HTTP transport options.
+This path does not apply to custom summary pre-hooks or arbitrary late
+OpenAI request callbacks. For SDK timeouts, headers and reviewed byte-preserving
+routing, use `openai.WithSDKRequestTimeout`, `openai.WithHeaders`,
+`openai.WithBytePreservingMiddleware` or `openai.WithBytePreservingHTTPClient`.
+The adapter checks the actual model and messages at the SDK send boundary.
+Transmission below the HTTP client remains the caller's byte-preserving
+contract. Do not use these options to declare a rewriting transport.
+Generic SDK/HTTP options, a messages override, or an unverified body cannot
+enable recovery and do not block the primary request.
+
+The versioned `Session summary recovery result` record logs at most one
+abnormal outcome per recovery attempt, with the confirmed segments, remaining
+events and used model calls. It distinguishes proof and dispatch failures from
+a bounded backlog, a no-op or a failure after a partial commit. It does not
+log source text, identifiers or raw errors.
 
 ## Summary Format Customization
 

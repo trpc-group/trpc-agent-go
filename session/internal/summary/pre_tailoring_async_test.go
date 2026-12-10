@@ -149,3 +149,113 @@ func TestPreTailoringDoesNotCommitUnmappedSummary(t *testing.T) {
 	second := session.NewSummaryBoundaryWithEventID(view.FilterKey, first.Timestamp.Add(time.Second), first.EventID)
 	require.Equal(t, -1, preTailoringBoundaryIndex(view, second))
 }
+
+func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name, stop, outcome, reason, level string
+		segments, remaining, calls, max    int
+	}{
+		{"successful full completion is quiet", "full", "", "", "", 0, 0, 0, 2},
+		{"bounded backlog", "normal", "bounded_backlog", "budget_exhausted", "warn", 2, 2, 2, 2},
+		{"no update first", "no_update", "no_progress", "no_update", "debug", 0, 6, 1, 2},
+		{"model fails first", "first_fail", "failed", "summary_error", "warn", 0, 6, 1, 2},
+		{"second fails", "second_fail", "partial_failure", "summary_error", "warn", 1, 4, 2, 2},
+		{"second fails before model", "second_preflight", "partial_failure", "summary_input_unavailable", "warn", 1, 4, 1, 2},
+		{"unknown success ACK", "unknown", "partial_failure", "unknown_write", "warn", 1, 4, 2, 2},
+		{"competing checkpoint", "stale", "partial_failure", "stale_checkpoint", "debug", 1, 4, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			job, _ := asyncApprovedJob(t)
+			calls := 0
+			w := NewAsyncSummaryWorker(AsyncSummaryConfig{PreTailoringWrites: true, PreTailoringMaxCalls: tc.max,
+				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
+					calls++
+					ctx, att := BeginAttempt(ctx, sess, filter)
+					defer att.Report() // legacy per-attempt diagnostics must stay silent here.
+					view, _ := summaryview.FromContext(ctx)
+					if tc.stop == "second_preflight" && calls == 2 {
+						return errors.New(secretErrorText)
+					}
+					require.True(t, summarycontext.ReserveModelCall(ctx))
+					if tc.stop == "no_update" {
+						return nil
+					}
+					if (tc.stop == "first_fail" && calls == 1) || (tc.stop == "second_fail" && calls == 2) {
+						return errors.New(secretErrorText)
+					}
+					pos := 1
+					if tc.stop == "full" {
+						pos = len(view.Items) - 1
+					}
+					b := view.Items[pos].Boundary
+					sess.Summaries = map[string]*session.Summary{filter: {Summary: secretSummaryText, UpdatedAt: b.Timestamp,
+						Boundary: session.NewSummaryBoundaryWithEventID(filter, b.Timestamp, b.EventID)}}
+					p := PersistStored
+					if calls == 2 {
+						switch tc.stop {
+						case "stale":
+							p = PersistStale
+						case "unknown":
+							p = PersistUnknown
+						}
+					}
+					att.Persisted(p)
+					return nil
+				},
+			})
+			w.processJob(job)
+			debug, info, warn := logs.snapshot()
+			require.Empty(t, info)
+			if tc.outcome == "" {
+				require.Empty(t, debug)
+				require.Empty(t, warn)
+				return
+			}
+			require.Len(t, append(append([]string{}, debug...), warn...), 1)
+			if tc.level == "debug" {
+				require.Len(t, debug, 1)
+			} else {
+				require.Len(t, warn, 1)
+			}
+			line := logs.all()
+			for _, field := range []string{
+				"Session summary recovery result: schema_version=1", "stage=worker", "outcome=" + tc.outcome, "reason=" + tc.reason,
+				fmt.Sprintf("committed_segments=%d", tc.segments), fmt.Sprintf("remaining_events=%d", tc.remaining),
+				fmt.Sprintf("model_calls=%d", tc.calls), fmt.Sprintf("model_call_limit=%d", tc.max),
+			} {
+				require.Contains(t, line, field)
+			}
+			require.NotContains(t, line, secretSummaryText)
+			require.NotContains(t, line, secretErrorText)
+			require.NotContains(t, line, "filter_key=")
+		})
+	}
+}
+
+func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
+			logs := captureLogs(t)
+			job, _ := asyncApprovedJob(t)
+			w := NewAsyncSummaryWorker(AsyncSummaryConfig{
+				PreTailoringWrites: true, Summarizer: &fakeSummarizer{allow: true},
+			})
+			reason := "worker_unavailable"
+			if full {
+				w.started = true
+				ch := make(chan *summaryJob, 1)
+				ch <- job
+				w.jobChans = []chan *summaryJob{ch}
+				reason = "queue_full"
+			}
+			require.NoError(t, w.EnqueueJob(job.ctx, job.session, job.filterKey, false))
+			debug, info, warn := logs.snapshot()
+			require.Empty(t, debug)
+			require.Empty(t, info)
+			require.Len(t, warn, 1)
+			require.Contains(t, warn[0], "stage=dispatch, outcome=skipped, reason="+reason)
+			require.Contains(t, warn[0], "committed_segments=0, remaining_events=6, model_calls=0")
+		})
+	}
+}

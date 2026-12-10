@@ -36,6 +36,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/fileref"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modeltelemetry"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -479,7 +480,13 @@ func New(name string, opts ...Option) *Model {
 		clientOpts = append(clientOpts, openaiopt.WithBaseURL(o.BaseURL))
 	}
 
-	clientOpts = append(clientOpts, openaiopt.WithHTTPClient(model.DefaultNewHTTPClient(o.HTTPClientOptions...)))
+	var clientHTTP model.HTTPClient
+	if o.bytePreservingHTTPClient != nil {
+		clientHTTP = o.bytePreservingHTTPClient
+	} else {
+		clientHTTP = model.DefaultNewHTTPClient(o.HTTPClientOptions...)
+	}
+	clientOpts = append(clientOpts, openaiopt.WithHTTPClient(clientHTTP))
 	clientOpts = append(clientOpts, o.OpenAIOptions...)
 
 	client := openai.NewClient(clientOpts...)
@@ -505,7 +512,7 @@ func New(name string, opts ...Option) *Model {
 		chatChunkCallback:          o.ChatChunkCallback,
 		chatStreamCompleteCallback: o.ChatStreamCompleteCallback,
 		chatTelemetry:              o.ChatTelemetry,
-		hasCustomChatTransport:     len(o.OpenAIOptions) > 0 || len(o.HTTPClientOptions) > 0,
+		hasCustomChatTransport:     o.rawOpenAIOptions || len(o.HTTPClientOptions) > 0,
 		extraFields:                o.ExtraFields,
 		variant:                    o.Variant,
 		variantConfig:              variantCfg,
@@ -652,7 +659,7 @@ func (m *Model) runChatChunkCallback(
 // prepareChatRequest validates and mutates the request in-place before sending it to the provider.
 func (m *Model) prepareChatRequest(
 	ctx context.Context,
-	request *model.Request,
+	request *model.Request, proofs ...*chatTailoringProof,
 ) (*openai.ChatCompletionNewParams, []openaiopt.RequestOption, error) {
 	if request == nil {
 		return nil, nil, errors.New("request cannot be nil")
@@ -669,17 +676,20 @@ func (m *Model) prepareChatRequest(
 		copyRequest.Messages = prepared
 		request = &copyRequest
 	}
+	var proof *chatTailoringProof
+	if len(proofs) != 0 {
+		proof = proofs[0]
+	}
+	rejection := m.preTailoringRejection(ctx, request, changed)
 	// Optimize message structure for cache if enabled.
-	canProveCrop := !changed && m.canProvePreTailoringCrop(ctx, request)
 	if m.optimizeForCache {
 		before := request.Messages
 		request.Messages = m.optimizeMessagesForCache(before)
-		if canProveCrop {
-			canProveCrop = reflect.DeepEqual(before, request.Messages)
+		if rejection == "" && !reflect.DeepEqual(before, request.Messages) {
+			rejection = imodelrequest.PreTailoringMessagesMismatch
 		}
 	}
-	// Apply token tailoring if configured.
-	m.applyTokenTailoring(ctx, request, canProveCrop)
+	m.applyObservedTokenTailoring(ctx, request, proof, rejection)
 	chatRequest, opts := m.buildChatRequestWithToolControl(
 		request,
 		imodelrequest.ToolsDisabled(ctx) && !m.preserveToolsWhenDisabled,
@@ -697,29 +707,18 @@ func validateLogprobsConfig(request *model.Request) error {
 	return nil
 }
 
-// Do not assume that a user-supplied transport or late request callback
-// preserves the framework-approved messages. Those hooks may redact history
-// after the adapter's budget step.
-func (m *Model) canProvePreTailoringCrop(ctx context.Context, request *model.Request) bool {
-	if m.hasCustomChatTransport ||
-		m.chatRequestCallback != nil || m.chatRequestJSONCallback != nil {
-		return false
-	}
-	_, modelOverride := m.extraFields["messages"]
-	_, requestOverride := request.ExtraFields["messages"]
-	return !modelOverride && !requestOverride && imodelrequest.MatchesPreTailoringSummary(ctx, request)
-}
-
 // GenerateContent implements the model.Model interface.
 func (m *Model) GenerateContent(
 	ctx context.Context,
 	request *model.Request,
 ) (<-chan *model.Response, error) {
-	chatRequest, opts, err := m.prepareChatRequest(ctx, request)
+	proof := newChatTailoringProof(ctx)
+	chatRequest, opts, err := m.prepareChatRequest(ctx, request, proof)
 	if err != nil {
 		return nil, err
 	}
 	reporter := modeltelemetry.StartChat(ctx, m, request, m.chatTelemetry)
+	opts = proof.checkOutbound(chatRequest, opts)
 	// Execute callback synchronously before starting the goroutine
 	// to avoid a race where the runner and HTTP handler finish
 	// (closing the SSE writer) while the callback is still running.
@@ -732,6 +731,7 @@ func (m *Model) GenerateContent(
 	go func() {
 		defer close(responseChan)
 		defer reporter.End()
+		defer proof.finish(imodelrequest.PreTailoringTransportUnconfirmed)
 		emit := func(resp *model.Response) bool {
 			reporter.TrackResponse(resp)
 			select {
@@ -766,17 +766,19 @@ func (m *Model) GenerateContentIter(
 	ctx context.Context,
 	request *model.Request,
 ) (model.Seq[*model.Response], error) {
-	chatRequest, opts, err := m.prepareChatRequest(ctx, request)
+	proof := newChatTailoringProof(ctx)
+	chatRequest, opts, err := m.prepareChatRequest(ctx, request, proof)
 	if err != nil {
 		return nil, err
 	}
 	return func(yield func(*model.Response) bool) {
 		reporter := modeltelemetry.StartChat(ctx, m, request, m.chatTelemetry)
 		defer reporter.End()
+		defer proof.finish(imodelrequest.PreTailoringTransportUnconfirmed)
+		callOpts := proof.checkOutbound(chatRequest, opts)
 		m.runChatRequestCallback(ctx, chatRequest)
-		callOpts := opts
 		if imodelrequest.ToolsDisabled(ctx) {
-			callOpts = m.enforceDisabledTools(chatRequest, opts)
+			callOpts = m.enforceDisabledTools(chatRequest, callOpts)
 		}
 		m.runChatRequestJSONCallback(ctx, chatRequest)
 		emit := func(resp *model.Response) bool {
@@ -822,7 +824,11 @@ func (m *Model) optimizeMessagesForCache(messages []model.Message) []model.Messa
 
 // applyTokenTailoring performs best-effort token tailoring if configured.
 // It uses the token tailoring strategy defined in imodel package.
-func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request, unchanged ...bool) {
+func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request) {
+	m.applyObservedTokenTailoring(ctx, request, nil, preTailoringNotRequested)
+}
+
+func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.Request, proof *chatTailoringProof, rejection string) {
 	// Early return if token tailoring is disabled or no messages to process.
 	if !m.enableTokenTailoring || len(request.Messages) == 0 {
 		return
@@ -839,20 +845,35 @@ func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request,
 		)
 	}
 	pureBudgetCrop := false
-	finishObservation := modeltailoring.ObserveChanges(
-		ctx, "openai.Model", request, maxInputTokens, func() bool { return pureBudgetCrop },
-	)
-	defer finishObservation()
+	before := statecopy.Messages(request.Messages)
+	defer func() {
+		if reflect.DeepEqual(before, request.Messages) {
+			return
+		}
+		record := imodelrequest.TokenTailoringRecord{
+			Provider: "openai.Model", MaxInputTokens: maxInputTokens,
+			BeforeMessages: len(before), AfterMessages: len(request.Messages),
+		}
+		if proof != nil && pureBudgetCrop {
+			proof.record = &record
+			return
+		}
+		if rejection != preTailoringNotRequested {
+			record.PreTailoringRejection = rejection
+		}
+		imodelrequest.RecordTokenTailoring(ctx, record)
+	}()
 
 	// Apply token tailoring.
 	var tailored []model.Message
 	var err error
-	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && len(unchanged) > 0 && unchanged[0] {
+	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && proof != nil && rejection == "" {
 		tailored, pureBudgetCrop, err = middle.TailorMessagesWithBudgetCrop(ctx, request.Messages, maxInputTokens)
 	} else {
 		tailored, err = m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)
 	}
 	if err != nil {
+		pureBudgetCrop = false
 		if len(tailored) > 0 {
 			log.WarnContext(
 				ctx,

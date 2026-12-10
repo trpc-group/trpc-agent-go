@@ -23,6 +23,22 @@ func WithPreTailoringSummary(ctx context.Context, approved func(*model.Request) 
 	return context.WithValue(ctx, preTailoringSummaryKey{}, approved)
 }
 
+// HasPreTailoringSummary reports whether recovery was requested for this call.
+func HasPreTailoringSummary(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	approved, _ := ctx.Value(preTailoringSummaryKey{}).(func(*model.Request) bool)
+	return approved != nil
+}
+
+// Stable diagnostic values for declining an otherwise eligible recovery.
+const (
+	PreTailoringTransportUnconfirmed = "transport_unconfirmed"
+	PreTailoringMessagesOverridden   = "messages_overridden"
+	PreTailoringMessagesMismatch     = "messages_mismatch"
+)
+
 // MatchesPreTailoringSummary rejects adapter inputs modified by model wrappers.
 func MatchesPreTailoringSummary(ctx context.Context, req *model.Request) bool {
 	if ctx == nil {
@@ -34,11 +50,12 @@ func MatchesPreTailoringSummary(ctx context.Context, req *model.Request) bool {
 
 // TokenTailoringRecord describes one provider-side request transformation.
 type TokenTailoringRecord struct {
-	Provider       string
-	MaxInputTokens int
-	BeforeMessages int
-	AfterMessages  int
-	PureBudgetCrop bool
+	Provider              string
+	MaxInputTokens        int
+	BeforeMessages        int
+	AfterMessages         int
+	PureBudgetCrop        bool
+	PreTailoringRejection string
 }
 
 // TokenTailoringObserver collects provider-side request transformations.

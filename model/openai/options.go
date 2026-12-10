@@ -12,6 +12,8 @@ package openai
 
 import (
 	"context"
+	"net/http"
+	"time"
 
 	openai "github.com/openai/openai-go"
 	openaiopt "github.com/openai/openai-go/option"
@@ -86,7 +88,9 @@ type options struct {
 	// ChatTelemetry enables opt-in telemetry for direct model usage.
 	ChatTelemetry bool
 	// Options for the OpenAI client.
-	OpenAIOptions []openaiopt.RequestOption
+	OpenAIOptions            []openaiopt.RequestOption
+	rawOpenAIOptions         bool
+	bytePreservingHTTPClient *http.Client
 	// Extra fields to be added to the HTTP request body.
 	ExtraFields map[string]any
 	// Variant for model-specific behavior.
@@ -298,6 +302,34 @@ func WithHTTPClientOptions(httpOpts ...HTTPClientOption) Option {
 func WithOpenAIOptions(openaiOpts ...openaiopt.RequestOption) Option {
 	return func(opts *options) {
 		opts.OpenAIOptions = append(opts.OpenAIOptions, openaiOpts...)
+		opts.rawOpenAIOptions = opts.rawOpenAIOptions || len(openaiOpts) != 0
+	}
+}
+
+// WithBytePreservingHTTPClient installs a caller-audited HTTP client. Its
+// Transport and redirects must send the exact supplied JSON body unchanged.
+// The adapter can verify the SDK boundary, not a custom RoundTripper, proxy
+// or gateway. This replaces the default HTTP client factory. Raw
+// WithOpenAIOptions/WithHTTPClientOptions remain unconfirmed.
+func WithBytePreservingHTTPClient(client *http.Client) Option {
+	return func(opts *options) { opts.bytePreservingHTTPClient = client }
+}
+
+// WithBytePreservingMiddleware installs audited SDK middleware. Reading and
+// restoring Body is supported, but middleware must call next exactly once
+// without changing its body bytes or replacing the response. Final SDK messages
+// are independently checked after the middleware before transport.
+func WithBytePreservingMiddleware(middleware ...openaiopt.Middleware) Option {
+	return func(opts *options) {
+		opts.OpenAIOptions = append(opts.OpenAIOptions, openaiopt.WithMiddleware(middleware...))
+	}
+}
+
+// WithSDKRequestTimeout sets the SDK per-attempt deadline without replacing
+// its HTTP transport or mutating the JSON body.
+func WithSDKRequestTimeout(timeout time.Duration) Option {
+	return func(opts *options) {
+		opts.OpenAIOptions = append(opts.OpenAIOptions, openaiopt.WithRequestTimeout(timeout))
 	}
 }
 

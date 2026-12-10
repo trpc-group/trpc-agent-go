@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
@@ -129,6 +130,7 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 	force bool,
 ) error {
 	if !w.config.hasSummarizer() {
+		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 
@@ -136,6 +138,7 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 		return errors.New("nil session")
 	}
 	if summaryview.IsPreTailoring(ctx) && !w.config.PreTailoringWrites {
+		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 
@@ -153,14 +156,15 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 	}
 
 	// Try to enqueue the job asynchronously.
-	if w.tryEnqueueJob(ctx, job) {
+	enqueueFailure := w.tryEnqueueJob(ctx, job)
+	if enqueueFailure == "" {
 		return nil
 	}
 
 	// A pre-tailoring recovery is explicitly asynchronous. Do not wait
 	// on the summary model when the queue has no room.
 	if summaryview.IsPreTailoring(ctx) {
-		log.DebugfContext(ctx, "pre-tailoring summary skipped: async queue unavailable")
+		ReportPreTailoringQueueUnavailable(ctx, enqueueFailure)
 		return nil
 	}
 	// Fall back to synchronous processing using the same detached context that
@@ -171,16 +175,16 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 
 // tryEnqueueJob attempts to enqueue a summary job.
 // Uses RLock to prevent race with Stop() which closes channels under Lock().
-func (w *AsyncSummaryWorker) tryEnqueueJob(ctx context.Context, job *summaryJob) bool {
+func (w *AsyncSummaryWorker) tryEnqueueJob(ctx context.Context, job *summaryJob) string {
 	if ctx.Err() != nil {
-		return false
+		return "context_error"
 	}
 
 	// Hold read lock during channel send to prevent race with Stop().
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if !w.started || len(w.jobChans) == 0 {
-		return false
+		return "worker_unavailable"
 	}
 
 	// Select a channel using hash distribution.
@@ -188,9 +192,9 @@ func (w *AsyncSummaryWorker) tryEnqueueJob(ctx context.Context, job *summaryJob)
 
 	select {
 	case w.jobChans[index] <- job:
-		return true
+		return ""
 	default:
-		return false
+		return "queue_full"
 	}
 }
 
@@ -198,6 +202,10 @@ func (w *AsyncSummaryWorker) tryEnqueueJob(ctx context.Context, job *summaryJob)
 func (w *AsyncSummaryWorker) processJob(job *summaryJob) {
 	defer func() {
 		if r := recover(); r != nil {
+			if summaryview.IsPreTailoring(job.ctx) {
+				summarydiag.PreTailoringResult{Stage: "worker", Outcome: "failed", Reason: "worker_panic", RemainingEvents: -1}.Report(job.ctx)
+				return
+			}
 			log.ErrorfContext(context.Background(), log.PanicPrefix+" panic in summary worker: %v", r)
 		}
 	}()
@@ -208,7 +216,6 @@ func (w *AsyncSummaryWorker) processJob(job *summaryJob) {
 			logCtx = context.Background()
 		}
 		if summaryview.IsPreTailoring(logCtx) {
-			log.WarnfContext(logCtx, "pre-tailoring summary failed; no new checkpoint confirmed")
 			return
 		}
 		log.WarnfContext(logCtx, "summary worker failed to create session summary: %v", err)
