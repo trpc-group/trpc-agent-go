@@ -11,6 +11,7 @@ package tool
 
 import (
 	"context"
+	"io"
 	"reflect"
 	"testing"
 
@@ -331,6 +332,9 @@ func TestResolveDeclarationAndSemantic(t *testing.T) {
 	require.Same(t, base, ResolveSemantic(wrapped))
 	require.Nil(t, ResolveDeclaration(nil))
 	require.Nil(t, ResolveSemantic(nil))
+
+	var missing *declarationTool
+	require.Nil(t, ResolveSemantic(NewUnprefixedNamedTool(missing)))
 }
 
 func TestApplyDeclarationsOverlaysMatchingTools(t *testing.T) {
@@ -1005,6 +1009,64 @@ func TestGenerateJSONSchema_PrimitiveDefaultFallback(t *testing.T) {
 	schema := GenerateJSONSchema(ifaceType)
 
 	require.Equal(t, "object", schema.Type)
+}
+
+func TestGenerateJSONSchema_AnyFieldLeavesTypeOpen(t *testing.T) {
+	type nested struct {
+		Name string `json:"name"`
+	}
+	type sample struct {
+		Value any    `json:"value" description:"Any decoded JSON value."`
+		Plain nested `json:"plain"`
+	}
+
+	schema := GenerateJSONSchema(reflect.TypeOf(sample{}))
+
+	// A nested any value may be a string, number, boolean, array, or object,
+	// so the generated schema must not pin it to one JSON type.
+	require.Empty(t, schema.Properties["value"].Type)
+	require.Equal(t, "Any decoded JSON value.", schema.Properties["value"].Description)
+	// Ordinary struct fields keep their object type.
+	require.Equal(t, "object", schema.Properties["plain"].Type)
+}
+
+func TestGenerateJSONSchema_AnySliceItemsLeaveTypeOpen(t *testing.T) {
+	type sample struct {
+		Values []any `json:"values"`
+	}
+
+	schema := GenerateJSONSchema(reflect.TypeOf(sample{}))
+
+	values := schema.Properties["values"]
+	require.Equal(t, "array", values.Type)
+	require.NotNil(t, values.Items)
+	require.Empty(t, values.Items.Type)
+}
+
+func TestGenerateJSONSchema_AnyMapValueLeavesTypeOpen(t *testing.T) {
+	type sample struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+
+	schema := GenerateJSONSchema(reflect.TypeOf(sample{}))
+
+	metadata := schema.Properties["metadata"]
+	require.Equal(t, "object", metadata.Type)
+	valueSchema, ok := metadata.AdditionalProperties.(*tool.Schema)
+	require.True(t, ok)
+	require.Empty(t, valueSchema.Type)
+}
+
+func TestGenerateJSONSchema_InterfaceWithMethodsStaysObject(t *testing.T) {
+	type sample struct {
+		Reader io.Reader `json:"reader"`
+	}
+
+	schema := GenerateJSONSchema(reflect.TypeOf(sample{}))
+
+	// Interfaces with methods give no guarantee about the decoded value, so
+	// they keep the previous object declaration.
+	require.Equal(t, "object", schema.Properties["reader"].Type)
 }
 
 func TestGenerateJSONSchema_MapWithoutDefs(t *testing.T) {

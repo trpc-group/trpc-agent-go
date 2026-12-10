@@ -21,8 +21,8 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/sync v0.19.0
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
-	trpc.group/trpc-go/trpc-agent-go/model/provider v0.8.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/model/provider v1.12.0
 	trpc.group/trpc-go/trpc-agent-go/storage/mysql v0.8.0
 )
 
@@ -79,7 +79,7 @@ require (
 	google.golang.org/protobuf v1.36.10 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	trpc.group/trpc-go/trpc-a2a-go v0.2.6-0.20260721084546-18c8244d0acb // indirect
-	trpc.group/trpc-go/trpc-agent-go/model/anthropic v0.8.0 // indirect
-	trpc.group/trpc-go/trpc-agent-go/model/gemini v0.8.1-0.20251222024650-ea147adf3d21 // indirect
-	trpc.group/trpc-go/trpc-agent-go/model/ollama v0.8.0 // indirect
+	trpc.group/trpc-go/trpc-agent-go/model/anthropic v1.12.0 // indirect
+	trpc.group/trpc-go/trpc-agent-go/model/gemini v1.12.0 // indirect
+	trpc.group/trpc-go/trpc-agent-go/model/ollama v1.12.0 // indirect
 )

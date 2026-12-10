@@ -17,6 +17,13 @@
 // output; those events stay previews and are not turned into native items or
 // tool calls. Additional include names are accepted through the existing
 // extra-field maps and are unioned with required encrypted reasoning.
-// Hosted tools, background execution, and server-managed continuation require
-// additional runtime capabilities and are outside this adapter's contract.
+// WithHostedToolSearch and WithClientToolSearch opt in to tool search for the
+// tools that the agent defers. A client search handler returns ToolSearchEntry
+// values to select candidates, substitute executable tools, or load tools from
+// an external catalog, even without deferred candidates. The responses/toolsearch package
+// supplies a local keyword handler for the request's deferred candidates.
+// Each Run borrows returned tool objects. The application owns their
+// resources and any bindings it needs to recover across Runs.
+// Other hosted tools, background execution, and server-managed continuation
+// require additional runtime capabilities and are outside this adapter's contract.
 package responses

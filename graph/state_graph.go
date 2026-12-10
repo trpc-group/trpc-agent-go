@@ -1672,10 +1672,7 @@ func (r *llmRunner) executeModel(
 	request.Messages = toolcall.SanitizeMessagesWithTools(ctx, request.Messages, request.Tools)
 	applyInvocationRequestOverrides(request, callInvocation, nodeID)
 	if callModel != nil && providerdata.MessagesHaveData(request.Messages) {
-		if err := providerdata.ValidateMessages(
-			request.Messages,
-			callModel.Info(),
-		); err != nil {
+		if err := providerdata.ValidateHistory(request.Messages, callModel); err != nil {
 			return nil, err
 		}
 	}
@@ -2184,7 +2181,7 @@ func processModelResponse(ctx context.Context, config modelResponseConfig) (cont
 	}
 	currentInvocation = invocationFromContextOrDefault(ctx, config.Invocation)
 	if hasAfterCallbacks {
-		if err := providerdata.ReprojectResponse(nativeSnapshot, config.Response, config.LLMModel); err != nil {
+		if err := providerdata.ReprojectResponse(nativeSnapshot, config.Response, config.LLMModel, config.Request); err != nil {
 			return ctx, nil, err
 		}
 	}
@@ -2295,12 +2292,22 @@ func generateModelStream(
 	request *model.Request,
 	span oteltrace.Span,
 ) (modelResponseStream, error) {
+	if err := ctx.Err(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return modelResponseStream{}, err
+	}
 	if request != nil && providerdata.MessagesHaveData(request.Messages) {
-		if err := providerdata.ValidateMessages(request.Messages, llmModel.Info()); err != nil {
+		if err := providerdata.ValidateHistory(request.Messages, llmModel); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return modelResponseStream{}, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return modelResponseStream{}, err
 	}
 	// Generate content.
 	if iterModel, ok := llmModel.(model.IterModel); ok {
@@ -2334,6 +2341,9 @@ func runModelStream(
 	request *model.Request,
 	beforeGenerate func(context.Context),
 ) (context.Context, modelResponseStream, error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, modelResponseStream{}, err
+	}
 	ctx, span, startedSpan := startNodeSpanForInvocation(ctx, invocation, "run_model")
 	if startedSpan {
 		defer span.End()
@@ -2511,7 +2521,7 @@ func newToolsNodeRuntime(
 		}
 
 		nodeID, _ := GetStateValue[string](state, StateKeyCurrentNodeID)
-		resultContents := make([][]byte, len(toolCalls))
+		resultContents := make([]toolResultOutput, len(toolCalls))
 		// Process all tool calls and collect results.
 		newMessages, err := processToolCalls(ctx, toolCallsConfig{
 			ToolCalls:          toolCalls,
@@ -2540,8 +2550,8 @@ func newToolsNodeRuntime(
 		if len(newMessages) > 0 {
 			lastIndex := len(newMessages) - 1
 			lastResponse := newMessages[lastIndex].Content
-			if lastIndex < len(resultContents) && resultContents[lastIndex] != nil {
-				lastResponse = string(resultContents[lastIndex])
+			if content := toolResultContentAt(resultContents, lastIndex).structuredJSON(); content != nil {
+				lastResponse = string(content)
 			}
 			upd[StateKeyLastToolResponse] = lastResponse
 		}
@@ -2555,7 +2565,7 @@ func newToolsNodeRuntime(
 
 			responses := make([]toolNodeResponse, 0, len(newMessages))
 			for i, msg := range newMessages {
-				output := toolResultContentAt(resultContents, i)
+				output := toolResultContentAt(resultContents, i).raw
 				if output == nil {
 					output = toolNodeResponseOutput(msg)
 				}
@@ -4439,6 +4449,10 @@ func runToolWithEventContexts(
 	toolCallIndex int,
 	skipArgumentRepair ...bool,
 ) (context.Context, *agent.Invocation, context.Context, *agent.Invocation, any, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		inv := invocationFromContextOrFallback(ctx, nil)
+		return ctx, inv, ctx, inv, nil, toolCall.Function.Arguments, err
+	}
 	ctx = context.WithValue(ctx, tool.ContextKeyToolCallID{}, toolCall.ID)
 	repairToolCallArguments(ctx, &toolCall, skipArgumentRepair)
 	decl := t.Declaration()
@@ -4491,15 +4505,14 @@ func runToolWithEventContexts(
 	if err != nil {
 		return startCtx, startInvocation, ctx, startInvocation, nil, toolCall.Function.Arguments, err
 	}
-	result, toolErr := callToolWithRetry(
-		ctx,
-		toolCall,
-		callableTool,
-		retryPolicy,
-		startInvocation,
-		state,
-		toolCallIndex,
+	result, started, toolErr := callToolWithRetry(
+		ctx, toolCall, callableTool, retryPolicy, startInvocation, state, toolCallIndex,
 	)
+	// Cancellation before the first attempt is an admission failure. Once a
+	// tool has run, preserve after callbacks even when it returns cancellation.
+	if toolCallCanceledBeforeStart(started, toolErr) {
+		return startCtx, startInvocation, ctx, startInvocation, nil, toolCall.Function.Arguments, toolErr
+	}
 	completeInvocation := startInvocation
 
 	ctx, customResult, err = runAfterToolPluginCallbacks(
@@ -4558,6 +4571,13 @@ func runToolWithEventContexts(
 	return startCtx, startInvocation, ctx, completeInvocation, result, toolCall.Function.Arguments, nil
 }
 
+// toolCallCanceledBeforeStart distinguishes admission rejection from a tool
+// returning the same cancellation error after an attempt has already run.
+func toolCallCanceledBeforeStart(started bool, err error) bool {
+	return !started && (errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded))
+}
+
 func agentToolGraphRuntimeContext(
 	invocation *agent.Invocation,
 	state State,
@@ -4589,6 +4609,8 @@ func agentToolGraphRuntimeContext(
 	}, nil
 }
 
+// callToolWithRetry reports whether any tool-call attempt started, even if
+// cancellation subsequently stops execution or retries.
 func callToolWithRetry(
 	ctx context.Context,
 	toolCall model.ToolCall,
@@ -4597,8 +4619,11 @@ func callToolWithRetry(
 	invocation *agent.Invocation,
 	state State,
 	toolCallIndex int,
-) (any, error) {
-	runtimeTool, ok := callableTool.(agenttoolgraph.RuntimeCallable)
+) (any, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	runtimeTool, ok := itool.ResolveSemantic(callableTool).(agenttoolgraph.RuntimeCallable)
 	var graphRuntime agenttoolgraph.RuntimeContext
 	if ok {
 		var err error
@@ -4609,10 +4634,15 @@ func callToolWithRetry(
 			toolCallIndex,
 		)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
+	started := false
 	call := func(ctx context.Context, arguments []byte) (any, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		started = true
 		if ok && graphRuntime.ParentInvocation != nil &&
 			graphRuntime.State != nil &&
 			graphRuntime.ParentNodeID != "" &&
@@ -4622,7 +4652,8 @@ func callToolWithRetry(
 		return callableTool.Call(ctx, arguments)
 	}
 	if retryPolicy == nil {
-		return call(ctx, toolCall.Function.Arguments)
+		result, err := call(ctx, toolCall.Function.Arguments)
+		return result, started, err
 	}
 	runResult := toolretry.Execute(ctx, toolretry.ExecuteInput{
 		ToolName:   toolCall.Function.Name,
@@ -4637,7 +4668,7 @@ func callToolWithRetry(
 			return IsInterruptError(err)
 		},
 	})
-	return runResult.Result, runResult.Error
+	return runResult.Result, started, runResult.Error
 }
 
 func checkToolPermission(
@@ -4903,6 +4934,10 @@ type modelExecutionConfig struct {
 const (
 	errMsgNoModelResponse = "no response received from model"
 	errMsgNoModelChoices  = "model returned no choices"
+	// errMsgProviderActions reports a response that delegates provider-native
+	// actions, such as a client-executed tool search, which LLM nodes do not
+	// complete. Treating it as the node result would lose the pending action.
+	errMsgProviderActions = "model response requests provider actions, which graph LLM nodes do not complete"
 )
 
 type modelDeltaStreamTap struct {
@@ -4974,6 +5009,13 @@ func validateFinalModelResponse(
 			errMsgNoModelChoices,
 		))
 		return nil, errors.New(errMsgNoModelChoices)
+	}
+	if providerdata.ResponseRequestsActions(resp) {
+		span.SetAttributes(attribute.String(
+			"trpc.go.agent.error",
+			errMsgProviderActions,
+		))
+		return nil, errors.New(errMsgProviderActions)
 	}
 	return resp, nil
 }
@@ -5650,8 +5692,8 @@ type toolCallsConfig struct {
 	// SkipArgumentRepair is true when these calls came from a ProviderData
 	// message whose editable arguments must not be rewritten automatically.
 	SkipArgumentRepair bool
-	// resultContents records raw marker result JSON by call index for node outputs.
-	resultContents [][]byte
+	// resultContents records serialized tool results by call index for node outputs.
+	resultContents []toolResultOutput
 }
 
 type parallelToolCallCancelCause struct {
@@ -5687,7 +5729,9 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 			completedKey := completedToolMessageKey(i, toolCall)
 			if msg, ok := completedMessages[completedKey]; ok {
 				newMessages = append(newMessages, msg)
-				setToolResultContent(config.resultContents, i, completedResultContents[completedKey])
+				setToolResultContent(config.resultContents, i, toolResultOutput{
+					raw: completedResultContents[completedKey], structured: true,
+				})
 				continue
 			}
 			toolMessage, err := executeSingleToolCall(ctx, singleToolCallConfig{
@@ -5720,7 +5764,7 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 			}
 			newMessages = append(newMessages, toolMessage)
 			completedThisRun[completedKey] = toolMessage
-			completedResultContentsThisRun[completedKey] = toolResultContentAt(config.resultContents, i)
+			completedResultContentsThisRun[completedKey] = toolResultContentAt(config.resultContents, i).structuredJSON()
 		}
 		clearCompletedToolMessages(config.State, config.NodeID)
 		return newMessages, nil
@@ -5748,7 +5792,9 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 		completedKey := completedToolMessageKey(i, tc)
 		if msg, ok := completedMessages[completedKey]; ok {
 			out[i] = msg
-			setToolResultContent(config.resultContents, i, completedResultContents[completedKey])
+			setToolResultContent(config.resultContents, i, toolResultOutput{
+				raw: completedResultContents[completedKey], structured: true,
+			})
 			continue
 		}
 		pendingCalls = append(pendingCalls, pendingCall{idx: i, tc: tc})
@@ -5813,7 +5859,7 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 			out[r.idx] = r.msg
 			completedKey := completedToolMessageKey(r.idx, config.ToolCalls[r.idx])
 			completedThisRun[completedKey] = r.msg
-			completedResultContentsThisRun[completedKey] = toolResultContentAt(config.resultContents, r.idx)
+			completedResultContentsThisRun[completedKey] = toolResultContentAt(config.resultContents, r.idx).structuredJSON()
 		}
 	}
 	traceRecorder.flush(ctx)
@@ -6031,29 +6077,22 @@ func agentToolCallKey(index int, toolCall model.ToolCall) string {
 	return fmt.Sprintf("%d:%s:%s", index, toolCall.Function.Name, toolCall.ID)
 }
 
-// singleToolCallConfig contains configuration for executing a single tool call.
-type singleToolCallConfig struct {
-	ToolCall           model.ToolCall
-	SkipArgumentRepair bool
-	ToolCallIndex      int
-	Tools              map[string]tool.Tool
-	InvocationID       string
-	EventChan          chan<- *event.Event
-	Span               oteltrace.Span
-	ToolCallbacks      *tool.Callbacks
-	State              State
-	RetryPolicy        *tool.RetryPolicy
-	Concurrency        *toolcall.Limiter
-	TraceRecorder      *graphToolTraceRecorder
-	resultContents     [][]byte
-}
-
-// executeSingleToolCall executes a single tool call with event emission.
-func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (model.Message, error) {
+// admitGraphToolCall resolves the tool, acquires optional concurrency capacity,
+// and rejects already-canceled contexts before tool execution starts.
+func admitGraphToolCall(
+	ctx context.Context,
+	config singleToolCallConfig,
+	originalInvocation *agent.Invocation,
+	traceStepID string,
+) (tool.Tool, func(), error) {
 	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
-	originalInvocation, traceStepID := graphToolTraceContext(ctx, config.State)
 	t := config.Tools[name]
 	if t == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recordGraphToolAdmissionCancellation(
+				ctx, config, originalInvocation, traceStepID, err,
+			)
+		}
 		err := fmt.Errorf("tool %s not found", name)
 		config.Span.SetAttributes(attribute.String("trpc.go.agent.error", err.Error()))
 		recordGraphToolExecutionTrace(
@@ -6069,10 +6108,12 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 			nil,
 			err,
 		)
-		return model.Message{}, err
+		return nil, nil, err
 	}
+	release := func() {}
 	if config.Concurrency != nil {
-		release, err := config.Concurrency.Acquire(ctx, name)
+		var err error
+		release, err = config.Concurrency.Acquire(ctx, name)
 		if err != nil {
 			traceErr := fmt.Errorf(
 				"wait for tool %s concurrency: %w",
@@ -6092,10 +6133,71 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 				nil,
 				traceErr,
 			)
-			return model.Message{}, traceErr
+			return nil, nil, traceErr
 		}
-		defer release()
 	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, recordGraphToolAdmissionCancellation(
+			ctx, config, originalInvocation, traceStepID, err,
+		)
+	}
+	return t, release, nil
+}
+
+func recordGraphToolAdmissionCancellation(
+	ctx context.Context,
+	config singleToolCallConfig,
+	originalInvocation *agent.Invocation,
+	traceStepID string,
+	err error,
+) error {
+	if config.Span != nil {
+		config.Span.RecordError(err)
+		config.Span.SetStatus(codes.Error, err.Error())
+	}
+	recordGraphToolExecutionTrace(
+		ctx,
+		originalInvocation,
+		traceStepID,
+		config.TraceRecorder,
+		config.ToolCallIndex,
+		config.ToolCall.Function.Name,
+		config.ToolCall.ID,
+		config.ToolCall.Function.Arguments,
+		nil,
+		nil,
+		err,
+	)
+	return err
+}
+
+// singleToolCallConfig contains configuration for executing a single tool call.
+type singleToolCallConfig struct {
+	ToolCall           model.ToolCall
+	SkipArgumentRepair bool
+	ToolCallIndex      int
+	Tools              map[string]tool.Tool
+	InvocationID       string
+	EventChan          chan<- *event.Event
+	Span               oteltrace.Span
+	ToolCallbacks      *tool.Callbacks
+	State              State
+	RetryPolicy        *tool.RetryPolicy
+	Concurrency        *toolcall.Limiter
+	TraceRecorder      *graphToolTraceRecorder
+	resultContents     []toolResultOutput
+}
+
+// executeSingleToolCall executes a single tool call with event emission.
+func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (model.Message, error) {
+	id, name := config.ToolCall.ID, config.ToolCall.Function.Name
+	originalInvocation, traceStepID := graphToolTraceContext(ctx, config.State)
+	t, release, err := admitGraphToolCall(ctx, config, originalInvocation, traceStepID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	defer release()
 
 	startTime := time.Now()
 
@@ -6270,8 +6372,10 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 		content,
 		nil,
 	)
+	setToolResultContent(config.resultContents, config.ToolCallIndex, toolResultOutput{
+		raw: content, structured: resultMessage != nil,
+	})
 	if resultMessage != nil {
-		setToolResultContent(config.resultContents, config.ToolCallIndex, content)
 		return *resultMessage, nil
 	}
 	return model.NewToolMessage(id, name, string(content)), nil
@@ -6294,17 +6398,30 @@ func successfulToolResultMessage(result any, callErr error, call model.ToolCall)
 	return resultMessage
 }
 
-func setToolResultContent(contents [][]byte, index int, content []byte) {
-	if index >= 0 && index < len(contents) && len(content) > 0 {
+type toolResultOutput struct {
+	raw        json.RawMessage
+	structured bool
+}
+
+func (output toolResultOutput) structuredJSON() json.RawMessage {
+	// Ordinary results already carry their original JSON in Message.Content.
+	if output.structured {
+		return output.raw
+	}
+	return nil
+}
+
+func setToolResultContent(contents []toolResultOutput, index int, content toolResultOutput) {
+	if index >= 0 && index < len(contents) && len(content.raw) > 0 {
 		contents[index] = content
 	}
 }
 
-func toolResultContentAt(contents [][]byte, index int) json.RawMessage {
+func toolResultContentAt(contents []toolResultOutput, index int) toolResultOutput {
 	if index < 0 || index >= len(contents) {
-		return nil
+		return toolResultOutput{}
 	}
-	return json.RawMessage(contents[index])
+	return contents[index]
 }
 
 func toolNodeResponseOutput(message model.Message) json.RawMessage {

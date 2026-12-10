@@ -24,6 +24,7 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -48,6 +49,7 @@ const (
 func (m *Model) handleStreaming(
 	ctx context.Context,
 	params responses.ResponseNewParams,
+	tools *toolPlan,
 	opts []option.RequestOption,
 	emit func(*model.Response) bool,
 ) {
@@ -65,7 +67,7 @@ func (m *Model) handleStreaming(
 	}
 	defer raw.Body.Close()
 
-	acc := &streamAccumulator{}
+	acc := &streamAccumulator{tools: tools}
 	decoder := ssestream.NewDecoder(raw)
 	for decoder.Next() {
 		if ctx.Err() != nil {
@@ -109,6 +111,9 @@ type streamAccumulator struct {
 	// seen. It is evidence only: it is not a transcript, a native item, or a
 	// tool call.
 	outputObserved bool
+	// tools maps namespaced function calls in the completed response back to
+	// request tools.
+	tools *toolPlan
 }
 
 func handleStreamEvent(
@@ -194,7 +199,7 @@ func handleTerminalStreamEvent(
 			return true, emit(apiErrorResponse(errors.New("openai/responses: response.completed output is empty after streamed output")))
 		}
 		acc.selectReplayReasoning(resp.Output)
-		final, err := projectResponse(&resp, modelName)
+		final, err := projectRequestResponse(&resp, modelName, acc.tools)
 		if err != nil {
 			return true, emit(apiErrorResponse(err))
 		}
@@ -224,8 +229,8 @@ type reasoningCandidates struct {
 }
 
 func validReasoning(item *responses.ResponseOutputItemUnion) bool {
-	var native nativeItem
-	return json.Unmarshal([]byte(item.RawJSON()), &native) == nil && validateNativeItem(native, true) == nil
+	_, err := responseshistory.ReadCompletedItem([]byte(item.RawJSON()))
+	return err == nil
 }
 
 func (acc *streamAccumulator) recordReasoning(event *responses.ResponseStreamEventUnion) {

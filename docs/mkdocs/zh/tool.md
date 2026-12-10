@@ -1115,6 +1115,7 @@ mcpToolSet := mcp.NewMCPToolSet(
         Transport: "stdio",
         Command:   "python",
         Args:      []string{"-m", "my_mcp_server"},
+        Env:       map[string]string{"API_KEY": "your-api-key"},
         Timeout:   10 * time.Second,
     },
 )
@@ -1122,6 +1123,8 @@ if err := mcpToolSet.Init(ctx); err != nil {
     return fmt.Errorf("初始化 STDIO MCP 工具集失败: %w", err)
 }
 ```
+
+stdio 子进程会继承当前进程环境变量，`Env` 会在此基础上叠加并覆盖同名变量，因此设置 `Env` 不会清空 `PATH` 等继承变量。`Env` 不会写入 `Args`。
 
 #### 2. SSE 传输
 
@@ -1349,6 +1352,7 @@ broker := mcpbroker.New(
             Transport:   "stdio",
             Command:     "go",
             Args:        []string{"run", "./stdio_server/main.go"},
+            Env:         map[string]string{"API_KEY": "your-api-key"},
             Timeout:     10 * time.Second,
             Description: "Project management, documentation, and calendar tools.",
         },

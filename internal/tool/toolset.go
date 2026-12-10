@@ -12,6 +12,7 @@ package tool
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -72,11 +73,13 @@ func (s *NamedToolSet) Tools(ctx context.Context) []tool.Tool {
 	}
 	// Create tools with model-facing names while retaining the source ToolSet
 	// name for runtime policy and tracing checks.
+	description := s.Description()
 	namedTools := make([]tool.Tool, 0, len(tools))
 	for _, t := range tools {
 		namedTool := &NamedTool{
-			original:    t,
-			toolSetName: toolSetName,
+			original:           t,
+			toolSetName:        toolSetName,
+			toolSetDescription: description,
 		}
 		if s.nameMode == tool.ToolSetToolNameModeQualified {
 			namedTool.name = toolSetName
@@ -97,12 +100,21 @@ func (s *NamedToolSet) Name() string {
 	return s.toolSet.Name()
 }
 
+// Description implements tool.ToolSetDescriber for the wrapped ToolSet.
+func (s *NamedToolSet) Description() string {
+	if describer, ok := s.toolSet.(tool.ToolSetDescriber); ok {
+		return describer.Description()
+	}
+	return ""
+}
+
 // NamedTool wraps an original tool with a model-facing name and retains the
 // source ToolSet identity for runtime policy checks.
 type NamedTool struct {
-	original    tool.Tool
-	name        string
-	toolSetName string
+	original           tool.Tool
+	name               string
+	toolSetName        string
+	toolSetDescription string
 }
 
 // NewUnprefixedNamedTool wraps a tool as a NamedTool without adding any name
@@ -160,13 +172,21 @@ func ResolveDeclaration(t tool.Tool) tool.Tool {
 }
 
 // ResolveSemantic unwraps framework wrappers for semantic capability checks.
+// A nil framework wrapper resolves to nil.
 func ResolveSemantic(t tool.Tool) tool.Tool {
 	switch current := t.(type) {
 	case nil:
 		return nil
 	case declarationWrapper:
+		value := reflect.ValueOf(current)
+		if value.Kind() == reflect.Pointer && value.IsNil() {
+			return nil
+		}
 		return ResolveSemantic(current.originalTool())
 	case *NamedTool:
+		if current == nil {
+			return nil
+		}
 		return ResolveSemantic(current.Original())
 	default:
 		return t
@@ -180,6 +200,11 @@ type declarationTool struct {
 
 func (t *declarationTool) Declaration() *tool.Declaration {
 	return &t.decl
+}
+
+// ShouldDefer preserves the loading decision while changing the declaration.
+func (t *declarationTool) ShouldDefer(ctx context.Context) bool {
+	return tool.ShouldDefer(ctx, t.base)
 }
 
 func (t *declarationTool) originalTool() tool.Tool {
@@ -278,9 +303,12 @@ func toolName(tl tool.Tool) string {
 }
 
 // Declaration returns the tool declaration with the configured model-facing
-// name.
+// name. It returns nil when the original tool has no declaration.
 func (t *NamedTool) Declaration() *tool.Declaration {
 	decl := t.original.Declaration()
+	if decl == nil {
+		return nil
+	}
 	name := decl.Name
 	if t.name != "" {
 		name = t.name + "_" + name

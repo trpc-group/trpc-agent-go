@@ -1186,10 +1186,13 @@ mcpToolSet := mcp.NewMCPToolSet(
         Transport: "stdio",
         Command:   "python",
         Args:      []string{"-m", "my_mcp_server"},
+        Env:       map[string]string{"API_KEY": "your-api-key"},
         Timeout:   10 * time.Second,
     },
 )
 ```
+
+The stdio child process inherits the current process environment. Entries in `Env` are merged on top and override inherited variables with the same name, so setting `Env` does not clear inherited variables such as `PATH`. `Env` is not added to `Args`.
 
 #### 2. SSE Transport
 
@@ -1421,6 +1424,7 @@ broker := mcpbroker.New(
             Transport:   "stdio",
             Command:     "go",
             Args:        []string{"run", "./stdio_server/main.go"},
+            Env:         map[string]string{"API_KEY": "your-api-key"},
             Timeout:     10 * time.Second,
             Description: "Project management, documentation, and calendar tools.",
         },

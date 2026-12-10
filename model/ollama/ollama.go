@@ -715,12 +715,18 @@ func convertTools(tools map[string]tool.Tool) []api.Tool {
 		decl := tl.Declaration()
 		if decl.InputSchema != nil && decl.InputSchema.Properties != nil {
 			for name, prop := range decl.InputSchema.Properties {
-				properties.Set(name, api.ToolProperty{
-					Type:        api.PropertyType{prop.Type},
+				toolProp := api.ToolProperty{
 					Description: prop.Description,
 					Items:       prop.Items,
 					Enum:        prop.Enum,
-				})
+				}
+				// An empty type means "any value". The SDK marshals a
+				// one-element PropertyType as a bare string, so leaving it
+				// unset omits the field instead of emitting `"type": ""`.
+				if prop.Type != "" {
+					toolProp.Type = api.PropertyType{prop.Type}
+				}
+				properties.Set(name, toolProp)
 				required = append(required, prop.Required...)
 			}
 		}

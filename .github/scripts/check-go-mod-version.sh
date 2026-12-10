@@ -105,7 +105,63 @@ done < <(git tag)
 
 zero_placeholder="v0.0.0-00010101000000-000000000000"
 plain_zero_regex='v0\.0\.0(?!-)'
-pseudo_regex='^v[0-9]+\.[0-9]+\.[0-9]+.*-0?\.?[0-9]{14}-[a-f0-9]{12,40}$'
+# Keep aligned with Go's pseudoVersionRE in golang.org/x/mod/module.
+pseudo_regex='^v[0-9]+\.(0\.0-|[0-9]+\.[0-9]+-([^+]*\.)?0\.)[0-9]{14}-[A-Za-z0-9]+(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+
+is_pseudo_version() {
+  grep -Eq "${pseudo_regex}" <<< "$1"
+}
+
+pseudo_version_revision() {
+  local version="${1%%+*}"
+  printf '%s\n' "${version##*-}"
+}
+
+validate_pseudo_version_patterns() {
+  local version
+  for version in \
+    "v0.0.0-20261130074642-c84cfa8dc92d" \
+    "v1.12.1-0.20261130074642-c84cfa8dc92d" \
+    "v1.13.0-beta.2.0.20261130074642-c84cfa8dc92d" \
+    "v1.13.0-beta.2.0.20261130074642-c84cfa8dc92d+incompatible"; do
+    if ! is_pseudo_version "${version}"; then
+      echo "::error::Pseudo-version pattern rejected valid version '${version}'."
+      return 1
+    fi
+    if [[ "$(pseudo_version_revision "${version}")" != "c84cfa8dc92d" ]]; then
+      echo "::error::Pseudo-version revision extraction failed for '${version}'."
+      return 1
+    fi
+  done
+
+  for version in \
+    "v1.13.0-beta.2" \
+    "v1.13.0-beta.2.0.2026113007464-c84cfa8dc92d" \
+    "v1.13.0-beta.2-0.20261130074642-c84cfa8dc92d"; do
+    if is_pseudo_version "${version}"; then
+      echo "::error::Pseudo-version pattern accepted invalid version '${version}'."
+      return 1
+    fi
+  done
+
+  local revision timestamp version
+  revision="$(git rev-parse --short=12 HEAD)"
+  timestamp="$(date -u +%Y%m%d%H%M%S)"
+  version="v1.13.0-beta.2.0.${timestamp}-${revision}+incompatible"
+  if ! is_pseudo_version "${version}"; then
+    echo "::error::Pseudo-version pattern rejected valid version '${version}'."
+    return 1
+  fi
+  if ! git cat-file -e "$(pseudo_version_revision "${version}")^{commit}" >/dev/null 2>&1; then
+    echo "::error::Pseudo-version revision extraction failed for '${version}'."
+    return 1
+  fi
+}
+
+if ! validate_pseudo_version_patterns; then
+  echo "::endgroup::"
+  exit 1
+fi
 
 go_mod_files=()
 if [ "${#requested_modules[@]}" -gt 0 ]; then
@@ -244,7 +300,7 @@ for go_mod in "${go_mod_files[@]}"; do
     version_ok=false
 
     if echo "${dep_ver}" | grep -Eq "${pseudo_regex}"; then
-      commit="${dep_ver##*-}"
+      commit="$(pseudo_version_revision "${dep_ver}")"
       if git cat-file -e "${commit}^{commit}" >/dev/null 2>&1; then
         version_ok=true
       else
