@@ -44,6 +44,12 @@ func TestUntypedStreamErrorEnvelope(t *testing.T) {
 		{"null error", `{"error":null}`, noType},
 		{"non-object error", `{"error":"plain diagnostic"}`, noType},
 		{"unrecognized error fields", `{"error":{"detail":"not projected"}}`, noType},
+		{"case-variant envelope", `{"Error":{"message":"not an error envelope"}}`, noType},
+		{"case-variant detail fields", `{"error":{"Message":"not a provider message"}}`, noType},
+		{"case variant cannot overwrite a recognized message", `{"error":{"message":"safe diagnostic","Message":"private detail"}}`,
+			model.ResponseError{Message: "safe diagnostic", Type: model.ErrorTypeAPIError}},
+		{"non-string known field", `{"error":{"message":"unrecognized envelope","code":{"detail":"private"}}}`, noType},
+		{"case-variant discriminator", `{"TYPE":"notice","error":{"message":"not an untyped envelope"}}`, noType},
 		{"invalid type is not omitted", `{"type":null,"error":{"message":"not an untyped envelope"}}`, noType},
 		{"oversized envelope", `{"error":{"message":"` + strings.Repeat("x", 16<<10) + `"}}`, noType},
 	} {
@@ -78,6 +84,15 @@ func TestStreamErrorEventPreservesCodeAndParam(t *testing.T) {
 			wantParam: "api_key",
 		},
 		{
+			// Compatible gateways can repeat the original error as a nested object.
+			// The typed event's normalized fields remain authoritative.
+			name:      "typed fields take precedence over nested provider details",
+			event:     `{"type":"error","message":"service unavailable","code":"server_error","param":"input","sequence_number":3,"error":{"message":"private detail","code":"503","param":"raw","type":"proxy_error"}}`,
+			wantMsg:   "service unavailable",
+			wantCode:  "server_error",
+			wantParam: "input",
+		},
+		{
 			name:      "fallback message retains metadata",
 			event:     `{"type":"error","code":"rate_limit","param":"input"}`,
 			wantMsg:   "responses stream did not complete",
@@ -94,6 +109,7 @@ func TestStreamErrorEventPreservesCodeAndParam(t *testing.T) {
 			got := collectStream(t, pendingFunctionCallEvents, tc.event)
 			respErr := requireTerminalError(t, got)
 			require.Equal(t, tc.wantMsg, respErr.Message)
+			require.Equal(t, model.ErrorTypeAPIError, respErr.Type)
 			if tc.wantCode == "" {
 				require.Nil(t, respErr.Code)
 			} else {

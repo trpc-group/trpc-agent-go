@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3/option"
@@ -107,28 +108,39 @@ func (m *Model) handleStreaming(
 // work and the amount of provider text exposed in the terminal error.
 func untypedStreamError(data []byte) *model.Response {
 	const maxEnvelopeBytes = 16 << 10
-	var envelope struct {
-		Type  json.RawMessage `json:"type"`
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Param   string `json:"param"`
-		} `json:"error"`
+	var envelope, detail map[string]json.RawMessage
+	if len(data) > maxEnvelopeBytes || json.Unmarshal(data, &envelope) != nil ||
+		json.Unmarshal(envelope["error"], &detail) != nil {
+		return apiErrorResponse(errMissingStreamEventType)
 	}
-	if len(data) > maxEnvelopeBytes || json.Unmarshal(data, &envelope) != nil || envelope.Type != nil ||
-		(envelope.Error.Message == "" && envelope.Error.Type == "" && envelope.Error.Code == "") {
-		return apiErrorResponse(errors.New("openai/responses: stream event has no type"))
+	// A present but unusable discriminator is not an untyped error envelope.
+	for k := range envelope {
+		if strings.EqualFold(k, "type") {
+			return apiErrorResponse(errMissingStreamEventType)
+		}
 	}
-	detail := envelope.Error
-	result := streamErrorResponse(detail.Message, detail.Code, detail.Param)
-	if detail.Type != "" {
-		result.Error.Type = detail.Type
+	// Struct decoding matches keys case-insensitively. Only the named wire
+	// fields are provider diagnostics; unknown fields must never be exposed.
+	read := func(key string, dst *string) bool {
+		raw := detail[key]
+		return raw == nil || json.Unmarshal(raw, dst) == nil
+	}
+	var message, kind, code, param string
+	if !read("message", &message) || !read("type", &kind) || !read("code", &code) ||
+		!read("param", &param) || (message == "" && kind == "" && code == "") {
+		return apiErrorResponse(errMissingStreamEventType)
+	}
+	result := streamErrorResponse(message, code, param)
+	if kind != "" {
+		result.Error.Type = kind
 	}
 	return result
 }
 
-var errNilStreamBody = errors.New("openai/responses: empty stream body")
+var (
+	errNilStreamBody          = errors.New("openai/responses: empty stream body")
+	errMissingStreamEventType = errors.New("openai/responses: stream event has no type")
+)
 
 type streamAccumulator struct {
 	id        string
