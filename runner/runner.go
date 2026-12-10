@@ -2852,7 +2852,7 @@ func (r *runner) handleEventPersistence(
 			parentRequest,
 		)
 	}
-	if view, ok := summaryview.Snapshot(invocation); ok {
+	if view, ok := summaryview.SnapshotForAsyncSummary(invocation); ok {
 		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
 	}
 	if err := r.sessionService.EnqueueSummaryJob(

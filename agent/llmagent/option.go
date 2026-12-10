@@ -364,7 +364,8 @@ type Options struct {
 
 	// AddSessionSummary controls whether to include the current branch summary
 	// when available (default: false).
-	AddSessionSummary bool
+	AddSessionSummary                   bool
+	AsyncSummaryFromPreTailoringHistory bool
 	// SessionSummaryInjectionMode controls where session summaries are injected.
 	// Default is "system" (SessionSummaryInjectionSystem). In user mode, the
 	// summary participates in token-budget trimming.
@@ -1773,6 +1774,13 @@ func WithAddSessionSummary(addSummary bool) Option {
 	return func(opts *Options) {
 		opts.AddSessionSummary = addSummary
 	}
+}
+
+// WithAsyncSummaryFromPreTailoringHistory lets a root agent's asynchronous
+// summary use the approved history preceding a verified budget-only crop.
+// Enable session summary injection and an asynchronous summary worker as well.
+func WithAsyncSummaryFromPreTailoringHistory(enable bool) Option {
+	return func(opts *Options) { opts.AsyncSummaryFromPreTailoringHistory = enable }
 }
 
 // WithSessionSummaryInjectionMode sets where session summaries are injected.

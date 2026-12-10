@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
@@ -69,15 +70,19 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 	// storage routes deliberately skip a write whose stored summary is newer,
 	// so a nil error alone does not prove a durable write happened.
 	recordWrite := summaryWriteRecorder(att)
+	var expectedGeneration []time.Time
+	if summaryview.IsPreTailoring(ctx) {
+		expectedGeneration = []time.Time{sess.CreatedAt}
+	}
 
 	// Fast path: use version tag from session
 	switch ver := getSessionVersion(sess); ver {
 	case util.StorageTypeHashIdx:
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeHashIdx)
-		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL, expectedGeneration...))
 	case util.StorageTypeZset:
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeZset)
-		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL, expectedGeneration...))
 	}
 
 	// Slow path: check which storage has the session
@@ -88,11 +93,11 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 
 	if s.compatEnabled() && zsetExists {
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeZset)
-		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL, expectedGeneration...))
 	}
 	if hashidxExists {
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeHashIdx)
-		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL, expectedGeneration...))
 	}
 
 	log.WarnfContext(ctx, "session not found when creating summary: %s/%s/%s", key.AppName, key.UserID, key.SessionID)

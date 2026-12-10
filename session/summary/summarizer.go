@@ -668,6 +668,12 @@ func (in summaryPromptInput) characterCount() int {
 
 // Summarize generates a summary without modifying the session events.
 func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session) (string, error) {
+	preTailoring := summaryview.IsPreTailoring(ctx)
+	if preTailoring && (s.preHook != nil || s.modelCallbacks != nil && len(s.modelCallbacks.BeforeModel) != 0) {
+		// These hooks can replace the model input or model response without
+		// preserving its approved source mapping. Do not advance a cutoff.
+		return "", errors.New("pre-tailoring summary input hooks are unsupported")
+	}
 	if s.model == nil {
 		return "", fmt.Errorf("no model configured for summarization for session %s", sess.ID)
 	}
@@ -735,6 +741,8 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		// event slice. Without an explicit mapping, advancing a partial event
 		// boundary would not prove what the model actually summarized.
 		allowPrefix: s.preHook == nil,
+		allowToolProjection: preTailoring && s.modelCallbacks == nil &&
+			s.toolResultFormatter == nil && s.toolCallFormatter == nil,
 	}
 	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
 	if err != nil {
@@ -1494,6 +1502,13 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		source.input,
 		retryBudget,
 	)
+	if isSummarySourceTooLarge(buildErr) && source.allowToolProjection {
+		if projected, err := s.projectToolResults(result.ctx, source, retryBudget); err != nil {
+			buildErr = err
+		} else if projected != nil {
+			retryRequest, buildErr = projected, nil
+		}
+	}
 	if buildErr != nil && source.allowPrefix &&
 		isSummarySourceTooLarge(buildErr) {
 		originalBuildErr := buildErr
@@ -1558,6 +1573,16 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 		if result.err == nil || !source.allowPrefix ||
 			!isSummarySourceTooLarge(result.err) {
 			return result
+		}
+
+		if projected, err := s.projectToolResults(result.ctx, source, result.budget); err != nil {
+			result.err = fmt.Errorf("project tool results for summary: %w", err)
+			return result
+		} else if projected != nil {
+			*request = *projected
+			ctx = result.ctx
+			mode = callModeStandalone
+			continue
 		}
 
 		totalEvents := len(source.prefixEvents)

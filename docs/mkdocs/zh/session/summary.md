@@ -1429,6 +1429,20 @@ llmagent.WithMaxHistoryRuns(10)  // 限制历史轮次
 
 > **提示**：如果你的 agent 使用了 `web_fetch` 等可能单次返回超大结果的工具，`ContextCompactionOversizedToolResultMaxTokens` 尤为重要——它能防止单个 tool result 吃光整个 context window，即使该 result 属于当前正在处理的（受保护的）request。它**默认关闭**，需要显式开启 `WithEnableContextCompaction(true)` 并设置一个正阈值（推荐 `8192`）才会生效。
 
+### 硬裁剪后的异步摘要
+
+使用根 LLMAgent、OpenAI Chat Completions 的内置 MiddleOut 和 MySQL 或 Redis
+的异步摘要时，可以同时开启 `llmagent.WithAddSessionSummary(true)` 和
+`llmagent.WithAsyncSummaryFromPreTailoringHistory(true)`（后者默认关闭）。
+
+当真正的预算裁剪删掉了旧轮次时，主请求照旧发送裁后的消息；后台摘要还能用框架已经筛选、
+绑定的裁前历史，不会重读数据库原始历史。最新用户轮保留原文；不向子 Agent、其他分支、
+未确认的消息变换或全会话目标扩展。异步摘要遇到大工具结果时，只在摘要副本中根据完整
+渲染预算截取头尾并标记省略；原始工具结果不变，游标只到完整、安全的已处理边界。
+
+此选项不改变同步摘要和硬裁逻辑。未配置异步 worker 或队列已满时跳过；模型失败或进程
+重启后不保证自动续跑。自定义摘要前置 hook/请求回调以及无法确认的裁剪不走这条路径。
+
 ## 摘要格式自定义
 
 默认情况下，会话摘要会以包含上下文标签和关于优先考虑当前对话信息的提示进行格式化：

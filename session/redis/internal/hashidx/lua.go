@@ -314,6 +314,10 @@ local sumKey = KEYS[1]
 local fk = ARGV[1]
 local newSum = cjson.decode(ARGV[2])
 local ttl = tonumber(ARGV[3])
+if ARGV[4] then
+    local data = redis.call('GET', KEYS[2])
+    if not data or cjson.decode(data).createdAt ~= ARGV[4] then return 0 end
+end
 
 local function setPreserveTTL(key, value)
     local ttlMs = redis.call('PTTL', key)
@@ -341,7 +345,17 @@ local old = map[fk]
 local old_ts = old and old['updated_at'] or nil
 local new_ts = newSum and newSum['updated_at'] or nil
 
-if not old or (old_ts and new_ts and old_ts <= new_ts) then
+if ARGV[4] and old then
+    -- Pad the optional fractional UTC part for correct lexical ordering.
+    local function stamp(t)
+        local sec, frac = string.match(t or '', '^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)%.?(%d*)Z$')
+        if not sec then return nil end
+        return sec .. string.sub(frac .. '000000000', 1, 9)
+    end
+    local a, b = stamp(old_ts), stamp(new_ts)
+    if not a or not b or a >= b then return 0 end
+end
+if not old or ARGV[4] or (old_ts and new_ts and old_ts <= new_ts) then
     map[fk] = newSum
     setPreserveTTL(sumKey, cjson.encode(map))
     return 1

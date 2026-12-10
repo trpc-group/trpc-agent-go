@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -667,11 +668,16 @@ func (m *Model) prepareChatRequest(
 		request = &copyRequest
 	}
 	// Optimize message structure for cache if enabled.
+	canProveCrop := !changed && imodelrequest.PreTailoringSummaryEnabled(ctx)
 	if m.optimizeForCache {
-		request.Messages = m.optimizeMessagesForCache(request.Messages)
+		before := request.Messages
+		request.Messages = m.optimizeMessagesForCache(before)
+		if canProveCrop {
+			canProveCrop = reflect.DeepEqual(before, request.Messages)
+		}
 	}
 	// Apply token tailoring if configured.
-	m.applyTokenTailoring(ctx, request)
+	m.applyTokenTailoring(ctx, request, canProveCrop)
 	chatRequest, opts := m.buildChatRequestWithToolControl(
 		request,
 		imodelrequest.ToolsDisabled(ctx) && !m.preserveToolsWhenDisabled,
@@ -801,7 +807,7 @@ func (m *Model) optimizeMessagesForCache(messages []model.Message) []model.Messa
 
 // applyTokenTailoring performs best-effort token tailoring if configured.
 // It uses the token tailoring strategy defined in imodel package.
-func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request) {
+func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request, unchanged ...bool) {
 	// Early return if token tailoring is disabled or no messages to process.
 	if !m.enableTokenTailoring || len(request.Messages) == 0 {
 		return
@@ -817,13 +823,20 @@ func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request)
 			maxInputTokens,
 		)
 	}
+	pureBudgetCrop := false
 	finishObservation := modeltailoring.ObserveChanges(
-		ctx, "openai.Model", request, maxInputTokens,
+		ctx, "openai.Model", request, maxInputTokens, func() bool { return pureBudgetCrop },
 	)
 	defer finishObservation()
 
 	// Apply token tailoring.
-	tailored, err := m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)
+	var tailored []model.Message
+	var err error
+	if middle, ok := m.tailoringStrategy.(*model.MiddleOutStrategy); ok && len(unchanged) > 0 && unchanged[0] && imodelrequest.PreTailoringSummaryEnabled(ctx) {
+		tailored, pureBudgetCrop, err = middle.TailorMessagesWithBudgetCrop(ctx, request.Messages, maxInputTokens)
+	} else {
+		tailored, err = m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)
+	}
 	if err != nil {
 		if len(tailored) > 0 {
 			log.WarnContext(

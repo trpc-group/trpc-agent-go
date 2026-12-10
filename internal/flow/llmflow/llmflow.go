@@ -108,14 +108,15 @@ func InvocationFilteredTraceableUserToolNames(invocation *agent.Invocation) ([]s
 
 // Options contains configuration options for creating a Flow.
 type Options struct {
-	ChannelBufferSize               int // Buffer size for event channels (default: 256).
-	ModelCallbacks                  *model.Callbacks
-	BaseModelResolver               BaseModelResolver
-	ModelSelector                   agent.ModelSelector
-	SyncSummaryIntraRun             bool
-	EnableContextCompaction         bool
-	ContextCompactionThresholdRatio float64
-	ToolActivationApplier           ToolActivationApplier
+	ChannelBufferSize                   int // Buffer size for event channels (default: 256).
+	ModelCallbacks                      *model.Callbacks
+	BaseModelResolver                   BaseModelResolver
+	ModelSelector                       agent.ModelSelector
+	SyncSummaryIntraRun                 bool
+	AsyncSummaryFromPreTailoringHistory bool
+	EnableContextCompaction             bool
+	ContextCompactionThresholdRatio     float64
+	ToolActivationApplier               ToolActivationApplier
 }
 
 // ToolActivationApplier applies invocation-specific tool activation.
@@ -138,16 +139,17 @@ type BaseModelResolver func(inv *agent.Invocation) ModelBaseResolution
 
 // Flow provides the basic flow implementation.
 type Flow struct {
-	requestProcessors               []flow.RequestProcessor
-	responseProcessors              []flow.ResponseProcessor
-	channelBufferSize               int
-	modelCallbacks                  *model.Callbacks
-	baseModelResolver               BaseModelResolver
-	modelSelector                   agent.ModelSelector
-	syncSummaryIntraRun             bool
-	enableContextCompaction         bool
-	contextCompactionThresholdRatio float64
-	toolActivationApplier           ToolActivationApplier
+	requestProcessors                   []flow.RequestProcessor
+	responseProcessors                  []flow.ResponseProcessor
+	channelBufferSize                   int
+	modelCallbacks                      *model.Callbacks
+	baseModelResolver                   BaseModelResolver
+	modelSelector                       agent.ModelSelector
+	syncSummaryIntraRun                 bool
+	asyncSummaryFromPreTailoringHistory bool
+	enableContextCompaction             bool
+	contextCompactionThresholdRatio     float64
+	toolActivationApplier               ToolActivationApplier
 }
 
 type contextCompactionTailProcessor interface {
@@ -184,15 +186,16 @@ func New(
 	opts Options,
 ) *Flow {
 	return &Flow{
-		requestProcessors:       requestProcessors,
-		responseProcessors:      responseProcessors,
-		channelBufferSize:       opts.ChannelBufferSize,
-		modelCallbacks:          opts.ModelCallbacks,
-		baseModelResolver:       opts.BaseModelResolver,
-		modelSelector:           opts.ModelSelector,
-		syncSummaryIntraRun:     opts.SyncSummaryIntraRun,
-		enableContextCompaction: opts.EnableContextCompaction,
-		toolActivationApplier:   opts.ToolActivationApplier,
+		requestProcessors:                   requestProcessors,
+		responseProcessors:                  responseProcessors,
+		channelBufferSize:                   opts.ChannelBufferSize,
+		modelCallbacks:                      opts.ModelCallbacks,
+		baseModelResolver:                   opts.BaseModelResolver,
+		modelSelector:                       opts.ModelSelector,
+		syncSummaryIntraRun:                 opts.SyncSummaryIntraRun,
+		asyncSummaryFromPreTailoringHistory: opts.AsyncSummaryFromPreTailoringHistory,
+		enableContextCompaction:             opts.EnableContextCompaction,
+		toolActivationApplier:               opts.ToolActivationApplier,
 		contextCompactionThresholdRatio: normalizeContextCompactionThresholdRatio(
 			opts.ContextCompactionThresholdRatio,
 		),
@@ -2899,10 +2902,14 @@ func (f *Flow) callLLM(
 			finalizationMessage,
 		),
 	)
+	recoverPreTailoring := f.asyncSummaryFromPreTailoringHistory && summaryview.CanRetainPreTailoring(invocation)
+	if recoverPreTailoring {
+		ctx = imodelrequest.WithPreTailoringSummary(ctx)
+	}
 	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
 		ctx,
 		func(record imodelrequest.TokenTailoringRecord) {
-			summaryview.InvalidateBinding(invocation)
+			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop)
 			summaryfork.Invalidate(invocation)
 			if tokenTailoringCollapsedHistory(record) {
 				log.WarnfContext(

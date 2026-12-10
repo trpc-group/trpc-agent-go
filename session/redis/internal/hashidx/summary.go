@@ -47,6 +47,7 @@ func (c *Client) CreateSummary(
 	filterKey string,
 	sum *session.Summary,
 	ttl time.Duration,
+	expectedGeneration ...time.Time,
 ) (write util.SummaryWriteResult, err error) {
 	if sum == nil {
 		return util.SummaryWriteUnknown, errors.New(summaryNilError)
@@ -67,9 +68,15 @@ func (c *Client) CreateSummary(
 
 	sumKey := c.keys.SummaryKey(key)
 
-	result, err := c.runScript(
-		ctx, luaSummarySetIfNewer, []string{sumKey}, filterKey, string(payload), ttlSeconds,
-	).Result()
+	keys, args := []string{sumKey}, []any{filterKey, string(payload), ttlSeconds}
+	if len(expectedGeneration) > 0 {
+		if expectedGeneration[0].IsZero() {
+			return util.SummaryWriteStale, nil
+		}
+		keys = append(keys, c.keys.SessionMetaKey(key))
+		args = append(args, expectedGeneration[0].Format(time.RFC3339Nano))
+	}
+	result, err := c.runScript(ctx, luaSummarySetIfNewer, keys, args...).Result()
 	if err != nil {
 		return util.SummaryWriteUnknown, fmt.Errorf("store summary failed: %w", err)
 	}

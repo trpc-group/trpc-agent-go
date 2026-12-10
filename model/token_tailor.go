@@ -12,6 +12,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"unicode/utf8"
 )
 
@@ -535,21 +536,32 @@ func startOfUserToolGroup(messages []Message, last int) int {
 // TailorMessages implements middle-out trimming with prefix sum optimization.
 // Preserves system message and last turn, removes messages from the middle.
 func (s *MiddleOutStrategy) TailorMessages(ctx context.Context, messages []Message, maxTokens int) ([]Message, error) {
+	tailored, _, err := s.tailorMessages(ctx, messages, maxTokens, false)
+	return tailored, err
+}
+
+// TailorMessagesWithBudgetCrop also reports whether an actual budget decision
+// removed whole turns without any other change to the surviving messages.
+func (s *MiddleOutStrategy) TailorMessagesWithBudgetCrop(ctx context.Context, messages []Message, maxTokens int) ([]Message, bool, error) {
+	return s.tailorMessages(ctx, messages, maxTokens, true)
+}
+
+func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Message, maxTokens int, observe bool) ([]Message, bool, error) {
 	if len(messages) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	prefixSum := buildPrefixSum(ctx, s.tokenCounter, messages)
 
 	totalTokens := prefixSum[len(messages)]
 	if totalTokens <= maxTokens {
-		return validateAndFixMessageSequence(messages), nil
+		return validateAndFixMessageSequence(messages), false, nil
 	}
 
 	preservedHead := calculatePreservedHeadCount(messages)
 	rounds := buildUserAnchoredRounds(messages, preservedHead)
 	if len(rounds) == 0 {
-		return validateAndFixMessageSequence(messages[:preservedHead]), nil
+		return validateAndFixMessageSequence(messages[:preservedHead]), false, nil
 	}
 
 	keep := make([]bool, len(rounds))
@@ -589,8 +601,18 @@ func (s *MiddleOutStrategy) TailorMessages(ctx context.Context, messages []Messa
 	}
 
 	result := buildRoundTailoredResult(messages, preservedHead, rounds, keep)
-	result = validateAndFixMessageSequence(result)
-	return ensureTailoredWithinBudget(ctx, s.tokenCounter, result, maxTokens)
+	final, err := ensureTailoredWithinBudget(ctx, s.tokenCounter, validateAndFixMessageSequence(result), maxTokens)
+	pure := observe && err == nil && len(final) < len(messages) && !slicesAll(keep) && reflect.DeepEqual(result, final)
+	return final, pure, err
+}
+
+func slicesAll(flags []bool) bool {
+	for _, keep := range flags {
+		if !keep {
+			return false
+		}
+	}
+	return true
 }
 
 // HeadOutStrategy deletes messages from the head (oldest first) until within limit.

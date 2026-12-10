@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
@@ -41,6 +42,8 @@ type AsyncSummaryWorker struct {
 
 // AsyncSummaryConfig contains configuration for async summary worker.
 type AsyncSummaryConfig struct {
+	// PreTailoringWrites is set only by backends fencing stale cutoffs and session recreation.
+	PreTailoringWrites    bool
 	Summarizer            summary.SessionSummarizer
 	AsyncSummaryNum       int
 	SummaryQueueSize      int
@@ -131,6 +134,9 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 	if sess == nil {
 		return errors.New("nil session")
 	}
+	if summaryview.IsPreTailoring(ctx) && !w.config.PreTailoringWrites {
+		return nil
+	}
 
 	key := session.Key{AppName: sess.AppName, UserID: sess.UserID, SessionID: sess.ID}
 	if err := key.CheckSessionKey(); err != nil {
@@ -150,6 +156,12 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 		return nil
 	}
 
+	// A pre-tailoring recovery is explicitly asynchronous. Do not wait
+	// on the summary model when the queue has no room.
+	if summaryview.IsPreTailoring(ctx) {
+		log.DebugfContext(ctx, "pre-tailoring summary skipped: async queue unavailable")
+		return nil
+	}
 	// Fall back to synchronous processing using the same detached context that
 	// async workers would consume.
 	log.DebugfContext(ctx, "summary job queue full, processing synchronously")
@@ -194,6 +206,10 @@ func (w *AsyncSummaryWorker) processJob(job *summaryJob) {
 		if logCtx == nil {
 			logCtx = context.Background()
 		}
+		if summaryview.IsPreTailoring(logCtx) {
+			log.WarnfContext(logCtx, "pre-tailoring summary failed; no new checkpoint confirmed")
+			return
+		}
 		log.WarnfContext(logCtx, "summary worker failed to create session summary: %v", err)
 	}
 }
@@ -210,6 +226,18 @@ func (w *AsyncSummaryWorker) runJob(job *summaryJob) error {
 		defer cancel()
 	}
 
+	if summaryview.IsPreTailoring(ctx) {
+		if !w.config.SummaryDispatchPolicy.AllowsFilterKey(job.filterKey) {
+			return nil
+		}
+		// This crop is the trigger. Do not cascade a scoped snapshot to the full session.
+		// A stale/no-op storage result must not publish through the live
+		// invocation object. Future turns load a confirmed summary normally.
+		writeSession := job.session.Clone()
+		writeSession.Events = nil
+		ctx = agent.NewInvocationContext(ctx, agent.NewInvocation())
+		return w.config.CreateSummaryFunc(contextWithAsyncSummaryDispatch(ctx), writeSession, job.filterKey, true)
+	}
 	return CreateSessionSummaryWithCascade(ctx, job.session, job.filterKey,
 		job.force, w.config.SummaryDispatchPolicy, w.config.CreateSummaryFunc)
 }

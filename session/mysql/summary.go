@@ -13,9 +13,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
 )
@@ -67,12 +69,17 @@ func (s *Service) CreateSessionSummary(
 	if err != nil {
 		return att.RecordWrite(fmt.Errorf("marshal summary failed: %w", err))
 	}
+	var expectedGeneration []time.Time
+	if summaryview.IsPreTailoring(ctx) {
+		expectedGeneration = []time.Time{sess.CreatedAt}
+	}
 	result, err := s.upsertSessionSummary(
 		ctx,
 		key,
 		filterKey,
 		summaryBytes,
 		sum.UpdatedAt,
+		expectedGeneration...,
 	)
 	if err != nil {
 		return att.RecordWrite(err)
@@ -92,10 +99,15 @@ func (s *Service) upsertSessionSummary(
 	filterKey string,
 	summaryBytes []byte,
 	updatedAt time.Time,
+	expectedGeneration ...time.Time,
 ) (isummary.PersistResult, error) {
 	result := isummary.PersistStored
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
-		if err := s.lockActiveSessionForSummary(ctx, tx, key); err != nil {
+		if err := s.lockActiveSessionForSummary(ctx, tx, key, expectedGeneration...); err != nil {
+			if len(expectedGeneration) > 0 && errors.Is(err, errSessionNotFound) {
+				result = isummary.PersistStale
+				return nil
+			}
 			return err
 		}
 
@@ -110,7 +122,7 @@ func (s *Service) upsertSessionSummary(
 			// parent-session lock. Do not let an older cutoff overwrite a newer
 			// committed summary. Equal cutoffs remain last-write-wins so callers
 			// can force regeneration for the same summarized history.
-			if persistedUpdatedAt.After(updatedAt) {
+			if persistedUpdatedAt.After(updatedAt) || (len(expectedGeneration) > 0 && !updatedAt.After(persistedUpdatedAt)) {
 				result = isummary.PersistStale
 				return nil
 			}
@@ -160,12 +172,18 @@ func (s *Service) lockActiveSessionForSummary(
 	ctx context.Context,
 	tx *sql.Tx,
 	key session.Key,
+	expectedGeneration ...time.Time,
 ) error {
+	fields := "id"
+	guarded := len(expectedGeneration) > 0
+	if guarded {
+		fields += " , created_at"
+	}
 	rows, err := tx.QueryContext(ctx,
-		fmt.Sprintf(`SELECT id FROM %s
+		fmt.Sprintf(`SELECT %s FROM %s
 			WHERE app_name = ? AND user_id = ? AND session_id = ?
 			AND deleted_at IS NULL
-			FOR UPDATE`, s.tableSessionStates),
+			FOR UPDATE`, fields, s.tableSessionStates),
 		key.AppName, key.UserID, key.SessionID)
 	if err != nil {
 		return fmt.Errorf("lock session for summary failed: %w", err)
@@ -175,8 +193,16 @@ func (s *Service) lockActiveSessionForSummary(
 	found := false
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var createdAt time.Time
+		args := []any{&id}
+		if guarded {
+			args = append(args, &createdAt)
+		}
+		if err := rows.Scan(args...); err != nil {
 			return fmt.Errorf("scan session lock row failed: %w", err)
+		}
+		if guarded && (expectedGeneration[0].IsZero() || !createdAt.Equal(expectedGeneration[0])) {
+			continue
 		}
 		found = true
 	}

@@ -21,7 +21,12 @@ import "github.com/redis/go-redis/v9"
 //
 // Returns 1 if updated, 0 if skipped (existing is newer).
 var luaSummariesSetIfNewer = redis.NewScript(
-	"local cur = redis.call('HGET', KEYS[1], ARGV[1])\n" +
+	`if ARGV[4] then
+    local data = redis.call('HGET', KEYS[2], ARGV[1])
+    if not data or cjson.decode(data).createdAt ~= ARGV[4] then return 0 end
+end
+` +
+		"local cur = redis.call('HGET', KEYS[1], ARGV[1])\n" +
 		"local fk = ARGV[2]\n" +
 		"local newSum = cjson.decode(ARGV[3])\n" +
 		"if not cur or cur == '' then\n" +
@@ -36,7 +41,17 @@ var luaSummariesSetIfNewer = redis.NewScript(
 		"local new_ts = nil\n" +
 		"if old and old['updated_at'] then old_ts = old['updated_at'] end\n" +
 		"if newSum and newSum['updated_at'] then new_ts = newSum['updated_at'] end\n" +
-		"if not old or (old_ts and new_ts and old_ts <= new_ts) then\n" +
+		`if ARGV[4] and old then
+  local function stamp(t)
+    local sec, frac = string.match(t or '', '^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)%.?(%d*)Z$')
+    if not sec then return nil end
+    return sec .. string.sub(frac .. '000000000', 1, 9)
+  end
+  local a, b = stamp(old_ts), stamp(new_ts)
+  if not a or not b or a >= b then return 0 end
+end
+` +
+		"if not old or ARGV[4] or (old_ts and new_ts and old_ts <= new_ts) then\n" +
 		"  map[fk] = newSum\n" +
 		"  redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(map))\n" +
 		"  return 1\n" +

@@ -14,6 +14,15 @@ import (
 )
 
 type tokenTailoringObserverKey struct{}
+type preTailoringSummaryKey struct{}
+
+func WithPreTailoringSummary(ctx context.Context) context.Context {
+	return context.WithValue(ctx, preTailoringSummaryKey{}, true)
+}
+
+func PreTailoringSummaryEnabled(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(preTailoringSummaryKey{}) == true
+}
 
 // TokenTailoringRecord describes one provider-side request transformation.
 type TokenTailoringRecord struct {
@@ -21,6 +30,7 @@ type TokenTailoringRecord struct {
 	MaxInputTokens int
 	BeforeMessages int
 	AfterMessages  int
+	PureBudgetCrop bool
 }
 
 // TokenTailoringObserver collects provider-side request transformations.

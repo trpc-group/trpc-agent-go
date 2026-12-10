@@ -32,6 +32,8 @@ const stateKey = "trpc_agent.summary.model_visible_view"
 const (
 	// BindingReasonBound marks a view bound to the model request.
 	BindingReasonBound = "bound"
+	// BindingReasonPreTailoring is an authorized view retained for async recovery only.
+	BindingReasonPreTailoring = "bound_pre_tailoring"
 	// BindingReasonAbsent marks a missing model-visible view.
 	BindingReasonAbsent = "absent"
 	// BindingReasonNotFinalized marks a projection that has not yet been
@@ -59,6 +61,7 @@ type contextKey struct{}
 type invocationState struct {
 	view               *View
 	bindingInvalidated bool
+	preTailoring       *View
 }
 
 // Boundary identifies the latest stored event completely represented by the
@@ -97,6 +100,8 @@ type View struct {
 	// BindingReason explains the current value of Bound. It is set at every
 	// stage that decides or invalidates the binding.
 	BindingReason string
+	exactBinding  bool
+	preTailoring  bool
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -218,6 +223,7 @@ func bindItemsForTransform(view *View, messages []model.Message) ([]Item, bool) 
 	items := make([]Item, len(view.Items))
 	shift := len(messages) - view.ContentRequestLength
 	previous := -1
+	view.exactBinding = true
 	for i := range view.Items {
 		index := findItem(
 			messages,
@@ -382,6 +388,103 @@ func storeInvalidated(inv *agent.Invocation, view *View, reason string) {
 		view:               view,
 		bindingInvalidated: true,
 	})
+}
+
+// CanRetainPreTailoring protects eligibility before the adapter runs. The
+// ordinary finalized view still tracks what the primary model saw.
+func CanRetainPreTailoring(inv *agent.Invocation) bool {
+	if inv == nil || inv.Session == nil || inv.ParentMetadata != nil || inv.GetParentInvocation() != nil ||
+		inv.AgentName == "" || inv.Branch != inv.AgentName {
+		return false
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	if !ok || state == nil || state.view == nil {
+		return false
+	}
+	v := state.view
+	return v.Bound && v.exactBinding && !v.PreviousSummaryInItems &&
+		v.SessionID == inv.Session.ID && v.FilterKey == inv.Session.AppName
+}
+
+// InvalidateAfterTailoring keeps a proven ordered budget deletion separate
+// from the already-authorized pre-crop history. Unknown mutations discard it.
+func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool) {
+	if !budgetCrop || !CanRetainPreTailoring(inv) {
+		InvalidateBinding(inv)
+		return
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	retained := *state.view
+	lastUser := len(retained.Items) - 1
+	for lastUser >= 0 && retained.Items[lastUser].Message.Role != model.RoleUser {
+		lastUser--
+	}
+	if lastUser <= 0 {
+		InvalidateBinding(inv)
+		return
+	}
+	retained.Items = retained.Items[:lastUser]
+	if !completeToolPairs(retained.Items) {
+		InvalidateBinding(inv)
+		return
+	}
+	for _, item := range retained.Items {
+		e := item.EffectiveEvent
+		if item.Boundary.EventID == "" || item.Boundary.EventID != e.ID || !item.Boundary.Timestamp.Equal(e.Timestamp) ||
+			e.FilterKey != retained.FilterKey || e.Branch != inv.Branch || e.ParentMetadata != nil || e.ParentInvocationID != "" {
+			InvalidateBinding(inv)
+			return
+		}
+	}
+	retained.preTailoring = true
+	retained.BindingReason = BindingReasonPreTailoring
+	next := *state.view
+	next.Bound = false
+	next.BindingReason = BindingReasonInvalidated
+	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true, preTailoring: &retained})
+}
+
+func completeToolPairs(items []Item) bool {
+	seen, pending := make(map[string]bool), make(map[string]bool)
+	for _, item := range items {
+		m := item.Message
+		if m.Role == model.RoleUser && len(pending) > 0 {
+			return false
+		}
+		for _, call := range m.ToolCalls {
+			if m.Role != model.RoleAssistant || call.ID == "" || seen[call.ID] {
+				return false
+			}
+			seen[call.ID], pending[call.ID] = true, true
+		}
+		if m.Role == model.RoleTool {
+			if m.ToolID == "" || !pending[m.ToolID] {
+				return false
+			}
+			delete(pending, m.ToolID)
+		}
+	}
+	return len(pending) == 0
+}
+
+// SnapshotForAsyncSummary is the sole entry point that may recover the
+// authorized pre-tailoring projection. Synchronous summaries use Snapshot.
+func SnapshotForAsyncSummary(inv *agent.Invocation) (*View, bool) {
+	if inv != nil {
+		state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+		if ok && state != nil && state.preTailoring != nil {
+			return cloneView(state.preTailoring), true
+		}
+	}
+	return Snapshot(inv)
+}
+
+func IsPreTailoring(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(contextKey{}).(*View)
+	return v != nil && v.preTailoring
 }
 
 // Snapshot returns an isolated copy of the latest model-visible view.
@@ -589,12 +692,14 @@ func bindItems(view *View, messages []model.Message) bool {
 	}
 	shift := len(messages) - view.ContentRequestLength
 	previous := -1
+	view.exactBinding = true
 	for i := range view.Items {
 		item := &view.Items[i]
 		index := findItem(messages, item.Message, item.RequestIndex, shift, previous+1)
 		if index < 0 {
 			return false
 		}
+		view.exactBinding = view.exactBinding && reflect.DeepEqual(item.Message, messages[index])
 		item.RequestIndex = index
 		item.Message = statecopy.Message(messages[index])
 		setEffectiveMessage(&item.EffectiveEvent, item.Message)

@@ -38,14 +38,16 @@ func isSummarySourceTooLarge(err error) bool {
 }
 
 type summarySource struct {
-	input            summaryPromptInput
-	boundaryEvents   []event.Event
-	boundary         summaryview.Boundary
-	hasBoundary      bool
-	prefixEvents     []event.Event
-	prefixTexts      []string
-	prefixBoundaries []summaryview.Boundary
-	allowPrefix      bool
+	input               summaryPromptInput
+	boundaryEvents      []event.Event
+	boundary            summaryview.Boundary
+	hasBoundary         bool
+	prefixEvents        []event.Event
+	prefixTexts         []string
+	prefixBoundaries    []summaryview.Boundary
+	allowPrefix         bool
+	allowToolProjection bool
+	projectedToolKeep   map[int]int
 }
 
 func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(

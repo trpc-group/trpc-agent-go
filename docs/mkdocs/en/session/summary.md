@@ -1515,6 +1515,25 @@ If your long sessions frequently contain large tool outputs such as search resul
 
 > **Tip**: If your agent uses tools like `web_fetch` that can return extremely large results in a single call, `ContextCompactionOversizedToolResultMaxTokens` is particularly valuable — it prevents a single tool result from consuming the entire context window, even when that result belongs to the current (protected) request. It is **disabled by default**; opt in by enabling `WithEnableContextCompaction(true)` and passing a positive threshold (recommended: `8192`).
 
+### Asynchronous summary after a budget crop
+
+For a root LLMAgent using OpenAI Chat Completions with the built-in MiddleOut
+strategy and asynchronous MySQL or Redis summaries, enable
+`llmagent.WithAddSessionSummary(true)` and
+`llmagent.WithAsyncSummaryFromPreTailoringHistory(true)`. The latter defaults off.
+
+The primary model still receives the budget-tailored request. After a known
+budget-only deletion, the background worker may summarize already authorized
+pre-crop history, without rereading raw storage. It leaves the newest user turn
+raw, never widens branch or child scope, and cannot use an unbound or rewritten
+projection. Oversized paired tool results may be shortened in the summary
+copy with an explicit omission marker based on the full rendered budget.
+The original event is not changed.
+
+Synchronous summarization is unchanged. Recovery skips a missing or full
+async queue; there is no durable retry after model failure or process restart.
+Custom summary pre-hooks or request callbacks are not used in this path.
+
 ## Summary Format Customization
 
 By default, session summaries are formatted with context tags and a note about prioritizing current conversation information:
