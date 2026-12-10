@@ -37,6 +37,7 @@ var (
 	modelOverride = flag.String("smoke-model", "", "override MODEL_NAME for live examples")
 	inventory     = flag.Bool("smoke-inventory", false, "print every discovered Go example and its registered scenarios")
 	smokeTrace    = flag.Bool("smoke-trace", false, "log recorded proxy exchange summaries even when live scenarios pass")
+	reportOut     = flag.String("smoke-out", "", "directory to write summary report artifacts (report.txt, job-summary.md, summary.json; default: EXAMPLESMOKE_OUT)")
 )
 
 type scenario struct {
@@ -175,6 +176,7 @@ type fixture struct {
 	upstreamChat      map[string]string
 	upstreamEmbedding map[string]string
 	proxy             *recordingProxy
+	capture           *scenarioCapture
 }
 
 type cachedBuild struct {
@@ -202,7 +204,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func buildExampleBinary(t *testing.T, entry string) string {
+func buildExampleBinary(t *testing.T, entry string, capture *scenarioCapture) string {
 	t.Helper()
 	buildCacheMu.Lock()
 	cb := buildCacheMap[entry]
@@ -227,6 +229,8 @@ func buildExampleBinary(t *testing.T, entry string) string {
 		cb.bin = bin
 	})
 	if cb.err != nil {
+		capture.recordError(fmt.Sprintf("build %s: %v", entry, cb.err), false)
+		capture.recordOutput(redactSensitive(string(cb.out)))
 		t.Fatalf("build %s: %v\n%s", entry, cb.err, string(cb.out))
 	}
 	return cb.bin
@@ -256,26 +260,104 @@ func TestExamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var reportCollector smokeReportCollector
+	t.Cleanup(func() {
+		report := reportCollector.build(time.Now().UTC())
+		if report.Total == 0 {
+			return
+		}
+		text := renderSmokeText(report)
+		outDir := resolveSmokeOutDir(*reportOut)
+		if outDir != "" {
+			if err := writeSmokeReports(outDir, report, text); err != nil {
+				t.Errorf("write examplesmoke reports to %s: %v", outDir, err)
+			}
+		}
+		fmt.Print(text)
+		if outDir != "" {
+			fmt.Printf("\nArtifacts: %s\n", outDir)
+			fmt.Printf("Reports: %s, %s, %s\n", smokeReportTextName, smokeJobSummaryName, smokeSummaryJSONName)
+		}
+	})
+
 	for _, s := range scenarios {
-		t.Run(s.name, func(t *testing.T) {
+		s := s
+		passed := t.Run(s.name, func(t *testing.T) {
 			if groups != nil && !groups[s.group] {
 				t.Skipf("group %q filtered out by -smoke-group=%q", s.group, *groupFilter)
 			}
-			f := fixture{binaries: map[string]string{}, dir: t.TempDir()}
+			startedAt := time.Now()
+			f := fixture{
+				binaries: map[string]string{},
+				dir:      t.TempDir(),
+				capture:  &scenarioCapture{},
+			}
+			// Register report recording first so it runs last in LIFO cleanup
+			// order, after proxy shutdown and any scenario failure/skip hooks.
+			t.Cleanup(func() {
+				endedAt := time.Now()
+				timedOut, errMsg, lastOut, skipReason := f.capture.snapshot()
+				status := smokeStatusPassed
+				switch {
+				case t.Skipped():
+					status = smokeStatusSkipped
+				case t.Failed() && timedOut:
+					status = smokeStatusTimeout
+				case t.Failed():
+					status = smokeStatusFailed
+				}
+				modelName, proxyCalls, toolSteps, finalAnswer, proxySummary := extractProxyEvidence(f.proxy)
+				if modelName == "" {
+					if !s.live {
+						modelName = string(smokeModeOffline)
+					} else if m := strings.TrimSpace(f.upstreamChat["MODEL_NAME"]); m != "" {
+						modelName = m
+					}
+				}
+				if (status == smokeStatusFailed || status == smokeStatusTimeout) && errMsg == "" {
+					errMsg = "scenario assertion failed (see go test -v output for details)"
+				}
+				dur := endedAt.Sub(startedAt).Seconds()
+				if status == smokeStatusSkipped {
+					dur = 0
+				}
+				reportCollector.record(smokeScenarioResult{
+					Name:         s.name,
+					Group:        s.group,
+					Mode:         scenarioMode(s),
+					Entries:      append([]string(nil), s.entries...),
+					Status:       status,
+					SkipReason:   skipReason,
+					Model:        modelName,
+					DurationS:    dur,
+					ProxyCalls:   proxyCalls,
+					ToolCalls:    toolSteps,
+					FinalAnswer:  finalAnswer,
+					ErrorMessage: errMsg,
+					ProxySummary: proxySummary,
+					OutputTail:   lastOut,
+					StartedAt:    startedAt,
+					EndedAt:      endedAt,
+				})
+			})
 			if s.deps && !*depsEnabled {
+				f.capture.recordSkip("deps_disabled")
 				t.Skip("external dependency services disabled; enable -smoke-deps")
 			}
 			if s.live {
 				if !*live {
+					f.capture.recordSkip("live_disabled")
 					t.Skip("live model disabled; enable -smoke-live")
 				}
 				var err error
 				f.upstreamChat, err = chatSettings(*envFile, *modelOverride)
 				if err != nil {
+					f.capture.recordError(err.Error(), false)
 					t.Fatal(err)
 				}
 				f.upstreamEmbedding, err = embeddingSettings(*envFile, f.upstreamChat)
 				if err != nil {
+					f.capture.recordError(err.Error(), false)
 					t.Fatal(err)
 				}
 				// Route every live scenario transparently through the recording proxy
@@ -292,10 +374,11 @@ func TestExamples(t *testing.T) {
 				})
 			}
 			for _, entry := range s.entries {
-				f.binaries[entry] = buildExampleBinary(t, entry)
+				f.binaries[entry] = buildExampleBinary(t, entry, f.capture)
 			}
 			s.run(t, f)
 		})
+		reportCollector.downgradeIfSubtestFailed(s.name, passed)
 	}
 }
 
@@ -343,11 +426,15 @@ func (f fixture) executeWith(t *testing.T, entry, workDir string, envOverrides m
 	cmd := f.commandWith(ctx, entry, workDir, envOverrides, args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
+	diag := f.diagnostic(out)
+	f.capture.recordOutput(diag)
 	if ctx.Err() != nil {
-		t.Fatalf("run %s: %v\n%s", entry, ctx.Err(), f.diagnostic(out))
+		f.capture.recordError(fmt.Sprintf("run %s: %v", entry, ctx.Err()), true)
+		t.Fatalf("run %s: %v\n%s", entry, ctx.Err(), diag)
 	}
 	if err != nil {
-		t.Fatalf("run %s: %v\n%s", entry, err, f.diagnostic(out))
+		f.capture.recordError(fmt.Sprintf("run %s: %v", entry, err), false)
+		t.Fatalf("run %s: %v\n%s", entry, err, diag)
 	}
 	return string(out)
 }
@@ -458,6 +545,7 @@ func (f fixture) requireProxyOK(t *testing.T) {
 	}
 	f.proxy.WaitIdle()
 	if !f.proxy.AllHTTP2xx() {
+		f.capture.recordError("upstream model HTTP request returned non-2xx status", false)
 		t.Fatalf("expected all upstream model HTTP requests to succeed (2xx):\n%s", f.proxy.Summary())
 	}
 }
@@ -543,10 +631,16 @@ func (f fixture) startTCPServer(t *testing.T, entry, addr string, args ...string
 	for {
 		select {
 		case <-done:
-			t.Fatalf("%s exited during startup: %v\n%s", entry, serverErr, f.diagnostic(logBuf.Bytes()))
+			diag := f.diagnostic(logBuf.Bytes())
+			f.capture.recordOutput(diag)
+			f.capture.recordError(fmt.Sprintf("%s exited during startup: %v", entry, serverErr), false)
+			t.Fatalf("%s exited during startup: %v\n%s", entry, serverErr, diag)
 		case <-readyCtx.Done():
 			cleanup()
-			t.Fatalf("%s readiness on %s: %v\n%s", entry, addr, readyCtx.Err(), f.diagnostic(logBuf.Bytes()))
+			diag := f.diagnostic(logBuf.Bytes())
+			f.capture.recordOutput(diag)
+			f.capture.recordError(fmt.Sprintf("%s readiness on %s: %v", entry, addr, readyCtx.Err()), true)
+			t.Fatalf("%s readiness on %s: %v\n%s", entry, addr, readyCtx.Err(), diag)
 		case <-time.After(50 * time.Millisecond):
 		}
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
