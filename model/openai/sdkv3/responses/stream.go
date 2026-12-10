@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3/option"
@@ -85,7 +86,7 @@ func (m *Model) handleStreaming(
 			return
 		}
 		if event.Type == "" {
-			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
+			emit(untypedStreamError(data))
 			return
 		}
 		terminal, keepGoing := handleStreamEvent(m.name, acc, &event, emit)
@@ -103,7 +104,43 @@ func (m *Model) handleStreaming(
 	emit(apiErrorResponse(errors.New("openai/responses: stream ended before a terminal response event")))
 }
 
-var errNilStreamBody = errors.New("openai/responses: empty stream body")
+// Only the compatibility path re-decodes an untyped frame. Bound both that
+// work and the amount of provider text exposed in the terminal error.
+func untypedStreamError(data []byte) *model.Response {
+	const maxEnvelopeBytes = 16 << 10
+	var envelope, detail map[string]json.RawMessage
+	if len(data) > maxEnvelopeBytes || json.Unmarshal(data, &envelope) != nil ||
+		json.Unmarshal(envelope["error"], &detail) != nil {
+		return apiErrorResponse(errMissingStreamEventType)
+	}
+	// A present but unusable discriminator is not an untyped error envelope.
+	for k := range envelope {
+		if strings.EqualFold(k, "type") {
+			return apiErrorResponse(errMissingStreamEventType)
+		}
+	}
+	// Struct decoding matches keys case-insensitively. Only the named wire
+	// fields are provider diagnostics; unknown fields must never be exposed.
+	read := func(key string, dst *string) bool {
+		raw := detail[key]
+		return raw == nil || json.Unmarshal(raw, dst) == nil
+	}
+	var message, kind, code, param string
+	if !read("message", &message) || !read("type", &kind) || !read("code", &code) ||
+		!read("param", &param) || (message == "" && kind == "" && code == "") {
+		return apiErrorResponse(errMissingStreamEventType)
+	}
+	result := streamErrorResponse(message, code, param)
+	if kind != "" {
+		result.Error.Type = kind
+	}
+	return result
+}
+
+var (
+	errNilStreamBody          = errors.New("openai/responses: empty stream body")
+	errMissingStreamEventType = errors.New("openai/responses: stream event has no type")
+)
 
 type streamAccumulator struct {
 	id        string
@@ -221,17 +258,20 @@ func handleTerminalStreamEvent(
 		if event.Response.Status != "" {
 			return true, emit(responseStatusError(&event.Response))
 		}
-		message := event.Message
-		if message == "" {
-			message = "responses stream did not complete"
-		}
-		result := apiErrorResponse(errors.New(message))
-		result.Error.Code = strPtr(event.Code)
-		result.Error.Param = strPtr(event.Param)
-		return true, emit(result)
+		return true, emit(streamErrorResponse(event.Message, event.Code, event.Param))
 	default:
 		return false, true
 	}
+}
+
+func streamErrorResponse(message, code, param string) *model.Response {
+	if message == "" {
+		message = "responses stream did not complete"
+	}
+	result := apiErrorResponse(errors.New(message))
+	result.Error.Code = strPtr(code)
+	result.Error.Param = strPtr(param)
+	return result
 }
 
 // completedStreamItems validates the terminal snapshot and selects replayable
