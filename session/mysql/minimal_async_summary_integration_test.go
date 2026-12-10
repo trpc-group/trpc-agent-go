@@ -19,6 +19,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -469,10 +471,34 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	write(first, second, isummary.PersistStored)
 	write(first, third, isummary.PersistStale) // Newer proposed cutoff cannot bypass a stale dependency.
 	write(second, third, isummary.PersistStored)
+
+	// A worker on the ordinary (pre-recovery) write path has no expected
+	// checkpoint. It rejects an older cutoff but still regenerates at equal time.
+	ordinary := func(candidate *session.Summary, want isummary.PersistResult) {
+		t.Helper()
+		raw, err := json.Marshal(candidate)
+		require.NoError(t, err)
+		got, err := svc.upsertSessionSummary(ctx, key, key.AppName, raw, candidate.UpdatedAt)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	ordinary(second, isummary.PersistStale)
+	legacy := mk("ordinary equal-cutoff replacement", "id-3", 3*time.Microsecond)
+	ordinary(legacy, isummary.PersistStored)
+	var raw []byte
+	err = db.QueryRowContext(ctx, fmt.Sprintf(
+		"SELECT summary FROM %s WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ? AND deleted_at IS NULL",
+		svc.tableSessionSummaries,
+	), key.AppName, key.UserID, key.SessionID, key.AppName).Scan(&raw)
+	require.NoError(t, err)
+	var persisted session.Summary
+	require.NoError(t, json.Unmarshal(raw, &persisted))
+	require.Equal(t, legacy.Summary, persisted.Summary)
+	write(third, mk("stale recovery", "id-4", 4*time.Microsecond), isummary.PersistStale)
 }
 
 func TestBoundedAsyncSummaryMySQLSegments(t *testing.T) {
-	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "public cap of one"} {
+	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "public cap of one", "two independent workers"} {
 		t.Run(mode, func(t *testing.T) { assertBoundedAsyncMySQLSegments(t, mode) })
 	}
 }
@@ -484,7 +510,12 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	const mainBudget, summaryBudget = 400, 2050
+	const mainBudget = 400
+	summaryBudget, eventThreshold := 2050, 1
+	twoNodes := mode == "two independent workers"
+	if twoNodes {
+		summaryBudget, eventThreshold = 9000, 100
+	}
 	mainRequests := make(chan []model.Message, 4)
 	segmentRequests := make(chan string, 4)
 	releaseSecond := make(chan struct{})
@@ -529,7 +560,7 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		case <-r.Context().Done():
 			return
 		}
-		if part == 2 {
+		if (!twoNodes && part == 2) || (twoNodes && part == 1) {
 			select {
 			case <-releaseSecond:
 			case <-r.Context().Done():
@@ -549,11 +580,12 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		callBudget = 1
 	}
 
+	prefix := prepareSummaryIntegrationSchema(t, db, dsn)
 	svc, err := NewService(
-		WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)),
+		WithMySQLClientDSN(dsn), WithTablePrefix(prefix),
 		WithSummarizer(summary.NewSummarizer(
 			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
-			summary.WithEventThreshold(1), summary.WithRequestInputTokenBudget(summaryBudget),
+			summary.WithEventThreshold(eventThreshold), summary.WithRequestInputTokenBudget(summaryBudget),
 		)),
 	)
 	require.NoError(t, err)
@@ -579,15 +611,8 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 			openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))))
 	r := runner.NewRunner(key.AppName, primary, runner.WithSessionService(svc))
-	run := func(text string) []model.Message {
+	readMain := func() []model.Message {
 		t.Helper()
-		results, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(text))
-		require.NoError(t, err)
-		for e := range results {
-			if e.Response != nil {
-				require.Nil(t, e.Response.Error)
-			}
-		}
 		select {
 		case messages := <-mainRequests:
 			return messages
@@ -595,6 +620,11 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 			t.Fatal(ctx.Err())
 			return nil
 		}
+	}
+	run := func(text string) []model.Message {
+		t.Helper()
+		runBoundedMySQLTurn(t, ctx, r, key, text)
+		return readMain()
 	}
 	nextSegment := func() string {
 		t.Helper()
@@ -620,6 +650,43 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 
 	require.Len(t, run("first new request"), 2)
 	first := nextSegment()
+	if twoNodes {
+		// User turns are serial. A's background call is still blocked
+		// while the same session's next primary request runs on B.
+		// The worker's same-scope lock is process-local, so use a child
+		// process rather than just another service in this test process.
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoundedAsyncSummaryMySQLNodeB$")
+		cmd.Env = append(os.Environ(), "TRPC_TEST_MYSQL_SUMMARY_NODE_B="+server.URL, "TRPC_TEST_MYSQL_SUMMARY_PREFIX="+prefix)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		wire, err := json.Marshal(readMain())
+		require.NoError(t, err)
+		require.NotContains(t, string(wire), "checkpoint 1")
+		require.NotContains(t, string(wire), "checkpoint 2")
+		require.NotContains(t, string(wire), "SECOND ROW")
+		promptB := nextSegment()
+		require.Contains(t, promptB, "FIRST ROW")
+		require.Contains(t, promptB, "SECOND ROW")
+		require.Contains(t, promptB, "first new request")
+		stored, err := svc.GetSession(ctx, key)
+		require.NoError(t, err)
+		b := stored.Summaries[key.AppName]
+		require.NotNil(t, b)
+		require.NotNil(t, b.Boundary)
+		require.NotEqual(t, firstID, b.Boundary.LastEventID)
+		require.Equal(t, "checkpoint 2", b.Summary)
+
+		unblock()
+		svc.asyncWorker.Stop()
+		waitCheckpoint(b.Boundary.LastEventID, b.Summary)
+		wire, err = json.Marshal(run("request back on A"))
+		require.NoError(t, err)
+		require.Contains(t, string(wire), "checkpoint 2")
+		require.NotContains(t, string(wire), "checkpoint 1")
+		require.EqualValues(t, 2, attempts.Load())
+		require.Empty(t, segmentRequests)
+		return
+	}
 	require.Contains(t, first, "FIRST ROW")
 	require.NotContains(t, first, "SECOND ROW")
 	if mode == "public cap of one" {
@@ -666,6 +733,39 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	require.NotContains(t, string(raw), "checkpoint 2")
 	unblock()
 	waitCheckpoint(secondID, "checkpoint 2")
+}
+
+// TestBoundedAsyncSummaryMySQLNodeB runs one turn and drains its own worker
+// before exiting. Its database and fixture are owned by the parent test.
+func TestBoundedAsyncSummaryMySQLNodeB(t *testing.T) {
+	base := os.Getenv("TRPC_TEST_MYSQL_SUMMARY_NODE_B")
+	if base == "" {
+		t.Skip("subprocess entry point for the two-node integration test")
+	}
+	ctx := summaryIntegrationContext(t)
+	svc, err := NewService(WithMySQLClientDSN(mysqlIntegrationDSN(t)), WithTablePrefix(os.Getenv("TRPC_TEST_MYSQL_SUMMARY_PREFIX")),
+		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(base)),
+			summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(9000))))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	a := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
+		llmagent.WithAsyncSummaryFromPreTailoringHistory(true), llmagent.WithPreTailoringSummaryMaxCalls(1),
+		llmagent.WithModel(openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
+			openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))))
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "segment-test"}
+	runBoundedMySQLTurn(t, ctx, runner.NewRunner(key.AppName, a, runner.WithSessionService(svc)), key, "request on B")
+	svc.asyncWorker.Stop()
+}
+
+func runBoundedMySQLTurn(t *testing.T, ctx context.Context, r runner.Runner, key session.Key, text string) {
+	t.Helper()
+	results, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(text))
+	require.NoError(t, err)
+	for e := range results {
+		if e.Response != nil {
+			require.Nil(t, e.Response.Error)
+		}
+	}
 }
 
 func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -454,10 +455,20 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			require.NotNil(t, stored[filter])
 			require.Equal(t, "second", stored[filter].Summary)
 
-			// The ordinary path is allowed to update at equal time, as before.
-			got, err := ordinary(ctx, key, filter, makeSummary("ordinary equal-time write", "event-2", second.UpdatedAt), 0)
+			// The ordinary (pre-recovery) path fences older cutoffs, but
+			// permits equal-cutoff regeneration without an expected checkpoint.
+			got, err := ordinary(ctx, key, filter, first, 0)
+			require.NoError(t, err)
+			require.Equal(t, util.SummaryWriteStale, got)
+			legacy := makeSummary("ordinary equal-cutoff replacement", "event-2", second.UpdatedAt)
+			got, err = ordinary(ctx, key, filter, legacy, 0)
 			require.NoError(t, err)
 			require.Equal(t, util.SummaryWriteApplied, got)
+			stored, err = read(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, legacy.Summary, stored[filter].Summary)
+			third := makeSummary("stale recovery", "event-3", second.UpdatedAt.Add(time.Second))
+			write(third, second, sess.CreatedAt, util.SummaryWriteStale)
 		})
 	}
 }
@@ -479,17 +490,22 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 		fail     bool
 		compete  bool
 		maxCalls int
+		twoNodes bool
 	}{
 		{name: "raw one call"},
 		{name: "two calls without another input", long: true},
 		{name: "second call failure preserves checkpoint", long: true, fail: true},
 		{name: "one call budget preserves checkpoint", long: true, maxCalls: 1},
 		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true},
+		{name: "two independent workers", long: true, twoNodes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			t.Cleanup(cancel)
-			const summaryBudget = 2100
+			summaryBudget := 2100
+			if tc.twoNodes {
+				summaryBudget = 9000
+			}
 			primaryBudget, oldWords := 400, 600
 			if tc.long {
 				primaryBudget, oldWords = 1800, 1300
@@ -498,6 +514,10 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			reply := make(chan string, 4)
 			server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, nil, primaryBudget, summaryBudget,
 				func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("X-Test-Node") == "B" {
+						minimalSummaryReply(w, "checkpoint from B")
+						return
+					}
 					select {
 					case result := <-reply:
 						if result == "" {
@@ -509,7 +529,8 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 					}
 				})
 			t.Cleanup(server.Close)
-			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("bounded-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone),
+			prefix := "bounded-summary-" + uuid.NewString()
+			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix(prefix), WithCompatMode(CompatModeNone),
 				WithCascadeFullSessionSummary(false),
 				WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
 					summary.WithRequestInputTokenBudget(summaryBudget), summary.WithEventThreshold(100))))
@@ -548,14 +569,8 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
 				llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
 				llmagent.WithPreTailoringSummaryMaxCalls(tc.maxCalls)), runner.WithSessionService(svc))
-			run := func(q string) []model.Message {
-				events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(q))
-				require.NoError(t, err)
-				for e := range events {
-					if e.Response != nil {
-						require.Nil(t, e.Response.Error)
-					}
-				}
+			readMain := func(q string) []model.Message {
+				t.Helper()
 				select {
 				case req := <-mainHTTP:
 					require.Equal(t, q, req[len(req)-1].Content)
@@ -564,6 +579,11 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 					t.Fatal("primary request did not reach the server")
 					return nil
 				}
+			}
+			run := func(q string) []model.Message {
+				t.Helper()
+				runBoundedRedisTurn(t, ctx, r, key, q)
+				return readMain(q)
 			}
 			receiveSummary := func() string {
 				t.Helper()
@@ -598,6 +618,43 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				require.False(t, strings.Contains(string(firstWire), "old query ONE"))
 			}
 			firstPrompt := receiveSummary()
+			if tc.twoNodes {
+				// A's background call is still blocked. B issues the
+				// next primary turn for the same persisted session, then starts
+				// its own recovery from the same old checkpoint.
+				// This bypasses the existing process-local summary lock,
+				// just as a second deployed node would.
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMinimalAsyncSummaryRealRedisNodeB$")
+				cmd.Env = append(os.Environ(), "TRPC_TEST_REDIS_SUMMARY_NODE_B="+server.URL, "TRPC_TEST_REDIS_SUMMARY_PREFIX="+prefix)
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", out)
+				wire, err := json.Marshal(readMain("request on B"))
+				require.NoError(t, err)
+				require.NotContains(t, string(wire), "first checkpoint")
+				require.NotContains(t, string(wire), "old query TWO")
+				other := receiveSummary()
+				require.Contains(t, other, "old query ONE")
+				require.Contains(t, other, "old query TWO")
+				require.Contains(t, other, "initial")
+				stored, err := svc.GetSession(ctx, key)
+				require.NoError(t, err)
+				checkpoint := stored.Summaries[key.AppName]
+				require.NotNil(t, checkpoint)
+				require.NotNil(t, checkpoint.Boundary)
+				require.NotEqual(t, firstEnd, checkpoint.Boundary.LastEventID)
+				require.Equal(t, "checkpoint from B", checkpoint.Summary)
+
+				reply <- "checkpoint from A"
+				svc.asyncWorker.Stop()
+				assertPersisted(checkpoint.Boundary.LastEventID, checkpoint.Summary)
+				wire, err = json.Marshal(run("request back on A"))
+				require.NoError(t, err)
+				require.Contains(t, string(wire), "checkpoint from B")
+				require.NotContains(t, string(wire), "checkpoint from A")
+				require.Empty(t, summaryHTTP)
+				return
+			}
+
 			require.Contains(t, firstPrompt, "old query ONE")
 			require.Contains(t, firstPrompt, "old answer ONE")
 			require.NotContains(t, firstPrompt, "old query TWO")
@@ -656,6 +713,43 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			assertPersisted(wantID, wantText)
 			require.Empty(t, summaryHTTP, "no extra model calls beyond the job budget")
 		})
+	}
+}
+
+// TestMinimalAsyncSummaryRealRedisNodeB runs one turn and drains its own
+// worker before exiting. Its database and fixture are owned by the parent test.
+func TestMinimalAsyncSummaryRealRedisNodeB(t *testing.T) {
+	base := os.Getenv("TRPC_TEST_REDIS_SUMMARY_NODE_B")
+	if base == "" {
+		t.Skip("subprocess entry point for the two-node integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc, err := NewService(WithRedisClientURL(minimalSummaryRealRedisURL(t)), WithKeyPrefix(os.Getenv("TRPC_TEST_REDIS_SUMMARY_PREFIX")),
+		WithCompatMode(CompatModeNone), WithCascadeFullSessionSummary(false),
+		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
+			openai.WithHeaders(map[string]string{"X-Test-Node": "B"})),
+			summary.WithRequestInputTokenBudget(9000), summary.WithEventThreshold(100))))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
+		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))
+	a := llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
+		llmagent.WithAddSessionSummary(true), llmagent.WithAsyncSummaryFromPreTailoringHistory(true),
+		llmagent.WithPreTailoringSummaryMaxCalls(1))
+	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
+	runBoundedRedisTurn(t, ctx, runner.NewRunner(key.AppName, a, runner.WithSessionService(svc)), key, "request on B")
+	svc.asyncWorker.Stop()
+}
+
+func runBoundedRedisTurn(t *testing.T, ctx context.Context, r runner.Runner, key session.Key, q string) {
+	t.Helper()
+	events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(q))
+	require.NoError(t, err)
+	for e := range events {
+		if e.Response != nil {
+			require.Nil(t, e.Response.Error)
+		}
 	}
 }
 
