@@ -26,6 +26,19 @@ local function summary_same_stamp(a, b)
     return aa ~= nil and aa == bb
 end
 
+-- Recovery protection is sticky for the stored summary, even if a later
+-- ordinary writer advances it. Only a genuinely later cutoff can replace it.
+local function summary_accept_write(old, new, strict, recovery)
+    local protected = old and old.pre_tailoring_protected == true
+    if protected or recovery then new.pre_tailoring_protected = true end
+    if not old then return true end
+    if strict or protected then
+        local a, b = summary_stamp(old.updated_at), summary_stamp(new.updated_at)
+        return a ~= nil and b ~= nil and a < b
+    end
+    return old.updated_at and new.updated_at and old.updated_at <= new.updated_at
+end
+
 local function summary_matches_prior(old, expected)
     if not expected then return true end
     local prior = cjson.decode(expected)

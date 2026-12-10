@@ -139,6 +139,7 @@ func (s *Service) upsertSessionSummaryWithCheckpoint(
 
 		var persistedUpdatedAt time.Time
 		var exists bool
+		protected := checkpoint != nil
 		var err error
 		if checkpoint != nil {
 			var matches bool
@@ -148,21 +149,26 @@ func (s *Service) upsertSessionSummaryWithCheckpoint(
 				return nil
 			}
 		} else {
-			persistedUpdatedAt, exists, err = s.latestActiveSummaryUpdatedAtForUpdate(ctx, tx, key, filterKey)
+			persistedUpdatedAt, exists, protected, err = s.latestActiveSummaryUpdatedAtForUpdate(ctx, tx, key, filterKey)
 		}
 		if err != nil {
 			return err
 		}
-		if exists {
-			// A summary may be generated before waiting for this transaction's
-			// parent-session lock. Do not let an older cutoff overwrite a newer
-			// committed summary. Equal cutoffs remain last-write-wins so callers
-			// can force regeneration for the same summarized history.
-			if persistedUpdatedAt.After(updatedAt) || (len(expectedGeneration) > 0 && !updatedAt.After(persistedUpdatedAt)) {
-				result = isummary.PersistStale
-				return nil
+		// An ordinary branch that has never committed recovery still allows
+		// forced regeneration at the same cutoff. Once recovered, only a
+		// later cutoff may replace it, even on ordinary writes.
+		if exists && (persistedUpdatedAt.After(updatedAt) ||
+			((protected || len(expectedGeneration) > 0) && !updatedAt.After(persistedUpdatedAt))) {
+			result = isummary.PersistStale
+			return nil
+		}
+		if protected {
+			summaryBytes, err = markRecoveryProtected(summaryBytes)
+			if err != nil {
+				return err
 			}
-
+		}
+		if exists {
 			// Update every active copy so reads remain consistent while legacy
 			// duplicate rows are being cleaned up online.
 			_, err = tx.ExecContext(ctx,
@@ -251,28 +257,55 @@ func (s *Service) lockActiveSessionForSummary(
 	return nil
 }
 
+// The marker belongs to the stored branch checkpoint, not to the public
+// summary payload. It survives later ordinary writes in the same session.
+func markRecoveryProtected(raw []byte) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("decode summary for recovery protection: %w", err)
+	}
+	if payload == nil {
+		return nil, errors.New("missing summary for recovery protection")
+	}
+	payload["pre_tailoring_protected"] = json.RawMessage("true")
+	return json.Marshal(payload)
+}
+
 func (s *Service) latestActiveSummaryUpdatedAtForUpdate(
 	ctx context.Context,
 	tx *sql.Tx,
 	key session.Key,
 	filterKey string,
-) (time.Time, bool, error) {
+) (time.Time, bool, bool, error) {
 	var updatedAt time.Time
+	var protectedCutoff sql.NullString
 	err := tx.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT updated_at FROM %s
+		fmt.Sprintf(`SELECT updated_at,
+			IF(JSON_VALID(summary), IF(JSON_UNQUOTE(JSON_EXTRACT(summary, '$.pre_tailoring_protected')) = 'true',
+				COALESCE(JSON_UNQUOTE(JSON_EXTRACT(summary, '$.updated_at')), ''), NULL), NULL)
+			FROM %s
 			WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ?
 			AND deleted_at IS NULL
 			ORDER BY updated_at DESC, id DESC
 			LIMIT 1
 			FOR UPDATE`, s.tableSessionSummaries),
-		key.AppName, key.UserID, key.SessionID, filterKey).Scan(&updatedAt)
-	if err == sql.ErrNoRows {
-		return time.Time{}, false, nil
+		key.AppName, key.UserID, key.SessionID, filterKey).Scan(&updatedAt, &protectedCutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, false, nil
 	}
 	if err != nil {
-		return time.Time{}, false, fmt.Errorf("lock active summaries failed: %w", err)
+		return time.Time{}, false, false, fmt.Errorf("lock active summaries failed: %w", err)
 	}
-	return updatedAt, true, nil
+	if !protectedCutoff.Valid {
+		return updatedAt, true, false, nil
+	}
+	// The SQL timestamp column may have rounded off sub-microsecond
+	// precision. A protected comparison uses the original stored cutoff.
+	precise, err := time.Parse(time.RFC3339Nano, protectedCutoff.String)
+	if err != nil {
+		return time.Time{}, false, false, fmt.Errorf("decode recovery-protected summary cutoff: %w", err)
+	}
+	return precise, true, true, nil
 }
 
 // checkSummaryCheckpointForUpdate reads the same most recent active row as
@@ -305,6 +338,11 @@ func (s *Service) checkSummaryCheckpointForUpdate(
 	}
 	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) {
 		return updatedAt, true, false, nil
+	}
+	// For a matching guarded predecessor, use its full stored precision
+	// rather than the potentially rounded MySQL column.
+	if !actual.UpdatedAt.IsZero() {
+		updatedAt = actual.UpdatedAt
 	}
 	actualBoundary, expectedBoundary := actual.CutoffBoundary(), expected.CutoffBoundary()
 	if actualBoundary == nil || expectedBoundary == nil {

@@ -455,8 +455,25 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	first := mk("first", "id-1", time.Microsecond)
 	second := mk("second", "id-2", 2*time.Microsecond)
 	third := mk("third", "id-3", 3*time.Microsecond)
+	readRaw := func() []byte {
+		t.Helper()
+		var raw []byte
+		err := db.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT summary FROM %s WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ? AND deleted_at IS NULL",
+			svc.tableSessionSummaries,
+		), key.AppName, key.UserID, key.SessionID, key.AppName).Scan(&raw)
+		require.NoError(t, err)
+		return raw
+	}
 	write(first, second, isummary.PersistStale) // Expected checkpoint is missing.
 	write(nil, first, isummary.PersistStored)
+	firstBytes := readRaw()
+	duplicate := first.Clone()
+	duplicate.Summary = "different wording for the same recovered prefix"
+	write(nil, duplicate, isummary.PersistStale)
+	write(first, duplicate, isummary.PersistStale) // valid prior, identical target
+	write(first, first, isummary.PersistStale)     // identical bytes are also a no-op
+	require.Equal(t, firstBytes, readRaw())
 	write(nil, second, isummary.PersistStale) // Another writer installed a checkpoint.
 	wrongText := *first
 	wrongText.Summary = "concurrent replacement"
@@ -472,8 +489,6 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	write(first, third, isummary.PersistStale) // Newer proposed cutoff cannot bypass a stale dependency.
 	write(second, third, isummary.PersistStored)
 
-	// A worker on the ordinary (pre-recovery) write path has no expected
-	// checkpoint. It rejects an older cutoff but still regenerates at equal time.
 	ordinary := func(candidate *session.Summary, want isummary.PersistResult) {
 		t.Helper()
 		raw, err := json.Marshal(candidate)
@@ -482,19 +497,36 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
+	thirdBytes := readRaw()
 	ordinary(second, isummary.PersistStale)
-	legacy := mk("ordinary equal-cutoff replacement", "id-3", 3*time.Microsecond)
-	ordinary(legacy, isummary.PersistStored)
-	var raw []byte
-	err = db.QueryRowContext(ctx, fmt.Sprintf(
-		"SELECT summary FROM %s WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ? AND deleted_at IS NULL",
-		svc.tableSessionSummaries,
-	), key.AppName, key.UserID, key.SessionID, key.AppName).Scan(&raw)
+	ordinary(mk("ordinary equal-cutoff replacement", "id-3", 3*time.Microsecond), isummary.PersistStale)
+	ordinary(third, isummary.PersistStale)
+	require.Equal(t, thirdBytes, readRaw())
+
+	// New history can still advance through the ordinary path, and retains
+	// protection even if the SQL column loses sub-microsecond precision.
+	fourth := mk("advanced ordinary summary", "id-4", 4*time.Microsecond+17*time.Nanosecond)
+	ordinary(fourth, isummary.PersistStored)
+	fourthBytes := readRaw()
+	ordinary(mk("ordinary replay", "id-4", 4*time.Microsecond+17*time.Nanosecond), isummary.PersistStale)
+	require.Equal(t, fourthBytes, readRaw())
+	fifth := mk("advanced recovery", "id-5", 5*time.Microsecond)
+	write(third, fifth, isummary.PersistStale)
+	write(fourth, fifth, isummary.PersistStored)
+
+	// A fresh generation without a recovery write retains the old behavior.
+	require.NoError(t, svc.DeleteSession(ctx, key))
+	_, err = svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
+	current, err = svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	legacy := mk("ordinary first write", "legacy", time.Microsecond)
+	ordinary(legacy, isummary.PersistStored)
+	legacy.Summary = "ordinary regeneration"
+	ordinary(legacy, isummary.PersistStored)
 	var persisted session.Summary
-	require.NoError(t, json.Unmarshal(raw, &persisted))
+	require.NoError(t, json.Unmarshal(readRaw(), &persisted))
 	require.Equal(t, legacy.Summary, persisted.Summary)
-	write(third, mk("stale recovery", "id-4", 4*time.Microsecond), isummary.PersistStale)
 }
 
 func TestBoundedAsyncSummaryMySQLSegments(t *testing.T) {
@@ -675,14 +707,29 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		require.NotNil(t, b.Boundary)
 		require.NotEqual(t, firstID, b.Boundary.LastEventID)
 		require.Equal(t, "checkpoint 2", b.Summary)
+		before := run("request before duplicate")
+		require.NotEmpty(t, before)
+		require.Contains(t, before[0].Content, "checkpoint 2")
+
+		replay := b.Clone()
+		replay.Summary = "late different wording"
+		raw, err := json.Marshal(replay)
+		require.NoError(t, err)
+		outcome, err := svc.upsertSessionSummary(ctx, key, key.AppName, raw, replay.UpdatedAt)
+		require.NoError(t, err)
+		require.Equal(t, isummary.PersistStale, outcome)
 
 		unblock()
 		svc.asyncWorker.Stop()
 		waitCheckpoint(b.Boundary.LastEventID, b.Summary)
-		wire, err = json.Marshal(run("request back on A"))
+		after := run("request back on A")
+		require.NotEmpty(t, after)
+		require.Equal(t, before[0], after[0], "summary-bearing prefix changed")
+		wire, err = json.Marshal(after)
 		require.NoError(t, err)
 		require.Contains(t, string(wire), "checkpoint 2")
 		require.NotContains(t, string(wire), "checkpoint 1")
+		require.NotContains(t, string(wire), "late different wording")
 		require.EqualValues(t, 2, attempts.Load())
 		require.Empty(t, segmentRequests)
 		return
@@ -702,12 +749,19 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	require.NotContains(t, second, "FIRST ROW")
 	waitCheckpoint(firstID, "checkpoint 1")
 	if mode == "concurrent checkpoint replacement" {
-		// Simulate an ordinary regenerating writer at exactly the original
-		// checkpoint's cutoff, while the second recovery model is blocked.
+		// An ordinary writer may advance to the next cutoff while the
+		// second recovery model still holds the earlier checkpoint.
 		latest, err := svc.GetSession(ctx, key)
 		require.NoError(t, err)
 		replacement := latest.Summaries[key.AppName].Clone()
 		replacement.Summary = "checkpoint from concurrent writer"
+		for _, e := range latest.Events {
+			if e.ID == secondID {
+				replacement.UpdatedAt = e.Timestamp.UTC()
+				replacement.Boundary = session.NewSummaryBoundaryWithEventID(key.AppName, e.Timestamp, e.ID)
+			}
+		}
+		require.Equal(t, secondID, replacement.Boundary.LastEventID)
 		data, err := json.Marshal(replacement)
 		require.NoError(t, err)
 		outcome, err := svc.upsertSessionSummary(ctx, key, key.AppName, data, replacement.UpdatedAt)
@@ -715,7 +769,7 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		require.Equal(t, isummary.PersistStored, outcome)
 		unblock()
 		svc.asyncWorker.Stop()
-		waitCheckpoint(firstID, "checkpoint from concurrent writer")
+		waitCheckpoint(secondID, "checkpoint from concurrent writer")
 		require.EqualValues(t, 2, attempts.Load())
 		return
 	}

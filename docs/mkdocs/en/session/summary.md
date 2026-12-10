@@ -1539,6 +1539,11 @@ Multiple tool results in one invocation can present the same frozen range and
 starting checkpoint. Only after confirmed storage covers the whole target does the worker skip an
 identical job. A failure or a partial write does not suppress a later attempt.
 A different range or starting checkpoint still uses the normal write checks.
+Once recovery has committed a branch checkpoint, later same-cutoff writes
+(including ordinary summaries) keep the first stored text unchanged. A
+strictly later cutoff can still advance it and retains this protection.
+Existing summaries without a recovery commit keep their original behavior.
+
 
 A job defaults to at most two framework summary model calls. Set one to four
 through `llmagent.WithPreTailoringSummaryMaxCalls(3)` (for example). This sets

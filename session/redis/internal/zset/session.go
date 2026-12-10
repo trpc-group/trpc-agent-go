@@ -1122,6 +1122,10 @@ func (c *Client) createSummary(
 	if err != nil {
 		return util.SummaryWriteUnknown, fmt.Errorf("store summary (lua) failed: %w", err)
 	}
+	// A protected no-op must not refresh even the shared key TTL.
+	if result == int64(-1) {
+		return util.SummaryWriteStale, nil
+	}
 	write = util.ParseSummaryWriteResult(result)
 
 	// A guarded conflict is a no-op, including for the shared summary TTL.

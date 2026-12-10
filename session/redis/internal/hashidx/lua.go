@@ -333,6 +333,7 @@ end
 local cur = redis.call('GET', sumKey)
 if not cur or cur == '' then
     if not summary_matches_prior(nil, ARGV[5]) then return 0 end
+    if ARGV[5] then newSum.pre_tailoring_protected = true end
     local m = {}
     m[fk] = newSum
     if ttl > 0 then
@@ -347,14 +348,7 @@ local map = cjson.decode(cur)
 local old = map[fk]
 if not summary_matches_prior(old, ARGV[5]) then return 0 end
 
-local old_ts = old and old['updated_at'] or nil
-local new_ts = newSum and newSum['updated_at'] or nil
-
-if ARGV[4] and old then
-    local a, b = summary_stamp(old_ts), summary_stamp(new_ts)
-    if not a or not b or a >= b then return 0 end
-end
-if not old or ARGV[4] or (old_ts and new_ts and old_ts <= new_ts) then
+if summary_accept_write(old, newSum, ARGV[4], ARGV[5]) then
     map[fk] = newSum
     setPreserveTTL(sumKey, cjson.encode(map))
     return 1

@@ -22,7 +22,7 @@ import (
 // ARGV[2] = filterKey
 // ARGV[3] = newSummaryJSON -> {"summary":"...","updated_at":"RFC3339 time"}
 //
-// Returns 1 if updated, 0 if skipped (existing is newer).
+// Returns 1 if updated, 0 for a legacy skip, -1 for a protected no-op.
 var luaSummariesSetIfNewer = redis.NewScript(
 	util.SummaryCASLua + `if ARGV[4] then
     local data = redis.call('HGET', KEYS[2], ARGV[1])
@@ -34,6 +34,7 @@ end
 		"local newSum = cjson.decode(ARGV[3])\n" +
 		"if not cur or cur == '' then\n" +
 		"  if not summary_matches_prior(nil, ARGV[5]) then return 0 end\n" +
+		"  if ARGV[5] then newSum.pre_tailoring_protected = true end\n" +
 		"  local m = {}\n" +
 		"  m[fk] = newSum\n" +
 		"  redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(m))\n" +
@@ -42,20 +43,12 @@ end
 		"local map = cjson.decode(cur)\n" +
 		"local old = map[fk]\n" +
 		"if not summary_matches_prior(old, ARGV[5]) then return 0 end\n" +
-		"local old_ts = nil\n" +
-		"local new_ts = nil\n" +
-		"if old and old['updated_at'] then old_ts = old['updated_at'] end\n" +
-		"if newSum and newSum['updated_at'] then new_ts = newSum['updated_at'] end\n" +
-		`if ARGV[4] and old then
-  local a, b = summary_stamp(old_ts), summary_stamp(new_ts)
-  if not a or not b or a >= b then return 0 end
-end
-` +
-		"if not old or ARGV[4] or (old_ts and new_ts and old_ts <= new_ts) then\n" +
+		"if summary_accept_write(old, newSum, ARGV[4], ARGV[5]) then\n" +
 		"  map[fk] = newSum\n" +
 		"  redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(map))\n" +
 		"  return 1\n" +
 		"end\n" +
+		"if old and old.pre_tailoring_protected == true then return -1 end\n" +
 		"return 0\n",
 )
 

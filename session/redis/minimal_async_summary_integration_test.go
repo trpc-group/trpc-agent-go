@@ -34,7 +34,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/hashidx"
 	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/util"
+	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/zset"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
@@ -407,7 +409,8 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("summary-cas-"+uuid.NewString()), WithCompatMode(mode))
+			prefix := "summary-cas-" + uuid.NewString()
+			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix(prefix), WithCompatMode(mode))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, svc.Close()) })
 			key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
@@ -420,6 +423,18 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			if mode == CompatModeTransition {
 				create, read = svc.zsetClient.CreateSummaryIfPrior, svc.zsetClient.GetSummary
 				ordinary = svc.zsetClient.CreateSummary
+			}
+			readRaw := func() []byte {
+				t.Helper()
+				var raw []byte
+				var err error
+				if mode == CompatModeTransition {
+					raw, err = svc.redisClient.HGet(ctx, prefix+":"+zset.GetSessionSummaryKey(key), key.SessionID).Bytes()
+				} else {
+					raw, err = svc.redisClient.Get(ctx, hashidx.GetSessionSummaryKey(prefix, key)).Bytes()
+				}
+				require.NoError(t, err)
+				return raw
 			}
 			filter, cutoff := key.AppName, sess.CreatedAt.UTC().Add(time.Second)
 			makeSummary := func(text, id string, at time.Time) *session.Summary {
@@ -437,6 +452,13 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			write(second, first, sess.CreatedAt, util.SummaryWriteStale)                // missing expected row
 			write(first, nil, sess.CreatedAt.Add(-time.Second), util.SummaryWriteStale) // missing row, wrong generation
 			write(first, nil, sess.CreatedAt, util.SummaryWriteApplied)
+			before := readRaw()
+			duplicate := first.Clone()
+			duplicate.Summary = "different wording for the same recovered prefix"
+			write(duplicate, nil, sess.CreatedAt, util.SummaryWriteStale)
+			write(duplicate, first, sess.CreatedAt, util.SummaryWriteStale)
+			write(first, first, sess.CreatedAt, util.SummaryWriteStale)
+			require.Equal(t, before, readRaw())
 			write(second, nil, sess.CreatedAt, util.SummaryWriteStale) // expected absent, actually present
 			wrongText := first.Clone()
 			wrongText.Summary = "text changed"
@@ -455,20 +477,38 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			require.NotNil(t, stored[filter])
 			require.Equal(t, "second", stored[filter].Summary)
 
-			// The ordinary (pre-recovery) path fences older cutoffs, but
-			// permits equal-cutoff regeneration without an expected checkpoint.
-			got, err := ordinary(ctx, key, filter, first, 0)
+			regular := func(candidate *session.Summary, want util.SummaryWriteResult) {
+				t.Helper()
+				got, err := ordinary(ctx, key, filter, candidate, 0)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			before = readRaw()
+			regular(first, util.SummaryWriteStale)
+			regular(makeSummary("ordinary equal-cutoff replacement", "event-2", second.UpdatedAt), util.SummaryWriteStale)
+			regular(second, util.SummaryWriteStale)
+			require.Equal(t, before, readRaw())
+
+			third := makeSummary("advanced ordinary summary", "event-3", second.UpdatedAt.Add(time.Second))
+			regular(third, util.SummaryWriteApplied)
+			regular(makeSummary("same-cutoff replay after advancing", "event-3", third.UpdatedAt), util.SummaryWriteStale)
+			after, err := read(ctx, key)
 			require.NoError(t, err)
-			require.Equal(t, util.SummaryWriteStale, got)
-			legacy := makeSummary("ordinary equal-cutoff replacement", "event-2", second.UpdatedAt)
-			got, err = ordinary(ctx, key, filter, legacy, 0)
+			require.Equal(t, third.Summary, after[filter].Summary)
+			fourth := makeSummary("advanced recovery", "event-4", third.UpdatedAt.Add(time.Second))
+			write(fourth, second, sess.CreatedAt, util.SummaryWriteStale)
+			write(fourth, third, sess.CreatedAt, util.SummaryWriteApplied)
+
+			require.NoError(t, svc.DeleteSession(ctx, key))
+			_, err = svc.CreateSession(ctx, key, nil)
 			require.NoError(t, err)
-			require.Equal(t, util.SummaryWriteApplied, got)
-			stored, err = read(ctx, key)
+			legacy := makeSummary("ordinary first write", "legacy", time.Now().UTC())
+			regular(legacy, util.SummaryWriteApplied)
+			legacy.Summary = "ordinary regeneration"
+			regular(legacy, util.SummaryWriteApplied)
+			after, err = read(ctx, key)
 			require.NoError(t, err)
-			require.Equal(t, legacy.Summary, stored[filter].Summary)
-			third := makeSummary("stale recovery", "event-3", second.UpdatedAt.Add(time.Second))
-			write(third, second, sess.CreatedAt, util.SummaryWriteStale)
+			require.Equal(t, legacy.Summary, after[filter].Summary)
 		})
 	}
 }
@@ -643,14 +683,27 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				require.NotNil(t, checkpoint.Boundary)
 				require.NotEqual(t, firstEnd, checkpoint.Boundary.LastEventID)
 				require.Equal(t, "checkpoint from B", checkpoint.Summary)
+				before := run("request before duplicate")
+				require.NotEmpty(t, before)
+				require.Contains(t, before[0].Content, "checkpoint from B")
+
+				replay := checkpoint.Clone()
+				replay.Summary = "late different wording"
+				outcome, err := svc.hashidxClient.CreateSummary(ctx, key, key.AppName, replay, 0)
+				require.NoError(t, err)
+				require.Equal(t, util.SummaryWriteStale, outcome)
 
 				reply <- "checkpoint from A"
 				svc.asyncWorker.Stop()
 				assertPersisted(checkpoint.Boundary.LastEventID, checkpoint.Summary)
-				wire, err = json.Marshal(run("request back on A"))
+				after := run("request back on A")
+				require.NotEmpty(t, after)
+				require.Equal(t, before[0], after[0], "summary-bearing prefix changed")
+				wire, err = json.Marshal(after)
 				require.NoError(t, err)
 				require.Contains(t, string(wire), "checkpoint from B")
 				require.NotContains(t, string(wire), "checkpoint from A")
+				require.NotContains(t, string(wire), "late different wording")
 				require.Empty(t, summaryHTTP)
 				return
 			}
@@ -690,20 +743,25 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				case tc.fail:
 					reply <- ""
 				case tc.compete:
-					// Rewrite the just-read prior at the same cutoff using
-					// the ordinary write path, before model call #2 exits.
-					// Generation and strictly-newer candidate cutoff alone
-					// would not catch this conflict.
+					// A different worker may advance via the ordinary
+					// write path while model call #2 is in flight.
 					stored, err := svc.GetSession(ctx, key)
 					require.NoError(t, err)
 					prior := stored.Summaries[key.AppName].Clone()
 					require.NotNil(t, prior)
 					prior.Summary = "concurrent checkpoint"
+					for _, e := range stored.Events {
+						if e.ID == lastEnd {
+							prior.UpdatedAt = e.Timestamp.UTC()
+							prior.Boundary = session.NewSummaryBoundaryWithEventID(key.AppName, e.Timestamp, e.ID)
+						}
+					}
+					require.Equal(t, lastEnd, prior.Boundary.LastEventID)
 					applied, err := svc.hashidxClient.CreateSummary(ctx, key, key.AppName, prior, 0)
 					require.NoError(t, err)
 					require.Equal(t, util.SummaryWriteApplied, applied)
 					reply <- "second checkpoint"
-					wantText = prior.Summary
+					wantID, wantText = lastEnd, prior.Summary
 				default:
 					reply <- "second checkpoint"
 					wantID, wantText = lastEnd, "second checkpoint"
