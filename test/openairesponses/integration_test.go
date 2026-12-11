@@ -266,6 +266,66 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
+func TestRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T) {
+	const left = `{"type":"function_call","id":"fc_left","call_id":"left","name":"calculator","arguments":"{\"a\":1}"}`
+	const message = `{"type":"message","id":"msg_between","role":"assistant","status":"completed","content":[{"type":"output_text","text":"between"}]}`
+	const right = `{"type":"function_call","id":"fc_right","call_id":"right","name":"calculator","arguments":"{\"a\":2}","extra_content":{"google":{"thought_signature":"done-signature"}}}`
+	const changed = `{"type":"function_call","id":"fc_right","call_id":"right","name":"calculator","arguments":"{\"a\":99}","extra_content":{"google":{"thought_signature":"different-call-signature"}}}`
+	const third = `{"type":"function_call","id":"fc_third","call_id":"third","name":"calculator","arguments":"{\"a\":3}"}`
+	const answer = `{"type":"message","id":"answer","role":"assistant","status":"completed","content":[{"type":"output_text","text":"both done"}]}`
+	var requests, calls atomic.Int32
+	nextInput := make(chan json.RawMessage, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := mustReadJSONBody(t, r)
+		switch requests.Add(1) {
+		case 1:
+			writeSSE(w,
+				`{"type":"response.output_item.done","output_index":2,"item":`+right+`}`,
+				`{"type":"response.output_item.done","output_index":0,"item":`+left+`}`,
+				`{"type":"response.output_item.done","output_index":1,"item":`+message+`}`,
+				`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+changed+","+message+","+third+`]}}`)
+		case 2:
+			nextInput <- body["input"]
+			writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	a := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
+		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}), llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+	r := runner.NewRunner("native", a)
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	events := runIntegration(t, r, ctx, "calculate both")
+	for _, evt := range events {
+		require.Nil(t, evt.Error)
+	}
+	require.Equal(t, "both done", finalText(events))
+	require.EqualValues(t, 2, calls.Load())
+	require.EqualValues(t, 2, requests.Load())
+
+	var input []json.RawMessage
+	require.NoError(t, json.Unmarshal(<-nextInput, &input))
+	var history, results []string
+	for _, raw := range input {
+		var item struct {
+			Type, Role, Output string
+			CallID             string `json:"call_id"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &item))
+		if item.Type == "function_call" || (item.Type == "message" && item.Role == "assistant") {
+			history = append(history, string(raw))
+		}
+		if item.Type == "function_call_output" {
+			results = append(results, item.CallID+":"+item.Output)
+		}
+	}
+	require.JSONEq(t, "["+left+","+message+","+right+"]", "["+strings.Join(history, ",")+"]")
+	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
+}
+
 // These localhost frames match Codex's ev_function_call, ev_completed and
 // ev_assistant_message shapes: neither output indices nor status are repeated.
 func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {

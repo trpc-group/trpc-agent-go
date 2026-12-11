@@ -131,21 +131,26 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 	changed, bad := call("b", `{"n":99}`), call("b", "{")
 	const msg = `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"retained"}]}`
 	const reason = `{"type":"reasoning","id":"r","summary":[]}`
+	const unresolved = `{"type":"function_call","call_id":"a","namespace":"not_in_request","name":"f","arguments":"{}"}`
+	const malformed = `{"type":"function_call","name":"f","arguments":"{}"}`
 	for _, tt := range []struct {
 		name   string
 		done   []string
 		output []string
 		want   []string // nil means the terminal itself is invalid.
 	}{
-		{"missing before and after a repeated call", []string{a, b, c}, []string{msg, changed, reason}, []string{msg, a, b, reason, c}},
+		{"preserve unknown terminal text and reasoning instead of inventing slots", []string{a, b, c}, []string{msg, changed, reason}, []string{msg, changed, reason}},
 		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, []string{msg, a, b}},
-		{"full membership uses terminal arguments", []string{a, b}, []string{a, changed}, []string{a, changed}},
-		{"different call set is not a subset", []string{a, b}, []string{c}, []string{c}},
-		{"reordered calls are not an ordered subset", []string{a, b, c}, []string{c, a}, []string{c, a}},
+		{"full membership uses done arguments", []string{a, b}, []string{a, changed}, []string{a, b}},
+		{"crossed gaps use only done calls", []string{a, b}, []string{changed, c}, []string{a, b}},
+		{"reordered calls use done order", []string{a, b, c}, []string{c, a}, []string{a, b, c}},
+		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, []string{a, msg, b}},
+		{"ambiguous chronology retains terminal-only text", []string{a, b}, []string{changed, msg, c}, []string{changed, msg, c}},
+		{"terminal only", nil, []string{b, c}, []string{b, c}},
 		{"duplicate done IDs cannot add a call", []string{a, a, b}, []string{b}, []string{b}},
-		{"invalid done does not poison terminal", []string{a, bad, c}, []string{c}, []string{c}},
-		{"invalid terminal is not repaired", []string{a, b}, []string{bad}, nil},
-		{"duplicate terminal is not repaired", []string{a, b, c}, []string{b, b}, nil},
+		{"invalid done does not poison terminal", []string{a, malformed, c}, []string{c}, []string{c}},
+		{"unresolved namespace does not poison terminal", []string{unresolved, b}, []string{changed, c}, []string{changed, c}},
+		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, []string{a, b}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var events []string

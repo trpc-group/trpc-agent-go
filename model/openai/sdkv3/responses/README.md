@@ -59,12 +59,14 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  response. A full terminal array determines order, text, and tool arguments.
-  If it repeats only an ordered subset of the complete function-call done
-  items, missing calls are restored in order. Whole done items supply names
-  and arguments (matched by `call_id`); non-call terminal items are retained.
-  Delta-only items add no calls. Ambiguous, contradictory or malformed call
-  batches do not override a nonempty terminal array.
+  response. After a successful terminal, prefer the independently verified,
+  ordered `response.output_item.done` calls. Each done item supplies its whole
+  arguments and tool identity. The terminal's calls are not unioned with the
+  done calls. If no trustworthy done batch can be projected (including an
+  unresolved tool namespace), use valid terminal output. For mixed text and
+  tool output, select the full staged sequence only when its non-call items
+  account for all terminal non-call items in order; otherwise keep the
+  terminal's chronology and metadata. Delta-only items never add calls.
   If output is omitted or empty, the adapter can use complete
   `response.output_item.done` items **after** successful completion. For this
   empty-output fallback, indexed items must cover every observed slot
