@@ -64,6 +64,12 @@ func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 	t.Run("budget crop with surviving protocol normalization", func(t *testing.T) {
 		assertMinimalAsyncSummary(t, true, false, false, "crop-normalize")
 	})
+	t.Run("old missing tool result sanitized before callback below budget", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, true, "tool-gap-ordinary")
+	})
+	t.Run("old missing tool result sanitized before callback with crop", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "tool-gap-crop")
+	})
 }
 
 func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireMode string) {
@@ -74,7 +80,8 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	primaryBudget := 400
-	normalizeOnly := wireMode == "normalize-only"
+	toolGap := wireMode == "tool-gap-ordinary" || wireMode == "tool-gap-crop"
+	normalizeOnly := wireMode == "normalize-only" || wireMode == "tool-gap-ordinary"
 	cropNormalize := wireMode == "crop-normalize"
 	rawSDK := wireMode == "inspect" || wireMode == "rewrite"
 	if normalizeOnly {
@@ -136,6 +143,12 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	}}})
 	original := "START FACT " + strings.Repeat("word ", 3500) + "MIDDLE MUST NOT REACH MODEL " + strings.Repeat("word ", 3500) + "END FACT"
 	toolEventID := appendMsg(model.Message{Role: model.RoleTool, ToolID: "call-large", ToolName: "lookup", Content: original})
+	if toolGap {
+		appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "call-missing", Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "missing_lookup", Arguments: []byte("{}")},
+		}}})
+	}
 	end := appendMsg(model.NewAssistantMessage("OLD ROUND END"))
 
 	primaryOptions := []openai.Option{
@@ -193,6 +206,26 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	primary := openai.New("gpt-4o-mini", primaryOptions...)
 	opts := []llmagent.Option{llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
 		llmagent.WithAddSessionSummary(true)}
+	var callbackRuns, insertedPlaceholder atomic.Int32
+	callbacks := model.NewCallbacks().RegisterBeforeModel(
+		func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			callbackRuns.Add(1)
+			for i, m := range args.Request.Messages {
+				if len(m.ToolCalls) == 1 && m.ToolCalls[0].ID == "call-missing" {
+					args.Request.Messages = append(append(append([]model.Message(nil), args.Request.Messages[:i+1]...),
+						model.NewToolMessage("call-missing", "missing_lookup", "IMA SYNTHETIC TOOL ERROR"),
+						model.NewAssistantMessage("IMA SYNTHETIC CANCELLATION")),
+						args.Request.Messages[i+1:]...)
+					insertedPlaceholder.Add(1)
+					break
+				}
+			}
+			return nil, nil
+		},
+	)
+	if toolGap {
+		opts = append(opts, llmagent.WithModelCallbacks(callbacks))
+	}
 	var sawCallbackRewrite atomic.Bool
 	if rewrite {
 		opts = append(opts, llmagent.WithModelCallbacks(model.NewCallbacks().RegisterBeforeModel(
@@ -235,7 +268,13 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	waitDone(run("new question"))
 	select {
 	case first := <-mainHTTP:
-		if normalizeOnly || cropNormalize {
+		if toolGap && normalizeOnly {
+			raw, err := json.Marshal(first)
+			require.NoError(t, err)
+			require.Contains(t, string(raw), "[orphan_tool_call]")
+			require.NotContains(t, string(raw), "IMA SYNTHETIC TOOL ERROR")
+			require.NotContains(t, string(raw), "IMA SYNTHETIC CANCELLATION")
+		} else if normalizeOnly || cropNormalize {
 			require.Len(t, first, 6)
 			require.Equal(t, " ", first[2].Content)
 			want := "call-large"
@@ -295,6 +334,13 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		t.Fatal(ctx.Err())
 	}
 	text := summaryRequest[len(summaryRequest)-1].Content
+	if toolGap {
+		require.Positive(t, callbackRuns.Load())
+		require.Zero(t, insertedPlaceholder.Load(), "the framework already downgraded this orphan before BeforeModel")
+		require.Contains(t, text, "no matching tool result exists")
+		require.NotContains(t, text, "IMA SYNTHETIC TOOL ERROR")
+		require.NotContains(t, text, "IMA SYNTHETIC CANCELLATION")
+	}
 	require.NotContains(t, text, "MIDDLEWARE REWROTE INPUT")
 	for _, want := range []string{"A user fact", "Called tool: lookup", "START FACT", "END FACT", "OLD ROUND END"} {
 		require.Contains(t, text, want)
@@ -331,6 +377,20 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		}
 	}
 	require.True(t, toolStillPresent)
+	if toolGap {
+		var rawMissingCall bool
+		for _, e := range current.Events {
+			for _, c := range e.Choices {
+				require.NotEqual(t, "call-missing", c.Message.ToolID, "fake result must not have been persisted")
+				require.NotContains(t, c.Message.Content, "IMA SYNTHETIC TOOL ERROR")
+				require.NotContains(t, c.Message.Content, "[orphan_tool_call]")
+				for _, call := range c.Message.ToolCalls {
+					rawMissingCall = rawMissingCall || call.ID == "call-missing"
+				}
+			}
+		}
+		require.True(t, rawMissingCall, "the original missing-result call stays in storage")
+	}
 	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
 	waitDone(run("follow up"))
 	select {
