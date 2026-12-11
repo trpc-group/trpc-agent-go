@@ -132,7 +132,7 @@ func TestCrossModelEncryptedContentAcrossResponsesRequests(t *testing.T) {
 			} else {
 				require.Len(t, items, 6)
 			}
-			require.JSONEq(t, `{"role":"user","content":"first"}`, string(items[0]))
+			require.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}`, string(items[0]))
 			expectedA := aReasonWithoutCipher
 			if tt.aCipher {
 				expectedA = aReason
@@ -148,7 +148,7 @@ func TestCrossModelEncryptedContentAcrossResponsesRequests(t *testing.T) {
 			require.JSONEq(t, aMessage, string(items[2]))
 			require.JSONEq(t, aCall, string(items[3]))
 			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"result A"}`, string(items[4]))
-			require.JSONEq(t, `{"role":"user","content":"continue"}`, string(items[5]))
+			require.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}`, string(items[5]))
 			if tt.fullHistory {
 				expectedB, expectedBSecond := bReasonWithoutCipher, bSecondReasonWithoutCipher
 				if tt.bCipher {
@@ -156,9 +156,9 @@ func TestCrossModelEncryptedContentAcrossResponsesRequests(t *testing.T) {
 				}
 				require.JSONEq(t, expectedB, string(items[6]))
 				require.JSONEq(t, bMessage, string(items[7]))
-				require.JSONEq(t, `{"role":"user","content":"continue again"}`, string(items[8]))
+				require.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_text","text":"continue again"}]}`, string(items[8]))
 				require.JSONEq(t, expectedBSecond, string(items[9]))
-				require.JSONEq(t, `{"role":"user","content":"return"}`, string(items[10]))
+				require.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_text","text":"return"}]}`, string(items[10]))
 			}
 			after, err := json.Marshal(tt.messages)
 			require.NoError(t, err)

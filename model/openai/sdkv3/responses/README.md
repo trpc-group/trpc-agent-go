@@ -52,6 +52,12 @@ recovery contract.
 ## Supported contract
 
 - Full client-managed history on every request; `store=false` by default.
+- System, user, and non-native assistant messages use `type: "message"` and
+  an ordered `content` array, even for plain text. Text-only assistant messages use
+  `output_text`; all other text, including text alongside an image or file, uses
+  `input_text`. System messages stay in place; they are
+  not promoted to `instructions` or relabeled as developer messages. Native
+  Responses items are replayed separately, and text-only tool results remain strings.
 - Text, reasoning summaries, refusals, and ordered local function calls.
 - Input text, images, and files; JSON schema output and supported generation
   parameters. Tool declarations are sent as non-strict function schemas.

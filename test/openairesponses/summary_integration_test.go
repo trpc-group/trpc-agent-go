@@ -172,7 +172,8 @@ func TestSummaryCutoffInsideNativeMultiCallRoundRestoresTheRound(t *testing.T) {
 		switch {
 		case strings.Contains(string(item["content"]), summary):
 			summaryIndex = i
-		case string(item["content"]) == `"compute both"`:
+		case string(item["role"]) == `"user"` && strings.Contains(string(item["content"]), `"compute both"`):
+			require.JSONEq(t, `[{"type":"input_text","text":"compute both"}]`, string(item["content"]))
 			anchorIndex = i
 		case id == `"rs_multi"` || id == `"fc_a"` || id == `"fc_b"`:
 			if nativeIndex < 0 {

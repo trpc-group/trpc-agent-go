@@ -16,11 +16,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
@@ -339,7 +341,7 @@ func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInp
 			}
 			items = append(items, converted...)
 		case model.RoleSystem, model.RoleUser:
-			item, _, err := messageInputItem(msg, roleToEasyInput(msg.Role))
+			item, _, err := messageInputItem(msg)
 			if err != nil {
 				return nil, err
 			}
@@ -412,7 +414,7 @@ func convertAssistantMessage(msg model.Message, calls *callTracker) (responses.R
 	var items responses.ResponseInputParam
 	// Legacy reasoning has no native Responses representation.
 	if len(msg.ContentParts) > 0 || msg.Content != "" {
-		item, hasContent, err := messageInputItem(msg, responses.EasyInputMessageRoleAssistant)
+		item, hasContent, err := messageInputItem(msg)
 		if err != nil {
 			return nil, err
 		}
@@ -548,27 +550,27 @@ func roleToEasyInput(role model.Role) responses.EasyInputMessageRole {
 	}
 }
 
-func messageInputItem(
-	msg model.Message,
-	role responses.EasyInputMessageRole,
-) (responses.ResponseInputItemUnionParam, bool, error) {
-	if len(msg.ContentParts) == 0 {
-		return responses.ResponseInputItemParamOfMessage(msg.Content, role), msg.Content != "", nil
-	}
+func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
 	parts, err := convertContentParts(msg)
 	if err != nil {
 		return responses.ResponseInputItemUnionParam{}, false, err
 	}
-	return responses.ResponseInputItemParamOfMessage(parts, role), len(parts) > 0, nil
+	item := responses.ResponseInputItemParamOfMessage(parts, roleToEasyInput(msg.Role))
+	item.OfMessage.Type = responses.EasyInputMessageTypeMessage
+	return item, len(parts) > 0, nil
 }
 
 func convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
+	// Image and file parts are input-only. Keep their text siblings in the same input schema.
+	outputText := msg.Role == model.RoleAssistant && !slices.ContainsFunc(msg.ContentParts, func(p model.ContentPart) bool {
+		return p.Type == model.ContentTypeImage || p.Type == model.ContentTypeFile
+	})
 	parts := make(responses.ResponseInputMessageContentListParam, 0, len(msg.ContentParts)+1)
-	if msg.Content != "" {
-		parts = append(parts, responses.ResponseInputContentParamOfInputText(msg.Content))
+	if msg.Content != "" || len(msg.ContentParts) == 0 {
+		parts = append(parts, messageTextPart(outputText, msg.Content))
 	}
 	for _, part := range msg.ContentParts {
-		converted, err := convertContentPart(part)
+		converted, err := convertContentPart(outputText, part)
 		if err != nil {
 			return nil, err
 		}
@@ -579,13 +581,25 @@ func convertContentParts(msg model.Message) (responses.ResponseInputMessageConte
 	return parts, nil
 }
 
-func convertContentPart(part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
+func messageTextPart(outputText bool, text string) responses.ResponseInputContentUnionParam {
+	if outputText {
+		// The SDK input-content union has no output_text variant. Replay generic
+		// assistant text without inventing a provider message ID or status.
+		return param.Override[responses.ResponseInputContentUnionParam](responses.ResponseOutputTextParam{
+			Text:        text,
+			Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
+		})
+	}
+	return responses.ResponseInputContentParamOfInputText(text)
+}
+
+func convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
 	switch part.Type {
 	case model.ContentTypeText:
 		if part.Text == nil {
 			return nil, nil
 		}
-		p := responses.ResponseInputContentParamOfInputText(*part.Text)
+		p := messageTextPart(outputText, *part.Text)
 		return &p, nil
 	case model.ContentTypeImage:
 		p, err := convertImagePart(part.Image)
