@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -560,12 +561,16 @@ func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam,
 }
 
 func convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
+	// Image and file parts are input-only. Keep their text siblings in the same input schema.
+	outputText := msg.Role == model.RoleAssistant && !slices.ContainsFunc(msg.ContentParts, func(p model.ContentPart) bool {
+		return p.Type == model.ContentTypeImage || p.Type == model.ContentTypeFile
+	})
 	parts := make(responses.ResponseInputMessageContentListParam, 0, len(msg.ContentParts)+1)
 	if msg.Content != "" || len(msg.ContentParts) == 0 {
-		parts = append(parts, messageTextPart(msg.Role, msg.Content))
+		parts = append(parts, messageTextPart(outputText, msg.Content))
 	}
 	for _, part := range msg.ContentParts {
-		converted, err := convertContentPart(msg.Role, part)
+		converted, err := convertContentPart(outputText, part)
 		if err != nil {
 			return nil, err
 		}
@@ -576,8 +581,8 @@ func convertContentParts(msg model.Message) (responses.ResponseInputMessageConte
 	return parts, nil
 }
 
-func messageTextPart(role model.Role, text string) responses.ResponseInputContentUnionParam {
-	if role == model.RoleAssistant {
+func messageTextPart(outputText bool, text string) responses.ResponseInputContentUnionParam {
+	if outputText {
 		// The SDK input-content union has no output_text variant. Replay generic
 		// assistant text without inventing a provider message ID or status.
 		return param.Override[responses.ResponseInputContentUnionParam](responses.ResponseOutputTextParam{
@@ -588,13 +593,13 @@ func messageTextPart(role model.Role, text string) responses.ResponseInputConten
 	return responses.ResponseInputContentParamOfInputText(text)
 }
 
-func convertContentPart(role model.Role, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
+func convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
 	switch part.Type {
 	case model.ContentTypeText:
 		if part.Text == nil {
 			return nil, nil
 		}
-		p := messageTextPart(role, *part.Text)
+		p := messageTextPart(outputText, *part.Text)
 		return &p, nil
 	case model.ContentTypeImage:
 		p, err := convertImagePart(part.Image)

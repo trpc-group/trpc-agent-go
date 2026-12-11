@@ -30,6 +30,8 @@ func TestGenerateContentAcceptsBlockOnlyEndpoint(t *testing.T) {
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"past answer","annotations":[]}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","detail":"low","image_url":"https://example.test/cat.png"}]},
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"caption","annotations":[]}]},
+		{"type":"message","role":"assistant","content":[{"type":"input_text","text":"my image"},{"type":"input_image","detail":"high","image_url":"https://example.test/cat.png"},{"type":"input_text","text":"caption"}]},
+		{"type":"message","role":"assistant","content":[{"type":"input_text","text":"my file"},{"type":"input_text","text":"caption"},{"type":"input_file","file_id":"file-123"}]},
 		{"type":"message","role":"system","content":[{"type":"input_text","text":"later rule"}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}
 	]`
@@ -37,6 +39,12 @@ func TestGenerateContentAcceptsBlockOnlyEndpoint(t *testing.T) {
 	image.AddImageURL("https://example.test/cat.png", "low")
 	caption := "caption"
 	parts := model.Message{Role: model.RoleAssistant, ContentParts: []model.ContentPart{{Type: model.ContentTypeText, Text: &caption}}}
+	assistantImage := model.NewAssistantMessage("my image")
+	assistantImage.AddImageURL("https://example.test/cat.png", "high")
+	assistantImage.ContentParts = append(assistantImage.ContentParts, parts.ContentParts...)
+	assistantFile := model.NewAssistantMessage("my file")
+	assistantFile.ContentParts = append(assistantFile.ContentParts, parts.ContentParts...)
+	assistantFile.AddFileID("file-123")
 	for _, tt := range []struct {
 		name   string
 		stream bool
@@ -75,6 +83,8 @@ func TestGenerateContentAcceptsBlockOnlyEndpoint(t *testing.T) {
 					model.NewAssistantMessage("past answer"),
 					image,
 					parts,
+					assistantImage,
+					assistantFile,
 					model.NewSystemMessage("later rule"),
 					model.NewUserMessage(""),
 				},
