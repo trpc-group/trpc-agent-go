@@ -27,18 +27,19 @@ import (
 )
 
 llm := responses.New("gpt-5")
-agent := llmagent.New(
+assistant := llmagent.New(
     "responses-assistant",
     llmagent.WithModel(llm),
     llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
 )
 // Runner uses an in-memory session until Close when none is configured.
-r := runner.NewRunner("responses-app", agent)
+r := runner.NewRunner("responses-app", assistant)
 ```
 
 `WithAPIKey` and `WithBaseURL` still set an explicit key or endpoint. Those
 options, extra fields, and lifecycle rules are under
-[Configuration and lifecycle](#configuration-and-lifecycle).
+[Configuration and lifecycle](#configuration-and-lifecycle). For per-run headers, see
+[Request headers and model wrappers](#request-headers-and-model-wrappers).
 
 Runnable programs and the user-level walkthrough:
 
@@ -523,6 +524,23 @@ authenticated downloads, and image size limits in the application as needed.
   of the message.
 - The model and gateway must support images in Responses function outputs.
 
+For a screenshot history, resize at the tool boundary when creating the image
+part. `detail: "low"` is a provider hint, not a pixel resize. The
+[ReadImage example](../../../../examples/openairesponses#readimage-tool)
+shows how to keep only the newest N screenshots in the model request without
+changing stored results or their call IDs. A moving window changes the prefix
+from the first replaced image onward; earlier unchanged input can still be
+eligible for prompt caching.
+
+Standalone [session summaries](../../../../docs/mkdocs/en/session/summary.md)
+use a text prompt. The default tool-result formatter reads `Message.Content`,
+not image parts. Put any description the summarizer needs in that field.
+With `summary.WithCacheSafeForking(true)`, a summary can instead reuse a
+parent request containing images. Set `summary.WithModelCallbacks` on the
+summarizer for a separate image policy, or use standalone summaries when
+images must not be sent. Do not rewrite opaque `ProviderData`
+to enforce an image window for ordinary local tool results.
+
 ## Unknown field, event, and item compatibility
 
 These three cases have different contracts:
@@ -917,6 +935,52 @@ native-history mutation constraints above still apply to framework callbacks.
 Low-level `WithOpenAIOptions` can bypass validation, including by replacing
 `include`, so callers that use it must preserve the managed-state contract
 themselves.
+
+### Request headers and model wrappers
+
+For a header that stays the same during one Runner invocation, pass a run
+option rather than wrapping the model:
+
+```go
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestHeaders(map[string]string{"X-Request-ID": requestID}))
+```
+
+Here `agent` is the root module's `agent` package. For a header that changes
+with each model call, pass a callback to `llmagent.WithModelCallbacks` when
+constructing the agent. Set just the key you own to preserve run-level
+headers such as `X-Request-ID`:
+
+```go
+callbacks := model.NewCallbacks().RegisterBeforeModel(
+    func(ctx context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+        if args.Request.Headers == nil {
+            args.Request.Headers = make(map[string]string)
+        }
+        args.Request.Headers["X-Step-ID"] = newStepID(ctx) // supplied by the application
+        return nil, nil
+    },
+)
+```
+
+Neither approach wraps the model or changes its optional capabilities.
+
+If a wrapper is needed, embedding `model.Model` exposes only
+`GenerateContent` and `Info`. Forward capabilities deliberately:
+
+| Capability not forwarded | Observable effect |
+| --- | --- |
+| `ProviderDataProjector` | An `AfterModel` edit to the native payload fails because its display fields cannot be rebuilt. Missing native function results after an interruption also lose their request-only placeholders. |
+| `ProviderDataRequestProjector` (basic projector still present) | Ordinary function calls can still be projected. The Responses adapter needs the original request's tool bindings to project namespaced calls. |
+| `ProviderHistoryConsumer` | Completed native history must match the current protocol **and** producer model name; same-protocol history from a different model no longer suffices. |
+| `ProviderActionCompleter` | A model response requesting client tool search ends the invocation with an error; ordinary responses do not require this capability. |
+
+A router should advertise only history protocols every candidate supports.
+Do not send a client search to an arbitrary candidate: its handler, tool
+bindings and the wrapper's authorization must agree with the route that
+produced the action. If a wrapper implements `model.IterModel`, the flow
+prefers `GenerateContentIter`; apply the wrapper's policy there too, or leave
+that optional method out.
 
 ## Testing
 
