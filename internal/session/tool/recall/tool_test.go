@@ -12,8 +12,10 @@ package recall
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1498,4 +1500,419 @@ func TestSearchTool_ParallelToolResultsExpanded(t *testing.T) {
 	assert.Equal(t, "tool_a: alpha metric value", hit.Context[0].Content)
 	assert.Equal(t, "call-b", hit.Context[1].ToolCallID)
 	assert.Equal(t, "tool_b: beta secret token", hit.Context[1].Content)
+}
+
+func TestSearchTool_ContextCapsToolResultPreviewBudget(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 10, 30, 0, 0, time.UTC)
+	shortBody := strings.Repeat("s", 30)
+	largeBody := strings.Repeat("L", 1024*1024)
+
+	runSearchWithChoices := func(
+		t *testing.T,
+		choices []model.Choice,
+	) *SearchSessionResponse {
+		t.Helper()
+		evt := event.Event{
+			ID:        "evt-parallel",
+			Timestamp: createdAt,
+			Response: &model.Response{
+				Done:    true,
+				Choices: choices,
+			},
+		}
+		sess := session.NewSession("app", "user", "sess")
+		sess.Events = []event.Event{evt}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			searchResults: []session.EventSearchResult{{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				EventCreatedAt: createdAt,
+				Event:          evt,
+				Role:           model.RoleTool,
+				Score:          0.95,
+			}},
+			window: &session.EventWindow{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				AnchorEventID: "evt-parallel",
+				Entries: []session.EventWindowEntry{{
+					Event:     evt,
+					CreatedAt: createdAt,
+				}},
+			},
+		}
+		inv := &agent.Invocation{
+			Session:        sess,
+			SessionService: svc,
+		}
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+		args, err := json.Marshal(&SearchSessionRequest{
+			Query: "parallel result",
+			Scope: ScopeCurrentSession,
+		})
+		require.NoError(t, err)
+		result, err := NewSearchTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp, ok := result.(*SearchSessionResponse)
+		require.True(t, ok)
+		return resp
+	}
+
+	t.Run("short then 1 MiB stays within 4 KiB budget", func(t *testing.T) {
+		resp := runSearchWithChoices(t, []model.Choice{
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-short",
+					ToolName: "tool_short",
+					Content:  shortBody,
+				},
+			},
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-large",
+					ToolName: "tool_large",
+					Content:  largeBody,
+				},
+			},
+		})
+		require.Len(t, resp.Results, 1)
+		hit := resp.Results[0]
+		require.Len(t, hit.Context, 2)
+
+		assert.Equal(t, "call-short", hit.Context[0].ToolCallID)
+		assert.Equal(t, "tool_short: "+shortBody, hit.Context[0].Content)
+		assert.Equal(t, len(shortBody), hit.Context[0].ContentBytes)
+		assert.Equal(t, len(shortBody), hit.Context[0].ReturnedBytes)
+		assert.False(t, hit.Context[0].ContentTruncated)
+
+		wantLargeReturned := searchContextToolBudget - len(shortBody)
+		assert.Equal(t, "call-large", hit.Context[1].ToolCallID)
+		assert.Equal(t, "tool_large", hit.Context[1].ToolName)
+		assert.Equal(t, len(largeBody), hit.Context[1].ContentBytes)
+		assert.Equal(t, wantLargeReturned, hit.Context[1].ReturnedBytes)
+		assert.Equal(t, largeBody[:wantLargeReturned], hit.Context[1].Content)
+		assert.True(t, hit.Context[1].ContentTruncated)
+		assert.LessOrEqual(
+			t,
+			hit.Context[0].ReturnedBytes+hit.Context[1].ReturnedBytes,
+			searchContextToolBudget,
+		)
+	})
+
+	t.Run("1 MiB then short preserves short fairly and keeps order", func(t *testing.T) {
+		resp := runSearchWithChoices(t, []model.Choice{
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-large",
+					ToolName: "tool_large",
+					Content:  largeBody,
+				},
+			},
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-short",
+					ToolName: "tool_short",
+					Content:  shortBody,
+				},
+			},
+		})
+		require.Len(t, resp.Results, 1)
+		hit := resp.Results[0]
+		require.Len(t, hit.Context, 2)
+
+		wantLargeReturned := searchContextToolBudget - len(shortBody)
+		assert.Equal(t, "call-large", hit.Context[0].ToolCallID)
+		assert.Equal(t, len(largeBody), hit.Context[0].ContentBytes)
+		assert.Equal(t, wantLargeReturned, hit.Context[0].ReturnedBytes)
+		assert.True(t, hit.Context[0].ContentTruncated)
+
+		assert.Equal(t, "call-short", hit.Context[1].ToolCallID)
+		assert.Equal(t, "tool_short: "+shortBody, hit.Context[1].Content)
+		assert.Equal(t, len(shortBody), hit.Context[1].ContentBytes)
+		assert.Equal(t, len(shortBody), hit.Context[1].ReturnedBytes)
+		assert.False(t, hit.Context[1].ContentTruncated)
+	})
+
+	t.Run("anchor and neighbor tool results share 4 KiB budget without capping assistant", func(t *testing.T) {
+		bigTool := strings.Repeat("T", 10*1024)
+		bigAssistant := strings.Repeat("A", 5*1024)
+		window := &session.EventWindow{
+			AnchorEventID: "evt-anchor",
+			Entries: []session.EventWindowEntry{
+				{
+					Event: event.Event{
+						ID: "evt-before",
+						Response: &model.Response{
+							Choices: []model.Choice{{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-before",
+									ToolName: "prev_tool",
+									Content:  bigTool,
+								},
+							}},
+						},
+					},
+					CreatedAt: createdAt.Add(-time.Minute),
+				},
+				{
+					Event: event.Event{
+						ID: "evt-anchor",
+						Response: &model.Response{
+							Choices: []model.Choice{
+								{
+									Message: model.Message{
+										Role:     model.RoleTool,
+										ToolID:   "call-a",
+										ToolName: "tool_a",
+										Content:  bigTool,
+									},
+								},
+								{
+									Message: model.Message{
+										Role:     model.RoleTool,
+										ToolID:   "call-b",
+										ToolName: "tool_b",
+										Content:  bigTool,
+									},
+								},
+							},
+						},
+					},
+					CreatedAt: createdAt,
+				},
+				{
+					Event: event.Event{
+						ID: "evt-after",
+						Response: &model.Response{
+							Choices: []model.Choice{{
+								Message: model.Message{
+									Role:    model.RoleAssistant,
+									Content: bigAssistant,
+								},
+							}},
+						},
+					},
+					CreatedAt: createdAt.Add(time.Minute),
+				},
+			},
+		}
+
+		msgs := searchResultContext(window)
+		require.Len(t, msgs, 4)
+
+		totalToolBytes := 0
+		for _, idx := range []int{0, 1, 2} {
+			assert.Equal(t, model.RoleTool, msgs[idx].Role)
+			assert.NotEmpty(t, msgs[idx].ToolCallID)
+			assert.Equal(t, len(bigTool), msgs[idx].ContentBytes)
+			assert.True(t, msgs[idx].ContentTruncated)
+			assert.Equal(t, len(msgs[idx].Content), msgs[idx].ReturnedBytes)
+			totalToolBytes += msgs[idx].ReturnedBytes
+		}
+		assert.Equal(t, "call-before", msgs[0].ToolCallID)
+		assert.Equal(t, "call-a", msgs[1].ToolCallID)
+		assert.Equal(t, "call-b", msgs[2].ToolCallID)
+		assert.LessOrEqual(t, totalToolBytes, searchContextToolBudget)
+		assert.Equal(t, model.RoleAssistant, msgs[3].Role)
+		assert.Equal(t, bigAssistant, msgs[3].Content)
+	})
+
+	t.Run("2-byte budget keeps ASCII short result and clamps leading CJK to empty", func(t *testing.T) {
+		window := &session.EventWindow{
+			AnchorEventID: "evt-utf8",
+			Entries: []session.EventWindowEntry{{
+				Event: event.Event{
+					ID: "evt-utf8",
+					Response: &model.Response{
+						Choices: []model.Choice{
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-zh",
+									ToolName: "tool_zh",
+									Content:  "中文正文",
+								},
+							},
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-ascii",
+									ToolName: "tool_ascii",
+									Content:  "a",
+								},
+							},
+						},
+					},
+				},
+				CreatedAt: createdAt,
+			}},
+		}
+
+		msgs := searchResultContextWithBudget(window, 2)
+		require.Len(t, msgs, 2)
+
+		assert.Equal(t, "call-zh", msgs[0].ToolCallID)
+		assert.Equal(t, "tool_zh", msgs[0].ToolName)
+		assert.Empty(t, msgs[0].Content)
+		assert.True(t, utf8.ValidString(msgs[0].Content))
+		assert.Equal(t, len("中文正文"), msgs[0].ContentBytes)
+		assert.Equal(t, 0, msgs[0].ReturnedBytes)
+		assert.True(t, msgs[0].ContentTruncated)
+
+		assert.Equal(t, "call-ascii", msgs[1].ToolCallID)
+		assert.Equal(t, "tool_ascii: a", msgs[1].Content)
+		assert.Equal(t, 1, msgs[1].ContentBytes)
+		assert.Equal(t, 1, msgs[1].ReturnedBytes)
+		assert.False(t, msgs[1].ContentTruncated)
+		assert.LessOrEqual(t, msgs[0].ReturnedBytes+msgs[1].ReturnedBytes, 2)
+	})
+
+	t.Run("zero budget and tool_name prefix exclusion", func(t *testing.T) {
+		window := &session.EventWindow{
+			AnchorEventID: "evt-prefix",
+			Entries: []session.EventWindowEntry{{
+				Event: event.Event{
+					ID: "evt-prefix",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:     model.RoleTool,
+								ToolID:   "call-prefix",
+								ToolName: "very_long_tool_name_prefix",
+								Content:  "0123456789",
+							},
+						}},
+					},
+				},
+				CreatedAt: createdAt,
+			}},
+		}
+
+		exact := searchResultContextWithBudget(window, 10)
+		require.Len(t, exact, 1)
+		assert.Equal(t, "very_long_tool_name_prefix: 0123456789", exact[0].Content)
+		assert.Equal(t, 10, exact[0].ContentBytes)
+		assert.Equal(t, 10, exact[0].ReturnedBytes)
+		assert.False(t, exact[0].ContentTruncated)
+
+		zero := searchResultContextWithBudget(window, 0)
+		require.Len(t, zero, 1)
+		assert.Equal(t, "call-prefix", zero[0].ToolCallID)
+		assert.Equal(t, "very_long_tool_name_prefix", zero[0].ToolName)
+		assert.Empty(t, zero[0].Content)
+		assert.Equal(t, 10, zero[0].ContentBytes)
+		assert.Equal(t, 0, zero[0].ReturnedBytes)
+		assert.True(t, zero[0].ContentTruncated)
+	})
+}
+
+func TestLoadAndSearchTool_MultiCandidateAssistantKeepsFirstChoice(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+	assistantEvent := event.Event{
+		ID:        "evt-assist",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "primary candidate answer",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "secondary draft reply",
+					},
+				},
+			},
+		},
+	}
+
+	storedSession := session.NewSession("app", "user", "sess")
+	storedSession.Events = []event.Event{assistantEvent}
+	svc := &mockSessionService{
+		Service: sessioninmemory.NewSessionService(),
+		searchFunc: func(
+			req session.EventSearchRequest,
+		) ([]session.EventSearchResult, error) {
+			return nil, nil
+		},
+		getSessionFunc: func(
+			key session.Key,
+			_ ...session.Option,
+		) (*session.Session, error) {
+			return storedSession, nil
+		},
+		window: &session.EventWindow{
+			SessionKey: session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "sess",
+			},
+			AnchorEventID: "evt-assist",
+			Entries: []session.EventWindowEntry{{
+				Event:     assistantEvent,
+				CreatedAt: createdAt,
+			}},
+		},
+	}
+	inv := &agent.Invocation{
+		Session:        storedSession,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	loadArgs, err := json.Marshal(&LoadSessionRequest{
+		EventID: "evt-assist",
+		Before:  0,
+		After:   1,
+	})
+	require.NoError(t, err)
+	loadResult, err := NewLoadTool().Call(ctx, loadArgs)
+	require.NoError(t, err)
+	loadResp, ok := loadResult.(*LoadSessionResponse)
+	require.True(t, ok)
+	assert.Equal(t, 1, loadResp.Count)
+	require.Len(t, loadResp.Messages, 1)
+	assert.Equal(t, "primary candidate answer", loadResp.Messages[0].Content)
+
+	searchArgs, err := json.Marshal(&SearchSessionRequest{
+		Query: "primary candidate answer",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+	searchResult, err := NewSearchTool().Call(ctx, searchArgs)
+	require.NoError(t, err)
+	searchResp, ok := searchResult.(*SearchSessionResponse)
+	require.True(t, ok)
+	require.Len(t, searchResp.Results, 1)
+	assert.Contains(t, searchResp.Results[0].Snippet, "primary candidate answer")
+	assert.NotContains(t, searchResp.Results[0].Snippet, "secondary draft reply")
+	require.Len(t, searchResp.Results[0].Context, 1)
+	assert.Equal(t, "primary candidate answer", searchResp.Results[0].Context[0].Content)
+
+	altArgs, err := json.Marshal(&SearchSessionRequest{
+		Query: "secondary draft reply",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+	altResult, err := NewSearchTool().Call(ctx, altArgs)
+	require.NoError(t, err)
+	altResp, ok := altResult.(*SearchSessionResponse)
+	require.True(t, ok)
+	assert.Empty(t, altResp.Results)
 }

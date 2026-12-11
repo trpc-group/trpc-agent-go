@@ -122,6 +122,19 @@ func EventAllowed(
 	return ok
 }
 
+func isToolResultMessage(msg model.Message) bool {
+	return msg.ToolID != "" || msg.Role == model.RoleTool
+}
+
+func hasToolResultChoice(choices []model.Choice) bool {
+	for _, choice := range choices {
+		if isToolResultMessage(choice.Message) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractEventText returns meaningful message text and the effective role used
 // by search and exact window loading.
 func ExtractEventText(
@@ -131,12 +144,18 @@ func ExtractEventText(
 		len(evt.Response.Choices) == 0 {
 		return "", "", false
 	}
+	if !hasToolResultChoice(evt.Response.Choices) {
+		return extractMessageText(evt.Response.Choices[0].Message)
+	}
 
 	var (
 		firstRole model.Role
 		parts     []string
 	)
 	for _, choice := range evt.Response.Choices {
+		if !isToolResultMessage(choice.Message) {
+			continue
+		}
 		text, role, ok := extractMessageText(choice.Message)
 		if !ok {
 			continue

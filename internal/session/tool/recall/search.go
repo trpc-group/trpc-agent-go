@@ -474,7 +474,63 @@ func compactSnippetTextWithTruncation(
 func searchResultContext(
 	window *session.EventWindow,
 ) []LoadedSessionMessage {
-	return loadedMessagesFromWindow(window, loadContentWindow{})
+	return searchResultContextWithBudget(window, searchContextToolBudget)
+}
+
+func searchResultContextWithBudget(
+	window *session.EventWindow,
+	toolByteBudget int,
+) []LoadedSessionMessage {
+	if window == nil || len(window.Entries) == 0 {
+		return nil
+	}
+
+	entries := make([]loadedSessionEntry, 0, len(window.Entries))
+	toolIndices := make([]int, 0)
+	for _, entry := range window.Entries {
+		loaded := loadedEntriesFromEvent(entry.Event, entry.CreatedAt, loadContentWindow{})
+		for _, item := range loaded {
+			if item.message.Role == model.RoleTool {
+				toolIndices = append(toolIndices, len(entries))
+			}
+			entries = append(entries, item)
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	if len(toolIndices) > 0 {
+		sort.SliceStable(toolIndices, func(i, j int) bool {
+			return len(entries[toolIndices[i]].rawText) <
+				len(entries[toolIndices[j]].rawText)
+		})
+		if toolByteBudget < 0 {
+			toolByteBudget = 0
+		}
+		remaining := toolByteBudget
+		for pos, idx := range toolIndices {
+			remainingCount := len(toolIndices) - pos
+			share := remaining / remainingCount
+			rawText := entries[idx].rawText
+			sliced, returned, truncated := truncatePreviewByBytes(rawText, share)
+			remaining -= returned
+			applyToolContentSlice(
+				&entries[idx].message,
+				rawText,
+				sliced,
+				0,
+				returned,
+				truncated,
+			)
+		}
+	}
+
+	messages := make([]LoadedSessionMessage, len(entries))
+	for i := range entries {
+		messages[i] = entries[i].message
+	}
+	return messages
 }
 
 func searchWithFallback(
