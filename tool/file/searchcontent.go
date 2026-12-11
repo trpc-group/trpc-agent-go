@@ -11,6 +11,7 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -154,12 +155,7 @@ func (f *fileToolSet) searchContentByFilePatternRef(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true, nil
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		path,
-	)
-	return []*fileMatch{match}, true, nil
+	return []*fileMatch{f.boundedFileMatch(match)}, true, nil
 }
 
 func (f *fileToolSet) searchContentByPath(
@@ -196,6 +192,9 @@ func (f *fileToolSet) searchContentLocal(
 	req *searchContentRequest,
 	re *regexp.Regexp,
 ) ([]*fileMatch, error) {
+	if f != nil && f.engineV2 {
+		return f.searchContentLocalV2(ctx, reqPath, req, re)
+	}
 	// When path is a file (or a cached workspace output file), search directly
 	// within that single file. Models commonly pass a file path in "path"
 	// together with a glob file_pattern like "*", which would otherwise be
@@ -258,16 +257,10 @@ func (f *fileToolSet) searchContentLocal(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			match, err := searchFileContent(fullPath, re)
+			match, err := f.searchFileContentBounded(fullPath, relPath, re)
 			if err != nil || len(match.Matches) == 0 {
 				return
 			}
-			match.FilePath = relPath
-			match.Message = fmt.Sprintf(
-				"Found %d matches in file '%s'",
-				len(match.Matches),
-				relPath,
-			)
 			mu.Lock()
 			fileMatches = append(fileMatches, match)
 			mu.Unlock()
@@ -297,12 +290,7 @@ func (f *fileToolSet) searchSinglePath(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		path,
-	)
-	return []*fileMatch{match}, true
+	return []*fileMatch{f.boundedFileMatch(match)}, true
 }
 
 func (f *fileToolSet) searchSingleLocalFile(
@@ -320,19 +308,13 @@ func (f *fileToolSet) searchSingleLocalFile(
 	if st.Size() > f.maxFileSize {
 		return []*fileMatch{}, true
 	}
-	match, err := searchFileContent(fullPath, re)
+	match, err := f.searchFileContentBounded(fullPath, reqPath, re)
 	if err != nil || len(match.Matches) == 0 {
 		if err == nil {
 			return []*fileMatch{}, true
 		}
 		return nil, false
 	}
-	match.FilePath = reqPath
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		reqPath,
-	)
 	return []*fileMatch{match}, true
 }
 
@@ -384,12 +366,7 @@ func (f *fileToolSet) searchSkillCache(
 	if len(match.Matches) == 0 {
 		return []*fileMatch{}, true
 	}
-	match.Message = fmt.Sprintf(
-		"Found %d matches in file '%s'",
-		len(match.Matches),
-		candidate,
-	)
-	return []*fileMatch{match}, true
+	return []*fileMatch{f.boundedFileMatch(match)}, true
 }
 
 func (f *fileToolSet) searchWorkspaceContent(
@@ -438,12 +415,7 @@ func (f *fileToolSet) searchWorkspaceContent(
 		if len(match.Matches) == 0 {
 			continue
 		}
-		match.Message = fmt.Sprintf(
-			"Found %d matches in file '%s'",
-			len(match.Matches),
-			path,
-		)
-		out = append(out, match)
+		out = append(out, f.boundedFileMatch(match))
 	}
 	slices.SortFunc(out, func(a, b *fileMatch) int {
 		return strings.Compare(a.FilePath, b.FilePath)
@@ -460,11 +432,14 @@ func searchTextContent(
 	content string,
 	re *regexp.Regexp,
 ) *fileMatch {
-	lines := strings.Split(content, "\n")
 	matches := &fileMatch{
 		FilePath: path,
 		Matches:  []*lineMatch{},
 	}
+	if strings.IndexByte(content, 0) >= 0 {
+		return matches
+	}
+	lines := strings.Split(content, "\n")
 	for lineNum, line := range lines {
 		if re.MatchString(line) {
 			matches.Matches = append(matches.Matches, &lineMatch{
@@ -474,6 +449,37 @@ func searchTextContent(
 		}
 	}
 	return matches
+}
+
+// boundedFileMatch applies the set's per-file match cap to a match produced by
+// any content source (disk, artifact, workspace, skill cache) and renders the
+// same message shape as the disk path, so every source honors
+// WithMaxMatchesPerFile. A non-positive cap leaves the result unbounded.
+func (f *fileToolSet) boundedFileMatch(match *fileMatch) *fileMatch {
+	if match == nil {
+		return match
+	}
+	maxMatches := 0
+	if f != nil {
+		maxMatches = f.maxMatchesPerFile
+	}
+	total := len(match.Matches)
+	if maxMatches > 0 && total > maxMatches {
+		match.Matches = match.Matches[:maxMatches]
+		match.Message = fmt.Sprintf(
+			"Found %d matches in file '%s' (showing first %d; refine content_pattern for more specific matches)",
+			total,
+			match.FilePath,
+			maxMatches,
+		)
+		return match
+	}
+	match.Message = fmt.Sprintf(
+		"Found %d matches in file '%s'",
+		total,
+		match.FilePath,
+	)
+	return match
 }
 
 // searchContentTool returns a callable tool for searching content.
@@ -529,6 +535,10 @@ func searchFileContent(
 	if err != nil {
 		return nil, err
 	}
+	// Skip binary files containing NUL bytes anywhere in the file.
+	if bytes.IndexByte(content, 0) >= 0 {
+		return &fileMatch{Matches: []*lineMatch{}}, nil
+	}
 	lines := strings.Split(string(content), "\n")
 	fileMatches := &fileMatch{Matches: []*lineMatch{}}
 	// Search each line for matches.
@@ -541,4 +551,17 @@ func searchFileContent(
 		}
 	}
 	return fileMatches, nil
+}
+
+func (f *fileToolSet) searchFileContentBounded(
+	fullPath string,
+	relPath string,
+	re *regexp.Regexp,
+) (*fileMatch, error) {
+	match, err := searchFileContent(fullPath, re)
+	if err != nil {
+		return nil, err
+	}
+	match.FilePath = relPath
+	return f.boundedFileMatch(match), nil
 }
