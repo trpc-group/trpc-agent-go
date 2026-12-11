@@ -11,8 +11,10 @@ package responses
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/openai/openai-go/v3/option"
@@ -121,11 +123,83 @@ func TestStreamNonEmptyCompletionRemainsAuthoritative(t *testing.T) {
 	require.NotNil(t, final.Choices[0].Message.ProviderData)
 }
 
+func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
+	call := func(id, args string) string {
+		return fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"f","arguments":%q}`, id, args)
+	}
+	a, b, c := call("a", `{"n":1}`), call("b", `{"n":2}`), call("c", `{"n":3}`)
+	changed, bad := call("b", `{"n":99}`), call("b", "{")
+	const msg = `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"retained"}]}`
+	const reason = `{"type":"reasoning","id":"r","summary":[]}`
+	const unresolved = `{"type":"function_call","call_id":"a","namespace":"not_in_request","name":"f","arguments":"{}"}`
+	const malformed = `{"type":"function_call","name":"f","arguments":"{}"}`
+	for _, tt := range []struct {
+		name   string
+		done   []string
+		output []string
+		want   []string // nil means the terminal itself is invalid.
+	}{
+		{"preserve unknown terminal text and reasoning instead of inventing slots", []string{a, b, c}, []string{msg, changed, reason}, []string{msg, changed, reason}},
+		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, []string{msg, a, b}},
+		{"full membership uses done arguments", []string{a, b}, []string{a, changed}, []string{a, b}},
+		{"crossed gaps use only done calls", []string{a, b}, []string{changed, c}, []string{a, b}},
+		{"reordered calls use done order", []string{a, b, c}, []string{c, a}, []string{a, b, c}},
+		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, []string{a, msg, b}},
+		{"ambiguous chronology retains terminal-only text", []string{a, b}, []string{changed, msg, c}, []string{changed, msg, c}},
+		{"terminal only", nil, []string{b, c}, []string{b, c}},
+		{"duplicate done IDs cannot add a call", []string{a, a, b}, []string{b}, []string{b}},
+		{"invalid done does not poison terminal", []string{a, malformed, c}, []string{c}, []string{c}},
+		{"unresolved namespace does not poison terminal", []string{unresolved, b}, []string{changed, c}, []string{changed, c}},
+		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, []string{a, b}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			for _, item := range tt.done {
+				events = append(events, `{"type":"response.output_item.done","item":`+item+`}`)
+			}
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + strings.Join(tt.output, ",") + `]}}`
+			got := collectStream(t, append(events, terminal)...)
+			if tt.want == nil {
+				requireTerminalError(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.JSONEq(t, "["+strings.Join(tt.want, ",")+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+		})
+	}
+}
+
+func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
+	const a = `{"type":"function_call","call_id":"a","name":"f","arguments":"{}"}`
+	const b = `{"type":"function_call","call_id":"b","name":"f","arguments":"{}"}`
+	// A gap in indices and the unfinished third call are not executable items.
+	frames := []string{
+		`{"type":"response.output_item.done","output_index":7,"item":` + b + `}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"item_id":"unfinished","delta":"{"}`,
+		`{"type":"response.output_item.done","output_index":2,"item":` + a + `}`,
+	}
+	for _, extra := range []string{"", `,"status":"completed"`, `,"status":"failed"`, `,"error":{"message":"failed"}`, `,"incomplete_details":{"reason":"max_output_tokens"}`} {
+		t.Run(extra, func(t *testing.T) {
+			terminal := `{"type":"response.completed","response":{"id":"r","output":[` + b + `]` + extra + `}}`
+			got := collectStream(t, append(frames, terminal)...)
+			if extra != "" && extra != `,"status":"completed"` {
+				requireTerminalError(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.JSONEq(t, "["+a+","+b+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+		})
+	}
+}
+
 func TestStreamEmptyCompletionWithoutOutputStaysValid(t *testing.T) {
 	got := collectStream(t,
 		`{"type":"response.created","response":{"id":"resp_empty","status":"in_progress","created_at":1700000000,"output":[]}}`,
 		`{"type":"response.in_progress","response":{"id":"resp_empty","status":"in_progress","output":[]}}`,
 		`{"type":"keepalive"}`,
+		`{"type":"response.output_item.done","item":{}}`,
 		`{"type":"response.output_item.added","output_index":0,"item":{}}`,
 		`{"type":"response.output_text.delta","delta":""}`,
 		`{"type":"response.refusal.delta","delta":""}`,
@@ -147,17 +221,85 @@ func TestStreamEmptyCompletionWithoutOutputStaysValid(t *testing.T) {
 	require.Equal(t, "stop", *final.Choices[0].FinishReason)
 }
 
-func TestStreamDoneItemCountStillRejectsEmptyCompletion(t *testing.T) {
-	item := `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello"}]}`
-	got := collectStream(t,
-		`{"type":"response.output_text.delta","delta":"hello"}`,
-		`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
-		emptyCompletedEvent,
-	)
-	require.Equal(t, "hello", got[0].Choices[0].Delta.Content)
-	respErr := requireTerminalError(t, got)
-	require.Contains(t, respErr.Message, "output_item.done covered 1")
-	require.Empty(t, got[len(got)-1].Choices)
+// The completed event is the commit boundary. A done item is the smallest
+// complete unit that may be used when that event omits its output snapshot.
+func TestStreamDoneItemsWithoutRepeatedOutput(t *testing.T) {
+	const message = `{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello"}]}`
+	const call = `{"type":"function_call","id":"fc","call_id":"call_1","name":"calculator","arguments":"{}"}`
+	const indexedMessage = `{"type":"response.output_item.done","output_index":0,"item":` + message + `}`
+	const unindexedCall = `{"type":"response.output_item.done","item":` + call + `}`
+	const minimalTerminal = `{"type":"response.completed","response":{"id":"r"}}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{"indexed, done out of order", []string{
+			`{"type":"response.output_item.done","output_index":1,"item":` + call + `}`,
+			`{"type":"response.output_text.delta","output_index":0,"delta":"earlier"}`,
+			`{"type":"response.vendor.trace","output_index":9,"item_id":"unknown"}`,
+			indexedMessage, emptyCompletedEvent,
+		}},
+		{"unindexed done events, terminal only carries ID", []string{
+			`{"type":"response.output_item.done","item":` + message + `}`,
+			unindexedCall, minimalTerminal,
+		}},
+		{"preview identified by item ID, independent of call ID", []string{
+			`{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"}`,
+			indexedMessage, `{"type":"response.output_item.done","output_index":1,"item":` + call + `}`, minimalTerminal,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectStream(t, tc.events...)
+			final := got[len(got)-1]
+			require.Nil(t, final.Error)
+			require.True(t, final.Done)
+			msg := final.Choices[0].Message
+			require.Equal(t, "hello", msg.Content)
+			require.Len(t, msg.ToolCalls, 1)
+			require.Equal(t, "call_1", msg.ToolCalls[0].ID)
+			require.JSONEq(t, "["+message+","+call+"]", string(msg.ProviderData.Payload))
+		})
+	}
+}
+
+func TestStreamDoneItemsMustCoverObservedOutput(t *testing.T) {
+	const call = `{"type":"function_call","id":"fc1","call_id":"one","name":"calculator","arguments":"{}"}`
+	const other = `{"type":"function_call","id":"fc2","call_id":"two","name":"calculator","arguments":"{}"}`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":` + call + `}`
+	for _, tc := range []struct {
+		name  string
+		event string
+	}{
+		{"added-only sibling", `{"type":"response.output_item.added","output_index":1,"item":` + other + `}`},
+		{"content-part-only sibling", `{"type":"response.content_part.added","output_index":1,"item_id":"fc2","part":{"type":"output_text","text":""}}`},
+		{"delta-only sibling", `{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}`},
+		{"unindexed unresolved sibling", `{"type":"response.function_call_arguments.delta","item_id":"fc2","delta":"{"}`},
+		{"unattributable preview", `{"type":"response.output_text.delta","delta":"partial"}`},
+		{"duplicate slot with conflicting call", `{"type":"response.output_item.done","output_index":0,"item":` + other + `}`},
+		{"mixed indexed and unindexed done", `{"type":"response.output_item.done","item":` + other + `}`},
+		{"sparse index", `{"type":"response.output_item.done","output_index":2147483647,"item":` + other + `}`},
+		{"negative index", `{"type":"response.output_item.done","output_index":-1,"item":` + other + `}`},
+		{"null is not an omitted index", `{"type":"response.output_item.done","output_index":null,"item":` + other + `}`},
+		{"message explicitly incomplete", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":"incomplete","content":[]}}`},
+		{"message status explicitly null", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":null,"content":[]}}`},
+		{"message text part has no text", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text"}]}}`},
+		{"message lacks content and status", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant"}}`},
+		{"call lacks required call ID", `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc2","name":"calculator","arguments":"{}"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireTerminalError(t, collectStream(t, done, tc.event, emptyCompletedEvent))
+		})
+	}
+	for _, response := range []string{
+		`{"id":"r","status":"failed"}`, `{"id":"r","status":"in_progress"}`, `{"id":"r","status":null}`, `{"id":"r","status":""}`,
+		`{"id":"r","error":{"message":"failed"}}`, `{"id":"r","error":"bad"}`, `{"id":"r","incomplete_details":{"reason":"max_output_tokens"}}`,
+		`{"id":"r","status":"completed","error":{"message":"failed"}}`, `{"id":"r","status":"completed","incomplete_details":{"reason":"max_output_tokens"}}`,
+		`{"id":"r","status":"completed","output":null}`, `{}`,
+	} {
+		t.Run(response, func(t *testing.T) {
+			requireTerminalError(t, collectStream(t, done, `{"type":"response.completed","response":`+response+`}`))
+		})
+	}
 }
 
 func TestStreamFailureAfterOutputStaysTerminal(t *testing.T) {

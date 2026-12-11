@@ -59,11 +59,27 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  completed response. A completed response whose output array is empty is
-  valid only when the stream has not already shown output. Non-empty text,
-  refusal, and reasoning deltas, and native or function-call output events,
-  make that empty completion an error. Earlier previews remain previews; they
-  are not rebuilt into the final message, native items, or tool calls.
+  response. After a successful terminal, prefer the independently verified,
+  ordered `response.output_item.done` calls. Each done item supplies its whole
+  arguments and tool identity. The terminal's calls are not unioned with the
+  done calls. If no trustworthy done batch can be projected (including an
+  unresolved tool namespace), use valid terminal output. For mixed text and
+  tool output, select the full staged sequence only when its non-call items
+  account for all terminal non-call items in order; otherwise keep the
+  terminal's chronology and metadata. Delta-only items never add calls.
+  If output is omitted or empty, the adapter can use complete
+  `response.output_item.done` items **after** successful completion. For this
+  empty-output fallback, indexed items must cover every observed slot
+  contiguously from zero, with no duplicate done slot. When all done items
+  omit their index, wire order is used. An unindexed preview must identify
+  its item; an unmatched preview, a missing done, or mixed indexed/unindexed
+  ordering prevents this fallback. Previews are never stitched into executable
+  calls or final text. An empty completion with no observed output remains valid.
+  A `response.completed` envelope with an ID may omit status when one or more
+  complete done items supply missing output. Explicit failure or incomplete
+  signals never authorize restoring missing output. For a complete streamed assistant message
+  that omits status, the two completion events supply its completed status for
+  native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
@@ -533,7 +549,7 @@ These three cases have different contracts:
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
   and cannot commit content, tool calls, or ProviderData. Only
-  a known `response.completed` event with a completed status and fully
+  a successful `response.completed` event with fully
   validated supported output commits a response. EOF after unknown events is an
   error.
 - An unknown output-item type or nested message content-part type is a schema
@@ -543,10 +559,15 @@ These three cases have different contracts:
 
 ## Native history and ownership
 
-Streaming reasoning replay uses the complete item from `response.output_item.done`.
-Its opaque `encrypted_content` can differ from the terminal response snapshot;
-all other item fields must agree. The adapter still waits for a valid
-`response.completed` before committing the response or executing tools.
+For streaming reasoning, a valid `response.output_item.done` item may contain
+the encrypted state needed for replay. When its ID identifies one encrypted
+done item and one completed reasoning item, the adapter uses the whole done
+item in that position for both the reasoning summary and native history.
+For repeated IDs, every encrypted done item must have a distinct, nonnegative
+output index, and those positions must exactly match the completed positions
+for that ID. If they do not, the adapter keeps all completed items for that ID.
+When the positions align, each done item is used only if its other fields match
+the completed item at that position, excluding `encrypted_content`.
 
 Each completed response stores its entire ordered output array, including
 opaque encrypted reasoning, annotations, item IDs, and message phase, in
