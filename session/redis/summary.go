@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
@@ -49,6 +50,11 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 	ctx, att := isummary.BeginAttempt(ctx, sess, filterKey)
 	defer att.Report()
 
+	prior, comparePrior := isummary.PreTailoringExpectedSummary(ctx)
+	if summaryview.IsPreTailoring(ctx) && !comparePrior {
+		att.Persisted(isummary.PersistStale)
+		return nil
+	}
 	updated, err := isummary.SummarizeSession(ctx, s.opts.summarizer, sess, filterKey, force)
 	att.Summarized(updated, err)
 	if err != nil || !updated {
@@ -69,32 +75,51 @@ func (s *Service) CreateSessionSummary(ctx context.Context, sess *session.Sessio
 	// storage routes deliberately skip a write whose stored summary is newer,
 	// so a nil error alone does not prove a durable write happened.
 	recordWrite := summaryWriteRecorder(att)
+	writeHash := func() (util.SummaryWriteResult, error) {
+		if comparePrior {
+			return s.hashidxClient.CreateSummaryIfPrior(ctx, key, filterKey, sum, s.opts.sessionTTL, sess.CreatedAt, prior)
+		}
+		return s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL)
+	}
+	writeZSet := func() (util.SummaryWriteResult, error) {
+		if comparePrior {
+			return s.zsetClient.CreateSummaryIfPrior(ctx, key, filterKey, sum, s.opts.sessionTTL, sess.CreatedAt, prior)
+		}
+		return s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL)
+	}
 
 	// Fast path: use version tag from session
 	switch ver := getSessionVersion(sess); ver {
 	case util.StorageTypeHashIdx:
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeHashIdx)
-		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(writeHash())
 	case util.StorageTypeZset:
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeZset)
-		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(writeZSet())
 	}
 
 	// Slow path: check which storage has the session
 	zsetExists, hashidxExists, err := s.checkSessionExists(ctx, key)
 	if err != nil {
+		if comparePrior {
+			return att.RecordWrite(err)
+		}
 		log.WarnfContext(ctx, "checkSessionExists failed: %v", err)
 	}
 
 	if s.compatEnabled() && zsetExists {
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeZset)
-		return recordWrite(s.zsetClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(writeZSet())
 	}
 	if hashidxExists {
 		s.recordStorageRoute(ctx, opCreateSessionSummary, util.StorageTypeHashIdx)
-		return recordWrite(s.hashidxClient.CreateSummary(ctx, key, filterKey, sum, s.opts.sessionTTL))
+		return recordWrite(writeHash())
 	}
 
+	if comparePrior {
+		att.Persisted(isummary.PersistStale)
+		return nil
+	}
 	log.WarnfContext(ctx, "session not found when creating summary: %s/%s/%s", key.AppName, key.UserID, key.SessionID)
 	return nil
 }
@@ -204,6 +229,7 @@ func (s *Service) getSummaryFromZSet(ctx context.Context, key session.Key, filte
 // EnqueueSummaryJob enqueues a summary job for asynchronous processing.
 func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, filterKey string, force bool) error {
 	if !isummary.HasSummarizer(s.opts.summarizer) {
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 
@@ -218,6 +244,11 @@ func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, 
 
 	if s.asyncWorker != nil {
 		return s.asyncWorker.EnqueueJob(ctx, sess, filterKey, force)
+	}
+	if summaryview.IsPreTailoring(ctx) {
+		// Recovery is async-only; do not enter the legacy synchronous fallback.
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
+		return nil
 	}
 
 	// Fallback to synchronous processing with the same detached context that

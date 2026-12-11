@@ -2838,6 +2838,12 @@ func (r *runner) handleEventPersistence(
 		return true
 	}
 
+	r.enqueueAsyncAfterAppend(ctx, invocation, persistSession, agentEvent)
+	// Full-session cascade and automatic memory extraction remain separate.
+	return true
+}
+
+func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {
 	// Use EnqueueSummaryJob for true asynchronous processing.
 	// Prefer filter-specific summarization to avoid scanning all filters.
 	summaryCtx, summarySpan, summaryStarted := startRunnerLatencySpan(
@@ -2852,8 +2858,13 @@ func (r *runner) handleEventPersistence(
 			parentRequest,
 		)
 	}
-	if view, ok := summaryview.Snapshot(invocation); ok {
+	if view, ok := summaryview.SnapshotForAsyncSummary(invocation); ok {
 		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
+	} else if summaryview.PreTailoringRejected(invocation) {
+		// No earlier verified candidate survives and the adapter already
+		// diagnosed this view; avoid reporting the same failure twice.
+		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
+		return
 	}
 	if err := r.sessionService.EnqueueSummaryJob(
 		summaryCtx, persistSession, agentEvent.FilterKey, false,
@@ -2863,12 +2874,6 @@ func (r *runner) handleEventPersistence(
 	} else {
 		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
 	}
-	// Do not enqueue full-session summary here. The worker will cascade
-	// a full-session summarization after a branch update when appropriate.
-
-	// Note: Auto memory extraction is triggered once at runner completion,
-	// not here, to avoid redundant extraction calls.
-	return true
 }
 
 func shouldAppendSummaryForkResponse(agentEvent *event.Event) bool {

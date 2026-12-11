@@ -9,7 +9,10 @@
 
 package hashidx
 
-import "github.com/redis/go-redis/v9"
+import (
+	"github.com/redis/go-redis/v9"
+	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/util"
+)
 
 // luaCreateSession atomically creates a session meta key (via SET NX) and registers
 // the session ID in the session index Hash.
@@ -309,11 +312,15 @@ return 1
 // ARGV[3] = TTL (seconds, 0 = no TTL)
 //
 // Returns 1 if updated, 0 if skipped (existing is newer).
-var luaSummarySetIfNewer = redis.NewScript(`
+var luaSummarySetIfNewer = redis.NewScript(util.SummaryCASLua + `
 local sumKey = KEYS[1]
 local fk = ARGV[1]
 local newSum = cjson.decode(ARGV[2])
 local ttl = tonumber(ARGV[3])
+if ARGV[4] then
+    local data = redis.call('GET', KEYS[2])
+    if not data or cjson.decode(data).createdAt ~= ARGV[4] then return 0 end
+end
 
 local function setPreserveTTL(key, value)
     local ttlMs = redis.call('PTTL', key)
@@ -325,6 +332,8 @@ end
 
 local cur = redis.call('GET', sumKey)
 if not cur or cur == '' then
+    if not summary_matches_prior(nil, ARGV[5]) then return 0 end
+    if ARGV[5] then newSum.pre_tailoring_protected = true end
     local m = {}
     m[fk] = newSum
     if ttl > 0 then
@@ -337,11 +346,9 @@ end
 
 local map = cjson.decode(cur)
 local old = map[fk]
+if not summary_matches_prior(old, ARGV[5]) then return 0 end
 
-local old_ts = old and old['updated_at'] or nil
-local new_ts = newSum and newSum['updated_at'] or nil
-
-if not old or (old_ts and new_ts and old_ts <= new_ts) then
+if summary_accept_write(old, newSum, ARGV[4], ARGV[5]) then
     map[fk] = newSum
     setPreserveTTL(sumKey, cjson.encode(map))
     return 1

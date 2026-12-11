@@ -1,0 +1,279 @@
+// Tencent is pleased to support the open source community by making
+// trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent. All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+
+package summary
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
+	isummaryscope "trpc.group/trpc-go/trpc-agent-go/session/internal/summaryscope"
+)
+
+func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session, context.Context) {
+	t.Helper()
+	now := time.Unix(900, 0)
+	events := []event.Event{
+		newSummaryPrefixEvent("begin", "response-user", "user", model.RoleUser, "OLD_QUESTION", now),
+		newSummaryPrefixEvent("call", "response-call", "root", model.RoleAssistant, "", now.Add(time.Second)),
+		newSummaryPrefixEvent("result", "response-tool", "root", model.RoleTool, content, now.Add(2*time.Second)),
+		newSummaryPrefixEvent("final", "response-final", "root", model.RoleAssistant, "FINAL_ANSWER", now.Add(3*time.Second)),
+		newSummaryPrefixEvent("new", "response-new", "user", model.RoleUser, "LATEST_STAYS_RAW", now.Add(4*time.Second)),
+	}
+	events[1].Response.Choices[0].Message.ToolCalls = []model.ToolCall{{
+		Type: "function", ID: "lookup-1", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{"q":"needle"}`)},
+	}}
+	events[2].Response.Choices[0].Message.ToolID = "lookup-1"
+	events[2].Response.Choices[0].Message.ToolName = "lookup"
+	sess := session.NewSession("app", "test", "projection")
+	items := make([]summaryview.Item, len(events))
+	messages := make([]model.Message, len(events))
+	for i := range events {
+		events[i].FilterKey, events[i].Branch = "app", "root"
+		messages[i] = events[i].Response.Choices[0].Message
+		items[i] = summaryview.Item{Message: messages[i], EffectiveEvent: events[i], Boundary: summaryview.Boundary{
+			EventID: events[i].ID, Timestamp: events[i].Timestamp,
+		}}
+	}
+	sess.Events = events
+	inv := agent.NewInvocation(agent.WithInvocationSession(sess), agent.WithInvocationBranch("root"))
+	inv.AgentName = "root"
+	summaryview.AttachProjection(inv, &summaryview.View{SessionID: sess.ID, FilterKey: "app", Items: items})
+	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8000)
+	require.True(t, summaryview.CanRetainPreTailoring(inv))
+	summaryview.InvalidateAfterTailoring(inv, true, 0)
+	v, ok := summaryview.SnapshotForAsyncSummary(inv)
+	require.True(t, ok)
+	ctx := summaryview.ContextWithView(context.Background(), v)
+	require.True(t, summaryview.IsPreTailoring(ctx))
+	isummaryscope.SetScopeFilterKey(sess, "app")
+	return sess, ctx
+}
+
+func TestPreTailoringToolProjectionInSummaryOnly(t *testing.T) {
+	content := "TOOL_HEAD " + strings.Repeat("猫🐈雨 ", 9000) + " TOOL_TAIL"
+	sess, ctx := scopedToolProjectionFixture(t, content)
+	capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+	s := NewSummarizer(capture, WithRequestInputTokenBudget(2000),
+		WithPrompt("Conversation:\n{conversation_text}\n\nSummary:")).(*sessionSummarizer)
+	raw, err := s.buildStandaloneSummaryRequest(summaryPromptInput{conversationText: s.extractConversationText(sess.Events[:4])})
+	require.NoError(t, err)
+	rawTokens, err := countSummaryRequestTokens(ctx, raw)
+	require.NoError(t, err)
+	require.Greater(t, rawTokens, 8000)
+	got, err := s.Summarize(ctx, sess)
+	require.NoError(t, err)
+	require.Equal(t, "compacted", got)
+	require.NotNil(t, capture.request)
+	prompt := capture.request.Messages[0].Content
+	require.Contains(t, prompt, "OLD_QUESTION")
+	require.Contains(t, prompt, "lookup with args")
+	require.Contains(t, prompt, "TOOL_HEAD")
+	require.Contains(t, prompt, "TOOL_TAIL")
+	require.Contains(t, prompt, summaryToolMiddleOmitted)
+	require.Contains(t, prompt, "FINAL_ANSWER")
+	require.NotContains(t, prompt, "LATEST_STAYS_RAW")
+	require.True(t, utf8.ValidString(prompt))
+	tokens, err := countSummaryRequestTokens(ctx, capture.request)
+	require.NoError(t, err)
+	require.LessOrEqual(t, tokens, 2000)
+	require.Equal(t, "final", string(sess.State[lastIncludedEventIDKey]))
+	require.Equal(t, content, sess.Events[2].Response.Choices[0].Message.Content)
+}
+
+func TestPreTailoringToolProjectionExactBudgetAndImpossible(t *testing.T) {
+	const markerBudgetHead = "word "
+	sess, ctx := scopedToolProjectionFixture(t, strings.Repeat(markerBudgetHead, 8000))
+	capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+	opts := []Option{WithPrompt("Conversation:\n{conversation_text}\n\nSummary:")}
+	s := NewSummarizer(capture, opts...).(*sessionSummarizer)
+	// Calculate the exact marked request budget, then ensure a +1 overflow
+	// consumes no marker-based progress when even the smallest pair can't fit.
+	marked := sess.Events[2].Clone()
+	marked.Response.Choices[0].Message.Content = summaryToolPayloadOmitted
+	projected := append([]event.Event(nil), sess.Events[:3]...)
+	projected[2] = *marked
+	budget := summaryPrefixRequestTokens(t, s, projected)
+	fixed, err := s.buildStandaloneSummaryRequest(summaryPromptInput{})
+	require.NoError(t, err)
+	fixedTokens, err := countSummaryRequestTokens(ctx, fixed)
+	require.NoError(t, err)
+	s = NewSummarizer(capture, append(opts, WithRequestInputTokenBudget(budget-1))...).(*sessionSummarizer)
+	_, err = s.Summarize(ctx, sess)
+	var input *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "minimum_projected_prefix_over_budget", input.Detail)
+	require.Equal(t, budget-1, input.InputBudget)
+	require.Equal(t, fixedTokens, input.FixedPromptTokens)
+	require.Equal(t, budget, input.ProjectedGroupPromptTokens)
+	require.Greater(t, input.MinGroupPromptTokens, budget)
+	require.Nil(t, capture.request)
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
+	s = NewSummarizer(capture, append(opts, WithRequestInputTokenBudget(budget))...).(*sessionSummarizer)
+	_, err = s.Summarize(ctx, sess)
+	require.NoError(t, err)
+	require.NotNil(t, capture.request)
+	tokens, err := countSummaryRequestTokens(ctx, capture.request)
+	require.NoError(t, err)
+	require.Equal(t, budget, tokens)
+	require.Equal(t, "result", string(sess.State[lastIncludedEventIDKey]))
+}
+
+func TestPreTailoringToolProjectionNeverChangesNormalOrCustom(t *testing.T) {
+	t.Run("plain input fits without edit", func(t *testing.T) {
+		sess, ctx := scopedToolProjectionFixture(t, "SMALL_TOOL_RESULT")
+		capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+		s := NewSummarizer(capture, WithRequestInputTokenBudget(2000))
+		_, err := s.Summarize(ctx, sess)
+		require.NoError(t, err)
+		prompt := capture.request.Messages[0].Content
+		require.Contains(t, prompt, "SMALL_TOOL_RESULT")
+		require.NotContains(t, prompt, summaryToolMiddleOmitted)
+	})
+	for _, tc := range []struct {
+		name         string
+		disableScope bool
+		option       Option
+	}{
+		{name: "unmarked", disableScope: true},
+		{name: "before model callback configured", option: WithModelCallbacks(&model.Callbacks{})},
+		{name: "custom tool formatter", option: WithToolResultFormatter(defaultToolResultFormatter)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 8000))
+			capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+			opts := []Option{WithRequestInputTokenBudget(2000)}
+			if tc.disableScope {
+				view, _ := summaryview.FromContext(ctx)
+				ctx = summaryview.ContextWithView(context.Background(), &summaryview.View{
+					SessionID: view.SessionID, FilterKey: view.FilterKey, Bound: true, Items: view.Items,
+				})
+			}
+			if tc.option != nil {
+				opts = append(opts, tc.option)
+			}
+			s := NewSummarizer(capture, opts...)
+			_, err := s.Summarize(ctx, sess)
+			require.Error(t, err)
+			require.Nil(t, capture.request)
+		})
+	}
+}
+
+func TestPreTailoringMultipleMatchedToolResults(t *testing.T) {
+	const huge = "head " // each physical payload has more than 2k estimated tokens
+	sess, ctx := scopedToolProjectionFixture(t, "FIRST_HEAD "+strings.Repeat(huge, 8000)+" FIRST_TAIL")
+	capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+	s := NewSummarizer(capture, WithPrompt("Conversation:\n{conversation_text}\n\nSummary:")).(*sessionSummarizer)
+	events := append([]event.Event(nil), sess.Events[:3]...)
+	call, result, final := sess.Events[1].Clone(), sess.Events[2].Clone(), sess.Events[3].Clone()
+	call.ID, result.ID, final.ID = "call-2", "result-2", "final-2"
+	call.Timestamp, result.Timestamp, final.Timestamp = time.Unix(903, 0), time.Unix(904, 0), time.Unix(905, 0)
+	call.Response.ID, result.Response.ID = "response-call-2", "response-tool-2"
+	call.Response.Choices[0].Message.ToolCalls = []model.ToolCall{{Type: "function", ID: "lookup-2",
+		Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{"q":"another"}`)}}}
+	result.Response.Choices[0].Message = model.NewToolMessage("lookup-2", "lookup",
+		"SECOND_HEAD "+strings.Repeat("tail ", 8000)+" SECOND_TAIL")
+	events = append(events, *call, *result, *final)
+	boundaries := make([]summaryview.Boundary, len(events))
+	for i, event := range events {
+		boundaries[i] = summaryview.Boundary{EventID: event.ID, Timestamp: event.Timestamp}
+	}
+	source := &summarySource{
+		hasBoundary: true, boundary: boundaries[len(boundaries)-1], allowToolProjection: true,
+		prefixEvents: events, prefixTexts: s.extractConversationEventTexts(events), prefixBoundaries: boundaries,
+		input: summaryPromptInput{conversationText: s.extractConversationText(events)},
+	}
+	request, err := s.projectToolResults(ctx, source, 2000)
+	require.NoError(t, err)
+	require.NotNil(t, request)
+	prompt := request.Messages[0].Content
+	require.Equal(t, 2, strings.Count(prompt, summaryToolMiddleOmitted)+strings.Count(prompt, summaryToolPayloadOmitted))
+	require.Contains(t, prompt, "needle")
+	require.Contains(t, prompt, "another")
+	require.True(t,
+		(strings.Contains(prompt, "FIRST_HEAD") && strings.Contains(prompt, "FIRST_TAIL")) ||
+			(strings.Contains(prompt, "SECOND_HEAD") && strings.Contains(prompt, "SECOND_TAIL")),
+		"at least the last shortened payload should keep its useful head and tail")
+	tokens, err := countSummaryRequestTokens(ctx, request)
+	require.NoError(t, err)
+	require.LessOrEqual(t, tokens, 2000)
+	require.Contains(t, prompt, "FINAL_ANSWER")
+	require.Equal(t, final.ID, source.boundary.EventID)
+	require.NotContains(t, events[2].Response.Choices[0].Message.Content, summaryToolMiddleOmitted)
+	require.NotContains(t, events[4].Response.Choices[0].Message.Content, summaryToolMiddleOmitted)
+}
+
+func TestPreTailoringSummaryInputHooksCannotAdvanceCutoff(t *testing.T) {
+	for _, name := range []string{"pre-summary", "before-model"} {
+		t.Run(name, func(t *testing.T) {
+			sess, ctx := scopedToolProjectionFixture(t, "SMALL_MAPPED_INPUT")
+			capture := &cacheSafeCaptureModel{response: "summary", contextWindow: 100_000}
+			invoked := false
+			var option Option
+			switch name {
+			case "pre-summary":
+				option = WithPreSummaryHook(func(*PreSummaryHookContext) error {
+					invoked = true
+					return nil
+				})
+			case "before-model":
+				option = WithModelCallbacks(&model.Callbacks{BeforeModel: []model.BeforeModelCallbackStructured{
+					func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+						invoked = true
+						args.Request.Messages = []model.Message{model.NewUserMessage("REWRITTEN")}
+						return nil, nil
+					},
+				}})
+			}
+			s := NewSummarizer(capture, option)
+			_, err := s.Summarize(ctx, sess)
+			require.ErrorContains(t, err, "pre-tailoring summary input hooks are unsupported")
+			require.False(t, invoked)
+			require.Nil(t, capture.request)
+			require.Empty(t, sess.State[lastIncludedEventIDKey])
+
+			_, err = s.Summarize(context.Background(), sess)
+			require.NoError(t, err)
+			require.True(t, invoked)
+			require.NotNil(t, capture.request)
+		})
+	}
+}
+
+func TestPreTailoringInputDiagnosticsFixedBudgetAndHooks(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 8000))
+	m := &cacheSafeCaptureModel{response: "not used", contextWindow: 100_000}
+	s := NewSummarizer(m, WithRequestInputTokenBudget(1)).(*sessionSummarizer)
+	_, err := s.Summarize(ctx, sess)
+	var input *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "fixed_prompt_over_budget", input.Detail)
+	require.Greater(t, input.FixedPromptTokens, input.InputBudget)
+	require.Nil(t, m.request)
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
+
+	s = NewSummarizer(m, WithPreSummaryHook(func(*PreSummaryHookContext) error {
+		t.Fatal("recovery must not start using this hook")
+		return nil
+	})).(*sessionSummarizer)
+	_, err = s.Summarize(ctx, sess)
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "summary_input_hooks_unsupported", input.Detail)
+	require.Nil(t, m.request)
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
+}

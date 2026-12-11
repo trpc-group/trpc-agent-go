@@ -1515,6 +1515,71 @@ If your long sessions frequently contain large tool outputs such as search resul
 
 > **Tip**: If your agent uses tools like `web_fetch` that can return extremely large results in a single call, `ContextCompactionOversizedToolResultMaxTokens` is particularly valuable — it prevents a single tool result from consuming the entire context window, even when that result belongs to the current (protected) request. It is **disabled by default**; opt in by enabling `WithEnableContextCompaction(true)` and passing a positive threshold (recommended: `8192`).
 
+### Asynchronous summary after a budget crop
+
+For a root LLMAgent using OpenAI Chat Completions with the built-in MiddleOut
+strategy and asynchronous MySQL or Redis summaries, recovery runs automatically.
+No additional summary recovery option is required. `llmagent.WithAddSessionSummary(true)`
+still controls whether the saved summary is included in later model requests.
+
+The primary model still receives the budget-tailored request. After a known
+budget-only deletion, the background worker may summarize already authorized
+pre-crop history, without rereading raw storage. It leaves the newest user turn
+raw, never widens branch or child scope, and cannot use an unbound or rewritten
+projection. Oversized paired tool results may be shortened in the summary
+copy with an explicit omission marker based on the full rendered budget.
+The original event is not changed.
+
+The built-in MiddleOut message validator can insert an empty-content
+placeholder even when the request fits the budget. This does not invalidate
+the existing asynchronous summary view. If old rounds were cropped as well,
+the worker recovers from the same bound history. A later tool iteration does
+not erase an earlier verified candidate for the same invocation and session.
+An unpaired historical tool group or a mismatch in event ownership is not
+silently treated as valid recovery input.
+
+Use one segment when the whole authorized history fits as-is or with tool
+projection. Otherwise, advance only across a proven safe boundary with complete
+tool groups. Each write saves the summary and cutoff together. Continue only
+after confirmed storage of the expected checkpoint. A stale or ambiguous write,
+or a failed summary request, stops the job without discarding earlier commits.
+Multiple tool results in one invocation can present the same frozen range and
+starting checkpoint. Only after confirmed storage covers the whole target does the worker skip an
+identical job. A failure or a partial write does not suppress a later attempt.
+A different range or starting checkpoint still uses the normal write checks.
+Once recovery has committed a branch checkpoint, later same-cutoff writes
+(including ordinary summaries) keep the first stored text unchanged. A
+strictly later cutoff can still advance it and retains this protection.
+Existing summaries without a recovery commit keep their original behavior.
+The persisted format needs no database migration, but old writers do not honor
+the same-cutoff protection. When deploying or rolling back on a shared store,
+drain old workers before switching, and do not let old and new binaries write
+summaries for the same sessions concurrently.
+
+
+A job defaults to at most two framework summary model calls. Set one to four
+through `llmagent.WithPreTailoringSummaryMaxCalls(3)` (for example). This sets
+only that agent’s jobs; it does not enable recovery by itself. The framework’s overflow retry shares
+this allowance; transport SDK retries do not count. A subsequent user turn
+can read the latest persisted checkpoint without waiting for a running slice.
+Synchronous summarization is unchanged. Recovery skips a missing or full
+async queue and does not survive a process restart.
+This path does not apply to custom summary pre-hooks or changes that prevent
+binding the request to authorized history before tailoring. Existing SDK timeouts,
+logging middleware and HTTP clients work without migration, for example through
+`openai.WithOpenAIOptions`. Proof is collected at the built-in budget-cropping step,
+not by inspecting the HTTP body or later request callbacks. Recovery summarizes
+authorized history bound to persisted events. Transport or callback changes to a
+single outbound request are not reflected in that history; apply transformations
+that must also hold for summaries before binding the history. An explicit
+framework-level `messages` override is not eligible for recovery.
+
+The versioned `Session summary recovery result` record logs at most one
+abnormal outcome per recovery attempt, with the confirmed segments, remaining
+events and used model calls. It distinguishes proof and dispatch failures from
+a bounded backlog, a no-op or a failure after a partial commit. It does not
+log source text, identifiers or raw errors.
+
 ## Summary Format Customization
 
 By default, session summaries are formatted with context tags and a note about prioritizing current conversation information:

@@ -11,16 +11,51 @@ package modelrequest
 import (
 	"context"
 	"sync"
+
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 type tokenTailoringObserverKey struct{}
+type preTailoringSummaryKey struct{}
+
+// WithPreTailoringSummary carries an exact authorized-history check into the adapter.
+func WithPreTailoringSummary(ctx context.Context, approved func(*model.Request) bool) context.Context {
+	return context.WithValue(ctx, preTailoringSummaryKey{}, approved)
+}
+
+// HasPreTailoringSummary reports whether recovery was requested for this call.
+func HasPreTailoringSummary(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	approved, _ := ctx.Value(preTailoringSummaryKey{}).(func(*model.Request) bool)
+	return approved != nil
+}
+
+// Stable diagnostic values for declining an otherwise eligible recovery.
+const (
+	PreTailoringMessagesOverridden = "messages_overridden"
+	PreTailoringMessagesMismatch   = "messages_mismatch"
+)
+
+// MatchesPreTailoringSummary rejects adapter inputs modified by model wrappers.
+func MatchesPreTailoringSummary(ctx context.Context, req *model.Request) bool {
+	if ctx == nil {
+		return false
+	}
+	approved, _ := ctx.Value(preTailoringSummaryKey{}).(func(*model.Request) bool)
+	return approved != nil && approved(req)
+}
 
 // TokenTailoringRecord describes one provider-side request transformation.
 type TokenTailoringRecord struct {
-	Provider       string
-	MaxInputTokens int
-	BeforeMessages int
-	AfterMessages  int
+	Provider              string
+	MaxInputTokens        int
+	BeforeMessages        int
+	AfterMessages         int
+	PureBudgetCrop        bool
+	NormalizedOnly        bool
+	PreTailoringRejection string
 }
 
 // TokenTailoringObserver collects provider-side request transformations.

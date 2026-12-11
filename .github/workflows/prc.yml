@@ -152,10 +152,66 @@ jobs:
           name: coverage-responses-e2e
           path: coverage-responses-e2e.out
           if-no-files-found: error
+  summary-recovery-e2e:
+    name: summary recovery e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: summary-test-root
+          MYSQL_DATABASE: summary_test
+          MYSQL_USER: summary_test
+          MYSQL_PASSWORD: summary-test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.ROOT_GO_VERSION }}"
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            session/mysql/go.sum
+            session/redis/go.sum
+      - name: Exercise recovery through Runner and the two session stores
+        shell: bash
+        env:
+          TRPC_AGENT_GO_MYSQL_TEST_DSN: "summary_test:summary-test@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/summary_test?parseTime=true"
+          TRPC_AGENT_REAL_REDIS_RECOVERY_URL: "redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0"
+        run: |
+          set -euo pipefail
+          m=trpc.group/trpc-go/trpc-agent-go
+          common="$m/agent/llmagent,$m/internal/flow/llmflow,$m/internal/modelrequest,$m/internal/state/summaryview,$m/internal/summarydiag,$m/model,$m/model/internal/modeltailoring,$m/model/internal/tailoringproof,$m/model/openai,$m/runner,$m/session/internal/summary,$m/session/internal/summarycontext,$m/session/summary"
+          (cd session/mysql && go test -coverpkg="$common,$m/session/mysql" -coverprofile=coverage.out . \
+            -run 'TestMinimalAsyncSummary|TestBoundedAsyncSummary|TestPerAgentAsyncSummary|TestPreTailoringSingleInvocation')
+          (cd session/redis && go test -coverpkg="$common,$m/session/redis,$m/session/redis/internal/..." -coverprofile=coverage.out . \
+            -run 'TestMinimalAsyncSummary|TestPerAgentAsyncSummary|TestPreTailoringSingleInvocation')
+          for store in mysql redis; do
+            sed "s@^$m/@./@" "session/$store/coverage.out" > "coverage-summary-recovery-$store.out"
+          done
+      - name: Upload summary recovery integration coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary-recovery
+          path: coverage-summary-recovery-*.out
+          if-no-files-found: error
   coverage:
     name: coverage
     runs-on: ubuntu-latest
-    needs: [test-go-modules, e2e]
+    needs: [test-go-modules, e2e, summary-recovery-e2e]
     steps:
       - uses: actions/checkout@v3
       - name: Download coverage artifacts

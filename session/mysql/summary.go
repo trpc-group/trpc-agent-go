@@ -13,9 +13,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
 )
@@ -49,6 +51,18 @@ func (s *Service) CreateSessionSummary(
 	ctx, att := isummary.BeginAttempt(ctx, sess, filterKey)
 	defer att.Report()
 
+	var expectedGeneration []time.Time
+	var checkpoint *summaryCheckpointGuard
+	if summaryview.IsPreTailoring(ctx) {
+		expected, ok := isummary.PreTailoringExpectedSummary(ctx)
+		if !ok {
+			att.Persisted(isummary.PersistStale)
+			return nil
+		}
+		expectedGeneration = []time.Time{sess.CreatedAt}
+		checkpoint = &summaryCheckpointGuard{prior: expected}
+	}
+
 	updated, err := isummary.SummarizeSession(ctx, s.opts.summarizer, sess, filterKey, force)
 	att.Summarized(updated, err)
 	if err != nil || !updated {
@@ -67,12 +81,14 @@ func (s *Service) CreateSessionSummary(
 	if err != nil {
 		return att.RecordWrite(fmt.Errorf("marshal summary failed: %w", err))
 	}
-	result, err := s.upsertSessionSummary(
+	result, err := s.upsertSessionSummaryWithCheckpoint(
 		ctx,
 		key,
 		filterKey,
 		summaryBytes,
 		sum.UpdatedAt,
+		checkpoint,
+		expectedGeneration...,
 	)
 	if err != nil {
 		return att.RecordWrite(err)
@@ -92,29 +108,67 @@ func (s *Service) upsertSessionSummary(
 	filterKey string,
 	summaryBytes []byte,
 	updatedAt time.Time,
+	expectedGeneration ...time.Time,
+) (isummary.PersistResult, error) {
+	return s.upsertSessionSummaryWithCheckpoint(ctx, key, filterKey, summaryBytes, updatedAt, nil, expectedGeneration...)
+}
+
+// A non-nil guard whose prior is nil expects that no active summary exists.
+type summaryCheckpointGuard struct {
+	prior *session.Summary
+}
+
+func (s *Service) upsertSessionSummaryWithCheckpoint(
+	ctx context.Context,
+	key session.Key,
+	filterKey string,
+	summaryBytes []byte,
+	updatedAt time.Time,
+	checkpoint *summaryCheckpointGuard,
+	expectedGeneration ...time.Time,
 ) (isummary.PersistResult, error) {
 	result := isummary.PersistStored
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
-		if err := s.lockActiveSessionForSummary(ctx, tx, key); err != nil {
-			return err
-		}
-
-		persistedUpdatedAt, exists, err := s.latestActiveSummaryUpdatedAtForUpdate(
-			ctx, tx, key, filterKey,
-		)
-		if err != nil {
-			return err
-		}
-		if exists {
-			// A summary may be generated before waiting for this transaction's
-			// parent-session lock. Do not let an older cutoff overwrite a newer
-			// committed summary. Equal cutoffs remain last-write-wins so callers
-			// can force regeneration for the same summarized history.
-			if persistedUpdatedAt.After(updatedAt) {
+		if err := s.lockActiveSessionForSummary(ctx, tx, key, expectedGeneration...); err != nil {
+			if len(expectedGeneration) > 0 && errors.Is(err, errSessionNotFound) {
 				result = isummary.PersistStale
 				return nil
 			}
+			return err
+		}
 
+		var persistedUpdatedAt time.Time
+		var exists bool
+		protected := checkpoint != nil
+		var err error
+		if checkpoint != nil {
+			var matches bool
+			persistedUpdatedAt, exists, matches, err = s.checkSummaryCheckpointForUpdate(ctx, tx, key, filterKey, checkpoint.prior)
+			if err == nil && !matches {
+				result = isummary.PersistStale
+				return nil
+			}
+		} else {
+			persistedUpdatedAt, exists, protected, err = s.latestActiveSummaryUpdatedAtForUpdate(ctx, tx, key, filterKey)
+		}
+		if err != nil {
+			return err
+		}
+		// An ordinary branch that has never committed recovery still allows
+		// forced regeneration at the same cutoff. Once recovered, only a
+		// later cutoff may replace it, even on ordinary writes.
+		if exists && (persistedUpdatedAt.After(updatedAt) ||
+			((protected || len(expectedGeneration) > 0) && !updatedAt.After(persistedUpdatedAt))) {
+			result = isummary.PersistStale
+			return nil
+		}
+		if protected {
+			summaryBytes, err = markRecoveryProtected(summaryBytes)
+			if err != nil {
+				return err
+			}
+		}
+		if exists {
 			// Update every active copy so reads remain consistent while legacy
 			// duplicate rows are being cleaned up online.
 			_, err = tx.ExecContext(ctx,
@@ -160,12 +214,18 @@ func (s *Service) lockActiveSessionForSummary(
 	ctx context.Context,
 	tx *sql.Tx,
 	key session.Key,
+	expectedGeneration ...time.Time,
 ) error {
+	fields := "id"
+	guarded := len(expectedGeneration) > 0
+	if guarded {
+		fields += " , created_at"
+	}
 	rows, err := tx.QueryContext(ctx,
-		fmt.Sprintf(`SELECT id FROM %s
+		fmt.Sprintf(`SELECT %s FROM %s
 			WHERE app_name = ? AND user_id = ? AND session_id = ?
 			AND deleted_at IS NULL
-			FOR UPDATE`, s.tableSessionStates),
+			FOR UPDATE`, fields, s.tableSessionStates),
 		key.AppName, key.UserID, key.SessionID)
 	if err != nil {
 		return fmt.Errorf("lock session for summary failed: %w", err)
@@ -175,8 +235,16 @@ func (s *Service) lockActiveSessionForSummary(
 	found := false
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var createdAt time.Time
+		args := []any{&id}
+		if guarded {
+			args = append(args, &createdAt)
+		}
+		if err := rows.Scan(args...); err != nil {
 			return fmt.Errorf("scan session lock row failed: %w", err)
+		}
+		if guarded && (expectedGeneration[0].IsZero() || !createdAt.Equal(expectedGeneration[0])) {
+			continue
 		}
 		found = true
 	}
@@ -189,33 +257,107 @@ func (s *Service) lockActiveSessionForSummary(
 	return nil
 }
 
+// The marker belongs to the stored branch checkpoint, not to the public
+// summary payload. It survives later ordinary writes in the same session.
+func markRecoveryProtected(raw []byte) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("decode summary for recovery protection: %w", err)
+	}
+	if payload == nil {
+		return nil, errors.New("missing summary for recovery protection")
+	}
+	payload["pre_tailoring_protected"] = json.RawMessage("true")
+	return json.Marshal(payload)
+}
+
 func (s *Service) latestActiveSummaryUpdatedAtForUpdate(
 	ctx context.Context,
 	tx *sql.Tx,
 	key session.Key,
 	filterKey string,
-) (time.Time, bool, error) {
+) (time.Time, bool, bool, error) {
 	var updatedAt time.Time
+	var protectedCutoff sql.NullString
 	err := tx.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT updated_at FROM %s
+		fmt.Sprintf(`SELECT updated_at,
+			IF(JSON_VALID(summary), IF(JSON_UNQUOTE(JSON_EXTRACT(summary, '$.pre_tailoring_protected')) = 'true',
+				COALESCE(JSON_UNQUOTE(JSON_EXTRACT(summary, '$.updated_at')), ''), NULL), NULL)
+			FROM %s
 			WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ?
 			AND deleted_at IS NULL
 			ORDER BY updated_at DESC, id DESC
 			LIMIT 1
 			FOR UPDATE`, s.tableSessionSummaries),
-		key.AppName, key.UserID, key.SessionID, filterKey).Scan(&updatedAt)
-	if err == sql.ErrNoRows {
-		return time.Time{}, false, nil
+		key.AppName, key.UserID, key.SessionID, filterKey).Scan(&updatedAt, &protectedCutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, false, nil
 	}
 	if err != nil {
-		return time.Time{}, false, fmt.Errorf("lock active summaries failed: %w", err)
+		return time.Time{}, false, false, fmt.Errorf("lock active summaries failed: %w", err)
 	}
-	return updatedAt, true, nil
+	if !protectedCutoff.Valid {
+		return updatedAt, true, false, nil
+	}
+	// The SQL timestamp column may have rounded off sub-microsecond
+	// precision. A protected comparison uses the original stored cutoff.
+	precise, err := time.Parse(time.RFC3339Nano, protectedCutoff.String)
+	if err != nil {
+		return time.Time{}, false, false, fmt.Errorf("decode recovery-protected summary cutoff: %w", err)
+	}
+	return precise, true, true, nil
+}
+
+// checkSummaryCheckpointForUpdate reads the same most recent active row as
+// the ordinary path, including its payload only for a guarded async write.
+func (s *Service) checkSummaryCheckpointForUpdate(
+	ctx context.Context, tx *sql.Tx, key session.Key, filterKey string, expected *session.Summary,
+) (updatedAt time.Time, exists bool, matches bool, err error) {
+	var raw []byte
+	err = tx.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT updated_at, summary FROM %s
+			WHERE app_name = ? AND user_id = ? AND session_id = ? AND filter_key = ?
+			AND deleted_at IS NULL
+			ORDER BY updated_at DESC, id DESC
+			LIMIT 1
+			FOR UPDATE`, s.tableSessionSummaries),
+		key.AppName, key.UserID, key.SessionID, filterKey,
+	).Scan(&updatedAt, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, expected == nil, nil
+	}
+	if err != nil {
+		return time.Time{}, false, false, fmt.Errorf("lock active summary checkpoint failed: %w", err)
+	}
+	if expected == nil {
+		return updatedAt, true, false, nil
+	}
+	var actual *session.Summary
+	if err := json.Unmarshal(raw, &actual); err != nil || actual == nil {
+		return updatedAt, true, false, nil
+	}
+	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) {
+		return updatedAt, true, false, nil
+	}
+	// For a matching guarded predecessor, use its full stored precision
+	// rather than the potentially rounded MySQL column.
+	if !actual.UpdatedAt.IsZero() {
+		updatedAt = actual.UpdatedAt
+	}
+	actualBoundary, expectedBoundary := actual.CutoffBoundary(), expected.CutoffBoundary()
+	if actualBoundary == nil || expectedBoundary == nil {
+		return updatedAt, true, actualBoundary == nil && expectedBoundary == nil, nil
+	}
+	return updatedAt, true, actualBoundary.Version == expectedBoundary.Version &&
+		actualBoundary.FilterKey == expectedBoundary.FilterKey &&
+		actualBoundary.LastEventID == expectedBoundary.LastEventID &&
+		actualBoundary.CutoffAt.Equal(expectedBoundary.CutoffAt), nil
 }
 
 // EnqueueSummaryJob enqueues a summary job for asynchronous processing.
 func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, filterKey string, force bool) error {
 	if !isummary.HasSummarizer(s.opts.summarizer) {
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 
@@ -230,6 +372,11 @@ func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, 
 
 	if s.asyncWorker != nil {
 		return s.asyncWorker.EnqueueJob(ctx, sess, filterKey, force)
+	}
+	if summaryview.IsPreTailoring(ctx) {
+		// Recovery is async-only; do not enter the legacy synchronous fallback.
+		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
+		return nil
 	}
 
 	// Fallback to synchronous processing with the same detached context that

@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -38,14 +39,18 @@ func isSummarySourceTooLarge(err error) bool {
 }
 
 type summarySource struct {
-	input            summaryPromptInput
-	boundaryEvents   []event.Event
-	boundary         summaryview.Boundary
-	hasBoundary      bool
-	prefixEvents     []event.Event
-	prefixTexts      []string
-	prefixBoundaries []summaryview.Boundary
-	allowPrefix      bool
+	input               summaryPromptInput
+	boundaryEvents      []event.Event
+	boundary            summaryview.Boundary
+	hasBoundary         bool
+	prefixEvents        []event.Event
+	prefixTexts         []string
+	prefixBoundaries    []summaryview.Boundary
+	allowPrefix         bool
+	allowToolProjection bool
+	projectedToolKeep   map[int]int
+	projectedMinTokens  int
+	minimumInputFailure *summarydiag.PreTailoringInputError
 }
 
 func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
@@ -56,14 +61,19 @@ func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
 	if source == nil || len(source.prefixEvents) == 0 {
 		return nil, false, nil
 	}
+	source.minimumInputFailure = nil
 	ends, err := safeSummaryPrefixEndsForSource(source)
 	if err != nil {
 		return nil, false, err
 	}
 	if len(ends) == 0 {
+		if summaryview.IsPreTailoring(ctx) {
+			source.minimumInputFailure = &summarydiag.PreTailoringInputError{Detail: "no_eligible_prefix"}
+		}
 		return nil, false, nil
 	}
 
+	var diagnostic *summarydiag.PreTailoringInputError
 	buildCandidate := func(end int) (
 		*model.Request,
 		summaryPromptInput,
@@ -79,7 +89,24 @@ func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
 			input,
 			budget,
 		)
-		if isSummarySourceTooLarge(err) {
+		var large *summarySourceTooLargeError
+		if errors.As(err, &large) {
+			if end == ends[0] && summaryview.IsPreTailoring(ctx) {
+				diagnostic = &summarydiag.PreTailoringInputError{
+					Detail: "minimum_prefix_over_budget", InputBudget: budget,
+					MinGroupPromptTokens: large.sourceTokens, ProjectedGroupPromptTokens: source.projectedMinTokens,
+					Cause: err,
+				}
+				if fixed, fixedErr := s.buildStandaloneSummaryRequest(summaryPromptInput{}); fixedErr == nil {
+					diagnostic.FixedPromptTokens, _ = countSummaryRequestTokens(ctx, fixed)
+				}
+				switch {
+				case diagnostic.FixedPromptTokens > budget:
+					diagnostic.Detail = "fixed_prompt_over_budget"
+				case diagnostic.ProjectedGroupPromptTokens > budget:
+					diagnostic.Detail = "minimum_projected_prefix_over_budget"
+				}
+			}
 			return nil, input, false, nil
 		}
 		if err != nil {
@@ -93,6 +120,7 @@ func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
 	// fail-closed behavior, independently of tokenization at later boundaries.
 	request, input, fits, err := buildCandidate(ends[0])
 	if err != nil || !fits {
+		source.minimumInputFailure = diagnostic
 		return nil, false, err
 	}
 	bestRequest, bestInput, bestEnd := request, input, ends[0]

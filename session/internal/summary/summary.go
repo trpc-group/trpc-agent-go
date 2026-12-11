@@ -13,11 +13,13 @@ package summary
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytrigger"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -198,6 +200,9 @@ func SummarizeSession(
 
 	prev := readPreviousSummary(base, filterKey)
 	if prev.needsPersistOnly {
+		if summaryview.IsPreTailoring(ctx) {
+			return false, nil
+		}
 		persistCopiedSummary(base, filterKey)
 		recordSummaryCopied(ctx)
 		return true, nil
@@ -229,6 +234,17 @@ func SummarizeSession(
 		return false, nil
 	}
 
+	if summaryview.IsPreTailoring(ctx) {
+		// This path must know which exact prefix reached the summary model.
+		// Legacy/custom boundary fallback is unsafe for starting another segment.
+		confirmed := readLastIncludedBoundary(input.session, filterKey)
+		view, ok := summaryview.FromContext(ctx)
+		if ok && preTailoringBoundaryIndex(view, confirmed) >= 0 && writePreTailoringSummary(base, filterKey, prev, confirmed, text) {
+			return true, nil
+		}
+		recordSummarySkip(ctx, outcomeNoDelta)
+		return false, nil
+	}
 	boundary := selectSummaryBoundary(
 		input.session,
 		filterKey,
@@ -334,8 +350,19 @@ func buildSummaryInput(
 	force bool,
 	prev previousSummary,
 ) (summaryInput, bool) {
-	delta, latestBoundary := computeDeltaAfterBoundary(base, prev.boundary, filterKey)
-	if !force && len(delta) == 0 {
+	history := base
+	if summaryview.IsPreTailoring(ctx) {
+		view, ok := summaryview.FromContext(ctx)
+		if !ok || !view.Bound || view.SessionID != base.ID || view.FilterKey != filterKey || view.PreviousSummary != prev.text {
+			recordSummarySkip(ctx, outcomeNoDelta)
+			return summaryInput{}, false
+		}
+		// Never expose the raw live-session history to custom summarizers or
+		// hooks in this path. Use only the already authorized effective events.
+		history = &session.Session{Events: view.Events()}
+	}
+	delta, latestBoundary := computeDeltaAfterBoundary(history, prev.boundary, filterKey)
+	if (!force || summaryview.IsPreTailoring(ctx)) && len(delta) == 0 {
 		recordSummarySkip(ctx, outcomeNoDelta)
 		return summaryInput{}, false
 	}
@@ -492,6 +519,29 @@ func reportFilterKey(ctx context.Context, filterKey string) string {
 		return triggerFilterKey
 	}
 	return filterKey
+}
+
+// Avoid replacing a different summary if it changed while the async model
+// call was in flight. Backend persistence additionally guards its cutoff.
+func writePreTailoringSummary(base *session.Session, filter string, prev previousSummary, boundary *session.SummaryBoundary, text string) bool {
+	if boundary == nil || boundary.LastEventID == "" || boundary.CutoffAt.IsZero() {
+		return false
+	}
+	if prev.boundary != nil && !boundary.CutoffAt.After(prev.boundary.CutoffAt) {
+		return false
+	}
+	base.SummariesMu.Lock()
+	defer base.SummariesMu.Unlock()
+	current := base.Summaries[filter]
+	if (current == nil && (prev.text != "" || prev.boundary != nil)) ||
+		(current != nil && (current.Summary != prev.text || !reflect.DeepEqual(current.CutoffBoundary(), prev.boundary))) {
+		return false
+	}
+	if base.Summaries == nil {
+		base.Summaries = make(map[string]*session.Summary)
+	}
+	base.Summaries[filter] = &session.Summary{Summary: text, UpdatedAt: boundary.CutoffTime(), Boundary: boundary}
+	return true
 }
 
 // writeSummary stores the generated summary under filterKey.
@@ -900,6 +950,26 @@ func copySummaryToKey(sess *session.Session, srcKey, dstKey string) bool {
 // after its branch target materializes again. Consequently, an unforced retry
 // with no new branch delta can return nil without retrying the failed target.
 func CreateSessionSummaryWithCascade(
+	ctx context.Context,
+	sess *session.Session,
+	filterKey string,
+	force bool,
+	policy SummaryDispatchPolicy,
+	createSummaryFunc func(context.Context, *session.Session, string, bool) error,
+) error {
+	if summaryview.IsPreTailoring(ctx) {
+		// A fallback without an async worker must not run recovery on the
+		// request goroutine.
+		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
+		return nil
+	}
+	if summaryview.IsNormalizationAsyncOnly(ctx) {
+		return nil
+	}
+	return createSessionSummaryWithCascade(ctx, sess, filterKey, force, policy, createSummaryFunc)
+}
+
+func createSessionSummaryWithCascade(
 	ctx context.Context,
 	sess *session.Session,
 	filterKey string,

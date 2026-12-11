@@ -204,6 +204,9 @@ func (a *Attempt) Persisted(result PersistResult) {
 		return
 	}
 	a.persist = result
+	if checkpoint := preTailoringAttemptFromContext(a.ctx); checkpoint != nil {
+		checkpoint.result = result
+	}
 }
 
 // RecordWrite records a completed backend write and returns err unchanged so
@@ -213,11 +216,11 @@ func (a *Attempt) RecordWrite(err error) error {
 		return err
 	}
 	if err != nil {
-		a.persist = PersistError
+		a.Persisted(PersistError)
 		a.persistErr = err
 		return err
 	}
-	a.persist = PersistStored
+	a.Persisted(PersistStored)
 	return nil
 }
 
@@ -365,7 +368,7 @@ func ensureSummaryReport(
 
 // Report emits the single diagnostic record for this attempt.
 func (a *Attempt) Report() {
-	if a == nil {
+	if a == nil || preTailoringAttemptFromContext(a.ctx) != nil {
 		return
 	}
 	ctx := a.ctx

@@ -365,6 +365,8 @@ type Options struct {
 	// AddSessionSummary controls whether to include the current branch summary
 	// when available (default: false).
 	AddSessionSummary bool
+	// preTailoringSummaryMaxCalls bounds each asynchronous recovery job.
+	preTailoringSummaryMaxCalls int
 	// SessionSummaryInjectionMode controls where session summaries are injected.
 	// Default is "system" (SessionSummaryInjectionSystem). In user mode, the
 	// summary participates in token-budget trimming.
@@ -1773,6 +1775,14 @@ func WithAddSessionSummary(addSummary bool) Option {
 	return func(opts *Options) {
 		opts.AddSessionSummary = addSummary
 	}
+}
+
+// WithPreTailoringSummaryMaxCalls sets the per-job model call limit for
+// pre-tailoring async summary recovery. It does not enable recovery.
+// Values at or below zero use the default (2); values above 4 are capped at 4.
+// Framework overflow retries count toward the limit; SDK retries don't.
+func WithPreTailoringSummaryMaxCalls(n int) Option {
+	return func(opts *Options) { opts.preTailoringSummaryMaxCalls = n }
 }
 
 // WithSessionSummaryInjectionMode sets where session summaries are injected.
