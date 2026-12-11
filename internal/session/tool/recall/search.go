@@ -391,62 +391,105 @@ func windowSnippet(
 	return snippet
 }
 
+type snippetLine struct {
+	text     string
+	isAnchor bool
+}
+
+func windowSnippetLines(window *session.EventWindow) ([]snippetLine, bool) {
+	lines := make([]snippetLine, 0, len(window.Entries))
+	truncated := false
+	for _, entry := range window.Entries {
+		isAnchor := entry.Event.ID == window.AnchorEventID
+		for _, msg := range extractSessionMessages(entry.Event) {
+			text, lineTruncated := compactSnippetTextWithTruncation(msg.Text, maxSnippetLine)
+			truncated = truncated || lineTruncated
+			prefix := string(msg.Role) + ": "
+			if isAnchor {
+				prefix = "[match] " + prefix
+			}
+			lines = append(lines, snippetLine{
+				text:     prefix + text,
+				isAnchor: isAnchor,
+			})
+		}
+	}
+	return lines, truncated
+}
+
 func windowSnippetWithTruncation(
 	window *session.EventWindow,
 ) (string, bool) {
-	if window == nil || len(window.Entries) == 0 {
+	if window == nil {
 		return "", false
 	}
-
-	lines := make([]string, 0, len(window.Entries))
-	truncated := false
-	for _, entry := range window.Entries {
-		text, role, ok := extractSessionMessageText(entry.Event)
-		if !ok {
-			continue
-		}
-		var lineTruncated bool
-		text, lineTruncated = compactSnippetTextWithTruncation(text, maxSnippetLine)
-		truncated = truncated || lineTruncated
-		if text == "" {
-			continue
-		}
-		prefix := string(role) + ": "
-		if entry.Event.ID == window.AnchorEventID {
-			prefix = "[match] " + prefix
-		}
-		lines = append(lines, prefix+text)
-	}
+	lines, truncated := windowSnippetLines(window)
 	if len(lines) == 0 {
 		return "", false
 	}
 
-	var builder strings.Builder
-	for idx, line := range lines {
-		if builder.Len() > 0 {
-			if builder.Len()+1 > maxSnippetLength {
-				truncated = true
-				break
-			}
-			builder.WriteByte('\n')
+	selected := make([]string, len(lines))
+	included := make([]bool, len(lines))
+	usedRunes := 0
+	selectedCount := 0
+	tryInclude := func(idx int) bool {
+		sep := 0
+		if selectedCount > 0 {
+			sep = 1
 		}
-		remaining := maxSnippetLength - builder.Len()
+		remaining := maxSnippetLength - usedRunes - sep
 		if remaining <= 0 {
 			truncated = true
-			break
+			return false
 		}
-		if utf8Len(line) > remaining {
-			var lineTruncated bool
-			line, lineTruncated = compactSnippetTextWithTruncation(line, remaining)
-			truncated = truncated || lineTruncated
-			builder.WriteString(line)
-			break
+		lineText := lines[idx].text
+		lineRunes := utf8Len(lineText)
+		if lineRunes <= remaining {
+			selected[idx] = lineText
+			included[idx] = true
+			usedRunes += sep + lineRunes
+			selectedCount++
+			return true
 		}
-		builder.WriteString(line)
-		if idx < len(lines)-1 && builder.Len() >= maxSnippetLength {
+		if !lines[idx].isAnchor && remaining <= 3 {
 			truncated = true
+			return false
+		}
+		compacted, _ := compactSnippetTextWithTruncation(lineText, remaining)
+		truncated = true
+		selected[idx] = compacted
+		included[idx] = true
+		usedRunes += sep + utf8Len(compacted)
+		selectedCount++
+		return false
+	}
+
+	for idx := range lines {
+		if !lines[idx].isAnchor {
+			continue
+		}
+		if !tryInclude(idx) {
 			break
 		}
+	}
+	for idx := range lines {
+		if lines[idx].isAnchor {
+			continue
+		}
+		if !tryInclude(idx) {
+			break
+		}
+	}
+
+	var builder strings.Builder
+	for idx := range lines {
+		if !included[idx] {
+			continue
+		}
+		if builder.Len() > 0 {
+			builder.WriteByte('\n')
+		}
+		builder.WriteString(selected[idx])
 	}
 
 	snippet := strings.TrimSpace(builder.String())
@@ -460,24 +503,82 @@ func compactSnippetTextWithTruncation(
 	text string,
 	limit int,
 ) (string, bool) {
-	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
-	if text == "" || limit <= 0 {
+	if limit <= 0 || text == "" {
 		return "", false
 	}
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text, false
+
+	buf := make([]rune, 0, min(limit, len(text)))
+	pendingSpace := false
+	truncated := false
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			if len(buf) > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			if len(buf) >= limit {
+				truncated = true
+				break
+			}
+			buf = append(buf, ' ')
+			pendingSpace = false
+		}
+		if len(buf) >= limit {
+			truncated = true
+			break
+		}
+		buf = append(buf, r)
+	}
+	if len(buf) == 0 {
+		return "", false
+	}
+	if !truncated {
+		return string(buf), false
 	}
 	if limit <= 3 {
-		return string(runes[:limit]), true
+		return string(buf), true
 	}
-	return string(runes[:limit-3]) + "...", true
+	return string(buf[:limit-3]) + "...", true
 }
 
 func searchResultContext(
 	window *session.EventWindow,
 ) []LoadedSessionMessage {
-	return loadedMessagesFromWindow(window, loadContentWindow{})
+	return searchResultContextWithBudget(window, searchContextToolBudget)
+}
+
+func searchResultContextWithBudget(
+	window *session.EventWindow,
+	toolByteBudget int,
+) []LoadedSessionMessage {
+	if window == nil || len(window.Entries) == 0 {
+		return nil
+	}
+
+	entries := make([]loadedSessionEntry, 0, len(window.Entries))
+	toolIndices := make([]int, 0)
+	for _, entry := range window.Entries {
+		loaded := loadedEntriesFromEvent(entry.Event, entry.CreatedAt, loadContentWindow{})
+		for _, item := range loaded {
+			if item.message.Role == model.RoleTool {
+				toolIndices = append(toolIndices, len(entries))
+			}
+			entries = append(entries, item)
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	applyFairToolBudget(entries, toolIndices, 0, toolByteBudget, 0)
+
+	messages := make([]LoadedSessionMessage, len(entries))
+	for i := range entries {
+		messages[i] = entries[i].message
+	}
+	return messages
 }
 
 func searchWithFallback(

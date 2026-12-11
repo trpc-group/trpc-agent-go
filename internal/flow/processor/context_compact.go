@@ -167,7 +167,14 @@ func compactRecoverableTruncationMarker(
 
 func toolResultRecoveryInstruction(ref toolResultRecoveryRef) string {
 	if ref.SessionLoadAvailable {
-		return "\nUse session_load with event_id and content_offset/content_limit if the full result is needed."
+		switch {
+		case ref.EventID != "" && ref.ToolCallID != "":
+			return "\nUse session_load with event_id, tool_call_id, and content_offset/content_limit if the full result is needed."
+		case ref.ToolCallID != "":
+			return "\nUse session_load with tool_call_id and content_offset/content_limit if the full result is needed."
+		default:
+			return "\nUse session_load with event_id and content_offset/content_limit if the full result is needed."
+		}
 	}
 	return "\nThe full result is not available through the current tool surface. " +
 		"Use the available summary if it is enough. If exact data is " +

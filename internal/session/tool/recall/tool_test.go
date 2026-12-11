@@ -12,8 +12,11 @@ package recall
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1222,4 +1225,1053 @@ func TestNormalizeWindowSize_PreservesExplicitZeroSide(t *testing.T) {
 	before, after = normalizeWindowSize(3, 0)
 	assert.Equal(t, 3, before)
 	assert.Equal(t, 0, after)
+}
+
+func TestLoadTool_ParallelToolResults(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+	svc := sessioninmemory.NewSessionService()
+	t.Cleanup(func() {
+		require.NoError(t, svc.Close())
+	})
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "sess",
+	}
+	sess, err := svc.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+
+	userEvent := event.Event{
+		ID:        "evt-user",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleUser,
+					Content: "run both lookups",
+				},
+			}},
+		},
+	}
+	parallelToolEvent := event.Event{
+		ID:        "evt-parallel",
+		Timestamp: createdAt.Add(time.Minute),
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-a",
+						ToolName: "tool_a",
+						Content:  "result-A-0123456789",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-b",
+						ToolName: "tool_b",
+						Content:  "result-B-abcdefghij",
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, svc.AppendEvent(context.Background(), sess, &userEvent))
+	require.NoError(t, svc.AppendEvent(context.Background(), sess, &parallelToolEvent))
+
+	storedSess, err := svc.GetSession(context.Background(), key)
+	require.NoError(t, err)
+	inv := &agent.Invocation{
+		Session:        storedSess,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	t.Run("event_id only returns all parallel tool results", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID: "evt-parallel",
+			Before:  0,
+			After:   1,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, "evt-parallel", resp.EventID)
+		assert.Equal(t, 2, resp.Count)
+		require.Len(t, resp.Messages, 2)
+		assert.Equal(t, "evt-parallel", resp.Messages[0].EventID)
+		assert.Equal(t, "call-a", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_a", resp.Messages[0].ToolName)
+		assert.Equal(t, "tool_a: result-A-0123456789", resp.Messages[0].Content)
+		assert.Equal(t, "evt-parallel", resp.Messages[1].EventID)
+		assert.Equal(t, "call-b", resp.Messages[1].ToolCallID)
+		assert.Equal(t, "tool_b", resp.Messages[1].ToolName)
+		assert.Equal(t, "tool_b: result-B-abcdefghij", resp.Messages[1].Content)
+	})
+
+	t.Run("event_id and tool_call_id selects target tool result", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:       "evt-parallel",
+			ToolCallID:    "call-b",
+			Before:        0,
+			After:         1,
+			ContentOffset: 9,
+			ContentLimit:  4,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, 1, resp.Count)
+		require.Len(t, resp.Messages, 1)
+		assert.Equal(t, "call-b", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_b", resp.Messages[0].ToolName)
+		assert.Equal(t, "abcd", resp.Messages[0].Content)
+		assert.Equal(t, 9, resp.Messages[0].ContentOffset)
+		assert.Equal(t, 4, resp.Messages[0].ReturnedBytes)
+		assert.True(t, resp.Messages[0].ContentTruncated)
+	})
+
+	t.Run("tool_call_id only resolves and selects target tool result", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			ToolCallID: "call-b",
+			Before:     0,
+			After:      1,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, "evt-parallel", resp.EventID)
+		assert.Equal(t, 1, resp.Count)
+		require.Len(t, resp.Messages, 1)
+		assert.Equal(t, "call-b", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_b: result-B-abcdefghij", resp.Messages[0].Content)
+	})
+
+	t.Run("neighbor parallel tool event expands all choices within limit", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:      "evt-user",
+			Before:       0,
+			After:        1,
+			ContentLimit: 8,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, 3, resp.Count)
+		require.Len(t, resp.Messages, 3)
+		assert.Equal(t, "evt-user", resp.Messages[0].EventID)
+		assert.Equal(t, "call-a", resp.Messages[1].ToolCallID)
+		assert.Equal(t, "result-A", resp.Messages[1].Content)
+		assert.True(t, resp.Messages[1].ContentTruncated)
+		assert.Equal(t, "call-b", resp.Messages[2].ToolCallID)
+		assert.Equal(t, "result-B", resp.Messages[2].Content)
+		assert.True(t, resp.Messages[2].ContentTruncated)
+	})
+}
+
+func TestLoadTool_SchemaDescribesToolCallIDSelection(t *testing.T) {
+	decl := NewLoadTool().Declaration()
+	require.NotNil(t, decl)
+	require.NotNil(t, decl.InputSchema)
+
+	assert.Contains(t, decl.Description, "event_id and tool_call_id")
+
+	eventProp := decl.InputSchema.Properties["event_id"]
+	require.NotNil(t, eventProp)
+	assert.Contains(t, eventProp.Description, "tool_call_id")
+
+	toolCallProp := decl.InputSchema.Properties["tool_call_id"]
+	require.NotNil(t, toolCallProp)
+	assert.Contains(t, toolCallProp.Description, "select a specific tool result")
+	assert.Contains(t, toolCallProp.Description, "event_id")
+	assert.Contains(t, toolCallProp.Description, "fallback when event_id is unavailable")
+}
+
+func TestSearchTool_ParallelToolResultsExpanded(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 10, 30, 0, 0, time.UTC)
+	parallelEvent := event.Event{
+		ID:        "evt-parallel",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-a",
+						ToolName: "tool_a",
+						Content:  "alpha metric value",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-b",
+						ToolName: "tool_b",
+						Content:  "beta secret token",
+					},
+				},
+			},
+		},
+	}
+
+	storedSession := session.NewSession("app", "user", "sess")
+	storedSession.Events = []event.Event{parallelEvent}
+
+	svc := &mockSessionService{
+		Service: sessioninmemory.NewSessionService(),
+		searchFunc: func(
+			req session.EventSearchRequest,
+		) ([]session.EventSearchResult, error) {
+			return nil, nil
+		},
+		getSessionFunc: func(
+			key session.Key,
+			_ ...session.Option,
+		) (*session.Session, error) {
+			return storedSession, nil
+		},
+		window: &session.EventWindow{
+			SessionKey: session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "sess",
+			},
+			AnchorEventID: "evt-parallel",
+			Entries: []session.EventWindowEntry{{
+				Event:     parallelEvent,
+				CreatedAt: createdAt,
+			}},
+		},
+	}
+
+	inv := &agent.Invocation{
+		Session:        storedSession,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	args, err := json.Marshal(&SearchSessionRequest{
+		Query: "beta secret token",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+
+	result, err := NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+
+	resp, ok := result.(*SearchSessionResponse)
+	require.True(t, ok)
+	require.Len(t, resp.Results, 1)
+
+	hit := resp.Results[0]
+	assert.Equal(t, "evt-parallel", hit.EventID)
+	assert.Equal(t, model.RoleTool, hit.Role)
+	assert.Empty(t, hit.ToolCallID)
+	assert.Empty(t, hit.ToolName)
+	assert.Equal(
+		t,
+		len("alpha metric value")+len("beta secret token"),
+		hit.ContentBytes,
+	)
+	assert.Contains(t, hit.Snippet, "[match] tool: tool_a: alpha metric value")
+	assert.Contains(t, hit.Snippet, "[match] tool: tool_b: beta secret token")
+	require.Len(t, hit.Context, 2)
+	assert.Equal(t, "call-a", hit.Context[0].ToolCallID)
+	assert.Equal(t, "tool_a: alpha metric value", hit.Context[0].Content)
+	assert.Equal(t, "call-b", hit.Context[1].ToolCallID)
+	assert.Equal(t, "tool_b: beta secret token", hit.Context[1].Content)
+}
+
+func TestSearchTool_ContextCapsToolResultPreviewBudget(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 10, 30, 0, 0, time.UTC)
+	shortBody := strings.Repeat("s", 30)
+	largeBody := strings.Repeat("L", 1024*1024)
+
+	runSearchWithChoices := func(
+		t *testing.T,
+		choices []model.Choice,
+	) *SearchSessionResponse {
+		t.Helper()
+		evt := event.Event{
+			ID:        "evt-parallel",
+			Timestamp: createdAt,
+			Response: &model.Response{
+				Done:    true,
+				Choices: choices,
+			},
+		}
+		sess := session.NewSession("app", "user", "sess")
+		sess.Events = []event.Event{evt}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			searchResults: []session.EventSearchResult{{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				EventCreatedAt: createdAt,
+				Event:          evt,
+				Role:           model.RoleTool,
+				Score:          0.95,
+			}},
+			window: &session.EventWindow{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				AnchorEventID: "evt-parallel",
+				Entries: []session.EventWindowEntry{{
+					Event:     evt,
+					CreatedAt: createdAt,
+				}},
+			},
+		}
+		inv := &agent.Invocation{
+			Session:        sess,
+			SessionService: svc,
+		}
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+		args, err := json.Marshal(&SearchSessionRequest{
+			Query: "parallel result",
+			Scope: ScopeCurrentSession,
+		})
+		require.NoError(t, err)
+		result, err := NewSearchTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp, ok := result.(*SearchSessionResponse)
+		require.True(t, ok)
+		return resp
+	}
+
+	t.Run("short then 1 MiB stays within 4 KiB budget", func(t *testing.T) {
+		resp := runSearchWithChoices(t, []model.Choice{
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-short",
+					ToolName: "tool_short",
+					Content:  shortBody,
+				},
+			},
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-large",
+					ToolName: "tool_large",
+					Content:  largeBody,
+				},
+			},
+		})
+		require.Len(t, resp.Results, 1)
+		hit := resp.Results[0]
+		require.Len(t, hit.Context, 2)
+
+		assert.Equal(t, "call-short", hit.Context[0].ToolCallID)
+		assert.Equal(t, "tool_short: "+shortBody, hit.Context[0].Content)
+		assert.Equal(t, len(shortBody), hit.Context[0].ContentBytes)
+		assert.Equal(t, len(shortBody), hit.Context[0].ReturnedBytes)
+		assert.False(t, hit.Context[0].ContentTruncated)
+
+		wantLargeReturned := searchContextToolBudget - len(shortBody)
+		assert.Equal(t, "call-large", hit.Context[1].ToolCallID)
+		assert.Equal(t, "tool_large", hit.Context[1].ToolName)
+		assert.Equal(t, len(largeBody), hit.Context[1].ContentBytes)
+		assert.Equal(t, wantLargeReturned, hit.Context[1].ReturnedBytes)
+		assert.Equal(t, largeBody[:wantLargeReturned], hit.Context[1].Content)
+		assert.True(t, hit.Context[1].ContentTruncated)
+		assert.LessOrEqual(
+			t,
+			hit.Context[0].ReturnedBytes+hit.Context[1].ReturnedBytes,
+			searchContextToolBudget,
+		)
+	})
+
+	t.Run("1 MiB then short preserves short fairly and keeps order", func(t *testing.T) {
+		resp := runSearchWithChoices(t, []model.Choice{
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-large",
+					ToolName: "tool_large",
+					Content:  largeBody,
+				},
+			},
+			{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-short",
+					ToolName: "tool_short",
+					Content:  shortBody,
+				},
+			},
+		})
+		require.Len(t, resp.Results, 1)
+		hit := resp.Results[0]
+		require.Len(t, hit.Context, 2)
+
+		wantLargeReturned := searchContextToolBudget - len(shortBody)
+		assert.Equal(t, "call-large", hit.Context[0].ToolCallID)
+		assert.Equal(t, len(largeBody), hit.Context[0].ContentBytes)
+		assert.Equal(t, wantLargeReturned, hit.Context[0].ReturnedBytes)
+		assert.True(t, hit.Context[0].ContentTruncated)
+
+		assert.Equal(t, "call-short", hit.Context[1].ToolCallID)
+		assert.Equal(t, "tool_short: "+shortBody, hit.Context[1].Content)
+		assert.Equal(t, len(shortBody), hit.Context[1].ContentBytes)
+		assert.Equal(t, len(shortBody), hit.Context[1].ReturnedBytes)
+		assert.False(t, hit.Context[1].ContentTruncated)
+	})
+
+	t.Run("anchor and neighbor tool results share 4 KiB budget without capping assistant", func(t *testing.T) {
+		bigTool := strings.Repeat("T", 10*1024)
+		bigAssistant := strings.Repeat("A", 5*1024)
+		window := &session.EventWindow{
+			AnchorEventID: "evt-anchor",
+			Entries: []session.EventWindowEntry{
+				{
+					Event: event.Event{
+						ID: "evt-before",
+						Response: &model.Response{
+							Choices: []model.Choice{{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-before",
+									ToolName: "prev_tool",
+									Content:  bigTool,
+								},
+							}},
+						},
+					},
+					CreatedAt: createdAt.Add(-time.Minute),
+				},
+				{
+					Event: event.Event{
+						ID: "evt-anchor",
+						Response: &model.Response{
+							Choices: []model.Choice{
+								{
+									Message: model.Message{
+										Role:     model.RoleTool,
+										ToolID:   "call-a",
+										ToolName: "tool_a",
+										Content:  bigTool,
+									},
+								},
+								{
+									Message: model.Message{
+										Role:     model.RoleTool,
+										ToolID:   "call-b",
+										ToolName: "tool_b",
+										Content:  bigTool,
+									},
+								},
+							},
+						},
+					},
+					CreatedAt: createdAt,
+				},
+				{
+					Event: event.Event{
+						ID: "evt-after",
+						Response: &model.Response{
+							Choices: []model.Choice{{
+								Message: model.Message{
+									Role:    model.RoleAssistant,
+									Content: bigAssistant,
+								},
+							}},
+						},
+					},
+					CreatedAt: createdAt.Add(time.Minute),
+				},
+			},
+		}
+
+		msgs := searchResultContext(window)
+		require.Len(t, msgs, 4)
+
+		totalToolBytes := 0
+		for _, idx := range []int{0, 1, 2} {
+			assert.Equal(t, model.RoleTool, msgs[idx].Role)
+			assert.NotEmpty(t, msgs[idx].ToolCallID)
+			assert.Equal(t, len(bigTool), msgs[idx].ContentBytes)
+			assert.True(t, msgs[idx].ContentTruncated)
+			assert.Equal(t, len(msgs[idx].Content), msgs[idx].ReturnedBytes)
+			totalToolBytes += msgs[idx].ReturnedBytes
+		}
+		assert.Equal(t, "call-before", msgs[0].ToolCallID)
+		assert.Equal(t, "call-a", msgs[1].ToolCallID)
+		assert.Equal(t, "call-b", msgs[2].ToolCallID)
+		assert.LessOrEqual(t, totalToolBytes, searchContextToolBudget)
+		assert.Equal(t, model.RoleAssistant, msgs[3].Role)
+		assert.Equal(t, bigAssistant, msgs[3].Content)
+	})
+
+	t.Run("2-byte budget keeps ASCII short result and clamps leading CJK to empty", func(t *testing.T) {
+		window := &session.EventWindow{
+			AnchorEventID: "evt-utf8",
+			Entries: []session.EventWindowEntry{{
+				Event: event.Event{
+					ID: "evt-utf8",
+					Response: &model.Response{
+						Choices: []model.Choice{
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-zh",
+									ToolName: "tool_zh",
+									Content:  "中文正文",
+								},
+							},
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-ascii",
+									ToolName: "tool_ascii",
+									Content:  "a",
+								},
+							},
+						},
+					},
+				},
+				CreatedAt: createdAt,
+			}},
+		}
+
+		msgs := searchResultContextWithBudget(window, 2)
+		require.Len(t, msgs, 2)
+
+		assert.Equal(t, "call-zh", msgs[0].ToolCallID)
+		assert.Equal(t, "tool_zh", msgs[0].ToolName)
+		assert.Empty(t, msgs[0].Content)
+		assert.True(t, utf8.ValidString(msgs[0].Content))
+		assert.Equal(t, len("中文正文"), msgs[0].ContentBytes)
+		assert.Equal(t, 0, msgs[0].ReturnedBytes)
+		assert.True(t, msgs[0].ContentTruncated)
+
+		assert.Equal(t, "call-ascii", msgs[1].ToolCallID)
+		assert.Equal(t, "tool_ascii: a", msgs[1].Content)
+		assert.Equal(t, 1, msgs[1].ContentBytes)
+		assert.Equal(t, 1, msgs[1].ReturnedBytes)
+		assert.False(t, msgs[1].ContentTruncated)
+		assert.LessOrEqual(t, msgs[0].ReturnedBytes+msgs[1].ReturnedBytes, 2)
+	})
+
+	t.Run("zero budget and tool_name prefix exclusion", func(t *testing.T) {
+		window := &session.EventWindow{
+			AnchorEventID: "evt-prefix",
+			Entries: []session.EventWindowEntry{{
+				Event: event.Event{
+					ID: "evt-prefix",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:     model.RoleTool,
+								ToolID:   "call-prefix",
+								ToolName: "very_long_tool_name_prefix",
+								Content:  "0123456789",
+							},
+						}},
+					},
+				},
+				CreatedAt: createdAt,
+			}},
+		}
+
+		exact := searchResultContextWithBudget(window, 10)
+		require.Len(t, exact, 1)
+		assert.Equal(t, "very_long_tool_name_prefix: 0123456789", exact[0].Content)
+		assert.Equal(t, 10, exact[0].ContentBytes)
+		assert.Equal(t, 10, exact[0].ReturnedBytes)
+		assert.False(t, exact[0].ContentTruncated)
+
+		zero := searchResultContextWithBudget(window, 0)
+		require.Len(t, zero, 1)
+		assert.Equal(t, "call-prefix", zero[0].ToolCallID)
+		assert.Equal(t, "very_long_tool_name_prefix", zero[0].ToolName)
+		assert.Empty(t, zero[0].Content)
+		assert.Equal(t, 10, zero[0].ContentBytes)
+		assert.Equal(t, 0, zero[0].ReturnedBytes)
+		assert.True(t, zero[0].ContentTruncated)
+	})
+}
+
+func TestLoadAndSearchTool_MultiCandidateAssistantKeepsFirstChoice(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+	assistantEvent := event.Event{
+		ID:        "evt-assist",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "primary candidate answer",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "secondary draft reply",
+					},
+				},
+			},
+		},
+	}
+
+	storedSession := session.NewSession("app", "user", "sess")
+	storedSession.Events = []event.Event{assistantEvent}
+	svc := &mockSessionService{
+		Service: sessioninmemory.NewSessionService(),
+		searchFunc: func(
+			req session.EventSearchRequest,
+		) ([]session.EventSearchResult, error) {
+			return nil, nil
+		},
+		getSessionFunc: func(
+			key session.Key,
+			_ ...session.Option,
+		) (*session.Session, error) {
+			return storedSession, nil
+		},
+		window: &session.EventWindow{
+			SessionKey: session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "sess",
+			},
+			AnchorEventID: "evt-assist",
+			Entries: []session.EventWindowEntry{{
+				Event:     assistantEvent,
+				CreatedAt: createdAt,
+			}},
+		},
+	}
+	inv := &agent.Invocation{
+		Session:        storedSession,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	loadArgs, err := json.Marshal(&LoadSessionRequest{
+		EventID: "evt-assist",
+		Before:  0,
+		After:   1,
+	})
+	require.NoError(t, err)
+	loadResult, err := NewLoadTool().Call(ctx, loadArgs)
+	require.NoError(t, err)
+	loadResp, ok := loadResult.(*LoadSessionResponse)
+	require.True(t, ok)
+	assert.Equal(t, 1, loadResp.Count)
+	require.Len(t, loadResp.Messages, 1)
+	assert.Equal(t, "primary candidate answer", loadResp.Messages[0].Content)
+
+	searchArgs, err := json.Marshal(&SearchSessionRequest{
+		Query: "primary candidate answer",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+	searchResult, err := NewSearchTool().Call(ctx, searchArgs)
+	require.NoError(t, err)
+	searchResp, ok := searchResult.(*SearchSessionResponse)
+	require.True(t, ok)
+	require.Len(t, searchResp.Results, 1)
+	assert.Contains(t, searchResp.Results[0].Snippet, "primary candidate answer")
+	assert.NotContains(t, searchResp.Results[0].Snippet, "secondary draft reply")
+	require.Len(t, searchResp.Results[0].Context, 1)
+	assert.Equal(t, "primary candidate answer", searchResp.Results[0].Context[0].Content)
+
+	altArgs, err := json.Marshal(&SearchSessionRequest{
+		Query: "secondary draft reply",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+	altResult, err := NewSearchTool().Call(ctx, altArgs)
+	require.NoError(t, err)
+	altResp, ok := altResult.(*SearchSessionResponse)
+	require.True(t, ok)
+	assert.Empty(t, altResp.Results)
+}
+
+func TestSearchTool_SnippetReservesSpaceForMatchWithPrecedingParallelTools(
+	t *testing.T,
+) {
+	createdAt := time.Date(2025, 4, 7, 10, 30, 0, 0, time.UTC)
+	prevEvent := event.Event{
+		ID:        "evt-prev",
+		Timestamp: createdAt.Add(-time.Minute),
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-1",
+						ToolName: "tool_1",
+						Content:  strings.Repeat("alpha-", 30),
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-2",
+						ToolName: "tool_2",
+						Content:  strings.Repeat("beta-", 30),
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-3",
+						ToolName: "tool_3",
+						Content:  strings.Repeat("gamma-", 30),
+					},
+				},
+			},
+		},
+	}
+	matchEvent := event.Event{
+		ID:        "evt-match",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleAssistant,
+					Content: "target match answer",
+				},
+			}},
+		},
+	}
+	nextEvent := event.Event{
+		ID:        "evt-next",
+		Timestamp: createdAt.Add(time.Minute),
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleUser,
+					Content: "follow up question",
+				},
+			}},
+		},
+	}
+	window := &session.EventWindow{
+		SessionKey: session.Key{
+			AppName:   "app",
+			UserID:    "user",
+			SessionID: "sess",
+		},
+		AnchorEventID: "evt-match",
+		Entries: []session.EventWindowEntry{
+			{Event: prevEvent, CreatedAt: prevEvent.Timestamp},
+			{Event: matchEvent, CreatedAt: matchEvent.Timestamp},
+			{Event: nextEvent, CreatedAt: nextEvent.Timestamp},
+		},
+	}
+
+	snippet, truncated := windowSnippetWithTruncation(window)
+	assert.True(t, truncated)
+	assert.LessOrEqual(t, utf8.RuneCountInString(snippet), maxSnippetLength)
+	assert.Contains(t, snippet, "[match] assistant: target match answer")
+	prevIdx := strings.Index(snippet, "tool: tool_1:")
+	matchIdx := strings.Index(snippet, "[match] assistant: target match answer")
+	require.GreaterOrEqual(t, prevIdx, 0, "preceding tool line should be present")
+	require.GreaterOrEqual(t, matchIdx, 0, "match line should be present")
+	assert.Less(t, prevIdx, matchIdx, "preceding context should remain before the match line")
+
+	// Verify CJK preceding parallel results also keep the match line and valid UTF-8.
+	cjkPrev := prevEvent
+	cjkPrev.Response = prevEvent.Response.Clone()
+	for i := range cjkPrev.Response.Choices {
+		cjkPrev.Response.Choices[i].Message.Content = strings.Repeat("中文日志内容", 25)
+	}
+	cjkWindow := &session.EventWindow{
+		SessionKey:    window.SessionKey,
+		AnchorEventID: "evt-match",
+		Entries: []session.EventWindowEntry{
+			{Event: cjkPrev, CreatedAt: cjkPrev.Timestamp},
+			{Event: matchEvent, CreatedAt: matchEvent.Timestamp},
+		},
+	}
+	cjkSnippet, cjkTruncated := windowSnippetWithTruncation(cjkWindow)
+	assert.True(t, cjkTruncated)
+	assert.True(t, utf8.ValidString(cjkSnippet))
+	assert.LessOrEqual(t, utf8.RuneCountInString(cjkSnippet), maxSnippetLength)
+	assert.Contains(t, cjkSnippet, "[match] assistant: target match answer")
+}
+
+func TestLoadTool_CapsParallelNeighborAndAnchorToolResults(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+	largePayload := strings.Repeat("N", 20*1024)
+	neighborChoices := make([]model.Choice, 16)
+	for i := range neighborChoices {
+		neighborChoices[i] = model.Choice{
+			Message: model.Message{
+				Role:     model.RoleTool,
+				ToolID:   fmt.Sprintf("call-prev-%d", i),
+				ToolName: fmt.Sprintf("prev_tool_%d", i),
+				Content:  largePayload,
+			},
+		}
+	}
+	prevEvent := event.Event{
+		ID:        "evt-prev",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done:    true,
+			Choices: neighborChoices,
+		},
+	}
+
+	t.Run("exact target with 16 large parallel neighbors stays within 4 KiB neighbor budget", func(t *testing.T) {
+		targetEvent := event.Event{
+			ID:        "evt-target",
+			Timestamp: createdAt.Add(time.Minute),
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{
+					{
+						Message: model.Message{
+							Role:     model.RoleTool,
+							ToolID:   "call-sibling",
+							ToolName: "sibling_tool",
+							Content:  largePayload,
+						},
+					},
+					{
+						Message: model.Message{
+							Role:     model.RoleTool,
+							ToolID:   "call-target",
+							ToolName: "target_tool",
+							Content:  "ok",
+						},
+					},
+				},
+			},
+		}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			window: &session.EventWindow{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				AnchorEventID: "evt-target",
+				Entries: []session.EventWindowEntry{
+					{Event: prevEvent, CreatedAt: prevEvent.Timestamp},
+					{Event: targetEvent, CreatedAt: targetEvent.Timestamp},
+				},
+			},
+		}
+		inv := &agent.Invocation{
+			Session:        session.NewSession("app", "user", "sess"),
+			SessionService: svc,
+		}
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    "evt-target",
+			ToolCallID: "call-target",
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+
+		require.Len(t, resp.Messages, 17)
+		neighborReturned := 0
+		for i := 0; i < 16; i++ {
+			msg := resp.Messages[i]
+			assert.Equal(t, "evt-prev", msg.EventID)
+			assert.Equal(t, fmt.Sprintf("call-prev-%d", i), msg.ToolCallID)
+			assert.Equal(t, len(largePayload), msg.ContentBytes)
+			assert.True(t, msg.ContentTruncated)
+			assert.Equal(t, len(msg.Content), msg.ReturnedBytes)
+			neighborReturned += msg.ReturnedBytes
+		}
+		assert.LessOrEqual(t, neighborReturned, loadNeighborToolBudget)
+
+		target := resp.Messages[16]
+		assert.Equal(t, "evt-target", target.EventID)
+		assert.Equal(t, "call-target", target.ToolCallID)
+		assert.Equal(t, "target_tool: ok", target.Content)
+		assert.Equal(t, 2, target.ContentBytes)
+		assert.Equal(t, 2, target.ReturnedBytes)
+		assert.False(t, target.ContentTruncated)
+	})
+
+	t.Run("large target gets full requested slice while neighbors share 4 KiB", func(t *testing.T) {
+		targetPayload := strings.Repeat("X", 40*1024)
+		targetEvent := event.Event{
+			ID:        "evt-target",
+			Timestamp: createdAt.Add(time.Minute),
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-target",
+						ToolName: "target_tool",
+						Content:  targetPayload,
+					},
+				}},
+			},
+		}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			window: &session.EventWindow{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				AnchorEventID: "evt-target",
+				Entries: []session.EventWindowEntry{
+					{Event: prevEvent, CreatedAt: prevEvent.Timestamp},
+					{Event: targetEvent, CreatedAt: targetEvent.Timestamp},
+				},
+			},
+		}
+		inv := &agent.Invocation{
+			Session:        session.NewSession("app", "user", "sess"),
+			SessionService: svc,
+		}
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:       "evt-target",
+			ToolCallID:    "call-target",
+			ContentOffset: 100,
+			ContentLimit:  32 * 1024,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		require.Len(t, resp.Messages, 17)
+
+		neighborReturned := 0
+		for i := 0; i < 16; i++ {
+			neighborReturned += resp.Messages[i].ReturnedBytes
+		}
+		assert.LessOrEqual(t, neighborReturned, loadNeighborToolBudget)
+
+		target := resp.Messages[16]
+		assert.Equal(t, "call-target", target.ToolCallID)
+		assert.Equal(t, 100, target.ContentOffset)
+		assert.Equal(t, 32*1024, target.ReturnedBytes)
+		assert.Equal(t, len(targetPayload), target.ContentBytes)
+		assert.True(t, target.ContentTruncated)
+	})
+
+	t.Run("event_id only on 16 parallel large anchor results shares content_limit fairly", func(t *testing.T) {
+		anchorChoices := make([]model.Choice, 16)
+		shortPayload := strings.Repeat("s", 30)
+		anchorChoices[0] = model.Choice{
+			Message: model.Message{
+				Role:     model.RoleTool,
+				ToolID:   "call-anchor-short",
+				ToolName: "short_tool",
+				Content:  shortPayload,
+			},
+		}
+		for i := 1; i < 16; i++ {
+			anchorChoices[i] = model.Choice{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   fmt.Sprintf("call-anchor-%d", i),
+					ToolName: fmt.Sprintf("anchor_tool_%d", i),
+					Content:  largePayload,
+				},
+			}
+		}
+		anchorEvent := event.Event{
+			ID:        "evt-parallel-anchor",
+			Timestamp: createdAt,
+			Response: &model.Response{
+				Done:    true,
+				Choices: anchorChoices,
+			},
+		}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			window: &session.EventWindow{
+				SessionKey: session.Key{
+					AppName:   "app",
+					UserID:    "user",
+					SessionID: "sess",
+				},
+				AnchorEventID: "evt-parallel-anchor",
+				Entries: []session.EventWindowEntry{{
+					Event:     anchorEvent,
+					CreatedAt: anchorEvent.Timestamp,
+				}},
+			},
+		}
+		inv := &agent.Invocation{
+			Session:        session.NewSession("app", "user", "sess"),
+			SessionService: svc,
+		}
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID: "evt-parallel-anchor",
+			Before:  0,
+			After:   1,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		require.Len(t, resp.Messages, 16)
+
+		assert.Equal(t, "call-anchor-short", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "short_tool: "+shortPayload, resp.Messages[0].Content)
+		assert.Equal(t, 30, resp.Messages[0].ReturnedBytes)
+		assert.False(t, resp.Messages[0].ContentTruncated)
+
+		totalReturned := resp.Messages[0].ReturnedBytes
+		for i := 1; i < 16; i++ {
+			msg := resp.Messages[i]
+			assert.Equal(t, fmt.Sprintf("call-anchor-%d", i), msg.ToolCallID)
+			assert.Equal(t, len(largePayload), msg.ContentBytes)
+			assert.True(t, msg.ContentTruncated)
+			assert.Equal(t, len(msg.Content), msg.ReturnedBytes)
+			totalReturned += msg.ReturnedBytes
+		}
+		assert.LessOrEqual(t, totalReturned, defaultContentLimit)
+	})
 }
