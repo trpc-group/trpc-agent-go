@@ -111,7 +111,7 @@ func EventAllowed(
 	evt *event.Event,
 	roleFilter map[model.Role]struct{},
 ) bool {
-	_, role, ok := ExtractEventText(evt)
+	role, ok := eventWindowRole(evt)
 	if !ok {
 		return false
 	}
@@ -120,6 +120,61 @@ func EventAllowed(
 	}
 	_, ok = roleFilter[role]
 	return ok
+}
+
+func eventWindowRole(evt *event.Event) (model.Role, bool) {
+	if evt == nil || evt.Response == nil || evt.Response.IsPartial ||
+		len(evt.Response.Choices) == 0 {
+		return "", false
+	}
+	if !hasToolResultChoice(evt.Response.Choices) {
+		msg := evt.Response.Choices[0].Message
+		role, ok := effectiveMessageRole(msg)
+		if !ok || !hasUsableMessageText(msg) {
+			return "", false
+		}
+		return role, true
+	}
+	for _, choice := range evt.Response.Choices {
+		msg := choice.Message
+		if !isToolResultMessage(msg) {
+			continue
+		}
+		role, ok := effectiveMessageRole(msg)
+		if ok && hasUsableMessageText(msg) {
+			return role, true
+		}
+	}
+	return "", false
+}
+
+func effectiveMessageRole(msg model.Message) (model.Role, bool) {
+	if len(msg.ToolCalls) > 0 {
+		return "", false
+	}
+	role := msg.Role
+	if role == "" {
+		role = model.RoleAssistant
+	}
+	if msg.ToolID != "" || role == model.RoleTool {
+		role = model.RoleTool
+	}
+	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
+		return "", false
+	}
+	return role, true
+}
+
+func hasUsableMessageText(msg model.Message) bool {
+	if strings.TrimSpace(msg.Content) != "" {
+		return true
+	}
+	for _, part := range msg.ContentParts {
+		if part.Text != nil && strings.TrimSpace(*part.Text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isToolResultMessage(msg model.Message) bool {
@@ -177,18 +232,8 @@ func ExtractEventText(
 func extractMessageText(
 	msg model.Message,
 ) (string, model.Role, bool) {
-	if len(msg.ToolCalls) > 0 {
-		return "", "", false
-	}
-
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
+	role, ok := effectiveMessageRole(msg)
+	if !ok {
 		return "", "", false
 	}
 

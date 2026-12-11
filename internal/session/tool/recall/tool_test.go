@@ -1999,12 +1999,11 @@ func TestSearchTool_SnippetReservesSpaceForMatchWithPrecedingParallelTools(
 	assert.True(t, truncated)
 	assert.LessOrEqual(t, utf8.RuneCountInString(snippet), maxSnippetLength)
 	assert.Contains(t, snippet, "[match] assistant: target match answer")
-	assert.True(
-		t,
-		strings.Index(snippet, "tool: tool_1:") <
-			strings.Index(snippet, "[match] assistant: target match answer"),
-		"preceding context should remain before the match line",
-	)
+	prevIdx := strings.Index(snippet, "tool: tool_1:")
+	matchIdx := strings.Index(snippet, "[match] assistant: target match answer")
+	require.GreaterOrEqual(t, prevIdx, 0, "preceding tool line should be present")
+	require.GreaterOrEqual(t, matchIdx, 0, "match line should be present")
+	assert.Less(t, prevIdx, matchIdx, "preceding context should remain before the match line")
 
 	// Verify CJK preceding parallel results also keep the match line and valid UTF-8.
 	cjkPrev := prevEvent

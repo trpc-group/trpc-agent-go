@@ -307,6 +307,27 @@ func TestMakeRoleFilterAndExtractEventText(t *testing.T) {
 	}
 	_, _, ok = ExtractEventText(&emptyToolsEvt)
 	require.False(t, ok)
+	require.False(t, EventAllowed(&emptyToolsEvt, nil))
+	require.True(t, EventAllowed(&mixedToolEvt, MakeRoleFilter([]model.Role{model.RoleTool})))
+	require.False(t, EventAllowed(nil, nil))
+
+	partText := "from parts"
+	partsEvt := event.Event{
+		ID: "parts-allowed",
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role: model.RoleUser,
+					ContentParts: []model.ContentPart{
+						{Type: model.ContentTypeText},
+						{Type: model.ContentTypeText, Text: &partText},
+					},
+				},
+			}},
+		},
+	}
+	require.True(t, EventAllowed(&partsEvt, MakeRoleFilter([]model.Role{model.RoleUser})))
+	require.False(t, EventAllowed(&evt, nil))
 }
 
 func testEvent(id string, role model.Role, content string) event.Event {

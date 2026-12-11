@@ -503,18 +503,44 @@ func compactSnippetTextWithTruncation(
 	text string,
 	limit int,
 ) (string, bool) {
-	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
-	if text == "" || limit <= 0 {
+	if limit <= 0 || text == "" {
 		return "", false
 	}
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text, false
+
+	buf := make([]rune, 0, min(limit, len(text)))
+	pendingSpace := false
+	truncated := false
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			if len(buf) > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			if len(buf) >= limit {
+				truncated = true
+				break
+			}
+			buf = append(buf, ' ')
+			pendingSpace = false
+		}
+		if len(buf) >= limit {
+			truncated = true
+			break
+		}
+		buf = append(buf, r)
+	}
+	if len(buf) == 0 {
+		return "", false
+	}
+	if !truncated {
+		return string(buf), false
 	}
 	if limit <= 3 {
-		return string(runes[:limit]), true
+		return string(buf), true
 	}
-	return string(runes[:limit-3]) + "...", true
+	return string(buf[:limit-3]) + "...", true
 }
 
 func searchResultContext(

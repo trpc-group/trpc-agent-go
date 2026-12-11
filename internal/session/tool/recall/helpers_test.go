@@ -1948,4 +1948,25 @@ func TestParallelToolAndSnippetEdgeBranches(t *testing.T) {
 	assert.Contains(t, tinySnippet, "[match] assistant: "+strings.Repeat("z", 80))
 	assert.NotContains(t, tinySnippet, "skipped")
 	assert.Equal(t, 2, strings.Count(tinySnippet, "\n"))
+
+	// Verify streaming snippet compaction matches whitespace collapsing and truncation edges.
+	out, trunc := compactSnippetTextWithTruncation("   \t\n  ", 10)
+	assert.Empty(t, out)
+	assert.False(t, trunc)
+
+	out, trunc = compactSnippetTextWithTruncation("  hello\t\nworld   ", 11)
+	assert.Equal(t, "hello world", out)
+	assert.False(t, trunc)
+
+	out, trunc = compactSnippetTextWithTruncation("abcd   ef", 4)
+	assert.Equal(t, "a...", out)
+	assert.True(t, trunc)
+
+	out, trunc = compactSnippetTextWithTruncation("ab   cd", 3)
+	assert.Equal(t, "ab ", out)
+	assert.True(t, trunc)
+
+	out, trunc = compactSnippetTextWithTruncation("你\t好  世\n界", 5)
+	assert.Equal(t, "你 ...", out)
+	assert.True(t, trunc)
 }
