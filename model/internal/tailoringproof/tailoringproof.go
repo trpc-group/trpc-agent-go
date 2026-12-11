@@ -11,18 +11,27 @@ package tailoringproof
 
 import "context"
 
+// Kind identifies what the built-in strategy proved about the request change.
+type Kind uint8
+
+const (
+	Unknown Kind = iota
+	NormalizedOnly
+	BudgetCrop
+)
+
 type observerKey struct{}
 
-// WithObserver observes a verified budget-only deletion, if one occurs.
-func WithObserver(ctx context.Context, observe func()) context.Context {
+// WithObserver observes a classified built-in tailoring change.
+func WithObserver(ctx context.Context, observe func(Kind)) context.Context {
 	return context.WithValue(ctx, observerKey{}, observe)
 }
 
 // Observer returns the request-local observer; normal callers have none.
-func Observer(ctx context.Context) func() {
+func Observer(ctx context.Context) func(Kind) {
 	if ctx == nil {
 		return nil
 	}
-	observe, _ := ctx.Value(observerKey{}).(func())
+	observe, _ := ctx.Value(observerKey{}).(func(Kind))
 	return observe
 }

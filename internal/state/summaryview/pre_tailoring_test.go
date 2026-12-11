@@ -20,7 +20,7 @@ import (
 )
 
 func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
-	for _, mode := range []string{"root", "no-budget-proof", "child", "foreign-event", "orphaned-tool", "tool-callback-rewrite", "text-callback-rewrite"} {
+	for _, mode := range []string{"root", "preserved-after-next-tool-iteration", "normalized-only", "no-budget-proof", "child", "foreign-event", "orphaned-tool", "tool-callback-rewrite", "text-callback-rewrite"} {
 		t.Run(mode, func(t *testing.T) {
 			inv := agent.NewInvocation()
 			inv.Session = &session.Session{ID: "session", AppName: "app"}
@@ -59,20 +59,45 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 				msgs[0].Content = "redacted"
 			}
 			Finalize(inv, &model.Request{Messages: msgs}, 100)
-			InvalidateAfterTailoring(inv, mode != "no-budget-proof", 0)
+			if mode == "normalized-only" {
+				RetainAfterNormalization(inv)
+			} else {
+				InvalidateAfterTailoring(inv, mode != "no-budget-proof", 0)
+			}
+			if mode == "preserved-after-next-tool-iteration" {
+				// The next tool/model pass rebuilds the ordinary request.
+				Clear(inv)
+				AttachProjection(inv, v)
+				Finalize(inv, &model.Request{Messages: msgs}, 100)
+				RetainAfterNormalization(inv)
+			}
 			normal, ok := Snapshot(inv)
 			require.True(t, ok)
 			require.False(t, normal.Bound)
 			async, ok := SnapshotForAsyncSummary(inv)
 			require.True(t, ok)
-			require.Equal(t, mode == "root", IsPreTailoring(ContextWithView(context.Background(), async)))
-			if mode == "root" {
+			recovery := mode == "root" || mode == "preserved-after-next-tool-iteration"
+			require.Equal(t, recovery, IsPreTailoring(ContextWithView(context.Background(), async)))
+			if mode == "normalized-only" {
+				require.True(t, async.Bound)
+				require.Len(t, async.Items, 5)
+			}
+			if recovery {
 				require.Len(t, async.Items, 4)
 				require.Equal(t, "authorized result", async.Items[2].EffectiveEvent.Choices[0].Message.Content)
 				require.Equal(t, v.Items[3].Boundary, async.Items[3].Boundary)
 				async.Items[2].EffectiveEvent.Choices[0].Message.Content = "mutated snapshot"
 				again, _ := SnapshotForAsyncSummary(inv)
 				require.Equal(t, "authorized result", again.Items[2].EffectiveEvent.Choices[0].Message.Content)
+				if mode == "preserved-after-next-tool-iteration" {
+					MarkPreTailoringRejected(inv)
+					kept, ok := SnapshotForAsyncSummary(inv)
+					require.True(t, ok, "later request rejection cannot erase proven earlier history")
+					require.True(t, IsPreTailoring(ContextWithView(context.Background(), kept)))
+					inv.Session.UserID = "different user"
+					_, ok = SnapshotForAsyncSummary(inv)
+					require.False(t, ok, "frozen candidate cannot cross scope")
+				}
 			}
 		})
 	}

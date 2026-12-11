@@ -62,7 +62,7 @@ func TestMiddleOutSyntheticIMAShapedBudgetCollapse(t *testing.T) {
 
 	strategy := NewMiddleOutStrategy(counter)
 	pureCrop := false
-	outbound, err := strategy.TailorMessages(tailoringproof.WithObserver(ctx, func() { pureCrop = true }), source, mainBudget)
+	outbound, err := strategy.TailorMessages(tailoringproof.WithObserver(ctx, func(kind tailoringproof.Kind) { pureCrop = kind == tailoringproof.BudgetCrop }), source, mainBudget)
 	require.NoError(t, err)
 	plain, err := strategy.TailorMessages(ctx, source, mainBudget)
 	require.NoError(t, err)

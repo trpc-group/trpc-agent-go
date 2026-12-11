@@ -829,7 +829,7 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 			maxInputTokens,
 		)
 	}
-	pureBudgetCrop := false
+	kind := tailoringproof.Unknown
 	before := statecopy.Messages(request.Messages)
 	defer func() {
 		if reflect.DeepEqual(before, request.Messages) {
@@ -837,7 +837,8 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 		}
 		record := imodelrequest.TokenTailoringRecord{
 			Provider: "openai.Model", MaxInputTokens: maxInputTokens,
-			BeforeMessages: len(before), AfterMessages: len(request.Messages), PureBudgetCrop: pureBudgetCrop,
+			BeforeMessages: len(before), AfterMessages: len(request.Messages),
+			PureBudgetCrop: kind == tailoringproof.BudgetCrop, NormalizedOnly: kind == tailoringproof.NormalizedOnly,
 		}
 		if rejection != preTailoringNotRequested {
 			record.PreTailoringRejection = rejection
@@ -850,11 +851,11 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 	// Require the exact built-in type. Embedding or delegating to MiddleOut
 	// must not mint proof for an arbitrary strategy that can rewrite input.
 	if _, builtIn := m.tailoringStrategy.(*model.MiddleOutStrategy); builtIn && rejection == "" {
-		tailoringCtx = tailoringproof.WithObserver(ctx, func() { pureBudgetCrop = true })
+		tailoringCtx = tailoringproof.WithObserver(ctx, func(k tailoringproof.Kind) { kind = k })
 	}
 	tailored, err := m.tailoringStrategy.TailorMessages(tailoringCtx, request.Messages, maxInputTokens)
 	if err != nil {
-		pureBudgetCrop = false
+		kind = tailoringproof.Unknown
 		if len(tailored) > 0 {
 			log.WarnContext(
 				ctx,
@@ -874,9 +875,9 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 		return
 	}
 
-	modeltailoring.ApplyResult(
-		ctx, "openai.Model", request, tailored,
-	)
+	if !modeltailoring.ApplyResult(ctx, "openai.Model", request, tailored) {
+		kind = tailoringproof.Unknown
+	}
 }
 
 // InputTokenBudget returns the same input budget used by token tailoring.

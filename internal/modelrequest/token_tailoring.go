@@ -54,6 +54,7 @@ type TokenTailoringRecord struct {
 	BeforeMessages        int
 	AfterMessages         int
 	PureBudgetCrop        bool
+	NormalizedOnly        bool
 	PreTailoringRejection string
 }
 

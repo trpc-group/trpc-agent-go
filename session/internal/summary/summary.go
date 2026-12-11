@@ -958,11 +958,25 @@ func CreateSessionSummaryWithCascade(
 	createSummaryFunc func(context.Context, *session.Session, string, bool) error,
 ) error {
 	if summaryview.IsPreTailoring(ctx) {
-		// Any backend reaching this fallback without an async worker must
-		// not execute the opt-in recovery on the request goroutine.
+		// A fallback without an async worker must not run recovery on the
+		// request goroutine.
 		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
+	if summaryview.IsNormalizationAsyncOnly(ctx) {
+		return nil
+	}
+	return createSessionSummaryWithCascade(ctx, sess, filterKey, force, policy, createSummaryFunc)
+}
+
+func createSessionSummaryWithCascade(
+	ctx context.Context,
+	sess *session.Session,
+	filterKey string,
+	force bool,
+	policy SummaryDispatchPolicy,
+	createSummaryFunc func(context.Context, *session.Session, string, bool) error,
+) error {
 	targets := policy.SummaryTargets(filterKey)
 	if len(targets) == 0 {
 		return nil

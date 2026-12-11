@@ -2844,11 +2844,6 @@ func (r *runner) handleEventPersistence(
 }
 
 func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {
-	// The adapter already reported this recovery candidate as unsafe; do
-	// not enqueue the same unbound projection and log it a second time.
-	if summaryview.PreTailoringRejected(invocation) {
-		return
-	}
 	// Use EnqueueSummaryJob for true asynchronous processing.
 	// Prefer filter-specific summarization to avoid scanning all filters.
 	summaryCtx, summarySpan, summaryStarted := startRunnerLatencySpan(
@@ -2865,6 +2860,11 @@ func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.
 	}
 	if view, ok := summaryview.SnapshotForAsyncSummary(invocation); ok {
 		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
+	} else if summaryview.PreTailoringRejected(invocation) {
+		// No earlier verified candidate survives and the adapter already
+		// diagnosed this view; avoid reporting the same failure twice.
+		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
+		return
 	}
 	if err := r.sessionService.EnqueueSummaryJob(
 		summaryCtx, persistSession, agentEvent.FilterKey, false,

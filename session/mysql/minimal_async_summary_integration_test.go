@@ -55,6 +55,15 @@ func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 	t.Run("SDK rewrite stays request scoped", func(t *testing.T) {
 		assertMinimalAsyncSummary(t, true, false, false, "rewrite")
 	})
+	t.Run("protocol normalization below budget", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, true, "normalize-only")
+	})
+	t.Run("normalization does not fall back to synchronous summary", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, false, false, true, "normalize-only")
+	})
+	t.Run("budget crop with surviving protocol normalization", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "crop-normalize")
+	})
 }
 
 func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireMode string) {
@@ -64,7 +73,13 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	const primaryBudget = 400
+	primaryBudget := 400
+	normalizeOnly := wireMode == "normalize-only"
+	cropNormalize := wireMode == "crop-normalize"
+	rawSDK := wireMode == "inspect" || wireMode == "rewrite"
+	if normalizeOnly {
+		primaryBudget = 20_000
+	}
 	summaryBudget := 2100
 	if fitsRaw {
 		summaryBudget = 14000
@@ -105,6 +120,14 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		require.NoError(t, svc.AppendEvent(ctx, sess, e))
 		return e.ID
 	}
+	if cropNormalize {
+		appendMsg(model.NewUserMessage("small preceding question"))
+		appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "call-small", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+		}}})
+		appendMsg(model.Message{Role: model.RoleTool, ToolID: "call-small", ToolName: "lookup", Content: "small result"})
+		appendMsg(model.NewAssistantMessage("small answer"))
+	}
 	appendMsg(model.NewUserMessage("A user fact " + strings.Repeat("sea ", 100)))
 	arguments, err := json.Marshal(map[string]string{"q": strings.Repeat("x ", 200)})
 	require.NoError(t, err)
@@ -120,7 +143,7 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget),
 	}
 	var sawMiddleware, sawTransport, sawSDKDeadline atomic.Int32
-	if wireMode != "" {
+	if rawSDK {
 		const sdkTimeout = 4 * time.Second
 		client := &http.Client{
 			Timeout: 6 * time.Second,
@@ -212,7 +235,17 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	waitDone(run("new question"))
 	select {
 	case first := <-mainHTTP:
-		require.Len(t, first, 2)
+		if normalizeOnly || cropNormalize {
+			require.Len(t, first, 6)
+			require.Equal(t, " ", first[2].Content)
+			want := "call-large"
+			if cropNormalize {
+				want = "call-small"
+			}
+			require.Equal(t, want, first[2].ToolCalls[0].ID)
+		} else {
+			require.Len(t, first, 2)
+		}
 		expected := "new question"
 		if wireMode == "rewrite" {
 			expected = "MIDDLEWARE REWROTE INPUT"
@@ -222,7 +255,7 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		t.Fatal(ctx.Err())
 	}
 
-	if wireMode != "" {
+	if rawSDK {
 		require.EqualValues(t, 1, sawMiddleware.Load(), "inspection middleware must actually run")
 		require.EqualValues(t, 1, sawTransport.Load(), "custom HTTP transport must actually run")
 		require.EqualValues(t, 1, sawSDKDeadline.Load(), "middleware must see the tighter SDK request timeout")
@@ -236,7 +269,11 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		waitDone(run("follow up"))
 		select {
 		case second := <-mainHTTP:
-			require.Len(t, second, 2)
+			if normalizeOnly {
+				require.Greater(t, len(second), 2)
+			} else {
+				require.Len(t, second, 2)
+			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
@@ -277,7 +314,10 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	unblock()
 	require.Eventually(t, func() bool {
 		now, err := svc.GetSession(ctx, key)
-		return err == nil && now.Summaries["app"] != nil && now.Summaries["app"].Boundary.LastEventID == end
+		if err != nil || now.Summaries["app"] == nil || now.Summaries["app"].Boundary == nil {
+			return false
+		}
+		return normalizeOnly || now.Summaries["app"].Boundary.LastEventID == end
 	}, 6*time.Second, 20*time.Millisecond)
 	current, err := svc.GetSession(ctx, key)
 	require.NoError(t, err)
@@ -295,12 +335,16 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	waitDone(run("follow up"))
 	select {
 	case second := <-mainHTTP:
-		require.Greater(t, len(second), 2, "raw current prior turn survived, so the old crop did not repeat")
+		if !normalizeOnly {
+			require.Greater(t, len(second), 2, "raw current prior turn survived, so the old crop did not repeat")
+		}
 		raw, err := json.Marshal(second)
 		require.NoError(t, err)
 		require.Contains(t, string(raw), "recovery checkpoint")
-		require.Contains(t, string(raw), "new question")
-		require.Contains(t, string(raw), "Main answer")
+		if !normalizeOnly {
+			require.Contains(t, string(raw), "new question")
+			require.Contains(t, string(raw), "Main answer")
+		}
 		require.NotContains(t, string(raw), "A user fact", "the old raw round was replaced by the summary, not sent alongside it")
 		require.NotContains(t, string(raw), "MIDDLE MUST NOT REACH MODEL")
 	case <-ctx.Done():

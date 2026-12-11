@@ -1530,6 +1530,14 @@ projection. Oversized paired tool results may be shortened in the summary
 copy with an explicit omission marker based on the full rendered budget.
 The original event is not changed.
 
+The built-in MiddleOut message validator can insert an empty-content
+placeholder even when the request fits the budget. This does not invalidate
+the existing asynchronous summary view. If old rounds were cropped as well,
+the worker recovers from the same bound history. A later tool iteration does
+not erase an earlier verified candidate for the same invocation and session.
+An unpaired historical tool group or a mismatch in event ownership is not
+silently treated as valid recovery input.
+
 Use one segment when the whole authorized history fits as-is or with tool
 projection. Otherwise, advance only across a proven safe boundary with complete
 tool groups. Each write saves the summary and cutoff together. Continue only

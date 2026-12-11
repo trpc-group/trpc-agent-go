@@ -61,7 +61,7 @@ type contextKey struct{}
 type invocationState struct {
 	view                 *View
 	bindingInvalidated   bool
-	preTailoring         *View
+	normalizedAsync      *frozenCandidate
 	preTailoringRejected bool
 }
 
@@ -103,6 +103,7 @@ type View struct {
 	BindingReason               string
 	exactBinding                bool
 	preTailoring                bool
+	normalizationAsyncOnly      bool
 	preTailoringSummaryMaxCalls int
 	preTailoringRun             *PreTailoringRun
 }
@@ -408,8 +409,7 @@ func HasPreTailoringBindingMismatch(inv *agent.Invocation) bool {
 }
 
 func preTailoringRootView(inv *agent.Invocation) *View {
-	if inv == nil || inv.Session == nil || inv.ParentMetadata != nil || inv.GetParentInvocation() != nil ||
-		inv.AgentName == "" || inv.Branch != inv.AgentName {
+	if !isPreTailoringRoot(inv) {
 		return nil
 	}
 	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
@@ -421,6 +421,27 @@ func preTailoringRootView(inv *agent.Invocation) *View {
 		return nil
 	}
 	return v
+}
+
+func isPreTailoringRoot(inv *agent.Invocation) bool {
+	return inv != nil && inv.Session != nil && inv.ParentMetadata == nil && inv.GetParentInvocation() == nil &&
+		inv.AgentName != "" && inv.Branch == inv.AgentName
+}
+
+// RetainAfterNormalization lets only asynchronous summary read the original
+// bound view across a verified, content-preserving protocol normalization.
+func RetainAfterNormalization(inv *agent.Invocation) {
+	if !CanRetainPreTailoring(inv) {
+		InvalidateBinding(inv)
+		return
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	next := *state.view
+	next.Bound = false
+	next.BindingReason = BindingReasonInvalidated
+	normalized := *state.view
+	normalized.normalizationAsyncOnly = true
+	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true, normalizedAsync: freezeTailoringCandidate(inv, &normalized)})
 }
 
 // MatchesPreTailoringRequest compares the adapter's input to the already
@@ -441,10 +462,12 @@ func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool 
 
 // InvalidateAfterTailoring keeps a proven ordered budget deletion separate
 // from the already-authorized pre-crop history. Unknown mutations discard it.
-func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls int) {
+// It returns a stable reason if an otherwise proven crop could not be
+// recovered because its historical event groups or ownership were invalid.
+func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls int) string {
 	if !budgetCrop || !CanRetainPreTailoring(inv) {
 		InvalidateBinding(inv)
-		return
+		return ""
 	}
 	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
 	retained := *state.view
@@ -454,20 +477,20 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 	}
 	if lastUser <= 0 {
 		InvalidateBinding(inv)
-		return
+		return ""
 	}
 	retained.Items = retained.Items[:lastUser]
-	if !completeToolPairs(retained.Items) {
-		InvalidateBinding(inv)
-		return
-	}
 	for _, item := range retained.Items {
 		e := item.EffectiveEvent
 		if item.Boundary.EventID == "" || item.Boundary.EventID != e.ID || !item.Boundary.Timestamp.Equal(e.Timestamp) ||
 			e.FilterKey != retained.FilterKey || e.Branch != inv.Branch || e.ParentMetadata != nil || e.ParentInvocationID != "" {
 			InvalidateBinding(inv)
-			return
+			return "historical_scope_mismatch"
 		}
+	}
+	if !completeToolPairs(retained.Items) {
+		InvalidateBinding(inv)
+		return "incomplete_historical_tool_group"
 	}
 	retained.preTailoring = true
 	retained.preTailoringRun, _ = agent.GetStateValue[*PreTailoringRun](inv, preTailoringRunKey)
@@ -476,7 +499,9 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 	next := *state.view
 	next.Bound = false
 	next.BindingReason = BindingReasonInvalidated
-	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true, preTailoring: &retained})
+	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true})
+	storePreTailoringCandidate(inv, &retained)
+	return ""
 }
 
 func completeToolPairs(items []Item) bool {
@@ -529,13 +554,28 @@ func PreTailoringRejected(inv *agent.Invocation) bool {
 // SnapshotForAsyncSummary is the sole entry point that may recover the
 // authorized pre-tailoring projection. Synchronous summaries use Snapshot.
 func SnapshotForAsyncSummary(inv *agent.Invocation) (*View, bool) {
-	if inv != nil {
-		state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
-		if ok && state != nil && state.preTailoring != nil {
-			return cloneView(state.preTailoring), true
+	if v := preTailoringCandidate(inv); v != nil {
+		return cloneView(v), true
+	}
+	if PreTailoringRejected(inv) {
+		return nil, false
+	}
+	if state, _ := agent.GetStateValue[*invocationState](inv, stateKey); state != nil {
+		if v := state.normalizedAsync.checkedView(inv); v != nil {
+			return cloneView(v), true
 		}
 	}
 	return Snapshot(inv)
+}
+
+// IsNormalizationAsyncOnly reports a summary view retained only for an
+// asynchronous worker after harmless model-input normalization.
+func IsNormalizationAsyncOnly(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(contextKey{}).(*View)
+	return v != nil && v.normalizationAsyncOnly
 }
 
 // IsPreTailoring reports whether ctx carries an approved pre-tailoring view.

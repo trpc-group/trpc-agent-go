@@ -539,29 +539,33 @@ func startOfUserToolGroup(messages []Message, last int) int {
 // Preserves system message and last turn, removes messages from the middle.
 func (s *MiddleOutStrategy) TailorMessages(ctx context.Context, messages []Message, maxTokens int) ([]Message, error) {
 	observe := tailoringproof.Observer(ctx)
-	tailored, pure, err := s.tailorMessages(ctx, messages, maxTokens, observe != nil)
-	if pure {
-		observe()
+	tailored, kind, err := s.tailorMessages(ctx, messages, maxTokens, observe != nil)
+	if kind != tailoringproof.Unknown {
+		observe(kind)
 	}
 	return tailored, err
 }
 
-func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Message, maxTokens int, observe bool) ([]Message, bool, error) {
+func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Message, maxTokens int, observe bool) ([]Message, tailoringproof.Kind, error) {
 	if len(messages) == 0 {
-		return nil, false, nil
+		return nil, tailoringproof.Unknown, nil
 	}
 
 	prefixSum := buildPrefixSum(ctx, s.tokenCounter, messages)
 
 	totalTokens := prefixSum[len(messages)]
 	if totalTokens <= maxTokens {
-		return validateAndFixMessageSequence(messages), false, nil
+		final := validateAndFixMessageSequence(messages)
+		if observe && safeTailoringNormalization(messages, final) {
+			return final, tailoringproof.NormalizedOnly, nil
+		}
+		return final, tailoringproof.Unknown, nil
 	}
 
 	preservedHead := calculatePreservedHeadCount(messages)
 	rounds := buildUserAnchoredRounds(messages, preservedHead)
 	if len(rounds) == 0 {
-		return validateAndFixMessageSequence(messages[:preservedHead]), false, nil
+		return validateAndFixMessageSequence(messages[:preservedHead]), tailoringproof.Unknown, nil
 	}
 
 	keep := make([]bool, len(rounds))
@@ -604,8 +608,42 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 
 	result := buildRoundTailoredResult(messages, preservedHead, rounds, keep)
 	final, err := ensureTailoredWithinBudget(ctx, s.tokenCounter, validateAndFixMessageSequence(result), maxTokens)
-	pure := observe && err == nil && len(final) < len(messages) && removedRound && reflect.DeepEqual(result, final)
-	return final, pure, err
+	if observe && err == nil && len(final) < len(messages) && removedRound && safeTailoringNormalization(result, final) {
+		return final, tailoringproof.BudgetCrop, nil
+	}
+	return final, tailoringproof.Unknown, err
+}
+
+// safeTailoringNormalization recognizes only the validator's non-empty
+// placeholder and removal of completely empty user/assistant messages. Tool
+// identity, text, native data and order must remain unchanged. This also
+// rejects ensureTailoredWithinBudget's unproved fallback suffix.
+func safeTailoringNormalization(before, after []Message) bool {
+	j := 0
+	for _, original := range before {
+		if j < len(after) {
+			current := after[j]
+			if reflect.DeepEqual(original, current) {
+				j++
+				continue
+			}
+			if original.Content == "" && current.Content == nonEmptyContentPlaceholder &&
+				original.ProviderData == nil &&
+				(len(original.ContentParts) != 0 || len(original.ToolCalls) != 0 || original.ReasoningContent != "") {
+				original.Content = nonEmptyContentPlaceholder
+				if reflect.DeepEqual(original, current) {
+					j++
+					continue
+				}
+				original.Content = ""
+			}
+		}
+		if (original.Role != RoleUser && original.Role != RoleAssistant) ||
+			!reflect.DeepEqual(original, Message{Role: original.Role}) {
+			return false
+		}
+	}
+	return j == len(after)
 }
 
 // HeadOutStrategy deletes messages from the head (oldest first) until within limit.

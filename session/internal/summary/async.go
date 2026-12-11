@@ -237,6 +237,6 @@ func (w *AsyncSummaryWorker) runJob(job *summaryJob) error {
 		return w.runPreTailoringJob(ctx, job)
 	}
 
-	return CreateSessionSummaryWithCascade(ctx, job.session, job.filterKey,
+	return createSessionSummaryWithCascade(ctx, job.session, job.filterKey,
 		job.force, w.config.SummaryDispatchPolicy, w.config.CreateSummaryFunc)
 }

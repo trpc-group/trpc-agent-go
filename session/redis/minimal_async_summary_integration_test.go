@@ -59,6 +59,15 @@ func TestMinimalAsyncSummaryRealRedis(t *testing.T) {
 			async: true, expectSummary: true, rawSDKHTTPStack: true, rewriteMessages: true,
 		})
 	})
+	t.Run("protocol normalization below budget", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, normalizeOnly: true})
+	})
+	t.Run("normalization does not fall back to synchronous summary", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{normalizeOnly: true})
+	})
+	t.Run("budget crop with surviving protocol normalization", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, cropNormalize: true})
+	})
 }
 
 type minimalAsyncSummaryFixture struct {
@@ -66,6 +75,8 @@ type minimalAsyncSummaryFixture struct {
 	expectSummary   bool
 	rawSDKHTTPStack bool
 	rewriteMessages bool
+	normalizeOnly   bool
+	cropNormalize   bool
 }
 
 const minimalSummaryRewrittenSystem = "system changed by SDK middleware"
@@ -146,7 +157,10 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	url := minimalSummaryRealRedisURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	t.Cleanup(cancel)
-	const primaryBudget, summaryBudget = 400, 2100
+	primaryBudget, summaryBudget := 400, 2100
+	if fixture.normalizeOnly {
+		primaryBudget, summaryBudget = 20_000, 14_000
+	}
 	mainHTTP, summaryHTTP := make(chan []model.Message, 4), make(chan []model.Message, 4)
 	release := make(chan struct{})
 	server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, release, primaryBudget, summaryBudget)
@@ -193,6 +207,14 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 			Choices: []model.Choice{{Message: msg}}}
 		require.NoError(t, svc.AppendEvent(ctx, sess, e))
 		return e.ID
+	}
+	if fixture.cropNormalize {
+		appendMsg(model.NewUserMessage("small preceding question"))
+		appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "call-small", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+		}}})
+		appendMsg(model.Message{Role: model.RoleTool, ToolID: "call-small", ToolName: "lookup", Content: "small result"})
+		appendMsg(model.NewAssistantMessage("small answer"))
 	}
 	appendMsg(model.NewUserMessage("A user fact " + strings.Repeat("sea ", 100)))
 	arguments, err := json.Marshal(map[string]string{"q": strings.Repeat("x ", 200)})
@@ -253,7 +275,17 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	done := run("new question")
 	select {
 	case first := <-mainHTTP:
-		require.Len(t, first, 2)
+		if fixture.normalizeOnly || fixture.cropNormalize {
+			require.Len(t, first, 6)
+			require.Equal(t, " ", first[2].Content)
+			want := "call-large"
+			if fixture.cropNormalize {
+				want = "call-small"
+			}
+			require.Equal(t, want, first[2].ToolCalls[0].ID)
+		} else {
+			require.Len(t, first, 2)
+		}
 		require.Equal(t, "new question", first[len(first)-1].Content)
 		wantSystem := "instructions"
 		if fixture.rewriteMessages {
@@ -261,7 +293,9 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		}
 		require.Equal(t, wantSystem, first[0].Content)
 		for _, m := range first {
-			require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+			if !fixture.normalizeOnly {
+				require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+			}
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
@@ -272,13 +306,19 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		waitDone(run("follow up"))
 		select {
 		case second := <-mainHTTP:
-			require.Len(t, second, 2)
+			if fixture.normalizeOnly {
+				require.Greater(t, len(second), 2)
+			} else {
+				require.Len(t, second, 2)
+			}
 			require.Equal(t, "follow up", second[len(second)-1].Content)
 			if fixture.rewriteMessages {
 				require.Equal(t, minimalSummaryRewrittenSystem, second[0].Content)
 			}
-			for _, m := range second {
-				require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+			if !fixture.normalizeOnly {
+				for _, m := range second {
+					require.NotContains(t, m.Content, "MIDDLE MUST NOT REACH MODEL")
+				}
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
@@ -304,12 +344,20 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	require.NotEmpty(t, summaryRequest)
 	text := summaryRequest[len(summaryRequest)-1].Content
 	next := 0
-	for _, want := range []string{"A user fact", "Called tool: lookup", "lookup returned:", "START FACT", "middle omitted", "END FACT", "OLD ROUND END"} {
+	wantText := []string{"A user fact", "Called tool: lookup", "lookup returned:", "START FACT", "END FACT", "OLD ROUND END"}
+	if !fixture.normalizeOnly {
+		wantText = append(wantText[:4], append([]string{"middle omitted"}, wantText[4:]...)...)
+	}
+	for _, want := range wantText {
 		offset := strings.Index(text[next:], want)
 		require.NotEqual(t, -1, offset, "missing or out-of-order summary text: %q", want)
 		next += offset + len(want)
 	}
-	require.NotContains(t, text, "MIDDLE MUST NOT REACH MODEL")
+	if fixture.normalizeOnly {
+		require.Contains(t, text, "MIDDLE MUST NOT REACH MODEL")
+	} else {
+		require.NotContains(t, text, "MIDDLE MUST NOT REACH MODEL")
+	}
 	require.NotContains(t, text, minimalSummaryRewrittenSystem)
 	before, err := svc.GetSession(ctx, key)
 	require.NoError(t, err)
@@ -321,7 +369,7 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 			return false
 		}
 		stored := now.Summaries[key.AppName]
-		return stored != nil && stored.Boundary != nil && stored.Boundary.LastEventID == end
+		return stored != nil && stored.Boundary != nil && (fixture.normalizeOnly || stored.Boundary.LastEventID == end)
 	}, 6*time.Second, 20*time.Millisecond)
 	current, err := svc.GetSession(ctx, key)
 	require.NoError(t, err)
@@ -331,13 +379,17 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	waitDone(run("follow up"))
 	select {
 	case second := <-mainHTTP:
-		require.Greater(t, len(second), 2, "raw current prior turn survived, so the old crop did not repeat")
+		if !fixture.normalizeOnly {
+			require.Greater(t, len(second), 2, "raw current prior turn survived, so the old crop did not repeat")
+		}
 		require.Equal(t, "follow up", second[len(second)-1].Content)
 		raw, err := json.Marshal(second)
 		require.NoError(t, err)
 		require.Contains(t, string(raw), "recovery checkpoint")
-		require.Contains(t, string(raw), "new question")
-		require.Contains(t, string(raw), "Main answer")
+		if !fixture.normalizeOnly {
+			require.Contains(t, string(raw), "new question")
+			require.Contains(t, string(raw), "Main answer")
+		}
 		require.NotContains(t, string(raw), "call-large")
 		require.NotContains(t, string(raw), "MIDDLE MUST NOT REACH MODEL")
 	case <-ctx.Done():

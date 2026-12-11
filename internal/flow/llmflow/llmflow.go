@@ -2956,7 +2956,17 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 			if summaryview.PreTailoringRejected(invocation) {
 				return
 			}
-			summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop, f.preTailoringSummaryMaxCalls)
+			if recoverPreTailoring && record.NormalizedOnly {
+				summaryview.RetainAfterNormalization(invocation)
+			} else {
+				reason := summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop, f.preTailoringSummaryMaxCalls)
+				if reason != "" {
+					summaryview.MarkPreTailoringRejected(invocation)
+					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, RemainingEvents: -1}.Report(ctx)
+					summaryfork.Invalidate(invocation)
+					return
+				}
+			}
 			summaryfork.Invalidate(invocation)
 			if (recoverPreTailoring || mismatchedPreTailoring) && record.AfterMessages < record.BeforeMessages {
 				reason := record.PreTailoringRejection
