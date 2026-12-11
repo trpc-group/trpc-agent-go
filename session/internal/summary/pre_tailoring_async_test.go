@@ -18,6 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/internal/summarycontext"
@@ -171,6 +172,7 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 		{"unmapped stored checkpoint", "unmapped", "partial_failure", "unmapped_boundary", "warn", 1, 6, 1, 2},
 		{"model fails first", "first_fail", "failed", "summary_error", "warn", 0, 6, 1, 2},
 		{"second fails", "second_fail", "partial_failure", "summary_error", "warn", 1, 4, 2, 2},
+		{"first fails before model with token evidence", "input_budget", "failed", "summary_input_unavailable", "warn", 0, 6, 0, 2},
 		{"second fails before model", "second_preflight", "partial_failure", "summary_input_unavailable", "warn", 1, 4, 1, 2},
 		{"unknown success ACK", "unknown", "partial_failure", "unknown_write", "warn", 1, 4, 2, 2},
 		{"competing checkpoint", "stale", "partial_failure", "stale_checkpoint", "debug", 1, 4, 2, 2},
@@ -188,6 +190,9 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
 					calls++
 					switch tc.stop {
+					case "input_budget":
+						return &summarydiag.PreTailoringInputError{Detail: "minimum_prefix_over_budget", InputBudget: 100,
+							FixedPromptTokens: 52, MinGroupPromptTokens: 5000, ProjectedGroupPromptTokens: 101, Cause: errors.New(secretErrorText)}
 					case "panic":
 						panic(secretErrorText)
 					case "budget":
@@ -254,6 +259,9 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 				fmt.Sprintf("model_calls=%d", tc.calls), fmt.Sprintf("model_call_limit=%d", tc.max),
 			} {
 				require.Contains(t, line, field)
+			}
+			if tc.stop == "input_budget" {
+				require.Contains(t, line, "detail=minimum_prefix_over_budget, input_budget=100, fixed_prompt_tokens=52, min_group_prompt_tokens=5000, projected_group_prompt_tokens=101")
 			}
 			require.NotContains(t, line, secretSummaryText)
 			require.NotContains(t, line, secretErrorText)

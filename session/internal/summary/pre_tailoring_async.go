@@ -122,6 +122,15 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		availableBefore := budget.Remaining()
 		if err := w.config.CreateSummaryFunc(attemptCtx, writeSession, job.filterKey, true); err != nil {
 			result.Reason = preTailoringFailure(err, attempt.result, availableBefore-budget.Remaining())
+			if result.Reason == "summary_input_unavailable" {
+				result.Detail = "unclassified_pre_call"
+				var input *summarydiag.PreTailoringInputError
+				if errors.As(err, &input) {
+					result.Detail = input.Detail
+					result.InputBudget, result.FixedPromptTokens = input.InputBudget, input.FixedPromptTokens
+					result.MinGroupPromptTokens, result.ProjectedGroupPromptTokens = input.MinGroupPromptTokens, input.ProjectedGroupPromptTokens
+				}
+			}
 			return err
 		}
 		if attempt.result != PersistStored {

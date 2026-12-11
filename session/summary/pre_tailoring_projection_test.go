@@ -18,6 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummaryscope "trpc.group/trpc-go/trpc-agent-go/session/internal/summaryscope"
@@ -107,9 +108,19 @@ func TestPreTailoringToolProjectionExactBudgetAndImpossible(t *testing.T) {
 	projected := append([]event.Event(nil), sess.Events[:3]...)
 	projected[2] = *marked
 	budget := summaryPrefixRequestTokens(t, s, projected)
+	fixed, err := s.buildStandaloneSummaryRequest(summaryPromptInput{})
+	require.NoError(t, err)
+	fixedTokens, err := countSummaryRequestTokens(ctx, fixed)
+	require.NoError(t, err)
 	s = NewSummarizer(capture, append(opts, WithRequestInputTokenBudget(budget-1))...).(*sessionSummarizer)
-	_, err := s.Summarize(ctx, sess)
-	require.Error(t, err)
+	_, err = s.Summarize(ctx, sess)
+	var input *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "minimum_projected_prefix_over_budget", input.Detail)
+	require.Equal(t, budget-1, input.InputBudget)
+	require.Equal(t, fixedTokens, input.FixedPromptTokens)
+	require.Equal(t, budget, input.ProjectedGroupPromptTokens)
+	require.Greater(t, input.MinGroupPromptTokens, budget)
 	require.Nil(t, capture.request)
 	require.Empty(t, sess.State[lastIncludedEventIDKey])
 	s = NewSummarizer(capture, append(opts, WithRequestInputTokenBudget(budget))...).(*sessionSummarizer)
@@ -242,4 +253,27 @@ func TestPreTailoringSummaryInputHooksCannotAdvanceCutoff(t *testing.T) {
 			require.NotNil(t, capture.request)
 		})
 	}
+}
+
+func TestPreTailoringInputDiagnosticsFixedBudgetAndHooks(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 8000))
+	m := &cacheSafeCaptureModel{response: "not used", contextWindow: 100_000}
+	s := NewSummarizer(m, WithRequestInputTokenBudget(1)).(*sessionSummarizer)
+	_, err := s.Summarize(ctx, sess)
+	var input *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "fixed_prompt_over_budget", input.Detail)
+	require.Greater(t, input.FixedPromptTokens, input.InputBudget)
+	require.Nil(t, m.request)
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
+
+	s = NewSummarizer(m, WithPreSummaryHook(func(*PreSummaryHookContext) error {
+		t.Fatal("recovery must not start using this hook")
+		return nil
+	})).(*sessionSummarizer)
+	_, err = s.Summarize(ctx, sess)
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "summary_input_hooks_unsupported", input.Detail)
+	require.Nil(t, m.request)
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
 }

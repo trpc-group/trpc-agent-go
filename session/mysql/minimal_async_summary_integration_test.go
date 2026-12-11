@@ -47,6 +47,7 @@ import (
 func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "") })
 	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true, "") })
+	t.Run("fixed summary prompt cannot fit", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "fixed-budget") })
 	t.Run("no async worker", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false, "") })
 	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false, "") })
 	t.Run("existing SDK timeout, logging and Do-only HTTP client", func(t *testing.T) {
@@ -88,6 +89,9 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		primaryBudget = 20_000
 	}
 	summaryBudget := 2100
+	if wireMode == "fixed-budget" {
+		summaryBudget = 1
+	}
 	if fitsRaw {
 		summaryBudget = 14000
 	}
@@ -299,7 +303,7 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		require.EqualValues(t, 1, sawTransport.Load(), "custom HTTP transport must actually run")
 		require.EqualValues(t, 1, sawSDKDeadline.Load(), "middleware must see the tighter SDK request timeout")
 	}
-	if !async || rewrite {
+	if !async || rewrite || wireMode == "fixed-budget" {
 		// Drain workers so an accidental summary request cannot slip past an
 		// assertion made before asynchronous dispatch.
 		if rewrite {

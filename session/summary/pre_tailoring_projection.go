@@ -9,6 +9,7 @@ package summary
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -53,19 +54,20 @@ func (s *sessionSummarizer) projectToolResults(
 	if len(mapped) == 0 {
 		return nil, nil
 	}
+	source.projectedMinTokens = 0
 	last, first := mapped[len(mapped)-1], mapped[0]
-	request, err := s.projectToolResultsThrough(ctx, source, budget, last)
+	request, err := s.projectToolResultsThrough(ctx, source, budget, last, first == last)
 	if err != nil || request != nil || first == last {
 		return request, err
 	}
 	// Ordinary safe prefix cannot progress when the first complete group
 	// itself has an oversized tool result. Try that group as a final bounded
 	// fallback, leaving every later event raw.
-	return s.projectToolResultsThrough(ctx, source, budget, first)
+	return s.projectToolResultsThrough(ctx, source, budget, first, true)
 }
 
 func (s *sessionSummarizer) projectToolResultsThrough(
-	ctx context.Context, source *summarySource, budget, end int,
+	ctx context.Context, source *summarySource, budget, end int, measureMin bool,
 ) (*model.Request, error) {
 	// Leave an incomplete final turn raw, just as the normal safe-prefix
 	// path does. This copy is discarded if no candidate fits.
@@ -110,7 +112,11 @@ func (s *sessionSummarizer) projectToolResultsThrough(
 				previousSummary:  source.input.previousSummary,
 			}
 			request, err := s.buildBoundedStandaloneSummaryRequest(ctx, input, budget)
-			if isSummarySourceTooLarge(err) {
+			var large *summarySourceTooLargeError
+			if errors.As(err, &large) {
+				if measureMin && keep == 0 {
+					source.projectedMinTokens = large.sourceTokens
+				}
 				return nil, input, nil
 			}
 			return request, input, err

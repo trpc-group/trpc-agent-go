@@ -2962,7 +2962,8 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 				reason := summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop, f.preTailoringSummaryMaxCalls)
 				if reason != "" {
 					summaryview.MarkPreTailoringRejected(invocation)
-					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, RemainingEvents: -1}.Report(ctx)
+					reason, detail, _ := strings.Cut(reason, ":")
+					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1}.Report(ctx)
 					summaryfork.Invalidate(invocation)
 					return
 				}

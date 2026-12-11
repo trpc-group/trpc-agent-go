@@ -496,9 +496,9 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 			}
 			continue
 		}
-		if item.Boundary.EventID == "" || item.Boundary.EventID != e.ID || !item.Boundary.Timestamp.Equal(e.Timestamp) || !inScope {
+		if reason := historicalScopeRejection(item, retained.FilterKey, inv.Branch); reason != "" {
 			InvalidateBinding(inv)
-			return "historical_scope_mismatch"
+			return "historical_scope_mismatch:" + reason
 		}
 		if withoutAnchors != nil {
 			withoutAnchors = append(withoutAnchors, item)
@@ -524,6 +524,31 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 	next.BindingReason = BindingReasonInvalidated
 	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true})
 	storePreTailoringCandidate(inv, &retained)
+	return ""
+}
+
+// Check ownership first: an apparent covered-user marker is not proof of scope.
+func historicalScopeRejection(item Item, filter, branch string) string {
+	e := item.EffectiveEvent
+	switch {
+	case e.FilterKey != filter:
+		return "filter_key_mismatch"
+	case e.Branch != branch:
+		return "branch_mismatch"
+	case e.ParentMetadata != nil:
+		return "parent_metadata_present"
+	case e.ParentInvocationID != "":
+		return "parent_invocation_present"
+	case item.Boundary.EventID == "":
+		if item.CoveredUserAnchor {
+			return "unproven_covered_user_anchor"
+		}
+		return "zero_boundary"
+	case item.Boundary.EventID != e.ID:
+		return "event_id_mismatch"
+	case !item.Boundary.Timestamp.Equal(e.Timestamp):
+		return "timestamp_mismatch"
+	}
 	return ""
 }
 

@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -674,22 +675,30 @@ func (s *sessionSummarizer) hasDefaultToolProjection() bool {
 	return s.modelCallbacks == nil && s.toolResultFormatter == nil && s.toolCallFormatter == nil
 }
 
+func recoveryInputError(ctx context.Context, detail string, cause error) error {
+	var classified *summarydiag.PreTailoringInputError
+	if !summaryview.IsPreTailoring(ctx) || errors.As(cause, &classified) {
+		return cause
+	}
+	return &summarydiag.PreTailoringInputError{Detail: detail, Cause: cause}
+}
+
 // Summarize generates a summary without modifying the session events.
 func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session) (string, error) {
 	preTailoring := summaryview.IsPreTailoring(ctx)
 	if preTailoring && s.hasSummaryInputHooks() {
 		// These hooks can replace the model input or model response without
 		// preserving its approved source mapping. Do not advance a cutoff.
-		return "", errors.New("pre-tailoring summary input hooks are unsupported")
+		return "", recoveryInputError(ctx, "summary_input_hooks_unsupported", errors.New("pre-tailoring summary input hooks are unsupported"))
 	}
 	if s.model == nil {
-		return "", fmt.Errorf("no model configured for summarization for session %s", sess.ID)
+		return "", recoveryInputError(ctx, "summary_model_missing", fmt.Errorf("no model configured for summarization for session %s", sess.ID))
 	}
 	ctx = s.ensureReportContext(ctx)
 	previousSummary, _ := isummarycontext.PreviousSummary(ctx)
 	separatePreviousSummary := promptContainsVar(s.prompt, previousSummaryVar)
 	if len(sess.Events) == 0 && (!separatePreviousSummary || previousSummary == "") {
-		return "", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID)
+		return "", recoveryInputError(ctx, "no_events", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID))
 	}
 
 	// Extract conversation text from events. Use filtered events for summarization
@@ -731,7 +740,7 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		return "", err
 	}
 	if input.conversationText == "" && input.previousSummary == "" {
-		return "", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize))
+		return "", recoveryInputError(ctx, "no_conversation_text", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize)))
 	}
 	if selection.effective && len(selection.itemIndexes) > 0 {
 		ctx = contextWithModelVisibleItems(ctx, selection.itemIndexes)
@@ -1390,7 +1399,7 @@ func (s *sessionSummarizer) generateSummary(
 
 	request, mode, err := s.buildSummaryRequest(ctx, source.input)
 	if err != nil {
-		err = fmt.Errorf("failed to build summary request: %w", err)
+		err = recoveryInputError(ctx, "render_summary_request", fmt.Errorf("failed to build summary request: %w", err))
 		s.emitReport(ctx, err)
 		return ctx, "", err
 	}
@@ -1587,7 +1596,7 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 		}
 
 		if projected, err := s.projectToolResults(result.ctx, source, result.budget); err != nil {
-			result.err = fmt.Errorf("project tool results for summary: %w", err)
+			result.err = recoveryInputError(ctx, "project_tool_results", fmt.Errorf("project tool results for summary: %w", err))
 			return result
 		} else if projected != nil {
 			*request = *projected
@@ -1603,10 +1612,14 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 			result.budget,
 		)
 		if err != nil {
-			result.err = fmt.Errorf("build safe summary prefix request: %w", err)
+			result.err = recoveryInputError(ctx, "build_safe_prefix", fmt.Errorf("build safe summary prefix request: %w", err))
 			return result
 		}
 		if !selected || len(source.prefixEvents) >= totalEvents {
+			if diagnostic := source.minimumInputFailure; diagnostic != nil {
+				diagnostic.Cause = result.err
+				result.err = diagnostic
+			}
 			return result
 		}
 
@@ -1674,7 +1687,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 		result.budget,
 	)
 	if err != nil {
-		result.err = fmt.Errorf("prepare summary request: %w", err)
+		result.err = recoveryInputError(ctx, "prepare_summary_request", fmt.Errorf("prepare summary request: %w", err))
 		return result
 	}
 	if prepared != request {
@@ -1701,10 +1714,10 @@ func (s *sessionSummarizer) runSummaryAttempt(
 			false,
 			result.budget,
 		); fitErr != nil {
-			result.err = fmt.Errorf(
+			result.err = recoveryInputError(ctx, "validate_final_input", fmt.Errorf(
 				"summary request no longer fits after before-model callbacks: %w",
 				fitErr,
-			)
+			))
 			return result
 		}
 		if !isummarycontext.ReserveModelCall(ctx) {
@@ -1951,7 +1964,7 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 	}
 	sourceTokens, err := countSummaryRequestTokens(ctx, sourceOnly)
 	if err != nil {
-		return nil, err
+		return nil, recoveryInputError(ctx, "count_summary_tokens", err)
 	}
 	if sourceTokens > budget {
 		return nil, &summarySourceTooLargeError{
@@ -2022,7 +2035,7 @@ func summaryRequestFits(
 ) (bool, error) {
 	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
-		return false, fmt.Errorf("count summary request tokens: %w", err)
+		return false, recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
 	}
 	return tokens <= budget, nil
 }
@@ -2035,7 +2048,7 @@ func (s *sessionSummarizer) ensureSummaryRequestFits(
 ) error {
 	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
-		return fmt.Errorf("count summary request tokens: %w", err)
+		return recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
 	}
 	if tokens <= budget {
 		return nil

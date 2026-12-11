@@ -196,7 +196,9 @@ func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
 			Finalize(inv, &model.Request{Messages: msgs}, 100)
 			result := InvalidateAfterTailoring(inv, true, 0)
 			if mode != "covered" {
-				require.Equal(t, "historical_scope_mismatch", result)
+				want := map[string]string{"unmarked": "zero_boundary", "foreign": "branch_mismatch",
+					"no prior": "unproven_covered_user_anchor", "non-user": "unproven_covered_user_anchor"}
+				require.Equal(t, "historical_scope_mismatch:"+want[mode], result)
 				return
 			}
 			require.Empty(t, result)
@@ -207,5 +209,28 @@ func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
 			require.Equal(t, msgs[1], view.Items[0].Message)
 			require.Equal(t, "already summarized", msgs[0].Content, "main model input was not modified by recovery")
 		})
+	}
+}
+
+func TestHistoricalScopeRejectionDetails(t *testing.T) {
+	now := time.Unix(5, 0)
+	e := event.New("fixture", "root")
+	e.ID, e.Timestamp, e.FilterKey, e.Branch = "event", now, "app", "root"
+	base := Item{Boundary: Boundary{EventID: "event", Timestamp: now}, EffectiveEvent: *e}
+	for _, tc := range []struct {
+		want   string
+		mutate func(*Item)
+	}{
+		{"", func(*Item) {}},
+		{"event_id_mismatch", func(i *Item) { i.Boundary.EventID = "other" }},
+		{"timestamp_mismatch", func(i *Item) { i.Boundary.Timestamp = now.Add(time.Second) }},
+		{"filter_key_mismatch", func(i *Item) { i.EffectiveEvent.FilterKey = "other" }},
+		{"branch_mismatch", func(i *Item) { i.EffectiveEvent.Branch = "other" }},
+		{"parent_metadata_present", func(i *Item) { i.EffectiveEvent.ParentMetadata = &event.ParentInvocationMetadata{} }},
+		{"parent_invocation_present", func(i *Item) { i.EffectiveEvent.ParentInvocationID = "parent" }},
+	} {
+		item := base
+		tc.mutate(&item)
+		require.Equal(t, tc.want, historicalScopeRejection(item, "app", "root"))
 	}
 }

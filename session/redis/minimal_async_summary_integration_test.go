@@ -46,6 +46,9 @@ func TestMinimalAsyncSummaryRealRedis(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true})
 	})
+	t.Run("fixed summary prompt cannot fit", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, fixedBudget: true})
+	})
 	t.Run("no async worker", func(t *testing.T) {
 		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{})
 	})
@@ -84,6 +87,7 @@ type minimalAsyncSummaryFixture struct {
 	normalizeOnly   bool
 	cropNormalize   bool
 	toolGap         bool
+	fixedBudget     bool
 }
 
 const minimalSummaryRewrittenSystem = "system changed by SDK middleware"
@@ -166,6 +170,9 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	t.Cleanup(cancel)
 	primaryBudget, summaryBudget := 400, 2100
+	if fixture.fixedBudget {
+		summaryBudget = 1
+	}
 	if fixture.normalizeOnly {
 		primaryBudget, summaryBudget = 20_000, 14_000
 	}
