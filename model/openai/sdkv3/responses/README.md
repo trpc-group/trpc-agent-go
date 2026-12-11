@@ -882,6 +882,8 @@ and the
 Terminal API failures preserve the reported error code and, for stream error
 events, the parameter name in `Response.Error.Code` and `Response.Error.Param`.
 Missing values remain nil; an error without a message uses a fallback message.
+For an HTTP API error without a nonblank provider message, the fallback
+reports the HTTP status without exposing the raw response body.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.

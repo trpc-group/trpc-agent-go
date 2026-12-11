@@ -16,11 +16,79 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 const pendingFunctionCallEvents = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_pending","status":"in_progress","call_id":"call_pending","name":"lookup","arguments":""}}`
+
+func TestHTTPErrorMessageFallback(t *testing.T) {
+	code, param := "invalid_value", "model"
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		want        model.ResponseError
+	}{
+		{
+			name:        "plain text",
+			status:      http.StatusBadGateway,
+			contentType: "text/plain",
+			body:        "private gateway diagnostic",
+			want:        model.ResponseError{Message: "OpenAI API error: 502 Bad Gateway", Type: model.ErrorTypeAPIError},
+		},
+		{
+			name:        "blank message keeps provider metadata",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":" \t ","type":"invalid_request_error","code":"invalid_value","param":"model","detail":"private gateway diagnostic"}}`,
+			want: model.ResponseError{
+				Message: "OpenAI API error: 400 Bad Request",
+				Type:    "invalid_request_error",
+				Code:    &code,
+				Param:   &param,
+			},
+		},
+		{
+			name:        "nonblank message is not trimmed or replaced",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"  bad input\n"}}`,
+			want:        model.ResponseError{Message: "  bad input\n", Type: model.ErrorTypeAPIError},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			m := New("test-model", WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0)))
+			for _, mode := range []struct {
+				name   string
+				stream bool
+			}{{"non-streaming", false}, {"streaming", true}} {
+				t.Run(mode.name, func(t *testing.T) {
+					ch, err := m.GenerateContent(context.Background(), &model.Request{
+						Messages:         []model.Message{model.NewUserMessage("hi")},
+						GenerationConfig: model.GenerationConfig{Stream: mode.stream},
+					})
+					require.NoError(t, err)
+					got := collect(t, ch)
+					require.Len(t, got, 1)
+					respErr := requireTerminalError(t, got)
+					require.Equal(t, tc.want.Message, respErr.Message)
+					require.Equal(t, tc.want.Type, respErr.Type)
+					require.Equal(t, tc.want.Code, respErr.Code)
+					require.Equal(t, tc.want.Param, respErr.Param)
+				})
+			}
+		})
+	}
+}
 
 func TestStreamErrorEventPreservesCodeAndParam(t *testing.T) {
 	for _, tc := range []struct {
