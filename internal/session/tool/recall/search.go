@@ -401,21 +401,18 @@ func windowSnippetWithTruncation(
 	lines := make([]string, 0, len(window.Entries))
 	truncated := false
 	for _, entry := range window.Entries {
-		text, role, ok := extractSessionMessageText(entry.Event)
-		if !ok {
-			continue
+		for _, msg := range extractSessionMessages(entry.Event) {
+			text, lineTruncated := compactSnippetTextWithTruncation(msg.Text, maxSnippetLine)
+			truncated = truncated || lineTruncated
+			if text == "" {
+				continue
+			}
+			prefix := string(msg.Role) + ": "
+			if entry.Event.ID == window.AnchorEventID {
+				prefix = "[match] " + prefix
+			}
+			lines = append(lines, prefix+text)
 		}
-		var lineTruncated bool
-		text, lineTruncated = compactSnippetTextWithTruncation(text, maxSnippetLine)
-		truncated = truncated || lineTruncated
-		if text == "" {
-			continue
-		}
-		prefix := string(role) + ": "
-		if entry.Event.ID == window.AnchorEventID {
-			prefix = "[match] " + prefix
-		}
-		lines = append(lines, prefix+text)
 	}
 	if len(lines) == 0 {
 		return "", false

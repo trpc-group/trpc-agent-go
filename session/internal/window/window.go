@@ -132,7 +132,32 @@ func ExtractEventText(
 		return "", "", false
 	}
 
-	msg := evt.Response.Choices[0].Message
+	var (
+		firstRole model.Role
+		parts     []string
+	)
+	for _, choice := range evt.Response.Choices {
+		text, role, ok := extractMessageText(choice.Message)
+		if !ok {
+			continue
+		}
+		if firstRole == "" {
+			firstRole = role
+		}
+		parts = append(parts, text)
+	}
+	if len(parts) == 0 {
+		return "", "", false
+	}
+	if len(parts) == 1 {
+		return parts[0], firstRole, true
+	}
+	return strings.Join(parts, "\n"), firstRole, true
+}
+
+func extractMessageText(
+	msg model.Message,
+) (string, model.Role, bool) {
 	if len(msg.ToolCalls) > 0 {
 		return "", "", false
 	}

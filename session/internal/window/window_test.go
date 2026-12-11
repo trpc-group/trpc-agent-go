@@ -195,6 +195,42 @@ func TestMakeRoleFilterAndExtractEventText(t *testing.T) {
 	}
 	_, _, ok = ExtractEventText(&evt)
 	require.False(t, ok)
+
+	parallelEvt := event.Event{
+		ID:        "parallel-tool",
+		Timestamp: time.Unix(10, 0).UTC(),
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-a",
+						ToolName: "tool_a",
+						Content:  " ",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-b",
+						ToolName: "tool_b",
+						Content:  "result B",
+					},
+				},
+			},
+		},
+	}
+	text, role, ok = ExtractEventText(&parallelEvt)
+	require.True(t, ok)
+	require.Equal(t, "tool_b: result B", text)
+	require.Equal(t, model.RoleTool, role)
+	require.True(t, EventAllowed(&parallelEvt, MakeRoleFilter([]model.Role{model.RoleTool})))
+
+	parallelEvt.Response.Choices[0].Message.Content = "result A"
+	text, role, ok = ExtractEventText(&parallelEvt)
+	require.True(t, ok)
+	require.Equal(t, "tool_a: result A\ntool_b: result B", text)
+	require.Equal(t, model.RoleTool, role)
 }
 
 func testEvent(id string, role model.Role, content string) event.Event {

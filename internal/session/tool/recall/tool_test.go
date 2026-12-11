@@ -1223,3 +1223,279 @@ func TestNormalizeWindowSize_PreservesExplicitZeroSide(t *testing.T) {
 	assert.Equal(t, 3, before)
 	assert.Equal(t, 0, after)
 }
+
+func TestLoadTool_ParallelToolResults(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+	svc := sessioninmemory.NewSessionService()
+	t.Cleanup(func() {
+		require.NoError(t, svc.Close())
+	})
+
+	key := session.Key{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "sess",
+	}
+	sess, err := svc.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+
+	userEvent := event.Event{
+		ID:        "evt-user",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleUser,
+					Content: "run both lookups",
+				},
+			}},
+		},
+	}
+	parallelToolEvent := event.Event{
+		ID:        "evt-parallel",
+		Timestamp: createdAt.Add(time.Minute),
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-a",
+						ToolName: "tool_a",
+						Content:  "result-A-0123456789",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-b",
+						ToolName: "tool_b",
+						Content:  "result-B-abcdefghij",
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, svc.AppendEvent(context.Background(), sess, &userEvent))
+	require.NoError(t, svc.AppendEvent(context.Background(), sess, &parallelToolEvent))
+
+	storedSess, err := svc.GetSession(context.Background(), key)
+	require.NoError(t, err)
+	inv := &agent.Invocation{
+		Session:        storedSess,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	t.Run("event_id only returns all parallel tool results", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID: "evt-parallel",
+			Before:  0,
+			After:   1,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, "evt-parallel", resp.EventID)
+		assert.Equal(t, 2, resp.Count)
+		require.Len(t, resp.Messages, 2)
+		assert.Equal(t, "evt-parallel", resp.Messages[0].EventID)
+		assert.Equal(t, "call-a", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_a", resp.Messages[0].ToolName)
+		assert.Equal(t, "tool_a: result-A-0123456789", resp.Messages[0].Content)
+		assert.Equal(t, "evt-parallel", resp.Messages[1].EventID)
+		assert.Equal(t, "call-b", resp.Messages[1].ToolCallID)
+		assert.Equal(t, "tool_b", resp.Messages[1].ToolName)
+		assert.Equal(t, "tool_b: result-B-abcdefghij", resp.Messages[1].Content)
+	})
+
+	t.Run("event_id and tool_call_id selects target tool result", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:       "evt-parallel",
+			ToolCallID:    "call-b",
+			Before:        0,
+			After:         1,
+			ContentOffset: 9,
+			ContentLimit:  4,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, 1, resp.Count)
+		require.Len(t, resp.Messages, 1)
+		assert.Equal(t, "call-b", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_b", resp.Messages[0].ToolName)
+		assert.Equal(t, "abcd", resp.Messages[0].Content)
+		assert.Equal(t, 9, resp.Messages[0].ContentOffset)
+		assert.Equal(t, 4, resp.Messages[0].ReturnedBytes)
+		assert.True(t, resp.Messages[0].ContentTruncated)
+	})
+
+	t.Run("tool_call_id only resolves and selects target tool result", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			ToolCallID: "call-b",
+			Before:     0,
+			After:      1,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, "evt-parallel", resp.EventID)
+		assert.Equal(t, 1, resp.Count)
+		require.Len(t, resp.Messages, 1)
+		assert.Equal(t, "call-b", resp.Messages[0].ToolCallID)
+		assert.Equal(t, "tool_b: result-B-abcdefghij", resp.Messages[0].Content)
+	})
+
+	t.Run("neighbor parallel tool event expands all choices within limit", func(t *testing.T) {
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:      "evt-user",
+			Before:       0,
+			After:        1,
+			ContentLimit: 8,
+		})
+		require.NoError(t, err)
+
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+
+		resp, ok := result.(*LoadSessionResponse)
+		require.True(t, ok)
+		assert.Equal(t, 3, resp.Count)
+		require.Len(t, resp.Messages, 3)
+		assert.Equal(t, "evt-user", resp.Messages[0].EventID)
+		assert.Equal(t, "call-a", resp.Messages[1].ToolCallID)
+		assert.Equal(t, "result-A", resp.Messages[1].Content)
+		assert.True(t, resp.Messages[1].ContentTruncated)
+		assert.Equal(t, "call-b", resp.Messages[2].ToolCallID)
+		assert.Equal(t, "result-B", resp.Messages[2].Content)
+		assert.True(t, resp.Messages[2].ContentTruncated)
+	})
+}
+
+func TestLoadTool_SchemaDescribesToolCallIDSelection(t *testing.T) {
+	decl := NewLoadTool().Declaration()
+	require.NotNil(t, decl)
+	require.NotNil(t, decl.InputSchema)
+
+	assert.Contains(t, decl.Description, "event_id and tool_call_id")
+
+	eventProp := decl.InputSchema.Properties["event_id"]
+	require.NotNil(t, eventProp)
+	assert.Contains(t, eventProp.Description, "tool_call_id")
+
+	toolCallProp := decl.InputSchema.Properties["tool_call_id"]
+	require.NotNil(t, toolCallProp)
+	assert.Contains(t, toolCallProp.Description, "select a specific tool result")
+	assert.Contains(t, toolCallProp.Description, "event_id")
+	assert.Contains(t, toolCallProp.Description, "fallback when event_id is unavailable")
+}
+
+func TestSearchTool_ParallelToolResultsExpanded(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 10, 30, 0, 0, time.UTC)
+	parallelEvent := event.Event{
+		ID:        "evt-parallel",
+		Timestamp: createdAt,
+		Response: &model.Response{
+			Done: true,
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-a",
+						ToolName: "tool_a",
+						Content:  "alpha metric value",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-b",
+						ToolName: "tool_b",
+						Content:  "beta secret token",
+					},
+				},
+			},
+		},
+	}
+
+	storedSession := session.NewSession("app", "user", "sess")
+	storedSession.Events = []event.Event{parallelEvent}
+
+	svc := &mockSessionService{
+		Service: sessioninmemory.NewSessionService(),
+		searchFunc: func(
+			req session.EventSearchRequest,
+		) ([]session.EventSearchResult, error) {
+			return nil, nil
+		},
+		getSessionFunc: func(
+			key session.Key,
+			_ ...session.Option,
+		) (*session.Session, error) {
+			return storedSession, nil
+		},
+		window: &session.EventWindow{
+			SessionKey: session.Key{
+				AppName:   "app",
+				UserID:    "user",
+				SessionID: "sess",
+			},
+			AnchorEventID: "evt-parallel",
+			Entries: []session.EventWindowEntry{{
+				Event:     parallelEvent,
+				CreatedAt: createdAt,
+			}},
+		},
+	}
+
+	inv := &agent.Invocation{
+		Session:        storedSession,
+		SessionService: svc,
+	}
+	ctx := agent.NewInvocationContext(context.Background(), inv)
+
+	args, err := json.Marshal(&SearchSessionRequest{
+		Query: "beta secret token",
+		Scope: ScopeCurrentSession,
+	})
+	require.NoError(t, err)
+
+	result, err := NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+
+	resp, ok := result.(*SearchSessionResponse)
+	require.True(t, ok)
+	require.Len(t, resp.Results, 1)
+
+	hit := resp.Results[0]
+	assert.Equal(t, "evt-parallel", hit.EventID)
+	assert.Equal(t, model.RoleTool, hit.Role)
+	assert.Empty(t, hit.ToolCallID)
+	assert.Empty(t, hit.ToolName)
+	assert.Equal(
+		t,
+		len("alpha metric value")+len("beta secret token"),
+		hit.ContentBytes,
+	)
+	assert.Contains(t, hit.Snippet, "[match] tool: tool_a: alpha metric value")
+	assert.Contains(t, hit.Snippet, "[match] tool: tool_b: beta secret token")
+	require.Len(t, hit.Context, 2)
+	assert.Equal(t, "call-a", hit.Context[0].ToolCallID)
+	assert.Equal(t, "tool_a: alpha metric value", hit.Context[0].Content)
+	assert.Equal(t, "call-b", hit.Context[1].ToolCallID)
+	assert.Equal(t, "tool_b: beta secret token", hit.Context[1].Content)
+}

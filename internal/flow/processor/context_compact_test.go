@@ -87,7 +87,27 @@ func TestRecoveryRefLinesKeepToolCallIDWithoutEventID(t *testing.T) {
 			SessionLoadAvailable: true,
 		},
 	)
-	require.Contains(t, withLoad, "Use session_load")
+	require.Contains(t, withLoad, "Use session_load with tool_call_id and content_offset/content_limit")
+
+	withEventAndToolCall := recoverableToolResultPlaceholder(
+		toolResultRecoveryRef{
+			EventID:              "evt-1",
+			ToolCallID:           "call-1",
+			ToolName:             "worker",
+			Reason:               "historical_compaction",
+			SessionLoadAvailable: true,
+		},
+	)
+	require.Contains(t, withEventAndToolCall, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
+
+	withEventOnly := recoverableToolResultPlaceholder(
+		toolResultRecoveryRef{
+			EventID:              "evt-1",
+			Reason:               "historical_compaction",
+			SessionLoadAvailable: true,
+		},
+	)
+	require.Contains(t, withEventOnly, "Use session_load with event_id and content_offset/content_limit")
 
 	marker := recoverableTruncationMarker(
 		toolResultRecoveryRef{ToolCallID: "call-1", ToolName: "worker"},
@@ -1454,4 +1474,61 @@ func TestContentRequestProcessor_ProcessRequest_ContextCompactionWithInvocationF
 	require.Equal(t, "tool-call-old", req.Messages[1].ToolID)
 	require.Equal(t, "worker", req.Messages[1].ToolName)
 	require.Equal(t, "hello", req.Messages[2].Content)
+}
+
+func TestCompactIncrementEvents_ParallelToolResultsIncludeToolCallIDGuidance(
+	t *testing.T,
+) {
+	payloadA := strings.Repeat("result-a ", 64)
+	payloadB := strings.Repeat("result-b ", 64)
+	events := []event.Event{
+		{
+			ID:           "evt-parallel",
+			RequestID:    "req-old",
+			InvocationID: "inv-old",
+			FilterKey:    "test-agent",
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{
+					{Message: model.NewToolMessage("call-a", "tool_a", payloadA)},
+					{Message: model.NewToolMessage("call-b", "tool_b", payloadB)},
+				},
+			},
+		},
+		{
+			ID:           "evt-current",
+			RequestID:    "req-current",
+			InvocationID: "inv-current",
+			FilterKey:    "test-agent",
+			Response: &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Message: model.NewToolMessage("call-cur", "worker", "ok"),
+				}},
+			},
+		},
+	}
+
+	compacted, stats := compactIncrementEvents(
+		context.Background(),
+		events,
+		"req-current",
+		"inv-current",
+		ContextCompactionConfig{
+			Enabled:                    true,
+			KeepRecentRequests:         0,
+			ToolResultMaxTokens:        10,
+			SessionLoadRecoveryEnabled: true,
+		},
+	)
+
+	require.Equal(t, 2, stats.ToolResultsCompacted)
+	msgA := compacted[0].Response.Choices[0].Message.Content
+	msgB := compacted[0].Response.Choices[1].Message.Content
+	require.Contains(t, msgA, "event_id: evt-parallel")
+	require.Contains(t, msgA, "tool_call_id: call-a")
+	require.Contains(t, msgA, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
+	require.Contains(t, msgB, "event_id: evt-parallel")
+	require.Contains(t, msgB, "tool_call_id: call-b")
+	require.Contains(t, msgB, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
 }

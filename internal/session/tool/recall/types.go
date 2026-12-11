@@ -105,9 +105,11 @@ type SearchSessionResponse struct {
 // LoadSessionRequest is the input for session_load.
 type LoadSessionRequest struct {
 	SessionID string `json:"session_id,omitempty" jsonschema:"description=Target session ID. Defaults to the current session when omitted."`
-	EventID   string `json:"event_id,omitempty" jsonschema:"description=Anchor event ID to load around. Prefer this when available."`
-	// ToolCallID is a current-session fallback when event_id is unavailable.
-	ToolCallID string `json:"tool_call_id,omitempty" jsonschema:"description=Optional fallback tool call ID when event_id is unavailable."`
+	EventID   string `json:"event_id,omitempty" jsonschema:"description=Anchor event ID to load around. Pair with tool_call_id when targeting a specific tool result."`
+	// ToolCallID selects a specific tool result within the anchor event when
+	// combined with event_id, or resolves the anchor event as a fallback when
+	// event_id is unavailable.
+	ToolCallID string `json:"tool_call_id,omitempty" jsonschema:"description=Tool call ID to select a specific tool result within the anchor event (pass with event_id when loading a tool result). Also serves as a current-session fallback when event_id is unavailable."`
 	Before     int    `json:"before,omitempty" jsonschema:"description=How many messages before the anchor to include. Defaults to 1."`
 	After      int    `json:"after,omitempty" jsonschema:"description=How many messages after the anchor to include. Defaults to 1."`
 	// ContentOffset and ContentLimit select a byte window for large tool
@@ -445,15 +447,56 @@ func summaryBoundaryForFilter(
 	return nil, false
 }
 
+type extractedSessionMessage struct {
+	Text string
+	Role model.Role
+}
+
 func extractSessionMessageText(
 	evt event.Event,
 ) (string, model.Role, bool) {
-	if evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Choices) == 0 {
+	messages := extractSessionMessages(evt)
+	if len(messages) == 0 {
 		return "", "", false
 	}
+	if len(messages) == 1 {
+		return messages[0].Text, messages[0].Role, true
+	}
+	parts := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		parts = append(parts, msg.Text)
+	}
+	return strings.Join(parts, "\n"), messages[0].Role, true
+}
 
-	msg := evt.Choices[0].Message
+func extractSessionMessages(
+	evt event.Event,
+) []extractedSessionMessage {
+	if evt.Response == nil || evt.Response.IsPartial ||
+		len(evt.Choices) == 0 {
+		return nil
+	}
+
+	messages := make([]extractedSessionMessage, 0, len(evt.Choices))
+	for _, choice := range evt.Choices {
+		text, role, ok := extractModelMessageText(choice.Message)
+		if !ok {
+			continue
+		}
+		messages = append(messages, extractedSessionMessage{
+			Text: text,
+			Role: role,
+		})
+	}
+	if len(messages) == 0 {
+		return nil
+	}
+	return messages
+}
+
+func extractModelMessageText(
+	msg model.Message,
+) (string, model.Role, bool) {
 	if len(msg.ToolCalls) > 0 {
 		return "", "", false
 	}
@@ -495,18 +538,28 @@ func toolResultMetadata(
 	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
 		return "", "", 0, false
 	}
+	toolCount := 0
 	for _, choice := range evt.Choices {
 		msg := choice.Message
 		role := msg.Role
-		if msg.ToolID != "" || role == model.RoleTool {
-			text := visibleMessageText(msg)
-			return strings.TrimSpace(msg.ToolID),
-				strings.TrimSpace(msg.ToolName),
-				len(text),
-				true
+		if msg.ToolID == "" && role != model.RoleTool {
+			continue
+		}
+		text := visibleMessageText(msg)
+		toolCount++
+		contentBytes += len(text)
+		if toolCount == 1 {
+			toolCallID = strings.TrimSpace(msg.ToolID)
+			toolName = strings.TrimSpace(msg.ToolName)
+		} else {
+			toolCallID = ""
+			toolName = ""
 		}
 	}
-	return "", "", 0, false
+	if toolCount == 0 {
+		return "", "", 0, false
+	}
+	return toolCallID, toolName, contentBytes, true
 }
 
 func toolResultEventIDByToolCallID(
@@ -543,11 +596,11 @@ func loadedMessagesFromWindow(
 
 	messages := make([]LoadedSessionMessage, 0, len(window.Entries))
 	for _, entry := range window.Entries {
-		msg, ok := loadedMessageFromEvent(entry.Event, entry.CreatedAt, contentWindow)
-		if !ok {
+		loaded := loadedMessagesFromEvent(entry.Event, entry.CreatedAt, contentWindow)
+		if len(loaded) == 0 {
 			continue
 		}
-		messages = append(messages, msg)
+		messages = append(messages, loaded...)
 	}
 	if len(messages) == 0 {
 		return nil
@@ -555,14 +608,15 @@ func loadedMessagesFromWindow(
 	return messages
 }
 
-func loadedMessageFromEvent(
+func loadedMessagesFromEvent(
 	evt event.Event,
 	createdAt time.Time,
 	contentWindow loadContentWindow,
-) (LoadedSessionMessage, bool) {
+) []LoadedSessionMessage {
 	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
-		return LoadedSessionMessage{}, false
+		return nil
 	}
+	messages := make([]LoadedSessionMessage, 0, len(evt.Choices))
 	for _, choice := range evt.Choices {
 		msg := choice.Message
 		if skipsSelectedAnchorToolResult(evt.ID, msg, contentWindow) {
@@ -574,11 +628,15 @@ func loadedMessageFromEvent(
 			msg,
 			contentWindow,
 		)
-		if ok {
-			return loaded, true
+		if !ok {
+			continue
 		}
+		messages = append(messages, loaded)
 	}
-	return LoadedSessionMessage{}, false
+	if len(messages) == 0 {
+		return nil
+	}
+	return messages
 }
 
 func skipsSelectedAnchorToolResult(
