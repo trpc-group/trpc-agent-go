@@ -1058,9 +1058,25 @@ MCP ToolSet 将 `{"type":["null","integer"]}` 这类 JSON Schema 类型数组映
 可选与可空彼此独立：`required` 决定属性是否必须出现，`null` 分支允许属性值为
 JSON `null`。工具参数按原始类型透传，不做类型强制转换，由 MCP 服务端负责校验。
 
-Schema 转换仅支持 JSON Schema 的部分能力，不导入远端显式 `anyOf` 关键字，以及
-根级的 `default`、`enum`、`items` 和 `additionalProperties`。所选模型适配器和
-端点需要支持转换后的 Schema。
+Schema 转换会先对解码后的 schema 执行 `tool.NormalizeSchema`，再解码成
+`tool.Schema`，因此 `tool.Schema` 能承载的关键字在任意嵌套层级都会保留：根级和
+嵌套的 `default`、`enum`、`items`、`additionalProperties`、`$defs` 以及远端显式
+`anyOf` 都会被导入。各种改写都尽量保持约束的近似语义：`oneOf` 分支变成
+`anyOf` 分支（两者仅在“最多匹配一个分支”上有差别，`tool.Schema` 无法表达），
+`const` 变成单值 enum，tuple 形式的 `items` 和 `prefixItems` 折叠为一个
+`items` 选择（尾部未声明或为 `items: true` / `{}` 时不受限制，前缀约束不会套用到尾部），
+`allOf` 成员合并（properties 按名合并，冲突名变成一个 `anyOf`
+分支，`required` 取并集，enum 取交集，成员的注解在节点自身没有时补位）。
+JSON 形状错误的关键字会被丢弃，不会导致整个 schema 转换失败；布尔 `true`
+schema 变成空 schema（`anyOf`/`oneOf` 列表中的 `true` 分支也保留为空
+schema，其表示的备选不会丢失）。MCP 服务端仍然负责每次调用的校验，因此
+被放宽的约束最终表现为模型可修复的普通工具错误，而不是工具被丢弃。
+`tool.Schema` 暂无对应字段的关键字（例如有类型 `items`/`properties` 节点
+上的数值边界）会被 `NormalizeSchema` 保留，但要在 `tool.Schema` 增加相应
+字段后才会真正发给模型；`additionalProperties` 是例外——写在其通用 map
+中的 schema 对象会原样通过序列化。`tool.NormalizeSchema` 与 MCP schema 转换解码过程均
+使用精确的 JSON 数值 token，当输入尚未在更早阶段被解码为 `float64` 时，2^53 以上
+的整数值（例如 `const`/`enum`）不会被舍入。
 
 ### MCP Annotations 与权限 Metadata
 
