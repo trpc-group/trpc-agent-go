@@ -211,3 +211,18 @@ func messageContent(resp *model.Response) string {
 	}
 	return resp.Choices[0].Message.Content
 }
+
+func TestCompletedStreamKeepsUnparsedFunctionArguments(t *testing.T) {
+	const batch = `[{"type":"function_call","call_id":"first","name":"lookup","arguments":"{"},` +
+		`{"type":"function_call","call_id":"second","name":"lookup","arguments":"{}"}]`
+	events := collectStream(t,
+		`{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}`,
+		`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+batch+`}}`)
+	require.Len(t, events, 1, "partial argument fragments must never become executable")
+	require.Nil(t, events[0].Error)
+	message := events[0].Choices[0].Message
+	require.JSONEq(t, batch, string(message.ProviderData.Payload))
+	require.Len(t, message.ToolCalls, 2)
+	require.Equal(t, "{", string(message.ToolCalls[0].Function.Arguments))
+	require.Equal(t, "{}", string(message.ToolCalls[1].Function.Arguments))
+}

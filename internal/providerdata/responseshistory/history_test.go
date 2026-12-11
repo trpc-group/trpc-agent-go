@@ -52,7 +52,9 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 		{"unsupported content", `[{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"other"}]}]`, "unsupported content type"},
 		{"missing call id", `[{"type":"function_call","id":"item","name":"f","arguments":"{}"}]`, "empty call_id"},
 		{"missing function name", `[{"type":"function_call","call_id":"c","arguments":"{}"}]`, "empty name"},
-		{"non-object arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":"[]"}]`, "invalid JSON arguments"},
+		{"non-string arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":[]}]`, "arguments must be a string"},
+		{"null arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":null}]`, "arguments must be a string"},
+		{"missing arguments", `[{"type":"function_call","call_id":"c","name":"f"}]`, "arguments must be a string"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items, err := ReadCompleted(json.RawMessage(tc.input))

@@ -10562,10 +10562,10 @@ func TestExecuteToolWithCallbacks_LegacyChildOverridesInheritedNativeRepairMarke
 	}
 
 	base := context.Background()
-	parent := withNativeProviderDataToolCallArgs(base, true)
-	legacyChild := withNativeProviderDataToolCallArgs(parent, false)
-	require.False(t, hasNativeProviderDataToolCallArgs(legacyChild))
-	require.Equal(t, base, withNativeProviderDataToolCallArgs(base, false),
+	parent := withNativeProviderDataToolCallArgs(base, &model.ProviderData{Protocol: "test.native"})
+	legacyChild := withNativeProviderDataToolCallArgs(parent, nil)
+	require.False(t, toolCallArgsOriginFromContext(legacyChild).native)
+	require.Equal(t, base, withNativeProviderDataToolCallArgs(base, nil),
 		"legacy calls without an inherited marker keep the original context")
 
 	_, _, _, _, _, err := proc.executeToolWithCallbacks(

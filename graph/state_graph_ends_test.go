@@ -302,6 +302,33 @@ func TestToolArgumentRepairSkipsNativeProviderDataCalls(t *testing.T) {
 	}
 }
 
+func TestToolsNodeRejectsOnlyTheMalformedResponsesCall(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		bad := &captureTool{name: "bad", result: "unexpected"}
+		good := &captureTool{name: "good", result: "ok"}
+		node := NewToolsNodeFunc(map[string]tool.Tool{"bad": bad, "good": good}, WithEnableParallelTools(parallel))
+		message := model.Message{
+			Role:         model.RoleAssistant,
+			ProviderData: &model.ProviderData{Protocol: "openai.responses"},
+			ToolCalls: []model.ToolCall{
+				{ID: "bad-id", Type: "function", Function: model.FunctionDefinitionParam{Name: "bad", Arguments: []byte("{")}},
+				{ID: "good-id", Type: "function", Function: model.FunctionDefinitionParam{Name: "good", Arguments: []byte("{}")}},
+			},
+		}
+		res, err := node(context.Background(), State{StateKeyMessages: []model.Message{message}})
+		require.NoError(t, err)
+		require.False(t, bad.called, "even a raw tool that ignores arguments must not be entered")
+		require.True(t, good.called)
+		msgs := res.(State)[StateKeyMessages].([]model.Message)
+		require.Len(t, msgs, 2)
+		require.Equal(t, model.RoleTool, msgs[0].Role)
+		require.Equal(t, "bad-id", msgs[0].ToolID)
+		require.Contains(t, msgs[0].Content, "not executed")
+		require.Equal(t, "good-id", msgs[1].ToolID)
+		require.JSONEq(t, `"ok"`, msgs[1].Content)
+	}
+}
+
 func (t *captureTool) Declaration() *tool.Declaration {
 	return &tool.Declaration{Name: t.name}
 }

@@ -461,12 +461,12 @@ func TestInvalidHistoryFailsBeforeHTTP(t *testing.T) {
 		{name: "replay call without name", messages: func(t *testing.T) []model.Message {
 			return []model.Message{native(t, "gpt-5", `[{"type":"function_call","call_id":"c","arguments":"{}"}]`)}
 		}, want: "has an empty name"},
-		{name: "replay call with non-object arguments", messages: func(t *testing.T) []model.Message {
-			return []model.Message{native(t, "gpt-5", `[{"type":"function_call","call_id":"c","name":"f","arguments":"[]"}]`)}
-		}, want: "has invalid JSON arguments"},
-		{name: "native replay with empty arguments", messages: func(t *testing.T) []model.Message {
-			return []model.Message{native(t, "gpt-5", `[{"type":"function_call","call_id":"c","name":"f","arguments":""}]`)}
-		}, want: "has invalid JSON arguments"},
+		{name: "replay call with non-string arguments", messages: func(t *testing.T) []model.Message {
+			return []model.Message{native(t, "gpt-5", `[{"type":"function_call","call_id":"c","name":"f","arguments":[]}]`)}
+		}, want: "arguments must be a string"},
+		{name: "native replay with null arguments field", messages: func(t *testing.T) []model.Message {
+			return []model.Message{native(t, "gpt-5", `[{"type":"function_call","call_id":"c","name":"f","arguments":null}]`)}
+		}, want: "arguments must be a string"},
 		{name: "replay tool output item", messages: func(t *testing.T) []model.Message {
 			return []model.Message{native(t, "gpt-5", `[{"type":"function_call_output","call_id":"c","output":"x"}]`)}
 		}, want: `unsupported native item type "function_call_output"`},

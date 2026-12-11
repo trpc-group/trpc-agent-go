@@ -170,6 +170,10 @@ func readProjection(items []Item) ([]string, string, []string, error) {
 	for i, item := range items {
 		switch item.Type {
 		case FunctionCall:
+			args, err := item.FunctionArguments()
+			if err != nil || !ValidArguments([]byte(args)) {
+				return nil, "", nil, fmt.Errorf("item %d: function_call item %q has invalid JSON arguments", i, item.ID)
+			}
 			callIDs = append(callIDs, item.CallID)
 		case Message:
 			if len(callIDs) != 0 {
