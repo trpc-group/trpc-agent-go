@@ -14,8 +14,9 @@ import "context"
 // Kind identifies what the built-in strategy proved about the request change.
 type Kind uint8
 
+// The proof kinds distinguish unclassified changes, harmless protocol
+// normalization, and verified budget crops.
 const (
-	// Unknown means the change was not classified as safe for asynchronous summary.
 	Unknown Kind = iota
 	NormalizedOnly
 	BudgetCrop
