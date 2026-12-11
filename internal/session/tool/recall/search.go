@@ -391,6 +391,11 @@ func windowSnippet(
 	return snippet
 }
 
+type snippetLine struct {
+	text     string
+	isAnchor bool
+}
+
 func windowSnippetWithTruncation(
 	window *session.EventWindow,
 ) (string, bool) {
@@ -398,52 +403,89 @@ func windowSnippetWithTruncation(
 		return "", false
 	}
 
-	lines := make([]string, 0, len(window.Entries))
+	lines := make([]snippetLine, 0, len(window.Entries))
 	truncated := false
 	for _, entry := range window.Entries {
+		isAnchor := entry.Event.ID == window.AnchorEventID
 		for _, msg := range extractSessionMessages(entry.Event) {
 			text, lineTruncated := compactSnippetTextWithTruncation(msg.Text, maxSnippetLine)
 			truncated = truncated || lineTruncated
-			if text == "" {
-				continue
-			}
 			prefix := string(msg.Role) + ": "
-			if entry.Event.ID == window.AnchorEventID {
+			if isAnchor {
 				prefix = "[match] " + prefix
 			}
-			lines = append(lines, prefix+text)
+			lines = append(lines, snippetLine{
+				text:     prefix + text,
+				isAnchor: isAnchor,
+			})
 		}
 	}
 	if len(lines) == 0 {
 		return "", false
 	}
 
-	var builder strings.Builder
-	for idx, line := range lines {
-		if builder.Len() > 0 {
-			if builder.Len()+1 > maxSnippetLength {
-				truncated = true
-				break
-			}
-			builder.WriteByte('\n')
+	selected := make([]string, len(lines))
+	included := make([]bool, len(lines))
+	usedRunes := 0
+	selectedCount := 0
+	tryInclude := func(idx int) bool {
+		sep := 0
+		if selectedCount > 0 {
+			sep = 1
 		}
-		remaining := maxSnippetLength - builder.Len()
+		remaining := maxSnippetLength - usedRunes - sep
 		if remaining <= 0 {
 			truncated = true
-			break
+			return false
 		}
-		if utf8Len(line) > remaining {
-			var lineTruncated bool
-			line, lineTruncated = compactSnippetTextWithTruncation(line, remaining)
-			truncated = truncated || lineTruncated
-			builder.WriteString(line)
-			break
+		lineText := lines[idx].text
+		lineRunes := utf8Len(lineText)
+		if lineRunes <= remaining {
+			selected[idx] = lineText
+			included[idx] = true
+			usedRunes += sep + lineRunes
+			selectedCount++
+			return true
 		}
-		builder.WriteString(line)
-		if idx < len(lines)-1 && builder.Len() >= maxSnippetLength {
+		if !lines[idx].isAnchor && remaining <= 3 {
 			truncated = true
+			return false
+		}
+		compacted, _ := compactSnippetTextWithTruncation(lineText, remaining)
+		truncated = true
+		selected[idx] = compacted
+		included[idx] = true
+		usedRunes += sep + utf8Len(compacted)
+		selectedCount++
+		return false
+	}
+
+	for idx := range lines {
+		if !lines[idx].isAnchor {
+			continue
+		}
+		if !tryInclude(idx) {
 			break
 		}
+	}
+	for idx := range lines {
+		if lines[idx].isAnchor {
+			continue
+		}
+		if !tryInclude(idx) {
+			break
+		}
+	}
+
+	var builder strings.Builder
+	for idx := range lines {
+		if !included[idx] {
+			continue
+		}
+		if builder.Len() > 0 {
+			builder.WriteByte('\n')
+		}
+		builder.WriteString(selected[idx])
 	}
 
 	snippet := strings.TrimSpace(builder.String())
@@ -500,31 +542,7 @@ func searchResultContextWithBudget(
 		return nil
 	}
 
-	if len(toolIndices) > 0 {
-		sort.SliceStable(toolIndices, func(i, j int) bool {
-			return len(entries[toolIndices[i]].rawText) <
-				len(entries[toolIndices[j]].rawText)
-		})
-		if toolByteBudget < 0 {
-			toolByteBudget = 0
-		}
-		remaining := toolByteBudget
-		for pos, idx := range toolIndices {
-			remainingCount := len(toolIndices) - pos
-			share := remaining / remainingCount
-			rawText := entries[idx].rawText
-			sliced, returned, truncated := truncatePreviewByBytes(rawText, share)
-			remaining -= returned
-			applyToolContentSlice(
-				&entries[idx].message,
-				rawText,
-				sliced,
-				0,
-				returned,
-				truncated,
-			)
-		}
-	}
+	applyFairToolBudget(entries, toolIndices, 0, toolByteBudget, 0)
 
 	messages := make([]LoadedSessionMessage, len(entries))
 	for i := range entries {

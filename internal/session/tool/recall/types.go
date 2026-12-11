@@ -14,6 +14,7 @@ package recall
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -55,6 +56,7 @@ const (
 	searchSnippetBefore     = 2
 	searchSnippetAfter      = 2
 	searchContextToolBudget = 4 * 1024
+	loadNeighborToolBudget  = searchContextToolBudget
 )
 
 var (
@@ -621,16 +623,53 @@ func loadedMessagesFromWindow(
 		return nil
 	}
 
-	messages := make([]LoadedSessionMessage, 0, len(window.Entries))
+	entries := make([]loadedSessionEntry, 0, len(window.Entries))
+	var anchorToolIndices []int
+	var neighborToolIndices []int
+	hasContentWindow := contentWindow.AnchorEventID != "" || contentWindow.ToolCallID != ""
+
 	for _, entry := range window.Entries {
-		loaded := loadedMessagesFromEvent(entry.Event, entry.CreatedAt, contentWindow)
-		if len(loaded) == 0 {
-			continue
+		loaded := loadedEntriesFromEvent(entry.Event, entry.CreatedAt, contentWindow)
+		for _, item := range loaded {
+			idx := len(entries)
+			entries = append(entries, item)
+			if item.message.Role != model.RoleTool {
+				continue
+			}
+			if !hasContentWindow {
+				if item.message.ToolName != "" {
+					entries[idx].message.Content = item.message.ToolName + ": " + item.rawText
+				}
+				continue
+			}
+			if isAnchorToolResult(item.message.EventID, item.message.ToolCallID, contentWindow) {
+				anchorToolIndices = append(anchorToolIndices, idx)
+			} else if contentWindow.AnchorEventID != "" {
+				neighborToolIndices = append(neighborToolIndices, idx)
+			} else if item.message.ToolName != "" {
+				entries[idx].message.Content = item.message.ToolName + ": " + item.rawText
+			}
 		}
-		messages = append(messages, loaded...)
 	}
-	if len(messages) == 0 {
+	if len(entries) == 0 {
 		return nil
+	}
+
+	if len(anchorToolIndices) == 1 {
+		idx := anchorToolIndices[0]
+		applyLoadedToolWindow(&entries[idx].message, entries[idx].rawText, contentWindow)
+	} else if len(anchorToolIndices) > 1 {
+		offset, limit := normalizeContentWindow(contentWindow.Offset, contentWindow.Limit)
+		applyFairToolBudget(entries, anchorToolIndices, offset, limit, limit)
+	}
+	if len(neighborToolIndices) > 0 {
+		_, limit := normalizeContentWindow(0, contentWindow.Limit)
+		applyFairToolBudget(entries, neighborToolIndices, 0, loadNeighborToolBudget, limit)
+	}
+
+	messages := make([]LoadedSessionMessage, len(entries))
+	for i := range entries {
+		messages[i] = entries[i].message
 	}
 	return messages
 }
@@ -638,26 +677,6 @@ func loadedMessagesFromWindow(
 type loadedSessionEntry struct {
 	message LoadedSessionMessage
 	rawText string
-}
-
-func loadedMessagesFromEvent(
-	evt event.Event,
-	createdAt time.Time,
-	contentWindow loadContentWindow,
-) []LoadedSessionMessage {
-	entries := loadedEntriesFromEvent(evt, createdAt, contentWindow)
-	if len(entries) == 0 {
-		return nil
-	}
-	messages := make([]LoadedSessionMessage, 0, len(entries))
-	for _, entry := range entries {
-		loaded := entry.message
-		if loaded.Role == model.RoleTool {
-			applyLoadedToolWindow(&loaded, entry.rawText, contentWindow)
-		}
-		messages = append(messages, loaded)
-	}
-	return messages
 }
 
 func loadedEntriesFromEvent(
@@ -830,19 +849,82 @@ func applyToolContentSlice(
 	loaded.ContentTruncated = truncated
 }
 
-func truncatePreviewByBytes(
-	content string,
-	limit int,
-) (string, int, bool) {
+func applyFairToolBudget(
+	entries []loadedSessionEntry,
+	toolIndices []int,
+	offset int,
+	totalBudget int,
+	perItemCap int,
+) {
+	if len(toolIndices) == 0 {
+		return
+	}
+	ordered := append([]int(nil), toolIndices...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return remainingBytesFromOffset(entries[ordered[i]].rawText, offset) <
+			remainingBytesFromOffset(entries[ordered[j]].rawText, offset)
+	})
+	if totalBudget < 0 {
+		totalBudget = 0
+	}
+	remaining := totalBudget
+	for pos, idx := range ordered {
+		remainingCount := len(ordered) - pos
+		limit := remaining / remainingCount
+		if perItemCap > 0 && limit > perItemCap {
+			limit = perItemCap
+		}
+		rawText := entries[idx].rawText
+		sliced, start, returned, truncated := truncatePreviewByBytesFromOffset(
+			rawText,
+			offset,
+			limit,
+		)
+		remaining -= returned
+		applyToolContentSlice(
+			&entries[idx].message,
+			rawText,
+			sliced,
+			start,
+			returned,
+			truncated,
+		)
+	}
+}
+
+func remainingBytesFromOffset(content string, offset int) int {
 	total := len(content)
+	if offset <= 0 {
+		return total
+	}
+	if offset >= total {
+		return 0
+	}
+	return total - clampUTF8Boundary(content, offset)
+}
+
+func truncatePreviewByBytesFromOffset(
+	content string,
+	offset, limit int,
+) (string, int, int, bool) {
+	total := len(content)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	start := clampUTF8Boundary(content, offset)
 	if limit <= 0 {
-		return "", 0, total > 0
+		return "", start, 0, start > 0 || start < total
 	}
-	if total <= limit {
-		return content, total, false
+	end := start + limit
+	if end > total {
+		end = total
 	}
-	end := clampUTF8Boundary(content, limit)
-	return content[:end], end, true
+	end = clampUTF8Boundary(content, end)
+	sliced := content[start:end]
+	return sliced, start, len(sliced), start > 0 || end < total
 }
 
 func visibleMessageText(msg model.Message) string {

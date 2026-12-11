@@ -1636,3 +1636,316 @@ func TestLoadTool_ErrorPaths(t *testing.T) {
 	assert.Contains(t, err.Error(), "tool_call_id")
 	assert.Contains(t, err.Error(), "not found")
 }
+
+func TestParallelToolAndSnippetEdgeBranches(t *testing.T) {
+	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
+
+	// Mixed non-tool + empty tool + valid tool choices extract only valid tool results.
+	mixedToolEvt := event.Event{
+		ID: "evt-mixed",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "ignored assistant choice",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-empty",
+						ToolName: "empty_tool",
+						Content:  "   ",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-ok",
+						ToolName: "ok_tool",
+						Content:  "value",
+					},
+				},
+			},
+		},
+	}
+	text, role, ok := extractSessionMessageText(mixedToolEvt)
+	require.True(t, ok)
+	assert.Equal(t, model.RoleTool, role)
+	assert.Equal(t, "ok_tool: value", text)
+
+	// Tool-result event with only empty choices produces no message.
+	emptyToolEvt := event.Event{
+		ID: "evt-empty-tool",
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:   model.RoleTool,
+					ToolID: "call-empty",
+				},
+			}},
+		},
+	}
+	_, _, ok = extractSessionMessageText(emptyToolEvt)
+	assert.False(t, ok)
+	assert.Nil(t, loadedEntriesFromEvent(emptyToolEvt, createdAt, loadContentWindow{}))
+	assert.Nil(t, loadedEntriesFromEvent(event.Event{
+		ID:       "evt-partial",
+		Response: &model.Response{IsPartial: true},
+	}, createdAt, loadContentWindow{}))
+
+	// loadedMessagesFromWindow with empty contentWindow and tool_call_id-only window.
+	toolWindow := &session.EventWindow{
+		AnchorEventID: "evt-mixed",
+		Entries: []session.EventWindowEntry{
+			{Event: mixedToolEvt, CreatedAt: createdAt},
+			{
+				Event: event.Event{
+					ID: "evt-other",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:     model.RoleTool,
+								ToolID:   "call-neighbor",
+								ToolName: "neighbor_tool",
+								Content:  "neighbor",
+							},
+						}},
+					},
+				},
+				CreatedAt: createdAt.Add(time.Minute),
+			},
+		},
+	}
+	unbounded := loadedMessagesFromWindow(toolWindow, loadContentWindow{})
+	require.Len(t, unbounded, 2)
+	assert.Equal(t, "ok_tool: value", unbounded[0].Content)
+	assert.Equal(t, "neighbor_tool: neighbor", unbounded[1].Content)
+
+	toolIDOnly := loadedMessagesFromWindow(toolWindow, loadContentWindow{
+		ToolCallID: "call-ok",
+		Limit:      4,
+	})
+	require.Len(t, toolIDOnly, 2)
+	assert.Equal(t, "valu", toolIDOnly[0].Content)
+	assert.Equal(t, "neighbor_tool: neighbor", toolIDOnly[1].Content)
+
+	// loadedMessageFromModelMessage without contentWindow prefixes ToolName.
+	loaded, ok := loadedMessageFromModelMessage(
+		"evt-1",
+		createdAt,
+		model.Message{
+			Role:     model.RoleTool,
+			ToolID:   "call-1",
+			ToolName: "lookup",
+			Content:  "payload",
+		},
+		loadContentWindow{},
+	)
+	require.True(t, ok)
+	assert.Equal(t, "lookup: payload", loaded.Content)
+
+	// Multi-tool anchor with offset past EOF on short choice and valid offset on long choice.
+	offsetWindow := &session.EventWindow{
+		AnchorEventID: "evt-offset",
+		Entries: []session.EventWindowEntry{{
+			Event: event.Event{
+				ID: "evt-offset",
+				Response: &model.Response{
+					Choices: []model.Choice{
+						{
+							Message: model.Message{
+								Role:     model.RoleTool,
+								ToolID:   "call-short",
+								ToolName: "short_tool",
+								Content:  "12345",
+							},
+						},
+						{
+							Message: model.Message{
+								Role:     model.RoleTool,
+								ToolID:   "call-long",
+								ToolName: "long_tool",
+								Content:  "0123456789abcdefghij",
+							},
+						},
+					},
+				},
+			},
+			CreatedAt: createdAt,
+		}},
+	}
+	offsetMsgs := loadedMessagesFromWindow(offsetWindow, loadContentWindow{
+		AnchorEventID: "evt-offset",
+		Offset:        10,
+		Limit:         4,
+	})
+	require.Len(t, offsetMsgs, 2)
+	assert.Empty(t, offsetMsgs[0].Content)
+	assert.Equal(t, 5, offsetMsgs[0].ContentOffset)
+	assert.Equal(t, 0, offsetMsgs[0].ReturnedBytes)
+	assert.True(t, offsetMsgs[0].ContentTruncated)
+	assert.Equal(t, "abcd", offsetMsgs[1].Content)
+	assert.Equal(t, 10, offsetMsgs[1].ContentOffset)
+	assert.Equal(t, 4, offsetMsgs[1].ReturnedBytes)
+	assert.True(t, offsetMsgs[1].ContentTruncated)
+
+	// Negative budget and negative/past-EOF offsets are clamped cleanly.
+	negBudget := searchResultContextWithBudget(toolWindow, -5)
+	require.Len(t, negBudget, 2)
+	assert.Empty(t, negBudget[0].Content)
+	assert.True(t, negBudget[0].ContentTruncated)
+
+	sliced, start, returned, trunc := truncatePreviewByBytesFromOffset("abcdef", -3, 2)
+	assert.Equal(t, "ab", sliced)
+	assert.Equal(t, 0, start)
+	assert.Equal(t, 2, returned)
+	assert.True(t, trunc)
+
+	// Unusable window entries yield nil search context.
+	unusableWindow := &session.EventWindow{
+		AnchorEventID: "evt-empty-tool",
+		Entries: []session.EventWindowEntry{{
+			Event:     emptyToolEvt,
+			CreatedAt: createdAt,
+		}},
+	}
+	assert.Nil(t, searchResultContext(unusableWindow))
+
+	// Anchor lines filling maxSnippetLength exhaust budget for remaining anchor and neighbor lines.
+	fullAnchorWindow := &session.EventWindow{
+		AnchorEventID: "evt-full-anchor",
+		Entries: []session.EventWindowEntry{
+			{
+				Event: event.Event{
+					ID: "evt-before",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:    model.RoleUser,
+								Content: "before question",
+							},
+						}},
+					},
+				},
+				CreatedAt: createdAt,
+			},
+			{
+				Event: event.Event{
+					ID: "evt-full-anchor",
+					Response: &model.Response{
+						Choices: []model.Choice{
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-1",
+									ToolName: "tool_1",
+									Content:  strings.Repeat("a", 120),
+								},
+							},
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-2",
+									ToolName: "tool_2",
+									Content:  strings.Repeat("b", 120),
+								},
+							},
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-3",
+									ToolName: "tool_3",
+									Content:  strings.Repeat("c", 120),
+								},
+							},
+							{
+								Message: model.Message{
+									Role:     model.RoleTool,
+									ToolID:   "call-4",
+									ToolName: "tool_4",
+									Content:  strings.Repeat("d", 120),
+								},
+							},
+						},
+					},
+				},
+				CreatedAt: createdAt.Add(time.Minute),
+			},
+		},
+	}
+	fullSnippet, fullTruncated := windowSnippetWithTruncation(fullAnchorWindow)
+	assert.True(t, fullTruncated)
+	assert.LessOrEqual(t, utf8Len(fullSnippet), maxSnippetLength)
+	assert.Contains(t, fullSnippet, "[match] tool: tool_1:")
+	assert.NotContains(t, fullSnippet, "before question")
+
+	// Tiny remaining space (<= 3 runes) skips partial non-anchor stub cleanly.
+	// Anchor line: "[match] assistant: " (19) + 80 = 99 runes.
+	// Before-1: "user: " (6) + 84 = 90 runes (+1 sep -> 190).
+	// Before-2: "user: " (6) + 81 = 87 runes (+1 sep -> 278; leaving 1 rune after sep for Before-3).
+	tinyRemWindow := &session.EventWindow{
+		AnchorEventID: "evt-anchor",
+		Entries: []session.EventWindowEntry{
+			{
+				Event: event.Event{
+					ID: "evt-b1",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:    model.RoleUser,
+								Content: strings.Repeat("x", 84),
+							},
+						}},
+					},
+				},
+			},
+			{
+				Event: event.Event{
+					ID: "evt-b2",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:    model.RoleUser,
+								Content: strings.Repeat("y", 81),
+							},
+						}},
+					},
+				},
+			},
+			{
+				Event: event.Event{
+					ID: "evt-b3",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:    model.RoleUser,
+								Content: "skipped neighbor",
+							},
+						}},
+					},
+				},
+			},
+			{
+				Event: event.Event{
+					ID: "evt-anchor",
+					Response: &model.Response{
+						Choices: []model.Choice{{
+							Message: model.Message{
+								Role:    model.RoleAssistant,
+								Content: strings.Repeat("z", 80),
+							},
+						}},
+					},
+				},
+			},
+		},
+	}
+	tinySnippet, tinyTruncated := windowSnippetWithTruncation(tinyRemWindow)
+	assert.True(t, tinyTruncated)
+	assert.LessOrEqual(t, utf8Len(tinySnippet), maxSnippetLength)
+	assert.Contains(t, tinySnippet, "[match] assistant: "+strings.Repeat("z", 80))
+	assert.NotContains(t, tinySnippet, "skipped")
+	assert.Equal(t, 2, strings.Count(tinySnippet, "\n"))
+}

@@ -256,6 +256,57 @@ func TestMakeRoleFilterAndExtractEventText(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "candidate one", text)
 	require.Equal(t, model.RoleAssistant, role)
+
+	mixedToolEvt := event.Event{
+		ID:        "mixed-tool",
+		Timestamp: time.Unix(12, 0).UTC(),
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:    model.RoleAssistant,
+						Content: "ignored non-tool choice",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:     model.RoleTool,
+						ToolID:   "call-only",
+						ToolName: "lookup",
+						Content:  "tool payload",
+					},
+				},
+			},
+		},
+	}
+	text, role, ok = ExtractEventText(&mixedToolEvt)
+	require.True(t, ok)
+	require.Equal(t, "lookup: tool payload", text)
+	require.Equal(t, model.RoleTool, role)
+
+	emptyToolsEvt := event.Event{
+		ID:        "empty-tools",
+		Timestamp: time.Unix(13, 0).UTC(),
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{
+					Message: model.Message{
+						Role:   model.RoleTool,
+						ToolID: "call-empty-1",
+					},
+				},
+				{
+					Message: model.Message{
+						Role:    model.RoleTool,
+						ToolID:  "call-empty-2",
+						Content: "   ",
+					},
+				},
+			},
+		},
+	}
+	_, _, ok = ExtractEventText(&emptyToolsEvt)
+	require.False(t, ok)
 }
 
 func testEvent(id string, role model.Role, content string) event.Event {
