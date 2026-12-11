@@ -15,6 +15,7 @@ import "context"
 type Kind uint8
 
 const (
+	// Unknown means the change was not classified as safe for asynchronous summary.
 	Unknown Kind = iota
 	NormalizedOnly
 	BudgetCrop
