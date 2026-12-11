@@ -580,8 +580,9 @@ func messageTextPart(role model.Role, text string) responses.ResponseInputConten
 	if role == model.RoleAssistant {
 		// The SDK input-content union has no output_text variant. Replay generic
 		// assistant text without inventing a provider message ID or status.
-		return param.Override[responses.ResponseInputContentUnionParam](map[string]string{
-			"type": contentTypeOutputText, "text": text,
+		return param.Override[responses.ResponseInputContentUnionParam](responses.ResponseOutputTextParam{
+			Text:        text,
+			Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
 		})
 	}
 	return responses.ResponseInputContentParamOfInputText(text)

@@ -27,9 +27,9 @@ func TestGenerateContentAcceptsBlockOnlyEndpoint(t *testing.T) {
 	const wantInput = `[
 		{"type":"message","role":"system","content":[{"type":"input_text","text":"first rule"}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":" hi\n"}]},
-		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"past answer"}]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"past answer","annotations":[]}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","detail":"low","image_url":"https://example.test/cat.png"}]},
-		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"caption"}]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"caption","annotations":[]}]},
 		{"type":"message","role":"system","content":[{"type":"input_text","text":"later rule"}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}
 	]`
