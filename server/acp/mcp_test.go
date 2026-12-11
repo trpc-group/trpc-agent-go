@@ -10,7 +10,11 @@
 package acp
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -53,7 +57,7 @@ func TestNormalizeMCPServerName(t *testing.T) {
 
 func TestValidateMCPServer(t *testing.T) {
 	usedNames := make(map[string]struct{})
-	stdio, normalized, err := validateMCPServer(acpsdk.McpServer{
+	stdio, err := validateMCPServer(acpsdk.McpServer{
 		Stdio: &acpsdk.McpServerStdio{
 			Name:    "Demo Server",
 			Command: "server",
@@ -64,9 +68,30 @@ func TestValidateMCPServer(t *testing.T) {
 		},
 	}, usedNames)
 	require.NoError(t, err)
-	assert.Equal(t, "Demo Server", stdio.Name)
-	assert.Equal(t, "demo_server", normalized)
-	assert.Equal(t, map[string]string{"TOKEN": "secret"}, mcpEnv(stdio.Env))
+	assert.Equal(t, "Demo Server", stdio.stdio.Name)
+	assert.Equal(t, "demo_server", stdio.name)
+	assert.Equal(t, "stdio", stdio.transport())
+	assert.Equal(t, map[string]string{"TOKEN": "secret"}, mcpEnv(stdio.stdio.Env))
+
+	httpConfig, err := validateMCPServer(acpsdk.McpServer{
+		Http: &acpsdk.McpServerHttpInline{
+			Name: "Remote API",
+			Url:  "https://example.com/mcp",
+			Headers: []acpsdk.HttpHeader{
+				{Name: "Authorization", Value: "Bearer secret"},
+				{Name: "X-API-Key", Value: "key"},
+			},
+		},
+	}, usedNames)
+	require.NoError(t, err)
+	assert.Equal(t, "remote_api", httpConfig.name)
+	assert.Equal(t, "http", httpConfig.transport())
+	connectionConfig := httpConfig.connectionConfig()
+	assert.Equal(t, "streamable", connectionConfig.Transport)
+	assert.Equal(t, "https://example.com/mcp", connectionConfig.ServerURL)
+	assert.Nil(t, connectionConfig.Headers)
+	assert.Equal(t, []string{"Bearer secret"}, mcpHeaders(httpConfig.http.Headers).Values("Authorization"))
+	assert.Equal(t, []string{"key"}, mcpHeaders(httpConfig.http.Headers).Values("X-API-Key"))
 
 	tests := []struct {
 		name           string
@@ -79,7 +104,7 @@ func TestValidateMCPServer(t *testing.T) {
 			name:           "missing transport",
 			server:         acpsdk.McpServer{},
 			wantCode:       jsonRPCInvalidParamsCode,
-			wantErrorMatch: "only stdio MCP servers are supported",
+			wantErrorMatch: "exactly one MCP transport must be specified",
 		},
 		{
 			name: "multiple transports",
@@ -105,6 +130,67 @@ func TestValidateMCPServer(t *testing.T) {
 			},
 			wantCode:       jsonRPCInvalidParamsCode,
 			wantErrorMatch: "MCP server command is required",
+		},
+		{
+			name: "missing HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{Name: "server"},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "MCP server URL is required",
+		},
+		{
+			name: "relative HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "server",
+					Url:  "example.com/mcp",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "absolute HTTP or HTTPS URL",
+		},
+		{
+			name: "non-HTTP URL",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "server",
+					Url:  "ftp://example.com/mcp",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "absolute HTTP or HTTPS URL",
+		},
+		{
+			name: "missing HTTP header name",
+			server: acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name:    "server",
+					Url:     "https://example.com/mcp",
+					Headers: []acpsdk.HttpHeader{{Value: "secret"}},
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "HTTP header name is required",
+		},
+		{
+			name: "SSE transport",
+			server: acpsdk.McpServer{
+				Sse: &acpsdk.McpServerSseInline{
+					Name: "server",
+					Url:  "https://example.com/sse",
+				},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "unsupported MCP transport",
+		},
+		{
+			name: "ACP transport",
+			server: acpsdk.McpServer{
+				Acp: &acpsdk.McpServerAcpInline{Name: "server"},
+			},
+			wantCode:       jsonRPCInvalidParamsCode,
+			wantErrorMatch: "unsupported MCP transport",
 		},
 		{
 			name: "missing env name",
@@ -133,12 +219,132 @@ func TestValidateMCPServer(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, err := validateMCPServer(test.server, test.usedNames)
+			_, err := validateMCPServer(test.server, test.usedNames)
 			require.Error(t, err)
 			var requestError *acpsdk.RequestError
 			require.True(t, errors.As(err, &requestError))
 			assert.Equal(t, test.wantCode, requestError.Code)
 			assert.Contains(t, err.Error(), test.wantErrorMatch)
+		})
+	}
+}
+
+func TestMCPHeaders(t *testing.T) {
+	assert.Nil(t, mcpHeaders(nil))
+	headers := mcpHeaders([]acpsdk.HttpHeader{
+		{Name: "Authorization", Value: "Bearer secret"},
+		{Name: " X-API-Key ", Value: "key"},
+		{Name: "X-Feature", Value: "first"},
+		{Name: "x-feature", Value: "second"},
+	})
+	assert.Equal(t, []string{"Bearer secret"}, headers.Values("Authorization"))
+	assert.Equal(t, []string{"key"}, headers.Values("X-API-Key"))
+	assert.Equal(t, []string{"first", "second"}, headers.Values("X-Feature"))
+}
+
+func TestSameOriginHTTPReqHandler(t *testing.T) {
+	crossOriginHits := 0
+	crossOriginServer := httptest.NewServer(http.HandlerFunc(
+		func(response http.ResponseWriter, _ *http.Request) {
+			crossOriginHits++
+			response.WriteHeader(http.StatusNoContent)
+		},
+	))
+	defer crossOriginServer.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(
+		func(response http.ResponseWriter, request *http.Request) {
+			switch request.URL.Path {
+			case "/same-origin":
+				http.Redirect(response, request, "/final", http.StatusTemporaryRedirect)
+			case "/cross-origin":
+				http.Redirect(
+					response,
+					request,
+					crossOriginServer.URL+"/final",
+					http.StatusTemporaryRedirect,
+				)
+			default:
+				response.WriteHeader(http.StatusNoContent)
+			}
+		},
+	))
+	defer server.Close()
+
+	handler := sameOriginHTTPReqHandler{}
+	client := &http.Client{}
+	send := func(path string) error {
+		request, err := http.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			server.URL+path,
+			nil,
+		)
+		require.NoError(t, err)
+		response, err := handler.Handle(context.Background(), client, request)
+		if response != nil {
+			require.NoError(t, response.Body.Close())
+		}
+		return err
+	}
+
+	require.NoError(t, send("/direct"))
+	require.NoError(t, send("/same-origin"))
+	require.ErrorIs(t, send("/cross-origin"), errMCPCrossOriginRedirect)
+	assert.Zero(t, crossOriginHits)
+}
+
+func TestSameHTTPOrigin(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  string
+		second string
+		want   bool
+	}{
+		{
+			name:   "same origin",
+			first:  "https://example.com/mcp",
+			second: "https://example.com/redirected",
+			want:   true,
+		},
+		{
+			name:   "default HTTPS port",
+			first:  "https://example.com/mcp",
+			second: "https://example.com:443/redirected",
+			want:   true,
+		},
+		{
+			name:   "host case",
+			first:  "https://EXAMPLE.com/mcp",
+			second: "https://example.COM/redirected",
+			want:   true,
+		},
+		{
+			name:   "different host",
+			first:  "https://example.com/mcp",
+			second: "https://api.example.com/redirected",
+			want:   false,
+		},
+		{
+			name:   "different scheme",
+			first:  "http://example.com/mcp",
+			second: "https://example.com/redirected",
+			want:   false,
+		},
+		{
+			name:   "different port",
+			first:  "https://example.com/mcp",
+			second: "https://example.com:8443/redirected",
+			want:   false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			first, err := url.Parse(test.first)
+			require.NoError(t, err)
+			second, err := url.Parse(test.second)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, sameHTTPOrigin(first, second))
 		})
 	}
 }
