@@ -83,6 +83,9 @@ type Item struct {
 	EffectiveEvent event.Event
 	Boundary       Boundary
 	RequestIndex   int
+	// CoveredUserAnchor marks a standalone user message already covered by
+	// the current summary, restored only to anchor a model-visible tail.
+	CoveredUserAnchor bool
 }
 
 // View is a snapshot of the session-derived history in one model request.
@@ -480,13 +483,33 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 		return ""
 	}
 	retained.Items = retained.Items[:lastUser]
-	for _, item := range retained.Items {
+	var withoutAnchors []Item
+	for i, item := range retained.Items {
 		e := item.EffectiveEvent
-		if item.Boundary.EventID == "" || item.Boundary.EventID != e.ID || !item.Boundary.Timestamp.Equal(e.Timestamp) ||
-			e.FilterKey != retained.FilterKey || e.Branch != inv.Branch || e.ParentMetadata != nil || e.ParentInvocationID != "" {
+		inScope := e.FilterKey == retained.FilterKey && e.Branch == inv.Branch &&
+			e.ParentMetadata == nil && e.ParentInvocationID == ""
+		if item.CoveredUserAnchor && item.Boundary.IsZero() && retained.PreviousSummary != "" &&
+			inScope && e.ID != "" && item.Message.Role == model.RoleUser {
+			if withoutAnchors == nil {
+				withoutAnchors = make([]Item, 0, len(retained.Items)-1)
+				withoutAnchors = append(withoutAnchors, retained.Items[:i]...)
+			}
+			continue
+		}
+		if item.Boundary.EventID == "" || item.Boundary.EventID != e.ID || !item.Boundary.Timestamp.Equal(e.Timestamp) || !inScope {
 			InvalidateBinding(inv)
 			return "historical_scope_mismatch"
 		}
+		if withoutAnchors != nil {
+			withoutAnchors = append(withoutAnchors, item)
+		}
+	}
+	if withoutAnchors != nil {
+		retained.Items = withoutAnchors
+	}
+	if len(retained.Items) == 0 {
+		InvalidateBinding(inv)
+		return ""
 	}
 	if !completeToolPairs(retained.Items) {
 		InvalidateBinding(inv)

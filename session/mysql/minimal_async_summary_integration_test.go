@@ -1183,3 +1183,144 @@ func summaryPromptTags(messages []model.Message) string {
 	}
 	return strings.Join(tags, " ")
 }
+
+func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial_recovery=%t", partial), func(t *testing.T) {
+			const mainBudget, summaryBudget = 350, 1050
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			main, subs := make(chan []model.Message, 8), make(chan string, 8)
+			var attempts, anchors atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var in struct {
+					Model    string          `json:"model"`
+					Messages []model.Message `json:"messages"`
+				}
+				if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Messages) == 0 {
+					http.Error(w, "bad input", 400)
+					return
+				}
+				b := mainBudget
+				if in.Model == "gpt-4o" {
+					b = summaryBudget
+				}
+				n, e := model.NewSimpleTokenCounter().CountTokensRange(r.Context(), in.Messages, 0, len(in.Messages))
+				if e != nil || n > b {
+					http.Error(w, fmt.Sprintf("window %d > %d", n, b), 400)
+					return
+				}
+				text := "fresh answer"
+				if in.Model == "gpt-4o" {
+					subs <- in.Messages[len(in.Messages)-1].Content
+					text = fmt.Sprintf("saved summary %d", attempts.Add(1))
+				} else {
+					main <- in.Messages
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"fixture","object":"chat.completion","created":1,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, in.Model, text)
+			}))
+			defer server.Close()
+			newModel := func(name string, opts ...openai.Option) *openai.Model {
+				return openai.New(name, append([]openai.Option{openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)}, opts...)...)
+			}
+			summarizer := summary.NewSummarizer(newModel("gpt-4o"), summary.WithEventThreshold(1), summary.WithRequestInputTokenBudget(summaryBudget))
+			dsn := mysqlIntegrationDSN(t)
+			db, err := sql.Open("mysql", dsn)
+			require.NoError(t, err)
+			defer db.Close()
+			svc, err := NewService(WithMySQLClientDSN(dsn), WithTablePrefix(prepareSummaryIntegrationSchema(t, db, dsn)), WithSummarizer(summarizer))
+			require.NoError(t, err)
+			defer svc.Close()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "anchor-case"}
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+			seed := func(author string, msg model.Message) string {
+				e := event.New("historical-invocation", author)
+				e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "historical-request"
+				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
+				require.NoError(t, svc.AppendEvent(ctx, sess, e))
+				return e.ID
+			}
+			seed("user", model.NewUserMessage("ALREADY COVERED USER "+strings.Repeat("word ", 630)))
+			seed("agent", model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "tool-1", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")}}}})
+			toolID := seed("agent", model.NewToolMessage("tool-1", "lookup", "actual historical tool result"))
+			waitBoundary := func(id, text string) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					got, e := svc.GetSession(ctx, key)
+					if e != nil || got == nil {
+						return false
+					}
+					sum := got.Summaries[key.AppName]
+					return sum != nil && sum.Boundary != nil && sum.Boundary.LastEventID == id && sum.Summary == text
+				}, 2*time.Second, 15*time.Millisecond, "expected %s at event %s", text, id)
+			}
+			if !partial {
+				require.NoError(t, svc.EnqueueSummaryJob(ctx, sess, key.AppName, false))
+				waitBoundary(toolID, "saved summary 1")
+			}
+			tailID := seed("agent", model.NewAssistantMessage("UNCOMPRESSED OLD ASSISTANT TAIL "+strings.Repeat("more ", 615)))
+			cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, a *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+				if len(a.Request.Messages) > 0 && strings.Contains(a.Request.Messages[0].Content, "saved summary 1") {
+					for _, m := range a.Request.Messages {
+						if strings.Contains(m.Content, "ALREADY COVERED USER") {
+							anchors.Add(1)
+						}
+					}
+				}
+				return nil, nil
+			})
+			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(newModel("gpt-4o-mini", openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))), llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(cb), llmagent.WithPreTailoringSummaryMaxCalls(1)), runner.WithSessionService(svc))
+			run := func(q string) string {
+				t.Helper()
+				runBoundedMySQLTurn(t, ctx, r, key, q)
+				select {
+				case msgs := <-main:
+					raw, e := json.Marshal(msgs)
+					require.NoError(t, e)
+					return string(raw)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+					return ""
+				}
+			}
+			committedTail := tailID
+			if partial {
+				require.NotContains(t, run("trigger first segment"), "UNCOMPRESSED OLD ASSISTANT TAIL")
+				waitBoundary(toolID, "saved summary 1")
+				stored, err := svc.GetSession(ctx, key)
+				require.NoError(t, err)
+				for _, e := range stored.Events {
+					for _, choice := range e.Choices {
+						if choice.Message.Content == "fresh answer" {
+							committedTail = e.ID
+						}
+					}
+				}
+				require.NotEqual(t, tailID, committedTail, "fixture also has a complete small turn after the partial checkpoint")
+			}
+			<-subs
+			wire := run("recover old tail")
+			require.Positive(t, anchors.Load(), "covered user must really be reinserted before the crop")
+			require.Contains(t, wire, "saved summary 1")
+			require.NotContains(t, wire, "UNCOMPRESSED OLD ASSISTANT TAIL")
+			waitBoundary(committedTail, "saved summary 2")
+			select {
+			case p := <-subs:
+				require.Contains(t, p, "UNCOMPRESSED OLD ASSISTANT TAIL")
+				require.NotContains(t, p, "ALREADY COVERED USER")
+				if partial {
+					require.Contains(t, p, "trigger first segment")
+					require.Contains(t, p, "fresh answer")
+				}
+			case <-ctx.Done():
+				t.Fatal("no async attempt reached summary model")
+			}
+			wire = run("use recovered checkpoint")
+			require.Contains(t, wire, "saved summary 2")
+			require.Contains(t, wire, "recover old tail", "same backlog must not erase the previous live turn again")
+			require.NotContains(t, wire, "UNCOMPRESSED OLD ASSISTANT TAIL")
+		})
+	}
+}

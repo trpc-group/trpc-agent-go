@@ -162,3 +162,50 @@ func TestPreTailoringRequiresClosedToolGroups(t *testing.T) {
 	wrongRole.Message.Role = model.RoleUser
 	require.False(t, completeToolPairs([]Item{wrongRole, reply}))
 }
+
+func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
+	for _, mode := range []string{"covered", "unmarked", "foreign", "no prior", "non-user"} {
+		t.Run(mode, func(t *testing.T) {
+			inv := agent.NewInvocation()
+			inv.Session = &session.Session{ID: "session", AppName: "app"}
+			inv.AgentName, inv.Branch = "agent", "agent"
+			v := &View{SessionID: "session", FilterKey: "app", PreviousSummary: "committed checkpoint"}
+			if mode == "no prior" {
+				v.PreviousSummary = ""
+			}
+			msgs := []model.Message{model.NewUserMessage("already summarized"), model.NewAssistantMessage("unsummarized"), model.NewUserMessage("latest")}
+			if mode == "non-user" {
+				msgs[0].Role = model.RoleAssistant
+			}
+			for i, m := range msgs {
+				e := event.New("fixture", "agent")
+				e.Timestamp = time.Unix(int64(i+1), 0)
+				e.FilterKey, e.Branch = "app", "agent"
+				e.Response = &model.Response{Choices: []model.Choice{{Message: m}}}
+				item := Item{Message: m, EffectiveEvent: *e, Boundary: Boundary{EventID: e.ID, Timestamp: e.Timestamp}, RequestIndex: i}
+				if i == 0 {
+					item.CoveredUserAnchor = mode != "unmarked"
+					item.Boundary = Boundary{}
+					if mode == "foreign" {
+						item.EffectiveEvent.Branch = "foreign"
+					}
+				}
+				v.Items = append(v.Items, item)
+			}
+			AttachProjection(inv, v)
+			Finalize(inv, &model.Request{Messages: msgs}, 100)
+			result := InvalidateAfterTailoring(inv, true, 0)
+			if mode != "covered" {
+				require.Equal(t, "historical_scope_mismatch", result)
+				return
+			}
+			require.Empty(t, result)
+			view, ok := SnapshotForAsyncSummary(inv)
+			require.True(t, ok)
+			require.Len(t, view.Items, 1)
+			require.Equal(t, v.Items[1].Boundary, view.Items[0].Boundary)
+			require.Equal(t, msgs[1], view.Items[0].Message)
+			require.Equal(t, "already summarized", msgs[0].Content, "main model input was not modified by recovery")
+		})
+	}
+}
