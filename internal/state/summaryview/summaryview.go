@@ -482,31 +482,12 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 		InvalidateBinding(inv)
 		return ""
 	}
-	retained.Items = retained.Items[:lastUser]
-	var withoutAnchors []Item
-	for i, item := range retained.Items {
-		e := item.EffectiveEvent
-		inScope := e.FilterKey == retained.FilterKey && e.Branch == inv.Branch &&
-			e.ParentMetadata == nil && e.ParentInvocationID == ""
-		if item.CoveredUserAnchor && item.Boundary.IsZero() && retained.PreviousSummary != "" &&
-			inScope && e.ID != "" && item.Message.Role == model.RoleUser {
-			if withoutAnchors == nil {
-				withoutAnchors = make([]Item, 0, len(retained.Items)-1)
-				withoutAnchors = append(withoutAnchors, retained.Items[:i]...)
-			}
-			continue
-		}
-		if reason := historicalScopeRejection(item, retained.FilterKey, inv.Branch); reason != "" {
-			InvalidateBinding(inv)
-			return "historical_scope_mismatch:" + reason
-		}
-		if withoutAnchors != nil {
-			withoutAnchors = append(withoutAnchors, item)
-		}
+	items, reason := recoverableHistory(retained.Items[:lastUser], retained.FilterKey, inv.Branch, retained.PreviousSummary != "")
+	if reason != "" {
+		InvalidateBinding(inv)
+		return "historical_scope_mismatch:" + reason
 	}
-	if withoutAnchors != nil {
-		retained.Items = withoutAnchors
-	}
+	retained.Items = items
 	if len(retained.Items) == 0 {
 		InvalidateBinding(inv)
 		return ""
@@ -525,6 +506,35 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true})
 	storePreTailoringCandidate(inv, &retained)
 	return ""
+}
+
+// recoverableHistory validates historical event ownership and removes only
+// previously summarized user anchors from the recovery copy.
+func recoverableHistory(items []Item, filter, branch string, hasPreviousSummary bool) ([]Item, string) {
+	var withoutAnchors []Item
+	for i, item := range items {
+		e := item.EffectiveEvent
+		inScope := e.FilterKey == filter && e.Branch == branch &&
+			e.ParentMetadata == nil && e.ParentInvocationID == ""
+		if item.CoveredUserAnchor && item.Boundary.IsZero() && hasPreviousSummary &&
+			inScope && e.ID != "" && item.Message.Role == model.RoleUser {
+			if withoutAnchors == nil {
+				withoutAnchors = make([]Item, 0, len(items)-1)
+				withoutAnchors = append(withoutAnchors, items[:i]...)
+			}
+			continue
+		}
+		if reason := historicalScopeRejection(item, filter, branch); reason != "" {
+			return nil, reason
+		}
+		if withoutAnchors != nil {
+			withoutAnchors = append(withoutAnchors, item)
+		}
+	}
+	if withoutAnchors != nil {
+		return withoutAnchors, ""
+	}
+	return items, ""
 }
 
 // Check ownership first: an apparent covered-user marker is not proof of scope.
