@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/mcpcatalog"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 	tmcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -118,43 +119,46 @@ func newBrokerTools(b *Broker) []tool.Tool {
 	}
 }
 
-func (b *Broker) listTools(ctx context.Context, input listToolsInput) (listToolsOutput, error) {
-	target, selectorPrefix, err := b.resolveListSelector(input.Selector, input.Transport, input.Headers)
+func (b *Broker) loadCatalog(
+	ctx context.Context, selector, transport string, headers map[string]string, phase string,
+) (string, []tmcp.Tool, error) {
+	target, selectorPrefix, err := b.resolveListSelector(selector, transport, headers)
 	if err != nil {
-		return listToolsOutput{}, err
+		return "", nil, err
 	}
 
-	cfg, err := b.withPreparedHTTPHeaders(ctx, target, operationMetadata{
-		Selector: input.Selector,
+	metadata := operationMetadata{
+		Selector: selector,
 		BaseURL:  target.Config.ServerURL,
-		Phase:    PhaseListTools,
-	})
+		Phase:    phase,
+	}
+	cfg, err := b.withPreparedHTTPHeaders(ctx, target, metadata)
 	if err != nil {
-		return listToolsOutput{}, err
+		return "", nil, err
 	}
 
-	httpExtra, stdioExtra, err := b.resolveClientOptions(ctx, input.Selector, target, operationMetadata{
-		Selector: input.Selector,
-		BaseURL:  target.Config.ServerURL,
-		Phase:    PhaseListTools,
-	}, cfg)
+	httpExtra, stdioExtra, err := b.resolveClientOptions(ctx, selector, target, metadata, cfg)
 	if err != nil {
-		return listToolsOutput{}, err
+		return "", nil, err
 	}
 
 	mcpTools, err := withOneShotClient(ctx, cfg, target.Origin == OriginAdhoc, httpExtra, stdioExtra, func(opCtx context.Context, client tmcp.Connector) ([]tmcp.Tool, error) {
-		result, listErr := client.ListTools(opCtx, &tmcp.ListToolsRequest{})
+		tools, listErr := mcpcatalog.List(opCtx, client)
 		if listErr != nil {
 			return nil, fmt.Errorf("list MCP tools: %w", listErr)
 		}
-		return result.Tools, nil
+		return tools, nil
 	})
 	if err != nil {
-		return listToolsOutput{}, b.resolveOperationError(ctx, target, operationMetadata{
-			Selector: input.Selector,
-			BaseURL:  target.Config.ServerURL,
-			Phase:    PhaseListTools,
-		}, err)
+		return "", nil, b.resolveOperationError(ctx, target, metadata, err)
+	}
+	return selectorPrefix, mcpTools, nil
+}
+
+func (b *Broker) listTools(ctx context.Context, input listToolsInput) (listToolsOutput, error) {
+	selectorPrefix, mcpTools, err := b.loadCatalog(ctx, input.Selector, input.Transport, input.Headers, PhaseListTools)
+	if err != nil {
+		return listToolsOutput{}, err
 	}
 
 	sort.Slice(mcpTools, func(i, j int) bool {
@@ -181,42 +185,9 @@ func (b *Broker) inspectTools(ctx context.Context, input inspectToolsInput) (ins
 		return inspectToolsOutput{}, fmt.Errorf("tools is required and must contain at least one tool name")
 	}
 
-	target, selectorPrefix, err := b.resolveListSelector(input.Selector, input.Transport, input.Headers)
+	selectorPrefix, mcpTools, err := b.loadCatalog(ctx, input.Selector, input.Transport, input.Headers, PhaseInspectTools)
 	if err != nil {
 		return inspectToolsOutput{}, err
-	}
-
-	cfg, err := b.withPreparedHTTPHeaders(ctx, target, operationMetadata{
-		Selector: input.Selector,
-		BaseURL:  target.Config.ServerURL,
-		Phase:    PhaseInspectTools,
-	})
-	if err != nil {
-		return inspectToolsOutput{}, err
-	}
-
-	httpExtra, stdioExtra, err := b.resolveClientOptions(ctx, input.Selector, target, operationMetadata{
-		Selector: input.Selector,
-		BaseURL:  target.Config.ServerURL,
-		Phase:    PhaseInspectTools,
-	}, cfg)
-	if err != nil {
-		return inspectToolsOutput{}, err
-	}
-
-	mcpTools, err := withOneShotClient(ctx, cfg, target.Origin == OriginAdhoc, httpExtra, stdioExtra, func(opCtx context.Context, client tmcp.Connector) ([]tmcp.Tool, error) {
-		result, listErr := client.ListTools(opCtx, &tmcp.ListToolsRequest{})
-		if listErr != nil {
-			return nil, fmt.Errorf("list MCP tools: %w", listErr)
-		}
-		return result.Tools, nil
-	})
-	if err != nil {
-		return inspectToolsOutput{}, b.resolveOperationError(ctx, target, operationMetadata{
-			Selector: input.Selector,
-			BaseURL:  target.Config.ServerURL,
-			Phase:    PhaseInspectTools,
-		}, err)
 	}
 
 	selectedTools, err := selectToolsForInspection(mcpTools, input.Tools)
@@ -316,18 +287,11 @@ func validateCallToolArguments(
 	toolName string,
 	arguments map[string]any,
 ) error {
-	listResult, err := client.ListTools(ctx, &tmcp.ListToolsRequest{})
+	target, err := mcpcatalog.Find(ctx, client, toolName)
 	if err != nil {
 		return fmt.Errorf("list MCP tools for validation: %w", err)
 	}
 
-	var target *tmcp.Tool
-	for i := range listResult.Tools {
-		if listResult.Tools[i].Name == toolName {
-			target = &listResult.Tools[i]
-			break
-		}
-	}
 	if target == nil {
 		return newModelRequestError(fmt.Errorf("MCP tool %q not found", toolName))
 	}

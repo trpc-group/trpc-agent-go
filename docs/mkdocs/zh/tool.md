@@ -1325,6 +1325,9 @@ agent := llmagent.New(
   - 模型先发现 server，再发现 tool，再检查指定 tool 的 schema，最后再调用
   - 暴露的是 `mcp_call` 等 broker 工具，远端 tool annotations 不会自动进入 `PermissionRequest.Metadata`
 
+两种接入方式都支持 `tools/list` 分页。ToolSet 刷新途中失败时会继续使用上一次完整的工具目录。
+Broker 的列表和查看操作在目录读取不完整时返回错误。`mcp_call` 校验参数时只读取到目标工具所在的页。
+
 可以把它理解为：
 
 - `MCP ToolSet`：直接挂远端工具
