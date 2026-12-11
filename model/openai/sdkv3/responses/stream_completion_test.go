@@ -11,8 +11,10 @@ package responses
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/openai/openai-go/v3/option"
@@ -119,6 +121,72 @@ func TestStreamNonEmptyCompletionRemainsAuthoritative(t *testing.T) {
 	require.Equal(t, "final", final.Choices[0].Message.Content)
 	require.Empty(t, final.Choices[0].Message.ToolCalls)
 	require.NotNil(t, final.Choices[0].Message.ProviderData)
+}
+
+func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
+	call := func(id, args string) string {
+		return fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"f","arguments":%q}`, id, args)
+	}
+	a, b, c := call("a", `{"n":1}`), call("b", `{"n":2}`), call("c", `{"n":3}`)
+	changed, bad := call("b", `{"n":99}`), call("b", "{")
+	const msg = `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"retained"}]}`
+	const reason = `{"type":"reasoning","id":"r","summary":[]}`
+	for _, tt := range []struct {
+		name   string
+		done   []string
+		output []string
+		want   []string // nil means the terminal itself is invalid.
+	}{
+		{"missing before and after a repeated call", []string{a, b, c}, []string{msg, changed, reason}, []string{msg, a, b, reason, c}},
+		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, []string{msg, a, b}},
+		{"full membership uses terminal arguments", []string{a, b}, []string{a, changed}, []string{a, changed}},
+		{"different call set is not a subset", []string{a, b}, []string{c}, []string{c}},
+		{"reordered calls are not an ordered subset", []string{a, b, c}, []string{c, a}, []string{c, a}},
+		{"duplicate done IDs cannot add a call", []string{a, a, b}, []string{b}, []string{b}},
+		{"invalid done does not poison terminal", []string{a, bad, c}, []string{c}, []string{c}},
+		{"invalid terminal is not repaired", []string{a, b}, []string{bad}, nil},
+		{"duplicate terminal is not repaired", []string{a, b, c}, []string{b, b}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			for _, item := range tt.done {
+				events = append(events, `{"type":"response.output_item.done","item":`+item+`}`)
+			}
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + strings.Join(tt.output, ",") + `]}}`
+			got := collectStream(t, append(events, terminal)...)
+			if tt.want == nil {
+				requireTerminalError(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.JSONEq(t, "["+strings.Join(tt.want, ",")+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+		})
+	}
+}
+
+func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
+	const a = `{"type":"function_call","call_id":"a","name":"f","arguments":"{}"}`
+	const b = `{"type":"function_call","call_id":"b","name":"f","arguments":"{}"}`
+	// A gap in indices and the unfinished third call are not executable items.
+	frames := []string{
+		`{"type":"response.output_item.done","output_index":7,"item":` + b + `}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"item_id":"unfinished","delta":"{"}`,
+		`{"type":"response.output_item.done","output_index":2,"item":` + a + `}`,
+	}
+	for _, extra := range []string{"", `,"status":"completed"`, `,"status":"failed"`, `,"error":{"message":"failed"}`, `,"incomplete_details":{"reason":"max_output_tokens"}`} {
+		t.Run(extra, func(t *testing.T) {
+			terminal := `{"type":"response.completed","response":{"id":"r","output":[` + b + `]` + extra + `}}`
+			got := collectStream(t, append(frames, terminal)...)
+			if extra != "" && extra != `,"status":"completed"` {
+				requireTerminalError(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.JSONEq(t, "["+a+","+b+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+		})
+	}
 }
 
 func TestStreamEmptyCompletionWithoutOutputStaysValid(t *testing.T) {

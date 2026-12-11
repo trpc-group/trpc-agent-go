@@ -59,21 +59,25 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  response. If the terminal event supplies a nonempty output array, it
-  determines order, text, tool names, and arguments even if earlier events
-  disagree. If output is omitted or empty, the adapter can use complete
-  `response.output_item.done` items **after** successful completion. Indexed
-  items must cover every observed slot contiguously from zero, with no
-  duplicate done slot. When all done items omit their index, wire order is
-  used. An unindexed preview must identify its item; an unmatched preview,
-  a missing done, or mixed indexed/unindexed ordering prevents this fallback.
-  Previews are never stitched into executable calls or final text. An empty
-  completion with no observed output remains valid.
-  A `response.completed` envelope with an ID may omit status when it omits
-  the output snapshot and at least one complete done item supplies the output;
-  explicit failure or incomplete signals are not treated
-  as success. For a complete streamed assistant message that omits status,
-  the two completion events supply its completed status for native replay.
+  response. A full terminal array determines order, text, and tool arguments.
+  If it repeats only an ordered subset of the complete function-call done
+  items, missing calls are restored in order. Whole done items supply names
+  and arguments (matched by `call_id`); non-call terminal items are retained.
+  Delta-only items add no calls. Ambiguous, contradictory or malformed call
+  batches do not override a nonempty terminal array.
+  If output is omitted or empty, the adapter can use complete
+  `response.output_item.done` items **after** successful completion. For this
+  empty-output fallback, indexed items must cover every observed slot
+  contiguously from zero, with no duplicate done slot. When all done items
+  omit their index, wire order is used. An unindexed preview must identify
+  its item; an unmatched preview, a missing done, or mixed indexed/unindexed
+  ordering prevents this fallback. Previews are never stitched into executable
+  calls or final text. An empty completion with no observed output remains valid.
+  A `response.completed` envelope with an ID may omit status when one or more
+  complete done items supply missing output. Explicit failure or incomplete
+  signals never authorize restoring missing output. For a complete streamed assistant message
+  that omits status, the two completion events supply its completed status for
+  native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
