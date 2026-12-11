@@ -205,3 +205,22 @@ func TestInvalidJSON(t *testing.T) {
 		t.Error("Expected error for invalid JSON")
 	}
 }
+
+// TestDetailedSearchContextNilContext verifies that a nil context falls back
+// to context.Background().
+func TestDetailedSearchContextNilContext(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"batchcomplete":"","query":{"searchinfo":{"totalhits":1},"search":[{"ns":0,"title":"Go","pageid":1,"size":10,"wordcount":2,"snippet":"Go"}]}}`))
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "test", &http.Client{})
+	resp, err := client.DetailedSearchContext(nil, "Go", 5, false)
+	if err != nil {
+		t.Fatalf("DetailedSearchContext(nil, ...) unexpected error: %v", err)
+	}
+	if len(resp.Query.Search) != 1 || resp.Query.Search[0].Title != "Go" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}

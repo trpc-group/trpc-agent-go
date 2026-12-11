@@ -719,3 +719,27 @@ func TestConvertHTMLToMarkdown(t *testing.T) {
 	assert.NotContains(t, result, "console.log")
 	assert.NotContains(t, result, "color: red")
 }
+
+func TestWikiSearchTool_ContextCancellation(t *testing.T) {
+	httpClient := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: blockingRoundTripper{},
+	}
+	testClient := client.New("http://wikipedia.invalid/test", "test-agent/1.0", httpClient)
+	cfg := &config{language: "en", maxResults: 5}
+
+	searchFunc := createWikipediaSearchTool(testClient, cfg)
+	reqJSON, err := json.Marshal(wikipediaSearchRequest{Query: "golang"})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = searchFunc.Call(ctx, reqJSON)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, 2*time.Second, "call should abort promptly when context expires")
+}
