@@ -396,13 +396,7 @@ type snippetLine struct {
 	isAnchor bool
 }
 
-func windowSnippetWithTruncation(
-	window *session.EventWindow,
-) (string, bool) {
-	if window == nil || len(window.Entries) == 0 {
-		return "", false
-	}
-
+func windowSnippetLines(window *session.EventWindow) ([]snippetLine, bool) {
 	lines := make([]snippetLine, 0, len(window.Entries))
 	truncated := false
 	for _, entry := range window.Entries {
@@ -420,6 +414,16 @@ func windowSnippetWithTruncation(
 			})
 		}
 	}
+	return lines, truncated
+}
+
+func windowSnippetWithTruncation(
+	window *session.EventWindow,
+) (string, bool) {
+	if window == nil {
+		return "", false
+	}
+	lines, truncated := windowSnippetLines(window)
 	if len(lines) == 0 {
 		return "", false
 	}

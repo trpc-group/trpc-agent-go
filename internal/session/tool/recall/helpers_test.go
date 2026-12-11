@@ -1728,7 +1728,7 @@ func TestParallelToolAndSnippetEdgeBranches(t *testing.T) {
 		Limit:      4,
 	})
 	require.Len(t, toolIDOnly, 2)
-	assert.Equal(t, "valu", toolIDOnly[0].Content)
+	assert.Equal(t, "value"[:4], toolIDOnly[0].Content)
 	assert.Equal(t, "neighbor_tool: neighbor", toolIDOnly[1].Content)
 
 	// loadedMessageFromModelMessage without contentWindow prefixes ToolName.
