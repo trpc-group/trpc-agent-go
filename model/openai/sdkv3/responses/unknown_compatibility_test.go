@@ -111,6 +111,47 @@ func TestKeepaliveAndUnknownStreamExtensionsAreNotProjected(t *testing.T) {
 	require.NotNil(t, got[1].Choices[0].Message.ProviderData)
 }
 
+func TestDataOnlyCommentKeepalives(t *testing.T) {
+	const completed = "data: " + `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer"}]}]}}` + "\n\n"
+	const ping = "data: : PING\n\n"
+	for _, tc := range []struct {
+		name, wire, wantErr string
+	}{
+		{"relayed comments", ": keep-alive\r\n: keep-alive\r\ndata: :\r\n\r\n" + ping + "data: : keep-alive\n\ndata: :ping\n\n" + completed, ""},
+		{"no terminal", ping, "before a terminal response"},
+		{"named error marker", "event: error\ndata: : PING\n\n" + completed, "decode stream event"},
+		{"named output marker", "event: response.output_text.delta\ndata: :\n\n" + completed, "decode stream event"},
+		{"unrecognized label", "data: : ERROR\n\n" + completed, "decode stream event"},
+		{"bare label", "data: ping\n\n" + completed, "decode stream event"},
+		{"multiline data", "data: : PING\ndata: another payload\n\n" + completed, "decode stream event"},
+		{"broken JSON", "data: {\"type\":\"response.output_text.delta\",\n\n" + completed, "decode stream event"},
+		{"explicit failure", ping + "data: " + `{"type":"error","message":"request denied"}` + "\n\n" + completed, "request denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.wire)
+			}))
+			t.Cleanup(srv.Close)
+			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
+			ch, err := m.GenerateContent(context.Background(), &model.Request{
+				Messages:         []model.Message{model.NewUserMessage("hi")},
+				GenerationConfig: model.GenerationConfig{Stream: true},
+			})
+			require.NoError(t, err)
+			got := collect(t, ch)
+			require.Len(t, got, 1)
+			if tc.wantErr != "" {
+				require.Contains(t, requireTerminalError(t, got).Message, tc.wantErr)
+				return
+			}
+			require.True(t, got[0].Done)
+			require.Nil(t, got[0].Error)
+			require.Equal(t, "answer", messageContent(got[0]))
+		})
+	}
+}
+
 func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.T) {
 	for _, tc := range []struct {
 		name string

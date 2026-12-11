@@ -532,7 +532,10 @@ These three cases have different contracts:
   are sent unchanged with that native item on the next request. Treat them as
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
-  and cannot commit content, tool calls, or ProviderData. Only
+  and cannot commit content, tool calls, or ProviderData. Some relays put a
+  comment in the SSE `data:` field. In unnamed events only, a single colon or
+  a colon followed by `ping` or `keep-alive` (case-insensitive) is treated as
+  a keepalive. Other malformed payloads still fail. Only
   a known `response.completed` event with a completed status and fully
   validated supported output commits a response. EOF after unknown events is an
   error.
