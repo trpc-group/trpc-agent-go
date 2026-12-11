@@ -107,8 +107,9 @@ func usageTokens(v any) int {
 // store, enabling semantic keyword search from tool_search. Build one with
 // NewSemanticToolIndex and pass it to New via WithSemanticToolIndex.
 type SemanticToolIndex struct {
-	store    vectorstore.VectorStore
-	embedder embedder.Embedder
+	store          vectorstore.VectorStore
+	embedder       embedder.Embedder
+	embeddingStore EmbeddingStore
 
 	// indexed maps a tool name to the fingerprint of its stored embedding.
 	// Keeping the fingerprint (not just a presence bit) lets upsert detect
@@ -142,15 +143,46 @@ func WithVectorStore(s vectorstore.VectorStore) SemanticToolIndexOption {
 	}
 }
 
+// WithEmbeddingCache sets a shared EmbeddingCache on the SemanticToolIndex so
+// repeated indexing or fresh indexes within the same process skip re-embedding
+// tools whose content hash over name + "\x00" + description + "\x00" +
+// schema_json is unchanged. The in-memory cache lives for the process
+// lifetime only; use WithEmbeddingStore with a durable implementation to
+// survive restarts. By default each index creates its own cache.
+func WithEmbeddingCache(c *EmbeddingCache) SemanticToolIndexOption {
+	return func(k *SemanticToolIndex) {
+		if c != nil {
+			k.embeddingStore = c
+		}
+	}
+}
+
+// WithEmbeddingStore sets a custom EmbeddingStore on the SemanticToolIndex,
+// such as a process-shared or persistent cache. Passing an *EmbeddingCache
+// is equivalent to WithEmbeddingCache.
+//
+// Entries are keyed by tool content only, not by embedder: indexes sharing a
+// store must use the same embedding model and configuration, because a
+// vector produced by one embedder is not comparable by another and the cache
+// cannot detect the mismatch. Use a separate store per embedder.
+func WithEmbeddingStore(s EmbeddingStore) SemanticToolIndexOption {
+	return func(k *SemanticToolIndex) {
+		if s != nil {
+			k.embeddingStore = s
+		}
+	}
+}
+
 // NewSemanticToolIndex creates a SemanticToolIndex backed by embedder e.
 func NewSemanticToolIndex(e embedder.Embedder, opts ...SemanticToolIndexOption) (*SemanticToolIndex, error) {
 	if e == nil {
 		return nil, fmt.Errorf("semantic tool index: embedder is nil")
 	}
 	k := &SemanticToolIndex{
-		store:    inmemory.New(),
-		embedder: e,
-		indexed:  make(map[string]string),
+		store:          inmemory.New(),
+		embedder:       e,
+		embeddingStore: NewEmbeddingCache(),
+		indexed:        make(map[string]string),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -186,11 +218,21 @@ func (k *SemanticToolIndex) upsert(
 			log.DebugfContext(ctx, "skip stale embed for tool %s", name)
 			continue
 		}
-		embedding, u, err := k.embedder.GetEmbeddingWithUsage(ctx, toolToText(ct.tool))
-		if err != nil {
-			return err
+		fp := ct.fingerprint
+		if fp == "" {
+			fp = ComputeToolContentHash(ct.tool)
 		}
-		addEmbedderUsage(usage, u)
+		embedding, cached := k.embeddingStore.Get(fp)
+		if !cached {
+			var u map[string]any
+			var err error
+			embedding, u, err = k.embedder.GetEmbeddingWithUsage(ctx, toolToText(ct.tool))
+			if err != nil {
+				return err
+			}
+			addEmbedderUsage(usage, u)
+			k.embeddingStore.Put(fp, embedding)
+		}
 		if existed {
 			if derr := k.store.Delete(ctx, name); derr != nil {
 				log.DebugfContext(ctx, "drop stale embedded tool %s: %v", name, derr)
@@ -202,7 +244,7 @@ func (k *SemanticToolIndex) upsert(
 		if err := k.store.Add(ctx, &document.Document{ID: name}, embedding); err != nil {
 			return err
 		}
-		k.indexed[name] = ct.fingerprint
+		k.indexed[name] = fp
 	}
 	return nil
 }
