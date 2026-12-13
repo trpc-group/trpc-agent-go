@@ -2044,6 +2044,32 @@ func TestRunner_WithPlugins_AppliesHooks(t *testing.T) {
 	}
 }
 
+func TestRunner_OnEventPanicPreservesEventStream(t *testing.T) {
+	var calls int
+	p := &testPlugin{
+		name: "observer",
+		reg: func(r *plugin.Registry) {
+			r.OnEvent(func(context.Context, *agent.Invocation, *event.Event) (*event.Event, error) {
+				calls++
+				panic("observer failed")
+			})
+		},
+	}
+	ag := &partialTextAgent{name: "agent", chunks: []string{"hel"}, final: "hello"}
+	r := NewRunner("app", ag, WithPlugins(p))
+	ch, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("hi"))
+	require.NoError(t, err)
+
+	events := collectRunnerEvents(ch)
+	require.Equal(t, 4, calls) // User message, partial response, final response, completion.
+	require.Len(t, events, 3)
+	require.Equal(t, "hel", events[0].Choices[0].Delta.Content)
+	require.Equal(t, "hello", events[1].Choices[0].Message.Content)
+	require.True(t, events[2].IsRunnerCompletion())
+	require.Nil(t, events[2].Error)
+	require.Nil(t, events[2].RunOutcome)
+}
+
 func TestRunner_WithPlugins_AfterRunReceivesFinalizedCompletionClone(t *testing.T) {
 	const mutatedTag = "after-run-mutated"
 	const mutatedInput = "after-run-mutated-input"
