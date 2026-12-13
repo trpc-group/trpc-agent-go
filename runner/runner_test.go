@@ -2055,7 +2055,7 @@ func TestRunner_OnEventPanicPreservesEventStream(t *testing.T) {
 			})
 		},
 	}
-	ag := &partialTextAgent{name: "agent", chunks: []string{"hel"}, final: "hello"}
+	ag := &partialTextAgent{name: "agent", chunks: []string{"hello"}, final: "hello world"}
 	r := NewRunner("app", ag, WithPlugins(p))
 	ch, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("hi"))
 	require.NoError(t, err)
@@ -2063,8 +2063,8 @@ func TestRunner_OnEventPanicPreservesEventStream(t *testing.T) {
 	events := collectRunnerEvents(ch)
 	require.Equal(t, 4, calls) // User message, partial response, final response, completion.
 	require.Len(t, events, 3)
-	require.Equal(t, "hel", events[0].Choices[0].Delta.Content)
-	require.Equal(t, "hello", events[1].Choices[0].Message.Content)
+	require.Equal(t, "hello", events[0].Choices[0].Delta.Content)
+	require.Equal(t, "hello world", events[1].Choices[0].Message.Content)
 	require.True(t, events[2].IsRunnerCompletion())
 	require.Nil(t, events[2].Error)
 	require.Nil(t, events[2].RunOutcome)
