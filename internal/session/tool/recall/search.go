@@ -402,7 +402,7 @@ func windowSnippetLines(window *session.EventWindow) ([]snippetLine, bool) {
 	for _, entry := range window.Entries {
 		isAnchor := entry.Event.ID == window.AnchorEventID
 		for _, msg := range extractSessionMessages(entry.Event) {
-			text, lineTruncated := compactSnippetTextWithTruncation(msg.Text, maxSnippetLine)
+			text, lineTruncated := compactSnippetWithPrefix(msg.Prefix, msg.Text, maxSnippetLine)
 			truncated = truncated || lineTruncated
 			prefix := string(msg.Role) + ": "
 			if isAnchor {
@@ -503,44 +503,36 @@ func compactSnippetTextWithTruncation(
 	text string,
 	limit int,
 ) (string, bool) {
-	if limit <= 0 || text == "" {
+	return compactSnippetWithPrefix("", text, limit)
+}
+
+func compactSnippetWithPrefix(prefix, text string, limit int) (string, bool) {
+	if limit <= 0 {
 		return "", false
 	}
 
-	buf := make([]rune, 0, min(limit, len(text)))
+	buf := make([]rune, 0, min(limit, len(prefix)+len(text)))
 	pendingSpace := false
-	truncated := false
-	for _, r := range text {
-		if unicode.IsSpace(r) {
-			if len(buf) > 0 {
-				pendingSpace = true
+	for _, part := range [...]string{prefix, text} {
+		for _, r := range part {
+			if unicode.IsSpace(r) {
+				pendingSpace = len(buf) > 0
+				continue
 			}
-			continue
-		}
-		if pendingSpace {
-			if len(buf) >= limit {
-				truncated = true
-				break
+			if pendingSpace && len(buf) < limit {
+				buf = append(buf, ' ')
+				pendingSpace = false
 			}
-			buf = append(buf, ' ')
-			pendingSpace = false
+			if len(buf) == limit {
+				if limit <= 3 {
+					return string(buf), true
+				}
+				return string(buf[:limit-3]) + "...", true
+			}
+			buf = append(buf, r)
 		}
-		if len(buf) >= limit {
-			truncated = true
-			break
-		}
-		buf = append(buf, r)
 	}
-	if len(buf) == 0 {
-		return "", false
-	}
-	if !truncated {
-		return string(buf), false
-	}
-	if limit <= 3 {
-		return string(buf), true
-	}
-	return string(buf[:limit-3]) + "...", true
+	return string(buf), false
 }
 
 func searchResultContext(

@@ -802,6 +802,19 @@ func TestToolResultSnippetTruncationFollowsVisibleSnippet(t *testing.T) {
 	assert.True(t, truncated)
 }
 
+func TestSnippetPrefixSharesLineLimit(t *testing.T) {
+	const prefix = "查找: "
+	bodyLimit := maxSnippetLine - utf8Len(prefix)
+	body := strings.Repeat("字", bodyLimit)
+	text, truncated := compactSnippetWithPrefix(prefix, body, maxSnippetLine)
+	assert.Equal(t, prefix+body, text)
+	assert.False(t, truncated)
+
+	text, truncated = compactSnippetWithPrefix(prefix, body+"多", maxSnippetLine)
+	assert.Equal(t, prefix+strings.Repeat("字", bodyLimit-3)+"...", text)
+	assert.True(t, truncated)
+}
+
 func TestSearchHelperFunctions(t *testing.T) {
 	assert.Equal(t, ScopeCurrentHidden, normalizeScope("unknown"))
 	assert.Equal(t, ScopeCurrentSession, normalizeScope(" current_session "))

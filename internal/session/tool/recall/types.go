@@ -451,8 +451,9 @@ func summaryBoundaryForFilter(
 }
 
 type extractedSessionMessage struct {
-	Text string
-	Role model.Role
+	Prefix string
+	Text   string
+	Role   model.Role
 }
 
 func extractSessionMessageText(
@@ -463,11 +464,12 @@ func extractSessionMessageText(
 		return "", "", false
 	}
 	if len(messages) == 1 {
-		return messages[0].Text, messages[0].Role, true
+		msg := messages[0]
+		return msg.Prefix + msg.Text, msg.Role, true
 	}
 	parts := make([]string, 0, len(messages))
 	for _, msg := range messages {
-		parts = append(parts, msg.Text)
+		parts = append(parts, msg.Prefix+msg.Text)
 	}
 	return strings.Join(parts, "\n"), messages[0].Role, true
 }
@@ -512,9 +514,15 @@ func extractSessionMessages(
 		if !ok {
 			continue
 		}
+		// Keep the prefix separate so snippets can truncate before copying the body.
+		prefix := ""
+		if name := strings.TrimSpace(choice.Message.ToolName); name != "" {
+			prefix = name + ": "
+		}
 		messages = append(messages, extractedSessionMessage{
-			Text: text,
-			Role: role,
+			Prefix: prefix,
+			Text:   text,
+			Role:   role,
 		})
 	}
 	if len(messages) == 0 {
@@ -544,12 +552,6 @@ func extractModelMessageText(
 	text := visibleMessageText(msg)
 	if text == "" {
 		return "", "", false
-	}
-	if role == model.RoleTool {
-		toolName := strings.TrimSpace(msg.ToolName)
-		if toolName != "" {
-			text = toolName + ": " + text
-		}
 	}
 	return text, role, true
 }
