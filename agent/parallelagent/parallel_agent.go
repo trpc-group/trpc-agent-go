@@ -264,6 +264,7 @@ func (a *ParallelAgent) Run(
 	invocation *agent.Invocation,
 ) (<-chan *event.Event, error) {
 	eventChan := make(chan *event.Event, a.eventChannelBufferSize(invocation))
+	a.setupInvocation(invocation)
 
 	runCtx := agent.CloneContext(ctx)
 	go func(ctx context.Context) {
@@ -287,9 +288,6 @@ func (a *ParallelAgent) executeParallelRun(
 	invocation *agent.Invocation,
 	eventChan chan<- *event.Event,
 ) {
-	// Setup invocation.
-	a.setupInvocation(invocation)
-
 	// Handle before agent callbacks.
 	var shouldReturn bool
 	ctx, shouldReturn = a.handleBeforeAgentCallbacks(ctx, invocation, eventChan)
