@@ -4439,8 +4439,12 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 			}
 			if message.ToolID != "" && model.HasPayload(message) {
 				allChoices = append(allChoices, choice)
-				if sources != nil && evt.ID != mergedEvent.ID {
-					sources[toolResultSourceKey{mergedEvent.ID, message.ToolID}] = evt.ID
+				if sources != nil {
+					// Response matching consumes the first result for each call ID.
+					key := toolResultSourceKey{mergedEvent.ID, message.ToolID}
+					if _, seen := sources[key]; !seen {
+						sources[key] = evt.ID
+					}
 				}
 			}
 		}

@@ -1536,6 +1536,45 @@ func TestCompactIncrementEvents_ParallelToolResultsIncludeToolCallIDGuidance(
 	require.Contains(t, msgB, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
 }
 
+func TestContentRequestProcessor_CompactionKeepsParentSourceForReusedToolID(t *testing.T) {
+	const callID = "auto_call_0"
+	parent := testCallMessage(t, false, "", callID, "auto_call_1")
+	parent.ToolCalls[0].Function.Name = "report"
+	parent.ToolCalls[1].Function.Name = "child"
+	report := model.NewToolMessage(callID, "report", strings.Repeat("parent body ", 1000))
+	newEvent := func(id, invocation string, msg model.Message) event.Event {
+		evt := toolTranscriptTestEvent("req", invocation, msg, "")
+		evt.ID = id
+		return evt
+	}
+	// The child shares the parent's history and reuses its first tool call ID.
+	events := []event.Event{
+		newEvent("parent-call", "parent", parent),
+		newEvent("evt-report", "parent", report),
+		newEvent("child-call", "child", testCallMessage(t, false, "", callID)),
+		newEvent("evt-lookup", "child", model.NewToolMessage(callID, "lookup", "child body")),
+		newEvent("evt-child", "parent", model.NewToolMessage("auto_call_1", "child", "done")),
+	}
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	inv := testInvocation(events, "parent", "req", model.Message{})
+	inv.SessionService = svc
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionOversizedToolResultMaxTokens(128),
+	)
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
+	p.ProcessRequest(context.Background(), inv, req, nil)
+
+	require.Len(t, req.Messages, 3)
+	got := req.Messages[1]
+	require.Equal(t, "report", got.ToolName)
+	require.Contains(t, got.Content, "parent body")
+	require.Contains(t, got.Content, "session_load")
+	require.Contains(t, got.Content, "event_id=evt-report")
+	require.Contains(t, got.Content, "tool_call_id="+callID)
+}
+
 func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
 	ctx := context.Background()
 	svc := inmemory.NewSessionService()

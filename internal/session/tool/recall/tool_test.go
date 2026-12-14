@@ -1684,6 +1684,65 @@ func TestSearchTool_MatchesToolResultCaptionWithoutPreviewingIt(t *testing.T) {
 	assert.Equal(t, caption, hits[0].Context[0].Content)
 }
 
+func TestSearchTool_SkipsIndexedCaptionWithoutToolBody(t *testing.T) {
+	const caption = "Image sample."
+	target := event.Event{ID: "empty", Response: &model.Response{Done: true, Choices: []model.Choice{
+		{Message: model.Message{Role: model.RoleUser, ToolID: "call-a", Content: caption}},
+		{Message: model.NewToolMessage("call-a", "image", "")},
+	}}}
+	neighbor := event.Event{ID: "neighbor", Response: &model.Response{Done: true, Choices: []model.Choice{
+		{Message: model.NewUserMessage("unrelated question")},
+	}}}
+	sess := session.NewSession("app", "user", "sess")
+	sess.Events = []event.Event{neighbor, target}
+	svc := &mockSessionService{
+		searchResults: []session.EventSearchResult{{
+			SessionKey: session.Key{AppName: sess.AppName, UserID: sess.UserID, SessionID: sess.ID},
+			Event:      target,
+			Role:       model.RoleTool,
+			Text:       caption,
+		}},
+		getSessionFunc: func(session.Key, ...session.Option) (*session.Session, error) {
+			return sess, nil
+		},
+		window: &session.EventWindow{
+			AnchorEventID: target.ID,
+			Entries:       []session.EventWindowEntry{{Event: neighbor}, {Event: target}},
+		},
+	}
+	ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+		Session: sess, SessionService: svc,
+	})
+	search := func(query string) []SearchSessionHit {
+		t.Helper()
+		args, err := json.Marshal(SearchSessionRequest{Query: query, Scope: ScopeCurrentSession, TopK: 1})
+		require.NoError(t, err)
+		result, err := NewSearchTool().Call(ctx, args)
+		require.NoError(t, err)
+		return result.(*SearchSessionResponse).Results
+	}
+
+	// An indexed caption cannot make the neighbor or an empty snippet a hit.
+	assert.Empty(t, search("sample"))
+	svc.window = nil
+	assert.Empty(t, search("sample"))
+	assert.Empty(t, svc.lastWindowReq.AnchorEventID)
+
+	// The invalid candidate must not consume the only slot or block local scanning.
+	valid := event.Event{ID: "valid", Response: &model.Response{Done: true, Choices: []model.Choice{
+		{Message: model.NewToolMessage("call-b", "other", "sample payload")},
+	}}}
+	sess.Events = append(sess.Events, valid)
+	hits := search("sample")
+	require.Len(t, hits, 1)
+	assert.Equal(t, valid.ID, hits[0].EventID)
+
+	svc.searchReqs = nil
+	search("What is sample?")
+	require.Len(t, svc.searchReqs, 2)
+	assert.Equal(t, "sample", svc.searchReqs[1].Query)
+}
+
 func TestSearchTool_ParallelToolResultsWithoutWindow(t *testing.T) {
 	response := &model.Response{Done: true, Choices: []model.Choice{
 		{Message: model.NewToolMessage("call-a", "tool_a", "alpha")},

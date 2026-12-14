@@ -600,8 +600,8 @@ func searchWithFallback(
 		}
 		merged = mergeSearchResults(merged, results)
 		if idx == 0 {
-			primaryHadResults = len(results) > 0
-			if !shouldBroadenSearch(req.Query, results, req.MaxResults) {
+			primaryHadResults = len(merged) > 0
+			if !shouldBroadenSearch(req.Query, merged, req.MaxResults) {
 				break
 			}
 			continue
@@ -1127,6 +1127,13 @@ func mergeSearchResults(
 	}
 
 	for _, result := range incoming {
+		// An indexed callback caption can match even when the anchor has
+		// no readable result. Drop it before it can displace a usable hit.
+		evt := result.Event
+		if evt.Response != nil && len(evt.Choices) > 1 &&
+			hasToolResultAttachment(evt.Choices) && len(extractSessionMessages(evt, false)) == 0 {
+			continue
+		}
 		key := result.SessionKey.SessionID + ":" + result.Event.ID
 		if idx, ok := indexByKey[key]; ok {
 			if result.Score > merged[idx].Score {
