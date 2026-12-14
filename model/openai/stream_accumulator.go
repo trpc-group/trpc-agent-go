@@ -14,12 +14,17 @@ import (
 
 	openaigo "github.com/openai/openai-go"
 	"github.com/openai/openai-go/packages/respjson"
+
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 // chatStreamAccumulator keeps the SDK accumulator's structural behavior while
 // avoiding its quadratic string concatenation for streamed text fields.
 type chatStreamAccumulator struct {
 	acc openaigo.ChatCompletionAccumulator
+
+	// The SDK usage type cannot retain a custom accumulator's accounting mode.
+	promptCacheAccounting model.PromptCacheAccounting
 
 	choices []*chatStreamChoiceAccumulator
 
@@ -42,6 +47,11 @@ type chatStreamToolCallAccumulator struct {
 func (a *chatStreamAccumulator) addChunk(chunk openaigo.ChatCompletionChunk) bool {
 	sdkChunk := a.sdkChunk(chunk)
 	for index, choice := range chunk.Choices {
+		// The SDK overwrites finish reasons even on usage-only tail chunks.
+		// Preserve the last non-empty reason in the copy sent to the SDK.
+		if choice.FinishReason == "" && choice.Index >= 0 && choice.Index < int64(len(a.acc.Choices)) {
+			sdkChunk.Choices[index].FinishReason = a.acc.Choices[choice.Index].FinishReason
+		}
 		if choice.Delta.JSON.Content.Valid() {
 			sdkChunk.Choices[index].Delta.JSON.Content = respjson.NewField("true")
 		}
@@ -71,6 +81,21 @@ func (a *chatStreamAccumulator) addChunk(chunk openaigo.ChatCompletionChunk) boo
 		a.publishChoice(choiceIndex, state)
 	}
 	return true
+}
+
+// addCacheTokens adds the provider-specific cache token counts reported by a
+// chunk to the accumulated usage. The SDK accumulator only sums prompt,
+// completion, and total tokens, so the counts are added here with the same
+// additive semantics. Gateways that repeat cumulative usage snapshots should
+// use WithAccumulateChunkTokenUsage to keep the latest snapshot instead.
+func (a *chatStreamAccumulator) addCacheTokens(usage openaigo.CompletionUsage) {
+	cacheReadTokens, cacheCreationTokens := usageCacheTokens(usage)
+	if cacheReadTokens == 0 && cacheCreationTokens == 0 {
+		return
+	}
+	currentReadTokens, currentCreationTokens := usageCacheTokens(a.acc.Usage)
+	setUsageCacheTokens(&a.acc.Usage,
+		currentReadTokens+cacheReadTokens, currentCreationTokens+cacheCreationTokens)
 }
 
 func (a *chatStreamAccumulator) choiceState(index int) *chatStreamChoiceAccumulator {

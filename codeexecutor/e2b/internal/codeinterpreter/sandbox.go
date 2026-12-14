@@ -19,6 +19,9 @@ import (
 
 // SandboxOpts are options for creating or connecting to a Sandbox.
 type SandboxOpts struct {
+	// DisableClientIDHostSuffix omits the legacy client ID hostname suffix
+	// when the response domain is empty. The zero value preserves the suffix.
+	DisableClientIDHostSuffix bool
 	// APIKey to use. Falls back to the E2B_API_KEY env variable.
 	APIKey string
 	// AccessToken to use.
@@ -77,6 +80,9 @@ type SandboxInfo struct {
 // Sandbox is a running E2B sandbox with code-interpreter capabilities.
 type Sandbox struct {
 	sync.RWMutex
+
+	disableClientIDHostSuffix bool
+
 	id          string
 	clientID    string
 	template    string
@@ -102,7 +108,7 @@ func (s *Sandbox) cachedSandboxDomain() string {
 }
 
 func (s *Sandbox) hostID(sandboxDomain string) string {
-	if sandboxDomain == "" && s.clientID != "" {
+	if !s.disableClientIDHostSuffix && sandboxDomain == "" && s.clientID != "" {
 		return s.id + "-" + s.clientID
 	}
 	return s.id
@@ -140,8 +146,14 @@ func Create(ctx context.Context, opts *SandboxOpts) (*Sandbox, error) {
 	if opts == nil {
 		opts = &SandboxOpts{}
 	}
+	return PrepareCreate(*opts)(ctx)
+}
 
-	cfg := &ConnectionConfig{
+// PrepareCreate resolves connection defaults once and returns a function that
+// creates sandboxes with those settings. The option maps are read-only for the
+// lifetime of the function.
+func PrepareCreate(opts SandboxOpts) func(context.Context) (*Sandbox, error) {
+	cfg := ConnectionConfig{
 		APIKey:         opts.APIKey,
 		AccessToken:    opts.AccessToken,
 		Domain:         opts.Domain,
@@ -152,7 +164,14 @@ func Create(ctx context.Context, opts *SandboxOpts) (*Sandbox, error) {
 		Headers:        opts.Headers,
 	}
 	cfg.init()
+	return func(ctx context.Context) (*Sandbox, error) {
+		// create receives its own copy so tokens from the response stay with
+		// the sandbox that was issued those tokens.
+		return create(ctx, &opts, cfg)
+	}
+}
 
+func create(ctx context.Context, opts *SandboxOpts, cfg ConnectionConfig) (*Sandbox, error) {
 	if cfg.APIKey == "" {
 		return nil, &AuthenticationError{Message: "API key is required; set E2B_API_KEY or SandboxOpts.APIKey"}
 	}
@@ -191,13 +210,15 @@ func Create(ctx context.Context, opts *SandboxOpts) (*Sandbox, error) {
 	}
 
 	return &Sandbox{
+		disableClientIDHostSuffix: opts.DisableClientIDHostSuffix,
+
 		id:            out.SandboxID,
 		clientID:      out.ClientID,
 		template:      out.TemplateID,
 		envdPort:      out.EnvdPort,
 		envdVersion:   out.EnvdVersion,
 		sandboxDomain: out.Domain,
-		connection:    cfg,
+		connection:    &cfg,
 	}, nil
 }
 
@@ -246,6 +267,8 @@ func Connect(ctx context.Context, sandboxID string, opts *SandboxOpts) (*Sandbox
 	}
 
 	return &Sandbox{
+		disableClientIDHostSuffix: opts.DisableClientIDHostSuffix,
+
 		id:            info.SandboxID,
 		clientID:      info.ClientID,
 		template:      info.TemplateID,

@@ -24,8 +24,9 @@ apply.
 
 With `agent.WithGraphTerminalMessagesOnly(true)`, completed hidden graph messages
 remain available for session processing and approval review while staying out
-of the caller-visible stream. Event plugins may replace an event, including its
-ID, without discarding the original producer's completion notification.
+of the caller-visible stream, candidate selector input, and AgentTool results.
+Event plugins may replace an event, including its ID, without discarding the
+original producer's completion notification.
 
 Partial responses remain streaming. Standalone agents without a completion
 consumer and runs without a configured reviewer retain their existing behavior.
@@ -34,9 +35,10 @@ the `Reviewer` interface.
 
 For native Graph LLM nodes, enable
 `agent.WithGraphEmitFinalModelResponses(true)` to make completed model responses
-available in the session transcript. Graph's existing node barrier orders those
-events before a subsequent tools node; its default response emission policy is
-unchanged.
+available in the session transcript. Graph normally orders these events using
+its node barrier. When executor events are disabled, the node waits for the
+tool-call event itself to be processed before proceeding to the tools node.
+The default response emission policy is unchanged.
 
 ## Prerequisites
 

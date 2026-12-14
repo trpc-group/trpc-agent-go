@@ -13,12 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
@@ -206,7 +208,7 @@ func (a *candidateSelectorAgent) run(
 		UserID:    base.Session.UserID,
 		SessionID: base.Session.ID,
 		Message:   base.Message,
-		Attempts:  attempts,
+		Attempts:  visibleCandidateAttempts(ctx, attempts),
 	}
 	winnerIndex, err := a.selector.Select(ctx, req)
 	if err != nil {
@@ -230,6 +232,30 @@ func (a *candidateSelectorAgent) run(
 		return
 	}
 	a.forwardWinner(ctx, base, out, winner)
+}
+
+// Keep the full winner history for session replay, but expose only the events
+// that passed the graph's terminal message filter to the selector.
+func visibleCandidateAttempts(ctx context.Context, attempts []*CandidateAttempt) []*CandidateAttempt {
+	var visible []*CandidateAttempt
+	hidden := func(evt *event.Event) bool {
+		return evt != nil && eventvisibility.IsHidden(ctx, evt.ID)
+	}
+	for i, attempt := range attempts {
+		if !slices.ContainsFunc(attempt.Events, hidden) {
+			continue
+		}
+		if visible == nil {
+			visible = slices.Clone(attempts)
+		}
+		view := *attempt
+		view.Events = slices.DeleteFunc(slices.Clone(attempt.Events), hidden)
+		visible[i] = &view
+	}
+	if visible == nil {
+		return attempts
+	}
+	return visible
 }
 
 func (a *candidateSelectorAgent) runAttempts(
@@ -505,7 +531,7 @@ func collectCandidateEvents(
 				return nil, err
 			}
 			recorder.Add(evt)
-			if evt != nil && evt.Response != nil && !evt.Response.IsPartial {
+			if evt != nil && evt.Response != nil && !evt.Response.IsPartial && !eventvisibility.IsHidden(ctx, evt.ID) {
 				finalResponse = evt.Response
 			}
 		case req, ok := <-flushChan:
@@ -551,7 +577,7 @@ func flushCandidateEvents(
 				return nil, err
 			}
 			recorder.Add(evt)
-			if evt != nil && evt.Response != nil && !evt.Response.IsPartial {
+			if evt != nil && evt.Response != nil && !evt.Response.IsPartial && !eventvisibility.IsHidden(ctx, evt.ID) {
 				finalResponse = evt.Response
 			}
 		default:
@@ -625,6 +651,10 @@ func (a *candidateSelectorAgent) forwardWinner(
 ) {
 	for _, evt := range winner.Events {
 		normalized := normalizeWinnerEvent(base, evt)
+		// Event.Clone assigns a fresh ID. Carry the graph's decision across it.
+		if normalized != nil && eventvisibility.TakeHidden(ctx, evt.ID) {
+			eventvisibility.Hide(ctx, normalized.ID)
+		}
 		if err := event.EmitEvent(ctx, out, normalized); err != nil {
 			return
 		}

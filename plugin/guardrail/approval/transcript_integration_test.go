@@ -30,6 +30,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/plugin/guardrail/approval/review"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	agenttool "trpc.group/trpc-go/trpc-agent-go/tool/agent"
 )
 
 const currentAssistantText = "I will record only the requested value."
@@ -112,9 +113,18 @@ func (a delayedTranscriptAgent) Run(ctx context.Context, inv *agent.Invocation) 
 	return out, nil
 }
 
-type firstCandidate struct{}
+type firstCandidate struct{ terminalOnly bool }
 
-func (firstCandidate) Select(_ context.Context, req *runner.CandidateSelectRequest) (int, error) {
+func (s firstCandidate) Select(_ context.Context, req *runner.CandidateSelectRequest) (int, error) {
+	if s.terminalOnly {
+		for _, attempt := range req.Attempts {
+			for _, evt := range attempt.Events {
+				if (evt.Author == "child" || evt.Author == "llm") && evt.Response != nil && len(evt.Choices) > 0 {
+					return 0, fmt.Errorf("selector received hidden event from %s", evt.Author)
+				}
+			}
+		}
+	}
 	return req.Attempts[0].Index, nil
 }
 
@@ -180,9 +190,16 @@ func TestBeforeToolReviewerIncludesCurrentAssistantAcrossForwarders(t *testing.T
 }
 
 func TestBeforeToolReviewerGraphPaths(t *testing.T) {
-	for _, tc := range []struct{ agentNode, terminalOnly bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+	for _, tc := range []struct{ agentNode, terminalOnly, candidate, disableExecutorEvents bool }{
+		{}, {agentNode: true}, {terminalOnly: true}, {agentNode: true, terminalOnly: true},
+		{terminalOnly: true, candidate: true},
+		{agentNode: true, terminalOnly: true, candidate: true},
+		{terminalOnly: true, disableExecutorEvents: true},
+	} {
 		agentNode := tc.agentNode
-		t.Run(fmt.Sprintf("agentNode=%v/terminalOnly=%v", agentNode, tc.terminalOnly), func(t *testing.T) {
+		name := fmt.Sprintf("agentNode=%v/terminalOnly=%v/candidate=%v/disableExecutorEvents=%v",
+			agentNode, tc.terminalOnly, tc.candidate, tc.disableExecutorEvents)
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			reviewer := &transcriptReviewer{approved: true, reviewed: make(chan struct{})}
@@ -211,12 +228,22 @@ func TestBeforeToolReviewerGraphPaths(t *testing.T) {
 			require.NoError(t, err)
 			ag, err := graphagent.New("graph", g, opts...)
 			require.NoError(t, err)
-			r := runner.NewRunner("graph-review", ag, runner.WithPlugins(gate))
+			runOpts := []runner.Option{runner.WithPlugins(gate)}
+			wantReviews := 2
+			if tc.candidate {
+				runOpts = append(runOpts, runner.WithCandidateSelector(firstCandidate{terminalOnly: true}, runner.WithCandidateAttempts(2)))
+				wantReviews *= 2
+			}
+			var root agent.Agent = ag
+			if tc.disableExecutorEvents {
+				root = delayedTranscriptAgent{Agent: ag, reviewed: reviewer.reviewed}
+			}
+			r := runner.NewRunner("graph-review", root, runOpts...)
 			defer r.Close()
 			// Native LLM nodes only persist final responses when requested.
-			// Their existing node barrier then orders persistence before tools.
 			events, err := r.Run(ctx, "user", "session", model.NewUserMessage("Record the requested value."),
-				agent.WithGraphEmitFinalModelResponses(true), agent.WithGraphTerminalMessagesOnly(tc.terminalOnly))
+				agent.WithGraphEmitFinalModelResponses(true), agent.WithGraphTerminalMessagesOnly(tc.terminalOnly),
+				agent.WithDisableGraphExecutorEvents(tc.disableExecutorEvents))
 			require.NoError(t, err)
 			for evt := range events {
 				if tc.terminalOnly && (evt.Author == "child" || evt.Author == "llm") {
@@ -225,10 +252,10 @@ func TestBeforeToolReviewerGraphPaths(t *testing.T) {
 				require.Nil(t, evt.Error)
 			}
 			require.NoError(t, ctx.Err())
-			require.Equal(t, int32(2), leaf.calls.Load())
+			require.Equal(t, int32(wantReviews), leaf.calls.Load())
 			reviewer.mu.Lock()
 			defer reviewer.mu.Unlock()
-			require.Len(t, reviewer.requests, 2)
+			require.Len(t, reviewer.requests, wantReviews)
 			for _, req := range reviewer.requests {
 				var assistantText, calls int
 				for _, entry := range req.Transcript {
@@ -241,6 +268,67 @@ func TestBeforeToolReviewerGraphPaths(t *testing.T) {
 				}
 				require.Equal(t, 1, assistantText)
 				require.Equal(t, 2, calls)
+			}
+		})
+	}
+}
+
+type delegationModel struct{ transcriptModel }
+
+func (delegationModel) GenerateContent(_ context.Context, req *model.Request) (<-chan *model.Response, error) {
+	msg := model.NewAssistantMessage("Done.")
+	if req.Messages[len(req.Messages)-1].Role != model.RoleTool {
+		msg.ToolCalls = []model.ToolCall{{ID: "delegate-call", Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "delegate", Arguments: []byte(`{"request":"record"}`)}}}
+	}
+	out := make(chan *model.Response, 1)
+	out <- &model.Response{Done: true, Choices: []model.Choice{{Message: msg}}}
+	close(out)
+	return out, nil
+}
+
+func TestReviewerHiddenGraphMessagesStayOutOfAgentToolResult(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reviewer := &transcriptReviewer{approved: true, reviewed: make(chan struct{})}
+			gate, err := approval.New(approval.WithReviewer(reviewer))
+			require.NoError(t, err)
+			leaf := &transcriptTool{}
+			child := llmagent.New("child", llmagent.WithModel(transcriptModel{}),
+				llmagent.WithTools([]tool.Tool{leaf}), llmagent.WithMaxLLMCalls(2))
+			sg := graph.NewStateGraph(graph.MessagesStateSchema())
+			sg.AddAgentNode("child").AddNode("finish", func(context.Context, graph.State) (any, error) { return nil, nil }).
+				AddEdge("child", "finish").SetEntryPoint("child").SetFinishPoint("finish")
+			g, err := sg.Compile()
+			require.NoError(t, err)
+			ag, err := graphagent.New("delegate", g, graphagent.WithSubAgents([]agent.Agent{child}))
+			require.NoError(t, err)
+			delegate := agenttool.NewTool(ag, agenttool.WithStreamInner(stream))
+			parent := llmagent.New("parent", llmagent.WithModel(delegationModel{}),
+				llmagent.WithTools([]tool.Tool{delegate}), llmagent.WithMaxLLMCalls(2))
+			r := runner.NewRunner("graph-tool", parent, runner.WithPlugins(gate))
+			defer r.Close()
+			events, err := r.Run(ctx, "user", "session", model.NewUserMessage("Delegate."), agent.WithGraphTerminalMessagesOnly(true))
+			require.NoError(t, err)
+			var results []string
+			for evt := range events {
+				if evt.Response == nil {
+					continue
+				}
+				require.Nil(t, evt.Error)
+				for _, choice := range evt.Choices {
+					if choice.Message.ToolID == "delegate-call" && !evt.IsPartial {
+						results = append(results, choice.Message.Content)
+					}
+				}
+			}
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(2), leaf.calls.Load())
+			require.NotEmpty(t, results)
+			for _, result := range results {
+				require.NotContains(t, result, currentAssistantText)
 			}
 		})
 	}

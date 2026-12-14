@@ -127,7 +127,6 @@ func TestParallelAgent_Basic(t *testing.T) {
 
 	// Create invocation.
 	invocation := &agent.Invocation{
-		AgentName:    "test-parallel",
 		InvocationID: "test-001",
 	}
 
@@ -137,6 +136,8 @@ func TestParallelAgent_Basic(t *testing.T) {
 
 	eventChan, err := parallelAgent.Run(ctx, invocation)
 	require.NoError(t, err)
+	require.Same(t, parallelAgent, invocation.Agent)
+	require.Equal(t, parallelAgent.Info().Name, invocation.AgentName)
 
 	// Collect events.
 	var events []*event.Event

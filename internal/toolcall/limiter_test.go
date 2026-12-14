@@ -138,6 +138,30 @@ func TestLimiterAcquireCancellationReleasesGroup(t *testing.T) {
 	releaseSearch()
 }
 
+func TestLimiterAcquireRejectsCanceledContextWhenCapacityAvailable(t *testing.T) {
+	limiter := NewLimiter(tool.ConcurrencyConfig{
+		MaxConcurrency: 1,
+		Groups: []tool.ConcurrencyGroup{{
+			ToolNames: []string{"search"},
+			Limit:     1,
+		}},
+	})
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	release, err := limiter.Acquire(canceledCtx, "search")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, release)
+
+	// Verify no global or group capacity was leaked by the rejected acquire.
+	liveCtx, liveCancel := context.WithTimeout(context.Background(), time.Second)
+	defer liveCancel()
+	liveRelease, err := limiter.Acquire(liveCtx, "search")
+	require.NoError(t, err)
+	require.NotNil(t, liveRelease)
+	liveRelease()
+}
+
 func TestValidateConcurrencyConfigRejectsDuplicateToolName(t *testing.T) {
 	config := tool.ConcurrencyConfig{
 		Groups: []tool.ConcurrencyGroup{

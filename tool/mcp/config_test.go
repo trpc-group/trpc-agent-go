@@ -10,6 +10,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -47,6 +48,66 @@ func TestValidateTransport(t *testing.T) {
 				t.Fatalf("got transport %s want %s", got, tt.wantTransport)
 			}
 		})
+	}
+}
+
+func TestConnectionConfigEnvJSON(t *testing.T) {
+	data, err := json.Marshal(ConnectionConfig{
+		Env: map[string]string{"TOKEN": "secret"},
+	})
+	if err != nil {
+		t.Fatalf("marshal connection config: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal connection config: %v", err)
+	}
+	env, ok := decoded["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected env object, got %#v", decoded["env"])
+	}
+	if env["TOKEN"] != "secret" {
+		t.Fatalf("got env %#v, want TOKEN=secret", env)
+	}
+
+	var roundTripped ConnectionConfig
+	if err := json.Unmarshal(data, &roundTripped); err != nil {
+		t.Fatalf("unmarshal connection config: %v", err)
+	}
+	if roundTripped.Env["TOKEN"] != "secret" {
+		t.Fatalf("got round-tripped env %#v, want TOKEN=secret", roundTripped.Env)
+	}
+
+	for name, cfg := range map[string]ConnectionConfig{
+		"nil":   {},
+		"empty": {Env: map[string]string{}},
+	} {
+		data, err = json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal %s connection config: %v", name, err)
+		}
+		var omitted map[string]any
+		if err := json.Unmarshal(data, &omitted); err != nil {
+			t.Fatalf("unmarshal %s connection config: %v", name, err)
+		}
+		if _, ok := omitted["env"]; ok {
+			t.Fatalf("expected %s env to be omitted, got %s", name, data)
+		}
+	}
+}
+
+func TestNewMCPToolSet_ClonesEnv(t *testing.T) {
+	sourceEnv := map[string]string{"TOKEN": "configured"}
+	toolSet := NewMCPToolSet(ConnectionConfig{Env: sourceEnv})
+	defer toolSet.Close()
+
+	sourceEnv["TOKEN"] = "mutated-source"
+	if got := toolSet.config.connectionConfig.Env["TOKEN"]; got != "configured" {
+		t.Fatalf("got toolset env %q, want configured", got)
+	}
+	toolSet.config.connectionConfig.Env["TOKEN"] = "mutated-toolset"
+	if got := sourceEnv["TOKEN"]; got != "mutated-source" {
+		t.Fatalf("got source env %q, want mutated-source", got)
 	}
 }
 

@@ -129,6 +129,9 @@ func (l *Limiter) Acquire(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	group := l.groups[toolName]
 	if group != nil {
 		if err := group.Acquire(ctx, 1); err != nil {
@@ -144,7 +147,7 @@ func (l *Limiter) Acquire(
 		}
 	}
 	var once sync.Once
-	return func() {
+	release := func() {
 		once.Do(func() {
 			if l.global != nil {
 				l.global.Release(1)
@@ -153,5 +156,10 @@ func (l *Limiter) Acquire(
 				group.Release(1)
 			}
 		})
-	}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }

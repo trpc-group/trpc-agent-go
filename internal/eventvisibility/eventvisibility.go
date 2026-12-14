@@ -44,6 +44,19 @@ func Hide(ctx context.Context, id string) bool {
 	return true
 }
 
+// IsHidden reports whether an intermediate consumer should omit an event from
+// its output while leaving the runner's forwarding decision intact.
+func IsHidden(ctx context.Context, id string) bool {
+	state, _ := ctx.Value(contextKey{}).(*hiddenEvents)
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	_, hidden := state.ids[id]
+	return hidden
+}
+
 // TakeHidden consumes the forwarding decision for the original event ID before
 // event plugins can replace it. Missing registries and IDs return false.
 // Concurrent calls are safe.

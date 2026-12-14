@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -39,7 +40,14 @@ var sessionReconnectErrorPatterns = []string{
 	"EOF",                    // End of file (stream closed)
 	"broken pipe",            // Broken connection
 	"HTTP 404",               // Session not found on server
-	"session not found",      // Explicit session not found error
+	"status code 404",        // trpc-mcp-go streamable/SSE HTTP 404 error
+	"status code: 404",       // trpc-mcp-go SSE Connect HTTP 404 error
+}
+
+// sessionReconnectCaseInsensitivePatterns matches session errors whose casing
+// varies across MCP servers (for example "Session not found or expired").
+var sessionReconnectCaseInsensitivePatterns = []string{
+	"session not found",
 }
 
 const processAlreadyFinishedText = "process already finished"
@@ -77,6 +85,10 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+
+	// Env is read when the stdio client is created lazily and on reconnect.
+	// Keep it isolated from concurrent mutations by the caller.
+	cfg.connectionConfig.Env = maps.Clone(cfg.connectionConfig.Env)
 
 	// Set default client info if not provided
 	if cfg.connectionConfig.ClientInfo.Name == "" {
@@ -146,6 +158,12 @@ func (ts *ToolSet) Close() error {
 // Name implements the ToolSet interface.
 func (ts *ToolSet) Name() string {
 	return ts.name
+}
+
+// Description implements tool.ToolSetDescriber with
+// ConnectionConfig.Description.
+func (ts *ToolSet) Description() string {
+	return ts.config.connectionConfig.Description
 }
 
 // listTools connects to the MCP server and refreshes the tool list.
@@ -264,6 +282,7 @@ func (m *mcpSessionManager) createClient() (mcp.Connector, error) {
 			ServerParams: mcp.StdioServerParameters{
 				Command: m.config.Command,
 				Args:    m.config.Args,
+				Env:     m.config.Env,
 			},
 			Timeout: m.config.Timeout,
 		}
@@ -564,6 +583,13 @@ func (m *mcpSessionManager) shouldAttemptSessionReconnect(err error) bool {
 	// Check for connection/session errors that indicate reconnection should be attempted.
 	for _, pattern := range sessionReconnectErrorPatterns {
 		if strings.Contains(errStr, pattern) {
+			return true
+		}
+	}
+
+	lowerErr := strings.ToLower(errStr)
+	for _, pattern := range sessionReconnectCaseInsensitivePatterns {
+		if strings.Contains(lowerErr, pattern) {
 			return true
 		}
 	}

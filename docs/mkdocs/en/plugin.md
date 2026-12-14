@@ -338,7 +338,7 @@ Some “after” hooks can override:
 
 - If a plugin returns an error from agent/model/tool hooks, the run fails (the
   error is returned to the caller).
-- If a plugin returns an error from `OnEvent`, Runner logs the error and
+- If an `OnEvent` hook returns an error or panics, Runner logs the failure and
   continues with the original event.
 
 ### Concurrency (important)

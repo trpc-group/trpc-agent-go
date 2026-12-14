@@ -21,15 +21,18 @@ import (
 func TestHiddenEventsAreRunScoped(t *testing.T) {
 	parent := context.Background()
 	require.False(t, Hide(parent, "event"))
+	require.False(t, IsHidden(parent, "event"))
 	require.False(t, TakeHidden(parent, "event"))
 	ctx := WithCapture(parent)
 	require.False(t, Hide(ctx, ""))
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	require.True(t, Hide(child, "event"))
+	require.True(t, IsHidden(ctx, "event"))
 	other := WithCapture(ctx)
 	require.False(t, TakeHidden(other, "event"), "nested runner runs must not consume their parent's decisions")
 	require.True(t, TakeHidden(ctx, "event"))
+	require.False(t, IsHidden(child, "event"))
 	require.False(t, TakeHidden(ctx, "event"), "consumed decisions must be released")
 }
 

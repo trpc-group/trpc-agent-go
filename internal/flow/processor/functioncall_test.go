@@ -3601,6 +3601,7 @@ func TestPerToolCallResultEventsParallelStopErrorWinsAfterToolMessagesError(
 	defer cancel()
 
 	hookErr := errors.New("after-tool hook failed")
+	stopStarted := make(chan struct{})
 	tools := map[string]tool.Tool{
 		"fast": &mockCallableTool{
 			declaration: &tool.Declaration{Name: "fast"},
@@ -3611,6 +3612,7 @@ func TestPerToolCallResultEventsParallelStopErrorWinsAfterToolMessagesError(
 		"stop": &mockCallableTool{
 			declaration: &tool.Declaration{Name: "stop"},
 			callFn: func(ctx context.Context, _ []byte) (any, error) {
+				close(stopStarted)
 				<-ctx.Done()
 				return nil, agent.NewStopError("late stop")
 			},
@@ -3622,9 +3624,14 @@ func TestPerToolCallResultEventsParallelStopErrorWinsAfterToolMessagesError(
 	}
 	mgr := plugin.MustNewManager(afterToolMessagesTestPlugin{
 		hook: func(
-			context.Context,
-			*plugin.AfterToolMessagesArgs,
+			hookCtx context.Context,
+			_ *plugin.AfterToolMessagesArgs,
 		) (*plugin.AfterToolMessagesResult, error) {
+			select {
+			case <-stopStarted:
+			case <-hookCtx.Done():
+				return nil, hookCtx.Err()
+			}
 			return nil, hookErr
 		},
 	})
@@ -5091,9 +5098,13 @@ func TestFunctionCallResponseProcessor_PersistsToolResponseAfterDeadline(
 	)
 	type contextKey struct{}
 
-	baseCtx := context.WithValue(context.Background(), contextKey{}, "value")
-	ctx, cancel := context.WithDeadline(baseCtx, time.Now().Add(-time.Second))
+	watchdogCtx, stopWatchdog := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopWatchdog()
+	baseCtx := context.WithValue(watchdogCtx, contextKey{}, "value")
+	ctx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
+	ctx = controlledDeadlineContext{ctx}
+	expire := cancel
 
 	p := NewFunctionCallResponseProcessor(false, nil)
 	inv := agent.NewInvocation(
@@ -5124,7 +5135,10 @@ func TestFunctionCallResponseProcessor_PersistsToolResponseAfterDeadline(
 	tools := map[string]tool.Tool{
 		toolName: &mockCallableTool{
 			declaration: &tool.Declaration{Name: toolName},
-			callFn: func(context.Context, []byte) (any, error) {
+			callFn: func(callCtx context.Context, _ []byte) (any, error) {
+				require.NoError(t, callCtx.Err())
+				expire()
+				<-callCtx.Done()
 				return "late evidence", nil
 			},
 		},
@@ -5173,12 +5187,18 @@ func TestFunctionCallResponseProcessor_PersistsToolResponseAfterDeadline(
 	}
 
 	persistErr := errors.New("deadline persistence failed")
+	var failedAppendCalls atomic.Int32
 	appender.Attach(inv, func(context.Context, *event.Event) error {
+		failedAppendCalls.Add(1)
 		return persistErr
 	})
 	failedEventChan := make(chan *event.Event, 1)
+	failedCtx, failedCancel := context.WithCancel(baseCtx)
+	defer failedCancel()
+	failedCtx = controlledDeadlineContext{failedCtx}
+	expire = failedCancel
 	got, err = p.handleFunctionCallsAndSendEvent(
-		ctx,
+		failedCtx,
 		inv,
 		rsp,
 		tools,
@@ -5186,6 +5206,7 @@ func TestFunctionCallResponseProcessor_PersistsToolResponseAfterDeadline(
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Nil(t, got)
+	require.Equal(t, int32(1), failedAppendCalls.Load())
 	select {
 	case <-failedEventChan:
 		t.Fatalf("failed persistence emitted tool.response after deadline")
@@ -5513,7 +5534,7 @@ func TestPersistFunctionResponseAfterDeadline_AppliesEventPlugins(
 	require.True(t, toolresultround.IsIncomplete(persisted))
 }
 
-func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
+func TestPersistFunctionResponseAfterDeadline_PluginFailurePersistsOriginal(
 	t *testing.T,
 ) {
 	ctx, cancel := context.WithDeadline(
@@ -5522,43 +5543,44 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 	)
 	defer cancel()
 
-	wantErr := errors.New("redaction failed")
-	mgr := plugin.MustNewManager(&hookPlugin{
-		name: "failing-redaction",
-		reg: func(r *plugin.Registry) {
-			r.OnEvent(func(
-				context.Context,
-				*agent.Invocation,
-				*event.Event,
-			) (*event.Event, error) {
-				return nil, wantErr
-			})
-		},
-	})
 	service := sessioninmemory.NewSessionService()
 	t.Cleanup(func() {
 		require.NoError(t, service.Close())
 	})
 	recordingService := &recordingSessionService{Service: service}
-	sess, err := service.CreateSession(
-		context.Background(),
-		session.Key{
-			AppName:   "test-app",
-			UserID:    "test-user",
-			SessionID: "test-session",
-		},
-		nil,
-	)
+	key := session.Key{AppName: "test-app", UserID: "test-user", SessionID: "test-session"}
+	sess, err := service.CreateSession(context.Background(), key, nil)
 	require.NoError(t, err)
+	// Session history starts at the first user message.
+	userEvent := event.NewResponseEvent("test-invocation", "user", &model.Response{
+		Choices: []model.Choice{{Message: model.NewUserMessage("question")}},
+	})
+	require.NoError(t, service.AppendEvent(context.Background(), sess, userEvent))
 
 	for _, tc := range []struct {
 		name           string
 		attachAppender bool
+		panicOnEvent   bool
 	}{
-		{name: "attached appender", attachAppender: true},
-		{name: "session service fallback"},
+		{name: "error/attached appender", attachAppender: true},
+		{name: "error/session service fallback"},
+		{name: "panic/attached appender", attachAppender: true, panicOnEvent: true},
+		{name: "panic/session service fallback", panicOnEvent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var pluginCalls int
+			mgr := plugin.MustNewManager(&hookPlugin{
+				name: "failing-redaction",
+				reg: func(r *plugin.Registry) {
+					r.OnEvent(func(context.Context, *agent.Invocation, *event.Event) (*event.Event, error) {
+						pluginCalls++
+						if tc.panicOnEvent {
+							panic("redaction failed")
+						}
+						return nil, errors.New("redaction failed")
+					})
+				},
+			})
 			recordingService.appendCalls.Store(0)
 			inv := agent.NewInvocation(
 				agent.WithInvocationSession(sess),
@@ -5592,6 +5614,7 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 			err := persistFunctionResponseAfterDeadline(ctx, inv, evt)
 
 			require.NoError(t, err)
+			require.Equal(t, 1, pluginCalls)
 			if tc.attachAppender {
 				require.Equal(t, int32(1), appenderCalls.Load())
 				require.Zero(t, recordingService.appendCalls.Load())
@@ -5604,6 +5627,13 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 				int32(1),
 				recordingService.appendCalls.Load(),
 			)
+			persisted, err := service.GetSession(context.Background(), key)
+			require.NoError(t, err)
+			require.NotEmpty(t, persisted.Events)
+			last := persisted.Events[len(persisted.Events)-1]
+			require.Equal(t, evt.ID, last.ID)
+			require.Len(t, last.Choices, 1)
+			require.Equal(t, evt.Choices[0].Message, last.Choices[0].Message)
 		})
 	}
 }
@@ -7357,7 +7387,7 @@ func TestExecuteStreamableTool_EmitsPartialEvents(t *testing.T) {
 	ch := make(chan *event.Event, 4)
 
 	// Call and collect
-	_, res, _, err := f.executeStreamableTool(ctx, inv, toolCall, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, toolCall, st, ch)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	// merged content should equal concatenation
@@ -7403,7 +7433,7 @@ func TestExecuteCallableTool_ErrorWrap(t *testing.T) {
 			return nil, errors.New("e")
 		},
 	}
-	_, _, err := p.executeCallableTool(context.Background(),
+	_, _, _, err := p.executeCallableTool(context.Background(),
 		model.ToolCall{Function: model.FunctionDefinitionParam{
 			Name: "t",
 		}}, tl,
@@ -7420,7 +7450,7 @@ func TestExecuteCallableTool_ErrorWrapDropsPartialResult(t *testing.T) {
 			return map[string]any{"partial": true}, errors.New("e")
 		},
 	}
-	_, result, err := p.executeCallableTool(context.Background(),
+	_, result, _, err := p.executeCallableTool(context.Background(),
 		model.ToolCall{Function: model.FunctionDefinitionParam{
 			Name: "t",
 		}}, tl,
@@ -7430,7 +7460,7 @@ func TestExecuteCallableTool_ErrorWrapDropsPartialResult(t *testing.T) {
 	require.Contains(t, err.Error(), ErrorCallableToolExecution)
 }
 
-func TestExecuteCallableTool_NoRetryPolicyCallsToolOnCanceledContext(t *testing.T) {
+func TestExecuteCallableTool_NoRetryPolicyRejectsCanceledContext(t *testing.T) {
 	p := NewFunctionCallResponseProcessor(false, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -7443,14 +7473,14 @@ func TestExecuteCallableTool_NoRetryPolicyCallsToolOnCanceledContext(t *testing.
 			return "ok", nil
 		},
 	}
-	_, result, err := p.executeCallableTool(ctx,
+	_, result, _, err := p.executeCallableTool(ctx,
 		model.ToolCall{Function: model.FunctionDefinitionParam{
 			Name: "t",
 		}}, tl,
 	)
-	require.NoError(t, err)
-	require.Equal(t, 1, toolCalls)
-	require.Equal(t, "ok", result)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, toolCalls)
+	require.Nil(t, result)
 }
 
 func TestConvertToolArguments_InvalidJSON(t *testing.T) {
@@ -7928,7 +7958,7 @@ func TestExecuteStreamableTool_ForwardsFinalOnlyInnerMessage(t *testing.T) {
 	st := &finalOnlyInnerEventStreamTool{name: "inner-final"}
 	ch := make(chan *event.Event, 2)
 
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "final", res.(string))
 
@@ -7996,7 +8026,7 @@ func TestExecuteTool_RespectsStreamInnerPreference(t *testing.T) {
 
 	// preferInner=false => should call callable path
 	pt := &prefTool{name: "pref", preferInner: false}
-	_, res, _, err := f.executeTool(ctx, inv, toolCall, pt, ch)
+	_, res, _, _, err := f.executeTool(ctx, inv, toolCall, pt, ch)
 	require.NoError(t, err)
 	str, _ := res.(string)
 	require.Equal(t, "called:pref", str)
@@ -8004,7 +8034,7 @@ func TestExecuteTool_RespectsStreamInnerPreference(t *testing.T) {
 
 	// preferInner=true => should stream
 	pt.preferInner = true
-	_, res2, _, err := f.executeTool(ctx, inv, toolCall, pt, ch)
+	_, res2, _, _, err := f.executeTool(ctx, inv, toolCall, pt, ch)
 	require.NoError(t, err)
 	str2, _ := res2.(string)
 	require.Equal(t, "streamed:pref", str2)
@@ -8077,7 +8107,7 @@ func TestExecuteStreamableTool_HidesInnerAssistantText(t *testing.T) {
 		},
 	}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(
+	_, res, _, _, err := f.executeStreamableTool(
 		ctx,
 		inv,
 		toolCall,
@@ -8562,7 +8592,7 @@ func TestExecuteStreamableTool_ChunkStructJSON(t *testing.T) {
 	tc := model.ToolCall{ID: "c1", Function: model.FunctionDefinitionParam{Name: "s"}}
 	st := &structStreamTool{name: "s"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	// merged should be concatenation of marshaled chunks
 	require.Equal(t, `{"a":1}{"b":"x"}`, res.(string))
@@ -8749,7 +8779,7 @@ func TestExecuteStreamableTool_PreservesFinalResultChunk(t *testing.T) {
 		result: map[string]any{"status": "ok"},
 	}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"status": "ok"}, res)
 
@@ -8782,7 +8812,7 @@ func TestExecuteStreamableTool_FinalResultChunkEmitsStateDelta(t *testing.T) {
 		stateDelta: map[string][]byte{"final": []byte(`"ok"`)},
 	}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"status": "ok"}, res)
 
@@ -8826,7 +8856,7 @@ func TestExecuteStreamableTool_FinalResultChunkStateDeltaUsesAgentInjection(t *t
 		stateDelta: map[string][]byte{"final": []byte(`"ok"`)},
 	}
 	ch := make(chan *event.Event, 4)
-	_, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, _, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	<-ch
 	second := <-ch
@@ -8857,7 +8887,7 @@ func TestExecuteStreamableTool_FinalResultStateChunkNilResultOverridesMergedCont
 		stateDelta: map[string][]byte{"final": []byte(`"ok"`)},
 	}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Nil(t, res)
 
@@ -8887,7 +8917,7 @@ func TestExecuteStreamableTool_FinalResultChunkNilResultFallsBackToMergedContent
 	}
 	st := &finalResultStreamTool{name: "final"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "line-1", res)
 
@@ -8918,7 +8948,7 @@ func TestExecuteStreamableTool_ErrorEventStopsBeforeStaleFinalResult(t *testing.
 	}
 	st := &errorThenFinalResultStreamTool{name: "final"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.Error(t, err)
 	require.Nil(t, res)
 
@@ -8950,7 +8980,7 @@ func TestExecuteStreamableTool_RetryingNodeErrorDoesNotStopStream(t *testing.T) 
 	}
 	st := &retryingNodeErrorThenFinalResultStreamTool{name: "final"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res)
 
@@ -8981,7 +9011,7 @@ func TestExecuteStreamableTool_RetryingToolResponseErrorDoesNotStopStream(t *tes
 	}
 	st := &retryingToolResponseErrorThenFinalResultStreamTool{name: "final"}
 	ch := make(chan *event.Event, 8)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res)
 
@@ -9053,7 +9083,7 @@ func TestExecuteStreamableTool_TerminalToolResponseErrorStopsStream(t *testing.T
 	}
 	st := &terminalToolResponseErrorStreamTool{name: "final"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.Error(t, err)
 	require.Nil(t, res)
 
@@ -9198,7 +9228,7 @@ func TestExecuteStreamableTool_DefaultDoesNotEnableStructuredStreamErrors(t *tes
 		},
 	}
 	ch := make(chan *event.Event, 2)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.False(t, st.sawFlag)
 	require.Nil(t, res)
@@ -9236,7 +9266,7 @@ func TestExecuteStreamableTool_OptInEnablesStructuredStreamErrors(t *testing.T) 
 		},
 	}
 	ch := make(chan *event.Event, 2)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.Error(t, err)
 	require.True(t, st.sawFlag)
 	require.Nil(t, res)
@@ -9275,7 +9305,7 @@ func TestExecuteStreamableTool_ForwardsInnerEvents(t *testing.T) {
 	tc := model.ToolCall{ID: "c1", Function: model.FunctionDefinitionParam{Name: "inner"}}
 	st := &innerEventStreamTool{name: "inner"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "abcdef", res.(string))
 	// At least one forwarded event (delta). Final full message may be suppressed.
@@ -9378,7 +9408,7 @@ func TestExecuteStreamableTool_PreservesRepeatedInnerFinalMessageByDefault(t *te
 	}
 	st := &duplicateInnerEventStreamTool{name: "inner"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "abcabc", res.(string))
 }
@@ -9398,7 +9428,7 @@ func TestExecuteStreamableTool_DoesNotDedupDistinctInnerFinalMessagesWithSameCon
 	}
 	st := &duplicateFullInnerEventStreamTool{name: "inner"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "abcabc", res.(string))
 }
@@ -9459,7 +9489,7 @@ func TestExecuteStreamableTool_DoesNotDedupSuffixMatchedInnerFinalMessage(t *tes
 	}
 	st := &suffixMatchedInnerEventStreamTool{name: "inner"}
 	ch := make(chan *event.Event, 4)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "xabcabc", res.(string))
 }
@@ -9816,7 +9846,7 @@ func TestExecuteTool_UnsupportedToolType(t *testing.T) {
 	ctx := context.Background()
 	inv := &agent.Invocation{}
 	tc := model.ToolCall{Function: model.FunctionDefinitionParam{Name: "only"}}
-	_, _, _, err := p.executeTool(ctx, inv, tc, &onlyTool{}, nil)
+	_, _, _, _, err := p.executeTool(ctx, inv, tc, &onlyTool{}, nil)
 	require.Error(t, err)
 }
 
@@ -9828,7 +9858,7 @@ func TestExecuteTool_OriginalOnlyStreamWrapperDoesNotPanic(t *testing.T) {
 	wrapper := &originalOnlyStreamWrapper{
 		original: &mockStreamTool{name: "stream"},
 	}
-	_, _, _, err := p.executeTool(ctx, inv, tc, wrapper, nil)
+	_, _, _, _, err := p.executeTool(ctx, inv, tc, wrapper, nil)
 	require.Error(t, err)
 }
 
@@ -10521,6 +10551,44 @@ func TestExecuteToolWithCallbacks_RepairsToolCallArgumentsWhenEnabled(t *testing
 	require.Equal(t, "{\"a\":2}", toolArgs)
 }
 
+func TestExecuteToolWithCallbacks_LegacyChildOverridesInheritedNativeRepairMarker(t *testing.T) {
+	proc := NewFunctionCallResponseProcessor(false, nil)
+	repairEnabled := true
+	inv := &agent.Invocation{RunOptions: agent.RunOptions{ToolCallArgumentsJSONRepairEnabled: &repairEnabled}}
+	toolArgs := ""
+	tl := &mockCallableTool{
+		declaration: &tool.Declaration{Name: "t"},
+		callFn: func(_ context.Context, args []byte) (any, error) {
+			toolArgs = string(args)
+			return "ok", nil
+		},
+	}
+	toolCall := model.ToolCall{
+		ID: "call-1",
+		Function: model.FunctionDefinitionParam{
+			Name: "t", Arguments: []byte("{a:2}"),
+		},
+	}
+
+	base := context.Background()
+	parent := withNativeProviderDataToolCallArgs(base, true)
+	legacyChild := withNativeProviderDataToolCallArgs(parent, false)
+	require.False(t, hasNativeProviderDataToolCallArgs(legacyChild))
+	require.Equal(t, base, withNativeProviderDataToolCallArgs(base, false),
+		"legacy calls without an inherited marker keep the original context")
+
+	_, _, _, _, _, err := proc.executeToolWithCallbacks(
+		legacyChild,
+		inv,
+		toolCall,
+		tl,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, `{"a":2}`, toolArgs,
+		"a legacy child must retain its configured argument repair behavior")
+}
+
 func TestExecuteToolWithCallbacks_PluginAfterToolError(t *testing.T) {
 	p := &hookPlugin{
 		name: "p",
@@ -10882,7 +10950,7 @@ func TestExecuteStreamableTool_StreamableCallError(t *testing.T) {
 	tc := model.ToolCall{ID: "x", Function: model.FunctionDefinitionParam{Name: "s"}}
 	st := &errStreamTool{name: "s"}
 	ch := make(chan *event.Event, 1)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.Error(t, err)
 	require.Nil(t, res)
 }
@@ -10894,7 +10962,7 @@ func TestExecuteStreamableTool_StreamReaderError(t *testing.T) {
 	tc := model.ToolCall{ID: "x", Function: model.FunctionDefinitionParam{Name: "s"}}
 	st := &recvErrStreamTool{name: "s"}
 	ch := make(chan *event.Event, 1)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Nil(t, res)
 }
@@ -10910,7 +10978,7 @@ func TestExecuteStreamableTool_AgentToolRunErrorDefaultsToPlainTextFallback(t *t
 	tc := model.ToolCall{ID: "call-1", Function: model.FunctionDefinitionParam{Name: "agent-tool"}}
 	st := agenttool.NewTool(&runErrorSubAgent{name: "err-agent"}, agenttool.WithStreamInner(true))
 	ch := make(chan *event.Event, 1)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.NoError(t, err)
 	require.Equal(t, "agent tool run error: boom", res)
 	ev := <-ch
@@ -10985,7 +11053,7 @@ func TestExecuteStreamableTool_AgentToolRunErrorWithStructuredStreamErrorsOptIn(
 		agenttool.WithStructuredStreamErrors(true),
 	)
 	ch := make(chan *event.Event, 1)
-	_, res, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
+	_, res, _, _, err := f.executeStreamableTool(ctx, inv, tc, st, ch)
 	require.Error(t, err)
 	require.Nil(t, res)
 	ev := <-ch
@@ -11967,7 +12035,7 @@ func TestExecuteCallableTool_RetryOnResultError(t *testing.T) {
 			return &mockRetryResult{value: "second"}, nil
 		},
 	}
-	_, result, err := p.executeCallableTool(context.Background(), tc, tl)
+	_, result, _, err := p.executeCallableTool(context.Background(), tc, tl)
 	require.NoError(t, err)
 	require.Equal(t, 2, toolCalls)
 	got, ok := result.(*mockRetryResult)
@@ -12002,7 +12070,7 @@ func TestExecuteCallableTool_DoesNotRetryStopError(t *testing.T) {
 			return nil, agent.NewStopError("stop")
 		},
 	}
-	_, _, err := p.executeCallableTool(context.Background(), tc, tl)
+	_, _, _, err := p.executeCallableTool(context.Background(), tc, tl)
 	require.Error(t, err)
 	_, ok := agent.AsStopError(err)
 	require.True(t, ok)
