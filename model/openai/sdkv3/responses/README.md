@@ -341,8 +341,8 @@ When using `GenerateContent` directly, check `IsFinalResponse()` for completion.
 A pending client search has `Done == false`. Its choice has a nil `FinishReason`
 unless it also contains ordinary function calls, which use `"tool_calls"`.
 LLMAgent completes the search through `model.ProviderActionCompleter` before
-running those functions. `CompleteProviderActions` runs the handler and returns
-one tool message per search:
+running those functions. `CompleteProviderActions` runs the configured handler
+and returns one tool message per search:
 
 - `ToolID` is the call ID and `ToolName` is `ToolSearchToolName`.
 - `Content` is a display summary such as `{"loaded_tools":["billing_lookup"]}`.
@@ -352,6 +352,12 @@ one tool message per search:
 The flow publishes and persists that message, and model callbacks see the
 search response, before the next model step. Tool callbacks do not run for a
 search because it is not a tool call.
+
+If client search is not configured, a streaming response that also calls a
+registered ordinary function gets an empty `tool_search_output` for the search's
+`call_id`. No handler runs, and the ordinary calls still use the usual tool
+executor. Search-only and non-streaming responses still fail if they request
+an unconfigured client search.
 
 Loaded definitions stay in history, and the top-level tools of later requests
 remain the eager tools plus `tool_search`. A loaded tool stays loaded while
