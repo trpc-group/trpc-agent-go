@@ -228,9 +228,10 @@ func TestRequestParametersAndOptionsReachTheWire(t *testing.T) {
 	require.Equal(t, "trace-1", got.header.Get("X-Trace-Id"))
 	require.EqualValues(t, 1, roundTrips.Load(), "HTTP client options configure the transport")
 	requireJSONField(t, `[
-		{"role":"system","content":"be brief"},
-		{"role":"user","content":"hi"}
+		{"type":"message","role":"system","content":[{"type":"input_text","text":"be brief"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
 	]`, got.body["input"])
+	require.NotContains(t, got.body, "instructions")
 	tools := got.body["tools"].([]any)
 	require.Len(t, tools, 1, "nil and undeclared tools are omitted")
 	require.Equal(t, "calculator", tools[0].(map[string]any)["name"])
@@ -336,6 +337,7 @@ func TestContentPartsMapToInputContent(t *testing.T) {
 	require.NoError(t, err)
 	input := got.body["input"].([]any)
 	require.Len(t, input, 1)
+	require.Equal(t, "message", input[0].(map[string]any)["type"])
 	requireJSONField(t, string(encoded), input[0].(map[string]any)["content"])
 
 	srv, calls := rejectingServer(t)
