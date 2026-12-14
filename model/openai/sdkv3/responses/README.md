@@ -79,9 +79,11 @@ recovery contract.
   its item; an unmatched preview, a missing done, or mixed indexed/unindexed
   ordering prevents this fallback. Previews are never stitched into executable
   calls or final text. An empty completion with no observed output remains valid.
-  A `response.completed` envelope with an ID may omit status when one or more
-  complete done items supply missing output. Explicit failure or incomplete
-  signals never authorize restoring missing output. For a complete assistant
+  A `response.completed` event with a nonblank string response ID can omit
+  the response's status. This does not affect output selection or the
+  validation of an empty output. An explicit status other than `completed`
+  (including `null`) or non-null error or incomplete details prevents
+  completion. If supplied, `output` must be an array. For a complete assistant
   message selected from the done sequence, an omitted item status is filled
   as `completed` for native replay. This applies to empty-output recovery and
   to otherwise identical message copies when choosing a staged call batch.

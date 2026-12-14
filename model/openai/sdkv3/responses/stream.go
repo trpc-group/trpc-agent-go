@@ -215,38 +215,36 @@ func handleTerminalStreamEvent(
 }
 
 func projectCompletedStreamEvent(modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
-	output := resp.Output
-	var staged []responses.ResponseOutputItemUnion
-	if len(output) != 0 {
-		staged = acc.staged.preferredCompletedCalls(output, acc.tools)
-		acc.selectReplayReasoning(output)
+	if resp.Status != responses.ResponseStatusCompleted {
+		// The completed event can establish an omitted status, independently
+		// of which output is usable. An explicit status always takes precedence.
+		id := resp.JSON.ID
+		if resp.JSON.Status.Raw() != respjson.Omitted || !id.Valid() ||
+			!strings.HasPrefix(id.Raw(), `"`) || strings.TrimSpace(resp.ID) == "" {
+			return responseStatusError(&resp)
+		}
+		resp.Status = responses.ResponseStatusCompleted
 	}
-	missing := len(output) == 0 || len(staged) > len(output)
-	// Only complete staged items may supply both output and an omitted status.
-	minimal := missing && resp.JSON.Status.Raw() == respjson.Omitted && resp.JSON.ID.Valid() && resp.ID != ""
-	if resp.Status != responses.ResponseStatusCompleted && !minimal {
-		return responseStatusError(&resp)
-	}
-	if (missing || staged != nil) && (!absentOrNull(resp.JSON.Error) || !absentOrNull(resp.JSON.IncompleteDetails)) {
+	if !absentOrNull(resp.JSON.Error) || !absentOrNull(resp.JSON.IncompleteDetails) {
 		return apiErrorResponse(errors.New("openai/responses: response.completed contains error or incomplete details"))
 	}
-	if len(resp.Output) == 0 {
-		if !resp.JSON.Output.Valid() && resp.JSON.Output.Raw() != "" {
-			return apiErrorResponse(errors.New("openai/responses: invalid response.completed output"))
-		}
+	if raw := resp.JSON.Output.Raw(); raw != respjson.Omitted &&
+		(!resp.JSON.Output.Valid() || !strings.HasPrefix(raw, "[")) {
+		return apiErrorResponse(errors.New("openai/responses: invalid response.completed output"))
+	}
+
+	output := resp.Output
+	if len(output) == 0 {
 		var err error
 		if output, err = acc.staged.completed(); err != nil {
 			return apiErrorResponse(err)
 		}
-	}
-	if staged != nil {
-		output = staged
-	}
-	if minimal {
-		if len(output) == 0 {
-			return responseStatusError(&resp)
+	} else {
+		staged := acc.staged.preferredCompletedCalls(output, acc.tools)
+		acc.selectReplayReasoning(output)
+		if staged != nil {
+			output = staged
 		}
-		resp.Status = responses.ResponseStatusCompleted
 	}
 	resp.Output = output
 	final, err := projectRequestResponse(&resp, modelName, acc.tools)

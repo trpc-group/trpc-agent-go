@@ -389,6 +389,16 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 }
 
 func TestRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T) {
+	t.Run("explicit status", func(t *testing.T) {
+		testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t, `,"status":"completed"`)
+	})
+	t.Run("omitted status", func(t *testing.T) {
+		testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t, "")
+	})
+}
+
+func testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T, statusField string) {
+	t.Helper()
 	const left = `{"type":"function_call","id":"fc_left","call_id":"left","name":"calculator","arguments":"{\"a\":1}"}`
 	const message = `{"type":"message","id":"msg_between","role":"assistant","status":"completed","content":[{"type":"output_text","text":"between"}]}`
 	const right = `{"type":"function_call","id":"fc_right","call_id":"right","name":"calculator","arguments":"{\"a\":2}","extra_content":{"google":{"thought_signature":"done-signature"}}}`
@@ -405,7 +415,7 @@ func TestRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T) {
 				`{"type":"response.output_item.done","output_index":2,"item":`+right+`}`,
 				`{"type":"response.output_item.done","output_index":0,"item":`+left+`}`,
 				`{"type":"response.output_item.done","output_index":1,"item":`+message+`}`,
-				`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+changed+","+message+","+third+`]}}`)
+				`{"type":"response.completed","response":{"id":"r"`+statusField+`,"output":[`+changed+","+message+","+third+`]}}`)
 		case 2:
 			nextInput <- body["input"]
 			writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)

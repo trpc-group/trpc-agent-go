@@ -177,9 +177,9 @@ func TestUnknownTerminalExtensionDoesNotCommitResponse(t *testing.T) {
 	require.Contains(t, respErr.Message, "stream ended before a terminal response event")
 }
 
-func TestCompletedStreamWithoutStatusDoesNotBecomeSuccessful(t *testing.T) {
+func TestCompletedStreamWithNullStatusDoesNotBecomeSuccessful(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeSSE(w, `{"type":"response.completed","response":{"id":"resp_malformed","output":[]}}`)
+		writeSSE(w, `{"type":"response.completed","response":{"id":"resp_malformed","status":null,"output":[]}}`)
 	}))
 	defer srv.Close()
 	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))

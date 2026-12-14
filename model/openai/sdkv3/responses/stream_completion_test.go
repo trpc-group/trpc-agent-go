@@ -262,6 +262,99 @@ func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
 	}
 }
 
+func TestStreamCompletedEventStatusDoesNotChooseOutput(t *testing.T) {
+	const a = `{"type":"function_call","id":"fc_a","call_id":"a","name":"calculator","arguments":"{\"a\":1}"}`
+	const b = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":2}"}`
+	const c = `{"type":"function_call","id":"fc_c","call_id":"c","name":"calculator","arguments":"{\"a\":3}"}`
+	const changed = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":99}"}`
+	const message = `{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"calculating"}]}`
+	const invalid = `{"type":"function_call","name":"calculator","arguments":"{}"}`
+	for _, tt := range []struct {
+		name                 string
+		done, terminal, want []string
+	}{
+		{"terminal omits both done calls", []string{a, message, b}, []string{message, c}, []string{a, message, b}},
+		{"same number of items", []string{a, message, b}, []string{changed, message, c}, []string{a, message, b}},
+		{"more items in terminal", []string{message, b}, []string{changed, message, c}, []string{message, b}},
+		{"terminal only", nil, []string{message, c}, []string{message, c}},
+		{"no usable done calls", []string{message, invalid}, []string{message, c}, []string{message, c}},
+		{"id and done only", []string{a, message, b}, nil, []string{a, message, b}},
+		{"id only with no observed output", nil, nil, nil},
+		{"empty output with no observed output", nil, []string{}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var frames []string
+			for i := len(tt.done) - 1; i >= 0; i-- {
+				frames = append(frames, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, tt.done[i]))
+			}
+			response := `{"id":"r"`
+			if tt.terminal != nil {
+				response += `,"error":null,"incomplete_details":null,"output":[` + strings.Join(tt.terminal, ",") + "]"
+			}
+			got := collectStream(t, append(frames, `{"type":"response.completed","response":`+response+`}}`)...)
+			require.Len(t, got, 1)
+			final := got[0]
+			require.Nil(t, final.Error)
+			require.True(t, final.Done)
+			require.Equal(t, "r", final.ID)
+			msg := final.Choices[0].Message
+			if len(tt.want) == 0 {
+				require.Empty(t, msg.ToolCalls)
+				require.Empty(t, msg.Content)
+				require.Nil(t, msg.ProviderData)
+				return
+			}
+			require.JSONEq(t, "["+strings.Join(tt.want, ",")+"]", string(msg.ProviderData.Payload))
+		})
+	}
+}
+
+func TestStreamCompletedEventRejectsContradictoryOrMalformedEnvelope(t *testing.T) {
+	const call = `{"type":"function_call","id":"fc","call_id":"c","name":"calculator","arguments":"{}"}`
+	const output = `,"output":[` + call + `]`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":` + call + `}`
+	const preview = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc","delta":"{}"}`
+	for _, tt := range []struct {
+		name, response string
+		frame          string
+	}{
+		{"missing id", `{"output":[` + call + `]}`, ""},
+		{"null id", `{"id":null` + output + `}`, done},
+		{"numeric id", `{"id":123}`, done},
+		{"empty id", `{"id":""}`, done},
+		{"blank id", `{"id":"  "}`, done},
+		{"null status", `{"id":"r","status":null` + output + `}`, done},
+		{"empty status", `{"id":"r","status":""` + output + `}`, done},
+		{"failed status", `{"id":"r","status":"failed"` + output + `}`, done},
+		{"incomplete status", `{"id":"r","status":"incomplete"` + output + `}`, done},
+		{"in-progress status", `{"id":"r","status":"in_progress"` + output + `}`, done},
+		{"missing status with error", `{"id":"r","error":{"message":"failed"}` + output + `}`, done},
+		{"missing status with incomplete details", `{"id":"r","incomplete_details":{"reason":"max_output_tokens"}` + output + `}`, done},
+		{"completed status with terminal-only error", `{"id":"r","status":"completed","error":{"message":"failed"}` + output + `}`, ""},
+		{"completed status with terminal-only incomplete details", `{"id":"r","status":"completed","incomplete_details":{"reason":"max_output_tokens"}` + output + `}`, ""},
+		{"null output", `{"id":"r","output":null}`, done},
+		{"object output", `{"id":"r","output":{}}`, done},
+		{"string output", `{"id":"r","output":"[]"}`, done},
+		{"invalid output item", `{"id":"r","output":[null]}`, ""},
+		{"preview without a complete item", `{"id":"r"}`, preview},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var frames []string
+			if tt.frame != "" {
+				frames = append(frames, tt.frame)
+			}
+			terminal := `{"type":"response.completed","response":` + tt.response + `}`
+			requireTerminalError(t, collectStream(t, append(frames, terminal)...))
+		})
+	}
+	for _, kind := range []string{"response.failed", "response.incomplete", "response.cancelled", "error"} {
+		t.Run(kind, func(t *testing.T) {
+			terminal := fmt.Sprintf(`{"type":%q,"response":{"id":"r"%s}}`, kind, output)
+			requireTerminalError(t, collectStream(t, done, terminal))
+		})
+	}
+}
+
 func TestStreamEmptyCompletionWithoutOutputStaysValid(t *testing.T) {
 	got := collectStream(t,
 		`{"type":"response.created","response":{"id":"resp_empty","status":"in_progress","created_at":1700000000,"output":[]}}`,
