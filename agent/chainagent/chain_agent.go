@@ -80,6 +80,8 @@ func (a *ChainAgent) createSubAgentInvocation(
 // It executes sub-agents in sequence, passing events through as they are generated.
 func (a *ChainAgent) Run(ctx context.Context, invocation *agent.Invocation) (e <-chan *event.Event, err error) {
 	eventChan := make(chan *event.Event, a.eventChannelBufferSize(invocation))
+	a.setupInvocation(invocation)
+
 	runCtx := agent.CloneContext(ctx)
 	go func(ctx context.Context) {
 		defer close(eventChan)
@@ -102,9 +104,6 @@ func (a *ChainAgent) executeChainRun(
 	invocation *agent.Invocation,
 	eventChan chan<- *event.Event,
 ) {
-	// Setup invocation before tracing so span name and telemetry attributes
-	// share the same invocation agent identity.
-	a.setupInvocation(invocation)
 	stream := iagent.ResolveInvokeAgentStream(invocation, nil)
 	ctx, span, startedSpan := itrace.StartSpan(
 		ctx,
