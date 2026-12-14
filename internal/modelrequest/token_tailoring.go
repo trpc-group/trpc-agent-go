@@ -47,13 +47,14 @@ func MatchesPreTailoringSummary(ctx context.Context, req *model.Request) bool {
 	return approved != nil && approved(req)
 }
 
-// TokenTailoringRecord describes one provider-side request transformation.
+// TokenTailoringRecord describes a budget check or provider-side transformation.
 type TokenTailoringRecord struct {
 	Provider              string
 	MaxInputTokens        int
 	BeforeMessages        int
 	AfterMessages         int
-	PureBudgetCrop        bool
+	OverBudgetInputTokens int
+	Unchanged             bool
 	NormalizedOnly        bool
 	PreTailoringRejection string
 }
@@ -65,8 +66,8 @@ type TokenTailoringObserver struct {
 	onRecord func(TokenTailoringRecord)
 }
 
-// ObserveTokenTailoring attaches a new observer to ctx. onRecord is called
-// after each record has been stored and may be nil.
+// ObserveTokenTailoring attaches a new observer to ctx. onRecord receives
+// pressure and mutation, while Snapshot only tracks mutations.
 func ObserveTokenTailoring(
 	ctx context.Context,
 	onRecord func(TokenTailoringRecord),
@@ -89,7 +90,9 @@ func RecordTokenTailoring(ctx context.Context, record TokenTailoringRecord) {
 		return
 	}
 	observer.mu.Lock()
-	observer.records = append(observer.records, record)
+	if !record.Unchanged {
+		observer.records = append(observer.records, record)
+	}
 	onRecord := observer.onRecord
 	observer.mu.Unlock()
 	if onRecord != nil {

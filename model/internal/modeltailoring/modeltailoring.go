@@ -28,7 +28,6 @@ func ObserveChanges(
 	provider string,
 	request *model.Request,
 	maxInputTokens int,
-	pureBudgetCrop ...func() bool,
 ) func() {
 	if request == nil {
 		return func() {}
@@ -45,7 +44,6 @@ func ObserveChanges(
 				MaxInputTokens: maxInputTokens,
 				BeforeMessages: len(before),
 				AfterMessages:  len(request.Messages),
-				PureBudgetCrop: len(pureBudgetCrop) > 0 && pureBudgetCrop[0](),
 			},
 		)
 	}

@@ -538,17 +538,10 @@ func startOfUserToolGroup(messages []Message, last int) int {
 // TailorMessages implements middle-out trimming with prefix sum optimization.
 // Preserves system message and last turn, removes messages from the middle.
 func (s *MiddleOutStrategy) TailorMessages(ctx context.Context, messages []Message, maxTokens int) ([]Message, error) {
-	observe := tailoringproof.Observer(ctx)
-	tailored, kind, err := s.tailorMessages(ctx, messages, maxTokens, observe != nil)
-	if kind != tailoringproof.Unknown {
-		observe(kind)
-	}
-	return tailored, err
-}
+	observer := tailoringproof.FromContext(ctx)
 
-func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Message, maxTokens int, observe bool) ([]Message, tailoringproof.Kind, error) {
 	if len(messages) == 0 {
-		return nil, tailoringproof.Unknown, nil
+		return nil, nil
 	}
 
 	prefixSum := buildPrefixSum(ctx, s.tokenCounter, messages)
@@ -556,16 +549,21 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 	totalTokens := prefixSum[len(messages)]
 	if totalTokens <= maxTokens {
 		final := validateAndFixMessageSequence(messages)
-		if observe && safeTailoringNormalization(messages, final) {
-			return final, tailoringproof.NormalizedOnly, nil
+		if observer.Normalized != nil && safeTailoringNormalization(messages, final) {
+			observer.Normalized()
 		}
-		return final, tailoringproof.Unknown, nil
+		return final, nil
+	}
+
+	// The budget check is a demand signal, not a claim about the output.
+	if observer.OverBudget != nil {
+		observer.OverBudget(totalTokens)
 	}
 
 	preservedHead := calculatePreservedHeadCount(messages)
 	rounds := buildUserAnchoredRounds(messages, preservedHead)
 	if len(rounds) == 0 {
-		return validateAndFixMessageSequence(messages[:preservedHead]), tailoringproof.Unknown, nil
+		return validateAndFixMessageSequence(messages[:preservedHead]), nil
 	}
 
 	keep := make([]bool, len(rounds))
@@ -577,7 +575,6 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 	headTokens := prefixSum[preservedHead]
 	allRoundsTokens := countTokensForRounds(prefixSum, rounds, keep)
 	currentTotal := headTokens + allRoundsTokens
-	removedRound := false
 
 	lastRoundIdx := len(rounds) - 1
 	// Pre-allocate once, reuse each iteration to avoid repeated allocations.
@@ -603,21 +600,15 @@ func (s *MiddleOutStrategy) tailorMessages(ctx context.Context, messages []Messa
 		removedTokens := countTokensWithPrefixSum(prefixSum, rounds[removeIdx].start, rounds[removeIdx].end)
 		currentTotal -= removedTokens
 		keep[removeIdx] = false
-		removedRound = true
 	}
 
 	result := buildRoundTailoredResult(messages, preservedHead, rounds, keep)
-	final, err := ensureTailoredWithinBudget(ctx, s.tokenCounter, validateAndFixMessageSequence(result), maxTokens)
-	if observe && err == nil && len(final) < len(messages) && removedRound && safeTailoringNormalization(result, final) {
-		return final, tailoringproof.BudgetCrop, nil
-	}
-	return final, tailoringproof.Unknown, err
+	return ensureTailoredWithinBudget(ctx, s.tokenCounter, validateAndFixMessageSequence(result), maxTokens)
 }
 
 // safeTailoringNormalization recognizes only the validator's non-empty
 // placeholder and removal of completely empty user/assistant messages. Tool
-// identity, text, native data and order must remain unchanged. This also
-// rejects ensureTailoredWithinBudget's unproved fallback suffix.
+// identity, text, native data and order must remain unchanged.
 func safeTailoringNormalization(before, after []Message) bool {
 	j := 0
 	for _, original := range before {

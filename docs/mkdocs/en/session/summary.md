@@ -1515,25 +1515,27 @@ If your long sessions frequently contain large tool outputs such as search resul
 
 > **Tip**: If your agent uses tools like `web_fetch` that can return extremely large results in a single call, `ContextCompactionOversizedToolResultMaxTokens` is particularly valuable — it prevents a single tool result from consuming the entire context window, even when that result belongs to the current (protected) request. It is **disabled by default**; opt in by enabling `WithEnableContextCompaction(true)` and passing a positive threshold (recommended: `8192`).
 
-### Asynchronous summary after a budget crop
+### Asynchronous summary under budget pressure
 
 For a root LLMAgent using OpenAI Chat Completions with the built-in MiddleOut
 strategy and asynchronous MySQL or Redis summaries, recovery runs automatically.
 No additional summary recovery option is required. `llmagent.WithAddSessionSummary(true)`
 still controls whether the saved summary is included in later model requests.
 
-The primary model still receives the budget-tailored request. After a known
-budget-only deletion, the background worker may summarize already authorized
-pre-crop history, without rereading raw storage. It leaves the newest user turn
+The primary model still receives the same budget-tailored request. When the
+built-in strategy measures input above its budget, the background worker may
+summarize the already authorized pre-tailoring history. Whether tailoring drops
+whole rounds or uses a minimal suffix does not determine the source for
+recovery. Recovery does not reread raw storage, leaves the newest user turn
 raw, never widens branch or child scope, and cannot use an unbound or rewritten
-projection. Oversized paired tool results may be shortened in the summary
+history projection. Oversized paired tool results may be shortened in the summary
 copy with an explicit omission marker based on the full rendered budget.
 The original event is not changed.
 
 The built-in MiddleOut message validator can insert an empty-content
 placeholder even when the request fits the budget. This does not invalidate
-the existing asynchronous summary view. If old rounds were cropped as well,
-the worker recovers from the same bound history. A later tool iteration does
+the existing asynchronous summary view. Under budget pressure, it is the same
+bound pre-tailoring history that supplies recovery. A later tool iteration does
 not erase an earlier verified candidate for the same invocation and session.
 An unpaired historical tool group or a mismatch in event ownership is not
 silently treated as valid recovery input.
@@ -1567,12 +1569,15 @@ async queue and does not survive a process restart.
 This path does not apply to custom summary pre-hooks or changes that prevent
 binding the request to authorized history before tailoring. Existing SDK timeouts,
 logging middleware and HTTP clients work without migration, for example through
-`openai.WithOpenAIOptions`. Proof is collected at the built-in budget-cropping step,
-not by inspecting the HTTP body or later request callbacks. Recovery summarizes
-authorized history bound to persisted events. Transport or callback changes to a
-single outbound request are not reflected in that history; apply transformations
-that must also hold for summaries before binding the history. An explicit
-framework-level `messages` override is not eligible for recovery.
+`openai.WithOpenAIOptions`. The budget observation comes from the built-in
+strategy before any deletion. It does not inspect the HTTP body or later
+callbacks. Recovery uses the authorized history projection; it is not an
+independent check that a session read hook returned only stored events. Read
+hooks must not present newly synthesized messages as persisted events. Apply
+transformations that must also hold for summaries before binding the history.
+An explicit framework-level `messages` override is not eligible for recovery.
+The Runner still enqueues after a qualifying response or complete tool-result
+round. A model failure that produces neither does not initiate recovery.
 
 The versioned `Session summary recovery result` record logs at most one
 abnormal outcome per recovery attempt, with the confirmed segments, remaining

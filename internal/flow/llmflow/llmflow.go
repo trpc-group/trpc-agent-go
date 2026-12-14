@@ -2956,30 +2956,35 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 			if summaryview.PreTailoringRejected(invocation) {
 				return
 			}
-			if recoverPreTailoring && record.NormalizedOnly {
-				summaryview.RetainAfterNormalization(invocation)
-			} else {
-				reason := summaryview.InvalidateAfterTailoring(invocation, recoverPreTailoring && record.PureBudgetCrop, f.preTailoringSummaryMaxCalls)
-				if reason != "" {
-					summaryview.MarkPreTailoringRejected(invocation)
-					reason, detail, _ := strings.Cut(reason, ":")
-					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1}.Report(ctx)
-					summaryfork.Invalidate(invocation)
-					return
+			var reason string
+			if record.OverBudgetInputTokens > 0 {
+				switch {
+				case mismatchedPreTailoring:
+					reason = imodelrequest.PreTailoringMessagesMismatch
+				case recoverPreTailoring && record.PreTailoringRejection != "":
+					reason = record.PreTailoringRejection
+				case recoverPreTailoring:
+					reason = summaryview.RetainForAsyncRecovery(invocation, f.preTailoringSummaryMaxCalls)
 				}
 			}
-			summaryfork.Invalidate(invocation)
-			if (recoverPreTailoring || mismatchedPreTailoring) && record.AfterMessages < record.BeforeMessages {
-				reason := record.PreTailoringRejection
-				if mismatchedPreTailoring {
-					reason = imodelrequest.PreTailoringMessagesMismatch
+			if !record.Unchanged {
+				if recoverPreTailoring && record.NormalizedOnly {
+					summaryview.RetainAfterNormalization(invocation)
+				} else {
+					summaryview.InvalidateBinding(invocation)
 				}
-				switch reason {
-				case imodelrequest.PreTailoringMessagesOverridden, imodelrequest.PreTailoringMessagesMismatch:
-					summaryview.MarkPreTailoringRejected(invocation)
-					summarydiag.PreTailoringResult{Stage: "input_proof", Outcome: "skipped", Reason: reason, RemainingEvents: -1}.Report(ctx)
-					return
-				}
+				summaryfork.Invalidate(invocation)
+			}
+			if reason != "" {
+				summaryview.MarkPreTailoringRejected(invocation)
+				reason, detail, _ := strings.Cut(reason, ":")
+				summarydiag.PreTailoringResult{
+					Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1,
+					MainInputTokens: record.OverBudgetInputTokens, MainInputBudget: record.MaxInputTokens,
+				}.Report(ctx)
+			}
+			if record.Unchanged {
+				return
 			}
 			if tokenTailoringCollapsedHistory(record) {
 				log.WarnfContext(

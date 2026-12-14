@@ -61,13 +61,13 @@ func TestMiddleOutSyntheticIMAShapedBudgetCollapse(t *testing.T) {
 	require.Greater(t, count(source[1:5]), mainBudget, "the oldest complete round must exceed the cap on its own")
 
 	strategy := NewMiddleOutStrategy(counter)
-	pureCrop := false
-	outbound, err := strategy.TailorMessages(tailoringproof.WithObserver(ctx, func(kind tailoringproof.Kind) { pureCrop = kind == tailoringproof.BudgetCrop }), source, mainBudget)
+	var overBudgetInputTokens int
+	outbound, err := strategy.TailorMessages(tailoringproof.WithObserver(ctx, tailoringproof.Observer{OverBudget: func(n int) { overBudgetInputTokens = n }}), source, mainBudget)
 	require.NoError(t, err)
 	plain, err := strategy.TailorMessages(ctx, source, mainBudget)
 	require.NoError(t, err)
 	require.Equal(t, plain, outbound)
-	require.True(t, pureCrop)
+	require.Equal(t, sourceTokens, overBudgetInputTokens)
 	require.Equal(t, []Message{source[0], source[len(source)-1]}, outbound)
 	require.LessOrEqual(t, count(outbound), mainBudget)
 

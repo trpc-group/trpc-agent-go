@@ -18,6 +18,7 @@ import (
 type PreTailoringResult struct {
 	Stage, Outcome, Reason, Detail                                                   string
 	CommittedSegments, RemainingEvents, ModelCalls, ModelCallLimit                   int
+	MainInputTokens, MainInputBudget                                                 int
 	InputBudget, FixedPromptTokens, MinGroupPromptTokens, ProjectedGroupPromptTokens int
 }
 
@@ -32,6 +33,10 @@ func (r PreTailoringResult) Report(ctx context.Context) {
 	if r.Detail != "" {
 		format += ", detail=%s"
 		args = append(args, r.Detail)
+	}
+	if r.MainInputTokens > 0 {
+		format += ", main_input_tokens=%d, main_input_budget=%d"
+		args = append(args, r.MainInputTokens, r.MainInputBudget)
 	}
 	if r.InputBudget > 0 {
 		format += ", input_budget=%d, fixed_prompt_tokens=%d, min_group_prompt_tokens=%d, projected_group_prompt_tokens=%d"

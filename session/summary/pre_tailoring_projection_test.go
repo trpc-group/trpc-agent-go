@@ -55,7 +55,8 @@ func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session
 	summaryview.AttachProjection(inv, &summaryview.View{SessionID: sess.ID, FilterKey: "app", Items: items})
 	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8000)
 	require.True(t, summaryview.CanRetainPreTailoring(inv))
-	summaryview.InvalidateAfterTailoring(inv, true, 0)
+	summaryview.RetainForAsyncRecovery(inv, 0)
+	summaryview.InvalidateBinding(inv)
 	v, ok := summaryview.SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
 	ctx := summaryview.ContextWithView(context.Background(), v)
@@ -93,6 +94,26 @@ func TestPreTailoringToolProjectionInSummaryOnly(t *testing.T) {
 	require.LessOrEqual(t, tokens, 2000)
 	require.Equal(t, "final", string(sess.State[lastIncludedEventIDKey]))
 	require.Equal(t, content, sess.Events[2].Response.Choices[0].Message.Content)
+}
+
+func TestPreTailoringUsesAuthorizedSourceNotLaterCacheFork(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, "AUTHORIZED_TOOL_OUTPUT")
+	parent := &model.Request{Messages: []model.Message{
+		model.NewUserMessage("UNRELATED_FORK_TEXT"),
+		model.NewAssistantMessage("later answer"),
+		model.NewUserMessage("another later question"),
+		model.NewAssistantMessage("another later answer"),
+	}}
+	ctx = ContextWithCacheSafeForkRequest(ctx, parent)
+	capture := &cacheSafeCaptureModel{response: "summary", contextWindow: 100_000}
+	s := NewSummarizer(capture, WithCacheSafeForking(true))
+	_, err := s.Summarize(ctx, sess)
+	require.NoError(t, err)
+	require.Len(t, capture.request.Messages, 1)
+	text := capture.request.Messages[0].Content
+	require.Contains(t, text, "AUTHORIZED_TOOL_OUTPUT")
+	require.NotContains(t, text, "UNRELATED_FORK_TEXT")
+	require.Equal(t, "final", string(sess.State[lastIncludedEventIDKey]))
 }
 
 func TestPreTailoringToolProjectionExactBudgetAndImpossible(t *testing.T) {

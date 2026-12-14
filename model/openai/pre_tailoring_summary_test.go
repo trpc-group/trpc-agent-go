@@ -40,20 +40,20 @@ func (c *proofDoOnlyClient) Do(r *http.Request) (*http.Response, error) {
 
 func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		extra      []Option
-		reason     string
-		rewrite    bool
-		unapproved bool
-		noProof    bool
-		stream     bool
+		name           string
+		extra          []Option
+		reason         string
+		rewrite        bool
+		unapproved     bool
+		customStrategy bool
+		stream         bool
 	}{
 		{name: "default"},
 		{name: "stream with proof", stream: true},
-		{name: "stream without proof opt-in", noProof: true, stream: true},
-		{name: "stream with embedded strategy", noProof: true, stream: true,
+		{name: "stream without recovery view", stream: true},
+		{name: "stream with embedded strategy", customStrategy: true, stream: true,
 			extra: []Option{WithTailoringStrategy(&embeddedMiddleOutStrategy{model.NewMiddleOutStrategy(model.NewSimpleTokenCounter())})}},
-		{name: "custom HeadOut strategy", noProof: true,
+		{name: "custom HeadOut strategy", customStrategy: true,
 			extra: []Option{WithTailoringStrategy(model.NewHeadOutStrategy(model.NewSimpleTokenCounter()))}},
 		{name: "typed headers"},
 		{name: "raw SDK timeout client and middleware"},
@@ -119,7 +119,7 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					}}
 					req.Stream = tc.stream
 					ctx, obs := modelrequest.ObserveTokenTailoring(context.Background(), nil)
-					if tc.name != "stream without proof opt-in" {
+					if tc.name != "stream without recovery view" {
 						ctx = modelrequest.WithPreTailoringSummary(ctx, func(*model.Request) bool { return !tc.unapproved })
 					}
 					assert := func(resp *model.Response) bool { require.Nil(t, resp.Error); return true }
@@ -151,12 +151,37 @@ func TestPreTailoringSummaryActualHTTPTransport(t *testing.T) {
 					records := obs.Snapshot()
 					require.Len(t, records, 1)
 					require.Equal(t, 2, records[0].AfterMessages)
-					require.Equal(t, tc.reason == "" && !tc.noProof, records[0].PureBudgetCrop)
+					if tc.customStrategy {
+						require.Zero(t, records[0].OverBudgetInputTokens)
+					} else {
+						require.Greater(t, records[0].OverBudgetInputTokens, records[0].MaxInputTokens)
+					}
 					require.Equal(t, tc.reason, records[0].PreTailoringRejection)
 				})
 			}
 		})
 	}
+}
+
+func TestTailoringBudgetPressureDoesNotImplyMessageMutation(t *testing.T) {
+	var records []modelrequest.TokenTailoringRecord
+	ctx, observer := modelrequest.ObserveTokenTailoring(context.Background(), func(r modelrequest.TokenTailoringRecord) {
+		records = append(records, r)
+	})
+	ctx = modelrequest.WithPreTailoringSummary(ctx, func(*model.Request) bool { return true })
+	m := New("gpt-4o-mini", WithAPIKey("mock"), WithEnableTokenTailoring(true), WithMaxInputTokens(60))
+	messages := []model.Message{
+		model.NewSystemMessage("instruction"),
+		model.NewUserMessage(strings.Repeat("current question ", 100)),
+	}
+	req := &model.Request{Messages: append([]model.Message(nil), messages...)}
+	_, _, err := m.prepareChatRequest(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, messages, req.Messages, "a protected overflow leaves the same best-effort request")
+	require.Len(t, records, 1)
+	require.True(t, records[0].Unchanged)
+	require.Greater(t, records[0].OverBudgetInputTokens, records[0].MaxInputTokens)
+	require.Empty(t, observer.Snapshot(), "the existing mutation telemetry must not count a pressure-only signal")
 }
 
 func replayChatProofFixtureBody(rewrite bool) openaiopt.Middleware {

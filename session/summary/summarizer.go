@@ -1799,7 +1799,9 @@ func (s *sessionSummarizer) buildSummaryRequest(
 	ctx context.Context,
 	input summaryPromptInput,
 ) (*model.Request, string, error) {
-	if s.cacheSafeForking {
+	// A recovery candidate can outlive the step that captured it. Its
+	// event boundaries must never be applied to a later request's messages.
+	if s.cacheSafeForking && !summaryview.IsPreTailoring(ctx) {
 		if parent, ok := CacheSafeForkRequestFromContext(ctx); ok {
 			if itemIndexes, hasItems := modelVisibleItemsFromContext(ctx); hasItems {
 				view, hasView := summaryview.FromContext(ctx)

@@ -463,13 +463,11 @@ func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool 
 	return true
 }
 
-// InvalidateAfterTailoring keeps a proven ordered budget deletion separate
-// from the already-authorized pre-crop history. Unknown mutations discard it.
-// It returns a stable reason if an otherwise proven crop could not be
-// recovered because its historical event groups or ownership were invalid.
-func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls int) string {
-	if !budgetCrop || !CanRetainPreTailoring(inv) {
-		InvalidateBinding(inv)
+// RetainForAsyncRecovery freezes the authorized historical view. Budget
+// pressure tells the caller when to use it, not which history is authorized.
+// It does not change the binding of the ordinary model-visible view.
+func RetainForAsyncRecovery(inv *agent.Invocation, maxCalls int) string {
+	if !CanRetainPreTailoring(inv) {
 		return ""
 	}
 	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
@@ -479,31 +477,23 @@ func InvalidateAfterTailoring(inv *agent.Invocation, budgetCrop bool, maxCalls i
 		lastUser--
 	}
 	if lastUser <= 0 {
-		InvalidateBinding(inv)
 		return ""
 	}
 	items, reason := recoverableHistory(retained.Items[:lastUser], retained.FilterKey, inv.Branch, retained.PreviousSummary != "")
 	if reason != "" {
-		InvalidateBinding(inv)
 		return "historical_scope_mismatch:" + reason
 	}
 	retained.Items = items
 	if len(retained.Items) == 0 {
-		InvalidateBinding(inv)
 		return ""
 	}
 	if !completeToolPairs(retained.Items) {
-		InvalidateBinding(inv)
 		return "incomplete_historical_tool_group"
 	}
 	retained.preTailoring = true
 	retained.preTailoringRun, _ = agent.GetStateValue[*PreTailoringRun](inv, preTailoringRunKey)
 	retained.preTailoringSummaryMaxCalls = maxCalls
 	retained.BindingReason = BindingReasonPreTailoring
-	next := *state.view
-	next.Bound = false
-	next.BindingReason = BindingReasonInvalidated
-	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true})
 	storePreTailoringCandidate(inv, &retained)
 	return ""
 }

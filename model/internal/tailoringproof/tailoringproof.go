@@ -11,29 +11,25 @@ package tailoringproof
 
 import "context"
 
-// Kind identifies what the built-in strategy proved about the request change.
-type Kind uint8
-
-// The proof kinds distinguish unclassified changes, harmless protocol
-// normalization, and verified budget crops.
-const (
-	Unknown Kind = iota
-	NormalizedOnly
-	BudgetCrop
-)
+// Observer receives the strategy's pre-trim budget pressure and, separately,
+// proof of harmless normalization when no budgeting was needed.
+type Observer struct {
+	OverBudget func(inputTokens int)
+	Normalized func()
+}
 
 type observerKey struct{}
 
-// WithObserver observes a classified built-in tailoring change.
-func WithObserver(ctx context.Context, observe func(Kind)) context.Context {
-	return context.WithValue(ctx, observerKey{}, observe)
+// WithObserver observes internal built-in tailoring decisions.
+func WithObserver(ctx context.Context, observer Observer) context.Context {
+	return context.WithValue(ctx, observerKey{}, observer)
 }
 
-// Observer returns the request-local observer; normal callers have none.
-func Observer(ctx context.Context) func(Kind) {
+// FromContext returns the request-local observer; normal callers have none.
+func FromContext(ctx context.Context) Observer {
 	if ctx == nil {
-		return nil
+		return Observer{}
 	}
-	observe, _ := ctx.Value(observerKey{}).(func(Kind))
-	return observe
+	observer, _ := ctx.Value(observerKey{}).(Observer)
+	return observer
 }

@@ -62,7 +62,10 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 			if mode == "normalized-only" {
 				RetainAfterNormalization(inv)
 			} else {
-				InvalidateAfterTailoring(inv, mode != "no-budget-proof", 0)
+				if mode != "no-budget-proof" {
+					RetainForAsyncRecovery(inv, 0)
+				}
+				InvalidateBinding(inv)
 			}
 			if mode == "preserved-after-next-tool-iteration" {
 				// The next tool/model pass rebuilds the ordinary request.
@@ -132,7 +135,8 @@ func TestPreTailoringRequiresAnExactRootRequestAndKeepsRejectionLocal(t *testing
 	// Even a valid, exact root request cannot recover the latest user turn itself.
 	AttachProjection(inv, view)
 	Finalize(inv, req, 100)
-	InvalidateAfterTailoring(inv, true, 3)
+	RetainForAsyncRecovery(inv, 3)
+	InvalidateBinding(inv)
 	async, ok := SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
 	require.False(t, IsPreTailoring(ContextWithView(context.Background(), async)))
@@ -194,7 +198,8 @@ func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
 			}
 			AttachProjection(inv, v)
 			Finalize(inv, &model.Request{Messages: msgs}, 100)
-			result := InvalidateAfterTailoring(inv, true, 0)
+			result := RetainForAsyncRecovery(inv, 0)
+			InvalidateBinding(inv)
 			if mode != "covered" {
 				want := map[string]string{"unmarked": "zero_boundary", "foreign": "branch_mismatch",
 					"no prior": "unproven_covered_user_anchor", "non-user": "unproven_covered_user_anchor"}

@@ -829,16 +829,19 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 			maxInputTokens,
 		)
 	}
-	kind := tailoringproof.Unknown
+	var overBudgetInputTokens int
+	var normalizedOnly bool
 	before := statecopy.Messages(request.Messages)
 	defer func() {
-		if reflect.DeepEqual(before, request.Messages) {
+		unchanged := reflect.DeepEqual(before, request.Messages)
+		if unchanged && overBudgetInputTokens == 0 {
 			return
 		}
 		record := imodelrequest.TokenTailoringRecord{
 			Provider: "openai.Model", MaxInputTokens: maxInputTokens,
 			BeforeMessages: len(before), AfterMessages: len(request.Messages),
-			PureBudgetCrop: kind == tailoringproof.BudgetCrop, NormalizedOnly: kind == tailoringproof.NormalizedOnly,
+			OverBudgetInputTokens: overBudgetInputTokens, Unchanged: unchanged,
+			NormalizedOnly: normalizedOnly,
 		}
 		if rejection != preTailoringNotRequested {
 			record.PreTailoringRejection = rejection
@@ -848,14 +851,18 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 
 	// Apply token tailoring.
 	tailoringCtx := ctx
-	// Require the exact built-in type. Embedding or delegating to MiddleOut
-	// must not mint proof for an arbitrary strategy that can rewrite input.
-	if _, builtIn := m.tailoringStrategy.(*model.MiddleOutStrategy); builtIn && rejection == "" {
-		tailoringCtx = tailoringproof.WithObserver(ctx, func(k tailoringproof.Kind) { kind = k })
+	// Only the exact built-in strategy owns this budget check. An arbitrary
+	// wrapper may pass different input to its embedded MiddleOut.
+	if _, builtIn := m.tailoringStrategy.(*model.MiddleOutStrategy); builtIn {
+		observer := tailoringproof.Observer{OverBudget: func(n int) { overBudgetInputTokens = n }}
+		if rejection == "" {
+			observer.Normalized = func() { normalizedOnly = true }
+		}
+		tailoringCtx = tailoringproof.WithObserver(ctx, observer)
 	}
 	tailored, err := m.tailoringStrategy.TailorMessages(tailoringCtx, request.Messages, maxInputTokens)
 	if err != nil {
-		kind = tailoringproof.Unknown
+		normalizedOnly = false
 		if len(tailored) > 0 {
 			log.WarnContext(
 				ctx,
@@ -876,7 +883,7 @@ func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.
 	}
 
 	if !modeltailoring.ApplyResult(ctx, "openai.Model", request, tailored) {
-		kind = tailoringproof.Unknown
+		normalizedOnly = false
 	}
 }
 
