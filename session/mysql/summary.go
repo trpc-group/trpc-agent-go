@@ -91,6 +91,11 @@ func (s *Service) CreateSessionSummary(
 		expectedGeneration...,
 	)
 	if err != nil {
+		// An empty active-session lock on the ordinary path proves only
+		// that no active write target exists, not deletion or expiry.
+		if checkpoint == nil && errors.Is(err, errSessionNotFound) {
+			return att.RecordMissingActiveSession(err)
+		}
 		return att.RecordWrite(err)
 	}
 	att.Persisted(result)

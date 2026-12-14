@@ -1879,8 +1879,13 @@ injection text, and compaction decisions stay on their existing code paths.
 | `persistence_error` | Warn | The backend write failed |
 | `stale_write` | Debug | The backend skipped the payload write because a newer summary is already persisted. This is a successful set-if-newer skip and can happen under normal concurrency. The Redis zset path may still refresh the summary key TTL; the hashidx path keeps the remaining TTL. TTL refresh is not a stored write |
 | `unknown_write` | Debug | The backend write finished without error, but the result could not be classified as stored or stale. This includes an unrecognized set-if-newer reply and a Mongo nil or zero-count UpdateResult. This is diagnostic uncertainty, not a business failure |
-| `not_stored` | Warn | A summary was generated but the backend neither stored nor rejected it |
+| `not_stored` | Info / Warn | The generated summary was not written. MySQL reports a confirmed missing active session at Info with `persist_result=not_stored` and `persist_reason=active_session_missing`; an unclassified lack of a write remains Warn |
 | `no_update` | Warn | A triggered attempt produced no summary to store |
+
+`active_session_missing` means that MySQL's active-session lock found no matching
+row. It does not prove that the session was deleted or expired. In particular,
+`updated=true` and `boundary_advanced=true` do not prove storage. This diagnostic
+does not change the returned error, writing, or retries.
 
 `model_call_status` is a closed three-state field. Do not treat
 `unobserved` as "the model was not called":

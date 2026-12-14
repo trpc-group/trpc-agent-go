@@ -214,7 +214,8 @@ func (w *AsyncSummaryWorker) processJob(job *summaryJob) {
 		if logCtx == nil {
 			logCtx = context.Background()
 		}
-		if summaryview.IsPreTailoring(logCtx) {
+		if summaryview.IsPreTailoring(logCtx) || isActiveSessionMissing(err) {
+			// The attempt already reports why this result was not stored.
 			return
 		}
 		log.WarnfContext(logCtx, "summary worker failed to create session summary: %v", err)

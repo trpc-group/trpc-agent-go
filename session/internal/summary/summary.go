@@ -1032,7 +1032,7 @@ func cascadeSingleFilterSummary(
 	// SummarizeSession updated=true still records this-pass materialization.
 	cascade.sourceMaterialized = materialization.didMaterialize()
 	if err != nil {
-		cascade.failed = true
+		cascade.err = err
 		return fmt.Errorf("create session summary for filterKey %q failed: %w",
 			filterKey, err)
 	}
@@ -1066,7 +1066,7 @@ func cascadeSingleFilterSummary(
 		session.SummaryFilterKeyAllContents,
 	).advancedFrom(fullBefore)
 	if err != nil {
-		cascade.failed = true
+		cascade.err = err
 		return fmt.Errorf("persist full-session summary failed: %w", err)
 	}
 	return nil
@@ -1096,7 +1096,7 @@ func cascadeDependentSummary(
 	// SummarizeSession updated=true still records this-pass materialization.
 	cascade.sourceMaterialized = materialization.didMaterialize()
 	if err != nil {
-		cascade.failed = true
+		cascade.err = err
 		return fmt.Errorf(
 			"create session summary for filterKey %q failed: %w",
 			filterKey,
@@ -1125,7 +1125,7 @@ func cascadeDependentSummary(
 		session.SummaryFilterKeyAllContents,
 	).advancedFrom(fullBefore)
 	if err != nil {
-		cascade.failed = true
+		cascade.err = err
 		return fmt.Errorf(
 			"create session summary for filterKey %q failed: %w",
 			session.SummaryFilterKeyAllContents,
