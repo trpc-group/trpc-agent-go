@@ -55,6 +55,12 @@ const (
 		"compaction policy."
 )
 
+// Choices may be reordered, and later rounds may reuse a tool call ID.
+type toolResultSourceKey struct {
+	mergedEventID string
+	toolCallID    string
+}
+
 type toolResultRecoveryRef struct {
 	EventID              string
 	ToolCallID           string
@@ -82,6 +88,9 @@ func (cfg ContextCompactionConfig) recoveryRefForMessage(
 	reason string,
 ) toolResultRecoveryRef {
 	ref := toolResultRecoveryRefForMessage(evt, msg, reason)
+	if id, ok := cfg.sourceEventIDs[toolResultSourceKey{evt.ID, msg.ToolID}]; ok {
+		ref.EventID = strings.TrimSpace(id)
+	}
 	ref.SessionLoadAvailable = cfg.SessionLoadRecoveryEnabled
 	return ref
 }
@@ -238,6 +247,7 @@ type ContextCompactionConfig struct {
 	// session_load. It is derived from the actual request tool surface.
 	SessionLoadRecoveryEnabled bool
 
+	sourceEventIDs            map[toolResultSourceKey]string
 	toolResultCompactionRules toolResultCompactionRules
 }
 
@@ -412,7 +422,7 @@ func applyForceCleanToolResultPass(
 			ctx,
 			events[i],
 			0,
-			cfg.SessionLoadRecoveryEnabled,
+			cfg,
 			func(ctx context.Context, msg model.Message, _ int, _ toolResultRecoveryRef) (model.Message, bool, int) {
 				if !cfg.forceCleanToolResult(msg) {
 					return msg, false, 0
@@ -486,7 +496,7 @@ func compactHistoricalToolResultEvent(
 		ctx,
 		evt,
 		maxTokens,
-		cfg.SessionLoadRecoveryEnabled,
+		cfg,
 		func(ctx context.Context, msg model.Message, maxTokens int, ref toolResultRecoveryRef) (model.Message, bool, int) {
 			if cfg.keepToolResult(msg) {
 				return msg, false, 0
@@ -508,20 +518,20 @@ func applyOversizedToolResultPass(
 ) ([]event.Event, ContextCompactionStats) {
 	var stats ContextCompactionStats
 	for i := range events {
-		sessionLoadRecoveryEnabled := cfg.SessionLoadRecoveryEnabled
+		eventCfg := cfg
 		if currentKey != "" &&
 			compactionUnitKey(
 				events[i].RequestID,
 				events[i].InvocationID,
 			) == currentKey &&
 			strings.TrimSpace(events[i].ID) == "" {
-			sessionLoadRecoveryEnabled = false
+			eventCfg.SessionLoadRecoveryEnabled = false
 		}
 		evt, changed, compactedCount, savedTokens := rewriteToolResultEventMessages(
 			ctx,
 			events[i],
 			maxTokens,
-			sessionLoadRecoveryEnabled,
+			eventCfg,
 			func(ctx context.Context, msg model.Message, maxTokens int, ref toolResultRecoveryRef) (model.Message, bool, int) {
 				if cfg.keepToolResult(msg) {
 					return msg, false, 0
@@ -546,7 +556,7 @@ func rewriteToolResultEventMessages(
 	ctx context.Context,
 	evt event.Event,
 	maxTokens int,
-	sessionLoadAvailable bool,
+	cfg ContextCompactionConfig,
 	rewrite func(context.Context, model.Message, int, toolResultRecoveryRef) (model.Message, bool, int),
 	reason string,
 ) (event.Event, bool, int, int) {
@@ -565,15 +575,7 @@ func rewriteToolResultEventMessages(
 			ctx,
 			evt.Response.Choices[j].Message,
 			maxTokens,
-			func() toolResultRecoveryRef {
-				ref := toolResultRecoveryRefForMessage(
-					evt,
-					evt.Response.Choices[j].Message,
-					reason,
-				)
-				ref.SessionLoadAvailable = sessionLoadAvailable
-				return ref
-			}(),
+			cfg.recoveryRefForMessage(evt, evt.Response.Choices[j].Message, reason),
 		)
 		if !changed {
 			continue

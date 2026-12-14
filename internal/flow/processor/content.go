@@ -1589,13 +1589,19 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
 	resultEvents := p.applyToolTranscriptMode(events, inv)
-	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	// Merging results changes their event IDs only in this request's projection.
+	// Keep the source IDs off the shared processor.
+	projection := *p
+	if projection.ContextCompactionConfig.Enabled {
+		projection.ContextCompactionConfig.sourceEventIDs = make(map[toolResultSourceKey]string)
+	}
+	resultEvents = projection.rearrangeLatestFuncResp(resultEvents)
+	resultEvents = projection.rearrangeAsyncFuncRespHist(resultEvents)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
 	var stats ContextCompactionStats
-	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
+	compactionCfg := projection.contextCompactionConfigForInvocation(inv, req)
 	resultEvents, stats = compactIncrementEvents(
 		context.Background(),
 		resultEvents,
@@ -4416,6 +4422,7 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	mergedEvent := functionResponseEvents[0]
 
 	// Collect all tool response messages, preserving each individual ToolID.
+	sources := p.ContextCompactionConfig.sourceEventIDs
 	var allChoices []model.Choice
 	var baseResponse *model.Response
 	for _, evt := range functionResponseEvents {
@@ -4432,6 +4439,9 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 			}
 			if message.ToolID != "" && model.HasPayload(message) {
 				allChoices = append(allChoices, choice)
+				if sources != nil && evt.ID != mergedEvent.ID {
+					sources[toolResultSourceKey{mergedEvent.ID, message.ToolID}] = evt.ID
+				}
 			}
 		}
 	}

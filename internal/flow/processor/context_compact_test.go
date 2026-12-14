@@ -10,6 +10,7 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -17,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/tool/recall"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -1531,4 +1534,84 @@ func TestCompactIncrementEvents_ParallelToolResultsIncludeToolCallIDGuidance(
 	require.Contains(t, msgB, "event_id: evt-parallel")
 	require.Contains(t, msgB, "tool_call_id: call-b")
 	require.Contains(t, msgB, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
+}
+
+func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	appendEvent := func(id string, msg model.Message) {
+		t.Helper()
+		evt := event.NewResponseEvent("inv-old", "agent", &model.Response{
+			Done: true, Choices: []model.Choice{{Message: msg}},
+		})
+		evt.ID = id
+		evt.RequestID = "req-old"
+		if msg.Role == model.RoleTool {
+			toolresultround.Mark(evt, msg.ToolID == "call-b")
+		}
+		require.NoError(t, svc.AppendEvent(ctx, sess, evt))
+	}
+	appendEvent("evt-user", model.NewUserMessage("run both tools"))
+	appendEvent("evt-call", model.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []model.ToolCall{
+			{ID: "call-a", Function: model.FunctionDefinitionParam{Name: "tool_a"}},
+			{ID: "call-b", Function: model.FunctionDefinitionParam{Name: "tool_b"}},
+		},
+	})
+	// B completes first, but the model sees results in call order.
+	appendEvent("evt-b", model.NewToolMessage("call-b", "tool_b", strings.Repeat("B: bravo ", 128)))
+	appendEvent("evt-a", model.NewToolMessage("call-a", "tool_a", strings.Repeat("A: alpha ", 128)))
+	stored, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	inv := agent.NewInvocation(
+		agent.WithInvocationSession(stored),
+		agent.WithInvocationSessionService(svc),
+		agent.WithInvocationID("inv-current"),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req-current"}),
+		agent.WithInvocationMessage(model.NewUserMessage("continue")),
+	)
+	inv.AgentName = "agent"
+	ctx = agent.NewInvocationContext(ctx, inv)
+	load := recall.NewLoadTool()
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: load}}
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionKeepRecentRequests(0),
+		WithContextCompactionToolResultMaxTokens(10),
+	)
+	p.ProcessRequest(ctx, inv, req, nil)
+
+	var loaded []string
+	for _, msg := range req.Messages {
+		if msg.Role != model.RoleTool {
+			continue
+		}
+		selection := recall.LoadSessionRequest{After: 1, ContentOffset: 3, ContentLimit: 5}
+		for _, line := range strings.Split(msg.Content, "\n") {
+			name, value, _ := strings.Cut(line, ": ")
+			switch name {
+			case "event_id":
+				selection.EventID = value
+			case "tool_call_id":
+				selection.ToolCallID = value
+			}
+		}
+		require.NotEmpty(t, selection.EventID)
+		require.Equal(t, msg.ToolID, selection.ToolCallID)
+		args, err := json.Marshal(selection)
+		require.NoError(t, err)
+		result, err := load.Call(ctx, args)
+		require.NoError(t, err)
+		messages := result.(*recall.LoadSessionResponse).Messages
+		require.NotEmpty(t, messages)
+		require.Equal(t, selection.EventID, messages[0].EventID)
+		require.Equal(t, msg.ToolID, messages[0].ToolCallID)
+		loaded = append(loaded, messages[0].Content)
+	}
+	require.Equal(t, []string{"alpha", "bravo"}, loaded)
 }

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -107,6 +108,13 @@ func NewLoadTool() tool.CallableTool {
 				toolCallID,
 				anchorEventID,
 			)
+		}
+		// A raw window may include an empty tool result solely for its caption.
+		// Neighbors alone cannot satisfy a request for that event.
+		if toolCallID == "" && !slices.ContainsFunc(messages, func(msg LoadedSessionMessage) bool {
+			return msg.EventID == anchorEventID
+		}) {
+			return nil, fmt.Errorf("session load tool: %w: %s", session.ErrEventWindowAnchorNotFound, anchorEventID)
 		}
 
 		return &LoadSessionResponse{

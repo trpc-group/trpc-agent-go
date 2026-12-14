@@ -459,7 +459,10 @@ type extractedSessionMessage struct {
 func extractSessionMessageText(
 	evt event.Event,
 ) (string, model.Role, bool) {
-	messages := extractSessionMessages(evt)
+	return joinSessionMessages(extractSessionMessages(evt, false))
+}
+
+func joinSessionMessages(messages []extractedSessionMessage) (string, model.Role, bool) {
 	if len(messages) == 0 {
 		return "", "", false
 	}
@@ -490,8 +493,37 @@ func hasToolResultChoices(choices []model.Choice, minCount int) bool {
 	return false
 }
 
+// A callback may attach a caption to a tool result or replace the result
+// entirely. Only the former shares its recovery key with a tool message.
+func toolResultForAttachment(msg model.Message, choices []model.Choice) *model.Message {
+	if msg.Role == model.RoleTool {
+		return nil
+	}
+	id := strings.TrimSpace(msg.ToolID)
+	if id == "" {
+		return nil
+	}
+	for i := range choices {
+		other := &choices[i].Message
+		if other.Role == model.RoleTool && strings.TrimSpace(other.ToolID) == id {
+			return other
+		}
+	}
+	return nil
+}
+
+func hasToolResultAttachment(choices []model.Choice) bool {
+	for _, choice := range choices {
+		if toolResultForAttachment(choice.Message, choices) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func extractSessionMessages(
 	evt event.Event,
+	includeAttachments bool,
 ) []extractedSessionMessage {
 	if evt.Response == nil || evt.Response.IsPartial ||
 		len(evt.Choices) == 0 {
@@ -512,6 +544,15 @@ func extractSessionMessages(
 	for _, choice := range evt.Choices {
 		if !isToolResultMessage(choice.Message) {
 			continue
+		}
+		// Captions may match a lexical query only when their own result is readable.
+		if original := toolResultForAttachment(choice.Message, evt.Choices); original != nil {
+			if !includeAttachments {
+				continue
+			}
+			if _, _, ok := extractModelMessageText(*original); !ok {
+				continue
+			}
 		}
 		text, role, ok := extractModelMessageText(choice.Message)
 		if !ok {
@@ -575,8 +616,7 @@ func toolResultMetadata(
 	toolCount := 0
 	for _, choice := range evt.Choices {
 		msg := choice.Message
-		role := msg.Role
-		if msg.ToolID == "" && role != model.RoleTool {
+		if !isToolResultMessage(msg) || toolResultForAttachment(msg, evt.Choices) != nil {
 			continue
 		}
 		text := visibleMessageText(msg)
@@ -713,7 +753,7 @@ func loadedEntriesFromEvent(
 	entries := make([]loadedSessionEntry, 0, len(evt.Choices))
 	for _, choice := range evt.Choices {
 		msg := choice.Message
-		if !isToolResultMessage(msg) {
+		if !isToolResultMessage(msg) || toolResultForAttachment(msg, evt.Choices) != nil {
 			continue
 		}
 		if selectOne && strings.TrimSpace(msg.ToolID) != contentWindow.ToolCallID {
@@ -727,14 +767,9 @@ func loadedEntriesFromEvent(
 		if !ok {
 			continue
 		}
-		item := loadedSessionEntry{message: loaded, rawText: rawText}
-		// A callback may attach a user message with the same tool ID.
-		// Prefer the original tool result for an explicit selection.
-		if selectOne && msg.Role == model.RoleTool {
-			return append(entries[:0], item)
-		}
-		if !selectOne || len(entries) == 0 {
-			entries = append(entries, item)
+		entries = append(entries, loadedSessionEntry{message: loaded, rawText: rawText})
+		if selectOne {
+			break
 		}
 	}
 	if len(entries) == 0 {

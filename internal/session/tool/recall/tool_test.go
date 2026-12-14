@@ -1409,6 +1409,7 @@ func TestLoadTool_ExplicitToolResult(t *testing.T) {
 	require.NoError(t, svc.AppendEvent(ctx, sess, &event.Event{
 		ID: "evt-tools",
 		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.Message{Role: model.RoleUser, ToolID: "call-a", Content: "Empty image"}},
 			{Message: model.NewToolMessage("call-a", "empty", "")},
 			{Message: model.NewToolMessage("call-b", "image", "abcdefghij")},
 			{Message: model.Message{
@@ -1437,7 +1438,33 @@ func TestLoadTool_ExplicitToolResult(t *testing.T) {
 		assert.Equal(t, 4, messages[1].ReturnedBytes)
 	})
 
-	t.Run("neighbor cannot satisfy an empty target", func(t *testing.T) {
+	t.Run("bare preview and continuation read the same body", func(t *testing.T) {
+		load := func(req LoadSessionRequest) LoadedSessionMessage {
+			t.Helper()
+			args, err := json.Marshal(req)
+			require.NoError(t, err)
+			result, err := NewLoadTool().Call(ctx, args)
+			require.NoError(t, err)
+			messages := result.(*LoadSessionResponse).Messages
+			require.Len(t, messages, 1)
+			return messages[0]
+		}
+		preview := load(LoadSessionRequest{EventID: "evt-tools", After: 1, ContentLimit: 4})
+		require.Equal(t, "call-b", preview.ToolCallID)
+		require.Equal(t, "abcd", preview.Content)
+		require.Equal(t, 10, preview.ContentBytes)
+		next := load(LoadSessionRequest{
+			EventID:       preview.EventID,
+			ToolCallID:    preview.ToolCallID,
+			After:         1,
+			ContentOffset: preview.ContentOffset + preview.ReturnedBytes,
+			ContentLimit:  4,
+		})
+		assert.Equal(t, "efgh", next.Content)
+		assert.Equal(t, preview.ContentBytes, next.ContentBytes)
+	})
+
+	t.Run("caption and neighbor cannot satisfy an empty target", func(t *testing.T) {
 		args, err := json.Marshal(LoadSessionRequest{
 			EventID: "evt-tools", ToolCallID: "call-a", Before: 1,
 		})
@@ -1445,6 +1472,25 @@ func TestLoadTool_ExplicitToolResult(t *testing.T) {
 		_, err = NewLoadTool().Call(ctx, args)
 		require.ErrorContains(t, err, `tool_call_id "call-a"`)
 		assert.ErrorContains(t, err, "evt-tools")
+	})
+
+	t.Run("bare load cannot return only a neighbor", func(t *testing.T) {
+		require.NoError(t, svc.AppendEvent(ctx, sess, &event.Event{
+			ID: "evt-empty",
+			Response: &model.Response{Done: true, Choices: []model.Choice{
+				{Message: model.NewToolMessage("call-c", "image", "")},
+				{Message: model.Message{Role: model.RoleUser, ToolID: "call-c", Content: caption}},
+			}},
+		}))
+		// The shared window still exposes the raw event, including its caption.
+		window, err := svc.GetEventWindow(ctx, session.EventWindowRequest{
+			Key: key, AnchorEventID: "evt-empty", Before: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, window.Entries, 2)
+		require.Equal(t, caption, window.Entries[1].Event.Choices[1].Message.Content)
+		_, err = NewLoadTool().Call(ctx, []byte(`{"event_id":"evt-empty","before":1}`))
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
 	})
 }
 
@@ -1560,6 +1606,82 @@ func TestSearchTool_ParallelToolResultsExpanded(t *testing.T) {
 	assert.Equal(t, "tool_a: alpha metric value", hit.Context[0].Content)
 	assert.Equal(t, "call-b", hit.Context[1].ToolCallID)
 	assert.Equal(t, "tool_b: beta secret token", hit.Context[1].Content)
+}
+
+func TestSearchTool_MatchesToolResultCaptionWithoutPreviewingIt(t *testing.T) {
+	caption := "Image sample."
+	evt := event.Event{
+		ID: "evt-image",
+		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.Message{
+				Role: model.RoleUser, ToolID: "call-a",
+				ContentParts: []model.ContentPart{{Type: model.ContentTypeText, Text: &caption}},
+			}},
+			{Message: model.NewToolMessage("call-a", "image", "abcdefghij")},
+		}},
+	}
+	sess := session.NewSession("app", "user", "sess")
+	sess.Events = []event.Event{evt}
+	svc := &mockSessionService{
+		getSessionFunc: func(session.Key, ...session.Option) (*session.Session, error) {
+			return sess, nil
+		},
+		window: &session.EventWindow{
+			AnchorEventID: evt.ID,
+			Entries:       []session.EventWindowEntry{{Event: evt}},
+		},
+	}
+	ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+		Session: sess, SessionService: svc,
+	})
+	search := func(query string) []SearchSessionHit {
+		t.Helper()
+		args, err := json.Marshal(SearchSessionRequest{Query: query, Scope: ScopeCurrentSession})
+		require.NoError(t, err)
+		result, err := NewSearchTool().Call(ctx, args)
+		require.NoError(t, err)
+		return result.(*SearchSessionResponse).Results
+	}
+	hits := search("sample")
+	require.Len(t, hits, 1)
+	hit := hits[0]
+	assert.Equal(t, evt.ID, hit.EventID)
+	assert.Equal(t, "call-a", hit.ToolCallID)
+	assert.Equal(t, "image", hit.ToolName)
+	assert.Equal(t, 10, hit.ContentBytes)
+	assert.Equal(t, "[match] tool: image: abcdefghij", hit.Snippet)
+	require.Len(t, hit.Context, 1)
+	assert.Equal(t, "image: abcdefghij", hit.Context[0].Content)
+	require.Len(t, search("abcdefghij"), 1)
+
+	args, err := json.Marshal(LoadSessionRequest{
+		EventID: hit.EventID, ToolCallID: hit.ToolCallID, ContentOffset: 4, ContentLimit: 4,
+	})
+	require.NoError(t, err)
+	result, err := NewLoadTool().Call(ctx, args)
+	require.NoError(t, err)
+	messages := result.(*LoadSessionResponse).Messages
+	require.Len(t, messages, 1)
+	assert.Equal(t, "efgh", messages[0].Content)
+
+	indexed := session.EventSearchResult{Event: evt, Text: caption}
+	assert.Equal(t, hit.Snippet, resultSnippet(indexed, nil))
+	evt.Choices[1].Message.Content = ""
+	assert.Empty(t, search("sample"))
+	assert.Equal(t, "<empty>", resultSnippet(indexed, nil))
+	assert.Equal(t, "<empty>", resultSnippet(indexed, svc.window))
+
+	// A different call's payload cannot make an empty result's caption searchable.
+	evt.Choices = append(evt.Choices, model.Choice{Message: model.NewToolMessage("call-b", "other", "bravo")})
+	assert.Empty(t, search("sample"))
+	require.Len(t, search("bravo"), 1)
+
+	// A callback that replaces the original entirely is still a readable result.
+	evt.Choices = evt.Choices[:1]
+	hits = search("sample")
+	require.Len(t, hits, 1)
+	require.Len(t, hits[0].Context, 1)
+	assert.Equal(t, caption, hits[0].Context[0].Content)
 }
 
 func TestSearchTool_ParallelToolResultsWithoutWindow(t *testing.T) {

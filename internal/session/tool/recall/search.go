@@ -379,11 +379,10 @@ func resultSnippetWithTruncation(
 		return snippet, truncated
 	}
 
+	// An index may contain only the callback caption for an empty tool result.
 	text := strings.TrimSpace(result.Text)
-	if text == "" {
-		if extracted, _, ok := extractSessionMessageText(result.Event); ok {
-			text = extracted
-		}
+	if text == "" || (result.Event.Response != nil && hasToolResultAttachment(result.Event.Choices)) {
+		text, _, _ = extractSessionMessageText(result.Event)
 	}
 	text, truncated := compactSnippetTextWithTruncation(text, maxSnippetLength)
 	if text == "" {
@@ -409,7 +408,7 @@ func windowSnippetLines(window *session.EventWindow) ([]snippetLine, bool) {
 	truncated := false
 	for _, entry := range window.Entries {
 		isAnchor := entry.Event.ID == window.AnchorEventID
-		for _, msg := range extractSessionMessages(entry.Event) {
+		for _, msg := range extractSessionMessages(entry.Event, false) {
 			text, lineTruncated := compactSnippetWithPrefix(msg.Prefix, msg.Text, maxSnippetLine)
 			truncated = truncated || lineTruncated
 			prefix := string(msg.Role) + ": "
@@ -731,7 +730,7 @@ func lexicalScanSessionEvents(
 			!summaryBoundaryContainsEvent(boundary, createdAt) {
 			continue
 		}
-		text, role, ok := extractSessionMessageText(evt)
+		text, role, ok := joinSessionMessages(extractSessionMessages(evt, true))
 		if !ok {
 			continue
 		}
