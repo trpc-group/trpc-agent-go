@@ -411,6 +411,13 @@ func sameStagedNonCall(done, terminal *responses.ResponseOutputItemUnion, unique
 	if done.Type != terminal.Type {
 		return false
 	}
+	if done.Type == outputTypeMessage && done.Role == string(model.RoleAssistant) &&
+		done.Status == string(responses.ResponseOutputMessageStatusCompleted) &&
+		terminal.JSON.Status.Raw() == respjson.Omitted {
+		// completeDoneMessage has checked the staged content and supplied
+		// any missing status. Compare the terminal copy without changing it.
+		return equalRawOutputItems(done, terminal, "status")
+	}
 	if done.Type == outputTypeReasoning && uniqueReason {
 		// A staged reasoning item can supply ciphertext, but must not erase
 		// ciphertext from its matching terminal item.

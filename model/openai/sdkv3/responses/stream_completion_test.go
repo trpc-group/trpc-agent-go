@@ -170,6 +170,74 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 	}
 }
 
+func TestStreamRepeatedDoneAssistantMessageWithoutStatus(t *testing.T) {
+	const message = `{"type":"message","id":"m","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"same","annotations":[]}],"provider_extra":{"exact":9007199254740993}}`
+	const call = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{\"a\":1}"}`
+	const changedCall = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{\"a\":99}"}`
+	withStatus := func(item, status string) string {
+		return `{"status":` + status + "," + item[1:]
+	}
+	completed := withStatus(message, `"completed"`)
+	changedText := strings.Replace(message, `"same"`, `"changed"`, 1)
+	changedID := strings.Replace(message, `"id":"m"`, `"id":"other"`, 1)
+	changedNumber := strings.Replace(message, "9007199254740993", "9007199254740992", 1)
+	nonAssistant := strings.Replace(message, `"role":"assistant"`, `"role":"user"`, 1)
+	incompleteContent := strings.Replace(message, `"text":"same",`, "", 1)
+	for _, tt := range []struct {
+		name, done, terminal, wantMessage, wantCall string
+	}{
+		{"status omitted on both copies", message, message, completed, call},
+		{"status omitted only on done", message, completed, completed, call},
+		{"status omitted only on terminal", completed, message, completed, call},
+		{"terminal explicitly null", message, withStatus(message, "null"), "", ""},
+		{"terminal explicitly in progress", message, withStatus(message, `"in_progress"`), "", ""},
+		{"terminal explicitly incomplete", message, withStatus(message, `"incomplete"`), "", ""},
+		{"done explicitly null", withStatus(message, "null"), message, "", ""},
+		{"done explicitly incomplete uses the valid terminal", withStatus(message, `"incomplete"`), completed, completed, changedCall},
+		{"different text retains valid terminal", message, withStatus(changedText, `"completed"`), withStatus(changedText, `"completed"`), changedCall},
+		{"different text with no terminal status", message, changedText, "", ""},
+		{"different item id with no terminal status", message, changedID, "", ""},
+		{"different large number with no terminal status", message, changedNumber, "", ""},
+		{"non-assistant message", nonAssistant, nonAssistant, "", ""},
+		{"incomplete message content", incompleteContent, incompleteContent, "", ""},
+		{"no done message", "", message, "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			events := []string{`{"type":"response.output_item.done","output_index":1,"item":` + call + `}`}
+			if tt.done != "" {
+				events = append(events, `{"type":"response.output_item.done","output_index":0,"item":`+tt.done+`}`)
+			}
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + tt.terminal + "," + changedCall + `]}}`
+			got := collectStream(t, append(events, terminal)...)
+			if tt.wantMessage == "" {
+				requireTerminalError(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.True(t, got[0].Done)
+			payload := string(got[0].Choices[0].Message.ProviderData.Payload)
+			require.JSONEq(t, "["+tt.wantMessage+","+tt.wantCall+"]", payload)
+			require.Contains(t, payload, "9007199254740993")
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		done []string
+	}{
+		{name: "terminal-only message"},
+		{name: "repeated done message without a staged function", done: []string{
+			`{"type":"response.output_item.done","output_index":0,"item":` + message + `}`,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + message + `]}}`
+			err := requireTerminalError(t, collectStream(t, append(tt.done, terminal)...))
+			require.Contains(t, err.Message, "want completed")
+		})
+	}
+}
+
 func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
 	const a = `{"type":"function_call","call_id":"a","name":"f","arguments":"{}"}`
 	const b = `{"type":"function_call","call_id":"b","name":"f","arguments":"{}"}`

@@ -448,6 +448,61 @@ func TestRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T) {
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
+func TestRunnerReplaysRepeatedDoneMessageWithoutStatus(t *testing.T) {
+	const message = `{"type":"message","id":"comment","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"calculating","annotations":[]}],"provider_extra":{"exact":9007199254740993}}`
+	const call = `{"type":"function_call","id":"fc","call_id":"calc","name":"calculator","arguments":"{\"a\":1}"}`
+	const changed = `{"type":"function_call","id":"fc","call_id":"calc","name":"calculator","arguments":"{\"a\":99}"}`
+	var requests, calls atomic.Int32
+	nextInput := make(chan json.RawMessage, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body := mustReadJSONBody(t, req)
+		switch requests.Add(1) {
+		case 1:
+			writeSSE(w,
+				`{"type":"response.output_item.done","output_index":1,"item":`+call+`}`,
+				`{"type":"response.output_item.done","output_index":0,"item":`+message+`}`,
+				`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+changed+","+message+`]}}`)
+		case 2:
+			nextInput <- body["input"]
+			writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "2")+`}}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	a := llmagent.New("native",
+		llmagent.WithModel(newSearchModel(srv)),
+		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+		llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+	r := runner.NewRunner("native", a)
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	events := runIntegration(t, r, ctx, "calculate")
+	for _, evt := range events {
+		require.Nil(t, evt.Error)
+	}
+	require.Equal(t, "2", finalText(events))
+	require.EqualValues(t, 2, requests.Load())
+	require.EqualValues(t, 1, calls.Load())
+
+	var items []json.RawMessage
+	require.NoError(t, json.Unmarshal(<-nextInput, &items))
+	var replayed []json.RawMessage
+	for _, raw := range items {
+		var item struct{ Type, ID string }
+		require.NoError(t, json.Unmarshal(raw, &item))
+		if item.ID == "comment" || item.Type == "function_call" || item.Type == "function_call_output" {
+			replayed = append(replayed, raw)
+		}
+	}
+	require.Len(t, replayed, 3)
+	require.JSONEq(t, `{"status":"completed",`+message[1:], string(replayed[0]))
+	require.Contains(t, string(replayed[0]), "9007199254740993")
+	require.JSONEq(t, call, string(replayed[1]))
+	require.JSONEq(t, `{"type":"function_call_output","call_id":"calc","output":"2"}`, string(replayed[2]))
+}
+
 // These localhost frames match Codex's ev_function_call, ev_completed and
 // ev_assistant_message shapes: neither output indices nor status are repeated.
 func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {

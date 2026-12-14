@@ -81,9 +81,13 @@ recovery contract.
   calls or final text. An empty completion with no observed output remains valid.
   A `response.completed` envelope with an ID may omit status when one or more
   complete done items supply missing output. Explicit failure or incomplete
-  signals never authorize restoring missing output. For a complete streamed assistant message
-  that omits status, the two completion events supply its completed status for
-  native replay.
+  signals never authorize restoring missing output. For a complete assistant
+  message selected from the done sequence, an omitted item status is filled
+  as `completed` for native replay. This applies to empty-output recovery and
+  to otherwise identical message copies when choosing a staged call batch.
+  In that comparison, the terminal copy may also omit item status. Explicit
+  values are not rewritten, and messages taken from terminal output still
+  require a completed item status.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
