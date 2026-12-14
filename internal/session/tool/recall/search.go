@@ -367,6 +367,14 @@ func resultSnippetWithTruncation(
 	result session.EventSearchResult,
 	window *session.EventWindow,
 ) (string, bool) {
+	// Indexed text may cover only the first result of a parallel tool event.
+	if (window == nil || len(window.Entries) == 0) && result.Event.Response != nil &&
+		hasToolResultChoices(result.Event.Choices, 2) {
+		window = &session.EventWindow{
+			AnchorEventID: result.Event.ID,
+			Entries:       []session.EventWindowEntry{{Event: result.Event}},
+		}
+	}
 	if snippet, truncated := windowSnippetWithTruncation(window); snippet != "" {
 		return snippet, truncated
 	}

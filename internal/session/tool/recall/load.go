@@ -59,8 +59,8 @@ func NewLoadTool() tool.CallableTool {
 		if err != nil {
 			return nil, fmt.Errorf("session load tool: %w", err)
 		}
+		toolCallID := strings.TrimSpace(req.ToolCallID)
 		if anchorEventID == "" {
-			toolCallID := strings.TrimSpace(req.ToolCallID)
 			if toolCallID != "" {
 				return nil, fmt.Errorf(
 					"session load tool: tool_call_id %q not found in session %q",
@@ -97,10 +97,17 @@ func NewLoadTool() tool.CallableTool {
 		)
 		messages := loadedMessagesFromWindow(window, loadContentWindow{
 			AnchorEventID: anchorEventID,
-			ToolCallID:    strings.TrimSpace(req.ToolCallID),
+			ToolCallID:    toolCallID,
 			Offset:        contentOffset,
 			Limit:         contentLimit,
 		})
+		if toolCallID != "" && len(messages) == 0 {
+			return nil, fmt.Errorf(
+				"session load tool: no loadable result for tool_call_id %q in event %q",
+				toolCallID,
+				anchorEventID,
+			)
+		}
 
 		return &LoadSessionResponse{
 			SessionID: key.SessionID,

@@ -1389,6 +1389,65 @@ func TestLoadTool_ParallelToolResults(t *testing.T) {
 	})
 }
 
+func TestLoadTool_ExplicitToolResult(t *testing.T) {
+	svc := sessioninmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+	ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+		Session:        sess,
+		SessionService: svc,
+	})
+	require.NoError(t, svc.AppendEvent(ctx, sess, &event.Event{
+		ID: "evt-user",
+		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.NewUserMessage("run both tools")},
+		}},
+	}))
+	caption := "Image sample."
+	require.NoError(t, svc.AppendEvent(ctx, sess, &event.Event{
+		ID: "evt-tools",
+		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.NewToolMessage("call-a", "empty", "")},
+			{Message: model.NewToolMessage("call-b", "image", "abcdefghij")},
+			{Message: model.Message{
+				Role:   model.RoleUser,
+				ToolID: "call-b",
+				ContentParts: []model.ContentPart{
+					{Type: model.ContentTypeText, Text: &caption},
+					{Type: model.ContentTypeImage, Image: &model.Image{Format: "png", Data: []byte{1}}},
+				},
+			}},
+		}},
+	}))
+
+	t.Run("callback message does not share the requested slice", func(t *testing.T) {
+		args, err := json.Marshal(LoadSessionRequest{
+			EventID: "evt-tools", ToolCallID: "call-b", Before: 1, ContentLimit: 4,
+		})
+		require.NoError(t, err)
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+		messages := result.(*LoadSessionResponse).Messages
+		require.Len(t, messages, 2)
+		assert.Equal(t, "evt-user", messages[0].EventID)
+		assert.Equal(t, "call-b", messages[1].ToolCallID)
+		assert.Equal(t, "abcd", messages[1].Content)
+		assert.Equal(t, 4, messages[1].ReturnedBytes)
+	})
+
+	t.Run("neighbor cannot satisfy an empty target", func(t *testing.T) {
+		args, err := json.Marshal(LoadSessionRequest{
+			EventID: "evt-tools", ToolCallID: "call-a", Before: 1,
+		})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorContains(t, err, `tool_call_id "call-a"`)
+		assert.ErrorContains(t, err, "evt-tools")
+	})
+}
+
 func TestLoadTool_SchemaDescribesToolCallIDSelection(t *testing.T) {
 	decl := NewLoadTool().Declaration()
 	require.NotNil(t, decl)
@@ -1501,6 +1560,51 @@ func TestSearchTool_ParallelToolResultsExpanded(t *testing.T) {
 	assert.Equal(t, "tool_a: alpha metric value", hit.Context[0].Content)
 	assert.Equal(t, "call-b", hit.Context[1].ToolCallID)
 	assert.Equal(t, "tool_b: beta secret token", hit.Context[1].Content)
+}
+
+func TestSearchTool_ParallelToolResultsWithoutWindow(t *testing.T) {
+	response := &model.Response{Done: true, Choices: []model.Choice{
+		{Message: model.NewToolMessage("call-a", "tool_a", "alpha")},
+		{Message: model.NewToolMessage("call-b", "tool_b", "beta")},
+	}}
+	svc := &mockSessionService{Service: sessioninmemory.NewSessionService()}
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	for i, id := range []string{"first", "second", "third"} {
+		svc.searchResults = append(svc.searchResults, session.EventSearchResult{
+			SessionKey: session.Key{AppName: "app", UserID: "user", SessionID: "sess"},
+			Event:      event.Event{ID: id, Response: response},
+			Role:       model.RoleTool,
+			Text:       "alpha",
+			Score:      1 - float64(i)/10,
+		})
+	}
+	var windows []string
+	svc.windowFunc = func(req session.EventWindowRequest) (*session.EventWindow, error) {
+		windows = append(windows, req.AnchorEventID)
+		return &session.EventWindow{
+			AnchorEventID: req.AnchorEventID,
+			Entries: []session.EventWindowEntry{{
+				Event: event.Event{ID: req.AnchorEventID, Response: response},
+			}},
+		}, nil
+	}
+	ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+		Session:        session.NewSession("app", "user", "sess"),
+		SessionService: svc,
+	})
+	args, err := json.Marshal(SearchSessionRequest{
+		Query: "alpha", Scope: ScopeCurrentSession, TopK: 3,
+	})
+	require.NoError(t, err)
+	result, err := NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+	hits := result.(*SearchSessionResponse).Results
+	require.Len(t, hits, 3)
+	assert.Equal(t, []string{"first", "second"}, windows)
+	assert.Empty(t, hits[2].Context)
+	assert.Equal(t, "[match] tool: tool_a: alpha\n[match] tool: tool_b: beta", hits[2].Snippet)
+	assert.Equal(t, len("alpha")+len("beta"), hits[2].ContentBytes)
+	assert.False(t, hits[2].ContentTruncated)
 }
 
 func TestSearchTool_ContextCapsToolResultPreviewBudget(t *testing.T) {

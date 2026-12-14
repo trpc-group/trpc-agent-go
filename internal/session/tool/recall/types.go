@@ -478,10 +478,13 @@ func isToolResultMessage(msg model.Message) bool {
 	return msg.ToolID != "" || msg.Role == model.RoleTool
 }
 
-func hasToolResultChoice(choices []model.Choice) bool {
+func hasToolResultChoices(choices []model.Choice, minCount int) bool {
 	for _, choice := range choices {
 		if isToolResultMessage(choice.Message) {
-			return true
+			minCount--
+			if minCount == 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -494,7 +497,7 @@ func extractSessionMessages(
 		len(evt.Choices) == 0 {
 		return nil
 	}
-	if !hasToolResultChoice(evt.Choices) {
+	if !hasToolResultChoices(evt.Choices, 1) {
 		text, role, ok := extractModelMessageText(evt.Choices[0].Message)
 		if !ok {
 			return nil
@@ -653,7 +656,7 @@ func loadedMessagesFromWindow(
 			}
 		}
 	}
-	if len(entries) == 0 {
+	if len(entries) == 0 || (contentWindow.ToolCallID != "" && len(anchorToolIndices) == 0) {
 		return nil
 	}
 
@@ -689,7 +692,7 @@ func loadedEntriesFromEvent(
 	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
 		return nil
 	}
-	if !hasToolResultChoice(evt.Choices) {
+	if !hasToolResultChoices(evt.Choices, 1) {
 		for _, choice := range evt.Choices {
 			loaded, rawText, ok := baseLoadedMessageFromModelMessage(
 				evt.ID,
@@ -706,13 +709,14 @@ func loadedEntriesFromEvent(
 		return nil
 	}
 
+	selectOne := contentWindow.ToolCallID != "" && evt.ID == contentWindow.AnchorEventID
 	entries := make([]loadedSessionEntry, 0, len(evt.Choices))
 	for _, choice := range evt.Choices {
 		msg := choice.Message
 		if !isToolResultMessage(msg) {
 			continue
 		}
-		if skipsSelectedAnchorToolResult(evt.ID, msg, contentWindow) {
+		if selectOne && strings.TrimSpace(msg.ToolID) != contentWindow.ToolCallID {
 			continue
 		}
 		loaded, rawText, ok := baseLoadedMessageFromModelMessage(
@@ -723,31 +727,20 @@ func loadedEntriesFromEvent(
 		if !ok {
 			continue
 		}
-		entries = append(entries, loadedSessionEntry{
-			message: loaded,
-			rawText: rawText,
-		})
+		item := loadedSessionEntry{message: loaded, rawText: rawText}
+		// A callback may attach a user message with the same tool ID.
+		// Prefer the original tool result for an explicit selection.
+		if selectOne && msg.Role == model.RoleTool {
+			return append(entries[:0], item)
+		}
+		if !selectOne || len(entries) == 0 {
+			entries = append(entries, item)
+		}
 	}
 	if len(entries) == 0 {
 		return nil
 	}
 	return entries
-}
-
-func skipsSelectedAnchorToolResult(
-	eventID string,
-	msg model.Message,
-	contentWindow loadContentWindow,
-) bool {
-	if contentWindow.AnchorEventID == "" ||
-		eventID != contentWindow.AnchorEventID ||
-		contentWindow.ToolCallID == "" {
-		return false
-	}
-	if msg.ToolID == "" && msg.Role != model.RoleTool {
-		return false
-	}
-	return strings.TrimSpace(msg.ToolID) != contentWindow.ToolCallID
 }
 
 func loadedMessageFromModelMessage(
