@@ -346,8 +346,8 @@ func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) 
 }
 
 // preferredCompletedCalls selects an independent ordered batch, not a union
-// with terminal calls. Unknown/incomplete staged items cannot replace valid
-// terminal output. The terminal's non-call items must be accounted for, so a
+// with terminal calls. Malformed staged items cannot replace valid terminal
+// output. The terminal's non-call items must be accounted for, so a
 // protocol ambiguity never discards visible text or provider replay state.
 func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutputItemUnion, tools *toolPlan) []responses.ResponseOutputItemUnion {
 	if s.doneCalls == 0 || s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0) {
@@ -360,41 +360,19 @@ func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutput
 		}
 	}
 	for i := range items {
-		switch items[i].Type {
-		case outputTypeMessage:
-			if completeDoneMessage(&items[i]) != nil {
-				return nil
-			}
-		case outputTypeFunctionCall:
-			native, err := responseshistory.ReadCompletedItem([]byte(items[i].RawJSON()))
-			if err != nil || !knownDoneFunctionNamespace(tools, native.Namespace, native.Name) {
-				return nil
-			}
+		if items[i].Type == outputTypeMessage && completeDoneMessage(&items[i]) != nil {
+			return nil
 		}
 	}
 	if !containsOrderedNonCalls(items, output) {
 		return nil
 	}
-	// Projection also checks all call IDs and resolves namespaced names against
-	// the request's tool plan. A candidate that cannot be executed must not
-	// turn a valid terminal-only response into an error.
+	// Projection validates native items and call IDs. An unknown function is
+	// still a call: keep its identity so the tool executor can report it missing.
 	if _, _, err := projectOutput(items, tools); err != nil {
 		return nil
 	}
 	return items
-}
-
-// Unlike normal projection, using staged calls in place of a terminal must
-// not guess the execution key of an unresolved namespace.
-func knownDoneFunctionNamespace(tools *toolPlan, namespace, name string) bool {
-	if namespace == "" {
-		return true
-	}
-	if tools == nil {
-		return false
-	}
-	_, known := tools.functions[wireFunction{namespace: namespace, name: name}]
-	return known || (namespace == name && tools.flat[name] != "")
 }
 
 // Every non-call terminal item must match a staged item in order. Use raw

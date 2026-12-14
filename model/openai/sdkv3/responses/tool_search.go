@@ -308,6 +308,18 @@ func plainToolPlan(request *model.Request) (*toolPlan, error) {
 	if history.seen {
 		// Loaded namespaced tools can still be called after search is disabled.
 		plan = projectionToolPlanWithHistory(request, history)
+	} else if request.Stream {
+		// An unresolved namespace must not flatten to an existing literal
+		// tool key. Reuse the same collision check as a search-aware plan.
+		for key := range request.Tools {
+			if !strings.ContainsRune(key, '.') {
+				continue
+			}
+			if plan.keyFromSearch == nil {
+				plan.keyFromSearch = make(map[string]bool)
+			}
+			plan.keyFromSearch[key] = false
+		}
 	}
 	if len(request.Tools) == 0 {
 		return plan, nil

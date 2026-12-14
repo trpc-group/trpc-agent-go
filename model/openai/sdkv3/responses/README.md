@@ -62,11 +62,15 @@ recovery contract.
   response. After a successful terminal, prefer the independently verified,
   ordered `response.output_item.done` calls. Each done item supplies its whole
   arguments and tool identity. The terminal's calls are not unioned with the
-  done calls. If no trustworthy done batch can be projected (including an
-  unresolved tool namespace), use valid terminal output. For mixed text and
-  tool output, select the full staged sequence only when its non-call items
-  account for all terminal non-call items in order; otherwise keep the
-  terminal's chronology and metadata. Delta-only items never add calls.
+  done calls. A function name or namespace that is not registered does not
+  by itself replace a complete done batch with terminal calls. The adapter
+  retains the native call and its namespace for the tool executor to report
+  as not found. A namespace that collides with an existing literal execution
+  key is ambiguous. If no trustworthy done batch can be projected, use valid
+  terminal output. For mixed text and tool output, select the full staged
+  sequence only when its non-call items account for all terminal non-call
+  items in order; otherwise keep the terminal's chronology and metadata.
+  Delta-only items never add calls.
   If output is omitted or empty, the adapter can use complete
   `response.output_item.done` items **after** successful completion. For this
   empty-output fallback, indexed items must cover every observed slot

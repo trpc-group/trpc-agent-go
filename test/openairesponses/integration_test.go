@@ -214,6 +214,128 @@ func TestRunnerExecutesAndReplaysCompletedStreamArguments(t *testing.T) {
 	assertToolProviderDataInput(t, <-nextInput)
 }
 
+func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
+	const unknown = `{"type":"function_call","id":"fc_done","call_id":"done","name":"not_in_request","arguments":"{\"a\":1}"}`
+	const namespaced = `{"type":"function_call","id":"fc_done","call_id":"done","namespace":"not_in_request","name":"calculator","arguments":"{\"a\":1}"}`
+	const terminal = `{"type":"function_call","id":"fc_terminal","call_id":"terminal","name":"calculator","arguments":"{\"a\":2}"}`
+	const answer = `{"type":"message","id":"answer","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done"}]}`
+	const literalName = "not_in_request.calculator"
+	for _, tt := range []struct {
+		name, done, wantName string
+		literalCollision     bool
+		repeatAmbiguousCall  bool
+	}{
+		{name: "unknown top-level function", done: unknown, wantName: "not_in_request"},
+		{name: "unknown namespace with a registered bare name", done: namespaced, wantName: literalName},
+		{name: "unknown namespace collides with a literal execution key", done: namespaced, wantName: "calculator", literalCollision: true},
+		{name: "terminal repeats the same ambiguous call", done: namespaced, literalCollision: true, repeatAmbiguousCall: true},
+		{name: "terminal-only function", wantName: "calculator"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests, executions, literalCalls atomic.Int32
+			var sentLiteral atomic.Bool
+			nextInput := make(chan json.RawMessage, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				body := mustReadJSONBody(t, req)
+				switch requests.Add(1) {
+				case 1:
+					sentLiteral.Store(strings.Contains(string(body["tools"]), `"`+literalName+`"`))
+					var frames []string
+					if tt.done != "" {
+						frames = append(frames, `{"type":"response.output_item.done","output_index":0,"item":`+tt.done+`}`)
+					}
+					output := terminal
+					if tt.repeatAmbiguousCall {
+						output = namespaced
+					}
+					frames = append(frames, `{"type":"response.completed","response":{"id":"first","status":"completed","output":[`+output+`]}}`)
+					writeSSE(w, frames...)
+				case 2:
+					nextInput <- body["input"]
+					writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			tools := []tool.Tool{integrationCalculator(&executions)}
+			if tt.literalCollision {
+				literal := function.NewFunctionTool(func(context.Context, struct{}) (int, error) {
+					literalCalls.Add(1)
+					return 0, nil
+				}, function.WithName(literalName))
+				tools = append(tools, literal)
+			}
+			a := llmagent.New("native",
+				llmagent.WithModel(newSearchModel(srv)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+				llmagent.WithTools(tools))
+			r := runner.NewRunner("native", a)
+			defer r.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			wantCall, wantID, wantExecutions := terminal, "terminal", 1
+			if tt.done != "" && !tt.literalCollision {
+				wantCall, wantID, wantExecutions = tt.done, "done", 0
+			}
+			events := runIntegration(t, r, ctx, "calculate")
+			require.Equal(t, tt.literalCollision, sentLiteral.Load())
+			require.Zero(t, literalCalls.Load(), "an unresolved namespace must not dispatch to a literal tool")
+			if tt.repeatAmbiguousCall {
+				require.Zero(t, executions.Load())
+				require.EqualValues(t, 1, requests.Load())
+				var failures []string
+				for _, evt := range events {
+					if evt.Error != nil {
+						failures = append(failures, evt.Error.Message)
+					}
+				}
+				require.Len(t, failures, 1)
+				require.Contains(t, failures[0], "ambiguous")
+				return
+			}
+			require.EqualValues(t, wantExecutions, executions.Load())
+			require.EqualValues(t, 2, requests.Load())
+			require.Equal(t, "done", finalText(events))
+			var committed []model.ToolCall
+			for _, evt := range events {
+				require.Nil(t, evt.Error)
+				for _, choice := range evt.Choices {
+					committed = append(committed, choice.Message.ToolCalls...)
+				}
+			}
+			require.Len(t, committed, 1)
+			require.Equal(t, wantID, committed[0].ID)
+			require.Equal(t, tt.wantName, committed[0].Function.Name)
+
+			var input []json.RawMessage
+			require.NoError(t, json.Unmarshal(<-nextInput, &input))
+			var round []json.RawMessage
+			for _, raw := range input {
+				var item struct{ Type string }
+				require.NoError(t, json.Unmarshal(raw, &item))
+				if item.Type == "function_call" || item.Type == "function_call_output" {
+					round = append(round, raw)
+				}
+			}
+			require.Len(t, round, 2)
+			require.JSONEq(t, wantCall, string(round[0]))
+			var result struct {
+				CallID string `json:"call_id"`
+				Output string
+			}
+			require.NoError(t, json.Unmarshal(round[1], &result))
+			require.Equal(t, wantID, result.CallID)
+			if wantID == "done" {
+				require.Contains(t, result.Output, "tool not found")
+			} else {
+				require.Equal(t, "3", result.Output)
+			}
+		})
+	}
+}
+
 func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 	const left = `{"type":"function_call","call_id":"left","name":"calculator","arguments":"{\"a\":1}"}`
 	const right = `{"type":"function_call","call_id":"right","name":"calculator","arguments":"{\"a\":2}"}`

@@ -149,7 +149,7 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 		{"terminal only", nil, []string{b, c}, []string{b, c}},
 		{"duplicate done IDs cannot add a call", []string{a, a, b}, []string{b}, []string{b}},
 		{"invalid done does not poison terminal", []string{a, malformed, c}, []string{c}, []string{c}},
-		{"unresolved namespace does not poison terminal", []string{unresolved, b}, []string{changed, c}, []string{changed, c}},
+		{"unknown namespace retains the done batch", []string{unresolved, b}, []string{changed, c}, []string{unresolved, b}},
 		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, []string{a, b}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
