@@ -363,7 +363,7 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 ### 错误处理
 
 - agent/model/tool 回调返回 error 会让本次运行失败（错误返回给调用方）。
-- `OnEvent` 返回 error 时，Runner 会记录日志并继续使用原始事件。
+- `OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件。
 
 ### 并发（很重要）
 
