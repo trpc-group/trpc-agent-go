@@ -111,7 +111,7 @@ func TestFilesystemDebugConnection(t *testing.T) {
 	var port int
 	_, err = fmt.Sscan(target.Port(), &port)
 	require.NoError(t, err)
-	s := &Sandbox{envdPort: port, connection: &ConnectionConfig{Domain: target.Hostname(), Debug: true, HTTPClient: srv.Client()}}
+	s := &Sandbox{envdPort: port, connection: &ConnectionConfig{Domain: target.Hostname(), Debug: true}}
 	c, err := NewFilesystemClient(context.Background(), s)
 	require.NoError(t, err)
 	_, err = c.Read(context.Background(), "/file", 1)

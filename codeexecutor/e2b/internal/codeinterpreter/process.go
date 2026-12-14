@@ -70,11 +70,12 @@ func RunProcess(ctx context.Context, s *Sandbox, req envdprocess.Request) (envdp
 
 func (s *Sandbox) newProcessClient(needsStdin bool) (*envdprocess.Client, error) {
 	baseURL, version, err := s.envdConnection()
-	if err != nil {
-		return nil, err
-	}
+	// Preserve the stdin capability error even when the endpoint is invalid.
 	if needsStdin && version == "" {
 		return nil, errors.New("e2b: finite stdin requires a known envd version >= 0.5.2")
+	}
+	if err != nil {
+		return nil, err
 	}
 	return envdprocess.NewClient(baseURL, s.connection.HTTPClient, s.envdHeaders(),
 		envdprocess.WithEnvdVersion(version))
@@ -88,7 +89,7 @@ func (s *Sandbox) envdConnection() (string, string, error) {
 		port = defaultEnvdPort
 	}
 	if port < 1 || port > 65535 {
-		return "", "", fmt.Errorf("e2b: invalid envd port %d", port)
+		return "", version, fmt.Errorf("e2b: invalid envd port %d", port)
 	}
 	hostID := s.hostID(domain)
 	if domain == "" {

@@ -223,6 +223,10 @@ func TestClientValidation(t *testing.T) {
 	require.Error(t, absent.Remove(context.Background(), "/file"))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	_, err = c.Read(ctx, "/file", 1)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = c.Stat(ctx, "/file")
+	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, c.Write(ctx, "/file", strings.NewReader("x")), context.Canceled)
 	require.ErrorIs(t, c.MakeDir(ctx, "/dir"), context.Canceled)
 }
@@ -253,6 +257,8 @@ func TestReadResponseBoundaries(t *testing.T) {
 	}{
 		{name: "ignored range", status: 200, length: 100, body: strings.Repeat("x", 100), wantSize: 100},
 		{name: "range", status: 206, length: 4, cr: "bytes 0-3/100", body: "1234", wantSize: 100},
+		{name: "chunked final range", status: 206, length: -1, cr: "bytes 0-1/2", body: "12", wantSize: 2},
+		{name: "chunked excess data", status: 206, length: -1, cr: "bytes 0-1/2", body: "1234", wantError: "content range"},
 		{name: "short response", status: 200, length: 4, body: "12", wantError: "unexpected EOF"},
 		{name: "wrong offset", status: 206, length: 4, cr: "bytes 1-4/100", body: "1234", wantError: "content range"},
 		{name: "missing total", status: 206, length: 4, cr: "bytes 0-3/*", body: "1234", wantError: "content range"},
@@ -301,28 +307,42 @@ func TestReadUnknownLengthUsesStat(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 6, got.Size)
 	assert.Equal(t, "abc", string(got.Content))
+
+	// A successful download can race with removal before the size lookup.
+	_, err = c.Read(context.Background(), "/vanished", 3)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
 }
 
 type symlinkHandler struct {
 	filesystemconnect.UnimplementedFilesystemHandler
-	target string
+	link *filesystem.EntryInfo
 }
 
 func (h *symlinkHandler) Stat(_ context.Context, req *connect.Request[filesystem.StatRequest]) (*connect.Response[filesystem.StatResponse], error) {
 	entry := &filesystem.EntryInfo{Size: 6}
 	if req.Msg.Path == "/work/link" {
-		entry.Size = int64(len(h.target))
-		entry.Permissions = "Lrwxrwxrwx"
-		if h.target != "" {
-			entry.SymlinkTarget = &h.target
-		}
+		entry = h.link
 	}
 	return connect.NewResponse(&filesystem.StatResponse{Entry: entry}), nil
 }
 func TestReadUnknownLengthFollowsStatSymlink(t *testing.T) {
-	for _, target := range []string{"/work/target", "target", "/work/link", ""} {
-		t.Run(target, func(t *testing.T) {
-			_, rpc := filesystemconnect.NewFilesystemHandler(&symlinkHandler{target: target})
+	link := func(target string) *filesystem.EntryInfo {
+		return &filesystem.EntryInfo{Size: int64(len(target)), Permissions: "Lrwxrwxrwx", SymlinkTarget: &target}
+	}
+	for _, tc := range []struct {
+		name      string
+		entry     *filesystem.EntryInfo
+		wantError string
+	}{
+		{"absolute", link("/work/target"), ""},
+		{"relative", link("target"), ""},
+		{"cycle", link("/work/link"), "too many symlinks"},
+		{"missing target", &filesystem.EntryInfo{Permissions: "Lrwxrwxrwx"}, "usable download size"},
+		{"empty target", link(""), "empty symlink target"},
+		{"missing entry", nil, "stat returned no entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rpc := filesystemconnect.NewFilesystemHandler(&symlinkHandler{link: tc.entry})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/files" {
 					rpc.ServeHTTP(w, r)
@@ -336,8 +356,8 @@ func TestReadUnknownLengthFollowsStatSymlink(t *testing.T) {
 			c, err := NewClient(server.URL, server.Client(), nil)
 			require.NoError(t, err)
 			got, err := c.Read(context.Background(), "/work/link", 3)
-			if target == "/work/link" || target == "" {
-				require.Error(t, err)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
 			require.NoError(t, err)
@@ -402,9 +422,92 @@ func TestRedirectAndClientConfiguration(t *testing.T) {
 	assert.Zero(t, leaked.Load())
 }
 
+func TestReadRedirectPolicy(t *testing.T) {
+	rejected := errors.New("redirect rejected by caller")
+	for _, custom := range []bool{false, true} {
+		t.Run(fmt.Sprintf("custom=%t", custom), func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls > 10 {
+					return nil, errors.New("redirect limit exceeded")
+				}
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"http://localhost:80/files"}},
+					Body:       http.NoBody,
+				}, nil
+			})}
+			if custom {
+				client.CheckRedirect = func(*http.Request, []*http.Request) error { return rejected }
+			}
+			c, err := NewClient("http://localhost", client, nil)
+			require.NoError(t, err)
+			_, err = c.Read(context.Background(), "/file", 1)
+			if custom {
+				require.ErrorIs(t, err, rejected)
+				assert.Equal(t, 1, calls)
+			} else {
+				require.ErrorContains(t, err, "too many redirects")
+				assert.Equal(t, 10, calls)
+			}
+		})
+	}
+}
+
 type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestTransferResponseInterrupted(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			errRead := errors.New("interrupted response")
+			body := &countedBody{Reader: io.MultiReader(strings.NewReader("ab"), failingReader{errRead})}
+			calls := 0
+			transport := roundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Body != nil {
+					defer req.Body.Close()
+					_, err := io.Copy(io.Discard, req.Body)
+					require.NoError(t, err)
+				}
+				return &http.Response{StatusCode: http.StatusOK, ContentLength: 4, Body: body}, nil
+			})
+			c, err := NewClient("https://envd.test", &http.Client{Transport: transport}, nil)
+			require.NoError(t, err)
+			if method == http.MethodGet {
+				result, err := c.Read(context.Background(), "/file", 4)
+				require.ErrorIs(t, err, errRead)
+				assert.Equal(t, "ab", string(result.Content))
+			} else {
+				require.ErrorIs(t, c.Write(context.Background(), "/file", strings.NewReader("data")), errRead)
+			}
+			assert.True(t, body.closed)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestWriteEarlyResponseReleasesSource(t *testing.T) {
+	var pending io.ReadCloser
+	transport := roundTripper(func(req *http.Request) (*http.Response, error) {
+		pending = req.Body
+		return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+	})
+	c, err := NewClient("https://envd.test", &http.Client{Transport: transport}, nil)
+	require.NoError(t, err)
+	source := &countedBody{Reader: strings.NewReader("data")}
+	var status *HTTPError
+	require.ErrorAs(t, c.Write(context.Background(), "/file", source), &status)
+	require.Equal(t, http.StatusForbidden, status.StatusCode)
+	// A transport may still be processing the request after returning a response.
+	defer pending.Close()
+	_, err = io.Copy(io.Discard, pending)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	assert.Zero(t, source.read)
+	assert.False(t, source.closed)
+}
 
 func TestWriteReaderFailureAndCancellation(t *testing.T) {
 	readErr := errors.New("source read failed")
@@ -445,8 +548,14 @@ func TestUnsupportedFilesystemHasNoFallback(t *testing.T) {
 	_, rpc := filesystemconnect.NewFilesystemHandler(&filesystemconnect.UnimplementedFilesystemHandler{})
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		assert.Equal(t, "/filesystem.Filesystem/MakeDir", r.URL.Path)
+		switch calls.Add(1) {
+		case 1:
+			assert.Equal(t, "/filesystem.Filesystem/MakeDir", r.URL.Path)
+		case 2:
+			assert.Equal(t, "/filesystem.Filesystem/Remove", r.URL.Path)
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
 		rpc.ServeHTTP(w, r)
 	}))
 	defer server.Close()
@@ -455,4 +564,7 @@ func TestUnsupportedFilesystemHasNoFallback(t *testing.T) {
 	err = c.MakeDir(context.Background(), "/work")
 	assert.Equal(t, connect.CodeUnimplemented, connect.CodeOf(err))
 	assert.EqualValues(t, 1, calls.Load())
+	err = c.Remove(context.Background(), "/work")
+	assert.Equal(t, connect.CodeUnimplemented, connect.CodeOf(err))
+	assert.EqualValues(t, 2, calls.Load())
 }

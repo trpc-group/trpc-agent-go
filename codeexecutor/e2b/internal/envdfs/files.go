@@ -19,6 +19,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ReadResult contains a bounded prefix of a remote file. Size is the full file
@@ -81,6 +82,9 @@ func readDownload(ctx context.Context, resp *http.Response, limit int64) (ReadRe
 	if expected >= 0 && int64(len(result.Content)) < min(expected, limit) {
 		return result, operationError(ctx, "read body", io.ErrUnexpectedEOF)
 	}
+	if expected >= 0 && int64(len(result.Content)) > expected {
+		return ReadResult{}, errors.New("envd filesystem: response exceeds declared content range")
+	}
 	return result, nil
 }
 
@@ -129,11 +133,34 @@ func downloadSize(resp *http.Response, limit int64) (size, expected int64, err e
 	return size, end + 1, nil
 }
 
+// A transport may still be reading the request after an early response.
+// Releasing the source waits for any active read and prevents later reads.
+type uploadSource struct {
+	mu     sync.Mutex
+	reader io.Reader
+}
+
+func (s *uploadSource) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return s.reader.Read(p)
+}
+
+func (s *uploadSource) release() {
+	s.mu.Lock()
+	s.reader = nil
+	s.mu.Unlock()
+}
+
 // Write uploads a file using multipart HTTP, creating its parents and replacing
 // existing content according to envd semantics. It does not preserve or set
 // POSIX modes; callers needing specific modes must apply them separately.
 // The caller owns content and must supply a reader that returns promptly when
-// canceled; Write neither closes it nor starts a background reader goroutine.
+// canceled. Write waits for any in-flight Read before returning and never
+// closes content. The caller may reuse it once Write returns.
 // A failed write may leave partial content. Mutations are never retried.
 func (c *Client) Write(ctx context.Context, path string, content io.Reader) error {
 	if err := c.validate(ctx, path); err != nil {
@@ -153,7 +180,9 @@ func (c *Client) Write(ctx context.Context, path string, content io.Reader) erro
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("envd filesystem: multipart footer: %w", err)
 	}
-	body := io.MultiReader(bytes.NewReader(prefix), content, bytes.NewReader(framing.Bytes()))
+	source := &uploadSource{reader: content}
+	defer source.release()
+	body := io.MultiReader(bytes.NewReader(prefix), source, bytes.NewReader(framing.Bytes()))
 	req, err := c.fileRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return err
