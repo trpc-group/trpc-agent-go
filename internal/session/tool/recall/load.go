@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -163,10 +164,12 @@ func getLoadEventWindow(
 		return nil, anchorEventID, err
 	}
 
-	fallbackEventID, fallbackErr := resolveLoadAnchorEventIDByToolCallID(
+	fallbackEventID, fallbackErr := resolveFallbackAnchorEventIDByToolCallID(
 		ctx,
+		windowSvc,
 		inv,
 		key,
+		anchorEventID,
 		req.ToolCallID,
 	)
 	if fallbackErr != nil || fallbackEventID == "" ||
@@ -329,4 +332,123 @@ func resolveLoadAnchorEventIDByToolCallID(
 		return "", nil
 	}
 	return toolResultEventIDByToolCallID(sess.Events, toolCallID), nil
+}
+
+// resolveFallbackAnchorEventIDByToolCallID resolves a unique replacement event
+// when an explicit event_id + tool_call_id lookup returned anchor-not-found.
+// It refuses to redirect when anchorEventID still exists, when multiple events
+// share toolCallID, or when persisted history appears truncated before the
+// scanned prefix.
+func resolveFallbackAnchorEventIDByToolCallID(
+	ctx context.Context,
+	windowSvc session.WindowService,
+	inv *agent.Invocation,
+	key session.Key,
+	anchorEventID string,
+	toolCallID string,
+) (string, error) {
+	toolCallID = strings.TrimSpace(toolCallID)
+	var candidate string
+	if inv != nil && inv.Session != nil && key.SessionID == inv.Session.ID {
+		if len(inv.Session.Events) >= maxSessionScanEvents {
+			return "", nil
+		}
+		id, blocked := fallbackEventIDByToolCallID(
+			inv.Session.Events,
+			anchorEventID,
+			toolCallID,
+		)
+		if blocked {
+			return "", nil
+		}
+		candidate = id
+	}
+	sess, err := inv.SessionService.GetSession(
+		ctx,
+		key,
+		session.WithEventNum(maxSessionScanEvents),
+	)
+	if err != nil {
+		return "", err
+	}
+	if sess == nil || len(sess.Events) == 0 {
+		return candidate, nil
+	}
+	if len(sess.Events) >= maxSessionScanEvents {
+		return "", nil
+	}
+	id, blocked := fallbackEventIDByToolCallID(
+		sess.Events,
+		anchorEventID,
+		toolCallID,
+	)
+	if id == "" {
+		id = candidate
+	}
+	if blocked || id == "" || (candidate != "" && id != candidate) {
+		return "", nil
+	}
+	if hasEarlierWindowEvent(ctx, windowSvc, key, sess.Events) {
+		return "", nil
+	}
+	return id, nil
+}
+
+func fallbackEventIDByToolCallID(
+	events []event.Event,
+	anchorEventID string,
+	toolCallID string,
+) (fallbackID string, blocked bool) {
+	anchorEventID = strings.TrimSpace(anchorEventID)
+	for _, evt := range events {
+		if evt.ID != "" && evt.ID == anchorEventID {
+			// The requested event still exists (e.g. empty body or filtered);
+			// never redirect an explicit event_id to a different event.
+			return "", true
+		}
+		if evt.ID == "" || evt.Response == nil || evt.Response.IsPartial {
+			continue
+		}
+		for _, choice := range evt.Choices {
+			msg := choice.Message
+			if strings.TrimSpace(msg.ToolID) == toolCallID &&
+				(msg.Role == model.RoleTool || msg.ToolID != "") {
+				if fallbackID != "" && fallbackID != evt.ID {
+					return "", true
+				}
+				fallbackID = evt.ID
+				break
+			}
+		}
+	}
+	return fallbackID, false
+}
+
+func hasEarlierWindowEvent(
+	ctx context.Context,
+	windowSvc session.WindowService,
+	key session.Key,
+	events []event.Event,
+) bool {
+	firstID := ""
+	for _, evt := range events {
+		if id := strings.TrimSpace(evt.ID); id != "" {
+			firstID = id
+			break
+		}
+	}
+	if firstID == "" {
+		return true
+	}
+	probe, err := windowSvc.GetEventWindow(
+		ctx,
+		loadEventWindowRequest(key, firstID, 1, 0),
+	)
+	if err != nil || probe == nil {
+		return true
+	}
+	firstIdx := slices.IndexFunc(probe.Entries, func(entry session.EventWindowEntry) bool {
+		return entry.Event.ID == firstID
+	})
+	return firstIdx != 0
 }

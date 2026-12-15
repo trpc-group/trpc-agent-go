@@ -613,6 +613,254 @@ func TestLoadToolReturnsFallbackWindowError(t *testing.T) {
 	require.ErrorIs(t, err, assert.AnError)
 }
 
+func TestLoadToolDualIDFallbackRejectsExistingEmptyAmbiguousAndTruncated(t *testing.T) {
+	newToolEvent := func(id string, msgs ...model.Message) event.Event {
+		choices := make([]model.Choice, len(msgs))
+		for i, msg := range msgs {
+			choices[i] = model.Choice{Message: msg}
+		}
+		return event.Event{
+			ID:       id,
+			Response: &model.Response{Done: true, Choices: choices},
+		}
+	}
+
+	t.Run("does not redirect when requested event exists with empty body", func(t *testing.T) {
+		svc := sessioninmemory.NewSessionService()
+		t.Cleanup(func() { require.NoError(t, svc.Close()) })
+		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-empty"}
+		sess, err := svc.CreateSession(context.Background(), key, nil)
+		require.NoError(t, err)
+		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+			Session: sess, SessionService: svc,
+		})
+		for _, evt := range []event.Event{
+			newToolEvent("u1", model.NewUserMessage("first")),
+			newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", "")),
+			newToolEvent("u2", model.NewUserMessage("second")),
+			newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body")),
+		} {
+			evt := evt
+			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
+		}
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    "evt-a",
+			ToolCallID: "call-0",
+		})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+	})
+
+	t.Run("rejects stale event fallback when tool_call_id is ambiguous", func(t *testing.T) {
+		svc := sessioninmemory.NewSessionService()
+		t.Cleanup(func() { require.NoError(t, svc.Close()) })
+		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-ambiguous"}
+		sess, err := svc.CreateSession(context.Background(), key, nil)
+		require.NoError(t, err)
+		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+			Session: sess, SessionService: svc,
+		})
+		for _, evt := range []event.Event{
+			newToolEvent("u1", model.NewUserMessage("first")),
+			newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", "alpha")),
+			newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "beta")),
+		} {
+			evt := evt
+			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
+		}
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    "stale-event",
+			ToolCallID: "call-0",
+		})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+	})
+
+	t.Run("allows stale event fallback for unique event with same-ID callback caption", func(t *testing.T) {
+		svc := sessioninmemory.NewSessionService()
+		t.Cleanup(func() { require.NoError(t, svc.Close()) })
+		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-unique-caption"}
+		sess, err := svc.CreateSession(context.Background(), key, nil)
+		require.NoError(t, err)
+		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+			Session: sess, SessionService: svc,
+		})
+		for _, evt := range []event.Event{
+			newToolEvent("u1", model.NewUserMessage("first")),
+			{
+				ID: "evt-partial",
+				Response: &model.Response{
+					IsPartial: true,
+					Choices:   []model.Choice{{Message: model.NewToolMessage("call-1", "image", "partial")}},
+				},
+			},
+			newToolEvent(
+				"evt-img",
+				model.NewToolMessage("call-1", "image", "image body"),
+				model.Message{Role: model.RoleUser, ToolID: "call-1", Content: "Image sample."},
+			),
+		} {
+			evt := evt
+			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
+		}
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    "stale-event",
+			ToolCallID: "call-1",
+		})
+		require.NoError(t, err)
+		result, err := NewLoadTool().Call(ctx, args)
+		require.NoError(t, err)
+		resp := result.(*LoadSessionResponse)
+		assert.Equal(t, "evt-img", resp.EventID)
+		require.Len(t, resp.Messages, 2)
+		assert.Equal(t, "image: image body", resp.Messages[1].Content)
+	})
+
+	t.Run("rejects fallback when persisted history is truncated below scan cap", func(t *testing.T) {
+		u1 := newToolEvent("u1", model.NewUserMessage("first"))
+		evtA := newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", ""))
+		u2 := newToolEvent("u2", model.NewUserMessage("second"))
+		evtB := newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body"))
+		truncatedSess := session.NewSession("app", "user", "sess-trunc")
+		truncatedSess.Events = []event.Event{u2, evtB}
+
+		var gotEventNum int
+		var probedBefore int
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			getSessionFunc: func(_ session.Key, opts ...session.Option) (*session.Session, error) {
+				var opt session.Options
+				for _, fn := range opts {
+					fn(&opt)
+				}
+				gotEventNum = opt.EventNum
+				return truncatedSess, nil
+			},
+			windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
+				switch req.AnchorEventID {
+				case evtA.ID:
+					return nil, anchorEventNotFoundErr(evtA.ID)
+				case u2.ID:
+					probedBefore = req.Before
+					return &session.EventWindow{
+						AnchorEventID: u2.ID,
+						Entries: []session.EventWindowEntry{
+							{Event: u1},
+							{Event: u2},
+						},
+					}, nil
+				default:
+					return &session.EventWindow{
+						AnchorEventID: req.AnchorEventID,
+						Entries:       []session.EventWindowEntry{{Event: evtB}},
+					}, nil
+				}
+			},
+		}
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(truncatedSess),
+			agent.WithInvocationSessionService(svc),
+		)
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    evtA.ID,
+			ToolCallID: "call-0",
+		})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+		assert.Equal(t, maxSessionScanEvents, gotEventNum)
+		assert.Equal(t, 1, probedBefore)
+
+		// When the live session only holds the recent tail [u2, evt-b],
+		// GetSession(WithEventNum(maxSessionScanEvents)) sees evt-a and blocks fallback.
+		fullSess := session.NewSession("app", "user", "sess-trunc")
+		fullSess.Events = []event.Event{u1, evtA, u2, evtB}
+		svc.getSessionFunc = func(_ session.Key, opts ...session.Option) (*session.Session, error) {
+			var opt session.Options
+			for _, fn := range opts {
+				fn(&opt)
+			}
+			gotEventNum = opt.EventNum
+			return fullSess, nil
+		}
+		gotEventNum = 0
+		probedBefore = 0
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+		assert.Equal(t, maxSessionScanEvents, gotEventNum)
+		assert.Equal(t, 0, probedBefore)
+	})
+
+	t.Run("rejects fallback when truncation probe fails or history hits scan cap", func(t *testing.T) {
+		u1 := newToolEvent("u1", model.NewUserMessage("first"))
+		evtB := newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body"))
+		persisted := session.NewSession("app", "user", "sess-probe-err")
+		persisted.Events = []event.Event{u1, evtB}
+
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			getSessionFunc: func(session.Key, ...session.Option) (*session.Session, error) {
+				return persisted, nil
+			},
+			windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
+				if req.AnchorEventID == "stale-event" {
+					return nil, anchorEventNotFoundErr("stale-event")
+				}
+				return nil, assert.AnError
+			},
+		}
+		inv := agent.NewInvocation(
+			agent.WithInvocationSession(session.NewSession("app", "user", "sess-probe-err")),
+			agent.WithInvocationSessionService(svc),
+		)
+		ctx := agent.NewInvocationContext(context.Background(), inv)
+		args, err := json.Marshal(&LoadSessionRequest{
+			EventID:    "stale-event",
+			ToolCallID: "call-0",
+		})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+
+		// History at the scan cap is rejected immediately without probing.
+		capped := make([]event.Event, maxSessionScanEvents)
+		capped[0] = u1
+		capped[len(capped)-1] = evtB
+		persisted.Events = capped
+		probeCalled := false
+		svc.windowFunc = func(req session.EventWindowRequest) (*session.EventWindow, error) {
+			if req.AnchorEventID == "stale-event" {
+				return nil, anchorEventNotFoundErr("stale-event")
+			}
+			probeCalled = true
+			return nil, nil
+		}
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+		assert.False(t, probeCalled)
+
+		// Persisted history with only unidentifiable events cannot prove completeness.
+		persisted.Events = []event.Event{{Response: &model.Response{Done: true}}}
+		inv.Session.Events = []event.Event{evtB}
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+		assert.False(t, probeCalled)
+
+		// Live session already at the scan cap is rejected before hitting GetSession.
+		inv.Session.Events = capped
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+		assert.False(t, probeCalled)
+	})
+}
+
 func TestLoadToolReturnsSessionServiceFallbackError(t *testing.T) {
 	svc := &mockSessionService{
 		Service: sessioninmemory.NewSessionService(),

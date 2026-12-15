@@ -1542,37 +1542,203 @@ func TestContentRequestProcessor_CompactionKeepsParentSourceForReusedToolID(t *t
 	parent.ToolCalls[0].Function.Name = "report"
 	parent.ToolCalls[1].Function.Name = "child"
 	report := model.NewToolMessage(callID, "report", strings.Repeat("parent body ", 1000))
-	newEvent := func(id, invocation string, msg model.Message) event.Event {
-		evt := toolTranscriptTestEvent("req", invocation, msg, "")
+	childDone := model.NewToolMessage("auto_call_1", "child", "done")
+	childCall := testCallMessage(t, false, "", callID)
+	childLookup := model.NewToolMessage(callID, "lookup", "child body")
+	childCaption := model.Message{Role: model.RoleUser, ToolID: callID, Content: "Image sample."}
+	newEvent := func(id, invocation string, msgs ...model.Message) event.Event {
+		evt := toolTranscriptTestEvent("req", invocation, msgs[0], "")
 		evt.ID = id
+		for _, msg := range msgs[1:] {
+			evt.Response.Choices = append(evt.Response.Choices, model.Choice{Message: msg})
+		}
 		return evt
 	}
-	// The child shares the parent's history and reuses its first tool call ID.
-	events := []event.Event{
-		newEvent("parent-call", "parent", parent),
-		newEvent("evt-report", "parent", report),
-		newEvent("child-call", "child", testCallMessage(t, false, "", callID)),
-		newEvent("evt-lookup", "child", model.NewToolMessage(callID, "lookup", "child body")),
-		newEvent("evt-child", "parent", model.NewToolMessage("auto_call_1", "child", "done")),
-	}
-	svc := inmemory.NewSessionService()
-	t.Cleanup(func() { require.NoError(t, svc.Close()) })
-	inv := testInvocation(events, "parent", "req", model.Message{})
-	inv.SessionService = svc
-	p := NewContentRequestProcessor(
-		WithEnableContextCompaction(true),
-		WithContextCompactionOversizedToolResultMaxTokens(128),
-	)
-	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
-	p.ProcessRequest(context.Background(), inv, req, nil)
 
-	require.Len(t, req.Messages, 3)
-	got := req.Messages[1]
-	require.Equal(t, "report", got.ToolName)
-	require.Contains(t, got.Content, "parent body")
-	require.Contains(t, got.Content, "session_load")
-	require.Contains(t, got.Content, "event_id=evt-report")
-	require.Contains(t, got.Content, "tool_call_id="+callID)
+	cases := []struct {
+		name        string
+		events      []event.Event
+		wantEventID string
+	}{
+		{
+			name: "parent completes before child",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("evt-report", "parent", report),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-lookup", "child", childLookup),
+				newEvent("evt-child", "parent", childDone),
+			},
+			wantEventID: "evt-report",
+		},
+		{
+			name: "default whole-round write after child completes",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-lookup", "child", childLookup),
+				newEvent("evt-parent-results", "parent", report, childDone),
+			},
+			wantEventID: "evt-parent-results",
+		},
+		{
+			name: "child completes before parent per-call result",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-lookup", "child", childLookup),
+				newEvent("evt-report", "parent", report),
+				newEvent("evt-child", "parent", childDone),
+			},
+			wantEventID: "evt-report",
+		},
+		{
+			name: "interleaved concurrent parent and child completion",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-report", "parent", report),
+				newEvent("evt-lookup", "child", childLookup),
+				newEvent("evt-child", "parent", childDone),
+			},
+			wantEventID: "evt-report",
+		},
+		{
+			name: "child image callback after tool body does not consume parent call ID",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-lookup", "child", childLookup, childCaption),
+				newEvent("evt-parent-results", "parent", report, childDone),
+			},
+			wantEventID: "evt-parent-results",
+		},
+		{
+			name: "child image callback before tool body does not consume parent call ID",
+			events: []event.Event{
+				newEvent("parent-call", "parent", parent),
+				newEvent("child-call", "child", childCall),
+				newEvent("evt-lookup", "child", childCaption, childLookup),
+				newEvent("evt-parent-results", "parent", report, childDone),
+			},
+			wantEventID: "evt-parent-results",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := inmemory.NewSessionService()
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			inv := testInvocation(tc.events, "parent", "req", model.Message{})
+			inv.SessionService = svc
+			p := NewContentRequestProcessor(
+				WithEnableContextCompaction(true),
+				WithContextCompactionOversizedToolResultMaxTokens(128),
+			)
+			req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
+			p.ProcessRequest(context.Background(), inv, req, nil)
+
+			require.Len(t, req.Messages, 3)
+			got := req.Messages[1]
+			require.Equal(t, "report", got.ToolName)
+			require.Contains(t, got.Content, "parent body")
+			require.Contains(t, got.Content, "session_load")
+			require.Contains(t, got.Content, "event_id="+tc.wantEventID)
+			require.Contains(t, got.Content, "tool_call_id="+callID)
+		})
+	}
+}
+
+func TestContentRequestProcessor_ParallelImageCallbackAttachmentPlacedAfterToolResults(t *testing.T) {
+	parent := testCallMessage(t, false, "", "call-a", "call-b")
+	parent.ToolCalls[0].Function.Name = "image"
+	parent.ToolCalls[1].Function.Name = "report"
+	toolA := model.NewToolMessage("call-a", "image", `{"ok":true}`)
+	captionA := model.Message{Role: model.RoleUser, ToolID: "call-a", Content: "Image sample."}
+	toolB := model.NewToolMessage("call-b", "report", "report body")
+	newEvent := func(id string, msgs ...model.Message) event.Event {
+		evt := toolTranscriptTestEvent("req", "parent", msgs[0], "")
+		evt.ID = id
+		for _, msg := range msgs[1:] {
+			evt.Response.Choices = append(evt.Response.Choices, model.Choice{Message: msg})
+		}
+		return evt
+	}
+
+	cases := []struct {
+		name   string
+		events []event.Event
+	}{
+		{
+			name: "whole-round caption after tool A",
+			events: []event.Event{
+				newEvent("parent-call", parent),
+				newEvent("evt-results", toolA, captionA, toolB),
+			},
+		},
+		{
+			name: "whole-round caption before tool A",
+			events: []event.Event{
+				newEvent("parent-call", parent),
+				newEvent("evt-results", captionA, toolA, toolB),
+			},
+		},
+		{
+			name: "per-call separate events with caption after tool A",
+			events: []event.Event{
+				newEvent("parent-call", parent),
+				newEvent("evt-a", toolA, captionA),
+				newEvent("evt-b", toolB),
+			},
+		},
+		{
+			name: "per-call separate events with caption before tool A",
+			events: []event.Event{
+				newEvent("parent-call", parent),
+				newEvent("evt-a", captionA, toolA),
+				newEvent("evt-b", toolB),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := testInvocation(tc.events, "parent", "req", model.Message{})
+			p := NewContentRequestProcessor()
+			req := &model.Request{}
+			p.ProcessRequest(context.Background(), inv, req, nil)
+
+			require.Len(t, req.Messages, 4)
+			require.Equal(t, model.RoleAssistant, req.Messages[0].Role)
+			require.Len(t, req.Messages[0].ToolCalls, 2)
+			require.Equal(t, model.RoleTool, req.Messages[1].Role)
+			require.Equal(t, "call-a", req.Messages[1].ToolID)
+			require.Equal(t, model.RoleTool, req.Messages[2].Role)
+			require.Equal(t, "call-b", req.Messages[2].ToolID)
+			require.Equal(t, "report body", req.Messages[2].Content)
+			require.Equal(t, model.RoleUser, req.Messages[3].Role)
+			require.Equal(t, "Image sample.", req.Messages[3].Content)
+		})
+	}
+
+	t.Run("rearrangeLatestFuncResp leaves cross-round mixed result for async pass", func(t *testing.T) {
+		p := NewContentRequestProcessor()
+		firstCall := newEvent("c1", testCallMessage(t, false, "", "call-a"))
+		secondCall := newEvent("c2", testCallMessage(t, false, "", "call-b"))
+		mixed := newEvent("r-mixed", toolA, toolB)
+		events := []event.Event{firstCall, secondCall, mixed}
+		require.Equal(t, events, p.rearrangeLatestFuncResp(events))
+	})
+
+	t.Run("callback replacement without RoleTool keeps choice order", func(t *testing.T) {
+		replaced := newEvent(
+			"evt-replaced",
+			model.Message{Role: model.RoleUser, ToolID: "call-a", Content: "first"},
+			model.Message{Role: model.RoleUser, ToolID: "call-b", Content: "second"},
+		)
+		got := moveToolResultAttachmentsAfterToolMessages(replaced)
+		require.Equal(t, replaced.Choices, got.Choices)
+	})
 }
 
 func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
