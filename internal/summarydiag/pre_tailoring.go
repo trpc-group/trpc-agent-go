@@ -16,10 +16,21 @@ import (
 // PreTailoringResult is a recovery's abnormal terminal record. None
 // of its fields may be a business ID, payload, or error from a dependency.
 type PreTailoringResult struct {
+	RejectedItem                                                                     *InputProofItem
 	Stage, Outcome, Reason, Detail                                                   string
 	CommittedSegments, RemainingEvents, ModelCalls, ModelCallLimit                   int
 	MainInputTokens, MainInputBudget                                                 int
 	InputBudget, FixedPromptTokens, MinGroupPromptTokens, ProjectedGroupPromptTokens int
+}
+
+// InputProofItem records where input proof detects a failure in its inspected
+// projection. Index is zero-based or negative when no item detects the failure.
+// It excludes identifiers, keys, and message content.
+type InputProofItem struct {
+	Index            int
+	Role             string
+	FilterKeyEmpty   bool
+	PendingToolCalls *int // Number of still-open calls at a pairing failure; nil otherwise.
 }
 
 // Report emits the #2528-style versioned, low-cardinality outcome. Routine
@@ -33,6 +44,20 @@ func (r PreTailoringResult) Report(ctx context.Context) {
 	if r.Detail != "" {
 		format += ", detail=%s"
 		args = append(args, r.Detail)
+	}
+	if item := r.RejectedItem; item != nil {
+		if item.Index >= 0 {
+			format += ", rejected_item_index=%d, rejected_item_role=%s"
+			args = append(args, item.Index, item.Role)
+			if item.PendingToolCalls == nil {
+				format += ", rejected_item_filter_key_empty=%t"
+				args = append(args, item.FilterKeyEmpty)
+			}
+		}
+		if item.PendingToolCalls != nil {
+			format += ", pending_tool_calls=%d"
+			args = append(args, *item.PendingToolCalls)
+		}
 	}
 	if r.MainInputTokens > 0 {
 		format += ", main_input_tokens=%d, main_input_budget=%d"

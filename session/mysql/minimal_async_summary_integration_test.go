@@ -47,6 +47,18 @@ import (
 func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "") })
 	t.Run("one unprojected request fits", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, true, "") })
+	t.Run("read hook and summary BeforeModel recover a historical tool call", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "read-hook")
+	})
+	t.Run("read hook preserves a later persisted result", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "read-hook-late")
+	})
+	t.Run("worker timeout survives summary callback context", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "summary-before-model-timeout")
+	})
+	t.Run("summary BeforeModel observes oversized tool recovery", func(t *testing.T) {
+		assertMinimalAsyncSummary(t, true, false, false, "summary-before-model")
+	})
 	t.Run("fixed summary prompt cannot fit", func(t *testing.T) { assertMinimalAsyncSummary(t, true, false, false, "fixed-budget") })
 	t.Run("no async worker", func(t *testing.T) { assertMinimalAsyncSummary(t, false, false, false, "") })
 	t.Run("callback rewrote historical input", func(t *testing.T) { assertMinimalAsyncSummary(t, true, true, false, "") })
@@ -82,9 +94,15 @@ func TestMinimalAsyncSummaryFromPreTailoringMySQLIntegration(t *testing.T) {
 func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireMode string) {
 	t.Helper()
 	dsn := mysqlIntegrationDSN(t)
+	readHook := wireMode == "read-hook" || wireMode == "read-hook-late"
+	callbackTimeout := wireMode == "summary-before-model-timeout"
+	summaryCallback := wireMode == "summary-before-model" || readHook || callbackTimeout
 	deadline := 30 * time.Second
 	if wireMode == "large-history" {
 		deadline = 2 * time.Minute
+	}
+	if readHook {
+		deadline = 10 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	t.Cleanup(cancel)
@@ -114,17 +132,95 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, release, primaryBudget, summaryBudget)
+	modelCanceled := make(chan struct{})
+	var summaryReply []http.HandlerFunc
+	if callbackTimeout {
+		summaryReply = append(summaryReply, func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+				close(modelCanceled)
+			case <-ctx.Done():
+			}
+		})
+	}
+	server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, release, primaryBudget, summaryBudget, summaryReply...)
 	t.Cleanup(func() {
 		unblock()
 		server.Close()
 	})
 	prefix := prepareSummaryIntegrationSchema(t, db, dsn)
-	svc, err := NewService(
+	summaryThreshold := 1
+	if readHook || callbackTimeout {
+		summaryThreshold = 1_000_000 // Subsequent reads must not trigger ordinary summary.
+	}
+	summaryOpts := []summary.Option{summary.WithEventThreshold(summaryThreshold), summary.WithRequestInputTokenBudget(summaryBudget)}
+	type timeoutCallbackKey struct{}
+	var sawCallbackValue atomic.Bool
+	summaryModelOpts := []openai.Option{openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)}
+	if callbackTimeout {
+		summaryModelOpts = append(summaryModelOpts, openai.WithOpenAIOptions(openaiopt.WithMiddleware(
+			func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+				sawCallbackValue.Store(req.Context().Value(timeoutCallbackKey{}) == "retained")
+				return next(req)
+			},
+		)))
+	}
+	var summaryCallbackRuns atomic.Int32
+	if summaryCallback {
+		summaryOpts = append(summaryOpts, summary.WithModelCallbacks(model.NewCallbacks().RegisterBeforeModel(
+			func(_ context.Context, _ *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+				summaryCallbackRuns.Add(1)
+				if callbackTimeout {
+					return &model.BeforeModelResult{Context: context.WithValue(context.Background(), timeoutCallbackKey{}, "retained")}, nil
+				}
+				return nil, nil
+			},
+		)))
+	}
+	svcOpts := []ServiceOpt{
 		WithMySQLClientDSN(dsn), WithTablePrefix(prefix), WithSessionEventLimit(6100),
-		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"),
-			openai.WithBaseURL(server.URL)), summary.WithEventThreshold(1),
-			summary.WithRequestInputTokenBudget(summaryBudget))))
+		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", summaryModelOpts...), summaryOpts...))}
+	if callbackTimeout {
+		svcOpts = append(svcOpts, WithSummaryJobTimeout(500*time.Millisecond))
+	}
+	if readHook {
+		svcOpts = append(svcOpts, WithGetSessionHook(func(_ *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
+			loaded, err := next()
+			if loaded == nil || err != nil {
+				return loaded, err
+			}
+			var hasResult bool
+			for _, original := range loaded.Events {
+				if original.Response == nil {
+					continue
+				}
+				for _, choice := range original.Choices {
+					hasResult = hasResult || (choice.Message.Role == model.RoleTool && choice.Message.ToolID == "read-hook-call")
+				}
+			}
+			var fixed []event.Event
+			for _, original := range loaded.Events {
+				fixed = append(fixed, original)
+				if !hasResult && len(original.GetToolCallIDs()) == 1 && original.GetToolCallIDs()[0] == "read-hook-call" {
+					fixed = append(fixed, event.Event{
+						ID: "transient-result", RequestID: original.RequestID, InvocationID: original.InvocationID,
+						Response: &model.Response{Done: true, Choices: []model.Choice{{
+							Message: model.NewToolMessage("read-hook-call", "lookup", "cancelled by read hook"),
+						}}},
+					})
+					fixed = append(fixed, event.Event{
+						ID: "transient-assistant", RequestID: original.RequestID, InvocationID: original.InvocationID,
+						Response: &model.Response{Done: true, Choices: []model.Choice{{
+							Message: model.NewAssistantMessage("stopped by read hook"),
+						}}},
+					})
+				}
+			}
+			loaded.Events = fixed
+			return loaded, nil
+		}))
+	}
+	svc, err := NewService(svcOpts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { unblock(); require.NoError(t, svc.Close()) })
 	if !async {
@@ -134,18 +230,19 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
-	appendMsg := func(msg model.Message) string {
+	appendScopedMsg := func(msg model.Message, filter, branch string) string {
 		author := "agent"
 		if msg.Role == model.RoleUser {
 			author = "user"
 		}
 		e := event.New("seed", author)
-		e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "seed"
+		e.FilterKey, e.Branch, e.RequestID = filter, branch, "seed"
 		e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
 			Choices: []model.Choice{{Message: msg}}}
 		require.NoError(t, svc.AppendEvent(ctx, sess, e))
 		return e.ID
 	}
+	appendMsg := func(msg model.Message) string { return appendScopedMsg(msg, key.AppName, "agent") }
 	if cropNormalize {
 		appendMsg(model.NewUserMessage("small preceding question"))
 		appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
@@ -183,7 +280,15 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 			appendMsg(model.NewAssistantMessage(fmt.Sprintf("SMALL ANSWER %d", n)))
 		}
 	}
+	const childBackground = "STORED CHILD BRANCH CONTEXT"
 	end := appendMsg(model.NewAssistantMessage("OLD ROUND END"))
+	if readHook {
+		end = appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "read-hook-call", Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+		}}})
+		appendScopedMsg(model.NewAssistantMessage(childBackground), key.AppName+event.FilterKeyDelimiter+"child", "agent/child")
+	}
 
 	primaryOptions := []openai.Option{
 		openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
@@ -367,7 +472,29 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	if callbackTimeout {
+		select {
+		case <-modelCanceled:
+		case <-ctx.Done():
+			t.Fatal("summary request ignored the worker timeout after replacing its context")
+		}
+		svc.asyncWorker.Stop()
+		require.EqualValues(t, 1, summaryCallbackRuns.Load())
+		require.True(t, sawCallbackValue.Load(), "the SDK request still sees business context values")
+		stored, err := svc.GetSession(ctx, key)
+		require.NoError(t, err)
+		require.Empty(t, stored.Summaries)
+		return
+	}
 	text := summaryRequest[len(summaryRequest)-1].Content
+	if readHook {
+		require.Contains(t, text, "cancelled by read hook")
+		require.Contains(t, text, "stopped by read hook")
+		require.Contains(t, text, childBackground, "child history is summary context, not the root cursor")
+	}
+	if summaryCallback {
+		require.EqualValues(t, 1, summaryCallbackRuns.Load())
+	}
 	if toolGap {
 		require.Positive(t, callbackRuns.Load())
 		require.Zero(t, insertedPlaceholder.Load(), "the framework already downgraded this orphan before BeforeModel")
@@ -447,6 +574,15 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		require.True(t, rawMissingCall, "the original missing-result call stays in storage")
 	}
 	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
+	if readHook {
+		require.NoError(t, r.Close())
+		require.NoError(t, svc.Close())
+		svc, err = NewService(svcOpts...)
+		require.NoError(t, err)
+		r = runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		sess, err = svc.GetSession(ctx, key)
+		require.NoError(t, err)
+	}
 	waitDone(run("follow up"))
 	select {
 	case second := <-mainHTTP:
@@ -460,11 +596,56 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 			require.Contains(t, string(raw), "new question")
 			require.Contains(t, string(raw), "Main answer")
 		}
-		require.NotContains(t, string(raw), "A user fact", "the old raw round was replaced by the summary, not sent alongside it")
+		if !readHook {
+			require.NotContains(t, string(raw), "A user fact", "the old raw round was replaced by the summary, not sent alongside it")
+		}
 		require.NotContains(t, string(raw), "MIDDLE MUST NOT REACH MODEL")
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	if !readHook {
+		return
+	}
+
+	if wireMode == "read-hook-late" {
+		appendMsg(model.NewToolMessage("read-hook-call", "lookup", "REAL LATE RESULT"))
+	}
+	appendMsg(model.NewUserMessage("new persistent turn"))
+	appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+		ID: "next-large", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+	}}})
+	appendMsg(model.NewToolMessage("next-large", "lookup", "SECOND HEAD "+strings.Repeat("overflow ", 6000)+" SECOND TAIL"))
+	newAnchor := appendMsg(model.NewAssistantMessage("NEW CHECKPOINT END"))
+	waitDone(run("force another recovery"))
+	<-mainHTTP
+	select {
+	case messages := <-summaryHTTP:
+		text := messages[len(messages)-1].Content
+		require.Contains(t, text, "NEW CHECKPOINT END")
+		if wireMode == "read-hook-late" {
+			require.Contains(t, text, "REAL LATE RESULT")
+			require.NotContains(t, text, "cancelled by read hook")
+		}
+	case <-ctx.Done():
+		t.Fatal("reopened session did not recover the new projected history")
+	}
+	require.Eventually(t, func() bool {
+		now, err := svc.GetSession(ctx, key)
+		if err != nil {
+			return false
+		}
+		stored := now.Summaries[key.AppName]
+		return stored != nil && stored.Boundary != nil && stored.Boundary.LastEventID == newAnchor
+	}, 3*time.Second, 10*time.Millisecond)
+	svc.asyncWorker.Stop()
+	require.EqualValues(t, 2, summaryCallbackRuns.Load(), "one summary of each recovered checkpoint")
+	require.Empty(t, summaryHTTP, "must not make an extra attempt at the already saved checkpoint")
+	waitDone(run("use new checkpoint"))
+	messages := <-mainHTTP
+	payload, err := json.Marshal(messages)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), "recovery checkpoint after B")
+	require.NotContains(t, string(payload), "SECOND TAIL")
 }
 
 type minimalAsyncSummaryDoer func(*http.Request) (*http.Response, error)
@@ -477,7 +658,7 @@ func (f minimalAsyncSummaryRoundTripper) RoundTrip(r *http.Request) (*http.Respo
 	return f(r)
 }
 
-func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Message, release chan struct{}, mainLimit, summaryLimit int) *httptest.Server {
+func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Message, release chan struct{}, mainLimit, summaryLimit int, reply ...http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -527,13 +708,21 @@ func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Me
 		case <-r.Context().Done():
 			return
 		}
+		if len(reply) > 0 {
+			reply[0](w, r)
+			return
+		}
 		select {
 		case <-release:
 		case <-r.Context().Done():
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, "{\"id\":\"chat-1\",\"object\":\"chat.completion\",\"created\":1730000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"recovery checkpoint\"},\"finish_reason\":\"stop\"}]}")
+		text := "recovery checkpoint"
+		if strings.Contains(req.Messages[len(req.Messages)-1].Content, "NEW CHECKPOINT END") {
+			text = "recovery checkpoint after B"
+		}
+		_, _ = fmt.Fprintf(w, `{"id":"chat-1","object":"chat.completion","created":1730000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, text)
 	}))
 }
 
@@ -702,7 +891,7 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 }
 
 func TestBoundedAsyncSummaryMySQLSegments(t *testing.T) {
-	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "public cap of one", "two independent workers"} {
+	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "two independent workers"} {
 		t.Run(mode, func(t *testing.T) { assertBoundedAsyncMySQLSegments(t, mode) })
 	}
 }
@@ -779,11 +968,6 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	}))
 	t.Cleanup(func() { unblock(); server.Close() })
 
-	callBudget := 0
-	if mode == "public cap of one" {
-		callBudget = 1
-	}
-
 	prefix := prepareSummaryIntegrationSchema(t, db, dsn)
 	svc, err := NewService(
 		WithMySQLClientDSN(dsn), WithTablePrefix(prefix),
@@ -811,7 +995,7 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	secondID := appendMsg("round-two", "agent", model.NewAssistantMessage("SECOND END"))
 
 	primary := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-		llmagent.WithPreTailoringSummaryMaxCalls(callBudget), llmagent.WithModel(
+		llmagent.WithModel(
 			openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))))
 	r := runner.NewRunner(key.AppName, primary, runner.WithSessionService(svc))
@@ -908,13 +1092,6 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	}
 	require.Contains(t, first, "FIRST ROW")
 	require.NotContains(t, first, "SECOND ROW")
-	if mode == "public cap of one" {
-		svc.asyncWorker.Stop()
-		waitCheckpoint(firstID, "checkpoint 1")
-		require.EqualValues(t, 1, attempts.Load())
-		require.Empty(t, segmentRequests)
-		return
-	}
 	second := nextSegment() // The same worker started this before any new user message.
 	require.Contains(t, second, "checkpoint 1")
 	require.Contains(t, second, "SECOND ROW")
@@ -975,7 +1152,6 @@ func TestBoundedAsyncSummaryMySQLNodeB(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 	a := llmagent.New("agent", llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-		llmagent.WithPreTailoringSummaryMaxCalls(1),
 		llmagent.WithModel(openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
 			openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))))
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "segment-test"}
@@ -994,7 +1170,7 @@ func runBoundedMySQLTurn(t *testing.T, ctx context.Context, r runner.Runner, key
 	}
 }
 
-func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
+func TestBoundedAsyncSummaryMySQLDefaultBudgetPerJob(t *testing.T) {
 	dsn := mysqlIntegrationDSN(t)
 	ctx := summaryIntegrationContext(t)
 	db, err := sql.Open("mysql", dsn)
@@ -1003,12 +1179,12 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 	const mainBudget, summaryBudget = 400, 2050
 	type scenario struct {
 		owner      string
-		limit      int
 		calls      atomic.Int32
 		key        session.Key
 		expectedID string
 	}
-	cases := []*scenario{{owner: "ownerone", limit: 1}, {owner: "ownerthree", limit: 3}}
+	const wantCalls = 2
+	cases := []*scenario{{owner: "ownerone"}, {owner: "ownerother"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model    string
@@ -1081,7 +1257,7 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 				e.FilterKey, e.Branch, e.RequestID = c.key.AppName, "agent", turn
 				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
 				require.NoError(t, svc.AppendEvent(ctx, sess, e))
-				if round == c.limit {
+				if round == wantCalls {
 					c.expectedID = e.ID
 				}
 			}
@@ -1093,8 +1269,7 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
 			r := runner.NewRunner(c.key.AppName, llmagent.New("agent", llmagent.WithModel(primary),
-				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-				llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
+				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true)),
 				runner.WithSessionService(svc))
 			events, err := r.Run(ctx, c.key.UserID, c.key.SessionID, model.NewUserMessage("new question"))
 			if err == nil {
@@ -1113,14 +1288,14 @@ func TestPerAgentAsyncSummaryBudgetMySQL(t *testing.T) {
 	}
 	svc.asyncWorker.Stop()
 	for _, c := range cases {
-		require.EqualValues(t, c.limit, c.calls.Load(), c.owner)
+		require.EqualValues(t, wantCalls, c.calls.Load(), c.owner)
 		got, err := svc.GetSession(ctx, c.key)
 		require.NoError(t, err)
 		checkpoint := got.Summaries[c.key.AppName]
 		require.NotNil(t, checkpoint, c.owner)
 		require.NotNil(t, checkpoint.Boundary, c.owner)
 		require.Equal(t, c.expectedID, checkpoint.Boundary.LastEventID, c.owner)
-		require.Equal(t, fmt.Sprint("checkpoint ", c.limit), checkpoint.Summary, c.owner)
+		require.Equal(t, fmt.Sprint("checkpoint ", wantCalls), checkpoint.Summary, c.owner)
 	}
 }
 
@@ -1241,6 +1416,7 @@ func summaryPromptTags(messages []model.Message) string {
 
 func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 	for _, mode := range []string{"existing cursor", "partial recovery", "protected suffix", "ordinary text exceeds summary budget", "main request fails", "unscoped read placeholder"} {
+		mode := mode
 		t.Run(mode, func(t *testing.T) {
 			partial := mode == "partial recovery"
 			const mainBudget = 350
@@ -1252,6 +1428,8 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			defer cancel()
 			main, subs := make(chan []model.Message, 8), make(chan string, 8)
 			var attempts, anchors atomic.Int32
+			var refusedContinuation atomic.Bool
+			continuation := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var in struct {
 					Model    string          `json:"model"`
@@ -1272,6 +1450,13 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 				}
 				text := "fresh answer"
 				if in.Model == "gpt-4o" {
+					// Leave the first checkpoint durable but the continuation pending
+					// for a subsequent turn, even with the fixed two-call budget.
+					if partial && attempts.Load() == 1 && refusedContinuation.CompareAndSwap(false, true) {
+						http.Error(w, "fixture refused the first continuation", http.StatusBadRequest)
+						close(continuation)
+						return
+					}
 					subs <- in.Messages[len(in.Messages)-1].Content
 					text = fmt.Sprintf("saved summary %d", attempts.Add(1))
 				} else {
@@ -1294,16 +1479,16 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			require.NoError(t, err)
 			defer db.Close()
 			const hookMarker = "TEMPORARY READ PLACEHOLDER"
+			var insertPlaceholder atomic.Bool
 			hook := WithGetSessionHook(func(c *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
 				value, err := next()
-				if mode != "unscoped read placeholder" || err != nil || value == nil {
+				if !insertPlaceholder.Load() || err != nil || value == nil {
 					return value, err
 				}
 				synthetic := event.New("historical-invocation", "agent")
 				synthetic.FilterKey = value.AppName
 				synthetic.RequestID = "historical-request"
-				// Without a matching branch this live-only projection is not
-				// an eligible historical event or persistence boundary.
+				// This read-only message has an ID and time, but it was never stored.
 				synthetic.Response = &model.Response{ID: synthetic.ID, Done: true,
 					Choices: []model.Choice{{Message: model.NewAssistantMessage(hookMarker)}},
 				}
@@ -1347,6 +1532,7 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			}
 			oldTail := "UNCOMPRESSED OLD ASSISTANT TAIL " + strings.Repeat("more ", tailWords)
 			tailID := seed("agent", model.NewAssistantMessage(oldTail))
+			insertPlaceholder.Store(mode == "unscoped read placeholder")
 			const unansweredMark = "OLDER UNANSWERED USER"
 			var unansweredID string
 			if mode == "protected suffix" {
@@ -1366,7 +1552,7 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 				}
 				return nil, nil
 			})
-			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(newModel("gpt-4o-mini", openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))), llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(cb), llmagent.WithPreTailoringSummaryMaxCalls(1)), runner.WithSessionService(svc))
+			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(newModel("gpt-4o-mini", openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))), llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(cb)), runner.WithSessionService(svc))
 			run := func(q string) string {
 				t.Helper()
 				runBoundedMySQLTurn(t, ctx, r, key, q)
@@ -1386,6 +1572,11 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			}
 			if partial {
 				require.NotContains(t, run("trigger first segment"), "UNCOMPRESSED OLD ASSISTANT TAIL")
+				select {
+				case <-continuation:
+				case <-ctx.Done():
+					t.Fatal("first job did not attempt its continuation")
+				}
 				waitBoundary(toolID, "saved summary 1")
 				stored, err := svc.GetSession(ctx, key)
 				require.NoError(t, err)
@@ -1416,10 +1607,6 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			wire := run("recover old tail")
 			if mode == "unscoped read placeholder" {
 				require.True(t, projectedPlaceholder, "verify the temporary content actually reached the pre-trim projection")
-				svc.asyncWorker.Stop()
-				waitBoundary(toolID, "saved summary 1")
-				require.Zero(t, len(subs), "pressure cannot authorize the unscoped read projection")
-				return
 			}
 			if mode == "ordinary text exceeds summary budget" {
 				require.NotContains(t, run("still blocked"), "recover old tail")
@@ -1442,6 +1629,9 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			select {
 			case p := <-subs:
 				require.Contains(t, p, "UNCOMPRESSED OLD ASSISTANT TAIL")
+				if insertPlaceholder.Load() {
+					require.Contains(t, p, hookMarker, "the bound read projection is summary context, not a cursor")
+				}
 				require.NotContains(t, p, "ALREADY COVERED USER")
 				if unansweredID != "" {
 					require.Contains(t, p, unansweredMark)

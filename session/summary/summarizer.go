@@ -667,14 +667,6 @@ func (in summaryPromptInput) characterCount() int {
 	return len(in.conversationText) + len(in.previousSummary)
 }
 
-func (s *sessionSummarizer) hasSummaryInputHooks() bool {
-	return s.preHook != nil || s.modelCallbacks != nil && len(s.modelCallbacks.BeforeModel) != 0
-}
-
-func (s *sessionSummarizer) hasDefaultToolProjection() bool {
-	return s.modelCallbacks == nil && s.toolResultFormatter == nil && s.toolCallFormatter == nil
-}
-
 func recoveryInputError(ctx context.Context, detail string, cause error) error {
 	var classified *summarydiag.PreTailoringInputError
 	if !summaryview.IsPreTailoring(ctx) || errors.As(cause, &classified) {
@@ -686,10 +678,13 @@ func recoveryInputError(ctx context.Context, detail string, cause error) error {
 // Summarize generates a summary without modifying the session events.
 func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session) (string, error) {
 	preTailoring := summaryview.IsPreTailoring(ctx)
-	if preTailoring && s.hasSummaryInputHooks() {
-		// These hooks can replace the model input or model response without
-		// preserving its approved source mapping. Do not advance a cutoff.
-		return "", recoveryInputError(ctx, "summary_input_hooks_unsupported", errors.New("pre-tailoring summary input hooks are unsupported"))
+	if preTailoring && (s.preHook != nil || s.modelCallbacks != nil) {
+		// Stop in-flight model work when a later callback cancels collection.
+		var release context.CancelFunc
+		ctx, release = context.WithCancel(ctx)
+		scope := &recoveryHookScope{cleanups: []func(){release}}
+		defer scope.close()
+		ctx = context.WithValue(ctx, recoveryHookScopeKey{}, scope)
 	}
 	if s.model == nil {
 		return "", recoveryInputError(ctx, "summary_model_missing", fmt.Errorf("no model configured for summarization for session %s", sess.ID))
@@ -704,6 +699,9 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 	// Extract conversation text from events. Use filtered events for summarization
 	// to skip recent events while ensuring proper context.
 	selection := s.selectSummaryEvents(ctx, sess)
+	if preTailoring && (!selection.effective || selection.boundary.IsZero()) {
+		return "", recoveryInputError(ctx, "no_persisted_anchor", errors.New("no persisted recovery boundary for selected history"))
+	}
 	eventsToSummarize := selection.events
 	conversationEvents := eventsToSummarize
 	conversationBoundaries := selection.boundaries
@@ -746,23 +744,27 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		ctx = contextWithModelVisibleItems(ctx, selection.itemIndexes)
 	}
 
+	// Neither prefix selection nor tool projection can reconstruct a
+	// PreSummaryHook's edits from the original events. Model callbacks run
+	// later, on the final request, and do not prevent either operation.
+	canRebuildSource := s.preHook == nil
 	source := &summarySource{
-		input:            input,
-		boundaryEvents:   eventsToSummarize,
-		boundary:         selection.boundary,
-		hasBoundary:      selection.effective && !selection.boundary.IsZero(),
-		prefixEvents:     conversationEvents,
-		prefixTexts:      conversationEventTexts,
-		prefixBoundaries: conversationBoundaries,
-		// Pre-summary hooks may rewrite the source text independently of the
-		// event slice. Without an explicit mapping, advancing a partial event
-		// boundary would not prove what the model actually summarized.
-		allowPrefix:         s.preHook == nil,
-		allowToolProjection: preTailoring && s.hasDefaultToolProjection(),
+		input:               input,
+		boundaryEvents:      eventsToSummarize,
+		boundary:            selection.boundary,
+		hasBoundary:         selection.effective && !selection.boundary.IsZero(),
+		prefixEvents:        conversationEvents,
+		prefixTexts:         conversationEventTexts,
+		prefixBoundaries:    conversationBoundaries,
+		allowPrefix:         canRebuildSource,
+		allowToolProjection: preTailoring && canRebuildSource && s.toolResultFormatter == nil && s.toolCallFormatter == nil,
 	}
 	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate summary for session %s: %w", sess.ID, err)
+	}
+	if preTailoring && ctx.Err() != nil {
+		return "", ctx.Err()
 	}
 	return s.finalizeSummary(ctx, sess, source, summaryText)
 }
@@ -2445,6 +2447,8 @@ func inheritReportContext(next context.Context, current context.Context) context
 	if next == nil {
 		return current
 	}
+	next = inheritRecoveryHookLifetime(next, current)
+	next = summaryview.InheritPreTailoringView(next, current)
 	next = isummarycontext.InheritModelCallBudget(next, current)
 	next = isummarycontext.InheritModelCallRecorder(next, current)
 	next = isummarycontext.InheritTriggerRecorder(next, current)

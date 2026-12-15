@@ -165,7 +165,7 @@ func safeSummaryPrefixEndsForSource(source *summarySource) ([]int, error) {
 		len(source.prefixBoundaries) != len(source.prefixEvents) {
 		return nil, errors.New("summary prefix boundary does not match events")
 	}
-	ends := safeSummaryPrefixEnds(source.prefixEvents)
+	ends := safeSummaryPrefixEnds(source.prefixEvents, source.prefixBoundaries)
 	if source.prefixBoundaries != nil {
 		mappedEnds := ends[:0]
 		for _, end := range ends {
@@ -222,7 +222,7 @@ func joinSummaryEventTexts(texts []string) string {
 
 // safeSummaryPrefixEnds returns exclusive event indexes where the raw tail
 // can begin without splitting a response stream or a tool call/result round.
-func safeSummaryPrefixEnds(events []event.Event) []int {
+func safeSummaryPrefixEnds(events []event.Event, boundaries []summaryview.Boundary) []int {
 	pendingToolCalls := make(map[string]struct{})
 	seenToolCalls := make(map[string]struct{})
 	hasUnmatchableToolCall := false
@@ -247,8 +247,9 @@ func safeSummaryPrefixEnds(events []event.Event) []int {
 			delete(pendingToolCalls, id)
 		}
 
-		if hasUnmatchableToolCall || len(pendingToolCalls) != 0 ||
-			!canEndSummaryPrefix(events, i) {
+		mapped := len(boundaries) == len(events) &&
+			boundaries[i].EventID != "" && !boundaries[i].Timestamp.IsZero()
+		if hasUnmatchableToolCall || len(pendingToolCalls) != 0 || !canEndSummaryPrefix(events, i, mapped) {
 			continue
 		}
 		ends = append(ends, i+1)
@@ -256,9 +257,12 @@ func safeSummaryPrefixEnds(events []event.Event) []int {
 	return ends
 }
 
-func canEndSummaryPrefix(events []event.Event, index int) bool {
+func canEndSummaryPrefix(events []event.Event, index int, hasBoundary bool) bool {
 	evt := events[index]
-	if evt.ID == "" || evt.Timestamp.IsZero() || evt.Response == nil ||
+	if !hasBoundary && (evt.ID == "" || evt.Timestamp.IsZero()) {
+		return false
+	}
+	if evt.Response == nil ||
 		!evt.Response.IsValidContent() || evt.Response.IsPartial ||
 		evt.Response.IsUserMessage() ||
 		summaryResponseHasRole(evt.Response, model.RoleSystem) ||

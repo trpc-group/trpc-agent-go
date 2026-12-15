@@ -9,6 +9,7 @@ package summary
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	isummarycontext "trpc.group/trpc-go/trpc-agent-go/session/internal/summarycontext"
 	isummaryscope "trpc.group/trpc-go/trpc-agent-go/session/internal/summaryscope"
 )
 
@@ -55,7 +57,7 @@ func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session
 	summaryview.AttachProjection(inv, &summaryview.View{SessionID: sess.ID, FilterKey: "app", Items: items})
 	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8000)
 	require.True(t, summaryview.CanRetainPreTailoring(inv))
-	summaryview.RetainForAsyncRecovery(inv, 0)
+	summaryview.RetainForAsyncRecovery(inv)
 	summaryview.InvalidateBinding(inv)
 	v, ok := summaryview.SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
@@ -171,7 +173,6 @@ func TestPreTailoringToolProjectionNeverChangesNormalOrCustom(t *testing.T) {
 		option       Option
 	}{
 		{name: "unmarked", disableScope: true},
-		{name: "before model callback configured", option: WithModelCallbacks(&model.Callbacks{})},
 		{name: "custom tool formatter", option: WithToolResultFormatter(defaultToolResultFormatter)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,44 +240,141 @@ func TestPreTailoringMultipleMatchedToolResults(t *testing.T) {
 	require.NotContains(t, events[4].Response.Choices[0].Message.Content, summaryToolMiddleOmitted)
 }
 
-func TestPreTailoringSummaryInputHooksCannotAdvanceCutoff(t *testing.T) {
-	for _, name := range []string{"pre-summary", "before-model"} {
-		t.Run(name, func(t *testing.T) {
-			sess, ctx := scopedToolProjectionFixture(t, "SMALL_MAPPED_INPUT")
-			capture := &cacheSafeCaptureModel{response: "summary", contextWindow: 100_000}
-			invoked := false
-			var option Option
-			switch name {
-			case "pre-summary":
-				option = WithPreSummaryHook(func(*PreSummaryHookContext) error {
-					invoked = true
-					return nil
-				})
-			case "before-model":
-				option = WithModelCallbacks(&model.Callbacks{BeforeModel: []model.BeforeModelCallbackStructured{
-					func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
-						invoked = true
-						args.Request.Messages = []model.Message{model.NewUserMessage("REWRITTEN")}
-						return nil, nil
-					},
-				}})
-			}
-			s := NewSummarizer(capture, option)
-			_, err := s.Summarize(ctx, sess)
-			require.ErrorContains(t, err, "pre-tailoring summary input hooks are unsupported")
-			require.False(t, invoked)
-			require.Nil(t, capture.request)
-			require.Empty(t, sess.State[lastIncludedEventIDKey])
+func TestPreTailoringPreSummaryHookRetriesPreparedText(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, "ORIGINAL_TOOL_RESULT")
+	view, ok := summaryview.FromContext(ctx)
+	require.True(t, ok)
+	view.Items = view.Items[:4]
+	view.PreviousSummary = strings.Repeat("previous ", 650)
+	ctx = isummarycontext.WithPreviousSummary(summaryview.ContextWithView(ctx, view), view.PreviousSummary)
+	ctx, budget := isummarycontext.WithModelCallBudget(ctx, 2)
+	capture := &retrySummaryModel{contextWindow: 100_000, inputBudget: 2000, responses: []*model.Response{
+		{Done: true, Error: &model.ResponseError{Type: "context_length_exceeded"}},
+		{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("compacted")}}},
+	}}
+	hookCalls := 0
+	s := NewSummarizer(capture, WithCacheSafeForking(true),
+		WithPrompt("Previous: {previous_summary}\nConversation: {conversation_text}"),
+		WithCacheSafeForkPrompt("Summarize the conversation above."),
+		WithPreSummaryHook(func(in *PreSummaryHookContext) error {
+			hookCalls++
+			require.Contains(t, in.Text, "ORIGINAL_TOOL_RESULT")
+			require.NotContains(t, in.Text, "LATEST_STAYS_RAW")
+			in.Text = "PROCESSED_CONVERSATION"
+			in.Ctx = ContextWithCacheSafeForkRequest(context.Background(), &model.Request{
+				Messages: []model.Message{model.NewUserMessage("UNRELATED_PARENT")},
+			})
+			return nil
+		}))
 
-			_, err = s.Summarize(context.Background(), sess)
-			require.NoError(t, err)
-			require.True(t, invoked)
-			require.NotNil(t, capture.request)
+	got, err := s.Summarize(ctx, sess)
+	require.NoError(t, err)
+	require.Equal(t, "compacted", got)
+	require.Equal(t, 1, hookCalls)
+	require.Len(t, capture.requests, 2)
+	require.Zero(t, budget.Remaining())
+	for _, request := range capture.requests {
+		require.Len(t, request.Messages, 1)
+		text := request.Messages[0].Content
+		require.Contains(t, text, "PROCESSED_CONVERSATION")
+		require.NotContains(t, text, "ORIGINAL_TOOL_RESULT")
+	}
+	require.NotContains(t, capture.requests[0].Messages[0].Content, summaryPreviousOmitted)
+	require.Contains(t, capture.requests[1].Messages[0].Content, summaryPreviousOmitted)
+	require.Equal(t, "final", string(sess.State[lastIncludedEventIDKey]))
+}
+
+func TestPreTailoringPreSummaryHookCannotRebuildOriginalEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		words, wantModelCalls int
+	}{
+		{name: "oversized before calling model", words: 3000},
+		{name: "oversized for smaller retry budget", words: 560, wantModelCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("ORIGINAL_RESULT ", 3000))
+			capture := &retrySummaryModel{contextWindow: 100_000, inputBudget: 2000, responses: []*model.Response{
+				{Done: true, Error: &model.ResponseError{Type: "context_length_exceeded"}},
+				{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("must not write")}}},
+			}}
+			hookCalls := 0
+			s := NewSummarizer(capture, WithPrompt("Conversation: {conversation_text}"),
+				WithPreSummaryHook(func(in *PreSummaryHookContext) error {
+					hookCalls++
+					in.Text = strings.Repeat("processed ", tc.words)
+					return nil
+				}))
+			sess.SetState(lastIncludedEventIDKey, []byte("previous"))
+			_, err := s.Summarize(ctx, sess)
+			require.ErrorContains(t, err, "refusing to omit unsummarized conversation")
+			require.Equal(t, 1, hookCalls)
+			require.Len(t, capture.requests, tc.wantModelCalls)
+			require.Equal(t, "previous", string(sess.State[lastIncludedEventIDKey]))
 		})
 	}
 }
 
-func TestPreTailoringInputDiagnosticsFixedBudgetAndHooks(t *testing.T) {
+func TestPreTailoringPreSummaryHookPreservesErrorPolicy(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		abort bool
+	}{
+		{name: "ignore by default"},
+		{name: "abort when configured", abort: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			sess, ctx := scopedToolProjectionFixture(t, "ORIGINAL_TOOL_RESULT")
+			capture := &cacheSafeCaptureModel{response: "compacted", contextWindow: 100_000}
+			hookErr := errors.New("enrichment failed")
+			opts := []Option{WithPreSummaryHook(func(in *PreSummaryHookContext) error {
+				in.Text = "FAILED_REWRITE"
+				return hookErr
+			})}
+			if mode.abort {
+				opts = append(opts, WithSummaryHookAbortOnError(true))
+			}
+			got, err := NewSummarizer(capture, opts...).Summarize(ctx, sess)
+			if mode.abort {
+				require.ErrorIs(t, err, hookErr)
+				require.Nil(t, capture.request)
+				require.Empty(t, sess.State[lastIncludedEventIDKey])
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "compacted", got)
+			require.Contains(t, capture.request.Messages[0].Content, "ORIGINAL_TOOL_RESULT")
+			require.NotContains(t, capture.request.Messages[0].Content, "FAILED_REWRITE")
+			require.Equal(t, "final", string(sess.State[lastIncludedEventIDKey]))
+		})
+	}
+}
+
+func TestPreTailoringBeforeModelStillChecksBudget(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, "SMALL_TOOL_RESULT")
+	ctx, budget := isummarycontext.WithModelCallBudget(ctx, 2)
+	capture := &cacheSafeCaptureModel{response: "must not write", contextWindow: 100_000}
+	called := false
+	callbacks := model.NewCallbacks().RegisterBeforeModel(
+		func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			called = true
+			args.Request.Messages = []model.Message{model.NewUserMessage(strings.Repeat("expanded ", 3000))}
+			return &model.BeforeModelResult{Context: context.Background()}, nil
+		},
+	)
+	s := NewSummarizer(capture, WithRequestInputTokenBudget(2000), WithModelCallbacks(callbacks))
+
+	_, err := s.Summarize(ctx, sess)
+	var input *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &input)
+	require.Equal(t, "validate_final_input", input.Detail)
+	require.True(t, called)
+	require.Nil(t, capture.request)
+	require.Equal(t, 2, budget.Remaining())
+	require.Empty(t, sess.State[lastIncludedEventIDKey])
+}
+
+func TestPreTailoringInputDiagnosticsFixedBudget(t *testing.T) {
 	sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 8000))
 	m := &cacheSafeCaptureModel{response: "not used", contextWindow: 100_000}
 	s := NewSummarizer(m, WithRequestInputTokenBudget(1)).(*sessionSummarizer)
@@ -287,14 +385,21 @@ func TestPreTailoringInputDiagnosticsFixedBudgetAndHooks(t *testing.T) {
 	require.Greater(t, input.FixedPromptTokens, input.InputBudget)
 	require.Nil(t, m.request)
 	require.Empty(t, sess.State[lastIncludedEventIDKey])
+}
 
-	s = NewSummarizer(m, WithPreSummaryHook(func(*PreSummaryHookContext) error {
-		t.Fatal("recovery must not start using this hook")
-		return nil
-	})).(*sessionSummarizer)
-	_, err = s.Summarize(ctx, sess)
-	require.ErrorAs(t, err, &input)
-	require.Equal(t, "summary_input_hooks_unsupported", input.Detail)
-	require.Nil(t, m.request)
-	require.Empty(t, sess.State[lastIncludedEventIDKey])
+func TestPreTailoringDoesNotCallModelForPreviousSummaryOnly(t *testing.T) {
+	sess, ctx := scopedToolProjectionFixture(t, "existing result")
+	view, ok := summaryview.FromContext(ctx)
+	require.True(t, ok)
+	view.PreviousSummary = "stored checkpoint"
+	ctx = isummarycontext.WithPreviousSummary(summaryview.ContextWithView(ctx, view), view.PreviousSummary)
+	capture := &cacheSafeCaptureModel{response: "must not be called", contextWindow: 100_000}
+	s := NewSummarizer(capture, WithPrompt("Before: {previous_summary} After: {conversation_text}"),
+		WithSkipRecentContext(func(_ context.Context, events []event.Event) int { return len(events) }))
+
+	_, err := s.Summarize(ctx, sess)
+	var failure *summarydiag.PreTailoringInputError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "no_persisted_anchor", failure.Detail)
+	require.Nil(t, capture.request)
 }

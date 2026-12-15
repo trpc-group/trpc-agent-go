@@ -24,7 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/internal/summarycontext"
 )
 
-func asyncApprovedJob(t *testing.T, maxCalls int) (*summaryJob, *summaryview.View) {
+func asyncApprovedJob(t *testing.T) (*summaryJob, *summaryview.View) {
 	t.Helper()
 	live := &session.Session{ID: "scope", AppName: "app", UserID: "user"}
 	inv := agent.NewInvocation()
@@ -50,7 +50,7 @@ func asyncApprovedJob(t *testing.T, maxCalls int) (*summaryJob, *summaryview.Vie
 	history.ContentRequestLength = len(messages)
 	summaryview.AttachProjection(inv, history)
 	summaryview.Finalize(inv, &model.Request{Messages: messages}, 8200)
-	summaryview.RetainForAsyncRecovery(inv, maxCalls)
+	summaryview.RetainForAsyncRecovery(inv)
 	summaryview.InvalidateBinding(inv)
 	view, ok := summaryview.SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
@@ -60,33 +60,42 @@ func asyncApprovedJob(t *testing.T, maxCalls int) (*summaryJob, *summaryview.Vie
 	return &summaryJob{ctx: ctx, filterKey: "app", session: live}, view
 }
 
-func TestPreTailoringModelCallLimitClamps(t *testing.T) {
-	for _, tc := range []struct{ requested, want int }{{-1, 2}, {0, 2}, {1, 1}, {3, 3}, {4, 4}, {99, 4}} {
-		require.Equal(t, tc.want, preTailoringMaxCalls(tc.requested))
-	}
+func TestAdvancePreTailoringViewConsumesWholeProjectedGroup(t *testing.T) {
+	at := time.Unix(100, 0)
+	first := summaryview.Boundary{EventID: "A", Timestamp: at}
+	second := summaryview.Boundary{EventID: "B", Timestamp: at.Add(time.Second)}
+	view := &summaryview.View{FilterKey: "scope", Items: []summaryview.Item{
+		{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "call"}}}},
+		{Message: model.NewToolMessage("call", "lookup", "cancelled")},
+		{Message: model.NewAssistantMessage("stopped"), Boundary: first},
+		{Message: model.NewAssistantMessage("next group"), Boundary: second},
+	}}
+	stored := &session.Summary{Summary: "committed", Boundary: session.NewSummaryBoundaryWithEventID("scope", at, "A")}
+	require.True(t, advancePreTailoringView(view, stored))
+	require.Len(t, view.Items, 1)
+	require.Equal(t, second, view.Items[0].Boundary)
+	require.Equal(t, stored.Summary, view.PreviousSummary)
 }
 
 func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		max, want   int
+		want        int
 		repeatFirst bool
 		outcomes    []PersistResult
 		failAt      int
 	}{
-		{"default two", 0, 2, false, []PersistResult{PersistStored, PersistStored}, 0},
-		{"one", 1, 1, false, []PersistResult{PersistStored}, 0},
-		{"three", 3, 3, false, []PersistResult{PersistStored, PersistStored, PersistStored}, 0},
-		{"first retry consumes default budget", 0, 1, true, []PersistResult{PersistStored}, 0},
-		{"stale first stops", 3, 1, false, []PersistResult{PersistStale}, 0},
-		{"unknown first stops", 3, 1, false, []PersistResult{PersistUnknown}, 0},
-		{"confirmed first, unknown second stops", 3, 2, false, []PersistResult{PersistStored, PersistUnknown}, 0},
-		{"confirmed first, stale second stops", 3, 2, false, []PersistResult{PersistStored, PersistStale}, 0},
-		{"failed second stops", 3, 2, false, []PersistResult{PersistStored, PersistError}, 2},
-		{"no update stops", 3, 1, false, []PersistResult{PersistNotAttempted}, 0},
+		{"default two", 2, false, []PersistResult{PersistStored, PersistStored}, 0},
+		{"first retry consumes default budget", 1, true, []PersistResult{PersistStored}, 0},
+		{"stale first stops", 1, false, []PersistResult{PersistStale}, 0},
+		{"unknown first stops", 1, false, []PersistResult{PersistUnknown}, 0},
+		{"confirmed first, unknown second stops", 2, false, []PersistResult{PersistStored, PersistUnknown}, 0},
+		{"confirmed first, stale second stops", 2, false, []PersistResult{PersistStored, PersistStale}, 0},
+		{"failed second stops", 2, false, []PersistResult{PersistStored, PersistError}, 2},
+		{"no update stops", 1, false, []PersistResult{PersistNotAttempted}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job, original := asyncApprovedJob(t, tc.max)
+			job, original := asyncApprovedJob(t)
 			calls := 0
 			var durable *session.Summary
 			jobErr := errors.New("fixture write ACK lost")
@@ -146,7 +155,7 @@ func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {
 }
 
 func TestPreTailoringDoesNotCommitUnmappedSummary(t *testing.T) {
-	job, view := asyncApprovedJob(t, 0)
+	job, view := asyncApprovedJob(t)
 	m := &fakeSummarizer{allow: true, out: "not attested to a source prefix"}
 	updated, err := SummarizeSession(job.ctx, m, job.session, job.filterKey, true)
 	require.NoError(t, err)
@@ -180,7 +189,7 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			job, _ := asyncApprovedJob(t, tc.max)
+			job, _ := asyncApprovedJob(t)
 			if tc.stop == "canceled" {
 				ctx, cancel := context.WithCancel(job.ctx)
 				cancel()
@@ -275,7 +284,7 @@ func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
 			logs := captureLogs(t)
-			job, _ := asyncApprovedJob(t, 0)
+			job, _ := asyncApprovedJob(t)
 			w := NewAsyncSummaryWorker(AsyncSummaryConfig{
 				PreTailoringWrites: true, Summarizer: &fakeSummarizer{allow: true},
 			})
@@ -299,7 +308,7 @@ func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
 }
 
 func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
-	job, original := asyncApprovedJob(t, 1)
+	job, original := asyncApprovedJob(t)
 	var starts []summaryview.Boundary
 	var expectedTexts []string
 	temporary := errors.New("temporary summary failure")
@@ -346,9 +355,9 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 
 	// A different range may advance, but a bounded partial write is not
 	// proof of completion. It must not suppress a later job for that range.
-	require.NoError(t, worker.runJob(withEnd(4, job.session)))
-	require.NoError(t, worker.runJob(withEnd(4, job.session)))
-	require.Len(t, starts, 4)
+	require.NoError(t, worker.runJob(withEnd(6, job.session)))
+	require.NoError(t, worker.runJob(withEnd(6, job.session)))
+	require.Len(t, starts, 6)
 	require.Equal(t, original.Items[0].Boundary, starts[2])
 	require.Empty(t, expectedTexts[2])
 
@@ -356,17 +365,17 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 	recreated := job.session.Clone()
 	recreated.CreatedAt = recreated.CreatedAt.Add(time.Second)
 	require.NoError(t, worker.runJob(withEnd(2, recreated)))
-	require.Equal(t, original.Items[0].Boundary, starts[4])
-	require.Empty(t, expectedTexts[4])
+	require.Equal(t, original.Items[0].Boundary, starts[6])
+	require.Empty(t, expectedTexts[6])
 	other := job.session.Clone()
 	other.UserID = "another user"
 	require.NoError(t, worker.runJob(withEnd(2, other)))
-	require.Equal(t, original.Items[0].Boundary, starts[5])
-	require.Empty(t, expectedTexts[5])
+	require.Equal(t, original.Items[0].Boundary, starts[7])
+	require.Empty(t, expectedTexts[7])
 }
 
 func TestPreTailoringWorkerRefusesUnavailableOrMissingProof(t *testing.T) {
-	job, _ := asyncApprovedJob(t, 0)
+	job, _ := asyncApprovedJob(t)
 	call := func(context.Context, *session.Session, string, bool) error {
 		t.Fatal("no summary call should be dispatched")
 		return nil

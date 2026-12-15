@@ -196,9 +196,9 @@ jobs:
           m=trpc.group/trpc-go/trpc-agent-go
           common="$m/agent/llmagent,$m/internal/flow/llmflow,$m/internal/modelrequest,$m/internal/state/summaryview,$m/internal/summarydiag,$m/model,$m/model/internal/modeltailoring,$m/model/internal/tailoringproof,$m/model/openai,$m/runner,$m/session/internal/summary,$m/session/internal/summarycontext,$m/session/summary"
           (cd session/mysql && go test -coverpkg="$common,$m/session/mysql" -coverprofile=coverage.out . \
-            -run 'TestMinimalAsyncSummary|TestBoundedAsyncSummary|TestPerAgentAsyncSummary|TestPreTailoringSingleInvocation')
+            -run 'TestMinimalAsyncSummary|TestBoundedAsyncSummary|TestPreTailoringSingleInvocation')
           (cd session/redis && go test -coverpkg="$common,$m/session/redis,$m/session/redis/internal/..." -coverprofile=coverage.out . \
-            -run 'TestMinimalAsyncSummary|TestPerAgentAsyncSummary|TestPreTailoringSingleInvocation')
+            -run 'TestMinimalAsyncSummary|TestPreTailoringSingleInvocation')
           for store in mysql redis; do
             sed "s@^$m/@./@" "session/$store/coverage.out" > "coverage-summary-recovery-$store.out"
           done

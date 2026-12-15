@@ -20,11 +20,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/internal/summarycontext"
 )
 
-const (
-	// DefaultPreTailoringSummaryMaxCalls bounds usual jobs to one pass plus a continuation.
-	DefaultPreTailoringSummaryMaxCalls = 2
-	maxPreTailoringSummaryCalls        = 4
-)
+// recoveryModelCallLimit bounds each job, including framework retries.
+const recoveryModelCallLimit = 2
 
 type preTailoringAttemptKey struct{}
 
@@ -49,13 +46,6 @@ func PreTailoringExpectedSummary(ctx context.Context) (*session.Summary, bool) {
 		return a.expected.Clone(), true
 	}
 	return nil, false
-}
-
-func preTailoringMaxCalls(n int) int {
-	if n <= 0 {
-		return DefaultPreTailoringSummaryMaxCalls
-	}
-	return min(n, maxPreTailoringSummaryCalls)
 }
 
 // ReportPreTailoringQueueUnavailable reports a skipped recovery dispatch without
@@ -99,7 +89,7 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		expected = writeSession.Summaries[job.filterKey].Clone()
 	}
 	ctx = contextWithAsyncSummaryDispatch(agent.NewInvocationContext(ctx, agent.NewInvocation()))
-	limit := preTailoringMaxCalls(view.PreTailoringSummaryMaxCalls())
+	limit := recoveryModelCallLimit
 	ctx, budget := summarycontext.WithModelCallBudget(ctx, limit)
 	result := summarydiag.PreTailoringResult{Stage: "worker", ModelCallLimit: limit}
 	defer func() {

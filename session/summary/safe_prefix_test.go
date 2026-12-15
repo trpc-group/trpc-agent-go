@@ -268,7 +268,7 @@ func TestSessionSummarizer_SafePrefixPreservesToolRounds(t *testing.T) {
 		),
 	}
 
-	require.Equal(t, []int{4, 5}, safeSummaryPrefixEnds(events))
+	require.Equal(t, []int{4, 5}, safeSummaryPrefixEnds(events, nil))
 }
 
 func TestSessionSummarizer_SafePrefixFormatsEachToolPayloadOnce(t *testing.T) {
@@ -502,7 +502,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 		}
 		events[1].Response.IsPartial = true
 
-		require.Equal(t, []int{3}, safeSummaryPrefixEnds(events))
+		require.Equal(t, []int{3}, safeSummaryPrefixEnds(events, nil))
 	})
 
 	t.Run("delta tool round stays together", func(t *testing.T) {
@@ -532,7 +532,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 			},
 		}
 
-		require.Equal(t, []int{2}, safeSummaryPrefixEnds(events))
+		require.Equal(t, []int{2}, safeSummaryPrefixEnds(events, nil))
 	})
 
 	t.Run("anonymous tool call stays open", func(t *testing.T) {
@@ -558,7 +558,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 			),
 		}
 
-		require.Equal(t, []int{1}, safeSummaryPrefixEnds(events))
+		require.Equal(t, []int{1}, safeSummaryPrefixEnds(events, nil))
 	})
 
 	t.Run("reused tool call ID stays ambiguous", func(t *testing.T) {
@@ -600,7 +600,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 			),
 		}
 
-		require.Equal(t, []int{2}, safeSummaryPrefixEnds(events))
+		require.Equal(t, []int{2}, safeSummaryPrefixEnds(events, nil))
 	})
 
 	t.Run("unstable events are not cut points", func(t *testing.T) {
@@ -615,7 +615,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 
 		require.Empty(
 			t,
-			safeSummaryPrefixEnds([]event.Event{missingID, missingTimestamp}),
+			safeSummaryPrefixEnds([]event.Event{missingID, missingTimestamp}, nil),
 		)
 	})
 
@@ -625,7 +625,7 @@ func TestSafeSummaryPrefixEnds_RejectsIncompleteBoundaries(t *testing.T) {
 			"instruction", now,
 		)
 
-		require.Empty(t, safeSummaryPrefixEnds([]event.Event{evt}))
+		require.Empty(t, safeSummaryPrefixEnds([]event.Event{evt}, nil))
 	})
 }
 

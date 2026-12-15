@@ -113,7 +113,6 @@ type Options struct {
 	BaseModelResolver               BaseModelResolver
 	ModelSelector                   agent.ModelSelector
 	SyncSummaryIntraRun             bool
-	PreTailoringSummaryMaxCalls     int
 	EnableContextCompaction         bool
 	ContextCompactionThresholdRatio float64
 	ToolActivationApplier           ToolActivationApplier
@@ -146,7 +145,6 @@ type Flow struct {
 	baseModelResolver               BaseModelResolver
 	modelSelector                   agent.ModelSelector
 	syncSummaryIntraRun             bool
-	preTailoringSummaryMaxCalls     int
 	enableContextCompaction         bool
 	contextCompactionThresholdRatio float64
 	toolActivationApplier           ToolActivationApplier
@@ -186,16 +184,15 @@ func New(
 	opts Options,
 ) *Flow {
 	return &Flow{
-		requestProcessors:           requestProcessors,
-		responseProcessors:          responseProcessors,
-		channelBufferSize:           opts.ChannelBufferSize,
-		modelCallbacks:              opts.ModelCallbacks,
-		baseModelResolver:           opts.BaseModelResolver,
-		modelSelector:               opts.ModelSelector,
-		syncSummaryIntraRun:         opts.SyncSummaryIntraRun,
-		preTailoringSummaryMaxCalls: opts.PreTailoringSummaryMaxCalls,
-		enableContextCompaction:     opts.EnableContextCompaction,
-		toolActivationApplier:       opts.ToolActivationApplier,
+		requestProcessors:       requestProcessors,
+		responseProcessors:      responseProcessors,
+		channelBufferSize:       opts.ChannelBufferSize,
+		modelCallbacks:          opts.ModelCallbacks,
+		baseModelResolver:       opts.BaseModelResolver,
+		modelSelector:           opts.ModelSelector,
+		syncSummaryIntraRun:     opts.SyncSummaryIntraRun,
+		enableContextCompaction: opts.EnableContextCompaction,
+		toolActivationApplier:   opts.ToolActivationApplier,
 		contextCompactionThresholdRatio: normalizeContextCompactionThresholdRatio(
 			opts.ContextCompactionThresholdRatio,
 		),
@@ -2957,6 +2954,7 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 				return
 			}
 			var reason string
+			var rejected *summarydiag.InputProofItem
 			if record.OverBudgetInputTokens > 0 {
 				switch {
 				case mismatchedPreTailoring:
@@ -2964,7 +2962,7 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 				case recoverPreTailoring && record.PreTailoringRejection != "":
 					reason = record.PreTailoringRejection
 				case recoverPreTailoring:
-					reason = summaryview.RetainForAsyncRecovery(invocation, f.preTailoringSummaryMaxCalls)
+					reason, rejected = summaryview.RetainForAsyncRecovery(invocation)
 				}
 			}
 			if !record.Unchanged {
@@ -2981,6 +2979,7 @@ func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *age
 				summarydiag.PreTailoringResult{
 					Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1,
 					MainInputTokens: record.OverBudgetInputTokens, MainInputBudget: record.MaxInputTokens,
+					RejectedItem: rejected,
 				}.Report(ctx)
 			}
 			if record.Unchanged {

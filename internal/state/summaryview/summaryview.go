@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -103,12 +104,11 @@ type View struct {
 	Bound                  bool
 	// BindingReason explains the current value of Bound. It is set at every
 	// stage that decides or invalidates the binding.
-	BindingReason               string
-	exactBinding                bool
-	preTailoring                bool
-	normalizationAsyncOnly      bool
-	preTailoringSummaryMaxCalls int
-	preTailoringRun             *PreTailoringRun
+	BindingReason          string
+	exactBinding           bool
+	preTailoring           bool
+	normalizationAsyncOnly bool
+	preTailoringRun        *PreTailoringRun
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -466,9 +466,9 @@ func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool 
 // RetainForAsyncRecovery freezes the authorized historical view. Budget
 // pressure tells the caller when to use it, not which history is authorized.
 // It does not change the binding of the ordinary model-visible view.
-func RetainForAsyncRecovery(inv *agent.Invocation, maxCalls int) string {
+func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputProofItem) {
 	if !CanRetainPreTailoring(inv) {
-		return ""
+		return "", nil
 	}
 	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
 	retained := *state.view
@@ -477,30 +477,39 @@ func RetainForAsyncRecovery(inv *agent.Invocation, maxCalls int) string {
 		lastUser--
 	}
 	if lastUser <= 0 {
-		return ""
+		return "", nil
 	}
-	items, reason := recoverableHistory(retained.Items[:lastUser], retained.FilterKey, inv.Branch, retained.PreviousSummary != "")
-	if reason != "" {
-		return "historical_scope_mismatch:" + reason
+	var items []Item
+	var reason string
+	if loaded, ok := agent.GetStateValue[*loadedHistoryState](inv, loadedHistoryStateKey); ok {
+		items, reason = recoverableLoadedHistory(inv, &retained, retained.Items[:lastUser], loaded.history)
+		if reason != "" {
+			return reason, nil
+		}
+	} else {
+		var rejected *summarydiag.InputProofItem
+		items, reason, rejected = recoverableHistory(retained.Items[:lastUser], retained.FilterKey, inv.Branch, retained.PreviousSummary != "")
+		if reason != "" {
+			return "historical_scope_mismatch:" + reason, rejected
+		}
 	}
 	retained.Items = items
 	if len(retained.Items) == 0 {
-		return ""
+		return "", nil
 	}
-	if !completeToolPairs(retained.Items) {
-		return "incomplete_historical_tool_group"
+	if detail, rejected := toolPairRejection(retained.Items); detail != "" {
+		return "incomplete_historical_tool_group:" + detail, rejected
 	}
 	retained.preTailoring = true
 	retained.preTailoringRun, _ = agent.GetStateValue[*PreTailoringRun](inv, preTailoringRunKey)
-	retained.preTailoringSummaryMaxCalls = maxCalls
 	retained.BindingReason = BindingReasonPreTailoring
 	storePreTailoringCandidate(inv, &retained)
-	return ""
+	return "", nil
 }
 
 // recoverableHistory validates historical event ownership and removes only
 // previously summarized user anchors from the recovery copy.
-func recoverableHistory(items []Item, filter, branch string, hasPreviousSummary bool) ([]Item, string) {
+func recoverableHistory(items []Item, filter, branch string, hasPreviousSummary bool) ([]Item, string, *summarydiag.InputProofItem) {
 	var withoutAnchors []Item
 	for i, item := range items {
 		e := item.EffectiveEvent
@@ -515,16 +524,26 @@ func recoverableHistory(items []Item, filter, branch string, hasPreviousSummary 
 			continue
 		}
 		if reason := historicalScopeRejection(item, filter, branch); reason != "" {
-			return nil, reason
+			return nil, reason, inputProofItem(i, item)
 		}
 		if withoutAnchors != nil {
 			withoutAnchors = append(withoutAnchors, item)
 		}
 	}
 	if withoutAnchors != nil {
-		return withoutAnchors, ""
+		return withoutAnchors, "", nil
 	}
-	return items, ""
+	return items, "", nil
+}
+
+func inputProofItem(index int, item Item) *summarydiag.InputProofItem {
+	role := item.Message.Role
+	switch role {
+	case model.RoleUser, model.RoleAssistant, model.RoleTool, model.RoleSystem:
+	default:
+		role = "other"
+	}
+	return &summarydiag.InputProofItem{Index: index, Role: string(role), FilterKeyEmpty: item.EffectiveEvent.FilterKey == ""}
 }
 
 // Check ownership first: an apparent covered-user marker is not proof of scope.
@@ -552,27 +571,46 @@ func historicalScopeRejection(item Item, filter, branch string) string {
 	return ""
 }
 
-func completeToolPairs(items []Item) bool {
+// toolPairRejection reports the first existing pairing failure in the
+// retained projection. A missing result at the end has no detecting item.
+func toolPairRejection(items []Item) (string, *summarydiag.InputProofItem) {
 	seen, pending := make(map[string]bool), make(map[string]bool)
-	for _, item := range items {
+	reject := func(detail string, index int) (string, *summarydiag.InputProofItem) {
+		var proof *summarydiag.InputProofItem
+		if index < len(items) {
+			proof = inputProofItem(index, items[index])
+		} else {
+			proof = &summarydiag.InputProofItem{Index: -1}
+		}
+		count := len(pending)
+		proof.PendingToolCalls = &count
+		return detail, proof
+	}
+	for index, item := range items {
 		m := item.Message
 		if m.Role == model.RoleUser && len(pending) > 0 {
-			return false
+			return reject("missing_tool_result", index)
 		}
 		for _, call := range m.ToolCalls {
-			if m.Role != model.RoleAssistant || call.ID == "" || seen[call.ID] {
-				return false
+			if m.Role != model.RoleAssistant || call.ID == "" {
+				return reject("invalid_tool_call", index)
+			}
+			if seen[call.ID] {
+				return reject("duplicate_tool_call", index)
 			}
 			seen[call.ID], pending[call.ID] = true, true
 		}
 		if m.Role == model.RoleTool {
 			if m.ToolID == "" || !pending[m.ToolID] {
-				return false
+				return reject("unmatched_tool_result", index)
 			}
 			delete(pending, m.ToolID)
 		}
 	}
-	return len(pending) == 0
+	if len(pending) > 0 {
+		return reject("missing_tool_result", len(items))
+	}
+	return "", nil
 }
 
 // MarkPreTailoringRejected remembers an input-proof rejection for this
@@ -635,15 +673,6 @@ func IsPreTailoring(ctx context.Context) bool {
 	return v != nil && v.preTailoring
 }
 
-// PreTailoringSummaryMaxCalls returns the agent's optional per-job setting.
-// A zero value requests the worker default.
-func (v *View) PreTailoringSummaryMaxCalls() int {
-	if v == nil || !v.preTailoring {
-		return 0
-	}
-	return v.preTailoringSummaryMaxCalls
-}
-
 // Snapshot returns an isolated copy of the latest model-visible view.
 func Snapshot(inv *agent.Invocation) (*View, bool) {
 	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
@@ -662,6 +691,20 @@ func ContextWithView(ctx context.Context, view *View) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, contextKey{}, cloneView(view))
+}
+
+// InheritPreTailoringView preserves the worker's approved recovery source
+// when a callback replaces its context. The stored view is immutable and
+// consumers still get isolated copies through FromContext.
+func InheritPreTailoringView(next, current context.Context) context.Context {
+	if next == nil || current == nil {
+		return next
+	}
+	view, _ := current.Value(contextKey{}).(*View)
+	if view == nil || !view.preTailoring || next.Value(contextKey{}) == view {
+		return next
+	}
+	return context.WithValue(next, contextKey{}, view)
 }
 
 // FromContext returns an isolated model-visible view attached to ctx.

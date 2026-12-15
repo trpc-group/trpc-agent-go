@@ -46,6 +46,18 @@ func TestMinimalAsyncSummaryRealRedis(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true})
 	})
+	t.Run("read hook closed a historical tool call", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, readHook: true, summaryCallback: true})
+	})
+	t.Run("read hook preserves a later persisted result", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, readHook: true, summaryCallback: true, lateResult: true})
+	})
+	t.Run("worker timeout survives summary callback context", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, summaryCallback: true, callbackTimeout: true})
+	})
+	t.Run("summary BeforeModel observes oversized tool recovery", func(t *testing.T) {
+		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, expectSummary: true, summaryCallback: true})
+	})
 	t.Run("fixed summary prompt cannot fit", func(t *testing.T) {
 		assertMinimalAsyncSummaryRedis(t, minimalAsyncSummaryFixture{async: true, fixedBudget: true})
 	})
@@ -94,6 +106,10 @@ type minimalAsyncSummaryFixture struct {
 	cropNormalize   bool
 	toolGap         bool
 	fixedBudget     bool
+	readHook        bool
+	lateResult      bool
+	summaryCallback bool
+	callbackTimeout bool
 	multipleTools   bool
 	largeHistory    bool
 }
@@ -174,11 +190,15 @@ func inspectedPrimaryOptions(t *testing.T, server *httptest.Server, rewrite bool
 func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFixture) {
 	t.Helper()
 	toolGap := fixture.toolGap
+	callbackTimeout := fixture.callbackTimeout
 	multipleTools, largeHistory := fixture.multipleTools, fixture.largeHistory
 	url := minimalSummaryRealRedisURL(t)
 	deadline := 25 * time.Second
 	if largeHistory {
 		deadline = 2 * time.Minute
+	}
+	if fixture.readHook {
+		deadline = 10 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	t.Cleanup(cancel)
@@ -194,7 +214,18 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	}
 	mainHTTP, summaryHTTP := make(chan []model.Message, 4), make(chan []model.Message, 4)
 	release := make(chan struct{})
-	server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, release, primaryBudget, summaryBudget)
+	modelCanceled := make(chan struct{})
+	var summaryReply []http.HandlerFunc
+	if callbackTimeout {
+		summaryReply = append(summaryReply, func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+				close(modelCanceled)
+			case <-ctx.Done():
+			}
+		})
+	}
+	server := minimalAsyncSummaryStrictHTTP(t, mainHTTP, summaryHTTP, release, primaryBudget, summaryBudget, summaryReply...)
 	t.Cleanup(func() {
 		select {
 		case <-release:
@@ -204,10 +235,78 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		server.Close()
 	})
 	prefix := "recovery-" + uuid.NewString()
-	svc, err := NewService(
+	summaryThreshold := 1
+	if fixture.readHook || callbackTimeout {
+		summaryThreshold = 1_000_000 // Subsequent reads must not trigger ordinary summary.
+	}
+	summaryOpts := []summary.Option{summary.WithEventThreshold(summaryThreshold), summary.WithRequestInputTokenBudget(summaryBudget)}
+	type timeoutCallbackKey struct{}
+	var sawCallbackValue atomic.Bool
+	summaryModelOpts := []openai.Option{openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)}
+	if callbackTimeout {
+		summaryModelOpts = append(summaryModelOpts, openai.WithOpenAIOptions(openaiopt.WithMiddleware(
+			func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+				sawCallbackValue.Store(req.Context().Value(timeoutCallbackKey{}) == "retained")
+				return next(req)
+			},
+		)))
+	}
+	var summaryCallbackRuns atomic.Int32
+	if fixture.summaryCallback {
+		summaryOpts = append(summaryOpts, summary.WithModelCallbacks(model.NewCallbacks().RegisterBeforeModel(
+			func(_ context.Context, _ *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+				summaryCallbackRuns.Add(1)
+				if callbackTimeout {
+					return &model.BeforeModelResult{Context: context.WithValue(context.Background(), timeoutCallbackKey{}, "retained")}, nil
+				}
+				return nil, nil
+			},
+		)))
+	}
+	svcOpts := []ServiceOpt{
 		WithRedisClientURL(url), WithKeyPrefix(prefix), WithCompatMode(CompatModeNone), WithSessionEventLimit(6100),
-		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", openai.WithAPIKey("mock"),
-			openai.WithBaseURL(server.URL)), summary.WithRequestInputTokenBudget(summaryBudget), summary.WithEventThreshold(1))))
+		WithSummarizer(summary.NewSummarizer(openai.New("gpt-4o", summaryModelOpts...), summaryOpts...))}
+	if callbackTimeout {
+		svcOpts = append(svcOpts, WithSummaryJobTimeout(500*time.Millisecond))
+	}
+	if fixture.readHook {
+		svcOpts = append(svcOpts, WithGetSessionHook(func(_ *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
+			loaded, err := next()
+			if loaded == nil || err != nil {
+				return loaded, err
+			}
+			var hasResult bool
+			for _, original := range loaded.Events {
+				if original.Response == nil {
+					continue
+				}
+				for _, choice := range original.Choices {
+					hasResult = hasResult || (choice.Message.Role == model.RoleTool && choice.Message.ToolID == "read-hook-call")
+				}
+			}
+			var fixed []event.Event
+			for _, original := range loaded.Events {
+				fixed = append(fixed, original)
+				if !hasResult && len(original.GetToolCallIDs()) == 1 && original.GetToolCallIDs()[0] == "read-hook-call" {
+					fixed = append(fixed, event.Event{
+						ID: "transient-result", RequestID: original.RequestID, InvocationID: original.InvocationID,
+						Response: &model.Response{Done: true, Choices: []model.Choice{{
+							Message: model.NewToolMessage("read-hook-call", "lookup", "cancelled by read hook"),
+						}}},
+					})
+					fixed = append(fixed, event.Event{
+						ID: "transient-assistant", RequestID: original.RequestID, InvocationID: original.InvocationID,
+						Response: &model.Response{Done: true, Choices: []model.Choice{{
+							Message: model.NewAssistantMessage("stopped by read hook"),
+						}}},
+					})
+				}
+			}
+			loaded.Events = fixed
+			return loaded, nil
+		}))
+	}
+	svc, err := NewService(svcOpts...)
 	require.NoError(t, err)
 	if !fixture.async {
 		// The public worker-count option uses a positive default, so disable the
@@ -227,18 +326,19 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	t.Cleanup(func() { require.NoError(t, svc.DeleteSession(context.Background(), key)) })
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
-	appendMsg := func(msg model.Message) string {
+	appendScopedMsg := func(msg model.Message, filter, branch string) string {
 		author := "agent"
 		if msg.Role == model.RoleUser {
 			author = "user"
 		}
 		e := event.New("seed", author)
-		e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "seed"
+		e.FilterKey, e.Branch, e.RequestID = filter, branch, "seed"
 		e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
 			Choices: []model.Choice{{Message: msg}}}
 		require.NoError(t, svc.AppendEvent(ctx, sess, e))
 		return e.ID
 	}
+	appendMsg := func(msg model.Message) string { return appendScopedMsg(msg, key.AppName, "agent") }
 	if fixture.cropNormalize {
 		appendMsg(model.NewUserMessage("small preceding question"))
 		appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
@@ -276,7 +376,15 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 			appendMsg(model.NewAssistantMessage(fmt.Sprintf("SMALL ANSWER %d", n)))
 		}
 	}
+	const childBackground = "STORED CHILD BRANCH CONTEXT"
 	end := appendMsg(model.NewAssistantMessage("OLD ROUND END"))
+	if fixture.readHook {
+		end = appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "read-hook-call", Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+		}}})
+		appendScopedMsg(model.NewAssistantMessage(childBackground), key.AppName+event.FilterKeyDelimiter+"child", "agent/child")
+	}
 
 	assertOriginalToolResult := func(stored *session.Session) {
 		t.Helper()
@@ -421,7 +529,29 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	}
 	waitDone(done)
 	require.NotEmpty(t, summaryRequest)
+	if callbackTimeout {
+		select {
+		case <-modelCanceled:
+		case <-ctx.Done():
+			t.Fatal("summary request ignored the worker timeout after replacing its context")
+		}
+		svc.asyncWorker.Stop()
+		require.EqualValues(t, 1, summaryCallbackRuns.Load())
+		require.True(t, sawCallbackValue.Load(), "the SDK request still sees business context values")
+		stored, err := svc.GetSession(ctx, key)
+		require.NoError(t, err)
+		require.Empty(t, stored.Summaries)
+		return
+	}
 	text := summaryRequest[len(summaryRequest)-1].Content
+	if fixture.readHook {
+		require.Contains(t, text, "cancelled by read hook")
+		require.Contains(t, text, "stopped by read hook")
+		require.Contains(t, text, childBackground, "child history is summary context, not the root cursor")
+	}
+	if fixture.summaryCallback {
+		require.EqualValues(t, 1, summaryCallbackRuns.Load())
+	}
 	if toolGap {
 		require.Positive(t, callbackRuns.Load())
 		require.Zero(t, insertedPlaceholder.Load(), "the framework already downgraded this orphan before BeforeModel")
@@ -497,6 +627,15 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		require.True(t, rawMissingCall, "the original missing-result call stays in storage")
 	}
 	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
+	if fixture.readHook {
+		require.NoError(t, r.Close())
+		require.NoError(t, svc.Close())
+		svc, err = NewService(svcOpts...)
+		require.NoError(t, err)
+		r = runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		sess, err = svc.GetSession(ctx, key)
+		require.NoError(t, err)
+	}
 	waitDone(run("follow up"))
 	select {
 	case second := <-mainHTTP:
@@ -516,6 +655,49 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	if !fixture.readHook {
+		return
+	}
+
+	if fixture.lateResult {
+		appendMsg(model.NewToolMessage("read-hook-call", "lookup", "REAL LATE RESULT"))
+	}
+	appendMsg(model.NewUserMessage("new persistent turn"))
+	appendMsg(model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+		ID: "next-large", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+	}}})
+	appendMsg(model.NewToolMessage("next-large", "lookup", "SECOND HEAD "+strings.Repeat("overflow ", 6000)+" SECOND TAIL"))
+	newAnchor := appendMsg(model.NewAssistantMessage("NEW CHECKPOINT END"))
+	waitDone(run("force another recovery"))
+	<-mainHTTP
+	select {
+	case messages := <-summaryHTTP:
+		text := messages[len(messages)-1].Content
+		require.Contains(t, text, "NEW CHECKPOINT END")
+		if fixture.lateResult {
+			require.Contains(t, text, "REAL LATE RESULT")
+			require.NotContains(t, text, "cancelled by read hook")
+		}
+	case <-ctx.Done():
+		t.Fatal("reopened session did not recover the new projected history")
+	}
+	require.Eventually(t, func() bool {
+		now, err := svc.GetSession(ctx, key)
+		if err != nil {
+			return false
+		}
+		stored := now.Summaries[key.AppName]
+		return stored != nil && stored.Boundary != nil && stored.Boundary.LastEventID == newAnchor
+	}, 3*time.Second, 10*time.Millisecond)
+	svc.asyncWorker.Stop()
+	require.EqualValues(t, 2, summaryCallbackRuns.Load(), "one summary of each recovered checkpoint")
+	require.Empty(t, summaryHTTP, "must not make an extra attempt at the already saved checkpoint")
+	waitDone(run("use new checkpoint"))
+	messages := <-mainHTTP
+	payload, err := json.Marshal(messages)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), "recovery checkpoint after B")
+	require.NotContains(t, string(payload), "SECOND TAIL")
 }
 
 // Exercise the same guarded writes used by the Redis service adapter without
@@ -700,13 +882,11 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 		long     bool
 		fail     bool
 		compete  bool
-		maxCalls int
 		twoNodes bool
 	}{
 		{name: "raw one call"},
 		{name: "two calls without another input", long: true},
 		{name: "second call failure preserves checkpoint", long: true, fail: true},
-		{name: "one call budget preserves checkpoint", long: true, maxCalls: 1},
 		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true},
 		{name: "two independent workers", long: true, twoNodes: true},
 	} {
@@ -778,7 +958,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(primaryBudget))
 			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-				llmagent.WithAddSessionSummary(true), llmagent.WithPreTailoringSummaryMaxCalls(tc.maxCalls)), runner.WithSessionService(svc))
+				llmagent.WithAddSessionSummary(true)), runner.WithSessionService(svc))
 			readMain := func(q string) []model.Message {
 				t.Helper()
 				select {
@@ -885,7 +1065,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			reply <- "first checkpoint"
 			assertPersisted(firstEnd, "first checkpoint")
 
-			if tc.long && tc.maxCalls != 1 {
+			if tc.long {
 				// No new user input has been injected since the first request.
 				secondPrompt := receiveSummary()
 				require.Contains(t, secondPrompt, "first checkpoint")
@@ -908,7 +1088,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			}
 
 			wantID, wantText := firstEnd, "first checkpoint"
-			if tc.long && tc.maxCalls != 1 {
+			if tc.long {
 				switch {
 				case tc.fail:
 					reply <- ""
@@ -963,7 +1143,7 @@ func TestMinimalAsyncSummaryRealRedisNodeB(t *testing.T) {
 	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(base),
 		openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(400))
 	a := llmagent.New("agent", llmagent.WithModel(primary), llmagent.WithInstruction("instructions"),
-		llmagent.WithAddSessionSummary(true), llmagent.WithPreTailoringSummaryMaxCalls(1))
+		llmagent.WithAddSessionSummary(true))
 	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
 	runBoundedRedisTurn(t, ctx, runner.NewRunner(key.AppName, a, runner.WithSessionService(svc)), key, "request on B")
 	svc.asyncWorker.Stop()
@@ -1039,7 +1219,11 @@ func minimalAsyncSummaryStrictHTTP(t *testing.T, main, summaries chan []model.Me
 		case <-r.Context().Done():
 			return
 		}
-		minimalSummaryReply(w, "recovery checkpoint")
+		text := "recovery checkpoint"
+		if strings.Contains(req.Messages[len(req.Messages)-1].Content, "NEW CHECKPOINT END") {
+			text = "recovery checkpoint after B"
+		}
+		minimalSummaryReply(w, text)
 	}))
 }
 
@@ -1048,19 +1232,19 @@ func minimalSummaryReply(w http.ResponseWriter, text string) {
 	_, _ = fmt.Fprintf(w, `{"id":"summary-1","object":"chat.completion","created":1730000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, text)
 }
 
-func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
+func TestMinimalAsyncSummaryRealRedisDefaultBudgetPerJob(t *testing.T) {
 	url := minimalSummaryRealRedisURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	const mainBudget, summaryBudget = 400, 2050
 	type scenario struct {
 		owner      string
-		limit      int
 		calls      atomic.Int32
 		key        session.Key
 		expectedID string
 	}
-	cases := []*scenario{{owner: "ownerone", limit: 1}, {owner: "ownerthree", limit: 3}}
+	const wantCalls = 2
+	cases := []*scenario{{owner: "ownerone"}, {owner: "ownerother"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model    string
@@ -1103,7 +1287,7 @@ func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("per-agent-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone), WithCascadeFullSessionSummary(false),
+	svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix("per-job-summary-"+uuid.NewString()), WithCompatMode(CompatModeNone), WithCascadeFullSessionSummary(false),
 		WithAsyncSummaryNum(2), WithSummarizer(summary.NewSummarizer(
 			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
 			summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(summaryBudget))))
@@ -1137,7 +1321,7 @@ func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
 				e.FilterKey, e.Branch, e.RequestID = c.key.AppName, "agent", turn
 				e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
 				require.NoError(t, svc.AppendEvent(ctx, sess, e))
-				if round == c.limit {
+				if round == wantCalls {
 					c.expectedID = e.ID
 				}
 			}
@@ -1149,8 +1333,7 @@ func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
 			primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),
 				openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))
 			r := runner.NewRunner(c.key.AppName, llmagent.New("agent", llmagent.WithModel(primary),
-				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true),
-				llmagent.WithPreTailoringSummaryMaxCalls(c.limit)),
+				llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true)),
 				runner.WithSessionService(svc))
 			events, err := r.Run(ctx, c.key.UserID, c.key.SessionID, model.NewUserMessage("new question"))
 			if err == nil {
@@ -1169,14 +1352,14 @@ func TestPerAgentAsyncSummaryBudgetRedis(t *testing.T) {
 	}
 	svc.asyncWorker.Stop()
 	for _, c := range cases {
-		require.EqualValues(t, c.limit, c.calls.Load(), c.owner)
+		require.EqualValues(t, wantCalls, c.calls.Load(), c.owner)
 		got, err := svc.GetSession(ctx, c.key)
 		require.NoError(t, err)
 		checkpoint := got.Summaries[c.key.AppName]
 		require.NotNil(t, checkpoint, c.owner)
 		require.NotNil(t, checkpoint.Boundary, c.owner)
 		require.Equal(t, c.expectedID, checkpoint.Boundary.LastEventID, c.owner)
-		require.Equal(t, fmt.Sprint("checkpoint ", c.limit), checkpoint.Summary, c.owner)
+		require.Equal(t, fmt.Sprint("checkpoint ", wantCalls), checkpoint.Summary, c.owner)
 	}
 }
 
@@ -1299,6 +1482,7 @@ func summaryPromptTags(messages []model.Message) string {
 
 func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 	for _, mode := range []string{"existing cursor", "partial recovery", "protected suffix", "ordinary text exceeds summary budget", "main request fails", "unscoped read placeholder"} {
+		mode := mode
 		t.Run(mode, func(t *testing.T) {
 			partial := mode == "partial recovery"
 			const mainBudget = 350
@@ -1310,6 +1494,8 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			defer cancel()
 			main, subs := make(chan []model.Message, 8), make(chan string, 8)
 			var attempts, anchors atomic.Int32
+			var refusedContinuation atomic.Bool
+			continuation := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var in struct {
 					Model    string          `json:"model"`
@@ -1330,6 +1516,13 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 				}
 				text := "fresh answer"
 				if in.Model == "gpt-4o" {
+					// Leave the first checkpoint durable but the continuation pending
+					// for a subsequent turn, even with the fixed two-call budget.
+					if partial && attempts.Load() == 1 && refusedContinuation.CompareAndSwap(false, true) {
+						http.Error(w, "fixture refused the first continuation", http.StatusBadRequest)
+						close(continuation)
+						return
+					}
 					subs <- in.Messages[len(in.Messages)-1].Content
 					text = fmt.Sprintf("saved summary %d", attempts.Add(1))
 				} else {
@@ -1348,16 +1541,16 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			}
 			summarizer := summary.NewSummarizer(newModel("gpt-4o"), summary.WithEventThreshold(1), summary.WithRequestInputTokenBudget(summaryBudget))
 			const hookMarker = "TEMPORARY READ PLACEHOLDER"
+			var insertPlaceholder atomic.Bool
 			hook := WithGetSessionHook(func(c *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
 				value, err := next()
-				if mode != "unscoped read placeholder" || err != nil || value == nil {
+				if !insertPlaceholder.Load() || err != nil || value == nil {
 					return value, err
 				}
 				synthetic := event.New("historical-invocation", "agent")
 				synthetic.FilterKey = value.AppName
 				synthetic.RequestID = "historical-request"
-				// Without a matching branch this live-only projection is not
-				// an eligible historical event or persistence boundary.
+				// This read-only message has an ID and time, but it was never stored.
 				synthetic.Response = &model.Response{ID: synthetic.ID, Done: true,
 					Choices: []model.Choice{{Message: model.NewAssistantMessage(hookMarker)}},
 				}
@@ -1401,6 +1594,7 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			}
 			oldTail := "UNCOMPRESSED OLD ASSISTANT TAIL " + strings.Repeat("more ", tailWords)
 			tailID := seed("agent", model.NewAssistantMessage(oldTail))
+			insertPlaceholder.Store(mode == "unscoped read placeholder")
 			const unansweredMark = "OLDER UNANSWERED USER"
 			var unansweredID string
 			if mode == "protected suffix" {
@@ -1420,7 +1614,7 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 				}
 				return nil, nil
 			})
-			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(newModel("gpt-4o-mini", openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))), llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(cb), llmagent.WithPreTailoringSummaryMaxCalls(1)), runner.WithSessionService(svc))
+			r := runner.NewRunner(key.AppName, llmagent.New("agent", llmagent.WithModel(newModel("gpt-4o-mini", openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(mainBudget))), llmagent.WithInstruction("instructions"), llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(cb)), runner.WithSessionService(svc))
 			run := func(q string) string {
 				t.Helper()
 				runBoundedRedisTurn(t, ctx, r, key, q)
@@ -1440,6 +1634,11 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			}
 			if partial {
 				require.NotContains(t, run("trigger first segment"), "UNCOMPRESSED OLD ASSISTANT TAIL")
+				select {
+				case <-continuation:
+				case <-ctx.Done():
+					t.Fatal("first job did not attempt its continuation")
+				}
 				waitBoundary(toolID, "saved summary 1")
 				stored, err := svc.GetSession(ctx, key)
 				require.NoError(t, err)
@@ -1470,10 +1669,6 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			wire := run("recover old tail")
 			if mode == "unscoped read placeholder" {
 				require.True(t, projectedPlaceholder, "verify the temporary content actually reached the pre-trim projection")
-				svc.asyncWorker.Stop()
-				waitBoundary(toolID, "saved summary 1")
-				require.Zero(t, len(subs), "pressure cannot authorize the unscoped read projection")
-				return
 			}
 			if mode == "ordinary text exceeds summary budget" {
 				require.NotContains(t, run("still blocked"), "recover old tail")
@@ -1496,6 +1691,9 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			select {
 			case p := <-subs:
 				require.Contains(t, p, "UNCOMPRESSED OLD ASSISTANT TAIL")
+				if insertPlaceholder.Load() {
+					require.Contains(t, p, hookMarker, "the bound read projection is summary context, not a cursor")
+				}
 				require.NotContains(t, p, "ALREADY COVERED USER")
 				if unansweredID != "" {
 					require.Contains(t, p, unansweredMark)

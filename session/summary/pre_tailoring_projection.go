@@ -44,7 +44,7 @@ func (s *sessionSummarizer) projectToolResults(
 		len(source.prefixEvents) != len(source.prefixBoundaries) {
 		return nil, nil
 	}
-	ends := safeSummaryPrefixEnds(source.prefixEvents)
+	ends := safeSummaryPrefixEnds(source.prefixEvents, source.prefixBoundaries)
 	mapped := ends[:0]
 	for _, end := range ends {
 		if !source.prefixBoundaries[end-1].IsZero() {

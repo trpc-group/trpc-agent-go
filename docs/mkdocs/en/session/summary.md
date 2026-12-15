@@ -1559,22 +1559,36 @@ drain old workers before switching, and do not let old and new binaries write
 summaries for the same sessions concurrently.
 
 
-A job defaults to at most two framework summary model calls. Set one to four
-through `llmagent.WithPreTailoringSummaryMaxCalls(3)` (for example). This sets
-only that agent’s jobs; it does not enable recovery by itself. The framework’s overflow retry shares
-this allowance; transport SDK retries do not count. A subsequent user turn
-can read the latest persisted checkpoint without waiting for a running slice.
+A recovery job makes at most two framework summary model calls. The
+framework’s overflow retry shares this allowance; transport SDK retries do not
+count. A subsequent user turn can read the latest persisted checkpoint without
+waiting for a running slice.
 Synchronous summarization is unchanged. Recovery skips a missing or full
 async queue and does not survive a process restart.
-This path does not apply to custom summary pre-hooks or changes that prevent
-binding the request to authorized history before tailoring. Existing SDK timeouts,
-logging middleware and HTTP clients work without migration, for example through
-`openai.WithOpenAIOptions`. The budget observation comes from the built-in
-strategy before any deletion. It does not inspect the HTTP body or later
-callbacks. Recovery uses the authorized history projection; it is not an
-independent check that a session read hook returned only stored events. Read
-hooks must not present newly synthesized messages as persisted events. Apply
-transformations that must also hold for summaries before binding the history.
+Recovery still requires binding the request to authorized history before
+tailoring. The summarizer's `BeforeModel` callbacks run on the prepared
+summary request; the framework rechecks the budget before sending it. A
+`PreSummaryHook` runs once per summarization, and a smaller-budget retry
+reuses its edited source text. When this hook is configured, the framework
+does not rebuild a shorter prefix or shorten tool results from the original
+events, since that would discard its edits. If the resulting source text
+does not fit, recovery stops without advancing the cursor. Callbacks may
+change summary input or output, but the saved cursor still refers to the
+history segment selected by the framework, not to the callback's edits. A
+replacement callback context keeps its values but cannot extend the recovery
+job deadline. Cancellation from either context stops the summary.
+
+Existing SDK timeouts, logging middleware and HTTP clients work without
+migration, for example through `openai.WithOpenAIOptions`. The budget
+observation comes from the built-in strategy before any deletion. It does not inspect the HTTP body or later
+callbacks. Recovery summarizes the authorized history projection. For a Runner
+root session read with MySQL or Redis read hooks, the framework records event
+identities and root checkpoint ownership from storage before the hooks run.
+A temporary tool result can close a call and visible child history can be
+context, but a checkpoint names a stored root event. Each segment needs a
+checkpoint newer than the saved one;
+some covered context may appear again on the next read. Apply transformations
+that must also hold for summaries before binding the history.
 An explicit framework-level `messages` override is not eligible for recovery.
 The Runner still enqueues after a qualifying response or complete tool-result
 round. A model failure that produces neither does not initiate recovery.

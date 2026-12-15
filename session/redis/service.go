@@ -401,6 +401,9 @@ func (s *Service) GetSession(
 		}
 		return sess, nil
 	}
+	if s.asyncWorker != nil && len(s.opts.getSessionHooks) != 0 {
+		final = hook.CaptureLoadedHistory(hctx, final)
+	}
 	sess, err := hook.RunGetSessionHooks(s.opts.getSessionHooks, hctx, final)
 	if err != nil {
 		return nil, fmt.Errorf("redis session service get session state failed: %w", err)

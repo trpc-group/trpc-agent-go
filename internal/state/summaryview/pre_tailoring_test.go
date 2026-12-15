@@ -63,7 +63,7 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 				RetainAfterNormalization(inv)
 			} else {
 				if mode != "no-budget-proof" {
-					RetainForAsyncRecovery(inv, 0)
+					RetainForAsyncRecovery(inv)
 				}
 				InvalidateBinding(inv)
 			}
@@ -135,12 +135,11 @@ func TestPreTailoringRequiresAnExactRootRequestAndKeepsRejectionLocal(t *testing
 	// Even a valid, exact root request cannot recover the latest user turn itself.
 	AttachProjection(inv, view)
 	Finalize(inv, req, 100)
-	RetainForAsyncRecovery(inv, 3)
+	RetainForAsyncRecovery(inv)
 	InvalidateBinding(inv)
 	async, ok := SnapshotForAsyncSummary(inv)
 	require.True(t, ok)
 	require.False(t, IsPreTailoring(ContextWithView(context.Background(), async)))
-	require.Zero(t, async.PreTailoringSummaryMaxCalls())
 	require.False(t, IsPreTailoring(nil))
 
 	for _, invalid := range []*View{
@@ -155,16 +154,45 @@ func TestPreTailoringRequiresAnExactRootRequestAndKeepsRejectionLocal(t *testing
 }
 
 func TestPreTailoringRequiresClosedToolGroups(t *testing.T) {
-	call := Item{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "call"}}}}
-	reply := Item{Message: model.Message{Role: model.RoleTool, ToolID: "call"}}
+	call := Item{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "a"}}}}
+	parallel := Item{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{ID: "a"}, {ID: "b"}}}}
+	reply := Item{Message: model.NewToolMessage("a", "lookup", "result a")}
+	replyB := Item{Message: model.NewToolMessage("b", "lookup", "result b")}
+	orphan := Item{Message: model.NewToolMessage("other", "lookup", "result without call")}
 	newTurn := Item{Message: model.NewUserMessage("next turn")}
-	require.True(t, completeToolPairs([]Item{call, reply, newTurn}))
-	require.False(t, completeToolPairs([]Item{call, newTurn, reply}))
-	require.False(t, completeToolPairs([]Item{call, reply, call, reply}))
-	require.False(t, completeToolPairs([]Item{call}))
 	wrongRole := call
 	wrongRole.Message.Role = model.RoleUser
-	require.False(t, completeToolPairs([]Item{wrongRole, reply}))
+	emptyID := Item{Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{}}}}
+
+	detail, rejected := toolPairRejection([]Item{parallel, replyB, reply, newTurn})
+	require.Empty(t, detail)
+	require.Nil(t, rejected)
+
+	for _, tc := range []struct {
+		name, detail string
+		items        []Item
+		index        int
+		role         model.Role
+		pending      int
+	}{
+		{"missing before user", "missing_tool_result", []Item{parallel, reply, newTurn, replyB}, 2, model.RoleUser, 1},
+		{"missing at end", "missing_tool_result", []Item{parallel}, -1, "", 2},
+		{"orphan result", "unmatched_tool_result", []Item{orphan}, 0, model.RoleTool, 0},
+		{"duplicate result", "unmatched_tool_result", []Item{call, reply, reply}, 2, model.RoleTool, 0},
+		{"duplicate call", "duplicate_tool_call", []Item{call, reply, call, reply}, 2, model.RoleAssistant, 0},
+		{"call on wrong role", "invalid_tool_call", []Item{wrongRole, reply}, 0, model.RoleUser, 0},
+		{"call with empty ID", "invalid_tool_call", []Item{emptyID}, 0, model.RoleAssistant, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail, rejected := toolPairRejection(tc.items)
+			require.Equal(t, tc.detail, detail)
+			require.NotNil(t, rejected)
+			require.Equal(t, tc.index, rejected.Index)
+			require.Equal(t, string(tc.role), rejected.Role)
+			require.NotNil(t, rejected.PendingToolCalls)
+			require.Equal(t, tc.pending, *rejected.PendingToolCalls)
+		})
+	}
 }
 
 func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
@@ -198,12 +226,16 @@ func TestPreTailoringIgnoresOnlyProvenCoveredUserAnchor(t *testing.T) {
 			}
 			AttachProjection(inv, v)
 			Finalize(inv, &model.Request{Messages: msgs}, 100)
-			result := RetainForAsyncRecovery(inv, 0)
+			result, rejected := RetainForAsyncRecovery(inv)
 			InvalidateBinding(inv)
 			if mode != "covered" {
 				want := map[string]string{"unmarked": "zero_boundary", "foreign": "branch_mismatch",
 					"no prior": "unproven_covered_user_anchor", "non-user": "unproven_covered_user_anchor"}
 				require.Equal(t, "historical_scope_mismatch:"+want[mode], result)
+				require.NotNil(t, rejected)
+				require.Zero(t, rejected.Index)
+				require.Equal(t, string(msgs[0].Role), rejected.Role)
+				require.False(t, rejected.FilterKeyEmpty)
 				return
 			}
 			require.Empty(t, result)

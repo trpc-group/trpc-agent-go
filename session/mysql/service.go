@@ -378,6 +378,9 @@ func (s *Service) GetSession(
 		}
 		return sess, nil
 	}
+	if s.asyncWorker != nil && len(s.opts.getSessionHooks) != 0 {
+		final = hook.CaptureLoadedHistory(hctx, final)
+	}
 	return hook.RunGetSessionHooks(s.opts.getSessionHooks, hctx, final)
 }
 
