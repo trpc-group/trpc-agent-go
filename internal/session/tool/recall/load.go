@@ -135,6 +135,10 @@ func NewLoadTool() tool.CallableTool {
 	)
 }
 
+// maxWindowBackfillRetries bounds extra GetEventWindow fetches when recall
+// skips unreadable neighbors such as empty tool results with callback captions.
+const maxWindowBackfillRetries = 3
+
 func getLoadEventWindow(
 	ctx context.Context,
 	windowSvc session.WindowService,
@@ -144,9 +148,13 @@ func getLoadEventWindow(
 	anchorEventID string,
 	before, after int,
 ) (*session.EventWindow, string, error) {
-	window, err := windowSvc.GetEventWindow(
+	window, err := getReadableEventWindow(
 		ctx,
-		loadEventWindowRequest(key, anchorEventID, before, after),
+		windowSvc,
+		key,
+		anchorEventID,
+		before,
+		after,
 	)
 	if err == nil {
 		return window, anchorEventID, nil
@@ -166,14 +174,84 @@ func getLoadEventWindow(
 		return nil, anchorEventID, err
 	}
 
-	window, err = windowSvc.GetEventWindow(
+	window, err = getReadableEventWindow(
 		ctx,
-		loadEventWindowRequest(key, fallbackEventID, before, after),
+		windowSvc,
+		key,
+		fallbackEventID,
+		before,
+		after,
 	)
 	if err != nil {
 		return nil, fallbackEventID, err
 	}
 	return window, fallbackEventID, nil
+}
+
+// getReadableEventWindow expands before/after by the exact shortfall when
+// recall skips unreadable neighbors. On a backfill error it returns the last
+// successful window alongside the error so best-effort callers can keep it.
+func getReadableEventWindow(
+	ctx context.Context,
+	windowSvc session.WindowService,
+	key session.Key,
+	anchorEventID string,
+	before, after int,
+) (*session.EventWindow, error) {
+	reqBefore, reqAfter := before, after
+	prevRawBefore, prevRawAfter := -1, -1
+	var lastWindow *session.EventWindow
+
+	for attempt := 0; ; attempt++ {
+		window, err := windowSvc.GetEventWindow(
+			ctx,
+			loadEventWindowRequest(key, anchorEventID, reqBefore, reqAfter),
+		)
+		if err != nil {
+			return lastWindow, err
+		}
+		if window == nil || (before <= 0 && after <= 0) || attempt >= maxWindowBackfillRetries {
+			return window, nil
+		}
+
+		anchorIdx := slices.IndexFunc(window.Entries, func(entry session.EventWindowEntry) bool {
+			return entry.Event.ID == anchorEventID
+		})
+		if anchorIdx < 0 || !hasReadableRecallMessage(window.Entries[anchorIdx].Event) {
+			return window, nil
+		}
+
+		rawBefore := anchorIdx
+		rawAfter := len(window.Entries) - anchorIdx - 1
+		nextBefore, nextAfter := reqBefore, reqAfter
+		if before > 0 && rawBefore >= reqBefore && rawBefore > prevRawBefore {
+			if missing := before - countReadableWindowEntries(window.Entries[:anchorIdx]); missing > 0 {
+				nextBefore += missing
+			}
+		}
+		if after > 0 && rawAfter >= reqAfter && rawAfter > prevRawAfter {
+			if missing := after - countReadableWindowEntries(window.Entries[anchorIdx+1:]); missing > 0 {
+				nextAfter += missing
+			}
+		}
+		if nextBefore == reqBefore && nextAfter == reqAfter {
+			return window, nil
+		}
+
+		lastWindow = window
+		prevRawBefore, prevRawAfter = rawBefore, rawAfter
+		reqBefore, reqAfter = nextBefore, nextAfter
+	}
+}
+
+func countReadableWindowEntries(entries []session.EventWindowEntry) int {
+	count := 0
+	for _, entry := range entries {
+		if hasReadableRecallMessage(entry.Event) {
+			count++
+		}
+	}
+	return count
 }
 
 func loadEventWindowRequest(

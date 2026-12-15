@@ -521,6 +521,50 @@ func hasToolResultAttachment(choices []model.Choice) bool {
 	return false
 }
 
+func toolNamePrefix(msg model.Message) string {
+	if name := strings.TrimSpace(msg.ToolName); name != "" {
+		return name + ": "
+	}
+	return ""
+}
+
+func hasVisibleMessageText(msg model.Message) bool {
+	if strings.TrimSpace(msg.Content) != "" {
+		return true
+	}
+	for _, part := range msg.ContentParts {
+		if part.Text != nil && strings.TrimSpace(*part.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReadableRecallMessage(evt event.Event) bool {
+	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
+		return false
+	}
+	if !hasToolResultChoices(evt.Choices, 1) {
+		for _, choice := range evt.Choices {
+			if _, ok := effectiveModelMessageRole(choice.Message); ok &&
+				hasVisibleMessageText(choice.Message) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, choice := range evt.Choices {
+		msg := choice.Message
+		if !isToolResultMessage(msg) || toolResultForAttachment(msg, evt.Choices) != nil {
+			continue
+		}
+		if _, ok := effectiveModelMessageRole(msg); ok && hasVisibleMessageText(msg) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractSessionMessages(
 	evt event.Event,
 	includeAttachments bool,
@@ -559,12 +603,8 @@ func extractSessionMessages(
 			continue
 		}
 		// Keep the prefix separate so snippets can truncate before copying the body.
-		prefix := ""
-		if name := strings.TrimSpace(choice.Message.ToolName); name != "" {
-			prefix = name + ": "
-		}
 		messages = append(messages, extractedSessionMessage{
-			Prefix: prefix,
+			Prefix: toolNamePrefix(choice.Message),
 			Text:   text,
 			Role:   role,
 		})
@@ -575,11 +615,11 @@ func extractSessionMessages(
 	return messages
 }
 
-func extractModelMessageText(
+func effectiveModelMessageRole(
 	msg model.Message,
-) (string, model.Role, bool) {
+) (model.Role, bool) {
 	if len(msg.ToolCalls) > 0 {
-		return "", "", false
+		return "", false
 	}
 
 	role := msg.Role
@@ -590,6 +630,16 @@ func extractModelMessageText(
 		role = model.RoleTool
 	}
 	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
+		return "", false
+	}
+	return role, true
+}
+
+func extractModelMessageText(
+	msg model.Message,
+) (string, model.Role, bool) {
+	role, ok := effectiveModelMessageRole(msg)
+	if !ok {
 		return "", "", false
 	}
 

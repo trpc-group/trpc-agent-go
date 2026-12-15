@@ -12,6 +12,7 @@ package recall
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -335,23 +336,14 @@ func searchResultWindow(
 	if windowSvc == nil || index >= searchExpandedHits {
 		return nil
 	}
-	window, err := windowSvc.GetEventWindow(
+	window, _ := getReadableEventWindow(
 		ctx,
-		session.EventWindowRequest{
-			Key:           result.SessionKey,
-			AnchorEventID: result.Event.ID,
-			Before:        searchSnippetBefore,
-			After:         searchSnippetAfter,
-			Roles: []model.Role{
-				model.RoleUser,
-				model.RoleAssistant,
-				model.RoleTool,
-			},
-		},
+		windowSvc,
+		result.SessionKey,
+		result.Event.ID,
+		searchSnippetBefore,
+		searchSnippetAfter,
 	)
-	if err != nil {
-		return nil
-	}
 	return window
 }
 
@@ -598,6 +590,9 @@ func searchWithFallback(
 		if err != nil {
 			return nil, err
 		}
+		// Only backend hits need attribution. A local scan already excludes
+		// unsupported captions before scoring the event.
+		results = slices.DeleteFunc(slices.Clone(results), unusableCaptionHit)
 		merged = mergeSearchResults(merged, results)
 		if idx == 0 {
 			primaryHadResults = len(merged) > 0
@@ -1113,6 +1108,67 @@ func dedupeStrings(
 	return deduped
 }
 
+// The index identifies an event. Only discard a caption hit when its own
+// tool result is empty and no readable choice supports the indexed text.
+func unusableCaptionHit(result session.EventSearchResult) bool {
+	evt := result.Event
+	if evt.Response == nil || len(evt.Choices) < 2 || !hasToolResultAttachment(evt.Choices) {
+		return false
+	}
+	if evt.IsPartial {
+		return true
+	}
+	indexed := strings.TrimSpace(result.Text)
+	var readable, matchesEmptyCaption bool
+	for _, choice := range evt.Choices {
+		msg := choice.Message
+		text, role, ok := extractModelMessageText(msg)
+		if !ok || role != model.RoleTool {
+			continue
+		}
+		prefix := toolNamePrefix(msg)
+		matches := sameIndexText(indexed, text) ||
+			(prefix != "" && strings.HasPrefix(indexed, prefix) && sameIndexText(indexed[len(prefix):], text))
+		if original := toolResultForAttachment(msg, evt.Choices); original != nil {
+			if _, _, ok := extractModelMessageText(*original); !ok {
+				matchesEmptyCaption = matchesEmptyCaption || matches
+				continue
+			}
+		}
+		if matches {
+			return false
+		}
+		readable = true
+	}
+	return !readable || matchesEmptyCaption
+}
+
+// sameIndexText compares text ignoring whitespace differences because indexers
+// such as pgvector join ContentParts with spaces while recall uses newlines.
+func sameIndexText(a, b string) bool {
+	nextWord := func(s string) (word, rest string) {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		if s == "" {
+			return "", ""
+		}
+		if idx := strings.IndexFunc(s, unicode.IsSpace); idx >= 0 {
+			return s[:idx], s[idx:]
+		}
+		return s, ""
+	}
+	for {
+		wa, ra := nextWord(a)
+		wb, rb := nextWord(b)
+		if wa != wb {
+			return false
+		}
+		if wa == "" {
+			return true
+		}
+		a, b = ra, rb
+	}
+}
+
 func mergeSearchResults(
 	current []session.EventSearchResult,
 	incoming []session.EventSearchResult,
@@ -1127,13 +1183,6 @@ func mergeSearchResults(
 	}
 
 	for _, result := range incoming {
-		// An indexed callback caption can match even when the anchor has
-		// no readable result. Drop it before it can displace a usable hit.
-		evt := result.Event
-		if evt.Response != nil && len(evt.Choices) > 1 &&
-			hasToolResultAttachment(evt.Choices) && len(extractSessionMessages(evt, false)) == 0 {
-			continue
-		}
 		key := result.SessionKey.SessionID + ":" + result.Event.ID
 		if idx, ok := indexByKey[key]; ok {
 			if result.Score > merged[idx].Score {
