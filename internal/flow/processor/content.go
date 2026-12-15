@@ -1589,19 +1589,13 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
 	resultEvents := p.applyToolTranscriptMode(events, inv)
-	// Merging results changes their event IDs only in this request's projection.
-	// Keep the source IDs off the shared processor.
-	projection := *p
-	if projection.ContextCompactionConfig.Enabled {
-		projection.ContextCompactionConfig.sourceEventIDs = make(map[toolResultSourceKey]string)
-	}
-	resultEvents = projection.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = projection.rearrangeAsyncFuncRespHist(resultEvents)
+	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
+	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
 	var stats ContextCompactionStats
-	compactionCfg := projection.contextCompactionConfigForInvocation(inv, req)
+	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
 	resultEvents, stats = compactIncrementEvents(
 		context.Background(),
 		resultEvents,
@@ -2414,9 +2408,9 @@ func compactResumeToolRound(
 			}
 			compactedMessage := &choice.Message
 			compactedMessage.Content = recoverableToolResultPlaceholder(
-				cfg.recoveryRefForMessage(
+				cfg.recoveryRefForChoice(
 					evt,
-					message,
+					choice,
 					"current_invocation_summary",
 				),
 			)
@@ -3986,31 +3980,34 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 	}
 
 	// Check if latest event is a function response.
-	lastIdx := len(events) - 1
-	lastEvent := events[lastIdx]
+	lastEvent := events[len(events)-1]
 	if !lastEvent.IsToolResultResponse() {
 		return events
 	}
 
-	if len(lastEvent.GetToolResultIDs()) == 0 {
+	functionResponseIDs := lastEvent.GetToolResultIDs()
+	if len(functionResponseIDs) == 0 {
 		return events
 	}
 
-	// Match results to their pending call rounds so nested invocations
-	// reusing a tool call ID are not merged into the parent's latest round.
-	matchesByCall := toolResponseMatchesByCallEvent(events)
+	// Look for corresponding function call event.
 	functionCallEventIdx := -1
-	for callIdx, matches := range matchesByCall {
-		for _, match := range matches {
-			if match.eventIndex != lastIdx {
-				continue
+	var functionCallIDs []string
+	for i := len(events) - 2; i >= 0; i-- {
+		evt := &events[i]
+		if evt.IsToolCallResponse() {
+			callIDs := evt.GetToolCallIDs()
+			functionCallIDSet := toMap(callIDs)
+			for _, responseID := range functionResponseIDs {
+				if functionCallIDSet[responseID] {
+					functionCallEventIdx = i
+					functionCallIDs = callIDs
+					break
+				}
 			}
 			if functionCallEventIdx != -1 {
-				// lastEvent spans multiple call rounds; let rearrangeAsyncFuncRespHist split it.
-				return events
+				break
 			}
-			functionCallEventIdx = callIdx
-			break
 		}
 	}
 
@@ -4023,13 +4020,19 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 		return events
 	}
 
-	matches := matchesByCall[functionCallEventIdx]
-	functionResponseEvents := make([]event.Event, 0, len(matches))
-	for _, match := range matches {
-		functionResponseEvents = append(
-			functionResponseEvents,
-			filterToolResponseEvent(events, match),
-		)
+	// Collect function response events between call and latest response.
+	var functionResponseEvents []event.Event
+	for i := functionCallEventIdx + 1; i < len(events); i++ {
+		evt := &events[i]
+		if evt.IsToolResultResponse() {
+			responseIDs := toMap(evt.GetToolResultIDs())
+			for _, callID := range functionCallIDs {
+				if responseIDs[callID] {
+					functionResponseEvents = append(functionResponseEvents, *evt)
+					break
+				}
+			}
+		}
 	}
 
 	// Build result with rearranged events.
@@ -4100,7 +4103,6 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 						callIDs,
 					)
 				}
-				responseEvent = moveToolResultAttachmentsAfterToolMessages(responseEvent)
 				resultEvents = append(resultEvents, responseEvent)
 			} else {
 				// Merge multiple async function responses.
@@ -4115,7 +4117,6 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 						callIDs,
 					)
 				}
-				mergedEvent = moveToolResultAttachmentsAfterToolMessages(mergedEvent)
 				resultEvents = append(resultEvents, mergedEvent)
 			}
 		} else {
@@ -4244,72 +4245,9 @@ func orderToolResultChoicesByCallOrder(
 	return evt
 }
 
-// moveToolResultAttachmentsAfterToolMessages places synthetic callback
-// attachments (non-RoleTool choices sharing a ToolID with a RoleTool choice
-// in the same round) after all RoleTool choices so tool-call sanitization sees
-// a contiguous block of tool results.
-func moveToolResultAttachmentsAfterToolMessages(evt event.Event) event.Event {
-	if evt.Response == nil || len(evt.Response.Choices) < 2 {
-		return evt
-	}
-	toolIDs := make(map[string]struct{}, len(evt.Response.Choices))
-	for _, choice := range evt.Response.Choices {
-		if choiceRole(choice) == model.RoleTool {
-			if id := strings.TrimSpace(toolResponseIDFromChoice(choice)); id != "" {
-				toolIDs[id] = struct{}{}
-			}
-		}
-	}
-	if len(toolIDs) == 0 {
-		return evt
-	}
-	isAttachment := func(choice model.Choice) bool {
-		if choiceRole(choice) == model.RoleTool {
-			return false
-		}
-		id := strings.TrimSpace(toolResponseIDFromChoice(choice))
-		_, ok := toolIDs[id]
-		return id != "" && ok
-	}
-	hasMisplaced := false
-	seenAttachment := false
-	for _, choice := range evt.Response.Choices {
-		if isAttachment(choice) {
-			seenAttachment = true
-		} else if seenAttachment && choiceRole(choice) == model.RoleTool {
-			hasMisplaced = true
-			break
-		}
-	}
-	if !hasMisplaced {
-		return evt
-	}
-	response := *evt.Response
-	reordered := make([]model.Choice, 0, len(evt.Response.Choices))
-	var attachments []model.Choice
-	for _, choice := range evt.Response.Choices {
-		if isAttachment(choice) {
-			attachments = append(attachments, choice)
-			continue
-		}
-		reordered = append(reordered, choice)
-	}
-	response.Choices = append(reordered, attachments...)
-	evt.Response = &response
-	return evt
-}
-
-func choiceRole(choice model.Choice) model.Role {
-	if choice.Message.Role != "" {
-		return choice.Message.Role
-	}
-	return choice.Delta.Role
-}
-
 type pendingToolCallRound struct {
-	eventIndex   int
-	invocationID string
-	pendingIDs   map[string]struct{}
+	eventIndex int
+	pendingIDs map[string]struct{}
 }
 
 type matchedToolResponseEvent struct {
@@ -4344,16 +4282,14 @@ func toolResponseMatchesByCallEventFiltered(
 				continue
 			}
 			pendingCallRounds = append(pendingCallRounds, pendingToolCallRound{
-				eventIndex:   i,
-				invocationID: evt.InvocationID,
-				pendingIDs:   toStringSet(ids),
+				eventIndex: i,
+				pendingIDs: toStringSet(ids),
 			})
 			continue
 		}
 		if !evt.IsToolResultResponse() {
 			continue
 		}
-		var claimedByID map[string]int
 		for choiceIndex, choice := range evt.Response.Choices {
 			responseID := toolResponseIDFromChoice(choice)
 			if responseID == "" {
@@ -4361,19 +4297,7 @@ func toolResponseMatchesByCallEventFiltered(
 			}
 			callIndex, marked := providerActionCallIndex(evt, choice, nativeSources)
 			if !marked {
-				if prevCall, claimed := claimedByID[responseID]; claimed {
-					callIndex = prevCall
-				} else {
-					callIndex = takePendingToolCallRound(
-						pendingCallRounds,
-						evt.InvocationID,
-						responseID,
-					)
-					if claimedByID == nil {
-						claimedByID = make(map[string]int)
-					}
-					claimedByID[responseID] = callIndex
-				}
+				callIndex = takePendingToolCallRound(pendingCallRounds, responseID)
 			}
 			if callIndex >= 0 {
 				responseMatchesByCallEvent[callIndex] = appendToolResponseChoice(
@@ -4424,22 +4348,7 @@ func providerActionCallIndex(
 	return -1, true
 }
 
-func takePendingToolCallRound(
-	rounds []pendingToolCallRound,
-	invocationID string,
-	responseID string,
-) int {
-	if invocationID != "" {
-		for i := len(rounds) - 1; i >= 0; i-- {
-			if rounds[i].invocationID != invocationID {
-				continue
-			}
-			if _, ok := rounds[i].pendingIDs[responseID]; ok {
-				delete(rounds[i].pendingIDs, responseID)
-				return rounds[i].eventIndex
-			}
-		}
-	}
+func takePendingToolCallRound(rounds []pendingToolCallRound, responseID string) int {
 	for i := len(rounds) - 1; i >= 0; i-- {
 		if _, ok := rounds[i].pendingIDs[responseID]; ok {
 			delete(rounds[i].pendingIDs, responseID)
@@ -4507,7 +4416,6 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	mergedEvent := functionResponseEvents[0]
 
 	// Collect all tool response messages, preserving each individual ToolID.
-	sources := p.ContextCompactionConfig.sourceEventIDs
 	var allChoices []model.Choice
 	var baseResponse *model.Response
 	for _, evt := range functionResponseEvents {
@@ -4523,14 +4431,11 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 				message = choice.Delta
 			}
 			if message.ToolID != "" && model.HasPayload(message) {
-				allChoices = append(allChoices, choice)
-				if sources != nil {
-					// Response matching consumes the first result for each call ID.
-					key := toolResultSourceKey{mergedEvent.ID, message.ToolID}
-					if _, seen := sources[key]; !seen {
-						sources[key] = evt.ID
-					}
+				// The history pass can merge an already merged choice again.
+				if p.ContextCompactionConfig.Enabled && choice.SourceEventID == nil {
+					choice.SourceEventID = model.StringPtr(evt.ID)
 				}
+				allChoices = append(allChoices, choice)
 			}
 		}
 	}

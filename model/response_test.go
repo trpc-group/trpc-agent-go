@@ -10,6 +10,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -1019,6 +1020,18 @@ func TestResponse_Clone(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResponseChoiceSourceEventID(t *testing.T) {
+	response := &Response{Choices: []Choice{{SourceEventID: StringPtr("source-event")}}}
+	clone := response.Clone()
+	require.NotNil(t, clone.Choices[0].SourceEventID)
+	require.Equal(t, "source-event", *clone.Choices[0].SourceEventID)
+	require.NotSame(t, response.Choices[0].SourceEventID, clone.Choices[0].SourceEventID)
+
+	data, err := json.Marshal(response)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "source-event")
 }
 
 func TestResponseCloneDeepCopiesLogprobs(t *testing.T) {

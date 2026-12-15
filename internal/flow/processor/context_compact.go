@@ -55,12 +55,6 @@ const (
 		"compaction policy."
 )
 
-// Choices may be reordered, and later rounds may reuse a tool call ID.
-type toolResultSourceKey struct {
-	mergedEventID string
-	toolCallID    string
-}
-
 type toolResultRecoveryRef struct {
 	EventID              string
 	ToolCallID           string
@@ -82,15 +76,15 @@ func toolResultRecoveryRefForMessage(
 	}
 }
 
-func (cfg ContextCompactionConfig) recoveryRefForMessage(
+func (cfg ContextCompactionConfig) recoveryRefForChoice(
 	evt event.Event,
-	msg model.Message,
+	choice *model.Choice,
 	reason string,
 ) toolResultRecoveryRef {
-	ref := toolResultRecoveryRefForMessage(evt, msg, reason)
-	if id, ok := cfg.sourceEventIDs[toolResultSourceKey{evt.ID, msg.ToolID}]; ok {
-		ref.EventID = strings.TrimSpace(id)
+	if choice.SourceEventID != nil {
+		evt.ID = *choice.SourceEventID
 	}
+	ref := toolResultRecoveryRefForMessage(evt, choice.Message, reason)
 	ref.SessionLoadAvailable = cfg.SessionLoadRecoveryEnabled
 	return ref
 }
@@ -247,7 +241,6 @@ type ContextCompactionConfig struct {
 	// session_load. It is derived from the actual request tool surface.
 	SessionLoadRecoveryEnabled bool
 
-	sourceEventIDs            map[toolResultSourceKey]string
 	toolResultCompactionRules toolResultCompactionRules
 }
 
@@ -518,23 +511,19 @@ func applyOversizedToolResultPass(
 ) ([]event.Event, ContextCompactionStats) {
 	var stats ContextCompactionStats
 	for i := range events {
-		eventCfg := cfg
-		if currentKey != "" &&
-			compactionUnitKey(
-				events[i].RequestID,
-				events[i].InvocationID,
-			) == currentKey &&
-			strings.TrimSpace(events[i].ID) == "" {
-			eventCfg.SessionLoadRecoveryEnabled = false
-		}
+		current := currentKey != "" &&
+			compactionUnitKey(events[i].RequestID, events[i].InvocationID) == currentKey
 		evt, changed, compactedCount, savedTokens := rewriteToolResultEventMessages(
 			ctx,
 			events[i],
 			maxTokens,
-			eventCfg,
+			cfg,
 			func(ctx context.Context, msg model.Message, maxTokens int, ref toolResultRecoveryRef) (model.Message, bool, int) {
 				if cfg.keepToolResult(msg) {
 					return msg, false, 0
+				}
+				if current && ref.EventID == "" {
+					ref.SessionLoadAvailable = false
 				}
 				return truncateOversizedToolResultMessageWithCounterAndRef(
 					ctx, msg, maxTokens, cfg.TokenCounter, ref,
@@ -571,11 +560,12 @@ func rewriteToolResultEventMessages(
 	)
 	clonedResponse := evt.Response
 	for j := range evt.Response.Choices {
+		choice := &evt.Response.Choices[j]
 		msg, changed, savedTokens := rewrite(
 			ctx,
-			evt.Response.Choices[j].Message,
+			choice.Message,
 			maxTokens,
-			cfg.recoveryRefForMessage(evt, evt.Response.Choices[j].Message, reason),
+			cfg.recoveryRefForChoice(evt, choice, reason),
 		)
 		if !changed {
 			continue

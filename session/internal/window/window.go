@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -111,79 +112,26 @@ func EventAllowed(
 	evt *event.Event,
 	roleFilter map[model.Role]struct{},
 ) bool {
-	role, ok := eventWindowRole(evt)
-	if !ok {
+	if evt == nil || evt.Response == nil || evt.IsPartial {
 		return false
 	}
-	if len(roleFilter) == 0 {
+	var role model.Role
+	message.VisitHistory(evt.Response, func(_ *model.Message, r model.Role, _ string) bool {
+		role = r
+		return false
+	})
+	if len(roleFilter) != 0 {
+		_, ok := roleFilter[role]
+		return ok
+	}
+	if role != "" {
 		return true
 	}
-	_, ok = roleFilter[role]
-	return ok
-}
-
-func eventWindowRole(evt *event.Event) (model.Role, bool) {
-	if evt == nil || evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Response.Choices) == 0 {
-		return "", false
-	}
-	if !hasToolResultChoice(evt.Response.Choices) {
-		msg := evt.Response.Choices[0].Message
-		role, ok := effectiveMessageRole(msg)
-		if !ok || !hasUsableMessageText(msg) {
-			return "", false
-		}
-		return role, true
-	}
-	for _, choice := range evt.Response.Choices {
-		msg := choice.Message
-		if !isToolResultMessage(msg) {
-			continue
-		}
-		role, ok := effectiveMessageRole(msg)
-		if ok && hasUsableMessageText(msg) {
-			return role, true
-		}
-	}
-	return "", false
-}
-
-func effectiveMessageRole(msg model.Message) (model.Role, bool) {
-	if len(msg.ToolCalls) > 0 {
-		return "", false
-	}
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
-		return "", false
-	}
-	return role, true
-}
-
-func hasUsableMessageText(msg model.Message) bool {
-	if strings.TrimSpace(msg.Content) != "" {
-		return true
-	}
-	for _, part := range msg.ContentParts {
-		if part.Text != nil && strings.TrimSpace(*part.Text) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func isToolResultMessage(msg model.Message) bool {
-	return msg.ToolID != "" || msg.Role == model.RoleTool
-}
-
-func hasToolResultChoice(choices []model.Choice) bool {
-	for _, choice := range choices {
-		if isToolResultMessage(choice.Message) {
+	// Raw windows also expose attachments. A caption alone cannot satisfy a
+	// role filter or consume a slot in a tool's conversation window.
+	for i := range evt.Choices {
+		msg := &evt.Choices[i].Message
+		if message.ToolResultForAttachment(msg, evt.Choices) != nil && message.HistoryText(msg) != "" {
 			return true
 		}
 	}
@@ -195,73 +143,10 @@ func hasToolResultChoice(choices []model.Choice) bool {
 func ExtractEventText(
 	evt *event.Event,
 ) (string, model.Role, bool) {
-	if evt == nil || evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Response.Choices) == 0 {
+	if evt == nil {
 		return "", "", false
 	}
-	if !hasToolResultChoice(evt.Response.Choices) {
-		return extractMessageText(evt.Response.Choices[0].Message)
-	}
-
-	var (
-		firstRole model.Role
-		parts     []string
-	)
-	for _, choice := range evt.Response.Choices {
-		if !isToolResultMessage(choice.Message) {
-			continue
-		}
-		text, role, ok := extractMessageText(choice.Message)
-		if !ok {
-			continue
-		}
-		if firstRole == "" {
-			firstRole = role
-		}
-		parts = append(parts, text)
-	}
-	if len(parts) == 0 {
-		return "", "", false
-	}
-	if len(parts) == 1 {
-		return parts[0], firstRole, true
-	}
-	return strings.Join(parts, "\n"), firstRole, true
-}
-
-func extractMessageText(
-	msg model.Message,
-) (string, model.Role, bool) {
-	role, ok := effectiveMessageRole(msg)
-	if !ok {
-		return "", "", false
-	}
-
-	text := strings.TrimSpace(msg.Content)
-	if text == "" && len(msg.ContentParts) > 0 {
-		var parts []string
-		for _, part := range msg.ContentParts {
-			if part.Text == nil {
-				continue
-			}
-			partText := strings.TrimSpace(*part.Text)
-			if partText == "" {
-				continue
-			}
-			parts = append(parts, partText)
-		}
-		text = strings.TrimSpace(strings.Join(parts, "\n"))
-	}
-	if text == "" {
-		return "", "", false
-	}
-	if role == model.RoleTool {
-		toolName := strings.TrimSpace(msg.ToolName)
-		if toolName != "" {
-			text = toolName + ": " + text
-		}
-	}
-	return text, role, true
+	return message.HistoryTranscript(evt.Response)
 }
 
 func collectBefore(

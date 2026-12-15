@@ -19,6 +19,8 @@ import (
 	"unicode"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -89,10 +91,11 @@ func NewSearchTool() tool.CallableTool {
 			}
 
 			role := result.Role
-			if role == "" {
-				if _, extractedRole, ok := extractSessionMessageText(result.Event); ok {
-					role = extractedRole
-				}
+			toolCallID, toolName, contentBytes, isTool := toolResultMetadata(result.Event)
+			if isTool {
+				role = model.RoleTool
+			} else if role == "" {
+				_, role, _ = extractSessionMessageText(result.Event)
 			}
 
 			created := result.EventCreatedAt
@@ -107,7 +110,6 @@ func NewSearchTool() tool.CallableTool {
 				idx,
 			)
 			snippet, snippetTruncated := resultSnippetWithTruncation(result, window)
-			toolCallID, toolName, contentBytes, isTool := toolResultMetadata(result.Event)
 			hits = append(hits, SearchSessionHit{
 				Scope:            resultScope(result, inv, scope),
 				SessionID:        result.SessionKey.SessionID,
@@ -336,14 +338,9 @@ func searchResultWindow(
 	if windowSvc == nil || index >= searchExpandedHits {
 		return nil
 	}
-	window, err := getReadableEventWindow(
-		ctx,
-		windowSvc,
-		result.SessionKey,
-		result.Event.ID,
-		searchSnippetBefore,
-		searchSnippetAfter,
-	)
+	window, err := externalization.GetTextWindow(ctx, windowSvc, loadEventWindowRequest(
+		result.SessionKey, result.Event.ID, searchSnippetBefore, searchSnippetAfter,
+	))
 	if err != nil {
 		return nil
 	}
@@ -362,9 +359,12 @@ func resultSnippetWithTruncation(
 	result session.EventSearchResult,
 	window *session.EventWindow,
 ) (string, bool) {
-	// Indexed text may cover only the first result of a parallel tool event.
-	if (window == nil || len(window.Entries) == 0) && result.Event.Response != nil &&
-		hasToolResultChoices(result.Event.Choices, 2) {
+	// Indexed text may cover only one result or a callback's caption.
+	multiTool := result.Event.Response != nil && len(result.Event.Choices) > 1 &&
+		slices.ContainsFunc(result.Event.Choices, func(c model.Choice) bool {
+			return c.Message.Role == model.RoleTool || c.Message.ToolID != ""
+		})
+	if multiTool && (window == nil || len(window.Entries) == 0) {
 		window = &session.EventWindow{
 			AnchorEventID: result.Event.ID,
 			Entries:       []session.EventWindowEntry{{Event: result.Event}},
@@ -376,7 +376,7 @@ func resultSnippetWithTruncation(
 
 	// An index may contain only the callback caption for an empty tool result.
 	text := strings.TrimSpace(result.Text)
-	if text == "" || (result.Event.Response != nil && hasToolResultAttachment(result.Event.Choices)) {
+	if text == "" || multiTool {
 		text, _, _ = extractSessionMessageText(result.Event)
 	}
 	text, truncated := compactSnippetTextWithTruncation(text, maxSnippetLength)
@@ -393,112 +393,43 @@ func windowSnippet(
 	return snippet
 }
 
-type snippetLine struct {
-	text     string
-	isAnchor bool
-}
-
-func windowSnippetLines(window *session.EventWindow) ([]snippetLine, bool) {
-	lines := make([]snippetLine, 0, len(window.Entries))
-	truncated := false
-	for _, entry := range window.Entries {
-		isAnchor := entry.Event.ID == window.AnchorEventID
-		for _, msg := range extractSessionMessages(entry.Event, false) {
-			text, lineTruncated := compactSnippetWithPrefix(msg.Prefix, msg.Text, maxSnippetLine)
-			truncated = truncated || lineTruncated
-			prefix := string(msg.Role) + ": "
-			if isAnchor {
-				prefix = "[match] " + prefix
-			}
-			lines = append(lines, snippetLine{
-				text:     prefix + text,
-				isAnchor: isAnchor,
-			})
-		}
-	}
-	return lines, truncated
-}
-
-func windowSnippetWithTruncation(
-	window *session.EventWindow,
-) (string, bool) {
+func windowSnippetWithTruncation(window *session.EventWindow) (string, bool) {
 	if window == nil {
 		return "", false
 	}
-	lines, truncated := windowSnippetLines(window)
-	if len(lines) == 0 {
-		return "", false
-	}
-
-	selected := make([]string, len(lines))
-	included := make([]bool, len(lines))
-	usedRunes := 0
-	selectedCount := 0
-	tryInclude := func(idx int) bool {
-		sep := 0
-		if selectedCount > 0 {
-			sep = 1
-		}
-		remaining := maxSnippetLength - usedRunes - sep
-		if remaining <= 0 {
-			truncated = true
-			return false
-		}
-		lineText := lines[idx].text
-		lineRunes := utf8Len(lineText)
-		if lineRunes <= remaining {
-			selected[idx] = lineText
-			included[idx] = true
-			usedRunes += sep + lineRunes
-			selectedCount++
-			return true
-		}
-		if !lines[idx].isAnchor && remaining <= 3 {
-			truncated = true
-			return false
-		}
-		compacted, _ := compactSnippetTextWithTruncation(lineText, remaining)
-		truncated = true
-		selected[idx] = compacted
-		included[idx] = true
-		usedRunes += sep + utf8Len(compacted)
-		selectedCount++
-		return false
-	}
-
-	for idx := range lines {
-		if !lines[idx].isAnchor {
-			continue
-		}
-		if !tryInclude(idx) {
-			break
+	// Give the matching event first use of the budget. Store each entry's
+	// lines at its original position to retain chronological order.
+	lines := make([]string, len(window.Entries))
+	remaining := maxSnippetLength
+	truncated := false
+	for _, match := range []bool{true, false} {
+		for i, entry := range window.Entries {
+			if (entry.Event.ID == window.AnchorEventID) != match {
+				continue
+			}
+			message.VisitHistory(entry.Event.Response, func(msg *model.Message, role model.Role, text string) bool {
+				label := string(role) + ": "
+				if match {
+					label = "[match] " + label
+				}
+				space := remaining - len(label)
+				if space <= 0 {
+					truncated = true
+					return false
+				}
+				body, cut := compactSnippetWithPrefix(toolNamePrefix(msg), text, min(space, maxSnippetLine))
+				truncated = truncated || cut
+				if lines[i] != "" {
+					lines[i] += "\n"
+				}
+				lines[i] += label + body
+				remaining -= len(label) + utf8Len(body) + 1
+				return true
+			})
 		}
 	}
-	for idx := range lines {
-		if lines[idx].isAnchor {
-			continue
-		}
-		if !tryInclude(idx) {
-			break
-		}
-	}
-
-	var builder strings.Builder
-	for idx := range lines {
-		if !included[idx] {
-			continue
-		}
-		if builder.Len() > 0 {
-			builder.WriteByte('\n')
-		}
-		builder.WriteString(selected[idx])
-	}
-
-	snippet := strings.TrimSpace(builder.String())
-	if snippet == "" {
-		return "", false
-	}
-	return snippet, truncated
+	lines = slices.DeleteFunc(lines, func(s string) bool { return s == "" })
+	return strings.Join(lines, "\n"), truncated
 }
 
 func compactSnippetTextWithTruncation(
@@ -506,6 +437,13 @@ func compactSnippetTextWithTruncation(
 	limit int,
 ) (string, bool) {
 	return compactSnippetWithPrefix("", text, limit)
+}
+
+func toolNamePrefix(msg *model.Message) string {
+	if name := strings.TrimSpace(msg.ToolName); name != "" && (msg.Role == model.RoleTool || msg.ToolID != "") {
+		return name + ": "
+	}
+	return ""
 }
 
 func compactSnippetWithPrefix(prefix, text string, limit int) (string, bool) {
@@ -540,39 +478,7 @@ func compactSnippetWithPrefix(prefix, text string, limit int) (string, bool) {
 func searchResultContext(
 	window *session.EventWindow,
 ) []LoadedSessionMessage {
-	return searchResultContextWithBudget(window, searchContextToolBudget)
-}
-
-func searchResultContextWithBudget(
-	window *session.EventWindow,
-	toolByteBudget int,
-) []LoadedSessionMessage {
-	if window == nil || len(window.Entries) == 0 {
-		return nil
-	}
-
-	entries := make([]loadedSessionEntry, 0, len(window.Entries))
-	toolIndices := make([]int, 0)
-	for _, entry := range window.Entries {
-		loaded := loadedEntriesFromEvent(entry.Event, entry.CreatedAt, loadContentWindow{})
-		for _, item := range loaded {
-			if item.message.Role == model.RoleTool {
-				toolIndices = append(toolIndices, len(entries))
-			}
-			entries = append(entries, item)
-		}
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-
-	applyFairToolBudget(entries, toolIndices, 0, toolByteBudget, 0)
-
-	messages := make([]LoadedSessionMessage, len(entries))
-	for i := range entries {
-		messages[i] = entries[i].message
-	}
-	return messages
+	return loadedMessagesFromWindow(window, loadContentWindow{})
 }
 
 func searchWithFallback(
@@ -598,8 +504,8 @@ func searchWithFallback(
 		results = slices.DeleteFunc(slices.Clone(results), unusableCaptionHit)
 		merged = mergeSearchResults(merged, results)
 		if idx == 0 {
-			primaryHadResults = len(merged) > 0
-			if !shouldBroadenSearch(req.Query, merged, req.MaxResults) {
+			primaryHadResults = len(results) > 0
+			if !shouldBroadenSearch(req.Query, results, req.MaxResults) {
 				break
 			}
 			continue
@@ -728,10 +634,11 @@ func lexicalScanSessionEvents(
 			!summaryBoundaryContainsEvent(boundary, createdAt) {
 			continue
 		}
-		text, role, ok := joinSessionMessages(extractSessionMessages(evt, true))
+		text, role, ok := extractSessionMessageText(evt)
 		if !ok {
 			continue
 		}
+		text = appendToolCaptionText(text, role, evt.Choices)
 		score := lexicalEventScore(primary, keywords, text)
 		if score <= 0 {
 			continue
@@ -761,6 +668,21 @@ func lexicalScanSessionEvents(
 		results = results[:topK]
 	}
 	return results
+}
+
+// Captions help find a readable tool result without becoming separate results.
+func appendToolCaptionText(text string, role model.Role, choices []model.Choice) string {
+	if role != model.RoleTool {
+		return text
+	}
+	for i := range choices {
+		msg := &choices[i].Message
+		original := message.ToolResultForAttachment(msg, choices)
+		if original != nil && message.HistoryText(original) != "" {
+			text += "\n" + message.HistoryText(msg)
+		}
+	}
+	return text
 }
 
 func ptrTime(value time.Time) *time.Time {
@@ -1115,60 +1037,59 @@ func dedupeStrings(
 // tool result is empty and no readable choice supports the indexed text.
 func unusableCaptionHit(result session.EventSearchResult) bool {
 	evt := result.Event
-	if evt.Response == nil || len(evt.Choices) < 2 || !hasToolResultAttachment(evt.Choices) {
+	if evt.Response == nil || len(evt.Choices) < 2 {
 		return false
 	}
-	if evt.IsPartial {
-		return true
-	}
 	indexed := strings.TrimSpace(result.Text)
-	var readable, matchesEmptyCaption bool
-	for _, choice := range evt.Choices {
-		msg := choice.Message
-		text, role, ok := extractModelMessageText(msg)
-		if !ok || role != model.RoleTool {
+	var emptyCaption, matchesEmptyCaption bool
+	for i := range evt.Choices {
+		msg := &evt.Choices[i].Message
+		original := message.ToolResultForAttachment(msg, evt.Choices)
+		if original == nil {
 			continue
 		}
-		prefix := toolNamePrefix(msg)
-		matches := sameIndexText(indexed, text) ||
-			(prefix != "" && strings.HasPrefix(indexed, prefix) && sameIndexText(indexed[len(prefix):], text))
-		if original := toolResultForAttachment(msg, evt.Choices); original != nil {
-			if _, _, ok := extractModelMessageText(*original); !ok {
-				matchesEmptyCaption = matchesEmptyCaption || matches
-				continue
-			}
+		if evt.IsPartial {
+			return true
 		}
-		if matches {
+		if message.HistoryText(original) == "" {
+			emptyCaption = true
+			matchesEmptyCaption = matchesEmptyCaption || matchesIndexText(indexed, msg)
+		} else if matchesIndexText(indexed, msg) {
 			return false
 		}
-		readable = true
 	}
-	return !readable || matchesEmptyCaption
+	if !emptyCaption {
+		return false
+	}
+	supported := false
+	message.VisitHistory(evt.Response, func(msg *model.Message, _ model.Role, _ string) bool {
+		supported = !matchesEmptyCaption || matchesIndexText(indexed, msg)
+		return !supported
+	})
+	return !supported
+}
+
+func matchesIndexText(indexed string, msg *model.Message) bool {
+	text := message.HistoryText(msg)
+	prefix := toolNamePrefix(msg)
+	return sameIndexText(indexed, text) ||
+		(prefix != "" && strings.HasPrefix(indexed, prefix) && sameIndexText(indexed[len(prefix):], text))
 }
 
 // sameIndexText compares text ignoring whitespace differences because indexers
 // such as pgvector join ContentParts with spaces while recall uses newlines.
 func sameIndexText(a, b string) bool {
-	nextWord := func(s string) (word, rest string) {
-		s = strings.TrimLeftFunc(s, unicode.IsSpace)
-		if s == "" {
-			return "", ""
-		}
-		if idx := strings.IndexFunc(s, unicode.IsSpace); idx >= 0 {
-			return s[:idx], s[idx:]
-		}
-		return s, ""
-	}
 	for {
-		wa, ra := nextWord(a)
-		wb, rb := nextWord(b)
-		if wa != wb {
+		a = strings.TrimLeftFunc(a, unicode.IsSpace)
+		b = strings.TrimLeftFunc(b, unicode.IsSpace)
+		i := strings.IndexFunc(a, unicode.IsSpace)
+		if i < 0 {
+			return a == b
+		}
+		if strings.IndexFunc(b, unicode.IsSpace) != i || a[:i] != b[:i] {
 			return false
 		}
-		if wa == "" {
-			return true
-		}
-		a, b = ra, rb
+		a, b = a[i:], b[i:]
 	}
 }
 

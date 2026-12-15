@@ -77,3 +77,52 @@ func TestIsEmptyAssistantMessage(t *testing.T) {
 	}
 	assert.False(t, IsEmptyAssistantMessage(replayOnly))
 }
+
+func TestHistoryTranscriptParallelToolResults(t *testing.T) {
+	caption := model.Message{Role: model.RoleUser, ToolID: " a ", Content: "caption"}
+	result := model.NewToolMessage("a", "first", "  alpha  ")
+	replacement := model.Message{
+		Role:   model.RoleUser,
+		ToolID: "b",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: model.StringPtr("  beta ")},
+			{Type: model.ContentTypeText, Text: model.StringPtr("  ")},
+			{Type: model.ContentTypeText, Text: model.StringPtr(" gamma ")},
+		},
+	}
+	resp := &model.Response{Choices: []model.Choice{
+		{Message: caption}, {Message: result}, {Message: replacement},
+	}}
+
+	text, role, ok := HistoryTranscript(resp)
+	assert.True(t, ok)
+	assert.Equal(t, model.RoleTool, role)
+	assert.Equal(t, "first: alpha\nbeta\ngamma", text)
+
+	var visited []string
+	VisitHistory(resp, func(_ *model.Message, _ model.Role, body string) bool {
+		visited = append(visited, body)
+		return false
+	})
+	assert.Equal(t, []string{"alpha"}, visited)
+
+	resp.IsPartial = true
+	_, _, ok = HistoryTranscript(resp)
+	assert.False(t, ok)
+}
+
+func TestHistoryTranscriptUsesFirstOrdinaryChoice(t *testing.T) {
+	resp := &model.Response{Choices: []model.Choice{
+		{Message: model.Message{Content: "first"}},
+		{Message: model.NewAssistantMessage("second")},
+	}}
+	text, role, ok := HistoryTranscript(resp)
+	assert.True(t, ok)
+	assert.Equal(t, "first", text)
+	assert.Equal(t, model.RoleAssistant, role)
+
+	resp.Choices[0].Message.ToolCalls = []model.ToolCall{{ID: "a"}}
+	_, _, ok = HistoryTranscript(resp)
+	assert.False(t, ok)
+}

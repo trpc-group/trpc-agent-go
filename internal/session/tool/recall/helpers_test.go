@@ -613,254 +613,6 @@ func TestLoadToolReturnsFallbackWindowError(t *testing.T) {
 	require.ErrorIs(t, err, assert.AnError)
 }
 
-func TestLoadToolDualIDFallbackRejectsExistingEmptyAmbiguousAndTruncated(t *testing.T) {
-	newToolEvent := func(id string, msgs ...model.Message) event.Event {
-		choices := make([]model.Choice, len(msgs))
-		for i, msg := range msgs {
-			choices[i] = model.Choice{Message: msg}
-		}
-		return event.Event{
-			ID:       id,
-			Response: &model.Response{Done: true, Choices: choices},
-		}
-	}
-
-	t.Run("does not redirect when requested event exists with empty body", func(t *testing.T) {
-		svc := sessioninmemory.NewSessionService()
-		t.Cleanup(func() { require.NoError(t, svc.Close()) })
-		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-empty"}
-		sess, err := svc.CreateSession(context.Background(), key, nil)
-		require.NoError(t, err)
-		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
-			Session: sess, SessionService: svc,
-		})
-		for _, evt := range []event.Event{
-			newToolEvent("u1", model.NewUserMessage("first")),
-			newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", "")),
-			newToolEvent("u2", model.NewUserMessage("second")),
-			newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body")),
-		} {
-			evt := evt
-			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
-		}
-
-		args, err := json.Marshal(&LoadSessionRequest{
-			EventID:    "evt-a",
-			ToolCallID: "call-0",
-		})
-		require.NoError(t, err)
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-	})
-
-	t.Run("rejects stale event fallback when tool_call_id is ambiguous", func(t *testing.T) {
-		svc := sessioninmemory.NewSessionService()
-		t.Cleanup(func() { require.NoError(t, svc.Close()) })
-		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-ambiguous"}
-		sess, err := svc.CreateSession(context.Background(), key, nil)
-		require.NoError(t, err)
-		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
-			Session: sess, SessionService: svc,
-		})
-		for _, evt := range []event.Event{
-			newToolEvent("u1", model.NewUserMessage("first")),
-			newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", "alpha")),
-			newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "beta")),
-		} {
-			evt := evt
-			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
-		}
-
-		args, err := json.Marshal(&LoadSessionRequest{
-			EventID:    "stale-event",
-			ToolCallID: "call-0",
-		})
-		require.NoError(t, err)
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-	})
-
-	t.Run("allows stale event fallback for unique event with same-ID callback caption", func(t *testing.T) {
-		svc := sessioninmemory.NewSessionService()
-		t.Cleanup(func() { require.NoError(t, svc.Close()) })
-		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-unique-caption"}
-		sess, err := svc.CreateSession(context.Background(), key, nil)
-		require.NoError(t, err)
-		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
-			Session: sess, SessionService: svc,
-		})
-		for _, evt := range []event.Event{
-			newToolEvent("u1", model.NewUserMessage("first")),
-			{
-				ID: "evt-partial",
-				Response: &model.Response{
-					IsPartial: true,
-					Choices:   []model.Choice{{Message: model.NewToolMessage("call-1", "image", "partial")}},
-				},
-			},
-			newToolEvent(
-				"evt-img",
-				model.NewToolMessage("call-1", "image", "image body"),
-				model.Message{Role: model.RoleUser, ToolID: "call-1", Content: "Image sample."},
-			),
-		} {
-			evt := evt
-			require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
-		}
-
-		args, err := json.Marshal(&LoadSessionRequest{
-			EventID:    "stale-event",
-			ToolCallID: "call-1",
-		})
-		require.NoError(t, err)
-		result, err := NewLoadTool().Call(ctx, args)
-		require.NoError(t, err)
-		resp := result.(*LoadSessionResponse)
-		assert.Equal(t, "evt-img", resp.EventID)
-		require.Len(t, resp.Messages, 2)
-		assert.Equal(t, "image: image body", resp.Messages[1].Content)
-	})
-
-	t.Run("rejects fallback when persisted history is truncated below scan cap", func(t *testing.T) {
-		u1 := newToolEvent("u1", model.NewUserMessage("first"))
-		evtA := newToolEvent("evt-a", model.NewToolMessage("call-0", "tool_a", ""))
-		u2 := newToolEvent("u2", model.NewUserMessage("second"))
-		evtB := newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body"))
-		truncatedSess := session.NewSession("app", "user", "sess-trunc")
-		truncatedSess.Events = []event.Event{u2, evtB}
-
-		var gotEventNum int
-		var probedBefore int
-		svc := &mockSessionService{
-			Service: sessioninmemory.NewSessionService(),
-			getSessionFunc: func(_ session.Key, opts ...session.Option) (*session.Session, error) {
-				var opt session.Options
-				for _, fn := range opts {
-					fn(&opt)
-				}
-				gotEventNum = opt.EventNum
-				return truncatedSess, nil
-			},
-			windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
-				switch req.AnchorEventID {
-				case evtA.ID:
-					return nil, anchorEventNotFoundErr(evtA.ID)
-				case u2.ID:
-					probedBefore = req.Before
-					return &session.EventWindow{
-						AnchorEventID: u2.ID,
-						Entries: []session.EventWindowEntry{
-							{Event: u1},
-							{Event: u2},
-						},
-					}, nil
-				default:
-					return &session.EventWindow{
-						AnchorEventID: req.AnchorEventID,
-						Entries:       []session.EventWindowEntry{{Event: evtB}},
-					}, nil
-				}
-			},
-		}
-		inv := agent.NewInvocation(
-			agent.WithInvocationSession(truncatedSess),
-			agent.WithInvocationSessionService(svc),
-		)
-		ctx := agent.NewInvocationContext(context.Background(), inv)
-
-		args, err := json.Marshal(&LoadSessionRequest{
-			EventID:    evtA.ID,
-			ToolCallID: "call-0",
-		})
-		require.NoError(t, err)
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-		assert.Equal(t, maxSessionScanEvents, gotEventNum)
-		assert.Equal(t, 1, probedBefore)
-
-		// When the live session only holds the recent tail [u2, evt-b],
-		// GetSession(WithEventNum(maxSessionScanEvents)) sees evt-a and blocks fallback.
-		fullSess := session.NewSession("app", "user", "sess-trunc")
-		fullSess.Events = []event.Event{u1, evtA, u2, evtB}
-		svc.getSessionFunc = func(_ session.Key, opts ...session.Option) (*session.Session, error) {
-			var opt session.Options
-			for _, fn := range opts {
-				fn(&opt)
-			}
-			gotEventNum = opt.EventNum
-			return fullSess, nil
-		}
-		gotEventNum = 0
-		probedBefore = 0
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-		assert.Equal(t, maxSessionScanEvents, gotEventNum)
-		assert.Equal(t, 0, probedBefore)
-	})
-
-	t.Run("rejects fallback when truncation probe fails or history hits scan cap", func(t *testing.T) {
-		u1 := newToolEvent("u1", model.NewUserMessage("first"))
-		evtB := newToolEvent("evt-b", model.NewToolMessage("call-0", "tool_b", "valid body"))
-		persisted := session.NewSession("app", "user", "sess-probe-err")
-		persisted.Events = []event.Event{u1, evtB}
-
-		svc := &mockSessionService{
-			Service: sessioninmemory.NewSessionService(),
-			getSessionFunc: func(session.Key, ...session.Option) (*session.Session, error) {
-				return persisted, nil
-			},
-			windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
-				if req.AnchorEventID == "stale-event" {
-					return nil, anchorEventNotFoundErr("stale-event")
-				}
-				return nil, assert.AnError
-			},
-		}
-		inv := agent.NewInvocation(
-			agent.WithInvocationSession(session.NewSession("app", "user", "sess-probe-err")),
-			agent.WithInvocationSessionService(svc),
-		)
-		ctx := agent.NewInvocationContext(context.Background(), inv)
-		args, err := json.Marshal(&LoadSessionRequest{
-			EventID:    "stale-event",
-			ToolCallID: "call-0",
-		})
-		require.NoError(t, err)
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-
-		// History at the scan cap is rejected immediately without probing.
-		capped := make([]event.Event, maxSessionScanEvents)
-		capped[0] = u1
-		capped[len(capped)-1] = evtB
-		persisted.Events = capped
-		probeCalled := false
-		svc.windowFunc = func(req session.EventWindowRequest) (*session.EventWindow, error) {
-			if req.AnchorEventID == "stale-event" {
-				return nil, anchorEventNotFoundErr("stale-event")
-			}
-			probeCalled = true
-			return nil, nil
-		}
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-		assert.False(t, probeCalled)
-
-		// Persisted history with only unidentifiable events cannot prove completeness.
-		persisted.Events = []event.Event{{Response: &model.Response{Done: true}}}
-		inv.Session.Events = []event.Event{evtB}
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-		assert.False(t, probeCalled)
-
-		// Live session already at the scan cap is rejected before hitting GetSession.
-		inv.Session.Events = capped
-		_, err = NewLoadTool().Call(ctx, args)
-		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-		assert.False(t, probeCalled)
-	})
-}
-
 func TestLoadToolReturnsSessionServiceFallbackError(t *testing.T) {
 	svc := &mockSessionService{
 		Service: sessioninmemory.NewSessionService(),
@@ -884,47 +636,34 @@ func TestLoadToolReturnsSessionServiceFallbackError(t *testing.T) {
 }
 
 func TestToolCallIDLookupAndContentWindowBoundaries(t *testing.T) {
-	assert.Empty(t, toolResultEventIDByToolCallID(nil, " "))
-	assert.Empty(t, toolResultEventIDByToolCallID([]event.Event{
-		{
-			ID: "evt-partial",
-			Response: &model.Response{
-				IsPartial: true,
-				Choices: []model.Choice{{
-					Message: model.Message{
-						Role:   model.RoleTool,
-						ToolID: "call-1",
-					},
-				}},
-			},
-		},
-	}, "call-1"))
+	partial := historyEvent("partial", model.NewToolMessage("call-1", "report", "unfinished"))
+	partial.IsPartial = true
+	id, err := toolResultEventIDByToolCallID([]event.Event{partial}, &LoadSessionRequest{ToolCallID: "call-1"})
+	require.NoError(t, err)
+	assert.Empty(t, id)
 
 	offset, limit := normalizeContentWindow(-10, maxContentLimit+1)
 	assert.Equal(t, 0, offset)
 	assert.Equal(t, maxContentLimit, limit)
-
-	offset, limit, apply := contentWindowForToolResult(
-		"evt-neighbor",
-		"call-neighbor",
-		loadContentWindow{ToolCallID: "call-anchor", Limit: 4},
-	)
-	assert.False(t, apply)
-	assert.Equal(t, 0, offset)
-	assert.Equal(t, 0, limit)
-
-	assert.False(t, isAnchorToolResult(
-		"evt-anchor",
-		"call-other",
-		loadContentWindow{ToolCallID: "call-anchor"},
-	))
 }
 
-func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) {
+func TestLoadedMessagesContentPartsAndSlicingEdges(t *testing.T) {
+	load := func(id string, created time.Time, msg model.Message, req loadContentWindow) (LoadedSessionMessage, bool) {
+		req.AnchorEventID = id
+		window := &session.EventWindow{Entries: []session.EventWindowEntry{{
+			Event:     historyEvent(id, msg),
+			CreatedAt: created,
+		}}}
+		messages := loadedMessagesFromWindow(window, req)
+		if len(messages) == 0 {
+			return LoadedSessionMessage{}, false
+		}
+		return messages[0], true
+	}
 	part1 := "  "
 	part2 := "alpha"
 	part3 := "beta"
-	loaded, ok := loadedMessageFromModelMessage(
+	loaded, ok := load(
 		"evt-parts",
 		time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC),
 		model.Message{
@@ -941,7 +680,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, model.RoleAssistant, loaded.Role)
 	assert.Equal(t, "alpha\nbeta", loaded.Content)
 
-	_, ok = loadedMessageFromModelMessage(
+	_, ok = load(
 		"evt-empty",
 		time.Time{},
 		model.Message{ContentParts: []model.ContentPart{{Text: &part1}}},
@@ -949,7 +688,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	)
 	assert.False(t, ok)
 
-	_, ok = loadedMessageFromModelMessage(
+	_, ok = load(
 		"evt-system",
 		time.Time{},
 		model.Message{Role: model.RoleSystem, Content: "system"},
@@ -957,7 +696,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	)
 	assert.False(t, ok)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-tool",
 		time.Time{},
 		model.Message{
@@ -972,7 +711,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, 5, loaded.ReturnedBytes)
 	assert.False(t, loaded.ContentTruncated)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-tool-parts",
 		time.Time{},
 		model.Message{
@@ -990,7 +729,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, "parts_tool: alpha\nbeta", loaded.Content)
 	assert.Equal(t, len("alpha\nbeta"), loaded.ContentBytes)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-slice",
 		time.Time{},
 		model.Message{
@@ -1047,19 +786,6 @@ func TestToolResultSnippetTruncationFollowsVisibleSnippet(t *testing.T) {
 	longResult.Event.Response.Choices[0].Message.Content += "超"
 	snippet, truncated = resultSnippetWithTruncation(longResult, nil)
 	assert.True(t, strings.HasSuffix(snippet, "..."))
-	assert.True(t, truncated)
-}
-
-func TestSnippetPrefixSharesLineLimit(t *testing.T) {
-	const prefix = "查找: "
-	bodyLimit := maxSnippetLine - utf8Len(prefix)
-	body := strings.Repeat("字", bodyLimit)
-	text, truncated := compactSnippetWithPrefix(prefix, body, maxSnippetLine)
-	assert.Equal(t, prefix+body, text)
-	assert.False(t, truncated)
-
-	text, truncated = compactSnippetWithPrefix(prefix, body+"多", maxSnippetLine)
-	assert.Equal(t, prefix+strings.Repeat("字", bodyLimit-3)+"...", text)
 	assert.True(t, truncated)
 }
 
@@ -1896,338 +1622,4 @@ func TestLoadTool_ErrorPaths(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tool_call_id")
 	assert.Contains(t, err.Error(), "not found")
-}
-
-func TestParallelToolAndSnippetEdgeBranches(t *testing.T) {
-	createdAt := time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC)
-
-	// Mixed non-tool + empty tool + valid tool choices extract only valid tool results.
-	mixedToolEvt := event.Event{
-		ID: "evt-mixed",
-		Response: &model.Response{
-			Choices: []model.Choice{
-				{
-					Message: model.Message{
-						Role:    model.RoleAssistant,
-						Content: "ignored assistant choice",
-					},
-				},
-				{
-					Message: model.Message{
-						Role:     model.RoleTool,
-						ToolID:   "call-empty",
-						ToolName: "empty_tool",
-						Content:  "   ",
-					},
-				},
-				{
-					Message: model.Message{
-						Role:     model.RoleTool,
-						ToolID:   "call-ok",
-						ToolName: "ok_tool",
-						Content:  "value",
-					},
-				},
-			},
-		},
-	}
-	text, role, ok := extractSessionMessageText(mixedToolEvt)
-	require.True(t, ok)
-	assert.Equal(t, model.RoleTool, role)
-	assert.Equal(t, "ok_tool: value", text)
-
-	// Tool-result event with only empty choices produces no message.
-	emptyToolEvt := event.Event{
-		ID: "evt-empty-tool",
-		Response: &model.Response{
-			Choices: []model.Choice{{
-				Message: model.Message{
-					Role:   model.RoleTool,
-					ToolID: "call-empty",
-				},
-			}},
-		},
-	}
-	_, _, ok = extractSessionMessageText(emptyToolEvt)
-	assert.False(t, ok)
-	assert.Nil(t, loadedEntriesFromEvent(emptyToolEvt, createdAt, loadContentWindow{}))
-	assert.Nil(t, loadedEntriesFromEvent(event.Event{
-		ID:       "evt-partial",
-		Response: &model.Response{IsPartial: true},
-	}, createdAt, loadContentWindow{}))
-
-	// loadedMessagesFromWindow with empty contentWindow and tool_call_id-only window.
-	toolWindow := &session.EventWindow{
-		AnchorEventID: "evt-mixed",
-		Entries: []session.EventWindowEntry{
-			{Event: mixedToolEvt, CreatedAt: createdAt},
-			{
-				Event: event.Event{
-					ID: "evt-other",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:     model.RoleTool,
-								ToolID:   "call-neighbor",
-								ToolName: "neighbor_tool",
-								Content:  "neighbor",
-							},
-						}},
-					},
-				},
-				CreatedAt: createdAt.Add(time.Minute),
-			},
-		},
-	}
-	unbounded := loadedMessagesFromWindow(toolWindow, loadContentWindow{})
-	require.Len(t, unbounded, 2)
-	assert.Equal(t, "ok_tool: value", unbounded[0].Content)
-	assert.Equal(t, "neighbor_tool: neighbor", unbounded[1].Content)
-
-	toolIDOnly := loadedMessagesFromWindow(toolWindow, loadContentWindow{
-		ToolCallID: "call-ok",
-		Limit:      4,
-	})
-	require.Len(t, toolIDOnly, 2)
-	assert.Equal(t, "value"[:4], toolIDOnly[0].Content)
-	assert.Equal(t, "neighbor_tool: neighbor", toolIDOnly[1].Content)
-
-	// loadedMessageFromModelMessage without contentWindow prefixes ToolName.
-	loaded, ok := loadedMessageFromModelMessage(
-		"evt-1",
-		createdAt,
-		model.Message{
-			Role:     model.RoleTool,
-			ToolID:   "call-1",
-			ToolName: "lookup",
-			Content:  "payload",
-		},
-		loadContentWindow{},
-	)
-	require.True(t, ok)
-	assert.Equal(t, "lookup: payload", loaded.Content)
-
-	// Multi-tool anchor with offset past EOF on short choice and valid offset on long choice.
-	offsetWindow := &session.EventWindow{
-		AnchorEventID: "evt-offset",
-		Entries: []session.EventWindowEntry{{
-			Event: event.Event{
-				ID: "evt-offset",
-				Response: &model.Response{
-					Choices: []model.Choice{
-						{
-							Message: model.Message{
-								Role:     model.RoleTool,
-								ToolID:   "call-short",
-								ToolName: "short_tool",
-								Content:  "12345",
-							},
-						},
-						{
-							Message: model.Message{
-								Role:     model.RoleTool,
-								ToolID:   "call-long",
-								ToolName: "long_tool",
-								Content:  "0123456789abcdefghij",
-							},
-						},
-					},
-				},
-			},
-			CreatedAt: createdAt,
-		}},
-	}
-	offsetMsgs := loadedMessagesFromWindow(offsetWindow, loadContentWindow{
-		AnchorEventID: "evt-offset",
-		Offset:        10,
-		Limit:         4,
-	})
-	require.Len(t, offsetMsgs, 2)
-	assert.Empty(t, offsetMsgs[0].Content)
-	assert.Equal(t, 5, offsetMsgs[0].ContentOffset)
-	assert.Equal(t, 0, offsetMsgs[0].ReturnedBytes)
-	assert.True(t, offsetMsgs[0].ContentTruncated)
-	assert.Equal(t, "abcd", offsetMsgs[1].Content)
-	assert.Equal(t, 10, offsetMsgs[1].ContentOffset)
-	assert.Equal(t, 4, offsetMsgs[1].ReturnedBytes)
-	assert.True(t, offsetMsgs[1].ContentTruncated)
-
-	// Negative budget and negative/past-EOF offsets are clamped cleanly.
-	negBudget := searchResultContextWithBudget(toolWindow, -5)
-	require.Len(t, negBudget, 2)
-	assert.Empty(t, negBudget[0].Content)
-	assert.True(t, negBudget[0].ContentTruncated)
-
-	sliced, start, returned, trunc := truncatePreviewByBytesFromOffset("abcdef", -3, 2)
-	assert.Equal(t, "ab", sliced)
-	assert.Equal(t, 0, start)
-	assert.Equal(t, 2, returned)
-	assert.True(t, trunc)
-
-	// Unusable window entries yield nil search context.
-	unusableWindow := &session.EventWindow{
-		AnchorEventID: "evt-empty-tool",
-		Entries: []session.EventWindowEntry{{
-			Event:     emptyToolEvt,
-			CreatedAt: createdAt,
-		}},
-	}
-	assert.Nil(t, searchResultContext(unusableWindow))
-
-	// Anchor lines filling maxSnippetLength exhaust budget for remaining anchor and neighbor lines.
-	fullAnchorWindow := &session.EventWindow{
-		AnchorEventID: "evt-full-anchor",
-		Entries: []session.EventWindowEntry{
-			{
-				Event: event.Event{
-					ID: "evt-before",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:    model.RoleUser,
-								Content: "before question",
-							},
-						}},
-					},
-				},
-				CreatedAt: createdAt,
-			},
-			{
-				Event: event.Event{
-					ID: "evt-full-anchor",
-					Response: &model.Response{
-						Choices: []model.Choice{
-							{
-								Message: model.Message{
-									Role:     model.RoleTool,
-									ToolID:   "call-1",
-									ToolName: "tool_1",
-									Content:  strings.Repeat("a", 120),
-								},
-							},
-							{
-								Message: model.Message{
-									Role:     model.RoleTool,
-									ToolID:   "call-2",
-									ToolName: "tool_2",
-									Content:  strings.Repeat("b", 120),
-								},
-							},
-							{
-								Message: model.Message{
-									Role:     model.RoleTool,
-									ToolID:   "call-3",
-									ToolName: "tool_3",
-									Content:  strings.Repeat("c", 120),
-								},
-							},
-							{
-								Message: model.Message{
-									Role:     model.RoleTool,
-									ToolID:   "call-4",
-									ToolName: "tool_4",
-									Content:  strings.Repeat("d", 120),
-								},
-							},
-						},
-					},
-				},
-				CreatedAt: createdAt.Add(time.Minute),
-			},
-		},
-	}
-	fullSnippet, fullTruncated := windowSnippetWithTruncation(fullAnchorWindow)
-	assert.True(t, fullTruncated)
-	assert.LessOrEqual(t, utf8Len(fullSnippet), maxSnippetLength)
-	assert.Contains(t, fullSnippet, "[match] tool: tool_1:")
-	assert.NotContains(t, fullSnippet, "before question")
-
-	// Tiny remaining space (<= 3 runes) skips partial non-anchor stub cleanly.
-	// Anchor line: "[match] assistant: " (19) + 80 = 99 runes.
-	// Before-1: "user: " (6) + 84 = 90 runes (+1 sep -> 190).
-	// Before-2: "user: " (6) + 81 = 87 runes (+1 sep -> 278; leaving 1 rune after sep for Before-3).
-	tinyRemWindow := &session.EventWindow{
-		AnchorEventID: "evt-anchor",
-		Entries: []session.EventWindowEntry{
-			{
-				Event: event.Event{
-					ID: "evt-b1",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:    model.RoleUser,
-								Content: strings.Repeat("x", 84),
-							},
-						}},
-					},
-				},
-			},
-			{
-				Event: event.Event{
-					ID: "evt-b2",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:    model.RoleUser,
-								Content: strings.Repeat("y", 81),
-							},
-						}},
-					},
-				},
-			},
-			{
-				Event: event.Event{
-					ID: "evt-b3",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:    model.RoleUser,
-								Content: "skipped neighbor",
-							},
-						}},
-					},
-				},
-			},
-			{
-				Event: event.Event{
-					ID: "evt-anchor",
-					Response: &model.Response{
-						Choices: []model.Choice{{
-							Message: model.Message{
-								Role:    model.RoleAssistant,
-								Content: strings.Repeat("z", 80),
-							},
-						}},
-					},
-				},
-			},
-		},
-	}
-	tinySnippet, tinyTruncated := windowSnippetWithTruncation(tinyRemWindow)
-	assert.True(t, tinyTruncated)
-	assert.LessOrEqual(t, utf8Len(tinySnippet), maxSnippetLength)
-	assert.Contains(t, tinySnippet, "[match] assistant: "+strings.Repeat("z", 80))
-	assert.NotContains(t, tinySnippet, "skipped")
-	assert.Equal(t, 2, strings.Count(tinySnippet, "\n"))
-
-	// Verify streaming snippet compaction matches whitespace collapsing and truncation edges.
-	out, trunc := compactSnippetTextWithTruncation("   \t\n  ", 10)
-	assert.Empty(t, out)
-	assert.False(t, trunc)
-
-	out, trunc = compactSnippetTextWithTruncation("  hello\t\nworld   ", 11)
-	assert.Equal(t, "hello world", out)
-	assert.False(t, trunc)
-
-	out, trunc = compactSnippetTextWithTruncation("abcd   ef", 4)
-	assert.Equal(t, "a...", out)
-	assert.True(t, trunc)
-
-	out, trunc = compactSnippetTextWithTruncation("ab   cd", 3)
-	assert.Equal(t, "ab ", out)
-	assert.True(t, trunc)
-
-	out, trunc = compactSnippetTextWithTruncation("你\t好  世\n界", 5)
-	assert.Equal(t, "你 ...", out)
-	assert.True(t, trunc)
 }

@@ -106,12 +106,27 @@ func TestAppendEventExternalizesAndGetSessionHydrates(t *testing.T) {
 	if !ok {
 		t.Fatal("wrapped service does not implement WindowService")
 	}
-	window, err := windowSvc.GetEventWindow(ctx, session.EventWindowRequest{
+	req := session.EventWindowRequest{
 		Key:           key,
 		AnchorEventID: persisted.Events[0].ID,
-		Before:        0,
-		After:         0,
-	})
+	}
+	textWindow, err := GetTextWindow(ctx, windowSvc, req)
+	if err != nil {
+		t.Fatalf("GetTextWindow() error = %v", err)
+	}
+	if len(textWindow.Entries) != 1 {
+		t.Fatalf("text window entries = %d, want 1", len(textWindow.Entries))
+	}
+	msg := textWindow.Entries[0].Event.Choices[0].Message
+	if msg.Content != "image" {
+		t.Fatalf("text window content = %q, want image", msg.Content)
+	}
+	textPart := msg.ContentParts[0]
+	if textPart.ContentRef == nil || len(textPart.Image.Data) != 0 {
+		t.Fatal("text window should keep the external image reference without loading image data")
+	}
+
+	window, err := windowSvc.GetEventWindow(ctx, req)
 	if err != nil {
 		t.Fatalf("GetEventWindow() error = %v", err)
 	}

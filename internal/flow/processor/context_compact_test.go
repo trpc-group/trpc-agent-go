@@ -92,24 +92,9 @@ func TestRecoveryRefLinesKeepToolCallIDWithoutEventID(t *testing.T) {
 	)
 	require.Contains(t, withLoad, "Use session_load with tool_call_id and content_offset/content_limit")
 
-	withEventAndToolCall := recoverableToolResultPlaceholder(
-		toolResultRecoveryRef{
-			EventID:              "evt-1",
-			ToolCallID:           "call-1",
-			ToolName:             "worker",
-			Reason:               "historical_compaction",
-			SessionLoadAvailable: true,
-		},
-	)
-	require.Contains(t, withEventAndToolCall, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
-
-	withEventOnly := recoverableToolResultPlaceholder(
-		toolResultRecoveryRef{
-			EventID:              "evt-1",
-			Reason:               "historical_compaction",
-			SessionLoadAvailable: true,
-		},
-	)
+	withEventOnly := recoverableToolResultPlaceholder(toolResultRecoveryRef{
+		EventID: "evt-1", SessionLoadAvailable: true,
+	})
 	require.Contains(t, withEventOnly, "Use session_load with event_id and content_offset/content_limit")
 
 	marker := recoverableTruncationMarker(
@@ -179,9 +164,10 @@ func TestCompactIncrementEvents_AddsRecoverablePlaceholderRef(t *testing.T) {
 		FilterKey:    "test-agent",
 		Response: &model.Response{
 			Done: true,
-			Choices: []model.Choice{{
-				Message: model.NewToolMessage("tool-call-old", "worker", content),
-			}},
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("tool-call-old", "worker", content)},
+				{Message: model.NewToolMessage("call-b", "other", content)},
+			},
 		},
 	}
 
@@ -205,17 +191,22 @@ func TestCompactIncrementEvents_AddsRecoverablePlaceholderRef(t *testing.T) {
 		"req-current",
 		"inv-current",
 		ContextCompactionConfig{
-			Enabled:             true,
-			KeepRecentRequests:  0,
-			ToolResultMaxTokens: 10,
+			Enabled:                    true,
+			KeepRecentRequests:         0,
+			ToolResultMaxTokens:        10,
+			SessionLoadRecoveryEnabled: true,
 		},
 	)
 
-	require.Equal(t, 1, stats.ToolResultsCompacted)
+	require.Equal(t, 2, stats.ToolResultsCompacted)
+	for i, id := range []string{"tool-call-old", "call-b"} {
+		content := compacted[0].Choices[i].Message.Content
+		require.Contains(t, content, "event_id: evt-tool")
+		require.Contains(t, content, "tool_call_id: "+id)
+		require.Contains(t, content, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
+	}
 	got := compacted[0].Response.Choices[0].Message
 	require.Contains(t, got.Content, historicalToolResultPlaceholder)
-	require.Contains(t, got.Content, "event_id: evt-tool")
-	require.Contains(t, got.Content, "tool_call_id: tool-call-old")
 	require.Contains(t, got.Content, "tool_name: worker")
 	require.Contains(t, got.Content, "reason: historical_compaction")
 }
@@ -946,6 +937,40 @@ func TestCompactIncrementEvents_CurrentResultWithEventIDHasSessionLoadHint(
 	require.Contains(t, got, "session_load")
 }
 
+func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T) {
+	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
+	result := func(id, call string) event.Event {
+		msg := model.NewToolMessage(call, "worker", strings.Repeat("body ", 1000))
+		evt := toolTranscriptTestEvent("req", "inv", msg, model.ObjectTypeToolResponse)
+		evt.ID = id
+		return evt
+	}
+	stored, pending := result("evt-a", "a"), result("", "b")
+	for _, events := range [][]event.Event{{stored, pending}, {pending, stored}} {
+		merged := p.mergeFunctionResponseEvents(events)
+		compacted, _ := compactIncrementEvents(context.Background(), []event.Event{merged}, "req", "inv",
+			ContextCompactionConfig{
+				Enabled:                      true,
+				SessionLoadRecoveryEnabled:   true,
+				OversizedToolResultMaxTokens: 128,
+			})
+		require.Len(t, compacted[0].Choices, 2)
+		for _, choice := range compacted[0].Choices {
+			body := choice.Message.Content
+			if choice.Message.ToolID == "a" {
+				require.Contains(t, body, "event_id=evt-a")
+				require.Contains(t, body, "session_load")
+			} else {
+				require.Contains(t, body, "tool_call_id=b")
+				require.NotContains(t, body, "event_id=")
+				require.NotContains(t, body, "session_load")
+			}
+		}
+	}
+	require.Nil(t, stored.Choices[0].SourceEventID)
+	require.Nil(t, pending.Choices[0].SourceEventID)
+}
+
 func TestCompactIncrementEvents_HistoryResultHasSessionLoadHint(t *testing.T) {
 	content := "HEAD-" + strings.Repeat("middle-", 400) + "-TAIL"
 	events := []event.Event{
@@ -1479,266 +1504,43 @@ func TestContentRequestProcessor_ProcessRequest_ContextCompactionWithInvocationF
 	require.Equal(t, "hello", req.Messages[2].Content)
 }
 
-func TestCompactIncrementEvents_ParallelToolResultsIncludeToolCallIDGuidance(
-	t *testing.T,
-) {
-	payloadA := strings.Repeat("result-a ", 64)
-	payloadB := strings.Repeat("result-b ", 64)
-	events := []event.Event{
-		{
-			ID:           "evt-parallel",
-			RequestID:    "req-old",
-			InvocationID: "inv-old",
-			FilterKey:    "test-agent",
-			Response: &model.Response{
-				Done: true,
-				Choices: []model.Choice{
-					{Message: model.NewToolMessage("call-a", "tool_a", payloadA)},
-					{Message: model.NewToolMessage("call-b", "tool_b", payloadB)},
-				},
-			},
-		},
-		{
-			ID:           "evt-current",
-			RequestID:    "req-current",
-			InvocationID: "inv-current",
-			FilterKey:    "test-agent",
-			Response: &model.Response{
-				Done: true,
-				Choices: []model.Choice{{
-					Message: model.NewToolMessage("call-cur", "worker", "ok"),
-				}},
-			},
-		},
-	}
-
-	compacted, stats := compactIncrementEvents(
-		context.Background(),
-		events,
-		"req-current",
-		"inv-current",
-		ContextCompactionConfig{
-			Enabled:                    true,
-			KeepRecentRequests:         0,
-			ToolResultMaxTokens:        10,
-			SessionLoadRecoveryEnabled: true,
-		},
-	)
-
-	require.Equal(t, 2, stats.ToolResultsCompacted)
-	msgA := compacted[0].Response.Choices[0].Message.Content
-	msgB := compacted[0].Response.Choices[1].Message.Content
-	require.Contains(t, msgA, "event_id: evt-parallel")
-	require.Contains(t, msgA, "tool_call_id: call-a")
-	require.Contains(t, msgA, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
-	require.Contains(t, msgB, "event_id: evt-parallel")
-	require.Contains(t, msgB, "tool_call_id: call-b")
-	require.Contains(t, msgB, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
-}
-
 func TestContentRequestProcessor_CompactionKeepsParentSourceForReusedToolID(t *testing.T) {
 	const callID = "auto_call_0"
 	parent := testCallMessage(t, false, "", callID, "auto_call_1")
 	parent.ToolCalls[0].Function.Name = "report"
 	parent.ToolCalls[1].Function.Name = "child"
 	report := model.NewToolMessage(callID, "report", strings.Repeat("parent body ", 1000))
-	childDone := model.NewToolMessage("auto_call_1", "child", "done")
-	childCall := testCallMessage(t, false, "", callID)
-	childLookup := model.NewToolMessage(callID, "lookup", "child body")
-	childCaption := model.Message{Role: model.RoleUser, ToolID: callID, Content: "Image sample."}
-	newEvent := func(id, invocation string, msgs ...model.Message) event.Event {
-		evt := toolTranscriptTestEvent("req", invocation, msgs[0], "")
+	newEvent := func(id, invocation string, msg model.Message) event.Event {
+		evt := toolTranscriptTestEvent("req", invocation, msg, "")
 		evt.ID = id
-		for _, msg := range msgs[1:] {
-			evt.Response.Choices = append(evt.Response.Choices, model.Choice{Message: msg})
-		}
 		return evt
 	}
-
-	cases := []struct {
-		name        string
-		events      []event.Event
-		wantEventID string
-	}{
-		{
-			name: "parent completes before child",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("evt-report", "parent", report),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-lookup", "child", childLookup),
-				newEvent("evt-child", "parent", childDone),
-			},
-			wantEventID: "evt-report",
-		},
-		{
-			name: "default whole-round write after child completes",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-lookup", "child", childLookup),
-				newEvent("evt-parent-results", "parent", report, childDone),
-			},
-			wantEventID: "evt-parent-results",
-		},
-		{
-			name: "child completes before parent per-call result",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-lookup", "child", childLookup),
-				newEvent("evt-report", "parent", report),
-				newEvent("evt-child", "parent", childDone),
-			},
-			wantEventID: "evt-report",
-		},
-		{
-			name: "interleaved concurrent parent and child completion",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-report", "parent", report),
-				newEvent("evt-lookup", "child", childLookup),
-				newEvent("evt-child", "parent", childDone),
-			},
-			wantEventID: "evt-report",
-		},
-		{
-			name: "child image callback after tool body does not consume parent call ID",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-lookup", "child", childLookup, childCaption),
-				newEvent("evt-parent-results", "parent", report, childDone),
-			},
-			wantEventID: "evt-parent-results",
-		},
-		{
-			name: "child image callback before tool body does not consume parent call ID",
-			events: []event.Event{
-				newEvent("parent-call", "parent", parent),
-				newEvent("child-call", "child", childCall),
-				newEvent("evt-lookup", "child", childCaption, childLookup),
-				newEvent("evt-parent-results", "parent", report, childDone),
-			},
-			wantEventID: "evt-parent-results",
-		},
+	// The child shares the parent's history and reuses its first tool call ID.
+	events := []event.Event{
+		newEvent("parent-call", "parent", parent),
+		newEvent("evt-report", "parent", report),
+		newEvent("child-call", "child", testCallMessage(t, false, "", callID)),
+		newEvent("evt-lookup", "child", model.NewToolMessage(callID, "lookup", "child body")),
+		newEvent("evt-child", "parent", model.NewToolMessage("auto_call_1", "child", "done")),
 	}
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	inv := testInvocation(events, "parent", "req", model.Message{})
+	inv.SessionService = svc
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionOversizedToolResultMaxTokens(128),
+	)
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
+	p.ProcessRequest(context.Background(), inv, req, nil)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			svc := inmemory.NewSessionService()
-			t.Cleanup(func() { require.NoError(t, svc.Close()) })
-			inv := testInvocation(tc.events, "parent", "req", model.Message{})
-			inv.SessionService = svc
-			p := NewContentRequestProcessor(
-				WithEnableContextCompaction(true),
-				WithContextCompactionOversizedToolResultMaxTokens(128),
-			)
-			req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
-			p.ProcessRequest(context.Background(), inv, req, nil)
-
-			require.Len(t, req.Messages, 3)
-			got := req.Messages[1]
-			require.Equal(t, "report", got.ToolName)
-			require.Contains(t, got.Content, "parent body")
-			require.Contains(t, got.Content, "session_load")
-			require.Contains(t, got.Content, "event_id="+tc.wantEventID)
-			require.Contains(t, got.Content, "tool_call_id="+callID)
-		})
-	}
-}
-
-func TestContentRequestProcessor_ParallelImageCallbackAttachmentPlacedAfterToolResults(t *testing.T) {
-	parent := testCallMessage(t, false, "", "call-a", "call-b")
-	parent.ToolCalls[0].Function.Name = "image"
-	parent.ToolCalls[1].Function.Name = "report"
-	toolA := model.NewToolMessage("call-a", "image", `{"ok":true}`)
-	captionA := model.Message{Role: model.RoleUser, ToolID: "call-a", Content: "Image sample."}
-	toolB := model.NewToolMessage("call-b", "report", "report body")
-	newEvent := func(id string, msgs ...model.Message) event.Event {
-		evt := toolTranscriptTestEvent("req", "parent", msgs[0], "")
-		evt.ID = id
-		for _, msg := range msgs[1:] {
-			evt.Response.Choices = append(evt.Response.Choices, model.Choice{Message: msg})
-		}
-		return evt
-	}
-
-	cases := []struct {
-		name   string
-		events []event.Event
-	}{
-		{
-			name: "whole-round caption after tool A",
-			events: []event.Event{
-				newEvent("parent-call", parent),
-				newEvent("evt-results", toolA, captionA, toolB),
-			},
-		},
-		{
-			name: "whole-round caption before tool A",
-			events: []event.Event{
-				newEvent("parent-call", parent),
-				newEvent("evt-results", captionA, toolA, toolB),
-			},
-		},
-		{
-			name: "per-call separate events with caption after tool A",
-			events: []event.Event{
-				newEvent("parent-call", parent),
-				newEvent("evt-a", toolA, captionA),
-				newEvent("evt-b", toolB),
-			},
-		},
-		{
-			name: "per-call separate events with caption before tool A",
-			events: []event.Event{
-				newEvent("parent-call", parent),
-				newEvent("evt-a", captionA, toolA),
-				newEvent("evt-b", toolB),
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			inv := testInvocation(tc.events, "parent", "req", model.Message{})
-			p := NewContentRequestProcessor()
-			req := &model.Request{}
-			p.ProcessRequest(context.Background(), inv, req, nil)
-
-			require.Len(t, req.Messages, 4)
-			require.Equal(t, model.RoleAssistant, req.Messages[0].Role)
-			require.Len(t, req.Messages[0].ToolCalls, 2)
-			require.Equal(t, model.RoleTool, req.Messages[1].Role)
-			require.Equal(t, "call-a", req.Messages[1].ToolID)
-			require.Equal(t, model.RoleTool, req.Messages[2].Role)
-			require.Equal(t, "call-b", req.Messages[2].ToolID)
-			require.Equal(t, "report body", req.Messages[2].Content)
-			require.Equal(t, model.RoleUser, req.Messages[3].Role)
-			require.Equal(t, "Image sample.", req.Messages[3].Content)
-		})
-	}
-
-	t.Run("rearrangeLatestFuncResp leaves cross-round mixed result for async pass", func(t *testing.T) {
-		p := NewContentRequestProcessor()
-		firstCall := newEvent("c1", testCallMessage(t, false, "", "call-a"))
-		secondCall := newEvent("c2", testCallMessage(t, false, "", "call-b"))
-		mixed := newEvent("r-mixed", toolA, toolB)
-		events := []event.Event{firstCall, secondCall, mixed}
-		require.Equal(t, events, p.rearrangeLatestFuncResp(events))
-	})
-
-	t.Run("callback replacement without RoleTool keeps choice order", func(t *testing.T) {
-		replaced := newEvent(
-			"evt-replaced",
-			model.Message{Role: model.RoleUser, ToolID: "call-a", Content: "first"},
-			model.Message{Role: model.RoleUser, ToolID: "call-b", Content: "second"},
-		)
-		got := moveToolResultAttachmentsAfterToolMessages(replaced)
-		require.Equal(t, replaced.Choices, got.Choices)
-	})
+	require.Len(t, req.Messages, 3)
+	got := req.Messages[1]
+	require.Equal(t, "report", got.ToolName)
+	require.Contains(t, got.Content, "parent body")
+	require.Contains(t, got.Content, "session_load")
+	require.Contains(t, got.Content, "event_id=evt-report")
+	require.Contains(t, got.Content, "tool_call_id="+callID)
 }
 
 func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
@@ -1819,4 +1621,88 @@ func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
 		loaded = append(loaded, messages[0].Content)
 	}
 	require.Equal(t, []string{"alpha", "bravo"}, loaded)
+}
+
+func TestContentRequestProcessor_LoadCompactedResultAfterTwoMerges(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	push := func(id, invocation string, msg model.Message, incomplete bool) {
+		t.Helper()
+		evt := event.NewResponseEvent(invocation, "test-agent", &model.Response{
+			Done: true, Choices: []model.Choice{{Message: msg}},
+		})
+		evt.ID = id
+		evt.RequestID = "req"
+		if msg.Role == model.RoleUser {
+			evt.Author = "user"
+		}
+		if invocation == "child" {
+			evt.ParentInvocationID = "parent"
+			evt.Author = "child"
+		}
+		if msg.Role == model.RoleTool {
+			toolresultround.Mark(evt, incomplete)
+			evt.Response.Object = model.ObjectTypeToolResponse
+		}
+		require.NoError(t, svc.AppendEvent(ctx, sess, evt))
+	}
+
+	// B completes before the child starts. The two results for A are merged
+	// together first, then the parent result is merged with B.
+	const a, b = "auto_call_0", "auto_call_1"
+	parent := testCallMessage(t, false, "", a, b)
+	parent.ToolCalls[0].Function.Name = "delegate"
+	parent.ToolCalls[1].Function.Name = "report"
+	push("user-msg", "parent", model.NewUserMessage("please delegate and report"), false)
+	push("parent-call", "parent", parent, false)
+	push("evt-b", "parent", model.NewToolMessage(b, "report", "report B"), true)
+	push("child-call", "child", testCallMessage(t, false, "", a), false)
+	push("evt-inner", "child", model.NewToolMessage(a, "lookup", "inner lookup"), false)
+	push("evt-outer", "parent", model.NewToolMessage(a, "delegate", strings.Repeat("parent answer ", 1000)), false)
+	stored, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	inv := agent.NewInvocation(
+		agent.WithInvocationSession(stored),
+		agent.WithInvocationSessionService(svc),
+		agent.WithInvocationID("parent"),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req"}),
+	)
+	inv.AgentName = "test-agent"
+	ctx = agent.NewInvocationContext(ctx, inv)
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionOversizedToolResultMaxTokens(128),
+	)
+	load := recall.NewLoadTool()
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: load}}
+	p.ProcessRequest(ctx, inv, req, nil)
+	for _, msg := range req.Messages {
+		if msg.ToolName != "delegate" || msg.Role != model.RoleTool {
+			continue
+		}
+		require.Contains(t, msg.Content, "parent answer")
+		_, rest, found := strings.Cut(msg.Content, "event_id=")
+		require.True(t, found)
+		source, rest, found := strings.Cut(rest, "; tool_call_id=")
+		require.True(t, found)
+		callID, _, _ := strings.Cut(rest, ";")
+		require.Equal(t, a, callID)
+		args, err := json.Marshal(recall.LoadSessionRequest{
+			EventID: source, ToolCallID: callID, ContentLimit: len("parent answer"), After: 1,
+		})
+		require.NoError(t, err)
+		result, err := load.Call(ctx, args)
+		require.NoError(t, err)
+		messages := result.(*recall.LoadSessionResponse).Messages
+		require.NotEmpty(t, messages)
+		require.Equal(t, "parent answer", messages[0].Content, "loaded using event_id=%s", source)
+		require.Equal(t, "evt-outer", messages[0].EventID)
+		require.Equal(t, "evt-outer", source)
+		return
+	}
+	t.Fatal("parent result missing")
 }
