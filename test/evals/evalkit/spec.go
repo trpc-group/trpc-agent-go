@@ -425,7 +425,10 @@ type TraceSnapshot struct {
 
 // TrialResult is the atomic artifact written for one case trial.
 type TrialResult struct {
-	SchemaVersion   int               `json:"schemaVersion"`
+	SchemaVersion int `json:"schemaVersion"`
+	// RunID identifies the quickeval execution that produced this trial.
+	// Reconcile requires it to match the plan's RunID. An empty RunID
+	// matches only a plan whose RunID is also empty.
 	RunID           string            `json:"runID,omitempty"`
 	Case            CaseSpec          `json:"case"`
 	Model           string            `json:"model"`
