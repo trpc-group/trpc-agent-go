@@ -736,6 +736,25 @@ func TestClientToolSearchHandlerOutcomes(t *testing.T) {
 	require.Nil(t, messages, "a response without client search calls requests no action")
 }
 
+func TestUnavailableClientSearchDoesNotAnswerWhenToolsAreDisabled(t *testing.T) {
+	const mixed = `{"id":"r","status":"completed","output":[
+	  {"type":"tool_search_call","id":"ts","execution":"client","call_id":"search","arguments":{"query":"orders"}},
+	  {"type":"function_call","call_id":"calc","name":"calculator","arguments":"{}"}]}`
+	m := New("gpt-5")
+	req := &model.Request{
+		GenerationConfig: model.GenerationConfig{Stream: true},
+		Tools:            map[string]tool.Tool{"calculator": searchTestTool{name: "calculator"}},
+	}
+	ctx := imodelrequest.WithToolsDisabled(context.Background())
+	_, plan, err := m.buildParams(ctx, req)
+	require.NoError(t, err)
+	rsp, err := projectRequestResponse(decodeResponse(t, mixed), "gpt-5", plan)
+	require.NoError(t, err)
+	results, err := m.CompleteProviderActions(ctx, req, rsp)
+	require.ErrorContains(t, err, "client tool search is not configured")
+	require.Empty(t, results)
+}
+
 func TestClientToolSearchResumeSkipsSavedResults(t *testing.T) {
 	var handled []string
 	m := New("gpt-5", WithClientToolSearch(func(_ context.Context, req *ToolSearchRequest) ([]ToolSearchEntry, error) {

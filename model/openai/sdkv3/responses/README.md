@@ -66,11 +66,41 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  completed response. A completed response whose output array is empty is
-  valid only when the stream has not already shown output. Non-empty text,
-  refusal, and reasoning deltas, and native or function-call output events,
-  make that empty completion an error. Earlier previews remain previews; they
-  are not rebuilt into the final message, native items, or tool calls.
+  response. After a successful terminal with non-empty output, the adapter
+  prefers the ordered `response.output_item.done` sequence if it contains a
+  function call, passes validation, and accounts for all terminal items other
+  than `function_call` in order. Otherwise it uses valid terminal output.
+  Each selected call must be complete, but not every preview needs a done
+  event. If A has a done event, B has only an argument delta, and the terminal
+  lists both, only A runs, with its done arguments. If the done calls are
+  `[A, B]` and the terminal lists `[B, C]`, the adapter selects `[A, B]`. It
+  never merges the lists or takes arguments from the other batch.
+  An unregistered function or namespace does not trigger a switch to the
+  terminal. The executor reports the missing tool under the original
+  `call_id`. A namespace that collides with an existing literal execution
+  key is ambiguous.
+  For streamed function calls, debug logs distinguish a terminal selection
+  due to ambiguous positions from a done selection that skips observed
+  indexed slots without a done event.
+  If output is omitted or empty, the adapter can use complete
+  `response.output_item.done` items **after** successful completion. For this
+  empty-output fallback, indexed items must cover every observed slot
+  contiguously from zero, with no duplicate done slot. When all done items
+  omit their index, wire order is used. An unindexed preview must identify
+  its item; an unmatched preview, a missing done, or mixed indexed/unindexed
+  ordering prevents this fallback. Previews are never stitched into executable
+  calls or final text. An empty completion with no observed output remains valid.
+  A `response.completed` event with a nonblank string response ID can omit
+  the response's status. This does not affect output selection or the
+  validation of an empty output. An explicit status other than `completed`
+  (including `null`) or non-null error or incomplete details prevents
+  completion. If supplied, `output` must be an array. For a complete assistant
+  message selected from the done sequence, an omitted item status is filled
+  as `completed` for native replay. This applies to empty-output recovery and
+  to otherwise identical message copies when choosing a staged call batch.
+  In that comparison, the terminal copy may also omit item status. Explicit
+  values are not rewritten, and messages taken from terminal output still
+  require a completed item status.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
@@ -328,8 +358,8 @@ When using `GenerateContent` directly, check `IsFinalResponse()` for completion.
 A pending client search has `Done == false`. Its choice has a nil `FinishReason`
 unless it also contains ordinary function calls, which use `"tool_calls"`.
 LLMAgent completes the search through `model.ProviderActionCompleter` before
-running those functions. `CompleteProviderActions` runs the handler and returns
-one tool message per search:
+running those functions. `CompleteProviderActions` runs the configured handler
+and returns one tool message per search:
 
 - `ToolID` is the call ID and `ToolName` is `ToolSearchToolName`.
 - `Content` is a display summary such as `{"loaded_tools":["billing_lookup"]}`.
@@ -339,6 +369,15 @@ one tool message per search:
 The flow publishes and persists that message, and model callbacks see the
 search response, before the next model step. Tool callbacks do not run for a
 search because it is not a tool call.
+
+If the selected sequence contains a client search, the configured handler
+runs even if the terminal did not repeat the search. Disabling tools prevents
+the search from running and returns an error. Otherwise, if client search is
+not configured, a streaming response that also calls a registered ordinary
+function gets an empty `tool_search_output` for the search's `call_id`.
+No handler runs, and the ordinary calls still use the usual tool
+executor. Search-only and non-streaming responses still fail if they request
+an unconfigured client search.
 
 Loaded definitions stay in history, and the top-level tools of later requests
 remain the eager tools plus `tool_search`. A loaded tool stays loaded while
@@ -557,7 +596,7 @@ These three cases have different contracts:
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
   and cannot commit content, tool calls, or ProviderData. Only
-  a known `response.completed` event with a completed status and fully
+  a successful `response.completed` event with fully
   validated supported output commits a response. EOF after unknown events is an
   error.
 - An unknown output-item type or nested message content-part type is a schema
@@ -567,10 +606,15 @@ These three cases have different contracts:
 
 ## Native history and ownership
 
-Streaming reasoning replay uses the complete item from `response.output_item.done`.
-Its opaque `encrypted_content` can differ from the terminal response snapshot;
-all other item fields must agree. The adapter still waits for a valid
-`response.completed` before committing the response or executing tools.
+For streaming reasoning, a valid `response.output_item.done` item may contain
+the encrypted state needed for replay. When its ID identifies one encrypted
+done item and one completed reasoning item, the adapter uses the whole done
+item in that position for both the reasoning summary and native history.
+For repeated IDs, every encrypted done item must have a distinct, nonnegative
+output index, and those positions must exactly match the completed positions
+for that ID. If they do not, the adapter keeps all completed items for that ID.
+When the positions align, each done item is used only if its other fields match
+the completed item at that position, excluding `encrypted_content`.
 
 Each completed response stores its entire ordered output array, including
 opaque encrypted reasoning, annotations, item IDs, and message phase, in
