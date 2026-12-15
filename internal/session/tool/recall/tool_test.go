@@ -21,7 +21,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/artifact"
+	artifactinmemory "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	sessionext "trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -1754,6 +1757,222 @@ func TestLoadTool_SkipsEmptyToolNeighborsWithCaptions(t *testing.T) {
 		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
 		assert.Equal(t, 1, calls)
 	})
+}
+
+func TestLoadTool_KeepsAnchorWhenEvictedDuringBackfill(t *testing.T) {
+	for _, explicitTargetSession := range []bool{false, true} {
+		name := "current session"
+		if explicitTargetSession {
+			name = "explicit target session"
+		}
+		t.Run(name, func(t *testing.T) {
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithSessionEventLimit(3))
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			bg := context.Background()
+			targetKey := session.Key{AppName: "app", UserID: "user", SessionID: "target-sess"}
+			targetSess, err := svc.CreateSession(bg, targetKey, nil)
+			require.NoError(t, err)
+			appendEvt := func(id string, msgs ...model.Message) {
+				t.Helper()
+				evt := &event.Event{ID: id, Response: &model.Response{Done: true}}
+				for _, msg := range msgs {
+					evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+				}
+				require.NoError(t, svc.AppendEvent(bg, targetSess, evt))
+			}
+			appendEvt("u0", model.NewUserMessage("start"))
+			appendEvt("first", model.NewToolMessage("auto_call_0", "report", "first payload"))
+			appendEvt(
+				"caption-only",
+				model.NewToolMessage("img-call", "image", ""),
+				model.Message{Role: model.RoleUser, ToolID: "img-call", Content: "Image sample."},
+			)
+
+			activeSess := targetSess
+			req := LoadSessionRequest{
+				EventID:    "first",
+				ToolCallID: "auto_call_0",
+				After:      1,
+			}
+			if explicitTargetSession {
+				otherKey := session.Key{AppName: "app", UserID: "user", SessionID: "current-sess"}
+				activeSess, err = svc.CreateSession(bg, otherKey, nil)
+				require.NoError(t, err)
+				req.SessionID = targetKey.SessionID
+			}
+
+			evicted := false
+			var requestedAfter []int
+			var retryErr error
+			wrapped := &mockSessionService{
+				Service: svc,
+				windowFunc: func(wreq session.EventWindowRequest) (*session.EventWindow, error) {
+					requestedAfter = append(requestedAfter, wreq.After)
+					if wreq.After > 1 && !evicted {
+						evicted = true
+						// With limit=3, appending a new user turn and a reused-ID tool
+						// result evicts u0 and first so only the new turn and second remain.
+						appendEvt("u1", model.NewUserMessage("next"))
+						appendEvt("second", model.NewToolMessage("auto_call_0", "report", "second payload"))
+						if !explicitTargetSession {
+							refreshed, gerr := svc.GetSession(bg, targetKey)
+							require.NoError(t, gerr)
+							activeSess.Events = refreshed.Events
+						}
+						win, err := svc.GetEventWindow(bg, wreq)
+						retryErr = err
+						return win, err
+					}
+					return svc.GetEventWindow(bg, wreq)
+				},
+			}
+			inv := &agent.Invocation{
+				Session:        activeSess,
+				SessionService: wrapped,
+			}
+			ctx := agent.NewInvocationContext(bg, inv)
+			args, err := json.Marshal(req)
+			require.NoError(t, err)
+			result, err := NewLoadTool().Call(ctx, args)
+			require.NoError(t, err)
+			require.ErrorIs(t, retryErr, session.ErrEventWindowAnchorNotFound)
+			resp := result.(*LoadSessionResponse)
+			assert.Equal(t, "first", resp.EventID)
+			require.Len(t, resp.Messages, 1)
+			assert.Equal(t, "first", resp.Messages[0].EventID)
+			assert.Equal(t, "report: first payload", resp.Messages[0].Content)
+			assert.Equal(t, []int{1, 2}, requestedAfter)
+			// Verify the post-eviction history really made "second" look unique,
+			// confirming only the initial-miss guard kept the anchor pinned to "first".
+			postEvictionFallback, fbErr := resolveFallbackAnchorEventIDByToolCallID(
+				bg, svc, inv, targetKey, "first", "auto_call_0",
+			)
+			require.NoError(t, fbErr)
+			assert.Equal(t, "second", postEvictionFallback)
+		})
+	}
+}
+
+func TestLoadTool_PreservesTargetWhenBackfillHitsDeletedArtifactOrCancellation(t *testing.T) {
+	bg := context.Background()
+	inner := sessioninmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	artifacts := artifactinmemory.NewService()
+	extSvc := sessionext.Wrap(inner, artifacts, sessionext.Config{Enabled: true})
+
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess-ext"}
+	sess, err := extSvc.CreateSession(bg, key, nil)
+	require.NoError(t, err)
+
+	imgCaption := "old image"
+	imgEvt := &event.Event{
+		ID: "old-img",
+		Response: &model.Response{Done: true, Choices: []model.Choice{{
+			Message: model.Message{
+				Role: model.RoleUser,
+				ContentParts: []model.ContentPart{
+					{Type: model.ContentTypeText, Text: &imgCaption},
+					{Type: model.ContentTypeImage, Image: &model.Image{Format: "png", Data: []byte("png-bytes")}},
+				},
+			},
+		}}},
+	}
+	emptyCaptionEvt := &event.Event{
+		ID: "empty-caption",
+		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.NewToolMessage("call-img", "image", "")},
+			{Message: model.Message{Role: model.RoleUser, ToolID: "call-img", Content: "Image sample."}},
+		}},
+	}
+	targetEvt := &event.Event{
+		ID: "target",
+		Response: &model.Response{Done: true, Choices: []model.Choice{
+			{Message: model.NewToolMessage("call-target", "report", "abcdefgh")},
+		}},
+	}
+	for _, evt := range []*event.Event{imgEvt, emptyCaptionEvt, targetEvt} {
+		require.NoError(t, extSvc.AppendEvent(bg, sess, evt))
+	}
+
+	info := artifact.SessionInfo{AppName: key.AppName, UserID: key.UserID, SessionID: key.SessionID}
+	names, err := artifacts.ListArtifactKeys(bg, info)
+	require.NoError(t, err)
+	require.NotEmpty(t, names)
+	for _, name := range names {
+		require.NoError(t, artifacts.DeleteArtifact(bg, info, name))
+	}
+
+	// Confirm expanding to before=2 fails during artifact hydration.
+	windowSvc := extSvc.(session.WindowService)
+	_, err = windowSvc.GetEventWindow(bg, session.EventWindowRequest{
+		Key: key, AnchorEventID: "target", Before: 2,
+	})
+	require.Error(t, err)
+
+	ctx := agent.NewInvocationContext(bg, &agent.Invocation{
+		Session:        sess,
+		SessionService: extSvc,
+	})
+	args, err := json.Marshal(LoadSessionRequest{
+		EventID:      "target",
+		ToolCallID:   "call-target",
+		Before:       1,
+		ContentLimit: 4,
+	})
+	require.NoError(t, err)
+	result, err := NewLoadTool().Call(ctx, args)
+	require.NoError(t, err)
+	resp := result.(*LoadSessionResponse)
+	assert.Equal(t, "target", resp.EventID)
+	require.Len(t, resp.Messages, 1)
+	assert.Equal(t, "target", resp.Messages[0].EventID)
+	assert.Equal(t, "abcd", resp.Messages[0].Content)
+
+	// Initial read errors still propagate.
+	initArgs, err := json.Marshal(LoadSessionRequest{
+		EventID:      "target",
+		ToolCallID:   "call-target",
+		Before:       2,
+		ContentLimit: 4,
+	})
+	require.NoError(t, err)
+	_, err = NewLoadTool().Call(ctx, initArgs)
+	require.Error(t, err)
+
+	// Cancellation and deadlines during neighbor backfill propagate rather than
+	// swallowing errors or triggering anchor fallback.
+	for _, tc := range []struct {
+		name    string
+		backErr error
+	}{
+		{name: "canceled", backErr: context.Canceled},
+		{name: "deadline exceeded", backErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := &mockSessionService{
+				Service: inner,
+				windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
+					if req.Before > 1 {
+						return nil, tc.backErr
+					}
+					return inner.GetEventWindow(bg, req)
+				},
+			}
+			cancelCtx := agent.NewInvocationContext(bg, &agent.Invocation{
+				Session:        sess,
+				SessionService: wrapped,
+			})
+			_, err := NewLoadTool().Call(cancelCtx, args)
+			require.ErrorIs(t, err, tc.backErr)
+
+			// session_search also stops instead of returning a canceled window.
+			searchWin := searchResultWindow(cancelCtx, wrapped, session.EventSearchResult{
+				SessionKey: key,
+				Event:      *targetEvt,
+			}, 0)
+			assert.Nil(t, searchWin)
+		})
+	}
 }
 
 func TestLoadTool_SchemaDescribesToolCallIDSelection(t *testing.T) {

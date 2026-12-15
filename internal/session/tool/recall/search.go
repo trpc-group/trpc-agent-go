@@ -336,7 +336,7 @@ func searchResultWindow(
 	if windowSvc == nil || index >= searchExpandedHits {
 		return nil
 	}
-	window, _ := getReadableEventWindow(
+	window, err := getReadableEventWindow(
 		ctx,
 		windowSvc,
 		result.SessionKey,
@@ -344,6 +344,9 @@ func searchResultWindow(
 		searchSnippetBefore,
 		searchSnippetAfter,
 	)
+	if err != nil {
+		return nil
+	}
 	return window
 }
 

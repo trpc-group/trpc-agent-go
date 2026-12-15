@@ -160,7 +160,7 @@ func getLoadEventWindow(
 	if err == nil {
 		return window, anchorEventID, nil
 	}
-	if !shouldRetryLoadByToolCallID(err, req) {
+	if window != nil || !shouldRetryLoadByToolCallID(err, req) {
 		return nil, anchorEventID, err
 	}
 
@@ -192,8 +192,9 @@ func getLoadEventWindow(
 }
 
 // getReadableEventWindow expands before/after by the exact shortfall when
-// recall skips unreadable neighbors. On a backfill error it returns the last
-// successful window alongside the error so best-effort callers can keep it.
+// recall skips unreadable neighbors. Ordinary backfill failures preserve the
+// last successful window; initial errors, cancellation, and deadlines still
+// propagate alongside lastWindow so callers know the anchor was already found.
 func getReadableEventWindow(
 	ctx context.Context,
 	windowSvc session.WindowService,
@@ -211,6 +212,11 @@ func getReadableEventWindow(
 			loadEventWindowRequest(key, anchorEventID, reqBefore, reqAfter),
 		)
 		if err != nil {
+			if lastWindow != nil && ctx.Err() == nil &&
+				!errors.Is(err, context.Canceled) &&
+				!errors.Is(err, context.DeadlineExceeded) {
+				return lastWindow, nil
+			}
 			return lastWindow, err
 		}
 		if window == nil || (before <= 0 && after <= 0) || attempt >= maxWindowBackfillRetries {
