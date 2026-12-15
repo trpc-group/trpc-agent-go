@@ -68,10 +68,6 @@ type Choice struct {
 	FinishReason *string `json:"finish_reason,omitempty"`
 	// Logprobs contains token-level log probability data when the provider returns it.
 	Logprobs *Logprobs `json:"logprobs,omitempty"`
-	// SourceEventID identifies the original event when tool results are merged
-	// for a model request. Nil uses the enclosing event's ID. An empty ID means
-	// the original event had no ID. This metadata is excluded from JSON.
-	SourceEventID *string `json:"-"`
 }
 
 // Logprobs represents token-level log probability information.
@@ -252,9 +248,6 @@ func (rsp *Response) Clone() *Response {
 	clone.Choices = make([]Choice, len(rsp.Choices))
 	for i, choice := range rsp.Choices {
 		clone.Choices[i] = choice
-		if choice.SourceEventID != nil {
-			clone.Choices[i].SourceEventID = StringPtr(*choice.SourceEventID)
-		}
 		clone.Choices[i].Logprobs = cloneLogprobs(choice.Logprobs)
 		clone.Choices[i].Message.ProviderData = choice.Message.ProviderData.clone()
 		clone.Choices[i].Delta.ProviderData = choice.Delta.ProviderData.clone()

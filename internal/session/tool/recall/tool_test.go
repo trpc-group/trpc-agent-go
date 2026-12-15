@@ -1461,6 +1461,18 @@ func TestSearchTool_SkipsIndexedCaptionWithoutToolBody(t *testing.T) {
 		require.Len(t, hits, 1)
 		assert.Equal(t, tc.want, hits[0].EventID)
 	}
+
+	imageOnly := model.Message{Role: model.RoleUser, ToolID: "a", ContentParts: []model.ContentPart{
+		{Type: model.ContentTypeImage, Image: &model.Image{Format: "png", Data: []byte("png")}},
+	}}
+	svc.searchResults = []session.EventSearchResult{{
+		Event: historyEvent("indexed-empty-text", imageOnly, model.NewToolMessage("a", "image", ""),
+			model.NewToolMessage("b", "other", "bravo")),
+		Role: model.RoleTool,
+	}}
+	hits := searchHistory(t, ctx, "bravo", 1)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "indexed-empty-text", hits[0].EventID)
 }
 
 func TestParallelToolBudgets(t *testing.T) {

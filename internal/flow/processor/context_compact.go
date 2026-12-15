@@ -76,17 +76,48 @@ func toolResultRecoveryRefForMessage(
 	}
 }
 
-func (cfg ContextCompactionConfig) recoveryRefForChoice(
+// choiceSourceEventIDs maps a request-local merged, filtered, reordered, or
+// cloned Response pointer to the original event.ID of each choice in Choices
+// order. An empty stored string preserves an original event without an ID;
+// absence from the map falls back to the enclosing event's ID.
+type choiceSourceEventIDs map[*model.Response][]string
+
+func (m choiceSourceEventIDs) eventID(evt event.Event, choiceIndex int) string {
+	if m != nil && evt.Response != nil {
+		if ids, ok := m[evt.Response]; ok && choiceIndex >= 0 && choiceIndex < len(ids) {
+			return ids[choiceIndex]
+		}
+	}
+	return evt.ID
+}
+
+func (m choiceSourceEventIDs) alias(orig, cloned *model.Response) {
+	if m == nil || orig == nil || cloned == nil || orig == cloned {
+		return
+	}
+	if ids, ok := m[orig]; ok {
+		m[cloned] = ids
+	}
+}
+
+func (cfg ContextCompactionConfig) recoveryRefForMessage(
 	evt event.Event,
-	choice *model.Choice,
+	msg model.Message,
 	reason string,
 ) toolResultRecoveryRef {
-	if choice.SourceEventID != nil {
-		evt.ID = *choice.SourceEventID
-	}
-	ref := toolResultRecoveryRefForMessage(evt, choice.Message, reason)
+	ref := toolResultRecoveryRefForMessage(evt, msg, reason)
 	ref.SessionLoadAvailable = cfg.SessionLoadRecoveryEnabled
 	return ref
+}
+
+func (cfg ContextCompactionConfig) recoveryRefForChoice(
+	evt event.Event,
+	choiceIndex int,
+	msg model.Message,
+	reason string,
+) toolResultRecoveryRef {
+	evt.ID = cfg.choiceSourceEventIDs.eventID(evt, choiceIndex)
+	return cfg.recoveryRefForMessage(evt, msg, reason)
 }
 
 func recoverableToolResultPlaceholder(ref toolResultRecoveryRef) string {
@@ -242,6 +273,7 @@ type ContextCompactionConfig struct {
 	SessionLoadRecoveryEnabled bool
 
 	toolResultCompactionRules toolResultCompactionRules
+	choiceSourceEventIDs      choiceSourceEventIDs
 }
 
 // ContextCompactionSkipRecentFunc determines how many recent events should be
@@ -565,13 +597,14 @@ func rewriteToolResultEventMessages(
 			ctx,
 			choice.Message,
 			maxTokens,
-			cfg.recoveryRefForChoice(evt, choice, reason),
+			cfg.recoveryRefForChoice(evt, j, choice.Message, reason),
 		)
 		if !changed {
 			continue
 		}
 		if !choiceChanged {
 			clonedResponse = evt.Response.Clone()
+			cfg.choiceSourceEventIDs.alias(evt.Response, clonedResponse)
 			choiceChanged = true
 		}
 		clonedResponse.Choices[j].Message = msg

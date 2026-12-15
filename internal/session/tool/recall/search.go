@@ -1071,6 +1071,9 @@ func unusableCaptionHit(result session.EventSearchResult) bool {
 
 func matchesIndexText(indexed string, msg *model.Message) bool {
 	text := message.HistoryText(msg)
+	if indexed == "" || text == "" {
+		return false
+	}
 	prefix := toolNamePrefix(msg)
 	return sameIndexText(indexed, text) ||
 		(prefix != "" && strings.HasPrefix(indexed, prefix) && sameIndexText(indexed[len(prefix):], text))

@@ -947,12 +947,14 @@ func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T)
 	}
 	stored, pending := result("evt-a", "a"), result("", "b")
 	for _, events := range [][]event.Event{{stored, pending}, {pending, stored}} {
-		merged := p.mergeFunctionResponseEvents(events)
+		sources := make(choiceSourceEventIDs)
+		merged := p.mergeFunctionResponseEventsWithSources(events, sources)
 		compacted, _ := compactIncrementEvents(context.Background(), []event.Event{merged}, "req", "inv",
 			ContextCompactionConfig{
 				Enabled:                      true,
 				SessionLoadRecoveryEnabled:   true,
 				OversizedToolResultMaxTokens: 128,
+				choiceSourceEventIDs:         sources,
 			})
 		require.Len(t, compacted[0].Choices, 2)
 		for _, choice := range compacted[0].Choices {
@@ -967,8 +969,50 @@ func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T)
 			}
 		}
 	}
-	require.Nil(t, stored.Choices[0].SourceEventID)
-	require.Nil(t, pending.Choices[0].SourceEventID)
+}
+
+func TestCompactIncrementEvents_PreservesChoiceSourceIDsAcrossPasses(t *testing.T) {
+	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
+	evtA := toolTranscriptTestEvent(
+		"req-old",
+		"inv-old",
+		model.NewToolMessage("call-a", "drop_me", strings.Repeat("alpha ", 200)),
+		model.ObjectTypeToolResponse,
+	)
+	evtA.ID = "evt-a"
+	evtB := toolTranscriptTestEvent(
+		"req-old",
+		"inv-old",
+		model.NewToolMessage("call-b", "keep_then_truncate", strings.Repeat("bravo ", 1000)),
+		model.ObjectTypeToolResponse,
+	)
+	evtB.ID = "evt-b"
+
+	sources := make(choiceSourceEventIDs)
+	merged := p.mergeFunctionResponseEventsWithSources([]event.Event{evtA, evtB}, sources)
+	compacted, _ := compactIncrementEvents(
+		context.Background(),
+		[]event.Event{merged},
+		"req-current",
+		"inv-current",
+		ContextCompactionConfig{
+			Enabled:                      true,
+			KeepRecentRequests:           0,
+			ToolResultMaxTokens:          20000,
+			OversizedToolResultMaxTokens: 128,
+			SessionLoadRecoveryEnabled:   true,
+			toolResultCompactionRules: toolResultCompactionRules{
+				forceCleanToolNames: map[string]struct{}{"drop_me": {}},
+			},
+			choiceSourceEventIDs: sources,
+		},
+	)
+	require.Len(t, compacted[0].Choices, 2)
+	require.Equal(t, policyToolResultPlaceholder, compacted[0].Choices[0].Message.Content)
+	bodyB := compacted[0].Choices[1].Message.Content
+	require.Contains(t, bodyB, "event_id=evt-b")
+	require.Contains(t, bodyB, "tool_call_id=call-b")
+	require.Contains(t, bodyB, "session_load")
 }
 
 func TestCompactIncrementEvents_HistoryResultHasSessionLoadHint(t *testing.T) {
