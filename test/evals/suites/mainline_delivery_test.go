@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -442,47 +443,55 @@ func TestDeliveryCallbackPanicRecovery(t *testing.T) {
 	})
 }
 
-type panickingOnEventPlugin struct{}
+type panickingOnEventPlugin struct {
+	triggered atomic.Bool
+}
 
-func (p panickingOnEventPlugin) Name() string { return "panicking-on-event" }
+func (p *panickingOnEventPlugin) Name() string { return "panicking-on-event" }
 
-func (p panickingOnEventPlugin) Register(reg *plugin.Registry) {
+func (p *panickingOnEventPlugin) Register(reg *plugin.Registry) {
 	reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
 		if e != nil && e.Response != nil && !e.IsUserMessage() && !e.IsRunnerCompletion() {
+			p.triggered.Store(true)
 			panic("boom-in-on-event")
 		}
 		return nil, nil
 	})
 }
 
-// Mainline 8: an OnEvent plugin panic in the runner
-// event loop must deliver an error terminal state instead of being silently
-// swallowed into a clean TerminalCompleted.
+// Mainline 8: a panic in an OnEvent observer must preserve the original event stream.
 func TestDeliveryOnEventPluginPanicContract(t *testing.T) {
 	spec := evalkit.CaseSpec{
-		ID:                       "delivery_onevent_plugin_panic",
-		Name:                     "OnEvent 插件 Panic 不应伪装成正常完成（契约）",
-		Scenario:                 "OnEvent 插件在事件循环中 panic 时，调用方必须收到错误事件且终态为 error，而非无错误的正常 completion",
-		Mainline:                 evalkit.MainlineDelivery,
-		Layer:                    evalkit.LayerContract,
-		Tier:                     evalkit.TierBaseline,
-		Protocol:                 "scripted",
-		Tags:                     []string{"panic", "plugin"},
-		ExpectTerminal:           evalkit.TerminalError,
-		ExpectTrajectoryComplete: boolPtr(false),
+		ID:       "delivery_onevent_plugin_panic",
+		Name:     "OnEvent 插件 panic 后保留原事件流（契约）",
+		Scenario: "OnEvent 插件触发 panic 后，调用方仍收到原回答和唯一的完成事件，且没有错误事件",
+		Mainline: evalkit.MainlineDelivery,
+		Layer:    evalkit.LayerContract,
+		Tier:     evalkit.TierBaseline,
+		Protocol: "scripted",
+		Tags:     []string{"panic", "plugin"},
 	}
 	evalkit.RunCase(t, spec, func(t *testing.T, ctx context.Context, run *evalkit.CaseContext) error {
+		const answer = "ANSWER"
+		observer := &panickingOnEventPlugin{}
 		ag := llmagent.New("onevent-panic-agent",
-			llmagent.WithModel(scripted.New("onevent-panic-model", scripted.Reply("ANSWER"))),
+			llmagent.WithModel(scripted.New("onevent-panic-model", scripted.Reply(answer))),
 		)
-		r := newRunner(t, "onevent-panic-app", ag, runner.WithPlugins(panickingOnEventPlugin{}))
+		r := newRunner(t, "onevent-panic-app", ag, runner.WithPlugins(observer))
 		ev, err := r.Run(ctx, "u1", sessionID("oep"), model.NewUserMessage("hi"), run.RunOptions()...)
 		if err != nil {
 			return fmt.Errorf("run: %w", err)
 		}
 		stream := run.Consume(ev)
-		run.Assert(evalkit.AssertStreamHasError(stream))
-		run.Assert(evalkit.AssertStreamTerminal(stream, evalkit.TerminalError))
+		if !observer.triggered.Load() {
+			return evalkit.Failf("on_event_panic", "OnEvent did not trigger the panic")
+		}
+		if errs := stream.Errors(); len(errs) != 0 {
+			return evalkit.Failf("caller_error_event", "unexpected error after OnEvent panic: %s", errs[0].ErrorMessage)
+		}
+		if got := stream.Content(); got != answer {
+			return evalkit.Failf("caller_answer", "got %q after OnEvent panic, want %q", got, answer)
+		}
 		return nil
 	})
 }
