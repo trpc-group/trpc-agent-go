@@ -19,6 +19,7 @@ import (
 
 	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -258,6 +259,44 @@ func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
 			require.Len(t, got, 1)
 			require.Nil(t, got[0].Error)
 			require.JSONEq(t, "["+a+","+b+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+		})
+	}
+}
+
+func TestStreamCallSelectionDiagnostics(t *testing.T) {
+	const a = `{"type":"function_call","call_id":"a","name":"calculator","arguments":"{\"a\":1}"}`
+	const b = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":2}"}`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":` + a + `}`
+	const doneB = `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`
+	const invalid = `{"type":"response.output_item.done","output_index":-1,"item":` + a + `}`
+	const delta = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{"}`
+	const terminal = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + a + `,` + b + `]}}`
+	const ambiguous = "openai/responses: selected=terminal reason=ambiguous_positions"
+	const skipped = "openai/responses: selected=done reason=missing_done skipped_slots=1"
+	for _, tc := range []struct {
+		name   string
+		events []string
+		calls  int
+		want   []string
+	}{
+		{"negative index", []string{invalid, terminal}, 2, []string{ambiguous}},
+		{"duplicate index", []string{done, done, terminal}, 2, []string{ambiguous}},
+		{"missing done", []string{done, delta, terminal}, 1, []string{skipped}},
+		{"terminal only", []string{terminal}, 2, nil},
+		{"both done", []string{done, delta, doneB, terminal}, 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs []string
+			previous := log.DebugfContext
+			t.Cleanup(func() { log.DebugfContext = previous })
+			log.DebugfContext = func(_ context.Context, format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			}
+			got := collectStream(t, tc.events...)
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			require.Len(t, got[0].Choices[0].Message.ToolCalls, tc.calls)
+			require.Equal(t, tc.want, logs)
 		})
 	}
 }

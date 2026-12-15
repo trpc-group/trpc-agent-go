@@ -59,18 +59,22 @@ recovery contract.
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
-  response. After a successful terminal, prefer the independently verified,
-  ordered `response.output_item.done` calls. Each done item supplies its whole
-  arguments and tool identity. The terminal's calls are not unioned with the
-  done calls. A function name or namespace that is not registered does not
-  by itself replace a complete done batch with terminal calls. The adapter
-  retains the native call and its namespace for the tool executor to report
-  as not found. A namespace that collides with an existing literal execution
-  key is ambiguous. If no trustworthy done batch can be projected, use valid
-  terminal output. For mixed text and tool output, select the full staged
-  sequence only when its non-call items account for all terminal non-call
-  items in order; otherwise keep the terminal's chronology and metadata.
-  Delta-only items never add calls.
+  response. After a successful terminal with non-empty output, the adapter
+  prefers the ordered `response.output_item.done` sequence if it contains a
+  function call, passes validation, and accounts for all terminal items other
+  than `function_call` in order. Otherwise it uses valid terminal output.
+  Each selected call must be complete, but not every preview needs a done
+  event. If A has a done event, B has only an argument delta, and the terminal
+  lists both, only A runs, with its done arguments. If the done calls are
+  `[A, B]` and the terminal lists `[B, C]`, the adapter selects `[A, B]`. It
+  never merges the lists or takes arguments from the other batch.
+  An unregistered function or namespace does not trigger a switch to the
+  terminal. The executor reports the missing tool under the original
+  `call_id`. A namespace that collides with an existing literal execution
+  key is ambiguous.
+  For streamed function calls, debug logs distinguish a terminal selection
+  due to ambiguous positions from a done selection that skips observed
+  indexed slots without a done event.
   If output is omitted or empty, the adapter can use complete
   `response.output_item.done` items **after** successful completion. For this
   empty-output fallback, indexed items must cover every observed slot
@@ -359,9 +363,12 @@ The flow publishes and persists that message, and model callbacks see the
 search response, before the next model step. Tool callbacks do not run for a
 search because it is not a tool call.
 
-If client search is not configured, a streaming response that also calls a
-registered ordinary function gets an empty `tool_search_output` for the search's
-`call_id`. No handler runs, and the ordinary calls still use the usual tool
+If the selected sequence contains a client search, the configured handler
+runs even if the terminal did not repeat the search. Disabling tools prevents
+the search from running and returns an error. Otherwise, if client search is
+not configured, a streaming response that also calls a registered ordinary
+function gets an empty `tool_search_output` for the search's `call_id`.
+No handler runs, and the ordinary calls still use the usual tool
 executor. Search-only and non-streaming responses still fail if they request
 an unconfigured client search.
 

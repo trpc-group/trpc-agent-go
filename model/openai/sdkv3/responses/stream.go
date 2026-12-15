@@ -28,6 +28,7 @@ import (
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -89,7 +90,7 @@ func (m *Model) handleStreaming(
 			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
 			return
 		}
-		terminal, keepGoing := handleStreamEvent(m.name, acc, &event, emit)
+		terminal, keepGoing := handleStreamEvent(ctx, m.name, acc, &event, emit)
 		if !keepGoing || terminal {
 			return
 		}
@@ -117,6 +118,7 @@ type streamAccumulator struct {
 }
 
 func handleStreamEvent(
+	ctx context.Context,
 	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
@@ -148,7 +150,7 @@ func handleStreamEvent(
 		acc.recordReasoning(event)
 		return false, true
 	case eventResponseCompleted, eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
-		return handleTerminalStreamEvent(modelName, acc, event, emit)
+		return handleTerminalStreamEvent(ctx, modelName, acc, event, emit)
 	case eventResponseOutputItemAdded:
 		// The item stays private until response.completed. Its presence still
 		// shows that native output was produced.
@@ -189,6 +191,7 @@ func handleStreamEvent(
 // handleTerminalStreamEvent projects a terminal stream event. A response is
 // committed only for a valid completed snapshot.
 func handleTerminalStreamEvent(
+	ctx context.Context,
 	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
@@ -196,7 +199,7 @@ func handleTerminalStreamEvent(
 ) (bool, bool) {
 	switch event.Type {
 	case eventResponseCompleted:
-		return true, emit(projectCompletedStreamEvent(modelName, acc, event.Response))
+		return true, emit(projectCompletedStreamEvent(ctx, modelName, acc, event.Response))
 	case eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
 		if event.Response.Status != "" {
 			return true, emit(responseStatusError(&event.Response))
@@ -214,7 +217,7 @@ func handleTerminalStreamEvent(
 	}
 }
 
-func projectCompletedStreamEvent(modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
+func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
 	if resp.Status != responses.ResponseStatusCompleted {
 		// The completed event can establish an omitted status, independently
 		// of which output is usable. An explicit status always takes precedence.
@@ -244,6 +247,12 @@ func projectCompletedStreamEvent(modelName string, acc *streamAccumulator, resp 
 		acc.selectReplayReasoning(output)
 		if staged != nil {
 			output = staged
+			// Indexed batches omit only observed slots that never received done.
+			if skipped := len(acc.staged.indexed) - len(staged); skipped > 0 {
+				log.DebugfContext(ctx, "openai/responses: selected=done reason=missing_done skipped_slots=%d", skipped)
+			}
+		} else if acc.staged.doneCalls > 0 && acc.staged.ambiguousPositions() {
+			log.DebugfContext(ctx, "openai/responses: selected=terminal reason=ambiguous_positions")
 		}
 	}
 	resp.Output = output
@@ -310,9 +319,13 @@ func (s *stagedOutput) observe(e *responses.ResponseStreamEventUnion) {
 	}
 }
 
+func (s *stagedOutput) ambiguousPositions() bool {
+	return s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0)
+}
+
 func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) {
 	const problem = "openai/responses: response.completed output is empty after streamed output"
-	if s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0) {
+	if s.ambiguousPositions() {
 		return nil, errors.New(problem + ": ambiguous output item positions")
 	}
 	items := s.ordered
@@ -348,7 +361,7 @@ func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) 
 // output. The terminal's non-call items must be accounted for, so a
 // protocol ambiguity never discards visible text or provider replay state.
 func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutputItemUnion, tools *toolPlan) []responses.ResponseOutputItemUnion {
-	if s.doneCalls == 0 || s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0) {
+	if s.doneCalls == 0 || s.ambiguousPositions() {
 		return nil
 	}
 	items := append([]responses.ResponseOutputItemUnion(nil), s.ordered...)

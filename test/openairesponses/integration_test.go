@@ -388,6 +388,54 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
+func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
+	const a = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":1}"}`
+	const changed = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":99}"}`
+	const b = `{"type":"function_call","id":"fc_b","call_id":"call_b","name":"calculator","arguments":"{\"a\":2}"}`
+	for _, tc := range []struct{ name, terminalA string }{
+		{"same arguments", a},
+		{"changed arguments", changed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, calls atomic.Int32
+			nextInput := make(chan json.RawMessage, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := mustReadJSONBody(t, r)
+				switch requests.Add(1) {
+				case 1:
+					writeSSE(w,
+						`{"type":"response.output_item.done","output_index":0,"item":`+a+`}`,
+						`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{\"a\":"}`,
+						`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+tc.terminalA+","+b+`]}}`)
+				case 2:
+					nextInput <- body["input"]
+					writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}}`)
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			agent := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+				llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+			r := runner.NewRunner("native", agent)
+			defer r.Close()
+			events, failures := runSearch(t, r, model.NewUserMessage("calculate"))
+			require.Empty(t, failures)
+			require.Equal(t, "done", finalText(events))
+			require.EqualValues(t, 2, requests.Load())
+			require.EqualValues(t, 1, calls.Load())
+
+			raw := <-nextInput
+			require.Equal(t, []string{"message:user", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
+			var items []json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &items))
+			require.JSONEq(t, a, string(items[len(items)-2]))
+			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"2"}`, string(items[len(items)-1]))
+		})
+	}
+}
+
 func TestRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T) {
 	t.Run("explicit status", func(t *testing.T) {
 		testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t, `,"status":"completed"`)
