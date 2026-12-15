@@ -12,12 +12,14 @@ package responses
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -111,45 +113,64 @@ func TestKeepaliveAndUnknownStreamExtensionsAreNotProjected(t *testing.T) {
 	require.NotNil(t, got[1].Choices[0].Message.ProviderData)
 }
 
-func TestDataOnlyCommentKeepalives(t *testing.T) {
-	const completed = "data: " + `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer"}]}]}}` + "\n\n"
-	const ping = "data: : PING\n\n"
-	for _, tc := range []struct {
-		name, wire, wantErr string
-	}{
-		{"relayed comments", ": keep-alive\r\n: keep-alive\r\ndata: :\r\n\r\n" + ping + "data: : keep-alive\n\ndata: :ping\n\n" + completed, ""},
-		{"no terminal", ping, "before a terminal response"},
-		{"named error marker", "event: error\ndata: : PING\n\n" + completed, "decode stream event"},
-		{"named output marker", "event: response.output_text.delta\ndata: :\n\n" + completed, "decode stream event"},
-		{"unrecognized label", "data: : ERROR\n\n" + completed, "decode stream event"},
-		{"bare label", "data: ping\n\n" + completed, "decode stream event"},
-		{"multiline data", "data: : PING\ndata: another payload\n\n" + completed, "decode stream event"},
-		{"broken JSON", "data: {\"type\":\"response.output_text.delta\",\n\n" + completed, "decode stream event"},
-		{"explicit failure", ping + "data: " + `{"type":"error","message":"request denied"}` + "\n\n" + completed, "request denied"},
+func TestStreamSkipsUndecodableEvents(t *testing.T) {
+	const done = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}]}}`
+	var logs []string
+	previous := log.DebugfContext
+	t.Cleanup(func() { log.DebugfContext = previous })
+	log.DebugfContext = func(_ context.Context, format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	got := collectStream(t,
+		": PING",
+		"relay processing request",
+		`{"type":"response.output_text.delta","delta":"hello"}`,
+		`{"type":"response.output_text.delta","delta":" world`,
+		done,
+		`{"type":"error","message":"late error after completion"}`,
+	)
+	require.Len(t, got, 2)
+	require.True(t, got[0].IsPartial)
+	require.Equal(t, "hello", got[0].Choices[0].Delta.Content)
+	require.Nil(t, got[1].Error)
+	require.True(t, got[1].Done)
+	require.Equal(t, "hello world", messageContent(got[1]))
+	require.Equal(t, []string{
+		"openai/responses: skipped stream event reason=json_decode_failed payload_bytes=6",
+		"openai/responses: skipped stream event reason=json_decode_failed payload_bytes=24",
+		"openai/responses: skipped stream event reason=json_decode_failed payload_bytes=52",
+	}, logs, "diagnostics must not include provider payloads")
+}
+
+func TestStreamDecodeFailureDoesNotMaskTerminalErrors(t *testing.T) {
+	for _, tc := range []struct{ name, frame, want string }{
+		{"broken completion", `{"type":"response.completed","response":{`, "stream ended before a terminal response event"},
+		{"invalid completion", `{"type":"response.completed","response":{"id":"r","status":"completed","output":{}}}`, "invalid response.completed output"},
+		{"typed error", `{"type":"error","message":"request denied"}`, "request denied"},
+		{"untyped error", `{"error":{"message":"request denied"}}`, "stream event has no type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, tc.wire)
-			}))
-			t.Cleanup(srv.Close)
-			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
-			ch, err := m.GenerateContent(context.Background(), &model.Request{
-				Messages:         []model.Message{model.NewUserMessage("hi")},
-				GenerationConfig: model.GenerationConfig{Stream: true},
-			})
-			require.NoError(t, err)
-			got := collect(t, ch)
-			require.Len(t, got, 1)
-			if tc.wantErr != "" {
-				require.Contains(t, requireTerminalError(t, got).Message, tc.wantErr)
-				return
-			}
-			require.True(t, got[0].Done)
-			require.Nil(t, got[0].Error)
-			require.Equal(t, "answer", messageContent(got[0]))
+			got := collectStream(t, "not a JSON event", tc.frame)
+			require.Contains(t, requireTerminalError(t, got).Message, tc.want)
 		})
 	}
+}
+
+func TestUndecodableEventDoesNotMaskStreamReadError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1024")
+		writeSSE(w, "not a JSON event")
+		// Finish with fewer bytes than promised so the response body reports a read error.
+	}))
+	t.Cleanup(srv.Close)
+	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
+	ch, err := m.GenerateContent(context.Background(), &model.Request{
+		Messages:         []model.Message{model.NewUserMessage("hi")},
+		GenerationConfig: model.GenerationConfig{Stream: true},
+	})
+	require.NoError(t, err)
+	got := collect(t, ch)
+	require.Contains(t, requireTerminalError(t, got).Message, "read stream: unexpected EOF")
 }
 
 func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.T) {
@@ -218,9 +239,9 @@ func TestUnknownTerminalExtensionDoesNotCommitResponse(t *testing.T) {
 	require.Contains(t, respErr.Message, "stream ended before a terminal response event")
 }
 
-func TestCompletedStreamWithoutStatusDoesNotBecomeSuccessful(t *testing.T) {
+func TestCompletedStreamWithNullStatusDoesNotBecomeSuccessful(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeSSE(w, `{"type":"response.completed","response":{"id":"resp_malformed","output":[]}}`)
+		writeSSE(w, `{"type":"response.completed","response":{"id":"resp_malformed","status":null,"output":[]}}`)
 	}))
 	defer srv.Close()
 	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3"
@@ -243,6 +244,10 @@ func apiErrorResponse(err error) *model.Response {
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
 		respErr.Message = apiErr.Message
+		if strings.TrimSpace(respErr.Message) == "" {
+			// Use the SDK's status summary, not the raw response body.
+			respErr.Message = apiErr.Error()
+		}
 		if apiErr.Type != "" {
 			respErr.Type = apiErr.Type
 		}

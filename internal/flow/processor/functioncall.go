@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -857,10 +858,16 @@ func applyEventPluginsAfterDeadline(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	evt *event.Event,
-) *event.Event {
+) (result *event.Event) {
 	if evt == nil || invocation == nil || invocation.Plugins == nil {
 		return evt
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			result = evt
+		}
+	}()
 	updated, err := invocation.Plugins.OnEvent(ctx, invocation, evt)
 	if err != nil {
 		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", err)
