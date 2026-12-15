@@ -212,9 +212,7 @@ func getReadableEventWindow(
 			loadEventWindowRequest(key, anchorEventID, reqBefore, reqAfter),
 		)
 		if err != nil {
-			if lastWindow != nil && ctx.Err() == nil &&
-				!errors.Is(err, context.Canceled) &&
-				!errors.Is(err, context.DeadlineExceeded) {
+			if keepWindowOnBackfillError(ctx, lastWindow, err) {
 				return lastWindow, nil
 			}
 			return lastWindow, err
@@ -230,27 +228,42 @@ func getReadableEventWindow(
 			return window, nil
 		}
 
-		rawBefore := anchorIdx
-		rawAfter := len(window.Entries) - anchorIdx - 1
-		nextBefore, nextAfter := reqBefore, reqAfter
-		if before > 0 && rawBefore >= reqBefore && rawBefore > prevRawBefore {
-			if missing := before - countReadableWindowEntries(window.Entries[:anchorIdx]); missing > 0 {
-				nextBefore += missing
-			}
-		}
-		if after > 0 && rawAfter >= reqAfter && rawAfter > prevRawAfter {
-			if missing := after - countReadableWindowEntries(window.Entries[anchorIdx+1:]); missing > 0 {
-				nextAfter += missing
-			}
-		}
+		beforeEntries := window.Entries[:anchorIdx]
+		afterEntries := window.Entries[anchorIdx+1:]
+		nextBefore := nextReadableSideLimit(before, reqBefore, prevRawBefore, beforeEntries)
+		nextAfter := nextReadableSideLimit(after, reqAfter, prevRawAfter, afterEntries)
 		if nextBefore == reqBefore && nextAfter == reqAfter {
 			return window, nil
 		}
 
 		lastWindow = window
-		prevRawBefore, prevRawAfter = rawBefore, rawAfter
+		prevRawBefore, prevRawAfter = len(beforeEntries), len(afterEntries)
 		reqBefore, reqAfter = nextBefore, nextAfter
 	}
+}
+
+func keepWindowOnBackfillError(
+	ctx context.Context,
+	lastWindow *session.EventWindow,
+	err error,
+) bool {
+	return lastWindow != nil && ctx.Err() == nil &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded)
+}
+
+func nextReadableSideLimit(
+	want, requested, prevRaw int,
+	entries []session.EventWindowEntry,
+) int {
+	raw := len(entries)
+	if want <= 0 || raw < requested || raw <= prevRaw {
+		return requested
+	}
+	if missing := want - countReadableWindowEntries(entries); missing > 0 {
+		return requested + missing
+	}
+	return requested
 }
 
 func countReadableWindowEntries(entries []session.EventWindowEntry) int {
