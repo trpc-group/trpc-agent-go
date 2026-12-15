@@ -1,10 +1,10 @@
 //
-// Tencent is pleased to support the open source community by making
-// trpc-agent-go available.
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
 //
-// Copyright (C) 2026 Tencent. All rights reserved.
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
+//
 //
 
 package mysql
@@ -29,8 +29,10 @@ import (
 
 	openaiopt "github.com/openai/openai-go/option"
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
@@ -40,6 +42,165 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
+
+type ordinaryDispatchProbe struct {
+	summary.SessionSummarizer
+	calls  chan ordinaryDispatchCall
+	checks chan bool
+	gate   summary.ContextAwareSummarizer
+}
+
+type ordinaryDispatchCall struct {
+	sessionID    string
+	contents     []string
+	recovery     bool
+	modelBinding summaryview.Binding
+}
+
+func (*ordinaryDispatchProbe) Metadata() map[string]any { return nil }
+
+func (p *ordinaryDispatchProbe) ShouldSummarizeWithContext(ctx context.Context, sess *session.Session) bool {
+	allowed := p.gate == nil || p.gate.ShouldSummarizeWithContext(ctx, sess)
+	p.checks <- allowed
+	return allowed
+}
+
+func (p *ordinaryDispatchProbe) Summarize(ctx context.Context, sess *session.Session) (string, error) {
+	got := ordinaryDispatchCall{sessionID: sess.ID, recovery: summaryview.IsPreTailoring(ctx), modelBinding: summaryview.BindingFromContext(ctx)}
+	for _, evt := range sess.Events {
+		for _, choice := range evt.Choices {
+			got.contents = append(got.contents, choice.Message.Content)
+		}
+	}
+	p.calls <- got
+	return "ordinary full summary", nil
+}
+
+func TestMinimalAsyncSummaryOrdinaryFullDispatchMySQL(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		reject, builtin, noWorker bool
+	}{
+		{name: "verified crop"},
+		{name: "rejected input proof", reject: true},
+		{name: "ordinary gate still rejects unbound history", builtin: true},
+		{name: "no worker preserves ordinary fallback", noWorker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			t.Cleanup(cancel)
+			dsn := mysqlIntegrationDSN(t)
+			db, err := sql.Open("mysql", dsn)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			prefix := prepareSummaryIntegrationSchema(t, db, dsn)
+			probe := &ordinaryDispatchProbe{calls: make(chan ordinaryDispatchCall, 3), checks: make(chan bool, 3)}
+			if tc.builtin {
+				probe.gate = summary.NewSummarizer(nil, summary.WithEventThreshold(1)).(summary.ContextAwareSummarizer)
+			}
+			svc, err := NewService(WithMySQLClientDSN(dsn), WithTablePrefix(prefix), WithSummaryFilterAllowlist(""), WithSummarizer(probe))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			if tc.noWorker {
+				svc.asyncWorker.Stop()
+				svc.asyncWorker = nil
+			}
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+			const same = "old root answer"
+			const separate = "event in separate filter"
+			for _, seed := range []struct {
+				msg          model.Message
+				filter, name string
+			}{
+				{model.NewUserMessage(strings.Repeat("history ", 900)), "app", "root"},
+				{model.NewAssistantMessage(same), "app", "root"},
+				{model.NewAssistantMessage(separate), "external", "other"},
+			} {
+				e := event.New("seed", string(seed.msg.Role))
+				e.FilterKey, e.Branch, e.RequestID = seed.filter, seed.name, "seed"
+				e.Response = &model.Response{ID: e.ID, Done: true, Choices: []model.Choice{{Message: seed.msg}}}
+				require.NoError(t, svc.AppendEvent(ctx, sess, e))
+			}
+
+			wire := make(chan []model.Message, 1)
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Messages []model.Message }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				wire <- req.Messages
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"chat","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
+			}))
+			t.Cleanup(gateway.Close)
+			type proofState struct{ rejected, recovered bool }
+			proofs := make(chan proofState, 1)
+			callbacks := model.NewCallbacks().RegisterAfterModel(func(ctx context.Context, _ *model.AfterModelArgs) (*model.AfterModelResult, error) {
+				inv, _ := agent.InvocationFromContext(ctx)
+				candidate, _ := summaryview.SnapshotForAsyncSummary(inv)
+				proofs <- proofState{
+					rejected:  summaryview.PreTailoringRejected(inv),
+					recovered: summaryview.IsPreTailoring(summaryview.ContextWithView(ctx, candidate)),
+				}
+				return nil, nil
+			})
+			if tc.reject {
+				callbacks.RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					for i := range args.Request.Messages {
+						if args.Request.Messages[i].Content == same {
+							args.Request.Messages[i].Content = "request-only edit"
+						}
+					}
+					return nil, nil
+				})
+			}
+			r := runner.NewRunner(key.AppName, llmagent.New("root", llmagent.WithInstruction("instructions"),
+				llmagent.WithAddSessionSummary(true), llmagent.WithModelCallbacks(callbacks),
+				llmagent.WithModel(openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(gateway.URL),
+					openai.WithEnableTokenTailoring(true), openai.WithMaxInputTokens(180)))), runner.WithSessionService(svc))
+			out, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("new question"))
+			require.NoError(t, err)
+			for e := range out {
+				if e.Response != nil {
+					require.Nil(t, e.Response.Error)
+				}
+			}
+			require.Len(t, wire, 1)
+			for _, item := range <-wire {
+				require.NotContains(t, item.Content, "history history")
+			}
+			require.Len(t, proofs, 1)
+			require.Equal(t, proofState{rejected: tc.reject, recovered: !tc.reject}, <-proofs)
+			if svc.asyncWorker != nil {
+				svc.asyncWorker.Stop()
+			}
+			require.Len(t, probe.checks, 1, "the ordinary full-session gate must still be called")
+			require.Equal(t, !tc.builtin, <-probe.checks)
+			stored, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			if tc.builtin {
+				require.Empty(t, probe.calls)
+				require.Empty(t, stored.Summaries)
+				return
+			}
+			require.Len(t, probe.calls, 1, "normal full-session dispatch must survive without using branch recovery")
+			got := <-probe.calls
+			require.Equal(t, key.SessionID+":", got.sessionID)
+			require.False(t, got.recovery)
+			require.True(t, got.modelBinding.Present)
+			require.False(t, got.modelBinding.Bound)
+			require.Contains(t, got.contents, same)
+			require.Contains(t, got.contents, separate)
+			require.Contains(t, got.contents, "answer")
+			require.NotContains(t, got.contents, "request-only edit")
+			require.Len(t, stored.Summaries, 1)
+			require.Equal(t, "ordinary full summary", stored.Summaries[session.SummaryFilterKeyAllContents].Summary)
+		})
+	}
+}
 
 // The primary and summary models use independent budgets. The server blocks
 // only the summary model, making async behavior observable without timing

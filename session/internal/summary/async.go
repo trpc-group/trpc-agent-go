@@ -136,6 +136,7 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 	if sess == nil {
 		return errors.New("nil session")
 	}
+	ctx = w.config.SummaryDispatchPolicy.contextForDispatch(ctx, filterKey)
 	if summaryview.IsPreTailoring(ctx) && !w.config.PreTailoringWrites {
 		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil

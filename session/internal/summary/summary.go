@@ -957,6 +957,7 @@ func CreateSessionSummaryWithCascade(
 	policy SummaryDispatchPolicy,
 	createSummaryFunc func(context.Context, *session.Session, string, bool) error,
 ) error {
+	ctx = policy.contextForDispatch(ctx, filterKey)
 	if summaryview.IsPreTailoring(ctx) {
 		// A fallback without an async worker must not run recovery on the
 		// request goroutine.

@@ -9,9 +9,11 @@
 package summary
 
 import (
+	"context"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -59,6 +61,16 @@ func (p SummaryDispatchPolicy) AllowsFilterKey(filterKey string) bool {
 		return true
 	}
 	return p.allowsBranch(filterKey)
+}
+
+// contextForDispatch retains the original ordinary input when this policy
+// excludes branch recovery. The existing targets still decide whether to run
+// a full-session summary; it never receives the branch recovery view.
+func (p SummaryDispatchPolicy) contextForDispatch(ctx context.Context, filterKey string) context.Context {
+	if summaryview.IsPreTailoring(ctx) && !p.AllowsFilterKey(filterKey) {
+		return summaryview.RestoreOrdinaryAsyncView(ctx)
+	}
+	return ctx
 }
 
 func (p SummaryDispatchPolicy) allowsBranch(filterKey string) bool {

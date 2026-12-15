@@ -690,17 +690,36 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		return "", recoveryInputError(ctx, "summary_model_missing", fmt.Errorf("no model configured for summarization for session %s", sess.ID))
 	}
 	ctx = s.ensureReportContext(ctx)
+	ctx, source, err := s.prepareSummarySource(ctx, sess, preTailoring)
+	if err != nil {
+		return "", err
+	}
+	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate summary for session %s: %w", sess.ID, err)
+	}
+	if preTailoring && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return s.finalizeSummary(ctx, sess, source, summaryText)
+}
+
+func (s *sessionSummarizer) prepareSummarySource(
+	ctx context.Context,
+	sess *session.Session,
+	preTailoring bool,
+) (context.Context, *summarySource, error) {
 	previousSummary, _ := isummarycontext.PreviousSummary(ctx)
 	separatePreviousSummary := promptContainsVar(s.prompt, previousSummaryVar)
 	if len(sess.Events) == 0 && (!separatePreviousSummary || previousSummary == "") {
-		return "", recoveryInputError(ctx, "no_events", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID))
+		return ctx, nil, recoveryInputError(ctx, "no_events", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID))
 	}
 
 	// Extract conversation text from events. Use filtered events for summarization
 	// to skip recent events while ensuring proper context.
 	selection := s.selectSummaryEvents(ctx, sess)
 	if preTailoring && (!selection.effective || selection.boundary.IsZero()) {
-		return "", recoveryInputError(ctx, "no_persisted_anchor", errors.New("no persisted recovery boundary for selected history"))
+		return ctx, nil, recoveryInputError(ctx, "no_persisted_anchor", errors.New("no persisted recovery boundary for selected history"))
 	}
 	eventsToSummarize := selection.events
 	conversationEvents := eventsToSummarize
@@ -735,10 +754,10 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		separatePreviousSummary,
 	)
 	if err != nil {
-		return "", err
+		return ctx, nil, err
 	}
 	if input.conversationText == "" && input.previousSummary == "" {
-		return "", recoveryInputError(ctx, "no_conversation_text", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize)))
+		return ctx, nil, recoveryInputError(ctx, "no_conversation_text", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize)))
 	}
 	if selection.effective && len(selection.itemIndexes) > 0 {
 		ctx = contextWithModelVisibleItems(ctx, selection.itemIndexes)
@@ -748,7 +767,7 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 	// PreSummaryHook's edits from the original events. Model callbacks run
 	// later, on the final request, and do not prevent either operation.
 	canRebuildSource := s.preHook == nil
-	source := &summarySource{
+	return ctx, &summarySource{
 		input:               input,
 		boundaryEvents:      eventsToSummarize,
 		boundary:            selection.boundary,
@@ -758,15 +777,7 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		prefixBoundaries:    conversationBoundaries,
 		allowPrefix:         canRebuildSource,
 		allowToolProjection: preTailoring && canRebuildSource && s.toolResultFormatter == nil && s.toolCallFormatter == nil,
-	}
-	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate summary for session %s: %w", sess.ID, err)
-	}
-	if preTailoring && ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	return s.finalizeSummary(ctx, sess, source, summaryText)
+	}, nil
 }
 
 func (s *sessionSummarizer) finalizeSummary(

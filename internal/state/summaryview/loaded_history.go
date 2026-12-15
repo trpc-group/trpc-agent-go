@@ -1,9 +1,11 @@
-// Tencent is pleased to support the open source community by making
-// trpc-agent-go available.
 //
-// Copyright (C) 2026 Tencent. All rights reserved.
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
 
 package summaryview
 
@@ -32,17 +34,6 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 	if loaded.Key != recoveryScope(inv) || !loaded.Generation.Equal(inv.Session.CreatedAt) {
 		return nil, "no_persisted_anchor"
 	}
-	// The input was already bound to the model request. Loaded events prove
-	// write positions, not what the read hook may include in that request.
-	ordinals := make(map[string]int, len(loaded.Events))
-	for i, evt := range loaded.Events {
-		if _, duplicate := ordinals[evt.ID]; duplicate {
-			ordinals[evt.ID] = 0
-		} else {
-			ordinals[evt.ID] = i + 1
-		}
-	}
-
 	items := make([]Item, 0, len(input))
 	for _, item := range input {
 		if item.CoveredUserAnchor && item.Boundary.IsZero() && view.PreviousSummary != "" {
@@ -51,14 +42,7 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 		item.Boundary = Boundary{}
 		items = append(items, item)
 	}
-	order := make([]int, len(items))
-	for i, item := range items {
-		e := item.EffectiveEvent
-		if ordinal := ordinals[e.ID]; e.ID != "" && ordinal != 0 &&
-			!e.Timestamp.IsZero() && loaded.Events[ordinal-1].Timestamp.Equal(e.Timestamp) {
-			order[i] = ordinal
-		}
-	}
+	order := projectedLoadedOrder(items, loaded.Events)
 
 	// A restore or projection can reorder events. A prefix must not advance
 	// past a durable event still represented later in the projected history.
@@ -108,4 +92,27 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 		return nil, "no_persisted_anchor"
 	}
 	return items, ""
+}
+
+func projectedLoadedOrder(items []Item, loaded []hook.LoadedEvent) []int {
+	// The input was already bound to the model request. Loaded events prove
+	// write positions, not what the read hook may include in that request.
+	ordinals := make(map[string]int, len(loaded))
+	for i, evt := range loaded {
+		if _, duplicate := ordinals[evt.ID]; duplicate {
+			ordinals[evt.ID] = 0
+		} else {
+			ordinals[evt.ID] = i + 1
+		}
+	}
+
+	order := make([]int, len(items))
+	for i, item := range items {
+		e := item.EffectiveEvent
+		if ordinal := ordinals[e.ID]; e.ID != "" && ordinal != 0 &&
+			!e.Timestamp.IsZero() && loaded[ordinal-1].Timestamp.Equal(e.Timestamp) {
+			order[i] = ordinal
+		}
+	}
+	return order
 }

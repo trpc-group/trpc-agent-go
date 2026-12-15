@@ -2861,14 +2861,7 @@ func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.
 			parentRequest,
 		)
 	}
-	if view, ok := summaryview.SnapshotForAsyncSummary(invocation); ok {
-		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
-	} else if summaryview.PreTailoringRejected(invocation) {
-		// No earlier verified candidate survives and the adapter already
-		// diagnosed this view; avoid reporting the same failure twice.
-		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
-		return
-	}
+	summaryCtx = summaryview.ContextForAsyncSummary(summaryCtx, invocation)
 	if err := r.sessionService.EnqueueSummaryJob(
 		summaryCtx, persistSession, agentEvent.FilterKey, false,
 	); err != nil {
