@@ -273,8 +273,8 @@ func (s *Service) addEvent(ctx context.Context, key session.Key, evt *event.Even
 	// Insert new version of session state (ReplacingMergeTree will deduplicate)
 	err = s.chClient.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s (app_name, user_id, session_id, state, extra_data, created_at, updated_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, s.tableSessionStates),
-		key.AppName, key.UserID, key.SessionID, string(updatedStateBytes), "{}", sessState.CreatedAt, sessState.UpdatedAt, expiresAt)
+			VALUES (?, ?, ?, ?, ?, fromUnixTimestamp64Micro(?), fromUnixTimestamp64Micro(?), ?)`, s.tableSessionStates),
+		key.AppName, key.UserID, key.SessionID, string(updatedStateBytes), "{}", sessState.CreatedAt.UnixMicro(), sessState.UpdatedAt.UnixMicro(), expiresAt)
 	if err != nil {
 		return fmt.Errorf("update session state failed: %w", err)
 	}
