@@ -19,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -49,15 +50,23 @@ func main() {
 	modelName := flag.String("model", "gpt-5", "Responses model that supports images in tool outputs")
 	filename := flag.String("image", "", "PNG, JPEG, static GIF, or WebP file to expose as image ID sample")
 	prompt := flag.String("prompt", "Read the visible text and describe the image.", "Question to answer using the image")
+	keepImages := flag.Int("keep-images", -1, "Number of latest read_image images to send (negative: all; 0: none, including the latest)")
 	flag.Parse()
-	if err := run(context.Background(), *modelName, *filename, *prompt); err != nil {
+	if err := run(context.Background(), *modelName, *filename, *prompt, *keepImages); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, modelName, filename, prompt string) error {
+func run(ctx context.Context, modelName, filename, prompt string, keepImages int) error {
 	if filename == "" {
 		return fmt.Errorf("-image is required")
+	}
+	instruction := "Call read_image with image_id sample before answering. Answer using the returned image."
+	toolDescription := "Read image sample so you can inspect it directly."
+	if keepImages == 0 {
+		instruction = "Call read_image once with image_id sample. Only the tool's text will be visible. " +
+			"If it does not answer the question, say so without guessing or calling the tool again."
+		toolDescription = "Read image sample. Its image is replaced by a text placeholder in this mode."
 	}
 	readImage := function.NewFunctionTool(
 		func(ctx context.Context, args readImageArgs) (*readImageResult, error) {
@@ -72,15 +81,25 @@ func run(ctx context.Context, modelName, filename, prompt string) error {
 			return loadImage(filename)
 		},
 		function.WithName(readImageName),
-		function.WithDescription("Read image sample so you can inspect it directly."),
+		function.WithDescription(toolDescription),
 	)
 	callbacks := tool.NewCallbacks().RegisterToolResultMessages(imageResultMessages)
+	var modelCallbacks *model.Callbacks
+	if keepImages >= 0 {
+		modelCallbacks = model.NewCallbacks().RegisterBeforeModel(
+			func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+				args.Request.Messages = recentImageView(args.Request.Messages, keepImages)
+				return nil, nil
+			},
+		)
+	}
 	imageAgent := llmagent.New(
 		"responses-image-agent",
 		llmagent.WithModel(responses.New(modelName)),
-		llmagent.WithInstruction("Call read_image with image_id sample before answering. Answer using the returned image."),
+		llmagent.WithInstruction(instruction),
 		llmagent.WithTools([]tool.Tool{readImage}),
 		llmagent.WithToolCallbacks(callbacks),
+		llmagent.WithModelCallbacks(modelCallbacks),
 		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: false}),
 	)
 	r := runner.NewRunner("responses-image-example", imageAgent)
@@ -144,4 +163,44 @@ func imageResultMessages(_ context.Context, in *tool.ToolResultMessagesInput) (a
 	msg.Content = "Image sample."
 	msg.AddImageData(result.Data, "auto", result.Format)
 	return msg, nil
+}
+
+// recentImageView counts image parts, not tool calls: one result can contain
+// several images. Copy on write so a later request can still use the originals.
+func recentImageView(messages []model.Message, keep int) []model.Message {
+	if keep < 0 {
+		return messages
+	}
+	var view []model.Message
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := &messages[i]
+		if msg.Role != model.RoleTool || msg.ToolName != readImageName || msg.ProviderData != nil {
+			continue
+		}
+		var parts []model.ContentPart
+		for j := len(msg.ContentParts) - 1; j >= 0; j-- {
+			if msg.ContentParts[j].Type != model.ContentTypeImage {
+				continue
+			}
+			if keep > 0 {
+				keep--
+				continue
+			}
+			if parts == nil {
+				parts = slices.Clone(msg.ContentParts)
+			}
+			text := "\n[Image omitted by history limit]\n"
+			parts[j] = model.ContentPart{Type: model.ContentTypeText, Text: &text}
+		}
+		if parts != nil {
+			if view == nil {
+				view = slices.Clone(messages)
+			}
+			view[i].ContentParts = parts
+		}
+	}
+	if view == nil {
+		return messages
+	}
+	return view
 }
