@@ -13,14 +13,52 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"mime"
+	"net/http"
+	"slices"
+	"strings"
 
+	openaiopt "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/ssestream"
 )
 
+const sseMediaType = "text/event-stream"
+
+var registeredSSEContentTypes = []string{
+	sseMediaType,
+	sseMediaType + "; charset=utf-8",
+	sseMediaType + ";charset=utf-8",
+}
+
 func init() {
-	ssestream.RegisterDecoder("text/event-stream", newTolerantEventStreamDecoder)
-	ssestream.RegisterDecoder("text/event-stream; charset=utf-8", newTolerantEventStreamDecoder)
-	ssestream.RegisterDecoder("text/event-stream;charset=utf-8", newTolerantEventStreamDecoder)
+	for _, contentType := range registeredSSEContentTypes {
+		ssestream.RegisterDecoder(contentType, newTolerantEventStreamDecoder)
+	}
+}
+
+// The v1 SDK looks up SSE decoders by the exact Content-Type header. Map
+// equivalent spellings to the registered media type without changing the
+// response held by caller middleware.
+func normalizeSSEContentType(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+	resp, err := next(req)
+	if err != nil || resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp, err
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if slices.Contains(registeredSSEContentTypes, contentType) {
+		return resp, nil
+	}
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != sseMediaType {
+		return resp, nil
+	}
+	if charset, ok := params["charset"]; ok && !strings.EqualFold(charset, "utf-8") {
+		return resp, nil
+	}
+	normalized := *resp
+	normalized.Header = resp.Header.Clone()
+	normalized.Header.Set("Content-Type", mediaType)
+	return &normalized, nil
 }
 
 func newTolerantEventStreamDecoder(rc io.ReadCloser) ssestream.Decoder {

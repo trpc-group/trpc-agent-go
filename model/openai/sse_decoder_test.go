@@ -10,13 +10,82 @@
 package openai
 
 import (
+	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	openaiopt "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/ssestream"
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
+
+func TestGenerateContentStreamingSSEContentType(t *testing.T) {
+	const (
+		utf8SSE       = "text/event-stream;charset=UTF-8"
+		comment       = ": ping\n\n"
+		emptyEventErr = "unexpected end of JSON input"
+		first         = `data: {"id":"chat","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}` + "\n\n"
+		last          = `data: {"id":"chat","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	)
+	tests := []struct {
+		name, contentType, between, wantErr string
+	}{
+		{"comment", utf8SSE, comment, ""},
+		{"extra separator", utf8SSE, "\n", ""},
+		{"mixed case with parameters", `Text/Event-Stream; tag=x; Charset="UTF-8"`, comment, ""},
+		{"lowercase", "text/event-stream;charset=utf-8", comment, ""},
+		{"no comment", utf8SSE, "", ""},
+		{"truncated chunk", utf8SSE, "data: {\"id\":\n\n", emptyEventErr},
+		{"provider error", utf8SSE, `data: {"error":{"message":"bad request"}}` + "\n\n", "bad request"},
+		{"not SSE", "text/event-stream-extra", comment, emptyEventErr},
+		{"malformed parameters", "text/event-stream; charset", comment, emptyEventErr},
+		{"unsupported charset", "text/event-stream;charset=utf-16", comment, emptyEventErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				_, _ = io.WriteString(w, first+tt.between+last)
+			}))
+			defer server.Close()
+
+			var observed *http.Response
+			m := New("test", WithBaseURL(server.URL), WithAPIKey("test-key"),
+				WithOpenAIOptions(openaiopt.WithMiddleware(func(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+					var err error
+					observed, err = next(req)
+					return observed, err
+				})))
+			responses, err := m.GenerateContent(context.Background(), &model.Request{
+				Messages:         []model.Message{model.NewUserMessage("hi")},
+				GenerationConfig: model.GenerationConfig{Stream: true},
+			})
+			require.NoError(t, err)
+			var final *model.Response
+			for response := range responses {
+				if response.Done {
+					final = response
+				}
+			}
+			require.NotNil(t, observed)
+			require.Equal(t, tt.contentType, observed.Header.Get("Content-Type"))
+			require.NotNil(t, final)
+			if tt.wantErr != "" {
+				require.NotNil(t, final.Error)
+				require.Contains(t, final.Error.Message, tt.wantErr)
+				return
+			}
+			require.Nil(t, final.Error)
+			require.Len(t, final.Choices, 1)
+			require.Equal(t, "hello world", final.Choices[0].Message.Content)
+		})
+	}
+}
 
 func TestTolerantEventStreamDecoderSkipsNonJSONAndTrimsPayload(t *testing.T) {
 	body := strings.Join([]string{
