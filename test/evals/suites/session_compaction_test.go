@@ -89,14 +89,21 @@ func newCompactionAgent(cfg *evalkit.Config, name, sentinel string) *llmagent.LL
 }
 
 func largeLogTool(sentinel string) tool.Tool {
+	const maxLines = 240
 	return function.NewFunctionTool(
-		func(_ context.Context, args largeLogArgs) (largeLogResult, error) {
+		func(ctx context.Context, args largeLogArgs) (largeLogResult, error) {
 			lines := args.Lines
 			if lines <= 0 {
-				lines = 240
+				lines = maxLines
+			}
+			if lines > maxLines {
+				return largeLogResult{}, fmt.Errorf("large_log: lines must not exceed %d", maxLines)
 			}
 			var b strings.Builder
 			for i := 0; i < lines; i++ {
+				if err := ctx.Err(); err != nil {
+					return largeLogResult{}, err
+				}
 				fmt.Fprintf(&b, "line %04d service=payment shard=%02d level=INFO request_id=req-%04d message=\"synthetic diagnostic payload\"\n", i, i%16, i)
 			}
 			fmt.Fprintf(&b, "%s\n", sentinel)

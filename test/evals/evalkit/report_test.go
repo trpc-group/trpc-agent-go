@@ -18,6 +18,30 @@ import (
 	"unicode/utf8"
 )
 
+func TestLoadTrialsLiteralDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "run[1]")
+	if trials, err := LoadTrials(dir); err != nil || len(trials) != 0 {
+		t.Fatalf("missing directory: got %v, %v", trials, err)
+	}
+	for _, name := range []string{"run[1]", "run1"} {
+		trial := TrialResult{Case: CaseSpec{ID: name}, Trial: 1, Status: StatusPassed}
+		if _, err := WriteTrial(filepath.Join(root, name), trial); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trials, err := LoadTrials(dir)
+	if err != nil || len(trials) != 1 || trials[0].Case.ID != "run[1]" {
+		t.Fatalf("expected only the literal directory's trial, got %v, %v", trials, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, trialsDirName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTrials(root); err == nil {
+		t.Fatal("expected a directory read error when trials is a file")
+	}
+}
+
 func TestWriteLoadSummarize(t *testing.T) {
 	dir := t.TempDir()
 	steps, tools := 2, 1

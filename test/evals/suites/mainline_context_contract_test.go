@@ -499,9 +499,13 @@ func TestContextCompactionParallelToolsRecoveryContract(t *testing.T) {
 				Actual:   lastRequestSummary(last),
 				Message:  "targeted recovery with tool_call_id must return only beta without alpha",
 			})
-			sharedEvent := observedEventA != "" && observedEventA == observedEventB
+			sharedEvent := assertParallelRecoveryEvent(observedEventA, observedEventB)
+			run.Assert(sharedEvent)
+			if !sharedEvent.Passed {
+				return nil
+			}
 			eventOnlyPassed := toolCallHasEventIDOnly(snap, "call-load-b-event-only", observedEventB) &&
-				eventOnlyLoadDoesNotSilentlyDropResults(last, "call-load-b-event-only", sentinelA, sentinelB, sharedEvent)
+				eventOnlyLoadDoesNotSilentlyDropResults(last, "call-load-b-event-only", sentinelA, sentinelB, true)
 			run.Assert(evalkit.AssertionResult{
 				Name:     "event_id_only_does_not_silently_drop_results",
 				Passed:   eventOnlyPassed,
@@ -1263,6 +1267,16 @@ func extractPlaceholderField(content, field string) string {
 		return strings.TrimSpace(rest)
 	}
 	return ""
+}
+
+func assertParallelRecoveryEvent(eventA, eventB string) evalkit.AssertionResult {
+	return evalkit.AssertionResult{
+		Name:     "parallel_placeholders_share_event",
+		Passed:   eventA != "" && eventA == eventB,
+		Expected: "the same non-empty event_id for call-a and call-b",
+		Actual:   fmt.Sprintf("call-a=%q call-b=%q", eventA, eventB),
+		Message:  "event-only recovery must exercise a shared parallel tool event",
+	}
 }
 
 func toolCallHasEventIDOnly(snap evalkit.TraceSnapshot, callID, wantEventID string) bool {

@@ -426,6 +426,7 @@ type TraceSnapshot struct {
 // TrialResult is the atomic artifact written for one case trial.
 type TrialResult struct {
 	SchemaVersion   int               `json:"schemaVersion"`
+	RunID           string            `json:"runID,omitempty"`
 	Case            CaseSpec          `json:"case"`
 	Model           string            `json:"model"`
 	ModelParams     ModelParams       `json:"modelParams"`

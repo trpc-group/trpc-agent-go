@@ -24,6 +24,7 @@ const PlanFileName = "plan.json"
 // Plan is the immutable execution plan for one quickeval invocation.
 type Plan struct {
 	SchemaVersion int        `json:"schemaVersion"`
+	RunID         string     `json:"runID,omitempty"` // Set by quickeval for each new execution.
 	GeneratedAt   time.Time  `json:"generatedAt"`
 	Model         string     `json:"model"`
 	Runs          int        `json:"runs"`
@@ -119,10 +120,9 @@ func LoadPlan(outDir string) (*Plan, error) {
 	return &plan, nil
 }
 
-// Reconcile returns one TrialResult per planned case/trial. Only results whose
-// case, trial number, and model match the plan are accepted; stale model runs
-// and unplanned results are discarded. Planned trials without an artifact
-// become StatusMissing, so an interrupted run cannot report a false pass rate.
+// Reconcile returns one TrialResult per planned case/trial. Results must match
+// the plan's run ID, case, trial number, and model. Plans without a run ID
+// match only untagged results. Unrecorded trials become StatusMissing.
 func Reconcile(plan *Plan, trials []TrialResult) []TrialResult {
 	if plan == nil {
 		return trials
@@ -133,6 +133,9 @@ func Reconcile(plan *Plan, trials []TrialResult) []TrialResult {
 	}
 	existing := make(map[key][]TrialResult, len(trials))
 	for _, tr := range trials {
+		if tr.RunID != plan.RunID {
+			continue
+		}
 		k := key{tr.Case.ID, tr.Trial}
 		existing[k] = append(existing[k], tr)
 	}
@@ -149,12 +152,13 @@ func Reconcile(plan *Plan, trials []TrialResult) []TrialResult {
 				now := time.Now().UTC()
 				reconciled = append(reconciled, TrialResult{
 					SchemaVersion:   1,
+					RunID:           plan.RunID,
 					Case:            planned.Case,
 					Model:           expectedModel,
 					FrameworkCommit: os.Getenv("QUICKEVAL_FRAMEWORK_COMMIT"),
 					Trial:           trial,
 					Status:          StatusMissing,
-					ErrorMessage:    "planned trial artifact is missing or belongs to another model",
+					ErrorMessage:    "planned trial artifact is missing or belongs to another run or model",
 					Assertions:      nil,
 					Trace:           TraceSnapshot{TrajectoryComplete: false},
 					StartedAt:       now,

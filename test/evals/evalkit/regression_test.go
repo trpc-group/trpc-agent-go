@@ -166,15 +166,17 @@ func TestCallerDeliveryAssertions(t *testing.T) {
 func TestEvaluateTrialKeepsTimeoutAuthoritative(t *testing.T) {
 	spec := CaseSpec{ID: "timeout"}
 	snap := &TraceSnapshot{CallerDrainErr: context.DeadlineExceeded.Error()}
-	status, _, _ := evaluateTrial(spec, nil, nil, nil, snap, nil)
+	status, _, _ := evaluateTrial(t.Context(), spec, nil, nil, snap, nil)
 	if status != StatusTimeout {
 		t.Fatalf("drain error status = %s, want timeout", status)
 	}
-	status, _, _ = evaluateTrial(spec, context.DeadlineExceeded, nil, nil, &TraceSnapshot{}, nil)
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	status, _, _ = evaluateTrial(expired, spec, nil, nil, &TraceSnapshot{}, nil)
 	if status != StatusTimeout {
 		t.Fatalf("ctx deadline status = %s, want timeout", status)
 	}
-	status, _, _ = evaluateTrial(spec, nil, Failf("assertion", "boom"), nil, &TraceSnapshot{}, nil)
+	status, _, _ = evaluateTrial(t.Context(), spec, Failf("assertion", "boom"), nil, &TraceSnapshot{}, nil)
 	if status != StatusFailed {
 		t.Fatalf("assertion status = %s, want failed", status)
 	}
@@ -836,6 +838,7 @@ func TestModelParamsUseObservedStreamMode(t *testing.T) {
 func TestCapabilitySkipPrecedesCredentialValidation(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUICKEVAL_OUT", dir)
+	t.Setenv("QUICKEVAL_RUN_ID", "skip-run")
 	t.Setenv("QUICKEVAL_RUNS", "1")
 	t.Setenv("QUICKEVAL_LIST", "0")
 	t.Setenv("MODEL_NAME", "")
@@ -863,7 +866,7 @@ func TestCapabilitySkipPrecedesCredentialValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(trials) != 1 || trials[0].Status != StatusSkippedCapability {
+	if len(trials) != 1 || trials[0].Status != StatusSkippedCapability || trials[0].RunID != "skip-run" {
 		t.Fatalf("skipped trials = %+v", trials)
 	}
 }

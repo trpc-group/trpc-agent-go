@@ -77,13 +77,20 @@ func WriteTrial(outDir string, tr TrialResult) (string, error) {
 
 // LoadTrials reads every trial artifact under outDir/trials.
 func LoadTrials(outDir string) ([]TrialResult, error) {
-	paths, err := filepath.Glob(filepath.Join(outDir, trialsDirName, "*.json"))
+	dir := filepath.Join(outDir, trialsDirName)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("glob trials: %w", err)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read trials directory: %w", err)
 	}
-	sort.Strings(paths)
-	trials := make([]TrialResult, 0, len(paths))
-	for _, path := range paths {
+	trials := make([]TrialResult, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", path, err)

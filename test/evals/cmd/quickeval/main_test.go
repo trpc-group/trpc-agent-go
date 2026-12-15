@@ -9,12 +9,71 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit"
 )
+
+func TestResolveModel(t *testing.T) {
+	t.Setenv("MODEL_NAME", " env-model ")
+	for _, tc := range []struct {
+		flag     string
+		explicit bool
+		want     string
+	}{
+		{"", false, "env-model"},
+		{" model-a ", true, "model-a"},
+		{"", true, ""},
+		{"  ", true, ""},
+	} {
+		if got := resolveModel(tc.flag, tc.explicit); got != tc.want {
+			t.Errorf("resolveModel(%q, %t) = %q, want %q", tc.flag, tc.explicit, got, tc.want)
+		}
+	}
+}
+
+func TestRepeatRunRejectsPreviousTrials(t *testing.T) {
+	dir := t.TempDir()
+	spec := evalkit.CaseSpec{ID: "repeat", Layer: evalkit.LayerContract}
+	plan, err := evalkit.BuildPlan([]evalkit.CaseSpec{spec}, 2, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := startRun(dir, &plan); err != nil {
+		t.Fatal(err)
+	}
+	old := evalkit.TrialResult{RunID: plan.RunID, Case: spec, Model: "scripted", Trial: 2, Status: evalkit.StatusPassed}
+	if _, err := evalkit.WriteTrial(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := evalkit.WriteTextReports(dir, evalkit.Summarize("scripted", []evalkit.TrialResult{old}), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := startRun(dir, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "report.txt")); !os.IsNotExist(err) {
+		t.Fatalf("previous report should be gone, got %v", err)
+	}
+	if trials, err := evalkit.LoadTrials(dir); err != nil || len(trials) != 0 {
+		t.Fatalf("expected a clean trial directory, got %d trials, err=%v", len(trials), err)
+	}
+	loaded, err := evalkit.LoadPlan(dir)
+	if err != nil || loaded == nil || loaded.RunID == "" || loaded.RunID == old.RunID {
+		t.Fatalf("expected a distinct plan, got %+v, err=%v", loaded, err)
+	}
+	// A reader may already have loaded the previous run's second trial.
+	current := evalkit.TrialResult{RunID: plan.RunID, Case: spec, Model: "scripted", Trial: 1, Status: evalkit.StatusFailed}
+	got := evalkit.Reconcile(loaded, []evalkit.TrialResult{current, old})
+	if len(got) != 2 || got[0].Status != evalkit.StatusFailed ||
+		got[1].Status != evalkit.StatusMissing || got[1].RunID != plan.RunID {
+		t.Fatalf("unexpected reconciled trials: %+v", got)
+	}
+}
 
 func TestValidateMainlineRejectsUnknown(t *testing.T) {
 	specs := []evalkit.CaseSpec{

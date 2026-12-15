@@ -11,6 +11,8 @@ package suites
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit"
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit/scripted"
@@ -46,6 +49,29 @@ func TestCheckParseStrictGraphRouteRejectsNonExact(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("parseStrictGraphRoute(%q) = %q, %v; want %q", raw, got, err, want)
 		}
+	}
+}
+
+func TestLargeLogToolBoundsAndCancellation(t *testing.T) {
+	skipHelperUnitTest(t)
+	logTool := largeLogTool("END").(tool.CallableTool)
+	for _, args := range []string{`{"lines":0}`, `{"lines":240}`} {
+		got, err := logTool.Call(t.Context(), []byte(args))
+		if err != nil {
+			t.Fatalf("%s: %v", args, err)
+		}
+		log := got.(largeLogResult).Log
+		if strings.Count(log, "\n") != 241 || !strings.HasSuffix(log, "END\n") {
+			t.Fatalf("%s: expected 240 log lines followed by the sentinel", args)
+		}
+	}
+	if _, err := logTool.Call(t.Context(), []byte(`{"lines":241}`)); err == nil {
+		t.Fatal("large_log accepted more than 240 lines")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := logTool.Call(ctx, []byte(`{"lines":240}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("large_log on canceled context: got %v, want context.Canceled", err)
 	}
 }
 
@@ -302,6 +328,14 @@ func TestCheckMaxToolIterationsFinalizationPositiveAndNegative(t *testing.T) {
 
 func TestParallelRecoveryHelpers(t *testing.T) {
 	skipHelperUnitTest(t)
+	if !assertParallelRecoveryEvent("evt-1", "evt-1").Passed {
+		t.Fatal("shared non-empty event IDs must pass")
+	}
+	for _, ids := range [][2]string{{"", ""}, {"", "evt-1"}, {"evt-1", ""}, {"evt-1", "evt-2"}} {
+		if assertParallelRecoveryEvent(ids[0], ids[1]).Passed {
+			t.Fatalf("missing or distinct event IDs %q must fail the parallel recovery case", ids)
+		}
+	}
 	ph := "[elided] Previous tool call succeeded\nevent_id: evt-1\ntool_call_id: call-b\ntool_name: large_log_b"
 	if got := extractPlaceholderField(ph, "tool_call_id"); got != "call-b" {
 		t.Fatalf("extractPlaceholderField(tool_call_id) = %q, want call-b", got)

@@ -515,7 +515,7 @@ func TestModelStructuredOutputContract(t *testing.T) {
 		},
 	}
 	evalkit.RunCase(t, spec, func(t *testing.T, ctx context.Context, run *evalkit.CaseContext) error {
-		const validJSON = `{"name":"The Bund","address":"Zhongshan East 1st Rd","city":"Shanghai","category":"landmark","rating":4.8,"price_level":"free","notes":"riverfront"}`
+		const validJSON = `{"name":"Shanghai Waterfront","address":"Zhongshan East 1st Rd","city":"Shanghai","category":"landmark","rating":4.8,"price_level":"free","notes":"riverfront"}`
 
 		// Run 1: valid JSON populates Event.StructuredOutput and Session.State[output_key].
 		agValid := llmagent.New(
@@ -572,8 +572,8 @@ func TestModelStructuredOutputContract(t *testing.T) {
 		}
 		run.Assert(evalkit.AssertionResult{
 			Name:     "structured_output_persisted_to_output_key",
-			Passed:   strings.Contains(stateVal, "The Bund"),
-			Expected: "Session.State[place_result] contains The Bund",
+			Passed:   strings.Contains(stateVal, "Shanghai Waterfront"),
+			Expected: "Session.State[place_result] contains Shanghai Waterfront",
 			Actual:   stateVal,
 			Message:  "OutputKey must persist structured output payload",
 		})
@@ -619,12 +619,12 @@ func TestModelFailoverContract(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r1 := newRunner(t, "fo-sys-app", llmagent.New("fo-sys", llmagent.WithModel(fm1)))
+		r1 := newRunner(t, "failover-sys-app", llmagent.New("failover-sys", llmagent.WithModel(fm1)))
 		c1, opts1, err := run.NewRun("pre_frame_system_err")
 		if err != nil {
 			return err
 		}
-		ev1, err := r1.Run(ctx, "u1", sessionID("fo1"), model.NewUserMessage("hi"), opts1...)
+		ev1, err := r1.Run(ctx, "u1", sessionID("failover-1"), model.NewUserMessage("hi"), opts1...)
 		if err != nil {
 			return fmt.Errorf("run 1: %w", err)
 		}
@@ -637,12 +637,12 @@ func TestModelFailoverContract(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r2 := newRunner(t, "fo-api-app", llmagent.New("fo-api", llmagent.WithModel(fm2)))
+		r2 := newRunner(t, "failover-api-app", llmagent.New("failover-api", llmagent.WithModel(fm2)))
 		c2, opts2, err := run.NewRun("pre_frame_api_err")
 		if err != nil {
 			return err
 		}
-		ev2, err := r2.Run(ctx, "u1", sessionID("fo2"), model.NewUserMessage("hi"), opts2...)
+		ev2, err := r2.Run(ctx, "u1", sessionID("failover-2"), model.NewUserMessage("hi"), opts2...)
 		if err != nil {
 			return fmt.Errorf("run 2: %w", err)
 		}
@@ -655,12 +655,12 @@ func TestModelFailoverContract(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r3 := newRunner(t, "fo-mid-app", llmagent.New("fo-mid", llmagent.WithModel(fm3)))
+		r3 := newRunner(t, "failover-mid-app", llmagent.New("failover-mid", llmagent.WithModel(fm3)))
 		c3, opts3, err := run.NewRun("post_frame_no_failover")
 		if err != nil {
 			return err
 		}
-		ev3, err := r3.Run(ctx, "u1", sessionID("fo3"), model.NewUserMessage("hi"), opts3...)
+		ev3, err := r3.Run(ctx, "u1", sessionID("failover-3"), model.NewUserMessage("hi"), opts3...)
 		if err != nil {
 			return fmt.Errorf("run 3: %w", err)
 		}

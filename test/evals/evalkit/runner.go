@@ -129,6 +129,7 @@ func prepareCaseRun(t *testing.T, spec CaseSpec) (*Config, time.Duration, bool) 
 			now := time.Now()
 			tr := TrialResult{
 				SchemaVersion:   1,
+				RunID:           os.Getenv("QUICKEVAL_RUN_ID"),
 				Case:            spec,
 				Model:           trialModel(cfg, spec),
 				ModelParams:     modelParams(cfg, spec, nil),
@@ -203,7 +204,7 @@ func runProceduralTrial(
 		snapshot = *caseCtx.merged
 	}
 	snapshot.CaseDurationS = ended.Sub(started).Seconds()
-	return finalizeAndRecordTrial(t, cfg, spec, trial, started, ended, ctx.Err(), runErr, caseCtx.assertions, snapshot, checks), true
+	return finalizeAndRecordTrial(ctx, t, cfg, spec, trial, started, ended, runErr, caseCtx.assertions, snapshot, checks), true
 }
 
 func runOfficialEvalTrial(
@@ -231,7 +232,7 @@ func runOfficialEvalTrial(
 		if cleanupErr != nil {
 			setupErr = fmt.Errorf("%v; cleanup: %v", setupErr, cleanupErr)
 		}
-		return finalizeAndRecordTrial(t, cfg, spec, trial, now, now, ctx.Err(), setupErr, nil, collector.Snapshot(), nil), true
+		return finalizeAndRecordTrial(ctx, t, cfg, spec, trial, now, now, setupErr, nil, collector.Snapshot(), nil), true
 	}
 	if plan == nil || plan.Runner == nil || len(plan.Prompts) == 0 {
 		now := time.Now()
@@ -240,7 +241,7 @@ func runOfficialEvalTrial(
 		if cleanupErr != nil {
 			runErr = fmt.Errorf("%v; cleanup: %v", runErr, cleanupErr)
 		}
-		return finalizeAndRecordTrial(t, cfg, spec, trial, now, now, ctx.Err(), runErr, nil, collector.Snapshot(), nil), true
+		return finalizeAndRecordTrial(ctx, t, cfg, spec, trial, now, now, runErr, nil, collector.Snapshot(), nil), true
 	}
 	if plan.CaptureRequests {
 		collector.CaptureRequests(true)
@@ -311,7 +312,7 @@ func runOfficialEvalTrial(
 		runErr = cleanupErr
 	}
 
-	return finalizeAndRecordTrial(t, cfg, spec, trial, started, ended, ctx.Err(), runErr, runtimeAssertions, snapshot, checks), true
+	return finalizeAndRecordTrial(ctx, t, cfg, spec, trial, started, ended, runErr, runtimeAssertions, snapshot, checks), true
 }
 
 // applyEvaluationFinalAnswer replaces the collector-observed answer with the
@@ -478,8 +479,9 @@ func executeOfficialEvaluation(
 // is authoritative, so a recovered runtime error or a stalled stream cannot
 // turn into a pass just because the channel eventually closed.
 func evaluateTrial(
+	ctx context.Context,
 	spec CaseSpec,
-	ctxErr, runErr error,
+	runErr error,
 	runtimeAssertions []AssertionResult,
 	snapshot *TraceSnapshot,
 	checks []Check,
@@ -491,6 +493,7 @@ func evaluateTrial(
 	var errMessage string
 	var assertions []AssertionResult
 
+	ctxErr := ctx.Err()
 	switch {
 	case errors.Is(ctxErr, context.DeadlineExceeded):
 		status = StatusTimeout
@@ -526,16 +529,20 @@ func evaluateTrial(
 			errMessage = "caller stream did not close before the trial ended: " + snapshot.CallerDrainErr
 		}
 	}
+	if status == StatusPassed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		status = StatusTimeout
+		errMessage = "trial deadline exceeded: " + context.DeadlineExceeded.Error()
+	}
 	return status, errMessage, assertions
 }
 
 func finalizeAndRecordTrial(
+	ctx context.Context,
 	t *testing.T,
 	cfg *Config,
 	spec CaseSpec,
 	trial int,
 	started, ended time.Time,
-	ctxErr error,
 	runErr error,
 	runtimeAssertions []AssertionResult,
 	snapshot TraceSnapshot,
@@ -543,10 +550,11 @@ func finalizeAndRecordTrial(
 ) TrialResult {
 	t.Helper()
 
-	status, errMessage, assertions := evaluateTrial(spec, ctxErr, runErr, runtimeAssertions, &snapshot, checks)
+	status, errMessage, assertions := evaluateTrial(ctx, spec, runErr, runtimeAssertions, &snapshot, checks)
 
 	tr := TrialResult{
 		SchemaVersion:   1,
+		RunID:           os.Getenv("QUICKEVAL_RUN_ID"),
 		Case:            spec,
 		Model:           trialModel(cfg, spec),
 		ModelParams:     modelParams(cfg, spec, &snapshot),

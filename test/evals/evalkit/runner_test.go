@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
@@ -110,6 +112,30 @@ func TestExecuteOfficialEvaluationCollectsTraceAndStats(t *testing.T) {
 	if len(snap.ProjectedRequests) == 0 {
 		t.Fatal("expected BeforeModel request captured through BeforeInferenceCase")
 	}
+}
+
+func TestEvaluateTrialDeadlineDuringCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		snap := &TraceSnapshot{Terminal: TerminalCompleted, TrajectoryComplete: true}
+		runtimeAssertions := []AssertionResult{{Name: "runtime", Passed: true}}
+		check := func(*TraceSnapshot) []AssertionResult {
+			<-ctx.Done()
+			return []AssertionResult{{Name: "slow_check", Passed: true}}
+		}
+		status, message, assertions := evaluateTrial(ctx, CaseSpec{}, nil, runtimeAssertions, snap, []Check{check})
+		if status != StatusTimeout || !strings.Contains(message, context.DeadlineExceeded.Error()) {
+			t.Fatalf("status = %s, message = %q, want trial timeout", status, message)
+		}
+		passed := make(map[string]bool)
+		for _, assertion := range assertions {
+			passed[assertion.Name] = assertion.Passed
+		}
+		if !passed["runtime"] || !passed["slow_check"] {
+			t.Fatalf("expected successful checks to survive timeout, got %+v", assertions)
+		}
+	})
 }
 
 func TestAssertionErrorIsRecognized(t *testing.T) {

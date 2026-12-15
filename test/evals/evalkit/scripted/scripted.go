@@ -17,11 +17,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	"trpc.group/trpc-go/trpc-agent-go/model"
-	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // ErrExhausted is returned when the script has fewer steps than the framework
@@ -84,14 +88,16 @@ func (m *Model) Add(steps ...Step) {
 	m.steps = append(m.steps, steps...)
 }
 
-// Requests returns the requests received so far, in call order. Messages are
-// deep-copied at call time so later in-place mutation by the framework or a
-// callback cannot rewrite the evidence a case asserts on.
+// Requests returns independent snapshots of the requests received so far, in
+// call order. Each snapshot has its own tools map but shares the live tool
+// implementations.
 func (m *Model) Requests() []*model.Request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*model.Request, len(m.requests))
-	copy(out, m.requests)
+	for i, req := range m.requests {
+		out[i] = cloneRequest(req)
+	}
 	return out
 }
 
@@ -146,7 +152,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.Request) (<-chan
 		}
 		frames := step.Frames
 		if step.Handler != nil {
-			built, err := step.Handler(ctx, req)
+			built, err := step.respond(ctx, req)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -170,6 +176,16 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.Request) (<-chan
 		}
 	}()
 	return ch, nil
+}
+
+// respond runs on the response goroutine, outside the trial's panic handler.
+func (s Step) respond(ctx context.Context, req *model.Request) (frames []Frame, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("scripted model: response handler panic: %v", recovered)
+		}
+	}()
+	return s.Handler(ctx, req)
 }
 
 func (m *Model) response(frame Frame) *model.Response {
@@ -384,63 +400,43 @@ func mustJSON(v any) []byte {
 	return data
 }
 
-// cloneRequest freezes the request snapshot recorded for assertions. Legacy
-// messages carry no native record, so every mutable projection is copied
-// explicitly; otherwise a callback that rewrites the live slice also rewrites
-// the evidence after the fact.
 func cloneRequest(req *model.Request) *model.Request {
-	if req == nil {
-		return nil
-	}
 	clone := *req
-	clone.Messages = cloneMessages(req.Messages)
-	if req.Tools != nil {
-		clone.Tools = make(map[string]tool.Tool, len(req.Tools))
-		for name, tl := range req.Tools {
-			clone.Tools[name] = tl
+	clone.Messages = slices.Clone(req.Messages)
+	for i, msg := range req.Messages {
+		if msg.ProviderData != nil {
+			clone.Messages[i] = providerdata.CloneMessage(msg)
+		} else {
+			clone.Messages[i] = statecopy.Message(msg)
 		}
 	}
-	if req.StructuredOutput != nil {
-		so := *req.StructuredOutput
-		clone.StructuredOutput = &so
+	clone.StructuredOutput = clonePtr(req.StructuredOutput)
+	if out := clone.StructuredOutput; out != nil && out.JSONSchema != nil {
+		out.JSONSchema = clonePtr(out.JSONSchema)
+		out.JSONSchema.Schema = jsonmap.Clone(out.JSONSchema.Schema)
 	}
+	clone.Headers = maps.Clone(req.Headers)
+	clone.Tools = maps.Clone(req.Tools)
+	clone.ExtraFields = jsonmap.Clone(req.ExtraFields)
+	clone.Stop = slices.Clone(req.Stop)
+	clone.MaxTokens = clonePtr(req.MaxTokens)
+	clone.Temperature = clonePtr(req.Temperature)
+	clone.TopP = clonePtr(req.TopP)
+	clone.PresencePenalty = clonePtr(req.PresencePenalty)
+	clone.FrequencyPenalty = clonePtr(req.FrequencyPenalty)
+	clone.Logprobs = clonePtr(req.Logprobs)
+	clone.TopLogprobs = clonePtr(req.TopLogprobs)
+	clone.ReasoningEffort = clonePtr(req.ReasoningEffort)
+	clone.ThinkingEnabled = clonePtr(req.ThinkingEnabled)
+	clone.ThinkingTokens = clonePtr(req.ThinkingTokens)
+	clone.ThinkingLevel = clonePtr(req.ThinkingLevel)
 	return &clone
 }
 
-func cloneMessages(messages []model.Message) []model.Message {
-	if messages == nil {
+func clonePtr[T any](v *T) *T {
+	if v == nil {
 		return nil
 	}
-	out := make([]model.Message, len(messages))
-	for i, msg := range messages {
-		out[i] = msg
-		if msg.ContentParts != nil {
-			out[i].ContentParts = make([]model.ContentPart, len(msg.ContentParts))
-			for j, part := range msg.ContentParts {
-				out[i].ContentParts[j] = cloneContentPart(part)
-			}
-		}
-		if msg.ToolCalls != nil {
-			out[i].ToolCalls = make([]model.ToolCall, len(msg.ToolCalls))
-			for j, call := range msg.ToolCalls {
-				out[i].ToolCalls[j] = call
-				out[i].ToolCalls[j].Function.Arguments = append([]byte(nil), call.Function.Arguments...)
-			}
-		}
-		if msg.ProviderData != nil {
-			record := *msg.ProviderData
-			record.Payload = append([]byte(nil), msg.ProviderData.Payload...)
-			out[i].ProviderData = &record
-		}
-	}
-	return out
-}
-
-func cloneContentPart(part model.ContentPart) model.ContentPart {
-	cloned := part
-	if part.Text != nil {
-		text := *part.Text
-		cloned.Text = &text
-	}
-	return cloned
+	value := *v
+	return &value
 }

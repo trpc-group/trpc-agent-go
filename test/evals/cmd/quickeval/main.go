@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"os"
@@ -70,10 +71,7 @@ func main() {
 	if err != nil {
 		fatalf("resolve out: %v", err)
 	}
-	modelName := *model
-	if modelName == "" {
-		modelName = os.Getenv("MODEL_NAME")
-	}
+	modelName := resolveModel(*model, explicit["model"])
 	if *summarizeOnly {
 		trials, err := evalkit.LoadTrials(outDir)
 		if err != nil {
@@ -106,8 +104,7 @@ func main() {
 		return
 	}
 
-	baseEnv := os.Environ()
-	baseEnv = setOrClearEnv(baseEnv, "MODEL_NAME", *model, explicit["model"])
+	baseEnv := setOrClearEnv(os.Environ(), "MODEL_NAME", modelName, true)
 	baseEnv = setOrClearEnv(baseEnv, "OPENAI_BASE_URL", *baseURL, explicit["base-url"])
 	baseEnv = setOrClearEnv(baseEnv, "OPENAI_API_KEY", *apiKey, explicit["api-key"])
 	baseEnv = setEnv(baseEnv, "QUICKEVAL_OUT", outDir)
@@ -158,15 +155,12 @@ func main() {
 	if err != nil {
 		fatalf("build plan: %v", err)
 	}
-	if err := evalkit.WritePlan(outDir, plan); err != nil {
-		fatalf("write plan: %v", err)
+	if err := startRun(outDir, &plan); err != nil {
+		fatalf("start run: %v", err)
 	}
 
-	_ = os.RemoveAll(filepath.Join(outDir, "trials"))
-	_ = os.Remove(filepath.Join(outDir, evalkit.SummaryJSONName))
-	_ = os.Remove(filepath.Join(outDir, evalkit.SummaryMarkdownName))
-
 	liveEnv := setEnv(baseEnv, "QUICKEVAL_LIST", "0")
+	liveEnv = setEnv(liveEnv, "QUICKEVAL_RUN_ID", plan.RunID)
 	useRace := resolveRaceFlag(explicit["race"], *race, specs)
 	output, runErr := runGoTest(moduleDir, liveEnv, *testTimeout, *verbose, useRace, false)
 	fmt.Print(output)
@@ -202,6 +196,30 @@ func main() {
 		fmt.Fprintf(os.Stderr, "quickeval: gate failed: %v\n", gateErr)
 		os.Exit(1)
 	}
+}
+
+func resolveModel(value string, explicit bool) string {
+	if !explicit {
+		value = os.Getenv("MODEL_NAME")
+	}
+	return strings.TrimSpace(value)
+}
+
+// Clear previous results before publishing a plan for the next run.
+func startRun(outDir string, plan *evalkit.Plan) error {
+	if err := os.RemoveAll(filepath.Join(outDir, "trials")); err != nil {
+		return fmt.Errorf("clear trials: %w", err)
+	}
+	for _, name := range []string{
+		evalkit.SummaryJSONName, evalkit.SummaryMarkdownName,
+		"report.txt", "job-summary.md", "trials_summary.json", "trials_matrix.md",
+	} {
+		if err := os.Remove(filepath.Join(outDir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear summary: %w", err)
+		}
+	}
+	plan.RunID = rand.Text()
+	return evalkit.WritePlan(outDir, *plan)
 }
 
 // selectSummarizeTrials applies the plan when present and otherwise chooses
