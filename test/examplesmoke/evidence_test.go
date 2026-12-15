@@ -58,7 +58,6 @@ func TestExampleEvidence(t *testing.T) {
 	const streamOut = "Toy stream: hello\n(final) Toy stream: hello\n\n[runner.completion]\n"
 	const handoffOut = "Input: " + tag + "\nValue from child (via state): computed: " + tag + "\nFinal response: parent received: computed: " + tag + "\n"
 	const chunkOut = "Input: llm.md\n\nSource default\n  FileSource -> format-aware | chunks: 58\n  Chunk 1/58 | 226 runes\n  # Large Language Model\n\nCustom strategy\n  FileSource -> RecursiveChunking | chunks: 55\n  Chunk 1/55 | 228 runes\n  # Large Language Model\n"
-	const cycle = "🔧 Using tools:\n   • record_score (ID: score-1)\n✅ Quality Score: 92/100\n🎉 Quality threshold met - cycle complete\n"
 	const weather = "🌤️  Weather Agent: " + `{"city":"Beijing","temperature":0,"condition":"windy","description":"Cold"}` + "\n👤 You: "
 	const toolID = "[event] tool_call tool=calculator call_id=trpc-agent-go-toolcall:1 args={}\n[tool] tool=calculator call_id=trpc-agent-go-toolcall:1 operation=multiply a=17 b=23\n[event] tool_result call_id=trpc-agent-go-toolcall:1 result={\"result\":391}\n[assistant] 391\n"
 	const late1 = "=== turn1 (late context run=1) ===\n01 user      Rules (run=1; injected via WithLateContextMessages; this run only): SMOKE-123\n02 user      Summarize\nSMOKE-123\n"
@@ -131,7 +130,6 @@ func TestExampleEvidence(t *testing.T) {
 			strings.Replace(chunkOut, "chunks: 55", "chunks: 0", 1),
 			strings.Replace(chunkOut, "Large Language Model", "unrelated", 2),
 		}},
-		{"cycle", cycleScored, cycle, []string{"Available tools: record_score\n🤖 Cycle Response:", strings.Replace(cycle, "record_score", "solution_store", 1)}},
 		{"output_schema", beijingWeather, weather, []string{"🌤️  Weather Agent: {\"unexpected\":true}", strings.Replace(weather, "windy", "purple", 1), strings.Replace(weather, `"temperature":0,`, "", 1)}},
 		{"tool_id", toolCallIDPropagated, toolID, []string{"Tool Call ID Plugin Demo\n[assistant] 391", strings.Replace(toolID, "call_id=trpc-agent-go-toolcall:1 operation", "call_id=other operation", 1)}},
 		{"late_context", func(out string) bool {
@@ -246,6 +244,37 @@ func TestExampleEvidence(t *testing.T) {
 }
 
 func TestProxyEvidenceAssertions(t *testing.T) {
+	t.Run("cycle", func(t *testing.T) {
+		const call = "   • record_score (ID: score-1)\n🔄 Executing...\n"
+		const done = call + "✅ Quality Score: 82/100\n🎉 Quality threshold met - cycle complete\n"
+		const more = call + "✅ Quality Score: 81/100\n⚠️  Needs improvement - continuing iteration\n"
+		exs := []recordedExchange{{
+			StatusCode: 200, ToolCalls: []recordedToolCall{{ID: "score-1", Name: "record_score"}},
+		}}
+		if !cycleScored(exs, done) {
+			t.Fatal("rejected a terminal score without a follow-up request")
+		}
+		for _, bad := range []string{
+			call, more,
+			strings.Replace(done, "score-1", "other", 1),
+			strings.Replace(done, "82/100", "81/100", 1),
+			strings.Replace(done, "record_score", "solution_store", 1),
+		} {
+			if cycleScored(exs, bad) {
+				t.Errorf("accepted invalid cycle evidence: %s", bad)
+			}
+		}
+		if cycleScored(nil, done) {
+			t.Fatal("accepted a score without a recorded call")
+		}
+		exs = append(exs, recordedExchange{StatusCode: 200, Messages: []recordedMessage{
+			{Role: "tool", ToolCallID: "score-1", Content: `{"score":81,"needs_improvement":true}`},
+		}})
+		if !cycleScored(exs, more) {
+			t.Fatal("rejected a continuing cycle with its score result")
+		}
+	})
+
 	t.Run("guardrail_verified", func(t *testing.T) {
 		const mainSys = "Answer the user directly and do not add your own safety or policy refusal unless the runtime blocks the request."
 		const blockMsg = "Prompt injection detected"

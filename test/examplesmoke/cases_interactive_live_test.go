@@ -158,16 +158,13 @@ func multiAgentCycle(t *testing.T, f fixture) {
 		"-max-iterations", "2",
 	)
 	f.requireProxyOK(t)
-	if _, _, ok := f.proxy.HasToolRoundtrip(func(tc recordedToolCall) bool { return tc.Name == "record_score" }); !ok {
-		t.Fatalf("expected record_score tool roundtrip in recorded proxy traffic:\n%s", f.proxy.Summary())
-	}
-	if !cycleScored(out) {
+	if !cycleScored(f.proxy.ChatExchanges(), out) {
 		t.Fatalf("expected record_score execution and its improvement decision:\n%s", f.diagnostic([]byte(out)))
 	}
 }
 
-func cycleScored(out string) bool {
-	call := regexp.MustCompile(`(?m)^   • record_score \(ID: \S+\)$`).FindStringIndex(out)
+func cycleScored(exs []recordedExchange, out string) bool {
+	call := regexp.MustCompile(`(?m)^   • record_score \(ID: (\S+)\)$`).FindStringSubmatchIndex(out)
 	if call == nil || strings.Contains(out, "❌ Error") {
 		return false
 	}
@@ -176,7 +173,19 @@ func cycleScored(out string) bool {
 		return false
 	}
 	score, _ := strconv.Atoi(scored[1])
-	return score <= 100 && (score < 82) == strings.HasPrefix(scored[2], "⚠️")
+	continuing := strings.HasPrefix(scored[2], "⚠️")
+	if score > 100 || (score < 82) != continuing {
+		return false
+	}
+	id := out[call[2]:call[3]]
+	match := func(tc recordedToolCall) bool { return tc.Name == "record_score" && tc.ID == id }
+	if continuing {
+		_, _, ok := exchangesHaveToolRoundtrip(exs, match)
+		return ok
+	}
+	// A passing score stops the cycle before another model request can carry the result.
+	_, ok := exchangesHaveToolCall(exs, match)
+	return ok
 }
 
 func teamSwarm(t *testing.T, f fixture) {
