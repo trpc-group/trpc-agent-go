@@ -38,7 +38,7 @@ func (c retryAfterRollback) Transaction(ctx context.Context, fn storage.TxFunc, 
 }
 
 func TestDeleteConversationsRetriedTransaction(t *testing.T) {
-	for _, tc := range []string{"partial", "inactive", "scan failure", "commit failure"} {
+	for _, tc := range []string{"partial", "inactive", "begin failure", "scan failure", "commit failure"} {
 		t.Run(tc, func(t *testing.T) {
 			svc, mock, key := newDeleteTestService(t, true)
 			svc.mysqlClient = retryAfterRollback{svc.mysqlClient}
@@ -48,6 +48,9 @@ func TestDeleteConversationsRetriedTransaction(t *testing.T) {
 
 			cause := errors.New("second attempt failed")
 			switch tc {
+			case "begin failure":
+				// The rollback and failed restart are invisible to the callback.
+				mock.ExpectBegin().WillReturnError(cause)
 			case "inactive":
 				mock.ExpectBegin()
 				expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}))
@@ -76,7 +79,7 @@ func TestDeleteConversationsRetriedTransaction(t *testing.T) {
 			default:
 				require.Nil(t, res)
 				require.ErrorIs(t, err, cause)
-				require.Equal(t, tc == "commit failure", errors.Is(err, ErrCommitUnknown))
+				require.Equal(t, tc == "begin failure" || tc == "commit failure", errors.Is(err, ErrCommitUnknown))
 			}
 		})
 	}

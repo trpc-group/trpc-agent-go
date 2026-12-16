@@ -27,8 +27,13 @@ import (
 const lockConversationRequestIDsSQL = `SELECT id, JSON_TYPE(event), CAST(JSON_EXTRACT(event, '$.requestID') AS BINARY)` +
 	lockConversationEventsFromSQL
 
-// ErrCommitUnknown indicates that DeleteConversations finished its transaction
-// body but could not confirm the commit. Check with errors.Is before retrying.
+// ErrCommitUnknown indicates that the last transaction callback returned nil
+// but the storage client returned an error. DeleteConversations cannot tell
+// whether the transaction committed. Check with errors.Is before retrying.
+//
+// A custom client may roll back a successful callback and fail to begin its
+// next attempt. The service cannot observe that rollback and reports the same
+// uncertainty. The returned error also wraps the storage error.
 var ErrCommitUnknown = errors.New("mysql: transaction commit outcome unknown")
 
 type deleteConversationOptions struct {

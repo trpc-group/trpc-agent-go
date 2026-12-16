@@ -248,6 +248,10 @@ if err != nil {
   lifecycle. A retry can remove later writes with a targeted ID. Recreating
   the session resets the history boundary. An empty result only means this
   call removed nothing. It cannot confirm a previous commit.
+- A custom storage client can roll back a successful callback and fail to
+  start its next attempt. The service cannot observe that rollback, so the
+  error matches both `mysql.ErrCommitUnknown` and the underlying storage
+  error via `errors.Is`. The default client makes a single attempt.
 
 **Summaries can still contain deleted information.** Global and branch summaries
 keep their text and progress. In-flight jobs can still write summaries. If the
