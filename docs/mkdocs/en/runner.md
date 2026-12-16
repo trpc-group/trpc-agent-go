@@ -325,7 +325,9 @@ Behavior summary:
 
 - The route is stored in session state as a stable agent path, not by
   mutating message roles.
-- It is consumed once, right before the next user turn starts.
+- It is consumed once, right before the next user turn starts. If appending
+  the reply fails before any part of it is saved, Runner tries to restore
+  the route for a retry.
 - `agent.WithAgent(...)` and `agent.WithAgentByName(...)` still take
   precedence.
 - If the recorded Agent path no longer exists, Runner clears the stale route

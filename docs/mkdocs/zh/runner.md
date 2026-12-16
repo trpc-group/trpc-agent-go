@@ -316,7 +316,8 @@ func (a *clarifierAgent) Run(
 
 - 路由会以稳定的 Agent 路径形式存放在 session state 中，而不是去修改
   message role
-- 它只消费一次，在下一条用户消息开始前就会被清掉
+- 路由只消费一次，在下一轮用户对话开始前清除。如果写入回复失败，且本轮回复的
+  任何部分都还没有写入，Runner 会尝试恢复路由，供重试使用
 - `agent.WithAgent(...)` 和 `agent.WithAgentByName(...)` 仍然优先
 - 如果记录的 Agent 路径已经失效，Runner 会清理掉脏路由，并回退到
   默认入口 Agent

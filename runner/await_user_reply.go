@@ -11,9 +11,11 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -25,12 +27,12 @@ func (r *runner) applyAwaitUserReplyRoute(
 	sess *session.Session,
 	message model.Message,
 	ro agent.RunOptions,
-) (agent.RunOptions, string, string, error) {
+) (agent.RunOptions, string, agent.AwaitUserReplyRoute, error) {
 	if r == nil || !r.awaitUserReplyRouting {
-		return ro, "", "", nil
+		return ro, "", agent.AwaitUserReplyRoute{}, nil
 	}
 	if message.Role != model.RoleUser {
-		return ro, "", "", nil
+		return ro, "", agent.AwaitUserReplyRoute{}, nil
 	}
 	if ro.Agent != nil || ro.AgentByName != "" {
 		ro, rootName, err := r.clearOverriddenAwaitUserReplyRoute(
@@ -39,22 +41,22 @@ func (r *runner) applyAwaitUserReplyRoute(
 			sess,
 			ro,
 		)
-		return ro, rootName, "", err
+		return ro, rootName, agent.AwaitUserReplyRoute{}, err
 	}
 
 	route, ok, err := agent.PendingAwaitUserReplyRoute(sess)
 	if err != nil {
 		if clearErr := r.clearAwaitUserReplyRoute(ctx, key, sess); clearErr != nil {
-			return ro, "", "", fmt.Errorf(
+			return ro, "", agent.AwaitUserReplyRoute{}, fmt.Errorf(
 				"runner: clear invalid await_user_reply route: %w",
 				clearErr,
 			)
 		}
 		log.Warnf("runner: ignore invalid await_user_reply route: %v", err)
-		return ro, "", "", nil
+		return ro, "", agent.AwaitUserReplyRoute{}, nil
 	}
 	if !ok {
-		return ro, "", "", nil
+		return ro, "", agent.AwaitUserReplyRoute{}, nil
 	}
 	selected, rootName, ok, err := r.resolveAwaitUserReplyRoute(
 		ctx,
@@ -62,11 +64,11 @@ func (r *runner) applyAwaitUserReplyRoute(
 		ro,
 	)
 	if err != nil {
-		return ro, "", "", err
+		return ro, "", agent.AwaitUserReplyRoute{}, err
 	}
 	if !ok {
 		if clearErr := r.clearAwaitUserReplyRoute(ctx, key, sess); clearErr != nil {
-			return ro, "", "", fmt.Errorf(
+			return ro, "", agent.AwaitUserReplyRoute{}, fmt.Errorf(
 				"runner: clear stale await_user_reply route: %w",
 				clearErr,
 			)
@@ -75,16 +77,57 @@ func (r *runner) applyAwaitUserReplyRoute(
 			"runner: ignore stale await_user_reply route for path %q",
 			route.LookupPath,
 		)
-		return ro, "", "", nil
+		return ro, "", agent.AwaitUserReplyRoute{}, nil
 	}
 	if err := r.clearAwaitUserReplyRoute(ctx, key, sess); err != nil {
-		return ro, "", "", fmt.Errorf(
+		return ro, "", agent.AwaitUserReplyRoute{}, fmt.Errorf(
 			"runner: consume await_user_reply route: %w",
 			err,
 		)
 	}
 	ro.Agent = selected
-	return ro, rootName, route.LookupPath, nil
+	return ro, rootName, route, nil
+}
+
+func (r *runner) handleTurnAppendError(
+	ctx context.Context,
+	key session.Key,
+	inv *agent.Invocation,
+	route agent.AwaitUserReplyRoute,
+	appendErr error,
+) error {
+	// A rewritten reply can span several events. Once any of them was
+	// appended, the turn has already consumed the route.
+	if route.LookupPath == "" || messageorigin.HasCurrentTurn(inv) {
+		return appendErr
+	}
+	if err := r.restoreAwaitUserReplyRoute(ctx, key, route); err != nil {
+		return errors.Join(appendErr, fmt.Errorf("runner: restore await_user_reply route: %w", err))
+	}
+	return appendErr
+}
+
+// restoreAwaitUserReplyRoute compensates for consuming a route before the
+// reply was appended. Leave any newer route visible on re-read alone.
+func (r *runner) restoreAwaitUserReplyRoute(
+	ctx context.Context,
+	key session.Key,
+	route agent.AwaitUserReplyRoute,
+) error {
+	ctx, cancel := sessionPersistenceContext(ctx)
+	defer cancel()
+	latest, err := r.sessionService.GetSession(ctx, key, session.WithEventNum(1))
+	if err != nil || latest == nil {
+		return err
+	}
+	if _, pending, err := agent.PendingAwaitUserReplyRoute(latest); err != nil || pending {
+		return err
+	}
+	state, err := route.State()
+	if err != nil {
+		return err
+	}
+	return r.sessionService.UpdateSessionState(ctx, key, state)
 }
 
 func (r *runner) clearOverriddenAwaitUserReplyRoute(

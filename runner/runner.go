@@ -633,7 +633,7 @@ func (r *runner) Run(
 		ro,
 		runnerLatencySpanAwaitRoute,
 	)
-	ro, awaitUserReplyRootName, awaitUserReplyLookupPath, err := r.applyAwaitUserReplyRoute(
+	ro, awaitUserReplyRootName, consumedRoute, err := r.applyAwaitUserReplyRoute(
 		awaitCtx,
 		sessionKey,
 		sess,
@@ -694,7 +694,7 @@ func (r *runner) Run(
 		ro,
 		effectiveAppName,
 		awaitUserReplyRootName,
-		awaitUserReplyLookupPath,
+		consumedRoute.LookupPath,
 	)
 	globalAfterRun.attach(invocation)
 	currentTurnSession, err := sessionroute.ResolveCurrentTurnSession(
@@ -751,6 +751,7 @@ func (r *runner) Run(
 		persistedCurrentTurnMessages,
 		ro,
 	); err != nil {
+		err = r.handleTurnAppendError(persistCtx, sessionKey, invocation, consumedRoute, err)
 		finishRunnerLatencySpan(persistSpan, persistStarted, err)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
