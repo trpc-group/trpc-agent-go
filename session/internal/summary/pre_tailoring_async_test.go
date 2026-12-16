@@ -175,7 +175,8 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 		segments, remaining, calls, max    int
 	}{
 		{"successful full completion is quiet", "full", "", "", "", 0, 0, 0, 2},
-		{"bounded backlog", "normal", "bounded_backlog", "budget_exhausted", "warn", 2, 2, 2, 2},
+		{"bounded backlog reaches model-call limit", "normal", "bounded_backlog", "budget_exhausted", "warn", 2, 2, 2, 2},
+		{"bounded backlog reaches segment limit without model calls", "segments", "bounded_backlog", "budget_exhausted", "warn", 2, 2, 0, 2},
 		{"no update first", "no_update", "no_progress", "no_update", "debug", 0, 6, 1, 2},
 		{"expired job before model", "canceled", "failed", "context_error", "warn", 0, 6, 0, 2},
 		{"worker panic is redacted", "panic", "failed", "worker_panic", "warn", 0, 6, 0, 2},
@@ -185,6 +186,7 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 		{"model fails first", "first_fail", "failed", "summary_error", "warn", 0, 6, 1, 2},
 		{"second fails", "second_fail", "partial_failure", "summary_error", "warn", 1, 4, 2, 2},
 		{"first fails before model with token evidence", "input_budget", "failed", "summary_input_unavailable", "warn", 0, 6, 0, 2},
+		{"retry build fails with token evidence", "retry_input_budget", "failed", "summary_error", "warn", 0, 6, 1, 2},
 		{"second fails before model", "second_preflight", "partial_failure", "summary_input_unavailable", "warn", 1, 4, 1, 2},
 		{"unknown success ACK", "unknown", "partial_failure", "unknown_write", "warn", 1, 4, 2, 2},
 		{"competing checkpoint", "stale", "partial_failure", "stale_checkpoint", "debug", 1, 4, 2, 2},
@@ -202,7 +204,10 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 				CreateSummaryFunc: func(ctx context.Context, sess *session.Session, filter string, _ bool) error {
 					calls++
 					switch tc.stop {
-					case "input_budget":
+					case "input_budget", "retry_input_budget":
+						if tc.stop == "retry_input_budget" {
+							require.True(t, summarycontext.ReserveModelCall(ctx))
+						}
 						return &summarydiag.PreTailoringInputError{Detail: "minimum_prefix_over_budget", InputBudget: 100,
 							FixedPromptTokens: 52, MinGroupPromptTokens: 5000, ProjectedGroupPromptTokens: 101, Cause: errors.New(secretErrorText)}
 					case "panic":
@@ -216,7 +221,9 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 					if tc.stop == "second_preflight" && calls == 2 {
 						return errors.New(secretErrorText)
 					}
-					require.True(t, summarycontext.ReserveModelCall(ctx))
+					if tc.stop != "segments" {
+						require.True(t, summarycontext.ReserveModelCall(ctx))
+					}
 					if tc.stop == "persist_error" {
 						att.Persisted(PersistError)
 						return errors.New(secretErrorText)
@@ -272,8 +279,13 @@ func TestPreTailoringJobTerminalDiagnostic(t *testing.T) {
 			} {
 				require.Contains(t, line, field)
 			}
-			if tc.stop == "input_budget" {
+			switch tc.stop {
+			case "input_budget", "retry_input_budget":
 				require.Contains(t, line, "detail=minimum_prefix_over_budget, input_budget=100, fixed_prompt_tokens=52, min_group_prompt_tokens=5000, projected_group_prompt_tokens=101")
+			case "normal", "budget":
+				require.Contains(t, line, "detail=model_call_limit")
+			case "segments":
+				require.Contains(t, line, "detail=segment_limit")
 			}
 			require.NotContains(t, line, secretSummaryText)
 			require.NotContains(t, line, secretErrorText)
@@ -369,7 +381,7 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 	require.NoError(t, worker.runJob(withEnd(2, recreated)))
 	require.Equal(t, original.Items[0].Boundary, starts[6])
 	require.Empty(t, expectedTexts[6])
-	other := job.session.Clone()
+	other := recreated.Clone()
 	other.UserID = "another user"
 	require.NoError(t, worker.runJob(withEnd(2, other)))
 	require.Equal(t, original.Items[0].Boundary, starts[7])

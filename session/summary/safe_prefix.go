@@ -69,6 +69,14 @@ func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
 	if len(ends) == 0 {
 		if summaryview.IsPreTailoring(ctx) {
 			source.minimumInputFailure = &summarydiag.PreTailoringInputError{Detail: "no_eligible_prefix"}
+			// The strict prefix search excludes the full source. Projection
+			// may still have measured its only complete group with a boundary.
+			if source.projectedMinTokens > budget {
+				source.minimumInputFailure = &summarydiag.PreTailoringInputError{
+					Detail: "minimum_projected_prefix_over_budget", InputBudget: budget,
+					ProjectedGroupPromptTokens: source.projectedMinTokens,
+				}
+			}
 		}
 		return nil, false, nil
 	}

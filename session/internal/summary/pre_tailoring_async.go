@@ -114,15 +114,7 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		availableBefore := budget.Remaining()
 		if err := w.config.CreateSummaryFunc(attemptCtx, writeSession, job.filterKey, true); err != nil {
 			result.Reason = preTailoringFailure(err, attempt.result, availableBefore-budget.Remaining())
-			if result.Reason == "summary_input_unavailable" {
-				result.Detail = "unclassified_pre_call"
-				var input *summarydiag.PreTailoringInputError
-				if errors.As(err, &input) {
-					result.Detail = input.Detail
-					result.InputBudget, result.FixedPromptTokens = input.InputBudget, input.FixedPromptTokens
-					result.MinGroupPromptTokens, result.ProjectedGroupPromptTokens = input.MinGroupPromptTokens, input.ProjectedGroupPromptTokens
-				}
-			}
+			reportPreTailoringFailureDetail(&result, err)
 			return err
 		}
 		if attempt.result != PersistStored {
@@ -143,7 +135,28 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		}
 	}
 	result.Reason = "budget_exhausted"
+	if budget.Remaining() == 0 {
+		result.Detail = "model_call_limit"
+	} else {
+		result.Detail = "segment_limit"
+	}
 	return nil
+}
+
+func reportPreTailoringFailureDetail(result *summarydiag.PreTailoringResult, err error) {
+	switch result.Reason {
+	case "budget_exhausted":
+		result.Detail = "model_call_limit"
+	case "summary_input_unavailable", "summary_error":
+		var input *summarydiag.PreTailoringInputError
+		if errors.As(err, &input) {
+			result.Detail = input.Detail
+			result.InputBudget, result.FixedPromptTokens = input.InputBudget, input.FixedPromptTokens
+			result.MinGroupPromptTokens, result.ProjectedGroupPromptTokens = input.MinGroupPromptTokens, input.ProjectedGroupPromptTokens
+		} else if result.Reason == "summary_input_unavailable" {
+			result.Detail = "unclassified_pre_call"
+		}
+	}
 }
 
 // matchesConfirmedRange only suppresses an identical old request from this

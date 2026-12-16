@@ -41,6 +41,8 @@ type summaryToolProjection struct {
 func (s *sessionSummarizer) projectToolResults(
 	ctx context.Context, source *summarySource, budget int,
 ) (*model.Request, error) {
+	// Any measured minimum belongs to this build, not an earlier budget.
+	source.projectedMinTokens = 0
 	if !source.allowToolProjection || !source.hasBoundary ||
 		len(source.prefixEvents) != len(source.prefixTexts) ||
 		len(source.prefixEvents) != len(source.prefixBoundaries) {
@@ -56,7 +58,6 @@ func (s *sessionSummarizer) projectToolResults(
 	if len(mapped) == 0 {
 		return nil, nil
 	}
-	source.projectedMinTokens = 0
 	last, first := mapped[len(mapped)-1], mapped[0]
 	request, err := s.projectToolResultsThrough(ctx, source, budget, last, first == last)
 	if err != nil || request != nil || first == last {

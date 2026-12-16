@@ -376,6 +376,56 @@ func TestPreTailoringBeforeModelStillChecksBudget(t *testing.T) {
 	require.Empty(t, sess.State[lastIncludedEventIDKey])
 }
 
+func TestPreTailoringReportsMeasuredSingleGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		providerRetry bool
+	}{
+		{name: "first build"},
+		{name: "overflow retry build", providerRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 160))
+			view, ok := summaryview.FromContext(ctx)
+			require.True(t, ok)
+			view.Items = view.Items[:3] // The closed tool group is the whole authorized source.
+			ctx = summaryview.ContextWithView(ctx, view)
+			ctx, budget := isummarycontext.WithModelCallBudget(ctx, 2)
+			capture := &retrySummaryModel{contextWindow: 100_000}
+			// The fixed text makes the projected group larger than half the
+			// original request even with the tool payload fully omitted.
+			prompt := WithPrompt(strings.Repeat("fixed ", 500) + "Conversation: {conversation_text}")
+			sizer := NewSummarizer(capture, prompt).(*sessionSummarizer)
+			events := append([]event.Event(nil), sess.Events[:3]...)
+			raw := summaryPrefixRequestTokens(t, sizer, events)
+			marked := events[2].Clone()
+			marked.Response.Choices[0].Message.Content = summaryToolPayloadOmitted
+			events[2] = *marked
+			minimum := summaryPrefixRequestTokens(t, sizer, events)
+			requestBudget, wantBudget, wantCalls := minimum-1, minimum-1, 0
+			if tc.providerRetry {
+				requestBudget, wantBudget, wantCalls = raw, raw/2, 1
+				require.Greater(t, minimum, wantBudget)
+				capture.responses = []*model.Response{{
+					Done: true, Error: &model.ResponseError{Type: "context_length_exceeded"},
+				}}
+			}
+			capture.inputBudget = requestBudget
+			s := NewSummarizer(capture, prompt, WithRequestInputTokenBudget(requestBudget))
+
+			_, err := s.Summarize(ctx, sess)
+			var input *summarydiag.PreTailoringInputError
+			require.ErrorAs(t, err, &input)
+			require.Equal(t, "minimum_projected_prefix_over_budget", input.Detail)
+			require.Equal(t, wantBudget, input.InputBudget)
+			require.Equal(t, minimum, input.ProjectedGroupPromptTokens)
+			require.Len(t, capture.requests, wantCalls)
+			require.Equal(t, 2-wantCalls, budget.Remaining())
+			require.Empty(t, sess.State[lastIncludedEventIDKey])
+		})
+	}
+}
+
 func TestPreTailoringInputDiagnosticsFixedBudget(t *testing.T) {
 	sess, ctx := scopedToolProjectionFixture(t, strings.Repeat("word ", 8000))
 	m := &cacheSafeCaptureModel{response: "not used", contextWindow: 100_000}

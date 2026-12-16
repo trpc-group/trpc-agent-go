@@ -1553,6 +1553,10 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		)
 		if !selected && buildErr == nil {
 			buildErr = originalBuildErr
+			if diagnostic := source.minimumInputFailure; diagnostic != nil {
+				diagnostic.Cause = buildErr
+				buildErr = diagnostic
+			}
 		}
 	}
 	if buildErr != nil {
