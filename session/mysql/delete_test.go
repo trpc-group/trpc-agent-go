@@ -1,0 +1,241 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package mysql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/session"
+)
+
+func TestDeleteConversationsValidation(t *testing.T) {
+	// An invalid call must return before accessing the storage client.
+	svc := &Service{}
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+	valid := WithRequestIDs([]string{"B"})
+	for _, opts := range [][]DeleteConversationOption{
+		nil, {nil, valid}, {valid, nil}, {WithRequestIDs(nil)},
+		{valid, WithRequestIDs([]string{})}, {WithRequestIDs([]string{"B", ""})},
+		{WithRequestIDs([]string{"B", " \t\u3000", "D"})},
+	} {
+		res, err := svc.DeleteConversations(ctx, key, opts...)
+		require.Error(t, err)
+		require.Nil(t, res)
+	}
+	for _, invalid := range []session.Key{
+		{UserID: "user", SessionID: "session"}, {AppName: "app", SessionID: "session"}, {AppName: "app", UserID: "user"},
+	} {
+		res, err := svc.DeleteConversations(ctx, invalid, valid)
+		require.ErrorIs(t, err, invalid.CheckSessionKey())
+		require.Nil(t, res)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	res, err := svc.DeleteConversations(canceled, key, valid)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, res)
+}
+
+func newDeleteTestService(t *testing.T, soft bool) (*Service, sqlmock.Sqlmock, session.Key) {
+	t.Helper()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		defer db.Close()
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+	svc := createTestService(t, db, WithSoftDelete(soft), WithTDSQLSharding(true), WithSessionEventLimit(1),
+		WithGetSessionHook(func(*session.GetSessionContext, func() (*session.Session, error)) (*session.Session, error) {
+			t.Fatal("deletion must bypass read hooks")
+			return nil, nil
+		}))
+	svc.tableSessionStates = "tenant_session_states"
+	svc.tableSessionEvents = "tenant_session_events"
+	return svc, mock, session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+}
+
+func expectDeleteScan(mock sqlmock.Sqlmock, svc *Service, key session.Key) *sqlmock.ExpectedQuery {
+	createdAt := time.Now().UTC()
+	mock.ExpectBegin()
+	expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}).
+		AddRow(createdAt, nil)).RowsWillBeClosed()
+	return expectTrimEvents(mock, svc, key, createdAt)
+}
+
+func TestDeleteConversations(t *testing.T) {
+	ids := []string{"D", "missing", "B", "D"}
+	batch := WithRequestIDs(ids)
+	onlyB := WithRequestIDs([]string{"B"})
+	onlyD := WithRequestIDs([]string{"D"})
+	ids[0] = "C"
+	for _, tc := range []struct {
+		name    string
+		options []DeleteConversationOption
+		rows    []int
+		matched []string
+	}{
+		{"interleaved", []DeleteConversationOption{onlyB}, []int{2, 5}, []string{"B"}},
+		{"input order and partial match", []DeleteConversationOption{batch}, []int{2, 4, 5}, []string{"D", "B"}},
+		{"last wins", []DeleteConversationOption{batch, onlyD}, []int{4}, []string{"D"}},
+		{"ignore earlier empty", []DeleteConversationOption{WithRequestIDs(nil), onlyD}, []int{4}, []string{"D"}},
+		{"literal whitespace", []DeleteConversationOption{WithRequestIDs([]string{" B "})}, []int{8}, []string{" B "}},
+		{"no match", []DeleteConversationOption{WithRequestIDs([]string{"missing"})}, nil, []string{}},
+	} {
+		for _, soft := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/soft=%t", tc.name, soft), func(t *testing.T) {
+				svc, mock, key := newDeleteTestService(t, soft)
+				events := trimTestEvents("A", "B", "C", "D", "B", "", "b", " B ")
+				expectDeleteScan(mock, svc, key).WillReturnRows(trimTestRows(t, events)).RowsWillBeClosed()
+				if len(tc.rows) > 0 {
+					expectTrimMutation(mock, svc, key, tc.rows).WillReturnResult(sqlmock.NewResult(0, int64(len(tc.rows))))
+				}
+				mock.ExpectCommit()
+				res, err := svc.DeleteConversations(context.Background(), key, tc.options...)
+				require.NoError(t, err)
+				require.Equal(t, &DeleteConversationsResult{MatchedRequestIDs: tc.matched}, res)
+			})
+		}
+	}
+}
+
+func TestDeleteConversationsSessionLock(t *testing.T) {
+	for _, state := range []string{"missing", "expired", "duplicate", "scan error", "iteration error"} {
+		t.Run(state, func(t *testing.T) {
+			svc, mock, key := newDeleteTestService(t, true)
+			rows := sqlmock.NewRows([]string{"created_at", "expires_at"})
+			now := time.Now()
+			switch state {
+			case "expired":
+				rows.AddRow(now.Add(-time.Hour), now.Add(-time.Minute))
+			case "duplicate":
+				rows.AddRow(now.Add(-time.Hour), now.Add(-time.Minute)).AddRow(now, nil)
+			case "scan error":
+				rows.AddRow("invalid", nil)
+			case "iteration error":
+				rows.AddRow(now, nil).AddRow(now, nil).RowError(1, errors.New("lost connection"))
+			}
+			mock.ExpectBegin()
+			expectTrimSession(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
+			inactive := state == "missing" || state == "expired"
+			if inactive {
+				mock.ExpectCommit()
+			} else {
+				mock.ExpectRollback()
+			}
+			res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"B"}))
+			if inactive {
+				require.NoError(t, err)
+				require.Equal(t, []string{}, res.MatchedRequestIDs)
+			} else {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrCommitUnknown)
+				require.Nil(t, res)
+			}
+		})
+	}
+}
+
+func TestDeleteConversationsFailures(t *testing.T) {
+	cause := errors.New("storage failure")
+	for _, stage := range []string{"begin", "lock", "read", "scan", "decode", "iterate", "commit"} {
+		t.Run(stage, func(t *testing.T) {
+			svc, mock, key := newDeleteTestService(t, true)
+			switch stage {
+			case "begin":
+				mock.ExpectBegin().WillReturnError(cause)
+			case "lock":
+				mock.ExpectBegin()
+				expectTrimSession(mock, svc, key).WillReturnError(cause)
+			case "read":
+				expectDeleteScan(mock, svc, key).WillReturnError(cause)
+			default:
+				rows := trimTestRows(t, trimTestEvents("B"))
+				switch stage {
+				case "scan":
+					rows.AddRow("invalid", "{}")
+				case "decode":
+					rows.AddRow(2, `{"requestID":123}`)
+				case "iterate":
+					rows.AddRow(2, "{}").RowError(1, cause)
+				}
+				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
+			}
+			if stage == "commit" {
+				expectTrimMutation(mock, svc, key, []int{1}).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit().WillReturnError(cause)
+			} else if stage != "begin" {
+				mock.ExpectRollback()
+			}
+			res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"B"}))
+			require.Nil(t, res)
+			require.Error(t, err)
+			require.Equal(t, stage == "commit", errors.Is(err, ErrCommitUnknown))
+			if stage != "scan" && stage != "decode" {
+				require.ErrorIs(t, err, cause)
+			}
+		})
+	}
+}
+
+func TestDeleteConversationsSecondBatch(t *testing.T) {
+	for _, soft := range []bool{true, false} {
+		for _, stage := range []string{"exec error", "count error", "count mismatch", "success"} {
+			t.Run(fmt.Sprintf("soft=%t/%s", soft, stage), func(t *testing.T) {
+				svc, mock, key := newDeleteTestService(t, soft)
+				rows := sqlmock.NewRows([]string{"id", "event"})
+				ids := make([]int, 500)
+				for i := range ids {
+					ids[i] = i + 1
+					rows.AddRow(ids[i], `{"requestID":"B"}`)
+				}
+				rows.AddRow(501, `{"requestID":"D"}`)
+				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
+				expectTrimMutation(mock, svc, key, ids).WillReturnResult(sqlmock.NewResult(0, 500))
+				last := expectTrimMutation(mock, svc, key, []int{501})
+				cause := errors.New("second batch failed")
+				switch stage {
+				case "exec error":
+					last.WillReturnError(cause)
+				case "count error":
+					last.WillReturnResult(sqlmock.NewErrorResult(cause))
+				case "count mismatch":
+					last.WillReturnResult(sqlmock.NewResult(0, 0))
+				case "success":
+					last.WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+				if stage == "success" {
+					mock.ExpectCommit()
+				} else {
+					mock.ExpectRollback()
+				}
+				res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"D", "B"}))
+				if stage == "success" {
+					require.NoError(t, err)
+					require.Equal(t, []string{"D", "B"}, res.MatchedRequestIDs)
+					return
+				}
+				require.Nil(t, res)
+				require.NotErrorIs(t, err, ErrCommitUnknown)
+				if stage == "count mismatch" {
+					require.ErrorContains(t, err, "deleted 0 events, expected 1")
+				} else {
+					require.ErrorIs(t, err, cause)
+				}
+			})
+		}
+	}
+}

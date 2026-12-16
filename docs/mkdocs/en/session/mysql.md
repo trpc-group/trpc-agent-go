@@ -207,6 +207,44 @@ shard routing and require no additional tables or indexes.
   calls remove further history; do not blindly retry after an ambiguous commit
   failure.
 
+## Delete Conversations by Request ID
+
+Use `DeleteConversations` on the concrete MySQL service to remove specific
+requests from one session. Pass one ID for a single request or all relevant
+execution IDs together, including retries.
+
+```go
+ids := []string{"req-D", "req-B", "req-D"}
+result, err := sessionService.DeleteConversations(ctx, key, mysql.WithRequestIDs(ids))
+if err != nil {
+    return err
+}
+// If both requests had active events, result.MatchedRequestIDs is ["req-D", "req-B"].
+```
+
+- Only the last `WithRequestIDs` applies. The list must be nonempty. Nil options,
+  empty IDs and whitespace-only IDs are errors. Matching is case sensitive and
+  preserves surrounding whitespace. Events without a request ID are kept.
+- The result lists only IDs with at least one event removed, once each in input
+  order. An absent, deleted or expired session returns an empty list, as does a
+  retry with no remaining matches. Multiple undeleted session rows for the key
+  cause an error.
+- The service locks the session and scans all active event JSON in the current
+  lifecycle once, including interleaved events outside the read window. Read
+  hooks are bypassed. All batches (up to 500 rows each) share one transaction
+  and honor `WithSoftDelete`. No schema change is needed.
+- Wait for target requests and pending writes to finish. Avoid reusing IDs.
+  If `errors.Is(err, mysql.ErrCommitUnknown)`, the commit may have succeeded.
+  Verify the outcome or retry the same key and IDs under those conditions.
+  A later write with a targeted ID can be removed by a retry.
+
+**Summaries can still contain deleted information.** Global and branch summaries
+keep their text and progress. In-flight jobs can still write summaries. If the
+summary boundary event was removed, history selection can fall back to timestamps.
+Session state, tracks, timestamps, TTLs and previously loaded sessions stay
+unchanged. Reload to see the remaining events. Even if all events are removed,
+the session can accept new events and the summaries can be used again.
+
 ## With Summary
 
 ```go

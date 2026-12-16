@@ -23,7 +23,15 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-const trimDeleteBatchSize = 500
+const (
+	conversationDeleteBatchSize = 500
+	lockConversationSessionSQL  = `SELECT created_at, expires_at FROM %s
+		WHERE app_name = ? AND user_id = ? AND session_id = ?
+		AND deleted_at IS NULL FOR UPDATE`
+	lockConversationEventsSQL = `SELECT id, event FROM %s
+		WHERE app_name = ? AND user_id = ? AND session_id = ?
+		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`
+)
 
 type trimEventOptions struct {
 	count int
@@ -85,9 +93,7 @@ func (s *Service) TrimConversations(
 		// an older incarnation of the same session cannot contribute events.
 		var createdAt time.Time
 		var expiresAt sql.NullTime
-		err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT created_at, expires_at FROM %s
-			WHERE app_name = ? AND user_id = ? AND session_id = ?
-			AND deleted_at IS NULL FOR UPDATE`, s.tableSessionStates),
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(lockConversationSessionSQL, s.tableSessionStates),
 			key.AppName, key.UserID, key.SessionID).Scan(&createdAt, &expiresAt)
 		if err == sql.ErrNoRows {
 			return nil
@@ -106,13 +112,14 @@ func (s *Service) TrimConversations(
 			return err
 		}
 		selected := selectTrimEvents(events, opt.count)
-		if err := s.deleteTrimEvents(ctx, tx, key, selected); err != nil {
-			return err
-		}
 		if len(selected) > 0 {
+			ids := make([]int64, len(selected))
 			deleted = make([]event.Event, len(selected))
 			for i, row := range selected {
-				deleted[i] = row.event
+				ids[i], deleted[i] = row.id, row.event
+			}
+			if err := s.deleteConversationEvents(ctx, tx, key, ids, false); err != nil {
+				return fmt.Errorf("delete trim events: %w", err)
 			}
 		}
 		return ctx.Err()
@@ -134,9 +141,7 @@ func (s *Service) loadTrimEvents(
 	key session.Key,
 	createdAt time.Time,
 ) ([]trimEvent, error) {
-	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT id, event FROM %s
-		WHERE app_name = ? AND user_id = ? AND session_id = ?
-		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`, s.tableSessionEvents),
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(lockConversationEventsSQL, s.tableSessionEvents),
 		key.AppName, key.UserID, key.SessionID, createdAt)
 	if err != nil {
 		return nil, fmt.Errorf("load trim events: %w", err)
@@ -194,11 +199,14 @@ func selectTrimEvents(events []trimEvent, count int) []trimEvent {
 	return selected
 }
 
-func (s *Service) deleteTrimEvents(
+// deleteConversationEvents keeps all batches in the caller's transaction.
+// Only targeted deletion requires a confirmed count for every batch.
+func (s *Service) deleteConversationEvents(
 	ctx context.Context,
 	tx *sql.Tx,
 	key session.Key,
-	events []trimEvent,
+	ids []int64,
+	verifyCount bool,
 ) error {
 	// #nosec G201 -- NewService builds the table name from a validated prefix; values are bound below.
 	queryPrefix := fmt.Sprintf("DELETE FROM %s", s.tableSessionEvents)
@@ -210,19 +218,29 @@ func (s *Service) deleteTrimEvents(
 	queryPrefix += " WHERE app_name = ? AND user_id = ? AND session_id = ?" +
 		" AND deleted_at IS NULL AND id IN ("
 	now := time.Now()
-	for start := 0; start < len(events); start += trimDeleteBatchSize {
-		batch := events[start:min(start+trimDeleteBatchSize, len(events))]
+	for start := 0; start < len(ids); start += conversationDeleteBatchSize {
+		batch := ids[start:min(start+conversationDeleteBatchSize, len(ids))]
 		query := queryPrefix + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + ")"
 		args := make([]any, 0, len(batch)+4)
 		if s.opts.softDelete {
 			args = append(args, now)
 		}
 		args = append(args, key.AppName, key.UserID, key.SessionID)
-		for _, row := range batch {
-			args = append(args, row.id)
+		for _, id := range batch {
+			args = append(args, id)
 		}
-		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return fmt.Errorf("delete trim events: %w", err)
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if verifyCount {
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("count deleted events: %w", err)
+			}
+			if affected != int64(len(batch)) {
+				return fmt.Errorf("deleted %d events, expected %d", affected, len(batch))
+			}
 		}
 	}
 	return nil
