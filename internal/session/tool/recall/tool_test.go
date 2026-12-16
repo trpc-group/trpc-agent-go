@@ -1600,3 +1600,43 @@ func TestLoadTool_DoesNotRedirectAnExplicitResult(t *testing.T) {
 		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
 	}
 }
+
+func TestLoadTool_FilteredAnchorWithLimitedHistory(t *testing.T) {
+	tool := model.NewToolMessage("a", "image", "")
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	for _, pair := range [][]model.Message{{tool, caption}, {caption, tool}} {
+		ctx, svc := historyContext(t,
+			historyEvent("question", model.NewUserMessage("run")),
+			historyEvent("empty", pair...),
+			historyEvent("follow-up", model.NewUserMessage("next")),
+			historyEvent("later", model.NewToolMessage("a", "other", "unrelated")),
+		)
+		for _, n := range []int{4, 2} {
+			sess, err := svc.GetSession(ctx, key, session.WithEventNum(n))
+			require.NoError(t, err)
+			require.Len(t, sess.Events, n)
+			invCtx := agent.NewInvocationContext(ctx, &agent.Invocation{Session: sess, SessionService: svc})
+			_, err = NewLoadTool().Call(invCtx, []byte(`{"event_id":"empty","tool_call_id":"a"}`))
+			require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound, "first role %s, history length %d", pair[0].Role, n)
+			got := loadHistory(t, invCtx, LoadSessionRequest{ToolCallID: "a", After: 1})
+			require.Len(t, got, 1)
+			assert.Equal(t, "later", got[0].EventID)
+		}
+	}
+}
+
+func TestAppendToolCaptionText(t *testing.T) {
+	evt := historyEvent("tools",
+		model.NewToolMessage("a", "image", "alpha"),
+		model.Message{Role: model.RoleUser, ToolID: "a", Content: "first"},
+		model.Message{Role: model.RoleUser, ToolID: "a", Content: "  "},
+		model.NewToolMessage("b", "image", ""),
+		model.Message{Role: model.RoleUser, ToolID: "b", Content: "ignore"},
+		model.NewToolMessage("c", "image", "charlie"),
+		model.Message{Role: model.RoleUser, ToolID: "c", Content: "last"},
+	)
+	const text = "image: alpha\nimage: charlie"
+	assert.Equal(t, text+"\nfirst\nlast", appendToolCaptionText(text, model.RoleTool, evt.Choices))
+	assert.Equal(t, text, appendToolCaptionText(text, model.RoleTool, evt.Choices[2:5]))
+}

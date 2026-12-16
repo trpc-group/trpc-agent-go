@@ -464,7 +464,7 @@ func TestLoadToolFallsBackToToolCallIDWhenEventIDIsStale(t *testing.T) {
 	resp, ok := result.(*LoadSessionResponse)
 	require.True(t, ok)
 	assert.Equal(t, "evt-tool-result", resp.EventID)
-	assert.Equal(t, []string{"stale-event", "evt-tool-result"}, anchors)
+	assert.Equal(t, []string{"stale-event", "stale-event", "evt-tool-result"}, anchors)
 	require.Len(t, resp.Messages, 1)
 	assert.Equal(t, "lookup: fresh result", resp.Messages[0].Content)
 }

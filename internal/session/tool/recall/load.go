@@ -165,6 +165,15 @@ func getLoadEventWindow(
 		return nil, anchorEventID, err
 	}
 
+	// A caption-only event is hidden by the role filter but still owns its ID.
+	original, originalErr := externalization.GetTextWindow(ctx, windowSvc, session.EventWindowRequest{
+		Key:           key,
+		AnchorEventID: anchorEventID,
+	})
+	if original != nil || !errors.Is(originalErr, session.ErrEventWindowAnchorNotFound) {
+		return nil, anchorEventID, err
+	}
+
 	window, err = externalization.GetTextWindow(
 		ctx, windowSvc,
 		loadEventWindowRequest(key, fallbackEventID, before, after),

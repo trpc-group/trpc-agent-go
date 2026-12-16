@@ -675,14 +675,30 @@ func appendToolCaptionText(text string, role model.Role, choices []model.Choice)
 	if role != model.RoleTool {
 		return text
 	}
+	var captions []string
+	extra := 0
 	for i := range choices {
 		msg := &choices[i].Message
 		original := message.ToolResultForAttachment(msg, choices)
-		if original != nil && message.HistoryText(original) != "" {
-			text += "\n" + message.HistoryText(msg)
+		if original == nil || message.HistoryText(original) == "" {
+			continue
+		}
+		if caption := message.HistoryText(msg); caption != "" {
+			captions = append(captions, caption)
+			extra += 1 + len(caption)
 		}
 	}
-	return text
+	if len(captions) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text) + extra)
+	b.WriteString(text)
+	for _, caption := range captions {
+		b.WriteByte('\n')
+		b.WriteString(caption)
+	}
+	return b.String()
 }
 
 func ptrTime(value time.Time) *time.Time {
