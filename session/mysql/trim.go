@@ -28,7 +28,8 @@ const (
 	lockConversationSessionSQL  = `SELECT created_at, expires_at FROM %s
 		WHERE app_name = ? AND user_id = ? AND session_id = ?
 		AND deleted_at IS NULL FOR UPDATE`
-	lockConversationEventsSQL = `SELECT id, event FROM %s
+	lockConversationEventsSQL     = "SELECT id, event" + lockConversationEventsFromSQL
+	lockConversationEventsFromSQL = ` FROM %s
 		WHERE app_name = ? AND user_id = ? AND session_id = ?
 		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`
 )

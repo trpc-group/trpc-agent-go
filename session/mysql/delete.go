@@ -22,6 +22,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
+const lockConversationRequestIDsSQL = `SELECT id, JSON_TYPE(event), JSON_EXTRACT(event, '$.requestID')` +
+	lockConversationEventsFromSQL
+
 // ErrCommitUnknown indicates that DeleteConversations finished its transaction
 // body but could not confirm the commit. Check with errors.Is before retrying.
 var ErrCommitUnknown = errors.New("mysql: transaction commit outcome unknown")
@@ -57,6 +60,10 @@ type DeleteConversationsResult struct {
 // expired sessions and unmatched IDs contribute no matches. Success always
 // returns a non-nil result. Invalid keys or options, missing WithRequestIDs,
 // duplicate session rows and storage failures return a nil result and an error.
+//
+// Only the exact top-level JSON field "requestID" identifies a request.
+// Missing or null IDs are ignored. A non-string, non-null ID or a non-object,
+// non-null event aborts the entire operation.
 //
 // Session state, tracks, timestamps, TTLs and loaded sessions are unchanged.
 // Existing and in-flight summaries can still expose deleted information.
@@ -168,7 +175,7 @@ func (s *Service) lockSessionForDeletion(
 func (s *Service) matchConversationEvents(
 	ctx context.Context, tx *sql.Tx, key session.Key, createdAt time.Time, targets, matched map[string]struct{},
 ) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, fmt.Sprintf(lockConversationEventsSQL, s.tableSessionEvents),
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(lockConversationRequestIDsSQL, s.tableSessionEvents),
 		key.AppName, key.UserID, key.SessionID, createdAt)
 	if err != nil {
 		return nil, fmt.Errorf("lock events: %w", err)
@@ -178,18 +185,28 @@ func (s *Service) matchConversationEvents(
 	var ids []int64
 	for rows.Next() {
 		var id int64
-		var payload sql.RawBytes
-		if err := rows.Scan(&id, &payload); err != nil {
+		var rootType string
+		var raw sql.RawBytes
+		if err := rows.Scan(&id, &rootType, &raw); err != nil {
 			return nil, fmt.Errorf("scan event: %w", err)
 		}
-		var evt struct {
-			RequestID string `json:"requestID"`
+		if rootType == "NULL" {
+			continue
 		}
-		if err := json.Unmarshal(payload, &evt); err != nil {
-			return nil, fmt.Errorf("decode event %d: %w", id, err)
+		if rootType != "OBJECT" {
+			return nil, fmt.Errorf("invalid event %d type: %s", id, rootType)
 		}
-		if _, ok := targets[evt.RequestID]; ok {
-			matched[evt.RequestID] = struct{}{}
+		// A missing path yields SQL NULL. JSON null and the string "null"
+		// remain distinct because JSON_EXTRACT preserves JSON types.
+		if raw == nil || string(raw) == "null" {
+			continue
+		}
+		var requestID string
+		if err := json.Unmarshal(raw, &requestID); err != nil {
+			return nil, fmt.Errorf("decode request ID for event %d: %w", id, err)
+		}
+		if _, ok := targets[requestID]; ok {
+			matched[requestID] = struct{}{}
 			ids = append(ids, id)
 		}
 	}

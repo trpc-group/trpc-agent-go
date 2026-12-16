@@ -24,10 +24,43 @@ import (
 
 func TestDeleteConversationsIntegration(t *testing.T) {
 	runConversationIntegration(t, func(t *testing.T, svc *Service, db *sql.DB, soft bool) {
+		t.Run("exact request ID field", func(t *testing.T) { testDeleteRequestIDPath(t, svc, db) })
 		t.Run("scope and retry", func(t *testing.T) { testDeleteScope(t, svc, db, soft) })
 		t.Run("concurrent deletes", func(t *testing.T) { testConcurrentDeletes(t, svc) })
 		t.Run("in-flight summary", func(t *testing.T) { testDeleteDuringSummary(t, svc) })
 	})
+}
+
+func testDeleteRequestIDPath(t *testing.T, svc *Service, db *sql.DB) {
+	ctx := summaryIntegrationContext(t)
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "json-path"}
+	_, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	for _, payload := range []string{
+		`{"requestId":"B"}`, `{"RequestID":"B"}`, `{"request_id":"B"}`,
+		`{"response":{"requestID":"B"}}`, `{"requestID":null}`, `null`,
+		`{"requestID":"D","requestId":"B"}`, `{"requestID":"null"}`,
+		`{"requestID":"123"}`, `{"requestID":"a\n\"文"}`,
+	} {
+		_, err = db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s
+			(app_name, user_id, session_id, event) VALUES (?, ?, ?, ?)`, svc.tableSessionEvents),
+			key.AppName, key.UserID, key.SessionID, payload)
+		require.NoError(t, err)
+	}
+	result, err := svc.DeleteConversations(ctx, key, WithRequestIDs([]string{"B"}))
+	require.NoError(t, err)
+	require.Empty(t, result.MatchedRequestIDs)
+
+	ids := []string{"D", "123", "null", "a\n\"文"}
+	result, err = svc.DeleteConversations(ctx, key, WithRequestIDs(ids))
+	require.NoError(t, err)
+	require.Equal(t, ids, result.MatchedRequestIDs)
+	var active int
+	err = db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s
+		WHERE app_name = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL`, svc.tableSessionEvents),
+		key.AppName, key.UserID, key.SessionID).Scan(&active)
+	require.NoError(t, err)
+	require.Equal(t, 6, active)
 }
 
 func testDeleteScope(t *testing.T, svc *Service, db *sql.DB, soft bool) {

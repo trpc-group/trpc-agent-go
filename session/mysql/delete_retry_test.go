@@ -42,7 +42,7 @@ func TestDeleteConversationsRetriedTransaction(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			svc, mock, key := newDeleteTestService(t, true)
 			svc.mysqlClient = retryAfterRollback{svc.mysqlClient}
-			expectDeleteScan(mock, svc, key).WillReturnRows(trimTestRows(t, trimTestEvents("B", "D"))).RowsWillBeClosed()
+			expectDeleteScan(mock, svc, key).WillReturnRows(requestIDRows(t, "B", "D")).RowsWillBeClosed()
 			expectTrimMutation(mock, svc, key, []int{1, 2}).WillReturnResult(sqlmock.NewResult(0, 2))
 			mock.ExpectRollback()
 
@@ -57,7 +57,7 @@ func TestDeleteConversationsRetriedTransaction(t *testing.T) {
 				mock.ExpectRollback()
 			default:
 				// Another transaction deleted B before the second attempt.
-				rows := sqlmock.NewRows([]string{"id", "event"}).AddRow(2, `{"requestID":"D"}`)
+				rows := requestIDRows(t).AddRow(2, "OBJECT", `"D"`)
 				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
 				expectTrimMutation(mock, svc, key, []int{2}).WillReturnResult(sqlmock.NewResult(0, 1))
 				commit := mock.ExpectCommit()

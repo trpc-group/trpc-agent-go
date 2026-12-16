@@ -224,15 +224,21 @@ if err != nil {
 
 - Only the last `WithRequestIDs` applies. The list must be nonempty. Nil options,
   empty IDs and whitespace-only IDs are errors. Matching is case sensitive and
-  preserves surrounding whitespace. Events without a request ID are kept.
+  preserves surrounding whitespace.
+- Only the exact top-level JSON field `requestID` is used. Other spellings
+  such as `requestId` are ignored even when both fields exist. Missing or null
+  IDs and null events are kept. Any other non-string ID or non-object event
+  aborts the transaction, even in an unrelated turn of the same session.
 - The result lists only IDs with at least one event removed, once each in input
   order. An absent, deleted or expired session returns an empty list, as does a
   retry with no remaining matches. Multiple undeleted session rows for the key
   cause an error.
-- The service locks the session and scans all active event JSON in the current
-  lifecycle once, including interleaved events outside the read window. Read
-  hooks are bypassed. All batches (up to 500 rows each) share one transaction
-  and honor `WithSoftDelete`. No schema change is needed.
+- The service locks the session and scans all active events in the current
+  lifecycle once, including interleaved events outside the read window.
+  MySQL returns only each row ID, JSON root type and request ID. This requires
+  `JSON_TYPE` and `JSON_EXTRACT`. Read hooks are bypassed. All batches (up to
+  500 rows each) share one transaction and honor `WithSoftDelete`. No schema
+  change is needed.
 - Wait for target requests and pending writes to finish. Avoid reusing IDs.
   If `errors.Is(err, mysql.ErrCommitUnknown)`, the commit may have succeeded.
   Verify the outcome or retry the same key and IDs under those conditions.

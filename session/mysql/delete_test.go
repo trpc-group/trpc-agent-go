@@ -11,6 +11,7 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -73,7 +74,25 @@ func expectDeleteScan(mock sqlmock.Sqlmock, svc *Service, key session.Key) *sqlm
 	mock.ExpectBegin()
 	expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}).
 		AddRow(createdAt, nil)).RowsWillBeClosed()
-	return expectTrimEvents(mock, svc, key, createdAt)
+	return mock.ExpectQuery(fmt.Sprintf(`SELECT id, JSON_TYPE(event), JSON_EXTRACT(event, '$.requestID') FROM %s
+		WHERE app_name = ? AND user_id = ? AND session_id = ?
+		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`, svc.tableSessionEvents)).
+		WithArgs(key.AppName, key.UserID, key.SessionID, createdAt)
+}
+
+func requestIDRows(t *testing.T, requestIDs ...string) *sqlmock.Rows {
+	t.Helper()
+	rows := sqlmock.NewRows([]string{"id", "root_type", "request_id"})
+	for i, requestID := range requestIDs {
+		if requestID == "" {
+			rows.AddRow(i+1, "OBJECT", nil)
+			continue
+		}
+		raw, err := json.Marshal(requestID)
+		require.NoError(t, err)
+		rows.AddRow(i+1, "OBJECT", raw)
+	}
+	return rows
 }
 
 func TestDeleteConversations(t *testing.T) {
@@ -98,8 +117,8 @@ func TestDeleteConversations(t *testing.T) {
 		for _, soft := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/soft=%t", tc.name, soft), func(t *testing.T) {
 				svc, mock, key := newDeleteTestService(t, soft)
-				events := trimTestEvents("A", "B", "C", "D", "B", "", "b", " B ")
-				expectDeleteScan(mock, svc, key).WillReturnRows(trimTestRows(t, events)).RowsWillBeClosed()
+				rows := requestIDRows(t, "A", "B", "C", "D", "B", "", "b", " B ")
+				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
 				if len(tc.rows) > 0 {
 					expectTrimMutation(mock, svc, key, tc.rows).WillReturnResult(sqlmock.NewResult(0, int64(len(tc.rows))))
 				}
@@ -163,14 +182,14 @@ func TestDeleteConversationsFailures(t *testing.T) {
 			case "read":
 				expectDeleteScan(mock, svc, key).WillReturnError(cause)
 			default:
-				rows := trimTestRows(t, trimTestEvents("B"))
+				rows := requestIDRows(t, "B")
 				switch stage {
 				case "scan":
-					rows.AddRow("invalid", "{}")
+					rows.AddRow("invalid", "OBJECT", nil)
 				case "decode":
-					rows.AddRow(2, `{"requestID":123}`)
+					rows.AddRow(2, "OBJECT", "123")
 				case "iterate":
-					rows.AddRow(2, "{}").RowError(1, cause)
+					rows.AddRow(2, "OBJECT", nil).RowError(1, cause)
 				}
 				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
 			}
@@ -191,18 +210,55 @@ func TestDeleteConversationsFailures(t *testing.T) {
 	}
 }
 
+func TestDeleteConversationsProjectedTypes(t *testing.T) {
+	t.Run("missing and null IDs", func(t *testing.T) {
+		svc, mock, key := newDeleteTestService(t, true)
+		rows := requestIDRows(t, "null", "123", "true", "").
+			AddRow(5, "OBJECT", "null").
+			AddRow(6, "NULL", nil)
+		expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
+		expectTrimMutation(mock, svc, key, []int{1, 2, 3}).WillReturnResult(sqlmock.NewResult(0, 3))
+		mock.ExpectCommit()
+		ids := []string{"true", "123", "null"}
+		res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs(ids))
+		require.NoError(t, err)
+		require.Equal(t, ids, res.MatchedRequestIDs)
+	})
+
+	for _, tc := range []struct{ root, raw string }{
+		{"ARRAY", ""}, {"STRING", ""}, {"INTEGER", ""}, {"BOOLEAN", ""},
+		{"OBJECT", "true"}, {"OBJECT", "123"}, {"OBJECT", `["B"]`}, {"OBJECT", "{}"},
+	} {
+		t.Run(tc.root+"/"+tc.raw, func(t *testing.T) {
+			svc, mock, key := newDeleteTestService(t, true)
+			rows := requestIDRows(t, "B")
+			if tc.raw == "" {
+				rows.AddRow(2, tc.root, nil)
+			} else {
+				rows.AddRow(2, tc.root, tc.raw)
+			}
+			expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
+			mock.ExpectRollback()
+			res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"B"}))
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrCommitUnknown)
+			require.Nil(t, res)
+		})
+	}
+}
+
 func TestDeleteConversationsSecondBatch(t *testing.T) {
 	for _, soft := range []bool{true, false} {
 		for _, stage := range []string{"exec error", "count error", "count mismatch", "success"} {
 			t.Run(fmt.Sprintf("soft=%t/%s", soft, stage), func(t *testing.T) {
 				svc, mock, key := newDeleteTestService(t, soft)
-				rows := sqlmock.NewRows([]string{"id", "event"})
+				rows := requestIDRows(t)
 				ids := make([]int, 500)
 				for i := range ids {
 					ids[i] = i + 1
-					rows.AddRow(ids[i], `{"requestID":"B"}`)
+					rows.AddRow(ids[i], "OBJECT", `"B"`)
 				}
-				rows.AddRow(501, `{"requestID":"D"}`)
+				rows.AddRow(501, "OBJECT", `"D"`)
 				expectDeleteScan(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
 				expectTrimMutation(mock, svc, key, ids).WillReturnResult(sqlmock.NewResult(0, 500))
 				last := expectTrimMutation(mock, svc, key, []int{501})
