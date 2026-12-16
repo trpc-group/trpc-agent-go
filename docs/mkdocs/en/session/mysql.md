@@ -230,9 +230,12 @@ if err != nil {
   IDs and null events are kept. Any other non-string ID or non-object event
   aborts the transaction, even in an unrelated turn of the same session.
 - The result lists only IDs with at least one event removed, once each in input
-  order. An absent, deleted or expired session returns an empty list, as does a
-  retry with no remaining matches. Multiple undeleted session rows for the key
-  cause an error.
+  order. A missing or deleted session returns an empty list. Multiple undeleted
+  session rows for the key cause an error.
+- An expired session can still be renewed by an append before cleanup.
+  `DeleteConversations` removes matching events from that session without
+  renewing it or changing its timestamps. If cleanup deletes the session
+  first, there are no matches. `TrimConversations` still skips expired sessions.
 - The service locks the session and scans all active events in the current
   lifecycle once, including interleaved events outside the read window.
   MySQL returns only each row ID, JSON root type and request ID. This requires
@@ -241,8 +244,10 @@ if err != nil {
   change is needed.
 - Wait for target requests and pending writes to finish. Avoid reusing IDs.
   If `errors.Is(err, mysql.ErrCommitUnknown)`, the commit may have succeeded.
-  Verify the outcome or retry the same key and IDs under those conditions.
-  A later write with a targeted ID can be removed by a retry.
+  Verify the outcome or retry with the same key and IDs in the same session
+  lifecycle. A retry can remove later writes with a targeted ID. Recreating
+  the session resets the history boundary. An empty result only means this
+  call removed nothing. It cannot confirm a previous commit.
 
 **Summaries can still contain deleted information.** Global and branch summaries
 keep their text and progress. In-flight jobs can still write summaries. If the

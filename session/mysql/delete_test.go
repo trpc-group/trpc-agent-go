@@ -74,6 +74,10 @@ func expectDeleteScan(mock sqlmock.Sqlmock, svc *Service, key session.Key) *sqlm
 	mock.ExpectBegin()
 	expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}).
 		AddRow(createdAt, nil)).RowsWillBeClosed()
+	return expectDeleteEventScan(mock, svc, key, createdAt)
+}
+
+func expectDeleteEventScan(mock sqlmock.Sqlmock, svc *Service, key session.Key, createdAt time.Time) *sqlmock.ExpectedQuery {
 	return mock.ExpectQuery(fmt.Sprintf(`SELECT id, JSON_TYPE(event), CAST(JSON_EXTRACT(event, '$.requestID') AS BINARY) FROM %s
 		WHERE app_name = ? AND user_id = ? AND session_id = ?
 		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`, svc.tableSessionEvents)).
@@ -132,14 +136,12 @@ func TestDeleteConversations(t *testing.T) {
 }
 
 func TestDeleteConversationsSessionLock(t *testing.T) {
-	for _, state := range []string{"missing", "expired", "duplicate", "scan error", "iteration error"} {
+	for _, state := range []string{"missing", "duplicate", "scan error", "iteration error"} {
 		t.Run(state, func(t *testing.T) {
 			svc, mock, key := newDeleteTestService(t, true)
 			rows := sqlmock.NewRows([]string{"created_at", "expires_at"})
 			now := time.Now()
 			switch state {
-			case "expired":
-				rows.AddRow(now.Add(-time.Hour), now.Add(-time.Minute))
 			case "duplicate":
 				rows.AddRow(now.Add(-time.Hour), now.Add(-time.Minute)).AddRow(now, nil)
 			case "scan error":
@@ -149,14 +151,13 @@ func TestDeleteConversationsSessionLock(t *testing.T) {
 			}
 			mock.ExpectBegin()
 			expectTrimSession(mock, svc, key).WillReturnRows(rows).RowsWillBeClosed()
-			inactive := state == "missing" || state == "expired"
-			if inactive {
+			if state == "missing" {
 				mock.ExpectCommit()
 			} else {
 				mock.ExpectRollback()
 			}
 			res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"B"}))
-			if inactive {
+			if state == "missing" {
 				require.NoError(t, err)
 				require.Equal(t, []string{}, res.MatchedRequestIDs)
 			} else {
@@ -166,6 +167,21 @@ func TestDeleteConversationsSessionLock(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteConversationsExpiredSession(t *testing.T) {
+	svc, mock, key := newDeleteTestService(t, true)
+	createdAt := time.Now().UTC().Add(-time.Hour)
+	mock.ExpectBegin()
+	expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}).
+		AddRow(createdAt, createdAt.Add(time.Minute))).RowsWillBeClosed()
+	expectDeleteEventScan(mock, svc, key, createdAt).WillReturnRows(requestIDRows(t, "A", "B")).RowsWillBeClosed()
+	expectTrimMutation(mock, svc, key, []int{2}).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	res, err := svc.DeleteConversations(context.Background(), key, WithRequestIDs([]string{"B"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"B"}, res.MatchedRequestIDs)
 }
 
 func TestDeleteConversationsFailures(t *testing.T) {

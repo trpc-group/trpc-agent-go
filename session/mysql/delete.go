@@ -58,8 +58,9 @@ type DeleteConversationsResult struct {
 
 // DeleteConversations deletes persisted events selected by WithRequestIDs in
 // one transaction, honoring WithSoftDelete. It scans the current session's
-// active events independently of read limits and hooks. Missing, deleted or
-// expired sessions and unmatched IDs contribute no matches. Success always
+// undeleted events independently of read limits and hooks. An expired session
+// remains eligible until cleanup or recreation. Deletion does not renew it.
+// Missing or deleted sessions and unmatched IDs contribute no matches. Success
 // returns a non-nil result. Invalid keys or options, missing WithRequestIDs,
 // duplicate session rows and storage failures return a nil result and an error.
 //
@@ -71,7 +72,8 @@ type DeleteConversationsResult struct {
 // Existing and in-flight summaries can still expose deleted information.
 // Wait for all target events to persist and avoid reusing request IDs. Later
 // writes can add events again. If errors.Is(err, ErrCommitUnknown), verify the
-// outcome or retry with the same key and IDs under those conditions.
+// outcome or retry with the same key and IDs in the same session lifecycle.
+// An empty result does not establish whether a previous attempt committed.
 func (s *Service) DeleteConversations(
 	ctx context.Context,
 	key session.Key,
@@ -107,14 +109,14 @@ func (s *Service) DeleteConversations(
 	var candidate map[string]struct{}
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
 		// A storage client may retry after a confirmed rollback. Even an
-		// inactive session or an error must supersede the prior attempt.
+		// absent session or an error must supersede the prior attempt.
 		candidate = nil
 		matched := make(map[string]struct{})
-		createdAt, active, err := s.lockSessionForDeletion(ctx, tx, key)
+		createdAt, found, err := s.lockSessionForDeletion(ctx, tx, key)
 		if err != nil {
 			return err
 		}
-		if active {
+		if found {
 			ids, err := s.matchConversationEvents(ctx, tx, key, createdAt, targets, matched)
 			if err != nil {
 				return err
@@ -157,11 +159,12 @@ func (s *Service) lockSessionForDeletion(
 	}
 	defer rows.Close()
 	var createdAt time.Time
-	var expiresAt sql.NullTime
 	if !rows.Next() {
 		return time.Time{}, false, rows.Err()
 	}
-	if err := rows.Scan(&createdAt, &expiresAt); err != nil {
+	// Ignore the expiry column shared with TrimConversations. AppendEvent can
+	// renew this row without changing the creation time that bounds its history.
+	if err := rows.Scan(&createdAt, new(sql.NullTime)); err != nil {
 		return time.Time{}, false, fmt.Errorf("scan session: %w", err)
 	}
 	// A nullable deleted_at in the unique index permits duplicate active keys.
@@ -171,7 +174,7 @@ func (s *Service) lockSessionForDeletion(
 	if err := rows.Err(); err != nil {
 		return time.Time{}, false, fmt.Errorf("iterate session rows: %w", err)
 	}
-	return createdAt, !expiresAt.Valid || expiresAt.Time.After(time.Now()), nil
+	return createdAt, true, nil
 }
 
 func (s *Service) matchConversationEvents(
