@@ -141,3 +141,21 @@ func TestAttachTiming_NoopsOnNilResponseOrTimingInfo(t *testing.T) {
 	AttachTiming(response, nil, nil)
 	require.Nil(t, response.Usage)
 }
+
+func TestTimingAttachment_RestoreHandlesCostDetails(t *testing.T) {
+	timing := &model.TimingInfo{FirstTokenDuration: time.Millisecond}
+
+	emptyCostResp := &model.Response{}
+	attachment := AttachTimingForCallback(emptyCostResp, timing, nil)
+	emptyCostResp.Usage.CostDetails = &model.CostDetails{}
+	attachment.Restore()
+	require.Nil(t, emptyCostResp.Usage)
+
+	nonEmptyCostResp := &model.Response{}
+	attachment = AttachTimingForCallback(nonEmptyCostResp, timing, nil)
+	nonEmptyCostResp.Usage.CostDetails = &model.CostDetails{Total: 0.01}
+	attachment.Restore()
+	require.NotNil(t, nonEmptyCostResp.Usage)
+	require.NotNil(t, nonEmptyCostResp.Usage.CostDetails)
+	require.InDelta(t, 0.01, nonEmptyCostResp.Usage.CostDetails.Total, 1e-12)
+}

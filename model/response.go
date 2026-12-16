@@ -144,6 +144,15 @@ type Usage struct {
 	// CompletionTokensDetails is the details of the completion tokens.
 	CompletionTokensDetails CompletionTokensDetails `json:"completion_tokens_details"`
 
+	// CostDetails holds optional host-supplied USD costs keyed like Langfuse
+	// usage_details. Providers do not return dollars; hosts that know model
+	// rates populate this so the Langfuse exporter can emit
+	// langfuse.observation.cost_details without relying on ingest-time pricing.
+	// Nil means cost is unknown or not supplied by the host, and is omitted
+	// from JSON in Go 1.21 without a custom Usage marshaler (preserving
+	// anonymous struct embedding and Usage == comparability).
+	CostDetails *CostDetails `json:"cost_details,omitempty"`
+
 	// TimingInfo contains detailed timing information for token generation.
 	TimingInfo *TimingInfo `json:"timing_info,omitempty"`
 
@@ -157,6 +166,24 @@ type Usage struct {
 	// For a full replacement, decode into a fresh Usage or explicitly reset it
 	// to PromptCacheAccountingUnspecified before decoding.
 	PromptCacheAccounting PromptCacheAccounting `json:"-"`
+}
+
+// CostDetails holds optional host-supplied generation costs in USD, keyed to
+// match Langfuse usage_details and cost_details payloads. The zero value
+// represents no cost (unknown or not supplied by the host) and is ignored by
+// telemetry exporters. Individual zero-valued fields are omitted from JSON so
+// exporters emit only known cost components.
+type CostDetails struct {
+	// Input is USD for non-cached prompt tokens.
+	Input float64 `json:"input,omitempty"`
+	// InputCachedTokens is USD for cached prompt tokens.
+	InputCachedTokens float64 `json:"input_cached_tokens,omitempty"`
+	// Output is USD for completion tokens excluding reasoning.
+	Output float64 `json:"output,omitempty"`
+	// OutputReasoningTokens is USD for reasoning/completion reasoning tokens.
+	OutputReasoningTokens float64 `json:"output_reasoning_tokens,omitempty"`
+	// Total is the host's total USD for the call when known.
+	Total float64 `json:"total,omitempty"`
 }
 
 // PromptTokensDetails is the details of the prompt tokens.
@@ -255,8 +282,13 @@ func (rsp *Response) Clone() *Response {
 	if rsp.Usage != nil {
 		// Copy the whole value, including prompt cache accounting, then deep copy pointers.
 		usage := *rsp.Usage
+		usage.CostDetails = nil
 		usage.TimingInfo = nil
 		clone.Usage = &usage
+		if rsp.Usage.CostDetails != nil {
+			costDetails := *rsp.Usage.CostDetails
+			clone.Usage.CostDetails = &costDetails
+		}
 		// Deep copy TimingInfo if present
 		if rsp.Usage.TimingInfo != nil {
 			clone.Usage.TimingInfo = &TimingInfo{
