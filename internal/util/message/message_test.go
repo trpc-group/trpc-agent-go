@@ -228,3 +228,98 @@ func TestVisitHistoryByToolCallIDSkipsUnmatchedContentParts(t *testing.T) {
 	assert.Equal(t, 0.0, measure(1))
 	assert.Equal(t, 0.0, measure(32))
 }
+
+func TestVisitHistoryMessagesAndLength(t *testing.T) {
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
+	first := model.NewToolMessage("a", "first", "  alpha  ")
+	replacement := model.Message{
+		Role:   model.RoleUser,
+		ToolID: "b",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: model.StringPtr("  beta ")},
+			{Type: model.ContentTypeText, Text: model.StringPtr("   ")},
+			{Type: model.ContentTypeText, Text: model.StringPtr(" 中文 ")},
+		},
+	}
+	toolCall := model.Message{
+		Role:      model.RoleAssistant,
+		Content:   "ignored",
+		ToolCalls: []model.ToolCall{{ID: "c1"}},
+	}
+	empty := model.Message{
+		Role: model.RoleTool,
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: model.StringPtr("  ")},
+		},
+	}
+
+	assert.False(t, hasHistoryText(nil))
+	assert.Zero(t, HistoryTextLen(nil))
+	for _, msg := range []model.Message{caption, first, replacement, toolCall, empty} {
+		text := HistoryText(&msg)
+		assert.Equal(t, text != "", hasHistoryText(&msg))
+		assert.Equal(t, len(text), HistoryTextLen(&msg))
+	}
+
+	resp := &model.Response{Choices: []model.Choice{
+		{Message: caption},
+		{Message: first},
+		{Message: replacement},
+	}}
+	type entry struct {
+		msg  *model.Message
+		role model.Role
+		size int
+	}
+	var want, got []entry
+	VisitHistory(resp, func(msg *model.Message, role model.Role, text string) bool {
+		want = append(want, entry{msg: msg, role: role, size: len(text)})
+		return true
+	})
+	VisitHistoryMessages(resp, func(msg *model.Message, role model.Role) bool {
+		got = append(got, entry{msg: msg, role: role, size: HistoryTextLen(msg)})
+		return true
+	})
+	assert.Equal(t, want, got)
+
+	var stopped int
+	VisitHistoryMessages(resp, func(*model.Message, model.Role) bool {
+		stopped++
+		return false
+	})
+	assert.Equal(t, 1, stopped)
+
+	ordinary := &model.Response{Choices: []model.Choice{
+		{Message: model.Message{Content: "first"}},
+		{Message: model.NewAssistantMessage("second")},
+	}}
+	var roles []model.Role
+	VisitHistoryMessages(ordinary, func(_ *model.Message, role model.Role) bool {
+		roles = append(roles, role)
+		return true
+	})
+	assert.Equal(t, []model.Role{model.RoleAssistant}, roles)
+
+	// Nil, partial, empty, or nil-visitor inputs are no-ops.
+	VisitHistoryMessages(nil, func(*model.Message, model.Role) bool { return true })
+	VisitHistoryMessages(resp, nil)
+	partial := *resp
+	partial.IsPartial = true
+	VisitHistoryMessages(&partial, func(*model.Message, model.Role) bool {
+		t.Fatal("partial response must not be visited")
+		return true
+	})
+
+	// Multi-part inspection must not join ContentParts or allocate.
+	var totalBytes int
+	allocs := testing.AllocsPerRun(10, func() {
+		totalBytes = 0
+		VisitHistoryMessages(resp, func(msg *model.Message, _ model.Role) bool {
+			totalBytes += HistoryTextLen(msg)
+			return true
+		})
+	})
+	assert.Equal(t, len("alpha")+len("beta\n中文"), totalBytes)
+	assert.Equal(t, 0.0, allocs)
+}

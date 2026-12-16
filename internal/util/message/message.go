@@ -115,6 +115,84 @@ func VisitHistoryByToolCallID(
 	}
 }
 
+// VisitHistoryMessages visits readable parallel tool results in order, or just
+// the first candidate for an ordinary response, without joining ContentParts.
+// Returning false stops the visit.
+func VisitHistoryMessages(resp *model.Response, visit func(*model.Message, model.Role) bool) {
+	if resp == nil || resp.IsPartial || len(resp.Choices) == 0 || visit == nil {
+		return
+	}
+	found := false
+	for i := range resp.Choices {
+		msg := &resp.Choices[i].Message
+		if (msg.Role != model.RoleTool && msg.ToolID == "") ||
+			ToolResultForAttachment(msg, resp.Choices) != nil {
+			continue
+		}
+		if hasHistoryText(msg) {
+			found = true
+			if !visit(msg, model.RoleTool) {
+				return
+			}
+		}
+	}
+	if found {
+		return
+	}
+
+	msg := &resp.Choices[0].Message
+	role := msg.Role
+	if role == "" {
+		role = model.RoleAssistant
+	}
+	if msg.ToolID == "" && (role == model.RoleUser || role == model.RoleAssistant) {
+		if hasHistoryText(msg) {
+			visit(msg, role)
+		}
+	}
+}
+
+func hasHistoryText(msg *model.Message) bool {
+	if msg == nil || len(msg.ToolCalls) > 0 {
+		return false
+	}
+	if strings.TrimSpace(msg.Content) != "" {
+		return true
+	}
+	for _, part := range msg.ContentParts {
+		if part.Text != nil && strings.TrimSpace(*part.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HistoryTextLen returns the byte length of HistoryText(msg) without joining
+// ContentParts.
+func HistoryTextLen(msg *model.Message) int {
+	if msg == nil || len(msg.ToolCalls) > 0 {
+		return 0
+	}
+	if text := strings.TrimSpace(msg.Content); text != "" {
+		return len(text)
+	}
+	total := 0
+	for _, part := range msg.ContentParts {
+		if part.Text == nil {
+			continue
+		}
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
+			continue
+		}
+		if total > 0 {
+			total++
+		}
+		total += len(text)
+	}
+	return total
+}
+
 // HistoryText returns the visible body of a historical message, excluding
 // tool calls and any tool name prefix.
 func HistoryText(msg *model.Message) string {

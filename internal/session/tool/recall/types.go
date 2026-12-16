@@ -465,10 +465,10 @@ func toolResultMetadata(
 	evt event.Event,
 ) (toolCallID, toolName string, contentBytes int, ok bool) {
 	count := 0
-	message.VisitHistory(evt.Response, func(msg *model.Message, role model.Role, text string) bool {
+	message.VisitHistoryMessages(evt.Response, func(msg *model.Message, role model.Role) bool {
 		if role == model.RoleTool {
 			count++
-			contentBytes += len(text)
+			contentBytes += message.HistoryTextLen(msg)
 			toolCallID = strings.TrimSpace(msg.ToolID)
 			toolName = strings.TrimSpace(msg.ToolName)
 		}

@@ -397,7 +397,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 		index   int
 		label   string
 		prefix  string
-		text    string
+		msg     *model.Message
 		bodyLen int
 	}
 
@@ -408,7 +408,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 	truncated := false
 	dropped := false
 
-	message.VisitHistory(resp, func(msg *model.Message, role model.Role, text string) bool {
+	message.VisitHistoryMessages(resp, func(msg *model.Message, role model.Role) bool {
 		label := "[match] " + string(role) + ": "
 		space := remaining - len(label)
 		if space <= 0 {
@@ -417,7 +417,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 			return false
 		}
 		prefix := toolNamePrefix(msg)
-		body, cut := compactSnippetWithPrefix(prefix, text, min(space, maxSnippetLine))
+		body, cut := compactSnippetMessage(prefix, msg, min(space, maxSnippetLine))
 		bodyLen := utf8Len(body)
 		truncated = truncated || cut
 		if cut && role == model.RoleTool {
@@ -425,7 +425,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 				index:   len(lines),
 				label:   label,
 				prefix:  prefix,
-				text:    text,
+				msg:     msg,
 				bodyLen: bodyLen,
 			})
 		}
@@ -448,7 +448,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 	// full snippet length instead of the per-line window cap.
 	if len(lines) == 1 {
 		item := truncatedLines[0]
-		body, cut := compactSnippetWithPrefix(item.prefix, item.text, maxSnippetLength-len(item.label))
+		body, cut := compactSnippetMessage(item.prefix, item.msg, maxSnippetLength-len(item.label))
 		return item.label + body, cut
 	}
 
@@ -461,7 +461,7 @@ func unexpandedToolSnippet(resp *model.Response) (string, bool) {
 		if spare <= 0 {
 			return strings.Join(lines, "\n"), true
 		}
-		body, cut := compactSnippetWithPrefix(item.prefix, item.text, item.bodyLen+spare)
+		body, cut := compactSnippetMessage(item.prefix, item.msg, item.bodyLen+spare)
 		if cut {
 			return strings.Join(lines, "\n"), true
 		}
@@ -488,7 +488,7 @@ func windowSnippetWithTruncation(window *session.EventWindow) (string, bool) {
 			if (entry.Event.ID == window.AnchorEventID) != match {
 				continue
 			}
-			message.VisitHistory(entry.Event.Response, func(msg *model.Message, role model.Role, text string) bool {
+			message.VisitHistoryMessages(entry.Event.Response, func(msg *model.Message, role model.Role) bool {
 				label := string(role) + ": "
 				if match {
 					label = "[match] " + label
@@ -498,7 +498,7 @@ func windowSnippetWithTruncation(window *session.EventWindow) (string, bool) {
 					truncated = true
 					return false
 				}
-				body, cut := compactSnippetWithPrefix(toolNamePrefix(msg), text, min(space, maxSnippetLine))
+				body, cut := compactSnippetMessage(toolNamePrefix(msg), msg, min(space, maxSnippetLine))
 				truncated = truncated || cut
 				if lines[i] != "" {
 					lines[i] += "\n"
@@ -535,25 +535,65 @@ func compactSnippetWithPrefix(prefix, text string, limit int) (string, bool) {
 	buf := make([]rune, 0, min(limit, len(prefix)+len(text)))
 	pendingSpace := false
 	for _, part := range [...]string{prefix, text} {
-		for _, r := range part {
-			if unicode.IsSpace(r) {
-				pendingSpace = len(buf) > 0
-				continue
-			}
-			if pendingSpace && len(buf) < limit {
-				buf = append(buf, ' ')
-				pendingSpace = false
-			}
-			if len(buf) == limit {
-				if limit <= 3 {
-					return string(buf), true
-				}
-				return string(buf[:limit-3]) + "...", true
-			}
-			buf = append(buf, r)
+		if out, cut := appendCompactSnippetPart(&buf, &pendingSpace, part, limit); cut {
+			return out, true
 		}
 	}
 	return string(buf), false
+}
+
+func compactSnippetMessage(prefix string, msg *model.Message, limit int) (string, bool) {
+	if limit <= 0 || msg == nil || len(msg.ToolCalls) > 0 {
+		return "", false
+	}
+	if text := strings.TrimSpace(msg.Content); text != "" {
+		return compactSnippetWithPrefix(prefix, text, limit)
+	}
+
+	buf := make([]rune, 0, limit)
+	pendingSpace := false
+	if out, cut := appendCompactSnippetPart(&buf, &pendingSpace, prefix, limit); cut {
+		return out, true
+	}
+	hasBody := false
+	for _, part := range msg.ContentParts {
+		if part.Text == nil {
+			continue
+		}
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
+			continue
+		}
+		if hasBody {
+			pendingSpace = len(buf) > 0
+		}
+		hasBody = true
+		if out, cut := appendCompactSnippetPart(&buf, &pendingSpace, text, limit); cut {
+			return out, true
+		}
+	}
+	return string(buf), false
+}
+
+func appendCompactSnippetPart(buf *[]rune, pendingSpace *bool, part string, limit int) (string, bool) {
+	for _, r := range part {
+		if unicode.IsSpace(r) {
+			*pendingSpace = len(*buf) > 0
+			continue
+		}
+		if *pendingSpace && len(*buf) < limit {
+			*buf = append(*buf, ' ')
+			*pendingSpace = false
+		}
+		if len(*buf) == limit {
+			if limit <= 3 {
+				return string(*buf), true
+			}
+			return string((*buf)[:limit-3]) + "...", true
+		}
+		*buf = append(*buf, r)
+	}
+	return "", false
 }
 
 func searchResultContext(
@@ -1148,7 +1188,7 @@ func unusableCaptionHit(result session.EventSearchResult) bool {
 		if evt.IsPartial {
 			return true
 		}
-		if message.HistoryText(original) == "" {
+		if message.HistoryTextLen(original) == 0 {
 			emptyCaption = true
 			matchesEmptyCaption = matchesEmptyCaption || matchesIndexText(indexed, msg)
 		} else if matchesIndexText(indexed, msg) {

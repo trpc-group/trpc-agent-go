@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -1747,6 +1748,128 @@ func TestSearchResultContextBoundsMultipartAllocations(t *testing.T) {
 	assert.True(t, got[0].ContentTruncated)
 	assert.Equal(t, "ok", got[1].Content)
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(last)))
+}
+
+func TestSearchToolBoundsMultipartToolResultAllocations(t *testing.T) {
+	left, right := strings.Repeat("a", 512<<10), strings.Repeat("b", 512<<10)
+	joined := left + "\n" + right
+	multipartMsgs := []model.Message{model.NewToolMessage("short", "first", "head")}
+	singleMsgs := []model.Message{model.NewToolMessage("short", "first", "head")}
+	for i := 0; i < 15; i++ {
+		toolID := fmt.Sprintf("large-%d", i)
+		toolName := fmt.Sprintf("tool_%d", i)
+		multipartMsgs = append(multipartMsgs, model.Message{
+			Role:     model.RoleTool,
+			ToolID:   toolID,
+			ToolName: toolName,
+			ContentParts: []model.ContentPart{
+				{Type: model.ContentTypeText, Text: &left},
+				{Type: model.ContentTypeImage},
+				{Type: model.ContentTypeText, Text: &right},
+			},
+		})
+		singleMsgs = append(singleMsgs, model.NewToolMessage(toolID, toolName, joined))
+	}
+
+	multipartEvt := historyEvent("evt-hit", multipartMsgs...)
+	singleEvt := historyEvent("evt-hit", singleMsgs...)
+	caption := model.Message{Role: model.RoleUser, ToolID: multipartMsgs[1].ToolID, Content: "image caption"}
+	captionEvt := historyEvent("evt-hit", append(multipartMsgs, caption)...)
+
+	// toolResultMetadata should compute exact byte length with zero allocations.
+	_, _, wantBytes, wantOK := toolResultMetadata(singleEvt)
+	var gotBytes int
+	var gotOK bool
+	metaAllocs := testing.AllocsPerRun(10, func() {
+		_, _, gotBytes, gotOK = toolResultMetadata(multipartEvt)
+	})
+	assert.True(t, wantOK)
+	assert.Equal(t, wantOK, gotOK)
+	assert.Equal(t, wantBytes, gotBytes)
+	assert.Equal(t, 0.0, metaAllocs)
+
+	runSearch := func(evt event.Event, withWindow bool) (*SearchSessionResponse, uint64) {
+		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			searchResults: []session.EventSearchResult{{
+				SessionKey: key,
+				Event:      evt,
+				Role:       model.RoleTool,
+				Text:       "first: head",
+				Score:      0.9,
+			}},
+		}
+		if withWindow {
+			svc.window = &session.EventWindow{
+				SessionKey:    key,
+				AnchorEventID: evt.ID,
+				Entries:       []session.EventWindowEntry{{Event: evt}},
+			}
+		} else {
+			svc.windowErr = session.ErrEventWindowAnchorNotFound
+		}
+		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+			Session:        session.NewSession("app", "user", "sess"),
+			SessionService: svc,
+		})
+		args, err := json.Marshal(&SearchSessionRequest{Query: "head", Scope: ScopeCurrentSession})
+		require.NoError(t, err)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		res, err := NewSearchTool().Call(ctx, args)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		return res.(*SearchSessionResponse), after.TotalAlloc - before.TotalAlloc
+	}
+
+	for _, withWindow := range []bool{true, false} {
+		wantResp, _ := runSearch(singleEvt, withWindow)
+		for _, evt := range []event.Event{multipartEvt, captionEvt} {
+			gotResp, allocBytes := runSearch(evt, withWindow)
+			assert.Equal(t, wantResp, gotResp)
+			assert.Less(t, allocBytes, uint64(1<<20))
+		}
+	}
+}
+
+func TestCompactSnippetMessageMatchesHistoryText(t *testing.T) {
+	blank := "   \t\n  "
+	p1 := "  alpha\tbeta  "
+	p2 := "  中文\n内容  "
+	p3 := "tail"
+	msgs := []model.Message{
+		{Role: model.RoleTool, Content: "  hello   world  "},
+		{Role: model.RoleTool, ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: &p1},
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeText, Text: &p2},
+			{Type: model.ContentTypeText, Text: &p3},
+			{Type: model.ContentTypeText, Text: &blank},
+		}},
+		{Role: model.RoleTool, ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &blank},
+		}},
+		{Role: model.RoleAssistant, Content: "ignored", ToolCalls: []model.ToolCall{{ID: "c1"}}},
+	}
+	for _, prefix := range []string{"", "read: "} {
+		for _, msg := range msgs {
+			joined := message.HistoryText(&msg)
+			for _, limit := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 96} {
+				wantBody, wantCut := compactSnippetWithPrefix(prefix, joined, limit)
+				gotBody, gotCut := compactSnippetMessage(prefix, &msg, limit)
+				if len(msg.ToolCalls) > 0 {
+					assert.Empty(t, gotBody)
+					assert.False(t, gotCut)
+					continue
+				}
+				assert.Equal(t, wantBody, gotBody, "prefix=%q limit=%d", prefix, limit)
+				assert.Equal(t, wantCut, gotCut, "prefix=%q limit=%d", prefix, limit)
+			}
+		}
+	}
 }
 
 func TestLoadToolMultipartNeighborBoundaries(t *testing.T) {
