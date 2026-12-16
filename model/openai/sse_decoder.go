@@ -13,7 +13,6 @@ import (
 	"bufio"
 	"bytes"
 	"io"
-	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -36,28 +35,22 @@ func init() {
 	}
 }
 
-// The v1 SDK looks up SSE decoders by the exact Content-Type header. Map
-// equivalent spellings to the registered media type without changing the
-// response held by caller middleware.
+// The v1 SDK looks up SSE decoders by the exact Content-Type header. Fix case
+// only for a known key, leaving other decoder registrations and the response
+// held by caller middleware untouched.
 func normalizeSSEContentType(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
 	resp, err := next(req)
 	if err != nil || resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, err
 	}
 	contentType := resp.Header.Get("Content-Type")
-	if slices.Contains(registeredSSEContentTypes, contentType) {
-		return resp, nil
-	}
-	mediaType, params, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType != sseMediaType {
-		return resp, nil
-	}
-	if charset, ok := params["charset"]; ok && !strings.EqualFold(charset, "utf-8") {
+	registeredKey := strings.ToLower(contentType)
+	if registeredKey == contentType || !slices.Contains(registeredSSEContentTypes, registeredKey) {
 		return resp, nil
 	}
 	normalized := *resp
 	normalized.Header = resp.Header.Clone()
-	normalized.Header.Set("Content-Type", mediaType)
+	normalized.Header.Set("Content-Type", registeredKey)
 	return &normalized, nil
 }
 
