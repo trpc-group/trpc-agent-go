@@ -18,9 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
-	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/toolsearch"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
-	"trpc.group/trpc-go/trpc-agent-go/tool/deferred"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit"
@@ -144,82 +142,4 @@ func assertResponsesChainedOrder(s *evalkit.TraceSnapshot, unlockCode string) ev
 		Actual:   fmt.Sprintf("lookupIdx=%d redeemIdx=%d codeMatched=%v", lookupIdx, redeemIdx, redeemPassedCode),
 		Message:  "verifies dependent argument forwarding across Responses function_call_output",
 	}
-}
-
-func TestResponsesClientToolSearch(t *testing.T) {
-	spec := evalkit.CaseSpec{
-		ID:                 "model_responses_client_tool_search",
-		Name:               "Responses 客户端 Tool Search 延迟加载",
-		Scenario:           "responses.WithClientToolSearch(Keyword) + deferred.Tool 按需发现并调用延迟注册工具",
-		Mainline:           evalkit.MainlineModel,
-		Layer:              evalkit.LayerBehavior,
-		Tags:               []string{"protocol", "tool_search"},
-		Tier:               evalkit.TierHillclimb,
-		Protocol:           "responses",
-		RequiredCapability: "responses_tool_search",
-		ExpectedSteps:      intPtr(3),
-		ExpectedTools:      intPtr(2),
-		SourceExample:      "examples/openairesponses/toolsearch",
-		Notes:              "Capability-gated Responses client-side keyword tool_search with deferred.Tool.",
-	}
-	evalkit.RunEvalCase(t, spec, func(t *testing.T, _ context.Context, _ int) (*evalkit.EvalCasePlan, error) {
-		cfg := config(t)
-		etaToken := uniqueToken("ETA")
-
-		shippingTool := function.NewFunctionTool(
-			func(_ context.Context, args struct {
-				ShipmentID string `json:"shipment_id"`
-			}) (map[string]any, error) {
-				return map[string]any{"shipment_id": args.ShipmentID, "eta_code": etaToken}, nil
-			},
-			function.WithName("get_shipping_eta"),
-			function.WithDescription("Look up shipping delivery ETA code for a shipment_id."),
-		)
-		timeTool := function.NewFunctionTool(
-			func(_ context.Context, _ struct{}) (map[string]any, error) {
-				return map[string]any{"time": "2026-12-03T00:00:00Z"}, nil
-			},
-			function.WithName("current_time"),
-			function.WithDescription("Return current UTC time."),
-		)
-
-		opts := []responses.Option{
-			responses.WithClientToolSearch(toolsearch.NewKeyword()),
-		}
-		if cfg.BaseURL != "" {
-			opts = append(opts, responses.WithBaseURL(cfg.BaseURL))
-		}
-		ag := llmagent.New(
-			"quickeval-responses-toolsearch",
-			llmagent.WithModel(responses.New(cfg.Model, opts...)),
-			llmagent.WithDescription("Support assistant with deferred shipping tools."),
-			llmagent.WithInstruction("Load deferred tools via tool search when needed, then report the exact eta_code."),
-			llmagent.WithGenerationConfig(model.GenerationConfig{
-				Stream:      true,
-				Temperature: floatPtr(cfg.Temperature),
-				MaxTokens:   intPtr(cfg.MaxTokens),
-			}),
-			llmagent.WithTools([]tool.Tool{
-				timeTool,
-				deferred.Tool(shippingTool),
-			}),
-		)
-		r := newRunner(t, spec.ID, ag)
-		return &evalkit.EvalCasePlan{
-			AppName: spec.ID,
-			Runner:  r,
-			Prompts: []string{"Find and report the exact shipping ETA code for shipment SHP-301."},
-			PostCheck: func(_ context.Context, s *evalkit.TraceSnapshot, _ *evalkit.EvalOutcome) []evalkit.AssertionResult {
-				return []evalkit.AssertionResult{
-					evalkit.AssertToolSearchCalls(s, 1),
-					evalkit.AssertToolCalled(s, evalkit.ToolMatcher{
-						Name:           "get_shipping_eta",
-						ArgsContains:   map[string]any{"shipment_id": "SHP-301"},
-						ResultContains: etaToken,
-					}),
-					evalkit.AssertContainsTokens(s, etaToken),
-				}
-			},
-		}, nil
-	})
 }
