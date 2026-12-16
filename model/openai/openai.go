@@ -1825,7 +1825,12 @@ func (m *Model) handleStreamingResponseWithEmitter(
 	emit responseEmitter,
 	opts ...openaiopt.RequestOption,
 ) {
-	stream := m.client.Chat.Completions.NewStreaming(ctx, chatRequest, opts...)
+	// Run outside caller middleware and only for streaming chat requests.
+	completions := m.client.Chat.Completions
+	completions.Options = append([]openaiopt.RequestOption{
+		openaiopt.WithMiddleware(normalizeSSEContentType),
+	}, completions.Options...)
+	stream := completions.NewStreaming(ctx, chatRequest, opts...)
 	defer stream.Close()
 
 	acc := chatStreamAccumulator{}
