@@ -67,12 +67,27 @@ func ToolResultForAttachment(msg *model.Message, choices []model.Choice) *model.
 // VisitHistory visits readable parallel tool results in order, or just the
 // first candidate for an ordinary response. Returning false stops the visit.
 func VisitHistory(resp *model.Response, visit func(*model.Message, model.Role, string) bool) {
-	if resp == nil || resp.IsPartial || len(resp.Choices) == 0 {
+	VisitHistoryByToolCallID(resp, "", visit)
+}
+
+// VisitHistoryByToolCallID visits readable tool results matching callID in
+// order without extracting text for non-matching choices. When callID is blank,
+// it behaves identically to VisitHistory. Returning false stops the visit.
+func VisitHistoryByToolCallID(
+	resp *model.Response,
+	callID string,
+	visit func(*model.Message, model.Role, string) bool,
+) {
+	if resp == nil || resp.IsPartial || len(resp.Choices) == 0 || visit == nil {
 		return
 	}
+	callID = strings.TrimSpace(callID)
 	found := false
 	for i := range resp.Choices {
 		msg := &resp.Choices[i].Message
+		if callID != "" && strings.TrimSpace(msg.ToolID) != callID {
+			continue
+		}
 		if (msg.Role != model.RoleTool && msg.ToolID == "") ||
 			ToolResultForAttachment(msg, resp.Choices) != nil {
 			continue
@@ -84,7 +99,7 @@ func VisitHistory(resp *model.Response, visit func(*model.Message, model.Role, s
 			}
 		}
 	}
-	if found {
+	if found || callID != "" {
 		return
 	}
 

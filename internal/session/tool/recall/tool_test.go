@@ -1640,3 +1640,129 @@ func TestAppendToolCaptionText(t *testing.T) {
 	assert.Equal(t, text+"\nfirst\nlast", appendToolCaptionText(text, model.RoleTool, evt.Choices))
 	assert.Equal(t, text, appendToolCaptionText(text, model.RoleTool, evt.Choices[2:5]))
 }
+
+func TestSearchTool_UnexpandedToolSnippet(t *testing.T) {
+	t.Run("restores full parallel tool results when total fits within budget", func(t *testing.T) {
+		firstBody := strings.Repeat("a", 112) + "KEYWORD"
+		secondBody := strings.Repeat("b", 30)
+		evt := historyEvent("evt-fit",
+			model.NewToolMessage("c1", "first", firstBody),
+			model.NewToolMessage("c2", "second", secondBody),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "[match] tool: first: "+firstBody+"\n[match] tool: second: "+secondBody, snippet)
+		assert.LessOrEqual(t, utf8Len(snippet), maxSnippetLength)
+	})
+
+	t.Run("restores exact 280 rune parallel boundary without truncation", func(t *testing.T) {
+		// 14 ("[match] tool: ") + 3 ("a: ") + 120 = 137; +1 ("\n") + 14 + 3 ("b: ") + 125 = 280.
+		firstBody := strings.Repeat("a", 120)
+		secondBody := strings.Repeat("b", 125)
+		evt := historyEvent("evt-exact",
+			model.NewToolMessage("c1", "a", firstBody),
+			model.NewToolMessage("c2", "b", secondBody),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, maxSnippetLength, utf8Len(snippet))
+		assert.Equal(t, "[match] tool: a: "+firstBody+"\n[match] tool: b: "+secondBody, snippet)
+	})
+
+	t.Run("keeps existing multi-line truncation when parallel tools exceed budget", func(t *testing.T) {
+		evt := historyEvent("evt-over",
+			model.NewToolMessage("c1", "first", strings.Repeat("a", 250)),
+			model.NewToolMessage("c2", "second", strings.Repeat("b", 30)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		want, wantTrunc := windowSnippetWithTruncation(&session.EventWindow{
+			AnchorEventID: evt.ID,
+			Entries:       []session.EventWindowEntry{{Event: evt}},
+		})
+		assert.True(t, truncated)
+		assert.Equal(t, wantTrunc, truncated)
+		assert.Equal(t, want, snippet)
+		assert.Contains(t, snippet, "second: "+strings.Repeat("b", 30))
+	})
+
+	t.Run("does not restore earlier line when a later sibling was dropped", func(t *testing.T) {
+		// Line 0 capped at 96 (110 runes, full would be 114), line 1 is 96 (110),
+		// line 2 is 35 (49) leaving remaining=8>0, line 3 dropped because 8-14<=0.
+		evt := historyEvent("evt-dropped",
+			model.NewToolMessage("c1", "", strings.Repeat("a", 100)),
+			model.NewToolMessage("c2", "", strings.Repeat("b", 96)),
+			model.NewToolMessage("c3", "", strings.Repeat("c", 35)),
+			model.NewToolMessage("c4", "", strings.Repeat("d", 20)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		want, wantTrunc := windowSnippetWithTruncation(&session.EventWindow{
+			AnchorEventID: evt.ID,
+			Entries:       []session.EventWindowEntry{{Event: evt}},
+		})
+		assert.True(t, truncated)
+		assert.Equal(t, wantTrunc, truncated)
+		assert.Equal(t, want, snippet)
+	})
+
+	t.Run("single readable tool with caption uses full 280 rune budget", func(t *testing.T) {
+		caption := model.Message{Role: model.RoleUser, ToolID: "c1", Content: "image caption"}
+		body200 := strings.Repeat("x", 200)
+		evt200 := historyEvent("evt-cap-200", caption, model.NewToolMessage("c1", "image", body200))
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt200}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "[match] tool: image: "+body200, snippet)
+		assert.NotContains(t, snippet, "image caption")
+
+		body500 := strings.Repeat("y", 500)
+		evt500 := historyEvent("evt-cap-500", caption, model.NewToolMessage("c1", "image", body500))
+		snippet, truncated = resultSnippetWithTruncation(session.EventSearchResult{Event: evt500}, nil)
+		assert.True(t, truncated)
+		assert.Equal(t, maxSnippetLength, utf8Len(snippet))
+		assert.True(t, strings.HasPrefix(snippet, "[match] tool: image: "+strings.Repeat("y", 200)))
+		assert.True(t, strings.HasSuffix(snippet, "..."))
+		assert.NotContains(t, snippet, "image caption")
+	})
+
+	t.Run("preserves UTF-8 boundaries for CJK parallel tools", func(t *testing.T) {
+		fit := historyEvent("evt-cjk-fit",
+			model.NewToolMessage("c1", "甲", strings.Repeat("汉", 120)),
+			model.NewToolMessage("c2", "乙", strings.Repeat("字", 30)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: fit}, nil)
+		assert.False(t, truncated)
+		assert.True(t, utf8.ValidString(snippet))
+		assert.Contains(t, snippet, strings.Repeat("汉", 120))
+
+		over := historyEvent("evt-cjk-over",
+			model.NewToolMessage("c1", "甲", strings.Repeat("汉", 200)),
+			model.NewToolMessage("c2", "乙", strings.Repeat("字", 200)),
+		)
+		snippet, truncated = resultSnippetWithTruncation(session.EventSearchResult{Event: over}, nil)
+		assert.True(t, truncated)
+		assert.True(t, utf8.ValidString(snippet))
+		assert.LessOrEqual(t, utf8Len(snippet), maxSnippetLength)
+	})
+
+	t.Run("keeps the per-line limit for non-tool messages", func(t *testing.T) {
+		body := strings.Repeat("m", 150)
+		for _, msg := range []model.Message{model.NewAssistantMessage(body), model.NewUserMessage(body)} {
+			mixed := historyEvent("evt-mixed", msg, model.NewToolMessage("c1", "image", " "))
+			snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: mixed}, nil)
+			assert.True(t, truncated)
+			assert.Equal(t, "[match] "+string(msg.Role)+": "+body[:maxSnippetLine-3]+"...", snippet)
+		}
+	})
+
+	t.Run("preserves empty fallback for multi-choice events", func(t *testing.T) {
+		empty := historyEvent("evt-empty",
+			model.NewToolMessage("c1", "image", ""),
+			model.Message{Role: model.RoleUser, ToolID: "c1", Content: "caption only"},
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{
+			Event: empty,
+			Text:  "caption only",
+		}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "<empty>", snippet)
+	})
+}

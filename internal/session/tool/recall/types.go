@@ -482,10 +482,21 @@ func toolResultMetadata(
 
 // A call-only lookup uses the latest result. For a stale event ID, only
 // redirect if the available history identifies a single replacement.
-func toolResultEventIDByToolCallID(events []event.Event, req *LoadSessionRequest) (string, error) {
+func toolResultEventIDByToolCallID(sess *session.Session, req *LoadSessionRequest) (string, error) {
+	if sess == nil || req == nil {
+		return "", nil
+	}
 	anchor := strings.TrimSpace(req.EventID)
 	callID := strings.TrimSpace(req.ToolCallID)
+	if callID == "" {
+		return "", nil
+	}
+
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+
 	var found string
+	events := sess.Events
 	for i := len(events) - 1; i >= 0; i-- {
 		evt := &events[i]
 		if evt.ID == "" || evt.Response == nil || evt.IsPartial {
@@ -522,7 +533,11 @@ func loadedMessagesFromWindow(
 	var messages []LoadedSessionMessage
 	for _, entry := range window.Entries {
 		evt := entry.Event
-		message.VisitHistory(evt.Response, func(msg *model.Message, role model.Role, text string) bool {
+		var callID string
+		if evt.ID == contentWindow.AnchorEventID {
+			callID = contentWindow.ToolCallID
+		}
+		message.VisitHistoryByToolCallID(evt.Response, callID, func(msg *model.Message, role model.Role, text string) bool {
 			loaded := LoadedSessionMessage{
 				EventID: evt.ID, Role: role, Created: entry.CreatedAt, Content: text,
 			}
@@ -530,10 +545,6 @@ func loadedMessagesFromWindow(
 				loaded.ToolCallID = strings.TrimSpace(msg.ToolID)
 				loaded.ToolName = strings.TrimSpace(msg.ToolName)
 				loaded.ContentBytes = len(text)
-			}
-			if evt.ID == contentWindow.AnchorEventID && contentWindow.ToolCallID != "" &&
-				loaded.ToolCallID != contentWindow.ToolCallID {
-				return true
 			}
 			messages = append(messages, loaded)
 			return true

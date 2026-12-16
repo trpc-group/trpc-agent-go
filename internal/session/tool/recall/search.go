@@ -365,9 +365,8 @@ func resultSnippetWithTruncation(
 			return c.Message.Role == model.RoleTool || c.Message.ToolID != ""
 		})
 	if multiTool && (window == nil || len(window.Entries) == 0) {
-		window = &session.EventWindow{
-			AnchorEventID: result.Event.ID,
-			Entries:       []session.EventWindowEntry{{Event: result.Event}},
+		if snippet, truncated := unexpandedToolSnippet(result.Event.Response); snippet != "" {
+			return snippet, truncated
 		}
 	}
 	if snippet, truncated := windowSnippetWithTruncation(window); snippet != "" {
@@ -391,6 +390,88 @@ func windowSnippet(
 ) string {
 	snippet, _ := windowSnippetWithTruncation(window)
 	return snippet
+}
+
+func unexpandedToolSnippet(resp *model.Response) (string, bool) {
+	type truncatedLine struct {
+		index   int
+		label   string
+		prefix  string
+		text    string
+		bodyLen int
+	}
+
+	var lines []string
+	var truncatedLines []truncatedLine
+	remaining := maxSnippetLength
+	joinedLen := 0
+	truncated := false
+	dropped := false
+
+	message.VisitHistory(resp, func(msg *model.Message, role model.Role, text string) bool {
+		label := "[match] " + string(role) + ": "
+		space := remaining - len(label)
+		if space <= 0 {
+			truncated = true
+			dropped = true
+			return false
+		}
+		prefix := toolNamePrefix(msg)
+		body, cut := compactSnippetWithPrefix(prefix, text, min(space, maxSnippetLine))
+		bodyLen := utf8Len(body)
+		truncated = truncated || cut
+		if cut && role == model.RoleTool {
+			truncatedLines = append(truncatedLines, truncatedLine{
+				index:   len(lines),
+				label:   label,
+				prefix:  prefix,
+				text:    text,
+				bodyLen: bodyLen,
+			})
+		}
+		if len(lines) > 0 {
+			joinedLen++
+		}
+		joinedLen += len(label) + bodyLen
+		lines = append(lines, label+body)
+		remaining -= len(label) + bodyLen + 1
+		return true
+	})
+	if len(lines) == 0 {
+		return "", false
+	}
+	if !truncated || dropped || len(truncatedLines) == 0 {
+		return strings.Join(lines, "\n"), truncated
+	}
+
+	// A single readable tool result has no siblings competing for budget, so allow the
+	// full snippet length instead of the per-line window cap.
+	if len(lines) == 1 {
+		item := truncatedLines[0]
+		body, cut := compactSnippetWithPrefix(item.prefix, item.text, maxSnippetLength-len(item.label))
+		return item.label + body, cut
+	}
+
+	// Restore per-line truncated entries only when all entries fit completely
+	// within maxSnippetLength; otherwise keep the 96-rune summary so no sibling
+	// result is crowded out.
+	spare := maxSnippetLength - joinedLen
+	restored := make([]string, len(truncatedLines))
+	for i, item := range truncatedLines {
+		if spare <= 0 {
+			return strings.Join(lines, "\n"), true
+		}
+		body, cut := compactSnippetWithPrefix(item.prefix, item.text, item.bodyLen+spare)
+		if cut {
+			return strings.Join(lines, "\n"), true
+		}
+		spare -= utf8Len(body) - item.bodyLen
+		restored[i] = item.label + body
+	}
+	for i, item := range truncatedLines {
+		lines[item.index] = restored[i]
+	}
+	return strings.Join(lines, "\n"), false
 }
 
 func windowSnippetWithTruncation(window *session.EventWindow) (string, bool) {

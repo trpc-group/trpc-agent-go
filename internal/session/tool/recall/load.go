@@ -236,7 +236,7 @@ func resolveLoadAnchorEventIDByToolCallID(
 		return "", nil
 	}
 	if inv != nil && inv.Session != nil && key.SessionID == inv.Session.ID {
-		id, err := toolResultEventIDByToolCallID(inv.Session.GetEvents(), req)
+		id, err := toolResultEventIDByToolCallID(inv.Session, req)
 		if id != "" || err != nil {
 			return id, err
 		}
@@ -251,5 +251,5 @@ func resolveLoadAnchorEventIDByToolCallID(
 	if sess == nil {
 		return "", nil
 	}
-	return toolResultEventIDByToolCallID(sess.Events, req)
+	return toolResultEventIDByToolCallID(sess, req)
 }

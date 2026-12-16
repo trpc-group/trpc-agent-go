@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -636,9 +637,21 @@ func TestLoadToolReturnsSessionServiceFallbackError(t *testing.T) {
 }
 
 func TestToolCallIDLookupAndContentWindowBoundaries(t *testing.T) {
+	id, err := toolResultEventIDByToolCallID(nil, &LoadSessionRequest{ToolCallID: "call-1"})
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	id, err = toolResultEventIDByToolCallID(session.NewSession("app", "user", "sess"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	id, err = toolResultEventIDByToolCallID(session.NewSession("app", "user", "sess"), &LoadSessionRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
 	partial := historyEvent("partial", model.NewToolMessage("call-1", "report", "unfinished"))
 	partial.IsPartial = true
-	id, err := toolResultEventIDByToolCallID([]event.Event{partial}, &LoadSessionRequest{ToolCallID: "call-1"})
+	id, err = toolResultEventIDByToolCallID(&session.Session{Events: []event.Event{partial}}, &LoadSessionRequest{ToolCallID: "call-1"})
 	require.NoError(t, err)
 	assert.Empty(t, id)
 
@@ -1622,4 +1635,105 @@ func TestLoadTool_ErrorPaths(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tool_call_id")
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestLoadedMessagesFromWindowSkipsUnmatchedToolResultContentParts(t *testing.T) {
+	part1 := strings.Repeat("a", 1024)
+	part2 := strings.Repeat("b", 1024)
+	measure := func(unrelatedCount int) float64 {
+		msgs := make([]model.Message, 0, unrelatedCount+1)
+		msgs = append(msgs, model.NewToolMessage("target", "lookup", "0123456789"))
+		for i := 0; i < unrelatedCount; i++ {
+			msgs = append(msgs, model.Message{
+				Role:     model.RoleTool,
+				ToolID:   fmt.Sprintf("other-%d", i),
+				ToolName: "large_tool",
+				ContentParts: []model.ContentPart{
+					{Type: model.ContentTypeText, Text: &part1},
+					{Type: model.ContentTypeText, Text: &part2},
+				},
+			})
+		}
+		window := &session.EventWindow{
+			AnchorEventID: "evt-parallel",
+			Entries: []session.EventWindowEntry{{
+				Event: historyEvent("evt-parallel", msgs...),
+			}},
+		}
+		req := loadContentWindow{
+			AnchorEventID: "evt-parallel",
+			ToolCallID:    "target",
+			Limit:         4,
+		}
+		var loaded []LoadedSessionMessage
+		allocs := testing.AllocsPerRun(10, func() {
+			loaded = loadedMessagesFromWindow(window, req)
+		})
+		require.Len(t, loaded, 1)
+		assert.Equal(t, "0123", loaded[0].Content)
+		assert.Equal(t, "target", loaded[0].ToolCallID)
+		return allocs
+	}
+
+	small, large := measure(1), measure(32)
+	assert.LessOrEqual(t, large, small, "unrelated multi-part tool results must not add allocations")
+}
+
+func TestToolResultEventIDByToolCallID_ZeroCopyAndConcurrent(t *testing.T) {
+	sess := session.NewSession("app", "user", "sess")
+	events := make([]event.Event, 0, 1000)
+	for i := 0; i < 999; i++ {
+		events = append(events, historyEvent(
+			fmt.Sprintf("evt-%d", i),
+			model.NewUserMessage("msg"),
+		))
+	}
+	events = append(events, historyEvent(
+		"evt-latest",
+		model.NewToolMessage("call-latest", "lookup", "ok"),
+	))
+	sess.Events = events
+
+	req := &LoadSessionRequest{ToolCallID: "call-latest"}
+	var gotID string
+	var gotErr error
+	allocs := testing.AllocsPerRun(10, func() {
+		gotID, gotErr = toolResultEventIDByToolCallID(sess, req)
+	})
+	require.NoError(t, gotErr)
+	assert.Equal(t, "evt-latest", gotID)
+	assert.Equal(t, 0.0, allocs, "lookup should scan under RLock without copying Events")
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			evt := historyEvent(
+				fmt.Sprintf("evt-live-%d", i),
+				model.NewToolMessage(fmt.Sprintf("call-live-%d", i), "lookup", "ok"),
+			)
+			sess.EventMu.Lock()
+			sess.Events = append(sess.Events, evt)
+			sess.EventMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			id, err := toolResultEventIDByToolCallID(sess, req)
+			assert.NoError(t, err)
+			assert.Equal(t, "evt-latest", id)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		staleReq := &LoadSessionRequest{EventID: "evt-stale", ToolCallID: "call-latest"}
+		for i := 0; i < 200; i++ {
+			id, err := toolResultEventIDByToolCallID(sess, staleReq)
+			assert.NoError(t, err)
+			assert.Equal(t, "evt-latest", id)
+		}
+	}()
+	wg.Wait()
 }

@@ -126,3 +126,105 @@ func TestHistoryTranscriptUsesFirstOrdinaryChoice(t *testing.T) {
 	_, _, ok = HistoryTranscript(resp)
 	assert.False(t, ok)
 }
+
+func TestVisitHistoryByToolCallID(t *testing.T) {
+	caption := model.Message{Role: model.RoleUser, ToolID: " a ", Content: "caption"}
+	first := model.NewToolMessage("a", "first", "alpha")
+	duplicate := model.NewToolMessage(" a ", "first", "alpha-2")
+	replacement := model.Message{
+		Role:   model.RoleUser,
+		ToolID: "b",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: model.StringPtr("beta")},
+			{Type: model.ContentTypeText, Text: model.StringPtr("gamma")},
+		},
+	}
+	resp := &model.Response{Choices: []model.Choice{
+		{Message: caption},
+		{Message: first},
+		{Message: duplicate},
+		{Message: replacement},
+	}}
+
+	var visited []string
+	VisitHistoryByToolCallID(resp, " a ", func(_ *model.Message, role model.Role, body string) bool {
+		assert.Equal(t, model.RoleTool, role)
+		visited = append(visited, body)
+		return true
+	})
+	assert.Equal(t, []string{"alpha", "alpha-2"}, visited)
+
+	visited = nil
+	VisitHistoryByToolCallID(resp, "a", func(_ *model.Message, _ model.Role, body string) bool {
+		visited = append(visited, body)
+		return false
+	})
+	assert.Equal(t, []string{"alpha"}, visited)
+
+	visited = nil
+	VisitHistoryByToolCallID(resp, "b", func(_ *model.Message, role model.Role, body string) bool {
+		assert.Equal(t, model.RoleTool, role)
+		visited = append(visited, body)
+		return true
+	})
+	assert.Equal(t, []string{"beta\ngamma"}, visited)
+
+	// Non-matching callID must not fall back to an ordinary message in Choices[0].
+	ordinary := &model.Response{Choices: []model.Choice{
+		{Message: model.NewAssistantMessage("plain answer")},
+	}}
+	visited = nil
+	VisitHistoryByToolCallID(ordinary, "missing", func(_ *model.Message, _ model.Role, body string) bool {
+		visited = append(visited, body)
+		return true
+	})
+	assert.Empty(t, visited)
+
+	// Blank callID behaves like VisitHistory.
+	VisitHistoryByToolCallID(ordinary, "   ", func(_ *model.Message, role model.Role, body string) bool {
+		assert.Equal(t, model.RoleAssistant, role)
+		visited = append(visited, body)
+		return true
+	})
+	assert.Equal(t, []string{"plain answer"}, visited)
+
+	// Nil response or nil callback should be no-ops.
+	VisitHistoryByToolCallID(nil, "a", func(*model.Message, model.Role, string) bool { return true })
+	VisitHistoryByToolCallID(resp, "a", nil)
+}
+
+func TestVisitHistoryByToolCallIDSkipsUnmatchedContentParts(t *testing.T) {
+	part1 := "first-part"
+	part2 := "second-part"
+	measure := func(unrelatedCount int) float64 {
+		choices := make([]model.Choice, 0, unrelatedCount+1)
+		choices = append(choices, model.Choice{
+			Message: model.NewToolMessage("target", "lookup", "ok"),
+		})
+		for i := 0; i < unrelatedCount; i++ {
+			choices = append(choices, model.Choice{
+				Message: model.Message{
+					Role:   model.RoleTool,
+					ToolID: "other",
+					ContentParts: []model.ContentPart{
+						{Type: model.ContentTypeText, Text: &part1},
+						{Type: model.ContentTypeText, Text: &part2},
+					},
+				},
+			})
+		}
+		resp := &model.Response{Choices: choices}
+		var got string
+		allocs := testing.AllocsPerRun(10, func() {
+			VisitHistoryByToolCallID(resp, "target", func(_ *model.Message, _ model.Role, text string) bool {
+				got = text
+				return true
+			})
+		})
+		assert.Equal(t, "ok", got)
+		return allocs
+	}
+
+	assert.Equal(t, 0.0, measure(1))
+	assert.Equal(t, 0.0, measure(32))
+}
