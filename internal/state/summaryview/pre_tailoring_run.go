@@ -19,6 +19,12 @@ import (
 
 const preTailoringRunKey = "trpc_agent.summary.pre_tailoring_run"
 
+// Keep the mutable coordinator opaque to Invocation.View. A tool view and
+// the background worker must share the original lock, not copy it.
+type preTailoringRunState struct {
+	run *PreTailoringRun
+}
+
 // PreTailoringRun serializes recovery jobs emitted by one invocation. It is
 // separate from the immutable authorized contents and is never persisted.
 type PreTailoringRun struct {
@@ -35,9 +41,17 @@ type PreTailoringRun struct {
 // StartPreTailoringRun gives a flow invocation its own recovery state.
 func StartPreTailoringRun(inv *agent.Invocation) {
 	if inv != nil && inv.GetParentInvocation() == nil && inv.ParentMetadata == nil {
-		inv.SetState(preTailoringRunKey, &PreTailoringRun{})
+		inv.SetState(preTailoringRunKey, &preTailoringRunState{run: &PreTailoringRun{}})
 		inv.DeleteState(preTailoringCandidateKey)
 	}
+}
+
+func preTailoringRun(inv *agent.Invocation) *PreTailoringRun {
+	state, ok := agent.GetStateValue[*preTailoringRunState](inv, preTailoringRunKey)
+	if !ok || state == nil {
+		return nil
+	}
+	return state.run
 }
 
 const preTailoringCandidateKey = "trpc_agent.summary.pre_tailoring_candidate"

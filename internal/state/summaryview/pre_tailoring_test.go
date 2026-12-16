@@ -108,6 +108,61 @@ func TestAsyncPreTailoringSnapshotOnlyAdmitsExactScopedHistory(t *testing.T) {
 	}
 }
 
+func TestPreTailoringCoordinatorSurvivesInvocationView(t *testing.T) {
+	inv := agent.NewInvocation()
+	inv.Session = &session.Session{ID: "session", AppName: "app", UserID: "user"}
+	inv.AgentName, inv.Branch = "agent", "agent"
+	StartPreTailoringRun(inv)
+	msgs := []model.Message{model.NewUserMessage("old"), model.NewAssistantMessage("answer"), model.NewUserMessage("latest")}
+	projection := &View{SessionID: inv.Session.ID, FilterKey: inv.Session.AppName, ContentRequestLength: len(msgs)}
+	for i, msg := range msgs {
+		e := event.New("test", inv.AgentName)
+		e.Response = &model.Response{Choices: []model.Choice{{Message: msg}}}
+		e.Timestamp = time.Unix(int64(i+1), 0)
+		e.FilterKey, e.Branch = inv.Session.AppName, inv.Branch
+		projection.Items = append(projection.Items, Item{
+			Message: msg, EffectiveEvent: *e, RequestIndex: i,
+			Boundary: Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+		})
+	}
+	AttachProjection(inv, projection)
+	Finalize(inv, &model.Request{Messages: msgs}, 100)
+	reason, _ := RetainForAsyncRecovery(inv)
+	require.Empty(t, reason)
+	snapshot, ok := SnapshotForAsyncSummary(inv)
+	require.True(t, ok)
+	coordinator := snapshot.PreTailoringRun()
+	require.NotNil(t, coordinator)
+
+	// Tool invocation views must not wait on the background worker's lock.
+	// Re-freeze after each clone so the coordinator is read from the cloned
+	// invocation state, rather than from the original frozen candidate.
+	coordinator.Lock()
+	defer coordinator.Unlock()
+	reached := make(chan *PreTailoringRun, 1)
+	go func() {
+		for i := 0; i < 128; i++ {
+			toolView := inv.View()
+			reason, _ := RetainForAsyncRecovery(toolView)
+			dispatched, ok := FromContext(ContextForAsyncSummary(context.Background(), toolView))
+			if reason != "" || !ok || dispatched.PreTailoringRun() != coordinator {
+				reached <- nil
+				return
+			}
+		}
+		reached <- coordinator
+	}()
+	for i := 0; i < 128; i++ {
+		coordinator.FilterKey = inv.Session.AppName
+	}
+	select {
+	case got := <-reached:
+		require.Same(t, coordinator, got, "the async worker must receive the same coordinator")
+	case <-time.After(5 * time.Second):
+		t.Fatal("creating an invocation view blocked on the worker's lock")
+	}
+}
+
 func TestPreTailoringRequiresAnExactRootRequestAndKeepsRejectionLocal(t *testing.T) {
 	inv := agent.NewInvocation()
 	MarkPreTailoringRejected(nil)

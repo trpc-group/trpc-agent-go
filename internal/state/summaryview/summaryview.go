@@ -501,7 +501,7 @@ func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputPr
 		return "incomplete_historical_tool_group:" + detail, rejected
 	}
 	retained.preTailoring = true
-	retained.preTailoringRun, _ = agent.GetStateValue[*PreTailoringRun](inv, preTailoringRunKey)
+	retained.preTailoringRun = preTailoringRun(inv)
 	retained.BindingReason = BindingReasonPreTailoring
 	storePreTailoringCandidate(inv, &retained)
 	return "", nil
