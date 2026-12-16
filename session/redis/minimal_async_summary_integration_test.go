@@ -306,24 +306,38 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 			return loaded, nil
 		}))
 	}
-	svc, err := NewService(svcOpts...)
-	require.NoError(t, err)
+	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
+	// Delete through a live client after all fixture workers have stopped,
+	// including if a service fails to reopen.
+	t.Cleanup(func() {
+		cleanup, err := NewService(WithRedisClientURL(url), WithKeyPrefix(prefix), WithCompatMode(CompatModeNone))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, cleanup.Close()) }()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, cleanup.DeleteSession(cleanupCtx, key))
+	})
+	openService := func() (*Service, func()) {
+		service, err := NewService(svcOpts...)
+		require.NoError(t, err)
+		closeService := func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			require.NoError(t, service.Close())
+		}
+		t.Cleanup(closeService)
+		return service, closeService
+	}
+	svc, closeService := openService()
 	if !fixture.async {
 		// The public worker-count option uses a positive default, so disable the
 		// worker explicitly to exercise the existing sync fallback path.
 		svc.asyncWorker.Stop()
 		svc.asyncWorker = nil
 	}
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-		require.NoError(t, svc.Close())
-	})
-	key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
-	t.Cleanup(func() { require.NoError(t, svc.DeleteSession(context.Background(), key)) })
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
 	appendScopedMsg := func(msg model.Message, filter, branch string) string {
@@ -427,7 +441,12 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		opts = append(opts, llmagent.WithModelCallbacks(callbacks))
 	}
 	agent := llmagent.New("agent", opts...)
-	r := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+	openRunner := func() runner.Runner {
+		instance := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		t.Cleanup(func() { require.NoError(t, instance.Close()) })
+		return instance
+	}
+	r := openRunner()
 	run := func(content string) <-chan []string {
 		events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(content))
 		require.NoError(t, err)
@@ -626,15 +645,20 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 		}
 		require.True(t, rawMissingCall, "the original missing-result call stays in storage")
 	}
-	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
 	if fixture.readHook {
 		require.NoError(t, r.Close())
-		require.NoError(t, svc.Close())
-		svc, err = NewService(svcOpts...)
-		require.NoError(t, err)
-		r = runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		closeService()
+		require.Empty(t, summaryHTTP, "the closed worker must not have made a duplicate summary call")
+		svc, _ = openService()
+		r = openRunner()
 		sess, err = svc.GetSession(ctx, key)
 		require.NoError(t, err)
+	} else {
+		// Drain the first turn before counting requests. The follow-up can
+		// legitimately enqueue an ordinary summary of the newer events.
+		svc.asyncWorker.Stop()
+		require.Empty(t, summaryHTTP, "the drained worker must not have made a duplicate summary call")
+		svc.asyncWorker.Start()
 	}
 	waitDone(run("follow up"))
 	select {
@@ -669,7 +693,11 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	appendMsg(model.NewToolMessage("next-large", "lookup", "SECOND HEAD "+strings.Repeat("overflow ", 6000)+" SECOND TAIL"))
 	newAnchor := appendMsg(model.NewAssistantMessage("NEW CHECKPOINT END"))
 	waitDone(run("force another recovery"))
-	<-mainHTTP
+	select {
+	case <-mainHTTP:
+	case <-ctx.Done():
+		t.Fatal("primary request did not arrive after reopening the session")
+	}
 	select {
 	case messages := <-summaryHTTP:
 		text := messages[len(messages)-1].Content
@@ -693,11 +721,15 @@ func assertMinimalAsyncSummaryRedis(t *testing.T, fixture minimalAsyncSummaryFix
 	require.EqualValues(t, 2, summaryCallbackRuns.Load(), "one summary of each recovered checkpoint")
 	require.Empty(t, summaryHTTP, "must not make an extra attempt at the already saved checkpoint")
 	waitDone(run("use new checkpoint"))
-	messages := <-mainHTTP
-	payload, err := json.Marshal(messages)
-	require.NoError(t, err)
-	require.Contains(t, string(payload), "recovery checkpoint after B")
-	require.NotContains(t, string(payload), "SECOND TAIL")
+	select {
+	case messages := <-mainHTTP:
+		payload, err := json.Marshal(messages)
+		require.NoError(t, err)
+		require.Contains(t, string(payload), "recovery checkpoint after B")
+		require.NotContains(t, string(payload), "SECOND TAIL")
+	case <-ctx.Done():
+		t.Fatal("primary request did not read the reopened session's new checkpoint")
+	}
 }
 
 // Exercise the same guarded writes used by the Redis service adapter without
@@ -1559,10 +1591,16 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryRedis(t *testing.T) {
 			})
 			svc, err := NewService(WithRedisClientURL(minimalSummaryRealRedisURL(t)), WithKeyPrefix("anchor-"+uuid.NewString()), WithCompatMode(CompatModeNone), WithSummarizer(summarizer), hook)
 			require.NoError(t, err)
-			defer svc.Close()
+			defer func() { require.NoError(t, svc.Close()) }()
 			key := session.Key{AppName: "app", UserID: "user", SessionID: "anchor-case"}
 			sess, err := svc.CreateSession(ctx, key, nil)
 			require.NoError(t, err)
+			defer func() {
+				svc.asyncWorker.Stop()
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				require.NoError(t, svc.DeleteSession(cleanupCtx, key))
+			}()
 			seed := func(author string, msg model.Message) string {
 				e := event.New("historical-invocation", author)
 				e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "historical-request"

@@ -38,8 +38,10 @@ const summaryNilError = "summary is nil"
 // UpdatedAt is normalized to UTC before serialization so that the Lua-side
 // lexicographic comparison of ISO 8601 strings equals chronological order.
 //
-// It reports the set-if-newer classification. A successful script execution
-// never becomes a caller-visible error just because the reply is unrecognized;
+// It reports the set-if-newer classification. A stale write is a no-op with no
+// error, including when a supplied generation is zero, missing, or no longer
+// matches the session. A successful script execution never becomes a
+// caller-visible error just because the reply is unrecognized;
 // that reply is classified as unknown instead of stored or stale.
 func (c *Client) CreateSummary(
 	ctx context.Context,

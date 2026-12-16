@@ -47,17 +47,16 @@ func TestRecoveryHooksRespectBothContextLifetimes(t *testing.T) {
 	} {
 		t.Run(tc.hook+"/"+tc.stop, func(t *testing.T) {
 			sess, ctx := scopedToolProjectionFixture(t, "short tool result")
-			workerBudget := 5 * time.Second
-			if tc.stop == "worker deadline" {
-				workerBudget = 350 * time.Millisecond
-			}
-			worker, stopWorker := context.WithTimeout(ctx, workerBudget)
+			// Compare deadline propagation while both contexts are live.
+			// Only cancel after dispatch, so scheduler delays cannot change
+			// which path this test exercises.
+			worker, stopWorker := context.WithTimeout(ctx, time.Hour)
 			defer stopWorker()
 
 			business := context.WithValue(context.Background(), valueKey{}, "kept")
 			var stopBusiness context.CancelFunc
 			if tc.stop == "earlier business deadline" {
-				business, stopBusiness = context.WithTimeout(business, 350*time.Millisecond)
+				business, stopBusiness = context.WithTimeout(business, 30*time.Minute)
 			} else {
 				business, stopBusiness = context.WithCancel(business)
 			}
@@ -123,18 +122,15 @@ func TestRecoveryHooksRespectBothContextLifetimes(t *testing.T) {
 				require.True(t, deadline.Equal(want))
 			}
 
-			wantErr := context.DeadlineExceeded
 			switch tc.stop {
-			case "worker cancel":
+			case "worker cancel", "worker deadline":
 				stopWorker()
-				wantErr = context.Canceled
-			case "business cancel":
+			case "business cancel", "earlier business deadline":
 				stopBusiness()
-				wantErr = context.Canceled
 			}
 			select {
 			case got := <-result:
-				require.ErrorIs(t, got.err, wantErr)
+				require.ErrorIs(t, got.err, context.Canceled)
 				require.Empty(t, got.summary)
 				require.Empty(t, sess.State[lastIncludedEventIDKey], "canceled recovery must not publish an in-memory checkpoint")
 			case <-watchdog.C:
@@ -144,6 +140,35 @@ func TestRecoveryHooksRespectBothContextLifetimes(t *testing.T) {
 			case <-modelCtx.Done():
 			default:
 				t.Fatal("abandoned model work still has a live context")
+			}
+		})
+	}
+}
+
+func TestRecoveryHookLinkedContextReturnsDeadlineExceeded(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		worker, business time.Duration
+	}{
+		{name: "worker deadline", worker: 10 * time.Millisecond, business: time.Hour},
+		{name: "earlier business deadline", worker: time.Hour, business: 10 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := &recoveryHookScope{}
+			t.Cleanup(scope.close)
+			worker, stopWorker := context.WithTimeout(context.WithValue(context.Background(), recoveryHookScopeKey{}, scope), tc.worker)
+			defer stopWorker()
+			business, stopBusiness := context.WithTimeout(context.Background(), tc.business)
+			defer stopBusiness()
+
+			linked := inheritRecoveryHookLifetime(business, worker)
+			// Dispatch is not involved here; already being past the earlier
+			// deadline when this assertion runs is fine.
+			select {
+			case <-linked.Done():
+				require.ErrorIs(t, linked.Err(), context.DeadlineExceeded)
+			case <-time.After(2 * time.Second):
+				t.Fatal("the linked context did not observe the earlier deadline")
 			}
 		})
 	}

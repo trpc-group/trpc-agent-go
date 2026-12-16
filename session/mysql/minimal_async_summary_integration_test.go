@@ -381,9 +381,20 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 			return loaded, nil
 		}))
 	}
-	svc, err := NewService(svcOpts...)
-	require.NoError(t, err)
-	t.Cleanup(func() { unblock(); require.NoError(t, svc.Close()) })
+	openService := func() (*Service, func()) {
+		service, err := NewService(svcOpts...)
+		require.NoError(t, err)
+		var once sync.Once
+		closeService := func() {
+			once.Do(func() {
+				unblock()
+				require.NoError(t, service.Close())
+			})
+		}
+		t.Cleanup(closeService)
+		return service, closeService
+	}
+	svc, closeService := openService()
 	if !async {
 		svc.asyncWorker.Stop()
 		svc.asyncWorker = nil
@@ -541,7 +552,12 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		)))
 	}
 	agent := llmagent.New("agent", opts...)
-	r := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+	openRunner := func() runner.Runner {
+		instance := runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		t.Cleanup(func() { require.NoError(t, instance.Close()) })
+		return instance
+	}
+	r := openRunner()
 	run := func(content string) <-chan struct{} {
 		events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage(content))
 		require.NoError(t, err)
@@ -734,15 +750,20 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		}
 		require.True(t, rawMissingCall, "the original missing-result call stays in storage")
 	}
-	require.Empty(t, summaryHTTP, "whole projected source requires only one summary call")
 	if readHook {
 		require.NoError(t, r.Close())
-		require.NoError(t, svc.Close())
-		svc, err = NewService(svcOpts...)
-		require.NoError(t, err)
-		r = runner.NewRunner(key.AppName, agent, runner.WithSessionService(svc))
+		closeService()
+		require.Empty(t, summaryHTTP, "the closed worker must not have made a duplicate summary call")
+		svc, _ = openService()
+		r = openRunner()
 		sess, err = svc.GetSession(ctx, key)
 		require.NoError(t, err)
+	} else {
+		// Drain the first turn before counting requests. The follow-up can
+		// legitimately enqueue an ordinary summary of the newer events.
+		svc.asyncWorker.Stop()
+		require.Empty(t, summaryHTTP, "the drained worker must not have made a duplicate summary call")
+		svc.asyncWorker.Start()
 	}
 	waitDone(run("follow up"))
 	select {
@@ -778,7 +799,11 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	appendMsg(model.NewToolMessage("next-large", "lookup", "SECOND HEAD "+strings.Repeat("overflow ", 6000)+" SECOND TAIL"))
 	newAnchor := appendMsg(model.NewAssistantMessage("NEW CHECKPOINT END"))
 	waitDone(run("force another recovery"))
-	<-mainHTTP
+	select {
+	case <-mainHTTP:
+	case <-ctx.Done():
+		t.Fatal("primary request did not arrive after reopening the session")
+	}
 	select {
 	case messages := <-summaryHTTP:
 		text := messages[len(messages)-1].Content
@@ -802,11 +827,15 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 	require.EqualValues(t, 2, summaryCallbackRuns.Load(), "one summary of each recovered checkpoint")
 	require.Empty(t, summaryHTTP, "must not make an extra attempt at the already saved checkpoint")
 	waitDone(run("use new checkpoint"))
-	messages := <-mainHTTP
-	payload, err := json.Marshal(messages)
-	require.NoError(t, err)
-	require.Contains(t, string(payload), "recovery checkpoint after B")
-	require.NotContains(t, string(payload), "SECOND TAIL")
+	select {
+	case messages := <-mainHTTP:
+		payload, err := json.Marshal(messages)
+		require.NoError(t, err)
+		require.Contains(t, string(payload), "recovery checkpoint after B")
+		require.NotContains(t, string(payload), "SECOND TAIL")
+	case <-ctx.Done():
+		t.Fatal("primary request did not read the reopened session's new checkpoint")
+	}
 }
 
 type minimalAsyncSummaryDoer func(*http.Request) (*http.Response, error)
@@ -1638,7 +1667,7 @@ func TestMinimalAsyncSummaryCoveredUserAnchorRecoveryMySQL(t *testing.T) {
 			dsn := mysqlIntegrationDSN(t)
 			db, err := sql.Open("mysql", dsn)
 			require.NoError(t, err)
-			defer db.Close()
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			const hookMarker = "TEMPORARY READ PLACEHOLDER"
 			var insertPlaceholder atomic.Bool
 			hook := WithGetSessionHook(func(c *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {

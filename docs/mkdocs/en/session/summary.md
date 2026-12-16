@@ -1534,8 +1534,10 @@ The original event is not changed.
 
 The built-in MiddleOut message validator can insert an empty-content
 placeholder even when the request fits the budget. This does not invalidate
-the existing asynchronous summary view. Under budget pressure, it is the same
-bound pre-tailoring history that supplies recovery. A later tool iteration does
+the existing asynchronous summary view. A view retained only for the async
+worker is not used for synchronous fallback when the worker cannot take it.
+Ordinary summary fallback behavior is unchanged. Under budget pressure, it is
+the same bound pre-tailoring history that supplies recovery. A later tool iteration does
 not erase an earlier verified candidate for the same invocation and session.
 An unpaired historical tool group or a mismatch in event ownership is not
 silently treated as valid recovery input.
@@ -1556,8 +1558,11 @@ Existing summaries without a recovery commit keep their original behavior.
 The persisted format needs no database migration, but old writers do not honor
 the same-cutoff protection. When deploying or rolling back on a shared store,
 drain old workers before switching, and do not let old and new binaries write
-summaries for the same sessions concurrently.
-
+summaries for the same sessions concurrently. When multiple instances use the
+same store, serialize primary turns for each app, user, and session. Background
+summary workers can still overlap with primary turns; conditional writes prevent
+stale workers from replacing a newer checkpoint. They do not serialize primary
+turns.
 
 A recovery job makes at most two framework summary model calls. The
 framework’s overflow retry shares this allowance; transport SDK retries do not
@@ -1596,8 +1601,9 @@ round. A model failure that produces neither does not initiate recovery.
 The versioned `Session summary recovery result` record logs at most one
 abnormal outcome per recovery attempt, with the confirmed segments, remaining
 events and used model calls. It distinguishes proof and dispatch failures from
-a bounded backlog, a no-op or a failure after a partial commit. It does not
-log source text, identifiers or raw errors.
+a bounded backlog, a no-op or a failure after a partial commit. Bounded backlog
+keeps `reason=budget_exhausted`; `detail` identifies the segment cap or model-call
+limit. The record does not log source text, identifiers or raw errors.
 
 ## Summary Format Customization
 
