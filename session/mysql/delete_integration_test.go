@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	drivermysql "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -256,5 +257,45 @@ func testDeleteDuringSummary(t *testing.T, svc *Service) {
 		require.NotNil(t, sum.Boundary)
 		require.Equal(t, events[1].ID, sum.Boundary.LastEventID)
 		require.Equal(t, fk, sum.Boundary.FilterKey)
+	}
+}
+
+func TestDeleteConversationsResultCharsetIntegration(t *testing.T) {
+	cfg, err := drivermysql.ParseDSN(mysqlIntegrationDSN(t))
+	require.NoError(t, err)
+	delete(cfg.Params, "character_set_results")
+	require.NoError(t, cfg.Apply(drivermysql.Charset("utf8mb4", "")))
+	narrow := cfg.Clone()
+	require.NoError(t, narrow.Apply(drivermysql.Charset("utf8", "")))
+	for _, soft := range []bool{true, false} {
+		t.Run(fmt.Sprintf("soft=%t", soft), func(t *testing.T) {
+			// Seed and verify through utf8mb4 so the test can distinguish the IDs.
+			writer, _ := newTrimIntegrationService(t, cfg.FormatDSN(), false, soft)
+			deleter, err := NewService(WithMySQLClientDSN(narrow.FormatDSN()),
+				WithSkipDBInit(true), WithTablePrefix(writer.opts.tablePrefix), WithSoftDelete(soft))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, deleter.Close()) })
+			ctx := summaryIntegrationContext(t)
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "charset"}
+			_, events := seedTrimIntegrationSession(t, ctx, writer, key, "req-🌲", "req-?", "control")
+
+			result, err := deleter.DeleteConversations(ctx, key, WithRequestIDs([]string{"req-?"}))
+			require.NoError(t, err)
+			require.Equal(t, []string{"req-?"}, result.MatchedRequestIDs)
+			kept, err := writer.GetSession(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, []event.Event{events[0], events[2]}, kept.Events)
+
+			result, err = deleter.DeleteConversations(ctx, key, WithRequestIDs([]string{"req-?"}))
+			require.NoError(t, err)
+			require.Empty(t, result.MatchedRequestIDs)
+
+			result, err = deleter.DeleteConversations(ctx, key, WithRequestIDs([]string{"req-🌲"}))
+			require.NoError(t, err)
+			require.Equal(t, []string{"req-🌲"}, result.MatchedRequestIDs)
+			kept, err = writer.GetSession(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, events[2:], kept.Events)
+		})
 	}
 }

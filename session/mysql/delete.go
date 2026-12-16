@@ -22,7 +22,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-const lockConversationRequestIDsSQL = `SELECT id, JSON_TYPE(event), JSON_EXTRACT(event, '$.requestID')` +
+// Return JSON bytes without character_set_results conversion. A lossy
+// conversion can collapse distinct request IDs before Go compares them.
+const lockConversationRequestIDsSQL = `SELECT id, JSON_TYPE(event), CAST(JSON_EXTRACT(event, '$.requestID') AS BINARY)` +
 	lockConversationEventsFromSQL
 
 // ErrCommitUnknown indicates that DeleteConversations finished its transaction

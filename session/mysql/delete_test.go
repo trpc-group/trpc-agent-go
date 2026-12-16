@@ -74,7 +74,7 @@ func expectDeleteScan(mock sqlmock.Sqlmock, svc *Service, key session.Key) *sqlm
 	mock.ExpectBegin()
 	expectTrimSession(mock, svc, key).WillReturnRows(sqlmock.NewRows([]string{"created_at", "expires_at"}).
 		AddRow(createdAt, nil)).RowsWillBeClosed()
-	return mock.ExpectQuery(fmt.Sprintf(`SELECT id, JSON_TYPE(event), JSON_EXTRACT(event, '$.requestID') FROM %s
+	return mock.ExpectQuery(fmt.Sprintf(`SELECT id, JSON_TYPE(event), CAST(JSON_EXTRACT(event, '$.requestID') AS BINARY) FROM %s
 		WHERE app_name = ? AND user_id = ? AND session_id = ?
 		AND created_at >= ? AND deleted_at IS NULL FOR UPDATE`, svc.tableSessionEvents)).
 		WithArgs(key.AppName, key.UserID, key.SessionID, createdAt)
