@@ -35,8 +35,10 @@ func TestDeleteConversationsIntegration(t *testing.T) {
 func testDeleteRequestIDPath(t *testing.T, svc *Service, db *sql.DB) {
 	ctx := summaryIntegrationContext(t)
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "json-path"}
-	_, err := svc.CreateSession(ctx, key, nil)
+	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
+	// Use the session's clock so a slower database clock cannot put these
+	// events before the start of the session.
 	for _, payload := range []string{
 		`{"requestId":"B"}`, `{"RequestID":"B"}`, `{"request_id":"B"}`,
 		`{"response":{"requestID":"B"}}`, `{"requestID":null}`, `null`,
@@ -44,8 +46,8 @@ func testDeleteRequestIDPath(t *testing.T, svc *Service, db *sql.DB) {
 		`{"requestID":"123"}`, `{"requestID":"a\n\"文"}`,
 	} {
 		_, err = db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s
-			(app_name, user_id, session_id, event) VALUES (?, ?, ?, ?)`, svc.tableSessionEvents),
-			key.AppName, key.UserID, key.SessionID, payload)
+			(app_name, user_id, session_id, event, created_at) VALUES (?, ?, ?, ?, ?)`, svc.tableSessionEvents),
+			key.AppName, key.UserID, key.SessionID, payload, sess.CreatedAt)
 		require.NoError(t, err)
 	}
 	result, err := svc.DeleteConversations(ctx, key, WithRequestIDs([]string{"B"}))
