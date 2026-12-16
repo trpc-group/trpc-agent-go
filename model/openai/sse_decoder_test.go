@@ -34,11 +34,6 @@ func TestGenerateContentStreamingSSEContentType(t *testing.T) {
 		first         = `data: {"id":"chat","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}` + "\n\n"
 		last          = `data: {"id":"chat","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
 	)
-	var customDecoderCalls atomic.Int32
-	ssestream.RegisterDecoder(customSSE, func(body io.ReadCloser) ssestream.Decoder {
-		customDecoderCalls.Add(1)
-		return newTolerantEventStreamDecoder(body)
-	})
 	tests := []struct {
 		name, contentType, between, wantContentType, wantErr string
 	}{
@@ -59,6 +54,15 @@ func TestGenerateContentStreamingSSEContentType(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.contentType == customSSE {
+				var calls atomic.Int32
+				ssestream.RegisterDecoder(customSSE, func(body io.ReadCloser) ssestream.Decoder {
+					calls.Add(1)
+					return newTolerantEventStreamDecoder(body)
+				})
+				t.Cleanup(func() { require.EqualValues(t, 1, calls.Load()) })
+			}
+
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tt.contentType)
 				_, _ = io.WriteString(w, first+tt.between+last)
@@ -111,7 +115,6 @@ func TestGenerateContentStreamingSSEContentType(t *testing.T) {
 			require.Equal(t, "hello world", final.Choices[0].Message.Content)
 		})
 	}
-	require.EqualValues(t, 1, customDecoderCalls.Load())
 }
 
 func TestTolerantEventStreamDecoderSkipsNonJSONAndTrimsPayload(t *testing.T) {
