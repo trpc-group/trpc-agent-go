@@ -84,25 +84,29 @@ func (s *Service) DeleteConversations(
 	if len(opt.requestIDs) == 0 {
 		return nil, errors.New("delete conversations: request IDs required")
 	}
-	// The map deduplicates targets and records which ones matched the scan.
-	targets := make(map[string]bool, len(opt.requestIDs))
+	// Targets are read-only and shared by all attempts.
+	targets := make(map[string]struct{}, len(opt.requestIDs))
 	for _, id := range opt.requestIDs {
 		if strings.TrimSpace(id) == "" {
 			return nil, errors.New("delete conversations: blank request ID")
 		}
-		targets[id] = false
+		targets[id] = struct{}{}
 	}
 
 	// The storage client owns Commit. A failure after a successful callback
 	// cannot be assumed to have rolled back the deletion.
-	var readyToCommit bool
+	var candidate map[string]struct{}
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
+		// A storage client may retry after a confirmed rollback. Even an
+		// inactive session or an error must supersede the prior attempt.
+		candidate = nil
+		matched := make(map[string]struct{})
 		createdAt, active, err := s.lockSessionForDeletion(ctx, tx, key)
 		if err != nil {
 			return err
 		}
 		if active {
-			ids, err := s.matchConversationEvents(ctx, tx, key, createdAt, targets)
+			ids, err := s.matchConversationEvents(ctx, tx, key, createdAt, targets, matched)
 			if err != nil {
 				return err
 			}
@@ -113,11 +117,12 @@ func (s *Service) DeleteConversations(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		readyToCommit = true
+		// A non-nil candidate marks a successful callback, including no hits.
+		candidate = matched
 		return nil
 	})
 	if err != nil {
-		if readyToCommit {
+		if candidate != nil {
 			return nil, fmt.Errorf("delete conversations: %w: %w", ErrCommitUnknown, err)
 		}
 		return nil, fmt.Errorf("delete conversations: %w", err)
@@ -125,9 +130,9 @@ func (s *Service) DeleteConversations(
 
 	result := &DeleteConversationsResult{MatchedRequestIDs: []string{}}
 	for _, id := range opt.requestIDs {
-		if targets[id] {
+		if _, ok := candidate[id]; ok {
 			result.MatchedRequestIDs = append(result.MatchedRequestIDs, id)
-			delete(targets, id)
+			delete(candidate, id)
 		}
 	}
 	return result, nil
@@ -161,7 +166,7 @@ func (s *Service) lockSessionForDeletion(
 }
 
 func (s *Service) matchConversationEvents(
-	ctx context.Context, tx *sql.Tx, key session.Key, createdAt time.Time, targets map[string]bool,
+	ctx context.Context, tx *sql.Tx, key session.Key, createdAt time.Time, targets, matched map[string]struct{},
 ) ([]int64, error) {
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(lockConversationEventsSQL, s.tableSessionEvents),
 		key.AppName, key.UserID, key.SessionID, createdAt)
@@ -184,7 +189,7 @@ func (s *Service) matchConversationEvents(
 			return nil, fmt.Errorf("decode event %d: %w", id, err)
 		}
 		if _, ok := targets[evt.RequestID]; ok {
-			targets[evt.RequestID] = true
+			matched[evt.RequestID] = struct{}{}
 			ids = append(ids, id)
 		}
 	}
