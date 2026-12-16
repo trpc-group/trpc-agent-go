@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1677,6 +1678,112 @@ func TestLoadedMessagesFromWindowSkipsUnmatchedToolResultContentParts(t *testing
 
 	small, large := measure(1), measure(32)
 	assert.LessOrEqual(t, large, small, "unrelated multi-part tool results must not add allocations")
+}
+
+func TestLoadToolBoundsMultipartNeighborAllocations(t *testing.T) {
+	left, right := strings.Repeat("a", 512<<10), strings.Repeat("b", 512<<10)
+	neighbors := []model.Message{model.NewToolMessage("short", "", "head")}
+	for i := 0; i < 15; i++ {
+		neighbors = append(neighbors, model.Message{
+			Role: model.RoleTool, ToolID: fmt.Sprintf("large-%d", i),
+			ContentParts: []model.ContentPart{
+				{Type: model.ContentTypeText, Text: &left},
+				{Type: model.ContentTypeImage},
+				{Type: model.ContentTypeText, Text: &right},
+			},
+		})
+	}
+	ctx, _ := historyContext(t,
+		historyEvent("before", neighbors...),
+		historyEvent("anchor", model.NewToolMessage("target", "", "0123456789")),
+	)
+	req := LoadSessionRequest{EventID: "anchor", ToolCallID: "target", ContentLimit: 4}
+	// A single full join already costs more than 1 MiB. Allocation counts
+	// alone cannot distinguish that join from a short preview.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := loadHistory(t, ctx, req)
+	runtime.ReadMemStats(&after)
+	require.Len(t, got, len(neighbors)+1)
+	assert.Equal(t, "head", got[0].Content)
+	for i, msg := range got[1:len(neighbors)] {
+		assert.Equal(t, neighbors[i+1].ToolID, msg.ToolCallID)
+		assert.Equal(t, "aaaa", msg.Content)
+		assert.Equal(t, len(left)+1+len(right), msg.ContentBytes)
+		assert.Equal(t, 4, msg.ReturnedBytes)
+		assert.True(t, msg.ContentTruncated)
+	}
+	assert.Equal(t, "0123", got[len(neighbors)].Content)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestSearchResultContextBoundsMultipartAllocations(t *testing.T) {
+	first, last := "head", strings.Repeat("x", 1<<20)
+	match := model.Message{
+		Role: model.RoleTool, ToolID: "match",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &first},
+			{Type: model.ContentTypeText, Text: &last},
+		},
+	}
+	window := &session.EventWindow{
+		AnchorEventID: "hit",
+		Entries: []session.EventWindowEntry{
+			{Event: historyEvent("hit", match)},
+			{Event: historyEvent("after", model.NewToolMessage("short", "", "ok"))},
+		},
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := searchResultContext(window)
+	runtime.ReadMemStats(&after)
+
+	require.Len(t, got, 2)
+	// The search hit shares the preview budget with its neighbors.
+	want := toolPreviewBudget - len("ok")
+	assert.Equal(t, first+"\n"+last[:want-len(first)-1], got[0].Content)
+	assert.Equal(t, len(first)+1+len(last), got[0].ContentBytes)
+	assert.Equal(t, want, got[0].ReturnedBytes)
+	assert.True(t, got[0].ContentTruncated)
+	assert.Equal(t, "ok", got[1].Content)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(last)))
+}
+
+func TestLoadToolMultipartNeighborBoundaries(t *testing.T) {
+	first, blank, last := " ab ", "  ", " 中文 "
+	neighbor := model.Message{
+		Role: model.RoleTool, ToolID: "neighbor", ToolName: "read",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &first},
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: &last},
+		},
+	}
+	ctx, _ := historyContext(t,
+		historyEvent("anchor", model.NewToolMessage("target", "", "0123456789")),
+		// The shorter result gets its budget first, but the preview must stay in place.
+		historyEvent("after", neighbor, model.NewToolMessage("short", "", "x")),
+	)
+	for _, tc := range []struct {
+		limit int
+		want  string
+	}{
+		{2, "ab"},
+		{3, "ab\n"},
+		{5, "ab\n"},
+		{6, "ab\n中"},
+		{9, "read: ab\n中文"},
+	} {
+		got := loadHistory(t, ctx, LoadSessionRequest{EventID: "anchor", ContentOffset: 1, ContentLimit: tc.limit})
+		require.Len(t, got, 3)
+		assert.Equal(t, tc.want, got[1].Content)
+		assert.Equal(t, len("ab\n中文"), got[1].ContentBytes)
+		assert.Equal(t, len(strings.TrimPrefix(tc.want, "read: ")), got[1].ReturnedBytes)
+		assert.Zero(t, got[1].ContentOffset)
+		assert.Equal(t, tc.limit < len("ab\n中文"), got[1].ContentTruncated)
+		assert.Equal(t, "x", got[2].Content)
+	}
 }
 
 func TestToolResultEventIDByToolCallID_ZeroCopyAndConcurrent(t *testing.T) {

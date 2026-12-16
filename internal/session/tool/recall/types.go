@@ -523,6 +523,12 @@ func toolResultEventIDByToolCallID(sess *session.Session, req *LoadSessionReques
 	return found, nil
 }
 
+type windowMessages struct {
+	messages []LoadedSessionMessage
+	// Only previews that can cross a part boundary need a second pass.
+	remaining map[int][]model.ContentPart
+}
+
 func loadedMessagesFromWindow(
 	window *session.EventWindow,
 	contentWindow loadContentWindow,
@@ -530,12 +536,16 @@ func loadedMessagesFromWindow(
 	if window == nil {
 		return nil
 	}
-	var messages []LoadedSessionMessage
+	var batch windowMessages
+	offset, limit := normalizeContentWindow(contentWindow.Offset, contentWindow.Limit)
+	previewLimit := min(limit, toolPreviewBudget)
 	for _, entry := range window.Entries {
 		evt := entry.Event
 		var callID string
 		if evt.ID == contentWindow.AnchorEventID {
 			callID = contentWindow.ToolCallID
+		} else if batch.appendToolPreviews(entry, previewLimit) {
+			continue
 		}
 		message.VisitHistoryByToolCallID(evt.Response, callID, func(msg *model.Message, role model.Role, text string) bool {
 			loaded := LoadedSessionMessage{
@@ -546,34 +556,34 @@ func loadedMessagesFromWindow(
 				loaded.ToolName = strings.TrimSpace(msg.ToolName)
 				loaded.ContentBytes = len(text)
 			}
-			messages = append(messages, loaded)
+			batch.messages = append(batch.messages, loaded)
 			return true
 		})
 	}
 
-	var targets, previews []*LoadedSessionMessage
+	messages := batch.messages
+	var targets, previews []int
 	for i := range messages {
 		msg := &messages[i]
 		if msg.Role != model.RoleTool {
 			continue
 		}
 		if contentWindow.AnchorEventID != "" && msg.EventID == contentWindow.AnchorEventID {
-			targets = append(targets, msg)
+			targets = append(targets, i)
 		} else {
-			previews = append(previews, msg)
+			previews = append(previews, i)
 		}
 	}
 
-	offset, limit := normalizeContentWindow(contentWindow.Offset, contentWindow.Limit)
 	if len(targets) == 1 {
-		msg := targets[0]
+		msg := &messages[targets[0]]
 		msg.Content, msg.ContentOffset, msg.ReturnedBytes, msg.ContentTruncated =
 			sliceContentByBytes(msg.Content, offset, limit)
 	} else {
-		shareToolBudget(targets, offset, limit, limit)
+		batch.shareToolBudget(targets, offset, limit, limit)
 	}
 	// Neighbors and search context are previews and never use the target's budget.
-	shareToolBudget(previews, 0, toolPreviewBudget, limit)
+	batch.shareToolBudget(previews, 0, toolPreviewBudget, limit)
 	for i := range messages {
 		msg := &messages[i]
 		if msg.ToolName != "" && !msg.ContentTruncated {
@@ -583,17 +593,100 @@ func loadedMessagesFromWindow(
 	return messages
 }
 
+// Defer joining tool results until their share of the preview budget is known.
+// An event with no readable tools still goes through ordinary history.
+func (w *windowMessages) appendToolPreviews(entry session.EventWindowEntry, limit int) bool {
+	evt := entry.Event
+	if evt.Response == nil || evt.IsPartial {
+		return false
+	}
+	before := len(w.messages)
+	for i := range evt.Choices {
+		msg := &evt.Choices[i].Message
+		if (msg.Role != model.RoleTool && msg.ToolID == "") || len(msg.ToolCalls) > 0 ||
+			message.ToolResultForAttachment(msg, evt.Choices) != nil {
+			continue
+		}
+		first, size, rest := previewToolBody(msg)
+		if size == 0 {
+			continue
+		}
+		if len(first) < limit && len(first) < size {
+			if w.remaining == nil {
+				w.remaining = make(map[int][]model.ContentPart)
+			}
+			w.remaining[len(w.messages)] = rest
+		}
+		w.messages = append(w.messages, LoadedSessionMessage{
+			EventID: evt.ID, Role: model.RoleTool, Created: entry.CreatedAt,
+			ToolCallID: strings.TrimSpace(msg.ToolID), ToolName: strings.TrimSpace(msg.ToolName),
+			Content: first, ContentBytes: size,
+		})
+	}
+	return len(w.messages) > before
+}
+
+// Count the same trimmed text and separators as message.HistoryText without
+// materializing the full body.
+func previewToolBody(msg *model.Message) (first string, size int, rest []model.ContentPart) {
+	if text := strings.TrimSpace(msg.Content); text != "" {
+		return text, len(text), nil
+	}
+	for i, part := range msg.ContentParts {
+		if part.Text == nil {
+			continue
+		}
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
+			continue
+		}
+		if size == 0 {
+			first, rest = text, msg.ContentParts[i+1:]
+		} else {
+			size++ // Newline between visible parts.
+		}
+		size += len(text)
+	}
+	return first, size, rest
+}
+
+func toolPreviewPrefix(first string, rest []model.ContentPart, limit int) string {
+	var out strings.Builder
+	out.Grow(limit)
+	out.WriteString(first)
+	for _, part := range rest {
+		if part.Text == nil {
+			continue
+		}
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
+			continue
+		}
+		out.WriteByte('\n')
+		out.WriteString(text[:min(len(text), limit-out.Len())])
+		if out.Len() == limit {
+			break
+		}
+	}
+	return out.String()
+}
+
 // Spend the shortest results first so unused bytes go to longer results.
-// Sorting pointers keeps the messages in their original conversation order.
-func shareToolBudget(results []*LoadedSessionMessage, offset, budget, limit int) {
+// Sorting indices keeps the messages in their original conversation order.
+func (w *windowMessages) shareToolBudget(results []int, offset, budget, limit int) {
 	if len(results) == 0 {
 		return
 	}
 	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].ContentBytes < results[j].ContentBytes
+		return w.messages[results[i]].ContentBytes < w.messages[results[j]].ContentBytes
 	})
-	for i, msg := range results {
+	for i, index := range results {
+		msg := &w.messages[index]
 		share := min(limit, budget/(len(results)-i))
+		if rest := w.remaining[index]; len(rest) > 0 && share > len(msg.Content) {
+			// Keep one byte of lookahead for a split UTF-8 rune.
+			msg.Content = toolPreviewPrefix(msg.Content, rest, min(share+1, msg.ContentBytes))
+		}
 		start := clampUTF8Boundary(msg.Content, offset)
 		end := clampUTF8Boundary(msg.Content, start+share)
 		msg.Content = msg.Content[start:end]
