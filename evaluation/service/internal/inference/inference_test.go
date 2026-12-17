@@ -1623,3 +1623,59 @@ func (f *failOnRunRunner) Run(ctx context.Context, userID string, sessionID stri
 func (f *failOnRunRunner) Close() error {
 	return f.runner.Close()
 }
+
+func TestInferenceTransferFinalResponse(t *testing.T) {
+	child := func(id, parent, trigger, text string) *event.Event {
+		e := makeFinalEvent(text)
+		e.InvocationID, e.ParentInvocationID = id, parent
+		e.ParentMetadata = &event.ParentInvocationMetadata{TriggerType: trigger, TriggerID: "call-" + id}
+		return e
+	}
+	root := makeFinalEvent("root answer")
+	root.InvocationID = "root"
+	sales := child("sales", "root", event.TriggerTypeTransfer, "quote")
+	tool := child("helper", "root", event.TriggerTypeToolCall, "internal")
+	hop := child("sales", "root", event.TriggerTypeTransfer, "")
+	hop.Response = &model.Response{IsPartial: true}
+	second := child("billing", "sales", event.TriggerTypeTransfer, "invoice")
+	nested := child("billing", "helper", event.TriggerTypeTransfer, "internal transfer")
+	cycle := child("root", "sales", event.TriggerTypeTransfer, "")
+	cycle.Response = &model.Response{IsPartial: true}
+	done := makeRunnerCompletionEvent("root", nil)
+	answered := makeRunnerCompletionEvent("root", nil)
+	answered.Response.Choices = makeFinalEvent("completion").Response.Choices
+
+	for _, tc := range []struct {
+		name   string
+		events []*event.Event
+		want   string
+	}{
+		{"direct transfer", []*event.Event{sales, done}, "quote"},
+		{"two transfers", []*event.Event{hop, second, done}, "invoice"},
+		{"ignore later tool", []*event.Event{sales, tool, done}, "quote"},
+		{"ignore tool subtree", []*event.Event{tool, nested, done}, ""},
+		{"root wins", []*event.Event{root, sales, done}, "root answer"},
+		{"completion wins", []*event.Event{root, sales, answered}, "completion"},
+		{"cycle", []*event.Event{sales, cycle, done}, ""},
+		{"partial transfer", []*event.Event{hop, done}, ""},
+		{"unrelated transfer", []*event.Event{second, done}, ""},
+		{"no ID fallback", []*event.Event{makeFinalEvent("fallback"), done}, "fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &fakeRunner{events: tc.events}
+			input := []*evalset.Invocation{{UserContent: &model.Message{Role: model.RoleUser, Content: "pricing?"}}}
+			session := &evalset.SessionInput{UserID: "user"}
+			result, err := Inference(context.Background(), r, input, session, "session", nil)
+			require.NoError(t, err)
+			require.Len(t, result.Invocations, 1)
+			got := result.Invocations[0]
+			assert.Equal(t, "root", got.InvocationID)
+			if tc.want == "" {
+				assert.Nil(t, got.FinalResponse)
+				return
+			}
+			require.NotNil(t, got.FinalResponse)
+			assert.Equal(t, tc.want, got.FinalResponse.Content)
+		})
+	}
+}
