@@ -131,6 +131,65 @@ pgVS, err := vectorpgvector.New(
 | `WithCreatedAtField(field)` | Created at field name | `"created_at"` |
 | `WithUpdatedAtField(field)` | Updated at field name | `"updated_at"` |
 
+## Choosing filter fields
+
+You can use `FilterCondition` to select documents in all `Search` modes and in `UpdateByFilter`.
+For example, to select published HR documents, combine a custom column with a metadata key.
+
+```go
+cond := searchfilter.And(
+    searchfilter.Equal("status", "published"),
+    searchfilter.Equal("metadata.department", "HR"),
+)
+```
+
+This example assumes the table has a custom `status` column. The first condition selects
+that column. The second reads the JSON key `department`. **A column name selects where
+to read data. JSON keys and comparison values are bound as parameters.** A column
+reference must therefore name a single column. JSON keys can contain Unicode text,
+dots and quotes.
+
+### Column names and case
+
+PostgreSQL [folds unquoted names to lowercase](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)
+and preserves the case of double-quoted names. The filter preserves this distinction.
+If a table has both `title` and `"Title"`, these two conditions read different columns.
+
+```go
+searchfilter.Equal("Title", "Beijing")   // Unquoted identifier, resolves to title
+searchfilter.Equal(`"Title"`, "Beijing") // Quoted identifier, preserves Title
+```
+
+Before upgrading, replace qualified names such as `docs.title` with the corresponding
+column name. For computed expressions, use a column that represents the same business value.
+
+If a condition cannot be parsed, the entire operation fails. Dropping the department
+condition above would allow an update to affect every published document.
+Keep field and tenant authorization checks in the application and never retry by dropping a failed condition.
+
+### Filtering and updating metadata
+
+In a `FilterCondition`, prefix metadata keys with `metadata.`. Everything after the prefix is one key.
+For example, `metadata.version.2026` reads the literal key `version.2026` without
+traversing a nested path. Filters compare [text returned by `->>`](https://www.postgresql.org/docs/16/functions-json.html).
+The separate `SearchFilter.Metadata` map uses JSONB containment, which distinguishes JSON types.
+For example, a text comparison with `"2026"` matches both the JSON number `2026` and the string `"2026"`.
+A metadata map specifying the number `2026` matches only the number.
+
+If you rename the storage column with `WithMetadataField("attrs")`, the filter stays the same. The `Updates` map in
+`UpdateByFilter` identifies the write target, so it uses the configured column name.
+
+| Purpose | Default configuration | Storage column set to `attrs` |
+| --- | --- | --- |
+| Filter by department | `metadata.department` | `metadata.department` |
+| Write review status | `metadata.status` | `attrs.status` |
+
+Filters can use `metadata.` to match an existing empty JSON key. Update targets require a nonempty key.
+
+**Upgrade check** If you rely on expression indexes for fixed metadata keys, alternate
+between keys on a reused connection and compare plans and latency. Bound keys can share
+a prepared statement, and a generic plan may no longer use the fixed-key index.
+
 ## Full-Text Search
 
 PGVector supports full-text search (TSVector), which can be used for Keyword Search and Hybrid Search.
@@ -412,22 +471,5 @@ LIMIT 10
 - Applies filters without computing vector or text similarity
 - All results have `score = 1.0` (as they all satisfy the filter conditions)
 - Sorted by creation time in descending order
-
-#### Filter fields
-
-For `Search` and `UpdateByFilter`, each field in a `FilterCondition` names one
-column or one metadata key. For example, use `searchfilter.Equal("status", "published")`
-for a custom column and `searchfilter.Equal("metadata.department", "HR")`
-for a metadata key. This applies to every search mode.
-
-- A bare `Title` resolves to `title`. Use `"Title"` for an exact mixed-case column.
-  Replace qualified names and expressions with a single column name before upgrading.
-  If a field is invalid, the whole operation fails.
-- The text after `metadata.` is one key, including dots or an empty string.
-  With `WithMetadataField("attrs")`, filter by `metadata.department` and use
-  `attrs.department` as the update target. Update targets require a nonempty key.
-- Metadata keys are bound as parameters. If your service relies on an expression
-  index for a fixed key, check query plans when reusing connections across keys.
-  Keep authorization checks for allowed fields and tenant access in the application.
 
 ---

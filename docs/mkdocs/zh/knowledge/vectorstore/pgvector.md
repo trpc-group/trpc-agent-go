@@ -131,6 +131,59 @@ pgVS, err := vectorpgvector.New(
 | `WithCreatedAtField(field)` | 创建时间字段名 | `"created_at"` |
 | `WithUpdatedAtField(field)` | 更新时间字段名 | `"updated_at"` |
 
+## 如何指定过滤字段
+
+`Search` 的所有搜索模式和 `UpdateByFilter` 都可以用 `FilterCondition` 选择文档。
+例如，找出人力资源部已发布的文档，可以同时按业务列和元数据筛选。
+
+```go
+cond := searchfilter.And(
+    searchfilter.Equal("status", "published"),
+    searchfilter.Equal("metadata.department", "HR"),
+)
+```
+
+假设表中有自定义列 `status`。第一个条件选择这列，第二个条件读取 JSON 对象中名为
+`department` 的键。**列名决定从哪里读取数据，JSON 键和比较值则作为参数传给数据库。**
+因此，普通字段只接受单个列名，元数据键可以包含中文、点号和引号。
+
+### 列名与大小写
+
+过滤器沿用 [PostgreSQL 的列名解析规则](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)。
+未加双引号时，列名中的 ASCII 大写字母会转成小写。显式加双引号时，列名保留原有大小写。
+如果表中同时有 `title` 和 `"Title"`，下面两种写法会选中不同的列。
+
+```go
+searchfilter.Equal("Title", "北京")     // 未显式引用，数据库读取 title
+searchfilter.Equal(`"Title"`, "北京")   // 保留双引号，数据库读取 Title
+```
+
+升级前，请把 `docs.title` 这样的表限定名改为对应的单列名。对于计算表达式，请改用能表示相同业务含义的列。
+
+如果某个条件无法解析，整个操作会报错。例如，筛选人力资源部已发布的文档时，若忽略无效的部门条件，就可能更新所有部门已发布的文档。
+请保留原有的字段授权和租户限制，不要删除失败的条件后重试。
+
+### 元数据筛选与更新
+
+在 `FilterCondition` 中，元数据键使用固定前缀 `metadata.`，后面的全部文本表示一个键。`metadata.version.2026` 读取键
+`version.2026`，不会按点号逐层查找。查询按 [`->>` 返回的文本](https://www.postgresql.org/docs/16/functions-json.html) 比较，
+而 `SearchFilter.Metadata` 使用 JSONB 包含匹配，会区分 JSON 类型。
+例如，按文本 `"2026"` 比较时，数字 `2026` 和字符串 `"2026"` 都会命中。
+在元数据映射中指定数字 `2026` 时，只会命中数字。
+
+如果通过 `WithMetadataField("attrs")` 改了存储列名，筛选条件保持不变。
+`UpdateByFilter` 的 `Updates` 指定实际写入目标，因此要使用配置后的列名。
+
+| 用途 | 默认配置 | 存储列为 `attrs` |
+| --- | --- | --- |
+| 按部门筛选 | `metadata.department` | `metadata.department` |
+| 写入审核状态 | `metadata.status` | `attrs.status` |
+
+`metadata.` 可以筛选 JSON 中已有的空字符串键，写入目标的键必须非空。
+
+**升级提示**　如果服务依赖固定元数据键的表达式索引，请在复用连接时交替查询不同键，并检查查询计划和延迟。
+参数化后，不同键可以复用同一条预编译语句，数据库选择的通用计划可能无法利用该索引。
+
 ## 全文检索
 
 PGVector 支持全文检索（TSVector），可用于 Keyword Search 和 Hybrid Search（混合检索）。
@@ -412,19 +465,5 @@ LIMIT 10
 - 按条件过滤，不计算向量或文本相似度
 - 所有结果 `score = 1.0`（因为都满足过滤条件）
 - 按创建时间降序排序
-
-#### 过滤字段
-
-`Search` 和 `UpdateByFilter` 的 `FilterCondition` 中，每个字段表示一个列名或一个元数据键。
-例如，按自定义列筛选可用 `searchfilter.Equal("status", "published")`，
-按元数据键筛选可用 `searchfilter.Equal("metadata.department", "HR")`。所有搜索模式都遵循这些规则。
-
-- 未加引号的 `Title` 对应 `title`，显式引用的 `"Title"` 保留大小写。
-  升级前请将表限定名和表达式改为单个列名。字段无效时，整次操作返回错误。
-- `metadata.` 后的内容是一个完整键，可包含点号或为空字符串。
-  使用 `WithMetadataField("attrs")` 时，仍按 `metadata.department` 筛选，
-  更新目标写作 `attrs.department`。更新目标的键不能为空。
-- 元数据键通过参数绑定。依赖固定键表达式索引的服务，应复测在同一连接上查询不同键时的执行计划。
-  应用仍需校验字段权限和租户访问范围。
 
 ---
