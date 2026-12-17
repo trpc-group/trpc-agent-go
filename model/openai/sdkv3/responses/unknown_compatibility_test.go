@@ -143,10 +143,10 @@ func TestStreamSkipsUndecodableEvents(t *testing.T) {
 }
 
 func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
-	const preview = `data: {"type":"response.output_text.delta","delta":"hel"}` + "\n\n"
+	const preview = `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n"
 	const plain = "event: error\ndata: upstream timeout\n\n"
 	const typed = "event: error\n" + `data: {"type":"error","code":"server_error","message":"upstream timeout"}` + "\n\n"
-	const completed = `data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}]}}` + "\n\n"
+	const completed = `data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}]}}` + "\n\n"
 	for _, tc := range []struct{ name, tail, wantErr string }{
 		{"plain text then completion", plain + completed, ""},
 		{"plain text then EOF", plain, "stream ended before a terminal response event"},
@@ -167,14 +167,14 @@ func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
 			got := collect(t, ch)
 			require.Len(t, got, 2)
 			require.True(t, got[0].IsPartial)
-			require.Equal(t, "hel", got[0].Choices[0].Delta.Content)
+			require.Equal(t, "hello", got[0].Choices[0].Delta.Content)
 			if tc.wantErr != "" {
 				require.Contains(t, requireTerminalError(t, got).Message, tc.wantErr)
 				return
 			}
 			require.True(t, got[1].Done)
 			require.Nil(t, got[1].Error)
-			require.Equal(t, "hello", messageContent(got[1]))
+			require.Equal(t, "hello world", messageContent(got[1]))
 		})
 	}
 }
