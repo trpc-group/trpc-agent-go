@@ -146,3 +146,23 @@ func TestFilterConversionPanicReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, result)
 }
+
+func TestFilterKeywords(t *testing.T) {
+	// Binary search requires a strictly ordered list, including after regeneration.
+	require.NotEmpty(t, reservedColumns)
+	require.IsIncreasing(t, reservedColumns)
+	for _, word := range reservedColumns {
+		_, err := filterColumn(strings.ToUpper(word))
+		require.Error(t, err, "bare keyword %q", word)
+		quoted := `"` + word + `"`
+		got, err := filterColumn(quoted)
+		require.NoError(t, err)
+		require.Equal(t, quoted, got)
+	}
+	// Both column-name (C) and unreserved (U) keywords are valid unquoted.
+	for _, word := range []string{"between", "name"} {
+		got, err := filterColumn(word)
+		require.NoError(t, err)
+		require.Equal(t, `"`+word+`"`, got)
+	}
+}

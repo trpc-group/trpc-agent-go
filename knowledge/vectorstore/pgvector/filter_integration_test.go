@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -242,4 +243,40 @@ func TestFilterCustomColumnsIntegration(t *testing.T) {
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr)
 	require.Equal(t, "42703", pgErr.Code) // undefined_column
+}
+
+// TestFilterKeywordsIntegration checks the complete server catalog, including
+// keywords that were removed or reclassified since the last generation.
+func TestFilterKeywordsIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("PGVECTOR_TEST_DSN"))
+	if dsn == "" {
+		t.Skip("set PGVECTOR_TEST_DSN to compare PostgreSQL keywords")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+
+	rows, err := conn.Query(ctx, "SELECT word, catcode::text FROM pg_catalog.pg_get_keywords()")
+	require.NoError(t, err)
+	defer rows.Close()
+	var want []string
+	for rows.Next() {
+		var word, category string
+		require.NoError(t, rows.Scan(&word, &category))
+		switch category {
+		case "R", "T":
+			want = append(want, word)
+		case "C", "U":
+			_, err := filterColumn(word)
+			require.NoError(t, err, "column keyword %q (%s)", word, category)
+		default:
+			t.Fatalf("unknown PostgreSQL keyword category %q for %q", category, word)
+		}
+	}
+	require.NoError(t, rows.Err())
+	slices.Sort(want)
+	require.Equal(t, want, reservedColumns, "review keyword changes for PostgreSQL %s before running go generate",
+		conn.PgConn().ParameterStatus("server_version"))
 }
