@@ -142,6 +142,43 @@ func TestStreamSkipsUndecodableEvents(t *testing.T) {
 	}, logs, "diagnostics must not include provider payloads")
 }
 
+func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
+	const preview = `data: {"type":"response.output_text.delta","delta":"hel"}` + "\n\n"
+	const plain = "event: error\ndata: upstream timeout\n\n"
+	const typed = "event: error\n" + `data: {"type":"error","code":"server_error","message":"upstream timeout"}` + "\n\n"
+	const completed = `data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}]}}` + "\n\n"
+	for _, tc := range []struct{ name, tail, wantErr string }{
+		{"plain text then completion", plain + completed, ""},
+		{"plain text then EOF", plain, "stream ended before a terminal response event"},
+		{"typed error then completion", typed + completed, "upstream timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, preview+tc.tail)
+			}))
+			t.Cleanup(srv.Close)
+			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
+			ch, err := m.GenerateContent(context.Background(), &model.Request{
+				Messages:         []model.Message{model.NewUserMessage("hi")},
+				GenerationConfig: model.GenerationConfig{Stream: true},
+			})
+			require.NoError(t, err)
+			got := collect(t, ch)
+			require.Len(t, got, 2)
+			require.True(t, got[0].IsPartial)
+			require.Equal(t, "hel", got[0].Choices[0].Delta.Content)
+			if tc.wantErr != "" {
+				require.Contains(t, requireTerminalError(t, got).Message, tc.wantErr)
+				return
+			}
+			require.True(t, got[1].Done)
+			require.Nil(t, got[1].Error)
+			require.Equal(t, "hello", messageContent(got[1]))
+		})
+	}
+}
+
 func TestStreamDecodeFailureDoesNotMaskTerminalErrors(t *testing.T) {
 	for _, tc := range []struct{ name, frame, want string }{
 		{"broken completion", `{"type":"response.completed","response":{`, "stream ended before a terminal response event"},
