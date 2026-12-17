@@ -33,6 +33,28 @@ func (s completionSessionService) AppendEvent(_ context.Context, _ *session.Sess
 	return s.append(evt)
 }
 
+func TestRunnerAcknowledgesSuppressedGraphEvents(t *testing.T) {
+	for _, object := range []string{graph.ObjectTypeGraphExecution, graph.ObjectTypeGraphNodeBarrier, graph.ObjectTypeGraphBarrier} {
+		t.Run(object, func(t *testing.T) {
+			ctx := context.Background()
+			inv := agent.NewInvocation(agent.WithInvocationRunOptions(agent.NewRunOptions(
+				agent.WithDisableGraphCompletionEvent(true), agent.WithDisableGraphExecutorEvents(true))))
+			evt := event.NewResponseEvent(inv.InvocationID, "graph", &model.Response{Object: object, Done: true})
+			evt.RequiresCompletion = true
+			notice := inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(evt.ID))
+			loop := &eventLoopContext{invocation: inv, sess: session.NewSession("app", "user", "session"),
+				processedEventCh: make(chan *event.Event, 1), streamFilter: graph.NewStreamModeFilter(false, nil)}
+			require.NoError(t, (&runner{}).processSingleAgentEvent(ctx, loop, evt))
+			require.Empty(t, loop.processedEventCh)
+			select {
+			case <-notice:
+			default:
+				t.Fatal("suppressed graph event left its producer waiting")
+			}
+		})
+	}
+}
+
 func TestRunnerPreservesProducerCompletion(t *testing.T) {
 	for _, mode := range []string{"backfill", "replace ID", "mutate ID", "replacement completion"} {
 		for _, appendFails := range []bool{false, true} {
