@@ -1546,7 +1546,7 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		isSummarySourceTooLarge(buildErr) {
 		originalBuildErr := buildErr
 		var selected bool
-		retryRequest, selected, buildErr = s.buildSafeSummaryPrefixRequest(
+		retryRequest, selected, buildErr = s.buildSummaryProgressRequest(
 			result.ctx,
 			source,
 			retryBudget,
@@ -1623,7 +1623,7 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 		}
 
 		totalEvents := len(source.prefixEvents)
-		bounded, selected, err := s.buildSafeSummaryPrefixRequest(
+		bounded, selected, err := s.buildSummaryProgressRequest(
 			result.ctx,
 			source,
 			result.budget,
@@ -1632,7 +1632,7 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 			result.err = recoveryInputError(ctx, "build_safe_prefix", fmt.Errorf("build safe summary prefix request: %w", err))
 			return result
 		}
-		if !selected || len(source.prefixEvents) >= totalEvents {
+		if !selected {
 			if diagnostic := source.minimumInputFailure; diagnostic != nil {
 				diagnostic.Cause = result.err
 				result.err = diagnostic
@@ -1642,7 +1642,7 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 
 		log.DebugfContext(
 			result.ctx,
-			"summary source exceeds input budget; retrying a complete prefix: included_events=%d total_events=%d budget=%d",
+			"summary source exceeds input budget; retrying bounded complete history: included_events=%d total_events=%d budget=%d",
 			len(source.prefixEvents),
 			totalEvents,
 			result.budget,
@@ -1968,10 +1968,17 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 	if err != nil {
 		return nil, err
 	}
-	if fits, err := summaryRequestFits(ctx, request, budget); err != nil {
-		return nil, err
-	} else if fits {
+	tokens, err := countSummaryRequestTokens(ctx, request)
+	if err != nil {
+		return nil, recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
+	}
+	if tokens <= budget {
 		return request, nil
+	}
+	// With no separate previous summary the source-only prompt is exactly
+	// the request just counted.
+	if input.previousSummary == "" {
+		return nil, &summarySourceTooLargeError{sourceTokens: tokens, budget: budget}
 	}
 
 	sourceOnlyInput := summaryPromptInput{
@@ -1991,10 +1998,6 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 			budget:       budget,
 		}
 	}
-	if input.previousSummary == "" {
-		return sourceOnly, nil
-	}
-
 	previousRunes := []rune(input.previousSummary)
 	best := sourceOnly
 	low, high := 1, len(previousRunes)

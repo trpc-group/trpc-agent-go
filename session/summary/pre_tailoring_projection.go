@@ -43,18 +43,7 @@ func (s *sessionSummarizer) projectToolResults(
 ) (*model.Request, error) {
 	// Any measured minimum belongs to this build, not an earlier budget.
 	source.projectedMinTokens = 0
-	if !source.allowToolProjection || !source.hasBoundary ||
-		len(source.prefixEvents) != len(source.prefixTexts) ||
-		len(source.prefixEvents) != len(source.prefixBoundaries) {
-		return nil, nil
-	}
-	ends := safeSummaryPrefixEnds(source.prefixEvents, source.prefixBoundaries)
-	mapped := ends[:0]
-	for _, end := range ends {
-		if !source.prefixBoundaries[end-1].IsZero() {
-			mapped = append(mapped, end)
-		}
-	}
+	mapped := mappedToolProjectionEnds(source)
 	if len(mapped) == 0 {
 		return nil, nil
 	}
@@ -69,28 +58,128 @@ func (s *sessionSummarizer) projectToolResults(
 	return s.projectToolResultsThrough(ctx, source, budget, first, true)
 }
 
+func mappedToolProjectionEnds(source *summarySource) []int {
+	if !source.allowToolProjection || !source.hasBoundary ||
+		len(source.prefixEvents) != len(source.prefixTexts) ||
+		len(source.prefixEvents) != len(source.prefixBoundaries) {
+		return nil
+	}
+	ends := safeSummaryPrefixEnds(source.prefixEvents, source.prefixBoundaries)
+	mapped := ends[:0]
+	for _, end := range ends {
+		if !source.prefixBoundaries[end-1].IsZero() {
+			mapped = append(mapped, end)
+		}
+	}
+	return mapped
+}
+
+// projectMinimumToolGroup tries the complete group that is preventing any
+// progress, rather than projecting payloads from later groups. The first
+// probe keeps all tool lines but omits their eligible payloads. If it fits,
+// retain it and try only two retention caps: half, then a larger or smaller
+// cap depending on whether half fit.
+func (s *sessionSummarizer) projectMinimumToolGroup(
+	ctx context.Context, source *summarySource, budget int,
+) (*model.Request, error) {
+	ends := mappedToolProjectionEnds(source)
+	if len(ends) == 0 {
+		return nil, nil
+	}
+	prefix := summaryToolProjectionPrefix(source, ends[0])
+	candidates := summaryToolProjections(&prefix)
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	var best *model.Request
+	var projected summarySource
+	low, high := 0, candidates[0].keep-1
+	for trial := 0; trial < 3 && low <= high; trial++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		keep := 0
+		if trial > 0 {
+			keep = low + (high-low)/2
+		}
+		texts := append([]string(nil), prefix.prefixTexts...)
+		kept := projectionKeeps(&prefix, len(candidates))
+		for _, candidate := range candidates {
+			if candidate.keep > keep {
+				texts[candidate.index] = s.renderToolProjection(&prefix, candidate, keep)
+				kept[candidate.index] = keep
+			}
+		}
+		input := prefix.input
+		input.conversationText = joinSummaryEventTexts(texts)
+		request, err := s.buildBoundedStandaloneSummaryRequest(ctx, input, budget)
+		var large *summarySourceTooLargeError
+		if errors.As(err, &large) {
+			if trial == 0 {
+				source.projectedMinTokens = large.sourceTokens
+			}
+			high = keep - 1
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		best = request
+		projected = prefix
+		projected.input, projected.prefixTexts, projected.projectedToolKeep = input, texts, kept
+		low = keep + 1
+	}
+	if best != nil {
+		*source = projected
+	}
+	return best, nil
+}
+
+func summaryToolProjectionPrefix(source *summarySource, end int) summarySource {
+	prefix := *source
+	prefix.prefixEvents = prefix.prefixEvents[:end]
+	prefix.prefixTexts = prefix.prefixTexts[:end]
+	prefix.prefixBoundaries = prefix.prefixBoundaries[:end]
+	prefix.boundary = prefix.prefixBoundaries[end-1]
+	return prefix
+}
+
+func projectionKeeps(source *summarySource, candidates int) map[int]int {
+	kept := make(map[int]int, len(source.projectedToolKeep)+candidates)
+	for index, count := range source.projectedToolKeep {
+		if index < len(source.prefixEvents) {
+			kept[index] = count
+		}
+	}
+	return kept
+}
+
+func (s *sessionSummarizer) renderToolProjection(
+	source *summarySource, candidate summaryToolProjection, keep int,
+) string {
+	evt := source.prefixEvents[candidate.index]
+	response := *evt.Response
+	response.Choices = []model.Choice{response.Choices[0]}
+	evt.Response = &response
+	response.Choices[0].Message.Content = projectSummaryToolText(candidate.content, keep)
+	// Keep author, tool name and all other transcript formatting intact.
+	return s.extractConversationText([]event.Event{evt})
+}
+
 func (s *sessionSummarizer) projectToolResultsThrough(
 	ctx context.Context, source *summarySource, budget, end int, measureMin bool,
 ) (*model.Request, error) {
 	// Leave an incomplete final turn raw, just as the normal safe-prefix
 	// path does. This copy is discarded if no candidate fits.
-	candidateSource := *source
-	candidateSource.prefixEvents = source.prefixEvents[:end]
-	candidateSource.prefixTexts = source.prefixTexts[:end]
-	candidateSource.prefixBoundaries = source.prefixBoundaries[:end]
-	candidateSource.boundary = candidateSource.prefixBoundaries[end-1]
+	candidateSource := summaryToolProjectionPrefix(source, end)
 	candidates := summaryToolProjections(&candidateSource)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 
 	texts := append([]string(nil), candidateSource.prefixTexts...)
-	kept := make(map[int]int, len(source.projectedToolKeep)+len(candidates))
-	for index, count := range source.projectedToolKeep {
-		if index < end {
-			kept[index] = count
-		}
-	}
+	kept := projectionKeeps(&candidateSource, len(candidates))
 	for i, candidate := range candidates {
 		if i == maxSummaryToolProjectionCandidates {
 			break
@@ -98,18 +187,8 @@ func (s *sessionSummarizer) projectToolResultsThrough(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		evt := source.prefixEvents[candidate.index]
-		response := *evt.Response
-		response.Choices = append([]model.Choice(nil), response.Choices...)
-		evt.Response = &response
-		base := response.Choices[0].Message
 		try := func(keep int) (*model.Request, summaryPromptInput, error) {
-			message := base
-			message.Content = projectSummaryToolText(candidate.content, keep)
-			response.Choices[0].Message = message
-			// Invoke the original default formatter on the cloned event, so
-			// author/name/format and all other transcript lines remain intact.
-			texts[candidate.index] = s.extractConversationText([]event.Event{evt})
+			texts[candidate.index] = s.renderToolProjection(&candidateSource, candidate, keep)
 			input := summaryPromptInput{
 				conversationText: joinSummaryEventTexts(texts),
 				previousSummary:  source.input.previousSummary,

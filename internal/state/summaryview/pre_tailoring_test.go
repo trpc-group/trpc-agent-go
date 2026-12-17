@@ -328,3 +328,50 @@ func TestHistoricalScopeRejectionDetails(t *testing.T) {
 		require.Equal(t, tc.want, historicalScopeRejection(item, "app", "root"))
 	}
 }
+
+func TestPreTailoringUsesLastChoiceOfStoredEventAsBoundary(t *testing.T) {
+	inv := agent.NewInvocation()
+	inv.Session = &session.Session{ID: "session", AppName: "app", UserID: "user"}
+	inv.AgentName, inv.Branch = "agent", "agent"
+	call := model.NewAssistantMessage("")
+	call.ToolCalls = []model.ToolCall{{ID: "one"}, {ID: "two"}}
+	messages := []model.Message{
+		model.NewUserMessage("old"), call,
+		model.NewToolMessage("one", "lookup", "first"), model.NewToolMessage("two", "lookup", "second"),
+		model.NewAssistantMessage("same stored event"), model.NewAssistantMessage("later stored event"),
+		model.NewUserMessage("latest"),
+	}
+	view := &View{SessionID: inv.Session.ID, FilterKey: inv.Session.AppName, ContentRequestLength: len(messages)}
+	for i, message := range messages {
+		e := event.New("test", inv.AgentName)
+		e.Response = &model.Response{Choices: []model.Choice{{Message: message}}}
+		e.FilterKey, e.Branch = inv.Session.AppName, inv.Branch
+		e.Timestamp = time.Unix(int64(i+1), 0)
+		if i >= 2 && i <= 5 {
+			e.Timestamp = time.Unix(3, 0)
+		}
+		if i >= 2 && i <= 4 {
+			e.ID = "shared-event"
+		}
+		view.Items = append(view.Items, Item{
+			Message: message, EffectiveEvent: *e, RequestIndex: i,
+			Boundary: Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+		})
+	}
+	AttachProjection(inv, view)
+	Finalize(inv, &model.Request{Messages: messages}, 100)
+	reason, _ := RetainForAsyncRecovery(inv)
+	require.Empty(t, reason)
+	recovered, ok := SnapshotForAsyncSummary(inv)
+	require.True(t, ok)
+	require.Len(t, recovered.Items, 6)
+	require.True(t, recovered.Items[2].Boundary.IsZero())
+	require.True(t, recovered.Items[3].Boundary.IsZero())
+	require.Equal(t, view.Items[4].Boundary, recovered.Items[4].Boundary)
+	require.Equal(t, view.Items[5].Boundary, recovered.Items[5].Boundary)
+	ordinary, ok := Snapshot(inv)
+	require.True(t, ok)
+	require.Equal(t, view.Items[2].Boundary, ordinary.Items[2].Boundary)
+	require.Equal(t, messages[2], recovered.Items[2].Message)
+	require.Equal(t, messages[3], recovered.Items[3].Message)
+}

@@ -12,6 +12,7 @@ package summary
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -454,4 +455,98 @@ func TestPreTailoringDoesNotCallModelForPreviousSummaryOnly(t *testing.T) {
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, "no_persisted_anchor", failure.Detail)
 	require.Nil(t, capture.request)
+}
+
+func TestPreTailoringWideToolGroupProgress(t *testing.T) {
+	const results = 72
+	ctx := context.Background()
+	now := time.Unix(2000, 0)
+	user := newSummaryPrefixEvent("user", "user", "user", model.RoleUser, "old question", now)
+	call := newSummaryPrefixEvent("call", "call", "root", model.RoleAssistant, "", now.Add(time.Second))
+	events := []event.Event{user, call}
+	boundaries := []summaryview.Boundary{{EventID: user.ID, Timestamp: user.Timestamp}, {EventID: call.ID, Timestamp: call.Timestamp}}
+	for i := 0; i < results; i++ {
+		id := fmt.Sprintf("lookup-%02d", i)
+		call.Choices[0].Message.ToolCalls = append(call.Choices[0].Message.ToolCalls, model.ToolCall{
+			ID: id, Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(fmt.Sprintf(`{"id":%d}`, i))},
+		})
+		content := fmt.Sprintf("HEAD-%02d %s TAIL-%02d", i, strings.Repeat("词🐈 ", 800), i)
+		if i == results-1 {
+			content = "short result"
+		}
+		e := newSummaryPrefixEvent("results", "results", "root", model.RoleTool, content, now.Add(2*time.Second))
+		e.Choices[0].Message.ToolID, e.Choices[0].Message.ToolName = id, "lookup"
+		events = append(events, e)
+		boundaries = append(boundaries, summaryview.Boundary{})
+	}
+	boundary := summaryview.Boundary{EventID: "results", Timestamp: now.Add(2 * time.Second)}
+	boundaries[len(boundaries)-1] = boundary
+	s := NewSummarizer(nil, WithPrompt("Conversation:\n{conversation_text}\nSummary:")).(*sessionSummarizer)
+	texts := s.extractConversationEventTexts(events)
+	newSource := func() *summarySource {
+		return &summarySource{
+			input:        summaryPromptInput{conversationText: joinSummaryEventTexts(texts)},
+			prefixEvents: events, prefixTexts: append([]string(nil), texts...), prefixBoundaries: boundaries,
+			boundary: boundary, hasBoundary: true, allowPrefix: true, allowToolProjection: true,
+		}
+	}
+	minTexts := append([]string(nil), texts...)
+	for _, c := range summaryToolProjections(newSource()) {
+		minTexts[c.index] = s.renderToolProjection(newSource(), c, 0)
+	}
+	minRequest, err := s.buildStandaloneSummaryRequest(summaryPromptInput{conversationText: joinSummaryEventTexts(minTexts)})
+	require.NoError(t, err)
+	minBudget, err := countSummaryRequestTokens(ctx, minRequest)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		budget int
+	}{
+		{name: "retain both ends", budget: 15000},
+		{name: "marker alone is progress", budget: minBudget},
+		{name: "no local fit", budget: minBudget - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newSource()
+			legacy, err := s.projectToolResults(ctx, source, tc.budget)
+			require.NoError(t, err)
+			require.Nil(t, legacy)
+			request, selected, err := s.buildSummaryProgressRequest(ctx, source, tc.budget)
+			require.NoError(t, err)
+			require.Equal(t, tc.budget >= minBudget, selected)
+			require.Equal(t, boundary, source.boundary)
+			require.Equal(t, texts, s.extractConversationEventTexts(events), "original result bodies and calls remain unchanged")
+			if !selected {
+				require.Nil(t, request)
+				require.Equal(t, minBudget, source.projectedMinTokens)
+				require.Equal(t, texts, source.prefixTexts)
+				return
+			}
+			require.Len(t, source.prefixEvents, results+2)
+			count, err := countSummaryRequestTokens(ctx, request)
+			require.NoError(t, err)
+			require.LessOrEqual(t, count, tc.budget)
+			prompt := request.Messages[0].Content
+			require.Equal(t, results, strings.Count(prompt, "lookup with args:"))
+			require.Equal(t, results, strings.Count(prompt, "lookup returned:"))
+			require.Contains(t, prompt, "short result")
+			require.True(t, utf8.ValidString(prompt))
+			if tc.budget == minBudget {
+				require.Equal(t, results-1, strings.Count(prompt, summaryToolPayloadOmitted))
+				require.NotContains(t, prompt, "HEAD-00")
+			} else {
+				require.NotContains(t, prompt, summaryToolPayloadOmitted)
+				for i := 0; i < results-1; i++ {
+					require.Contains(t, prompt, fmt.Sprintf("HEAD-%02d", i))
+					require.Contains(t, prompt, fmt.Sprintf("TAIL-%02d", i))
+				}
+				// Rebuilding for a smaller budget must not restore payloads
+				// that were omitted when the prior request was prepared.
+				request, err = s.projectMinimumToolGroup(ctx, source, minBudget)
+				require.NoError(t, err)
+				require.Equal(t, minRequest.Messages[0].Content, request.Messages[0].Content)
+			}
+		})
+	}
 }

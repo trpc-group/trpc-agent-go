@@ -1527,7 +1527,9 @@ OpenAI Chat Completions and asynchronous branch summaries on MySQL or Redis.
 
 - **Scope:** Only the current branch summary is updated. The latest turn stays
   intact. Each tool call and its result stay in the same segment. Only the
-  summary copy of an oversized tool result may be shortened.
+  summary copy of a tool result may be shortened. If the first complete group
+  still cannot fit, long tool result bodies may be replaced by omission markers
+  so the summary can advance without changing stored history.
 - **Progress:** Each job makes at most two summary model calls, including
   framework retries. Each segment saves its summary and cutoff together. Later failures
   do not undo saved progress. If the queue is full or no worker is available,

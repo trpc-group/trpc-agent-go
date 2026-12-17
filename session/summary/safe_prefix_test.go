@@ -914,3 +914,18 @@ func summaryPrefixRequestTokens(
 	require.NoError(t, err)
 	return tokens
 }
+
+func TestBoundedStandaloneRequestCountsUnchangedSourceOnce(t *testing.T) {
+	type countKey struct{}
+	ctx := context.WithValue(context.Background(), countKey{}, "record")
+	counter := &testContextTokenCounter{key: countKey{}, value: "record"}
+	SetTokenCounter(counter)
+	t.Cleanup(func() { SetTokenCounter(nil) })
+	s := NewSummarizer(nil, WithPrompt("Conversation:\n{conversation_text}\nSummary:")).(*sessionSummarizer)
+	request, err := s.buildBoundedStandaloneSummaryRequest(ctx, summaryPromptInput{conversationText: "history"}, 100)
+	var tooLarge *summarySourceTooLargeError
+	require.ErrorAs(t, err, &tooLarge)
+	require.Nil(t, request)
+	require.Equal(t, 1000, tooLarge.sourceTokens)
+	require.Equal(t, 1, counter.hit, "an unchanged source-only prompt must not be counted again")
+}

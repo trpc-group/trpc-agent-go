@@ -53,6 +53,30 @@ type summarySource struct {
 	minimumInputFailure *summarydiag.PreTailoringInputError
 }
 
+// buildSummaryProgressRequest prefers the existing complete-prefix path.
+// Only if that cannot make progress do we reduce all eligible tool results in
+// the earliest mapped group, which may also be the entire remaining source.
+func (s *sessionSummarizer) buildSummaryProgressRequest(
+	ctx context.Context, source *summarySource, budget int,
+) (*model.Request, bool, error) {
+	request, selected, err := s.buildSafeSummaryPrefixRequest(ctx, source, budget)
+	if err != nil || selected || source == nil {
+		return request, selected, err
+	}
+	request, err = s.projectMinimumToolGroup(ctx, source, budget)
+	if err != nil || request != nil {
+		return request, request != nil, err
+	}
+	if diagnostic := source.minimumInputFailure; diagnostic != nil && source.projectedMinTokens > budget {
+		if diagnostic.Detail != "fixed_prompt_over_budget" {
+			diagnostic.Detail = "minimum_projected_prefix_over_budget"
+		}
+		diagnostic.InputBudget = budget
+		diagnostic.ProjectedGroupPromptTokens = source.projectedMinTokens
+	}
+	return nil, false, nil
+}
+
 func (s *sessionSummarizer) buildSafeSummaryPrefixRequest(
 	ctx context.Context,
 	source *summarySource,

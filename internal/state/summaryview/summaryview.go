@@ -492,6 +492,7 @@ func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputPr
 		if reason != "" {
 			return "historical_scope_mismatch:" + reason, rejected
 		}
+		items = retainLastChoiceBoundaries(items)
 	}
 	retained.Items = items
 	if len(retained.Items) == 0 {
@@ -505,6 +506,26 @@ func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputPr
 	retained.BindingReason = BindingReasonPreTailoring
 	storePreTailoringCandidate(inv, &retained)
 	return "", nil
+}
+
+// One stored event may be projected into multiple adjacent choices. As with
+// loaded-history recovery, only its last item can complete the checkpoint.
+func retainLastChoiceBoundaries(items []Item) []Item {
+	var copyItems []Item
+	for i := 0; i+1 < len(items); i++ {
+		boundary, next := items[i].Boundary, items[i+1].Boundary
+		if boundary.IsZero() || boundary.EventID != next.EventID || !boundary.Timestamp.Equal(next.Timestamp) {
+			continue
+		}
+		if copyItems == nil {
+			copyItems = append([]Item(nil), items...)
+		}
+		copyItems[i].Boundary = Boundary{}
+	}
+	if copyItems != nil {
+		return copyItems
+	}
+	return items
 }
 
 // recoverableHistory validates historical event ownership and removes only
