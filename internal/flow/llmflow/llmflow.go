@@ -227,6 +227,8 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			)
 		}
 
+		summaryview.StartPreTailoringRun(invocation)
+
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
 		// after an assistant tool_call response but before tools executed.
@@ -2899,34 +2901,7 @@ func (f *Flow) callLLM(
 			finalizationMessage,
 		),
 	)
-	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
-		ctx,
-		func(record imodelrequest.TokenTailoringRecord) {
-			summaryview.InvalidateBinding(invocation)
-			summaryfork.Invalidate(invocation)
-			if tokenTailoringCollapsedHistory(record) {
-				log.WarnfContext(
-					ctx,
-					"Model request token tailoring collapsed history: "+
-						"provider=%s, max_input_tokens=%d, messages=%d->%d",
-					record.Provider,
-					record.MaxInputTokens,
-					record.BeforeMessages,
-					record.AfterMessages,
-				)
-				return
-			}
-			log.DebugfContext(
-				ctx,
-				"Model request token tailoring applied: provider=%s, "+
-					"max_input_tokens=%d, messages=%d->%d",
-				record.Provider,
-				record.MaxInputTokens,
-				record.BeforeMessages,
-				record.AfterMessages,
-			)
-		},
-	)
+	ctx, tailoringObserver := f.observeSummaryTokenTailoring(ctx, invocation)
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
@@ -2962,6 +2937,77 @@ func tokenTailoringCollapsedHistory(
 	record imodelrequest.TokenTailoringRecord,
 ) bool {
 	return record.BeforeMessages > 2 && record.AfterMessages <= 2
+}
+
+func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *agent.Invocation) (context.Context, *imodelrequest.TokenTailoringObserver) {
+	recoverPreTailoring := summaryview.CanRetainPreTailoring(invocation)
+	mismatchedPreTailoring := summaryview.HasPreTailoringBindingMismatch(invocation)
+	if recoverPreTailoring {
+		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
+			return summaryview.MatchesPreTailoringRequest(invocation, req)
+		})
+	}
+	return imodelrequest.ObserveTokenTailoring(
+		ctx,
+		func(record imodelrequest.TokenTailoringRecord) {
+			if summaryview.PreTailoringRejected(invocation) {
+				return
+			}
+			var reason string
+			var rejected *summarydiag.InputProofItem
+			if record.OverBudgetInputTokens > 0 {
+				switch {
+				case mismatchedPreTailoring:
+					reason = imodelrequest.PreTailoringMessagesMismatch
+				case recoverPreTailoring && record.PreTailoringRejection != "":
+					reason = record.PreTailoringRejection
+				case recoverPreTailoring:
+					reason, rejected = summaryview.RetainForAsyncRecovery(invocation)
+				}
+			}
+			if !record.Unchanged {
+				if recoverPreTailoring && record.NormalizedOnly {
+					summaryview.RetainAfterNormalization(invocation)
+				} else {
+					summaryview.InvalidateBinding(invocation)
+				}
+				summaryfork.Invalidate(invocation)
+			}
+			if reason != "" {
+				summaryview.MarkPreTailoringRejected(invocation)
+				reason, detail, _ := strings.Cut(reason, ":")
+				summarydiag.PreTailoringResult{
+					Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1,
+					MainInputTokens: record.OverBudgetInputTokens, MainInputBudget: record.MaxInputTokens,
+					RejectedItem: rejected,
+				}.Report(ctx)
+			}
+			if record.Unchanged {
+				return
+			}
+			if tokenTailoringCollapsedHistory(record) {
+				log.WarnfContext(
+					ctx,
+					"Model request token tailoring collapsed history: "+
+						"provider=%s, max_input_tokens=%d, messages=%d->%d",
+					record.Provider,
+					record.MaxInputTokens,
+					record.BeforeMessages,
+					record.AfterMessages,
+				)
+				return
+			}
+			log.DebugfContext(
+				ctx,
+				"Model request token tailoring applied: provider=%s, "+
+					"max_input_tokens=%d, messages=%d->%d",
+				record.Provider,
+				record.MaxInputTokens,
+				record.BeforeMessages,
+				record.AfterMessages,
+			)
+		},
+	)
 }
 
 func withResponseSeqFinalizer(

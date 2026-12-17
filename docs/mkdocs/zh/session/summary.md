@@ -1429,6 +1429,22 @@ llmagent.WithMaxHistoryRuns(10)  // 限制历史轮次
 
 > **提示**：如果你的 agent 使用了 `web_fetch` 等可能单次返回超大结果的工具，`ContextCompactionOversizedToolResultMaxTokens` 尤为重要——它能防止单个 tool result 吃光整个 context window，即使该 result 属于当前正在处理的（受保护的）request。它**默认关闭**，需要显式开启 `WithEnableContextCompaction(true)` 并设置一个正阈值（推荐 `8192`）才会生效。
 
+### 主请求超预算时的异步摘要
+
+即使主请求裁剪后只剩系统提示和最新问题，后台仍可用裁剪前已选入请求的历史更新摘要。当前请求不用等。
+要在后续请求中带上已保存的摘要，设置 `llmagent.WithAddSessionSummary(true)`。
+
+根 LLMAgent 使用 OpenAI Chat Completions 的内置 MiddleOut，并在 MySQL 或 Redis 上启用异步分支摘要后，无需额外开关。
+
+- **摘要范围**：只更新当前分支的摘要，最新一轮保留原文。分段时不拆开工具调用和结果。工具结果只在摘要副本中缩短。第一组完整历史仍装不下时，可用省略标记代替过长的结果正文，继续推进摘要，不改原始记录。
+- **处理进度**：每个任务最多调用摘要模型 2 次（含框架重试）。每段摘要和游标一起保存，后续失败不影响已保存的进度。队列满或 worker 不可用时跳过本次任务，不转同步。普通摘要的回退逻辑不变。
+- **回调**：只改 HTTP 请求不会改变摘要输入。配置了 `PreSummaryHook` 时，重试沿用它处理过的正文。若仍超预算，本段不推进游标。
+- **排查**：`Session summary recovery result` 中的 `bounded_backlog` 表示本次已达到处理上限，仍有积压。`committed_segments` 是已写入的段数，`remaining_events` 是剩余事件数。
+
+**多实例部署**：调用方须保证同一应用、用户和会话的主请求跨实例串行执行。后台任务可以并行，写入时会校验游标，防止旧任务覆盖新进度。
+
+**升级或回滚**：无需迁移数据库。切换前先排空旧版本的摘要任务，避免新旧版本同时为同一会话写摘要。
+
 ## 摘要格式自定义
 
 默认情况下，会话摘要会以包含上下文标签和关于优先考虑当前对话信息的提示进行格式化：
@@ -1703,8 +1719,11 @@ SessionService API，也不新增诊断开关。
 | `persistence_error` | Warn | 后端写入失败 |
 | `stale_write` | Debug | 已存在更新的摘要，后端跳过了本次 payload 写入。这是 set-if-newer 保护下的成功跳过，正常并发下可能发生。Redis zset 路径仍可能刷新 summary key 的 TTL；hashidx 路径保留剩余 TTL。文档不把 TTL 续期写成写入成功 |
 | `unknown_write` | Debug | 后端写入完成且没有 error，但结果无法判定为 stored 或 stale。包括无法识别的 set-if-newer 回复，以及 Mongo nil / 零计数 UpdateResult。这是诊断不确定性，不是业务失败 |
-| `not_stored` | Warn | 摘要已生成，但后端既未写入也未拒绝 |
+| `not_stored` | Info / Warn | 已生成的摘要未写入。MySQL 确认没有匹配的活跃会话时以 Info 记录 `persist_result=not_stored` 和 `persist_reason=active_session_missing`；原因未分类时仍为 Warn |
 | `no_update` | Warn | 已触发的尝试没有产出可存储的摘要 |
+
+`active_session_missing` 表示 MySQL 锁定活跃会话时未匹配到行，不能据此判定软删除、硬删除或过期。
+即使 `updated=true` 且 `boundary_advanced=true`，也不代表摘要已落库。这个诊断不改变返回错误、写入或重试行为。
 
 `model_call_status` 是稳定三态字段，不要把 `unobserved` 当成“模型未被调用”：
 

@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -32,6 +33,8 @@ const stateKey = "trpc_agent.summary.model_visible_view"
 const (
 	// BindingReasonBound marks a view bound to the model request.
 	BindingReasonBound = "bound"
+	// BindingReasonPreTailoring is an authorized view retained for async recovery only.
+	BindingReasonPreTailoring = "bound_pre_tailoring"
 	// BindingReasonAbsent marks a missing model-visible view.
 	BindingReasonAbsent = "absent"
 	// BindingReasonNotFinalized marks a projection that has not yet been
@@ -57,8 +60,10 @@ type contextKey struct{}
 // generic state cloner. Mutations must replace the holder instead of changing
 // the stored view in place.
 type invocationState struct {
-	view               *View
-	bindingInvalidated bool
+	view                 *View
+	bindingInvalidated   bool
+	normalizedAsync      *frozenCandidate
+	preTailoringRejected bool
 }
 
 // Boundary identifies the latest stored event completely represented by the
@@ -79,6 +84,9 @@ type Item struct {
 	EffectiveEvent event.Event
 	Boundary       Boundary
 	RequestIndex   int
+	// CoveredUserAnchor marks a standalone user message already covered by
+	// the current summary, restored only to anchor a model-visible tail.
+	CoveredUserAnchor bool
 }
 
 // View is a snapshot of the session-derived history in one model request.
@@ -96,7 +104,11 @@ type View struct {
 	Bound                  bool
 	// BindingReason explains the current value of Bound. It is set at every
 	// stage that decides or invalidates the binding.
-	BindingReason string
+	BindingReason          string
+	exactBinding           bool
+	preTailoring           bool
+	normalizationAsyncOnly bool
+	preTailoringRun        *PreTailoringRun
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -218,6 +230,7 @@ func bindItemsForTransform(view *View, messages []model.Message) ([]Item, bool) 
 	items := make([]Item, len(view.Items))
 	shift := len(messages) - view.ContentRequestLength
 	previous := -1
+	view.exactBinding = true
 	for i := range view.Items {
 		index := findItem(
 			messages,
@@ -384,6 +397,338 @@ func storeInvalidated(inv *agent.Invocation, view *View, reason string) {
 	})
 }
 
+// CanRetainPreTailoring protects eligibility before the adapter runs. The
+// ordinary finalized view still tracks what the primary model saw.
+func CanRetainPreTailoring(inv *agent.Invocation) bool {
+	v := preTailoringRootView(inv)
+	return v != nil && v.Bound && v.exactBinding
+}
+
+// HasPreTailoringBindingMismatch distinguishes a known view whose authorized
+// items no longer match from an absent, unsupported, or child view.
+func HasPreTailoringBindingMismatch(inv *agent.Invocation) bool {
+	v := preTailoringRootView(inv)
+	return v != nil && (!v.Bound || !v.exactBinding)
+}
+
+func preTailoringRootView(inv *agent.Invocation) *View {
+	if !isPreTailoringRoot(inv) {
+		return nil
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	if !ok || state == nil || state.view == nil {
+		return nil
+	}
+	v := state.view
+	if v.PreviousSummaryInItems || v.SessionID != inv.Session.ID || v.FilterKey != inv.Session.AppName {
+		return nil
+	}
+	return v
+}
+
+func isPreTailoringRoot(inv *agent.Invocation) bool {
+	return inv != nil && inv.Session != nil && inv.ParentMetadata == nil && inv.GetParentInvocation() == nil &&
+		inv.AgentName != "" && inv.Branch == inv.AgentName
+}
+
+// RetainAfterNormalization lets only asynchronous summary read the original
+// bound view across a verified, content-preserving protocol normalization.
+func RetainAfterNormalization(inv *agent.Invocation) {
+	if !CanRetainPreTailoring(inv) {
+		InvalidateBinding(inv)
+		return
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	next := *state.view
+	next.Bound = false
+	next.BindingReason = BindingReasonInvalidated
+	normalized := *state.view
+	normalized.normalizationAsyncOnly = true
+	inv.SetState(stateKey, &invocationState{view: &next, bindingInvalidated: true, normalizedAsync: freezeTailoringCandidate(inv, &normalized)})
+}
+
+// MatchesPreTailoringRequest compares the adapter's input to the already
+// bound history. A model wrapper may have changed it since finalization.
+func MatchesPreTailoringRequest(inv *agent.Invocation, req *model.Request) bool {
+	if req == nil || !CanRetainPreTailoring(inv) {
+		return false
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	for _, item := range state.view.Items {
+		i := item.RequestIndex
+		if i < 0 || i >= len(req.Messages) || !reflect.DeepEqual(item.Message, req.Messages[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// RetainForAsyncRecovery freezes the authorized historical view. Budget
+// pressure tells the caller when to use it, not which history is authorized.
+// It does not change the binding of the ordinary model-visible view.
+func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputProofItem) {
+	if !CanRetainPreTailoring(inv) {
+		return "", nil
+	}
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	retained := *state.view
+	lastUser := len(retained.Items) - 1
+	for lastUser >= 0 && retained.Items[lastUser].Message.Role != model.RoleUser {
+		lastUser--
+	}
+	if lastUser <= 0 {
+		return "", nil
+	}
+	var items []Item
+	var reason string
+	if loaded, ok := agent.GetStateValue[*loadedHistoryState](inv, loadedHistoryStateKey); ok {
+		items, reason = recoverableLoadedHistory(inv, &retained, retained.Items[:lastUser], loaded.history)
+		if reason != "" {
+			return reason, nil
+		}
+	} else {
+		var rejected *summarydiag.InputProofItem
+		items, reason, rejected = recoverableHistory(retained.Items[:lastUser], retained.FilterKey, inv.Branch, retained.PreviousSummary != "")
+		if reason != "" {
+			return "historical_scope_mismatch:" + reason, rejected
+		}
+		items = retainLastChoiceBoundaries(items)
+	}
+	retained.Items = items
+	if len(retained.Items) == 0 {
+		return "", nil
+	}
+	if detail, rejected := toolPairRejection(retained.Items); detail != "" {
+		return "incomplete_historical_tool_group:" + detail, rejected
+	}
+	retained.preTailoring = true
+	retained.preTailoringRun = preTailoringRun(inv)
+	retained.BindingReason = BindingReasonPreTailoring
+	storePreTailoringCandidate(inv, &retained)
+	return "", nil
+}
+
+// One stored event may be projected into multiple adjacent choices. As with
+// loaded-history recovery, only its last item can complete the checkpoint.
+func retainLastChoiceBoundaries(items []Item) []Item {
+	var copyItems []Item
+	for i := 0; i+1 < len(items); i++ {
+		boundary, next := items[i].Boundary, items[i+1].Boundary
+		if boundary.IsZero() || boundary.EventID != next.EventID || !boundary.Timestamp.Equal(next.Timestamp) {
+			continue
+		}
+		if copyItems == nil {
+			copyItems = append([]Item(nil), items...)
+		}
+		copyItems[i].Boundary = Boundary{}
+	}
+	if copyItems != nil {
+		return copyItems
+	}
+	return items
+}
+
+// recoverableHistory validates historical event ownership and removes only
+// previously summarized user anchors from the recovery copy.
+func recoverableHistory(items []Item, filter, branch string, hasPreviousSummary bool) ([]Item, string, *summarydiag.InputProofItem) {
+	var withoutAnchors []Item
+	for i, item := range items {
+		e := item.EffectiveEvent
+		inScope := e.FilterKey == filter && e.Branch == branch &&
+			e.ParentMetadata == nil && e.ParentInvocationID == ""
+		if item.CoveredUserAnchor && item.Boundary.IsZero() && hasPreviousSummary &&
+			inScope && e.ID != "" && item.Message.Role == model.RoleUser {
+			if withoutAnchors == nil {
+				withoutAnchors = make([]Item, 0, len(items)-1)
+				withoutAnchors = append(withoutAnchors, items[:i]...)
+			}
+			continue
+		}
+		if reason := historicalScopeRejection(item, filter, branch); reason != "" {
+			return nil, reason, inputProofItem(i, item)
+		}
+		if withoutAnchors != nil {
+			withoutAnchors = append(withoutAnchors, item)
+		}
+	}
+	if withoutAnchors != nil {
+		return withoutAnchors, "", nil
+	}
+	return items, "", nil
+}
+
+func inputProofItem(index int, item Item) *summarydiag.InputProofItem {
+	role := item.Message.Role
+	switch role {
+	case model.RoleUser, model.RoleAssistant, model.RoleTool, model.RoleSystem:
+	default:
+		role = "other"
+	}
+	return &summarydiag.InputProofItem{Index: index, Role: string(role), FilterKeyEmpty: item.EffectiveEvent.FilterKey == ""}
+}
+
+// Check ownership first: an apparent covered-user marker is not proof of scope.
+func historicalScopeRejection(item Item, filter, branch string) string {
+	e := item.EffectiveEvent
+	switch {
+	case e.FilterKey != filter:
+		return "filter_key_mismatch"
+	case e.Branch != branch:
+		return "branch_mismatch"
+	case e.ParentMetadata != nil:
+		return "parent_metadata_present"
+	case e.ParentInvocationID != "":
+		return "parent_invocation_present"
+	case item.Boundary.EventID == "":
+		if item.CoveredUserAnchor {
+			return "unproven_covered_user_anchor"
+		}
+		return "zero_boundary"
+	case item.Boundary.EventID != e.ID:
+		return "event_id_mismatch"
+	case !item.Boundary.Timestamp.Equal(e.Timestamp):
+		return "timestamp_mismatch"
+	}
+	return ""
+}
+
+// toolPairRejection reports the first existing pairing failure in the
+// retained projection. A missing result at the end has no detecting item.
+func toolPairRejection(items []Item) (string, *summarydiag.InputProofItem) {
+	seen, pending := make(map[string]bool), make(map[string]bool)
+	reject := func(detail string, index int) (string, *summarydiag.InputProofItem) {
+		var proof *summarydiag.InputProofItem
+		if index < len(items) {
+			proof = inputProofItem(index, items[index])
+		} else {
+			proof = &summarydiag.InputProofItem{Index: -1}
+		}
+		count := len(pending)
+		proof.PendingToolCalls = &count
+		return detail, proof
+	}
+	for index, item := range items {
+		m := item.Message
+		if m.Role == model.RoleUser && len(pending) > 0 {
+			return reject("missing_tool_result", index)
+		}
+		for _, call := range m.ToolCalls {
+			if m.Role != model.RoleAssistant || call.ID == "" {
+				return reject("invalid_tool_call", index)
+			}
+			if seen[call.ID] {
+				return reject("duplicate_tool_call", index)
+			}
+			seen[call.ID], pending[call.ID] = true, true
+		}
+		if m.Role == model.RoleTool {
+			if m.ToolID == "" || !pending[m.ToolID] {
+				return reject("unmatched_tool_result", index)
+			}
+			delete(pending, m.ToolID)
+		}
+	}
+	if len(pending) > 0 {
+		return reject("missing_tool_result", len(items))
+	}
+	return "", nil
+}
+
+// MarkPreTailoringRejected remembers an input-proof rejection for this
+// invocation only. Runner need not enqueue the already explained unsafe view.
+func MarkPreTailoringRejected(inv *agent.Invocation) {
+	if inv == nil {
+		return
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	if !ok || state == nil || state.preTailoringRejected {
+		return
+	}
+	next := *state
+	next.preTailoringRejected = true
+	inv.SetState(stateKey, &next)
+}
+
+// PreTailoringRejected reports rejection already diagnosed in the same request.
+func PreTailoringRejected(inv *agent.Invocation) bool {
+	if inv == nil {
+		return false
+	}
+	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
+	return ok && state != nil && state.preTailoringRejected
+}
+
+// SnapshotForAsyncSummary is the sole entry point that may recover the
+// authorized pre-tailoring projection. Synchronous summaries use Snapshot.
+func SnapshotForAsyncSummary(inv *agent.Invocation) (*View, bool) {
+	if v := preTailoringCandidate(inv); v != nil {
+		return cloneView(v), true
+	}
+	if PreTailoringRejected(inv) {
+		return nil, false
+	}
+	if state, _ := agent.GetStateValue[*invocationState](inv, stateKey); state != nil {
+		if v := state.normalizedAsync.checkedView(inv); v != nil {
+			return cloneView(v), true
+		}
+	}
+	return Snapshot(inv)
+}
+
+type ordinaryAsyncViewKey struct{}
+
+// ContextForAsyncSummary keeps the ordinary request view available when
+// dispatch policy declines branch recovery or a normalized view cannot be
+// sent to the async worker. It never upgrades the ordinary view's binding.
+func ContextForAsyncSummary(ctx context.Context, inv *agent.Invocation) context.Context {
+	view, _ := SnapshotForAsyncSummary(inv)
+	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
+	if view == nil && state != nil {
+		view = state.view
+	}
+	if view == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if (view.preTailoring || view.normalizationAsyncOnly) && state != nil && state.view != nil {
+		// Invocation state and the attached view are immutable; retain the
+		// ordinary view without another history copy.
+		ctx = context.WithValue(ctx, ordinaryAsyncViewKey{}, state.view)
+	}
+	return context.WithValue(ctx, contextKey{}, view)
+}
+
+// RestoreOrdinaryAsyncView recovers the original binding, if attached. Missing
+// ordinary input does not authorize a raw fallback.
+func RestoreOrdinaryAsyncView(ctx context.Context) context.Context {
+	view, _ := ctx.Value(ordinaryAsyncViewKey{}).(*View)
+	if view == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, contextKey{}, view)
+}
+
+// IsNormalizationAsyncOnly reports a summary view retained only for an
+// asynchronous worker after harmless model-input normalization.
+func IsNormalizationAsyncOnly(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(contextKey{}).(*View)
+	return v != nil && v.normalizationAsyncOnly
+}
+
+// IsPreTailoring reports whether ctx carries an approved pre-tailoring view.
+func IsPreTailoring(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(contextKey{}).(*View)
+	return v != nil && v.preTailoring
+}
+
 // Snapshot returns an isolated copy of the latest model-visible view.
 func Snapshot(inv *agent.Invocation) (*View, bool) {
 	state, ok := agent.GetStateValue[*invocationState](inv, stateKey)
@@ -402,6 +747,20 @@ func ContextWithView(ctx context.Context, view *View) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, contextKey{}, cloneView(view))
+}
+
+// InheritPreTailoringView preserves the worker's approved recovery source
+// when a callback replaces its context. The stored view is immutable and
+// consumers still get isolated copies through FromContext.
+func InheritPreTailoringView(next, current context.Context) context.Context {
+	if next == nil || current == nil {
+		return next
+	}
+	view, _ := current.Value(contextKey{}).(*View)
+	if view == nil || !view.preTailoring || next.Value(contextKey{}) == view {
+		return next
+	}
+	return context.WithValue(next, contextKey{}, view)
 }
 
 // FromContext returns an isolated model-visible view attached to ctx.
@@ -589,12 +948,14 @@ func bindItems(view *View, messages []model.Message) bool {
 	}
 	shift := len(messages) - view.ContentRequestLength
 	previous := -1
+	view.exactBinding = true
 	for i := range view.Items {
 		item := &view.Items[i]
 		index := findItem(messages, item.Message, item.RequestIndex, shift, previous+1)
 		if index < 0 {
 			return false
 		}
+		view.exactBinding = view.exactBinding && reflect.DeepEqual(item.Message, messages[index])
 		item.RequestIndex = index
 		item.Message = statecopy.Message(messages[index])
 		setEffectiveMessage(&item.EffectiveEvent, item.Message)
