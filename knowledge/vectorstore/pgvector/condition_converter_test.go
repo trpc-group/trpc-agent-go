@@ -32,7 +32,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "name = $%d",
+				cond: `"name" = $%d`,
 				args: []any{"test"},
 			},
 		},
@@ -45,7 +45,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "age = $%d",
+				cond: `"age" = $%d`,
 				args: []any{25},
 			},
 		},
@@ -58,7 +58,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "status != $%d",
+				cond: `"status" != $%d`,
 				args: []any{"active"},
 			},
 		},
@@ -71,7 +71,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "score > $%d",
+				cond: `"score" > $%d`,
 				args: []any{90},
 			},
 		},
@@ -84,7 +84,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "score >= $%d",
+				cond: `"score" >= $%d`,
 				args: []any{80},
 			},
 		},
@@ -97,7 +97,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "price < $%d",
+				cond: `"price" < $%d`,
 				args: []any{100},
 			},
 		},
@@ -110,7 +110,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "price <= $%d",
+				cond: `"price" <= $%d`,
 				args: []any{50},
 			},
 		},
@@ -123,7 +123,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 			},
 			wantErr: false,
 			wantFilter: condConvertResult{
-				cond: "active = $%d",
+				cond: `"active" = $%d`,
 				args: []any{true},
 			},
 		},
@@ -144,7 +144,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				Value:    []string{"Alice", "Bob", "Charlie"},
 			},
 			wantFilter: condConvertResult{
-				cond: "name IN ($%d, $%d, $%d)",
+				cond: `"name" IN ($%d, $%d, $%d)`,
 				args: []any{"Alice", "Bob", "Charlie"},
 			},
 			wantErr: false,
@@ -157,7 +157,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				Value:    `%name%`,
 			},
 			wantFilter: condConvertResult{
-				cond: "name LIKE $%d",
+				cond: `"name" LIKE $%d`,
 				args: []any{`%name%`},
 			},
 			wantErr: false,
@@ -170,7 +170,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				Value:    []int{18, 30},
 			},
 			wantFilter: condConvertResult{
-				cond: "age >= $%d AND age <= $%d",
+				cond: `"age" >= $%d AND "age" <= $%d`,
 				args: []any{18, 30},
 			},
 			wantErr: false,
@@ -183,7 +183,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				Value:    []int{18, 25, 30},
 			},
 			wantFilter: condConvertResult{
-				cond: "age NOT IN ($%d, $%d, $%d)",
+				cond: `"age" NOT IN ($%d, $%d, $%d)`,
 				args: []any{18, 25, 30},
 			},
 			wantErr: false,
@@ -215,7 +215,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(name = $%d) AND (age > $%d)",
+				cond: `("name" = $%d) AND ("age" > $%d)`,
 				args: []any{"test", 25},
 			},
 			wantErr: false,
@@ -238,7 +238,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(status = $%d) OR (score < $%d)",
+				cond: `("status" = $%d) OR ("score" < $%d)`,
 				args: []any{"active", 80},
 			},
 			wantErr: false,
@@ -271,7 +271,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(name = $%d) AND ((status = $%d) OR (score < $%d))",
+				cond: `("name" = $%d) AND (("status" = $%d) OR ("score" < $%d))`,
 				args: []any{"test", "active", 80},
 			},
 			wantErr: false,
@@ -329,7 +329,7 @@ func Test_pgVectorConverter_convertCondition(t *testing.T) {
 				Value:    []any{nil, nil},
 			},
 			wantFilter: condConvertResult{
-				cond: "age >= $%d AND age <= $%d",
+				cond: `"age" >= $%d AND "age" <= $%d`,
 				args: []any{nil, nil},
 			},
 			wantErr: false,
@@ -391,7 +391,7 @@ func Test_pgVectorConverter_buildLogicalCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(name = $%d) AND (age > $%d)",
+				cond: `("name" = $%d) AND ("age" > $%d)`,
 				args: []any{"test", 25},
 			},
 			wantErr: false,
@@ -414,7 +414,7 @@ func Test_pgVectorConverter_buildLogicalCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(status = $%d) OR (score < $%d)",
+				cond: `("status" = $%d) OR ("score" < $%d)`,
 				args: []any{"active", 80},
 			},
 			wantErr: false,
@@ -447,7 +447,7 @@ func Test_pgVectorConverter_buildLogicalCondition(t *testing.T) {
 				},
 			},
 			wantFilter: condConvertResult{
-				cond: "(name = $%d) AND ((status = $%d) OR (score < $%d))",
+				cond: `("name" = $%d) AND (("status" = $%d) OR ("score" < $%d))`,
 				args: []any{"test", "active", 80},
 			},
 			wantErr: false,
@@ -499,7 +499,7 @@ func Test_pgVectorConverter_buildInCondition(t *testing.T) {
 				Value:    []string{"Alice", "Bob", "Charlie"},
 			},
 			wantFilter: condConvertResult{
-				cond: "name IN ($%d, $%d, $%d)",
+				cond: `"name" IN ($%d, $%d, $%d)`,
 				args: []any{"Alice", "Bob", "Charlie"},
 			},
 			wantErr: false,
@@ -512,7 +512,7 @@ func Test_pgVectorConverter_buildInCondition(t *testing.T) {
 				Value:    []int{18, 25, 30},
 			},
 			wantFilter: condConvertResult{
-				cond: "age NOT IN ($%d, $%d, $%d)",
+				cond: `"age" NOT IN ($%d, $%d, $%d)`,
 				args: []any{18, 25, 30},
 			},
 			wantErr: false,
@@ -552,7 +552,7 @@ func Test_pgVectorConverter_buildInCondition(t *testing.T) {
 				Value:    []any{nil, nil},
 			},
 			wantFilter: condConvertResult{
-				cond: "age IN ($%d, $%d)",
+				cond: `"age" IN ($%d, $%d)`,
 				args: []any{nil, nil},
 			},
 			wantErr: false,
@@ -604,7 +604,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    "test",
 			},
 			wantFilter: condConvertResult{
-				cond: "name = $%d",
+				cond: `"name" = $%d`,
 				args: []any{"test"},
 			},
 			wantErr: false,
@@ -617,7 +617,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    25,
 			},
 			wantFilter: condConvertResult{
-				cond: "age = $%d",
+				cond: `"age" = $%d`,
 				args: []any{25},
 			},
 			wantErr: false,
@@ -630,7 +630,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    "active",
 			},
 			wantFilter: condConvertResult{
-				cond: "status != $%d",
+				cond: `"status" != $%d`,
 				args: []any{"active"},
 			},
 			wantErr: false,
@@ -643,7 +643,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    90,
 			},
 			wantFilter: condConvertResult{
-				cond: "score > $%d",
+				cond: `"score" > $%d`,
 				args: []any{90},
 			},
 			wantErr: false,
@@ -656,7 +656,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    80,
 			},
 			wantFilter: condConvertResult{
-				cond: "score >= $%d",
+				cond: `"score" >= $%d`,
 				args: []any{80},
 			},
 			wantErr: false,
@@ -669,7 +669,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    100,
 			},
 			wantFilter: condConvertResult{
-				cond: "price < $%d",
+				cond: `"price" < $%d`,
 				args: []any{100},
 			},
 			wantErr: false,
@@ -682,7 +682,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    50,
 			},
 			wantFilter: condConvertResult{
-				cond: "price <= $%d",
+				cond: `"price" <= $%d`,
 				args: []any{50},
 			},
 			wantErr: false,
@@ -695,7 +695,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    true,
 			},
 			wantFilter: condConvertResult{
-				cond: "active = $%d",
+				cond: `"active" = $%d`,
 				args: []any{true},
 			},
 			wantErr: false,
@@ -708,7 +708,7 @@ func Test_pgVectorConverter_buildComparisonCondition(t *testing.T) {
 				Value:    nil,
 			},
 			wantFilter: condConvertResult{
-				cond: "active = $%d",
+				cond: `"active" = $%d`,
 				args: []any{nil},
 			},
 			wantErr: false,

@@ -12,10 +12,12 @@ package app
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 	"testing"
 
 	clickhouseDrv "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
@@ -603,12 +605,29 @@ func (stubPostgresClient) ExecContext(
 }
 
 func (stubPostgresClient) Query(
-	_ context.Context,
-	_ storagepostgres.HandlerFunc,
-	_ string,
+	ctx context.Context,
+	handle storagepostgres.HandlerFunc,
+	query string,
 	_ ...any,
 ) error {
-	return nil
+	// pgvector loads the server's reserved column names during construction.
+	if !strings.Contains(query, "pg_catalog.pg_get_keywords()") {
+		return nil
+	}
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	mock.ExpectQuery("SELECT word").WillReturnRows(
+		sqlmock.NewRows([]string{"word"}).AddRow("select").AddRow("join"),
+	)
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return handle(rows)
 }
 
 func (stubPostgresClient) Transaction(
