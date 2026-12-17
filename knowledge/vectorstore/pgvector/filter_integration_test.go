@@ -397,3 +397,35 @@ func TestMixedKeyRecallIntegration(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// The old format string collapsed %% into %. Both keys can exist, so checking
+// the affected row count alone would miss an update to the wrong document.
+func TestLiteralMetadataKeyTargetsIntegration(t *testing.T) {
+	vs, ctx := newFilterIntegrationStore(t)
+	keys := []string{"rate%", "rate%%", "折扣.率%", "折扣.率%%"}
+	for i, key := range keys {
+		doc := &document.Document{ID: fmt.Sprintf("doc-%d", i+1), Content: "initial", Metadata: map[string]any{key: "yes"}}
+		require.NoError(t, vs.Add(ctx, doc, []float64{1, 0, 0}))
+	}
+	expected := []string{"initial", "initial", "initial", "initial"}
+	for i, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			cond := searchfilter.Equal("metadata."+key, "yes")
+			q := &vectorstore.SearchQuery{
+				SearchMode: vectorstore.SearchModeFilter,
+				Filter:     &vectorstore.SearchFilter{FilterCondition: cond},
+			}
+			require.Equal(t, []string{fmt.Sprintf("doc-%d", i+1)}, filterIDs(t, ctx, vs, q))
+			n, err := vs.UpdateByFilter(ctx, vectorstore.WithUpdateByFilterCondition(cond),
+				vectorstore.WithUpdateByFilterUpdates(map[string]any{"content": key}))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			expected[i] = key
+			for j, want := range expected {
+				doc, _, err := vs.Get(ctx, fmt.Sprintf("doc-%d", j+1))
+				require.NoError(t, err)
+				require.Equal(t, want, doc.Content, "document %s", doc.ID)
+			}
+		})
+	}
+}

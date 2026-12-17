@@ -192,6 +192,22 @@ If you rename the storage column with `WithMetadataField("attrs")`, the filter s
 
 Filters can use `metadata.` to match an existing empty JSON key. Update targets require a nonempty key.
 
+### Migrating percent signs in saved filters
+
+Earlier versions treated `%%` as one percent sign when formatting SQL. Metadata keys
+now pass through literally. If an application doubled percent signs to work around
+the old behavior, change the saved filter to match the key stored in JSON.
+
+| Key stored in JSON | Field to use after upgrading |
+| --- | --- |
+| `rate%` | `metadata.rate%` |
+| `rate%%` | `metadata.rate%%` |
+
+Both keys can exist. A global replacement could redirect a batch update to a
+different document even when the affected row count stays the same. Before resuming
+batch jobs, compare the selected IDs and updated content on a test copy. Keep
+`LIKE` patterns in comparison values unchanged.
+
 ### Recall with metadata filters
 
 Different keys can share a prepared statement. A generic plan may miss a fixed-key
