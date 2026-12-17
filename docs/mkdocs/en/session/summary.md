@@ -1517,93 +1517,36 @@ If your long sessions frequently contain large tool outputs such as search resul
 
 ### Asynchronous summary under budget pressure
 
-For a root LLMAgent using OpenAI Chat Completions with the built-in MiddleOut
-strategy and asynchronous MySQL or Redis summaries, recovery runs automatically.
-No additional summary recovery option is required. `llmagent.WithAddSessionSummary(true)`
-still controls whether the saved summary is included in later model requests.
+Even if trimming leaves only the system prompt and the latest question, a
+worker can still summarize the history selected for the request before trimming.
+The primary request does not wait. To include the saved summary in later
+requests, set `llmagent.WithAddSessionSummary(true)`.
 
-The primary model still receives the same budget-tailored request. When the
-built-in strategy measures input above its budget, the background worker may
-summarize the already authorized pre-tailoring history. Whether tailoring drops
-whole rounds or uses a minimal suffix does not determine the source for
-recovery. Recovery does not reread raw storage, leaves the newest user turn
-raw, never widens branch or child scope, and cannot use an unbound or rewritten
-history projection. Oversized paired tool results may be shortened in the summary
-copy with an explicit omission marker based on the full rendered budget.
-The original event is not changed.
+No extra switch is needed for a root LLMAgent using built-in MiddleOut with
+OpenAI Chat Completions and asynchronous branch summaries on MySQL or Redis.
 
-The built-in MiddleOut message validator can insert an empty-content
-placeholder even when the request fits the budget. This does not invalidate
-the existing asynchronous summary view. A view retained only for the async
-worker is not used for synchronous fallback when the worker cannot take it.
-Ordinary summary fallback behavior is unchanged. Under budget pressure, it is
-the same bound pre-tailoring history that supplies recovery. A later tool iteration does
-not erase an earlier verified candidate for the same invocation and session.
-An unpaired historical tool group or a mismatch in event ownership is not
-silently treated as valid recovery input.
+- **Scope:** Only the current branch summary is updated. The latest turn stays
+  intact. Each tool call and its result stay in the same segment. Only the
+  summary copy of an oversized tool result may be shortened.
+- **Progress:** Each job makes at most two summary model calls, including
+  framework retries. Each segment saves its summary and cutoff together. Later failures
+  do not undo saved progress. If the queue is full or no worker is available,
+  the job is skipped rather than run synchronously. Ordinary summary fallback
+  is unchanged.
+- **Hooks:** Edits to the HTTP request alone do not affect the summary input.
+  Retries reuse the text edited by `PreSummaryHook`. If it still exceeds the
+  budget, the cutoff does not advance for that segment.
+- **Diagnostics:** In `Session summary recovery result`, `bounded_backlog`
+  means the job reached a limit with work left. Check `committed_segments` for
+  the number of segments saved and `remaining_events` for the remaining backlog.
 
-Use one segment when the whole authorized history fits as-is or with tool
-projection. Otherwise, advance only across a proven safe boundary with complete
-tool groups. Each write saves the summary and cutoff together. Continue only
-after confirmed storage of the expected checkpoint. A stale or ambiguous write,
-or a failed summary request, stops the job without discarding earlier commits.
-Multiple tool results in one invocation can present the same frozen range and
-starting checkpoint. Only after confirmed storage covers the whole target does the worker skip an
-identical job. A failure or a partial write does not suppress a later attempt.
-A different range or starting checkpoint still uses the normal write checks.
-Once recovery has committed a branch checkpoint, later same-cutoff writes
-(including ordinary summaries) keep the first stored text unchanged. A
-strictly later cutoff can still advance it and retains this protection.
-Existing summaries without a recovery commit keep their original behavior.
-The persisted format needs no database migration, but old writers do not honor
-the same-cutoff protection. When deploying or rolling back on a shared store,
-drain old workers before switching, and do not let old and new binaries write
-summaries for the same sessions concurrently. When multiple instances use the
-same store, serialize primary turns for each app, user, and session. Background
-summary workers can still overlap with primary turns; conditional writes prevent
-stale workers from replacing a newer checkpoint. They do not serialize primary
-turns.
+**Multiple instances:** The caller must serialize primary requests across
+instances for the same app, user, and session. Background jobs may overlap.
+Conditional writes prevent stale jobs from overwriting newer progress.
 
-A recovery job makes at most two framework summary model calls. The
-framework’s overflow retry shares this allowance; transport SDK retries do not
-count. A subsequent user turn can read the latest persisted checkpoint without
-waiting for a running slice.
-Synchronous summarization is unchanged. Recovery skips a missing or full
-async queue and does not survive a process restart.
-Recovery still requires binding the request to authorized history before
-tailoring. The summarizer's `BeforeModel` callbacks run on the prepared
-summary request; the framework rechecks the budget before sending it. A
-`PreSummaryHook` runs once per summarization, and a smaller-budget retry
-reuses its edited source text. When this hook is configured, the framework
-does not rebuild a shorter prefix or shorten tool results from the original
-events, since that would discard its edits. If the resulting source text
-does not fit, recovery stops without advancing the cursor. Callbacks may
-change summary input or output, but the saved cursor still refers to the
-history segment selected by the framework, not to the callback's edits. A
-replacement callback context keeps its values but cannot extend the recovery
-job deadline. Cancellation from either context stops the summary.
-
-Existing SDK timeouts, logging middleware and HTTP clients work without
-migration, for example through `openai.WithOpenAIOptions`. The budget
-observation comes from the built-in strategy before any deletion. It does not inspect the HTTP body or later
-callbacks. Recovery summarizes the authorized history projection. For a Runner
-root session read with MySQL or Redis read hooks, the framework records event
-identities and root checkpoint ownership from storage before the hooks run.
-A temporary tool result can close a call and visible child history can be
-context, but a checkpoint names a stored root event. Each segment needs a
-checkpoint newer than the saved one;
-some covered context may appear again on the next read. Apply transformations
-that must also hold for summaries before binding the history.
-An explicit framework-level `messages` override is not eligible for recovery.
-The Runner still enqueues after a qualifying response or complete tool-result
-round. A model failure that produces neither does not initiate recovery.
-
-The versioned `Session summary recovery result` record logs at most one
-abnormal outcome per recovery attempt, with the confirmed segments, remaining
-events and used model calls. It distinguishes proof and dispatch failures from
-a bounded backlog, a no-op or a failure after a partial commit. Bounded backlog
-keeps `reason=budget_exhausted`; `detail` identifies the segment cap or model-call
-limit. The record does not log source text, identifiers or raw errors.
+**Upgrades and rollbacks:** No database migration is needed. Drain the old
+summary workers before switching versions so that old and new workers never
+write summaries for the same session concurrently.
 
 ## Summary Format Customization
 

@@ -524,8 +524,8 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 			for i, m := range args.Request.Messages {
 				if len(m.ToolCalls) == 1 && m.ToolCalls[0].ID == "call-missing" {
 					args.Request.Messages = append(append(append([]model.Message(nil), args.Request.Messages[:i+1]...),
-						model.NewToolMessage("call-missing", "missing_lookup", "IMA SYNTHETIC TOOL ERROR"),
-						model.NewAssistantMessage("IMA SYNTHETIC CANCELLATION")),
+						model.NewToolMessage("call-missing", "missing_lookup", "SYNTHETIC TOOL ERROR"),
+						model.NewAssistantMessage("SYNTHETIC CANCELLATION")),
 						args.Request.Messages[i+1:]...)
 					insertedPlaceholder.Add(1)
 					break
@@ -588,8 +588,8 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 			raw, err := json.Marshal(first)
 			require.NoError(t, err)
 			require.Contains(t, string(raw), "[orphan_tool_call]")
-			require.NotContains(t, string(raw), "IMA SYNTHETIC TOOL ERROR")
-			require.NotContains(t, string(raw), "IMA SYNTHETIC CANCELLATION")
+			require.NotContains(t, string(raw), "SYNTHETIC TOOL ERROR")
+			require.NotContains(t, string(raw), "SYNTHETIC CANCELLATION")
 		} else if normalizeOnly || cropNormalize {
 			require.Len(t, first, 6)
 			require.Equal(t, " ", first[2].Content)
@@ -676,8 +676,8 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		require.Positive(t, callbackRuns.Load())
 		require.Zero(t, insertedPlaceholder.Load(), "the framework already downgraded this orphan before BeforeModel")
 		require.Contains(t, text, "no matching tool result exists")
-		require.NotContains(t, text, "IMA SYNTHETIC TOOL ERROR")
-		require.NotContains(t, text, "IMA SYNTHETIC CANCELLATION")
+		require.NotContains(t, text, "SYNTHETIC TOOL ERROR")
+		require.NotContains(t, text, "SYNTHETIC CANCELLATION")
 	}
 	require.NotContains(t, text, "MIDDLEWARE REWROTE INPUT")
 	for _, want := range []string{"A user fact", "Called tool: lookup", "START FACT", "END FACT", "OLD ROUND END"} {
@@ -741,7 +741,7 @@ func assertMinimalAsyncSummary(t *testing.T, async, rewrite, fitsRaw bool, wireM
 		for _, e := range current.Events {
 			for _, c := range e.Choices {
 				require.NotEqual(t, "call-missing", c.Message.ToolID, "fake result must not have been persisted")
-				require.NotContains(t, c.Message.Content, "IMA SYNTHETIC TOOL ERROR")
+				require.NotContains(t, c.Message.Content, "SYNTHETIC TOOL ERROR")
 				require.NotContains(t, c.Message.Content, "[orphan_tool_call]")
 				for _, call := range c.Message.ToolCalls {
 					rawMissingCall = rawMissingCall || call.ID == "call-missing"

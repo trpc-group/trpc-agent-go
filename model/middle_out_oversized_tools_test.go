@@ -19,10 +19,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/internal/tailoringproof"
 )
 
-// This is a synthetic mechanism check, not a reconstruction of IMA logs.
-// No production per-message token distribution or summary window is assumed.
-func TestMiddleOutSyntheticIMAShapedBudgetCollapse(t *testing.T) {
-	const mainBudget = 178_488
+// The oldest round alone exceeds the budget. The observer must see the
+// original token count even when only the system and latest user messages fit.
+func TestMiddleOutReportsOriginalTokenCountWithOversizedToolResults(t *testing.T) {
+	const mainBudget = 128_000
 	const groups = 124
 	ctx := context.Background()
 	counter := NewSimpleTokenCounter()
@@ -73,10 +73,8 @@ func TestMiddleOutSyntheticIMAShapedBudgetCollapse(t *testing.T) {
 	require.Equal(t, []Message{source[0], source[len(source)-1]}, outbound)
 	require.LessOrEqual(t, count(outbound), mainBudget)
 
-	// A content-only accounting control pinpoints why this workload is worth
-	// testing: projecting just the two tool bodies could leave the other 498
-	// messages and all call/result pairs intact. This does not execute summary
-	// projection or claim equivalence to any provider's token count.
+	// As a control, shortening only the two large tool results makes all
+	// 500 messages fit without dropping a call or its result.
 	bounded := append([]Message(nil), source...)
 	for _, index := range []int{3, 7} {
 		require.Equal(t, RoleTool, bounded[index].Role)
