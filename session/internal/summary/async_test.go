@@ -249,7 +249,7 @@ func TestAsyncSummaryWorker_Stop(t *testing.T) {
 	})
 }
 
-func TestEnqueueJobAsyncOnlyDoesNotFallBackToSync(t *testing.T) {
+func TestEnqueueJobNormalizationUsesOrdinarySyncFallback(t *testing.T) {
 	sess := &session.Session{ID: "session", AppName: "app", UserID: "user"}
 	inv := agent.NewInvocation()
 	inv.Session, inv.AgentName, inv.Branch = sess, "agent", "agent"
@@ -271,7 +271,7 @@ func TestEnqueueJobAsyncOnlyDoesNotFallBackToSync(t *testing.T) {
 		queueFull bool
 		wantSync  bool
 	}{
-		{"async-only-full", asyncOnly, true, false},
+		{"async-only-full", asyncOnly, true, true},
 		{"ordinary-full", ordinary, true, true},
 		{"async-only-admitted", asyncOnly, false, false},
 	} {
@@ -280,7 +280,11 @@ func TestEnqueueJobAsyncOnlyDoesNotFallBackToSync(t *testing.T) {
 			var calls int
 			config := AsyncSummaryConfig{
 				Summarizer: &mockSummarizer{},
-				CreateSummaryFunc: func(context.Context, *session.Session, string, bool) error {
+				CreateSummaryFunc: func(ctx context.Context, _ *session.Session, _ string, _ bool) error {
+					view, ok := summaryview.FromContext(ctx)
+					require.True(t, ok)
+					require.Equal(t, tc.name != "async-only-full", view.Bound)
+					require.Equal(t, !tc.queueFull, summaryview.IsNormalizationAsyncOnly(ctx))
 					calls++
 					return testErr
 				},
@@ -314,6 +318,37 @@ func TestEnqueueJobAsyncOnlyDoesNotFallBackToSync(t *testing.T) {
 			require.Equal(t, 1, calls)
 		})
 	}
+
+	t.Run("no worker uses ordinary full-session fallback", func(t *testing.T) {
+		var targets []string
+		err := CreateSessionSummaryWithCascade(asyncOnly, sess, sess.AppName, false,
+			NewSummaryDispatchPolicy([]string{}, true),
+			func(ctx context.Context, _ *session.Session, target string, _ bool) error {
+				targets = append(targets, target)
+				view, ok := summaryview.FromContext(ctx)
+				require.True(t, ok)
+				require.False(t, view.Bound)
+				require.False(t, summaryview.IsNormalizationAsyncOnly(ctx))
+				return nil
+			})
+		require.NoError(t, err)
+		require.Equal(t, []string{session.SummaryFilterKeyAllContents}, targets)
+	})
+	t.Run("full-session-only dispatch keeps ordinary view", func(t *testing.T) {
+		worker := NewAsyncSummaryWorker(AsyncSummaryConfig{
+			Summarizer:            &mockSummarizer{},
+			SummaryDispatchPolicy: NewSummaryDispatchPolicy([]string{}, true),
+		})
+		queue := make(chan *summaryJob, 1)
+		worker.started, worker.jobChans = true, []chan *summaryJob{queue}
+		require.NoError(t, worker.EnqueueJob(asyncOnly, sess, sess.AppName, false))
+		require.Len(t, queue, 1)
+		ctx := (<-queue).ctx
+		view, ok := summaryview.FromContext(ctx)
+		require.True(t, ok)
+		require.False(t, view.Bound)
+		require.False(t, summaryview.IsNormalizationAsyncOnly(ctx))
+	})
 }
 
 func TestAsyncSummaryWorker_EnqueueJob(t *testing.T) {

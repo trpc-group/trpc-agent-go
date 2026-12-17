@@ -29,7 +29,7 @@ import (
 	isummaryscope "trpc.group/trpc-go/trpc-agent-go/session/internal/summaryscope"
 )
 
-func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session, context.Context) {
+func scopedToolProjectionFixture(t *testing.T, content string, later ...event.Event) (*session.Session, context.Context) {
 	t.Helper()
 	now := time.Unix(900, 0)
 	events := []event.Event{
@@ -44,6 +44,11 @@ func scopedToolProjectionFixture(t *testing.T, content string) (*session.Session
 	}}
 	events[2].Response.Choices[0].Message.ToolID = "lookup-1"
 	events[2].Response.Choices[0].Message.ToolName = "lookup"
+	if len(later) != 0 {
+		latest := events[len(events)-1]
+		latest.Timestamp = later[len(later)-1].Timestamp.Add(time.Second)
+		events = append(append(events[:len(events)-1], later...), latest)
+	}
 	sess := session.NewSession("app", "test", "projection")
 	items := make([]summaryview.Item, len(events))
 	messages := make([]model.Message, len(events))
@@ -375,6 +380,47 @@ func TestPreTailoringBeforeModelStillChecksBudget(t *testing.T) {
 	require.Nil(t, capture.request)
 	require.Equal(t, 2, budget.Remaining())
 	require.Empty(t, sess.State[lastIncludedEventIDKey])
+}
+
+func TestPreTailoringUsesUnchangedPrefixBeforeShorteningFirstGroup(t *testing.T) {
+	const toolResult = "Short tool result with useful detail that should be preserved in full."
+	for _, providerRetry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("providerRetry=%v", providerRetry), func(t *testing.T) {
+			epoch := time.Unix(920, 0)
+			sess, ctx := scopedToolProjectionFixture(t, toolResult,
+				newSummaryPrefixEvent("user2", "response5", "user", model.RoleUser, "second question", epoch),
+				newSummaryPrefixEvent("assistant2", "response6", "root", model.RoleAssistant, "SECOND_GROUP_RESULT", epoch.Add(time.Second)),
+				newSummaryPrefixEvent("user3", "response7", "user", model.RoleUser, "third question", epoch.Add(2*time.Second)),
+				newSummaryPrefixEvent("assistant3", "response8", "root", model.RoleAssistant, strings.Repeat("large tail ", 1000), epoch.Add(3*time.Second)),
+			)
+			capture := &retrySummaryModel{contextWindow: 100_000}
+			prompt := WithPrompt("Conversation: {conversation_text}")
+			sizer := NewSummarizer(capture, prompt).(*sessionSummarizer)
+			budget := summaryPrefixRequestTokens(t, sizer, sess.Events[:6]) + 32
+			wantCalls := 1
+			if providerRetry {
+				budget = summaryPrefixRequestTokens(t, sizer, sess.Events[:8])
+				capture.responses = append(capture.responses, &model.Response{
+					Done: true, Error: &model.ResponseError{Type: "context_length_exceeded"},
+				})
+				wantCalls++
+			}
+			capture.inputBudget = budget
+			capture.responses = append(capture.responses, &model.Response{
+				Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("compacted")}},
+			})
+			s := NewSummarizer(capture, prompt, WithRequestInputTokenBudget(budget))
+			_, err := s.Summarize(ctx, sess)
+			require.NoError(t, err)
+			require.Len(t, capture.requests, wantCalls)
+			text := capture.requests[wantCalls-1].Messages[0].Content
+			require.Contains(t, text, toolResult)
+			require.Contains(t, text, "SECOND_GROUP_RESULT")
+			require.NotContains(t, text, summaryToolMiddleOmitted)
+			require.NotContains(t, text, summaryToolPayloadOmitted)
+			require.Equal(t, "assistant2", string(sess.State[lastIncludedEventIDKey]))
+		})
+	}
 }
 
 func TestPreTailoringReportsMeasuredSingleGroup(t *testing.T) {

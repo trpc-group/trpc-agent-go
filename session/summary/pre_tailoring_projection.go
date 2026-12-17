@@ -47,15 +47,9 @@ func (s *sessionSummarizer) projectToolResults(
 	if len(mapped) == 0 {
 		return nil, nil
 	}
-	last, first := mapped[len(mapped)-1], mapped[0]
-	request, err := s.projectToolResultsThrough(ctx, source, budget, last, first == last)
-	if err != nil || request != nil || first == last {
-		return request, err
-	}
-	// Ordinary safe prefix cannot progress when the first complete group
-	// itself has an oversized tool result. Try that group as a final bounded
-	// fallback, leaving every later event raw.
-	return s.projectToolResultsThrough(ctx, source, budget, first, true)
+	// If the full projection cannot fit, let the caller try an unchanged
+	// complete prefix before shortening just the first group.
+	return s.projectToolResultsThrough(ctx, source, budget, mapped[len(mapped)-1], len(mapped) == 1)
 }
 
 func mappedToolProjectionEnds(source *summarySource) []int {

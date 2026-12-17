@@ -964,10 +964,20 @@ func CreateSessionSummaryWithCascade(
 		ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
+	ctx = contextForOrdinarySummaryFallback(ctx)
 	if summaryview.IsNormalizationAsyncOnly(ctx) {
 		return nil
 	}
 	return createSessionSummaryWithCascade(ctx, sess, filterKey, force, policy, createSummaryFunc)
+}
+
+// Keep the original binding when a normalization-only view cannot be used
+// asynchronously. Do not use that special view or invent a new binding.
+func contextForOrdinarySummaryFallback(ctx context.Context) context.Context {
+	if summaryview.IsNormalizationAsyncOnly(ctx) {
+		return summaryview.RestoreOrdinaryAsyncView(ctx)
+	}
+	return ctx
 }
 
 func createSessionSummaryWithCascade(

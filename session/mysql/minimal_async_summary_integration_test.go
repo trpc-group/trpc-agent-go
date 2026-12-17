@@ -1491,14 +1491,18 @@ func TestBoundedAsyncSummaryMySQLDefaultBudgetPerJob(t *testing.T) {
 
 func TestPreTailoringSingleInvocationMultiToolMySQL(t *testing.T) {
 	t.Run("confirmed range suppresses duplicates", func(t *testing.T) {
-		assertPreTailoringMultiToolMySQL(t, false)
+		assertPreTailoringMultiToolMySQL(t, false, 2)
 	})
 	t.Run("failed first job permits next attempt", func(t *testing.T) {
-		assertPreTailoringMultiToolMySQL(t, true)
+		assertPreTailoringMultiToolMySQL(t, true, 2)
 	})
 }
 
-func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool) {
+func TestPreTailoringSingleInvocationPartiallyCommittedMySQL(t *testing.T) {
+	assertPreTailoringMultiToolMySQL(t, false, 4)
+}
+
+func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool, oldTurns int) {
 	t.Helper()
 	dsn := mysqlIntegrationDSN(t)
 	ctx := summaryIntegrationContext(t)
@@ -1541,11 +1545,12 @@ func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool) {
 		summary.WithEventThreshold(100), summary.WithRequestInputTokenBudget(summaryBudget))))
 	require.NoError(t, err)
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "multitool"}
-	t.Cleanup(func() { svc.asyncWorker.Stop(); ; require.NoError(t, svc.Close()) })
+	t.Cleanup(func() { svc.asyncWorker.Stop(); require.NoError(t, svc.Close()) })
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
 	var expectedID string
-	for i := 1; i <= 2; i++ {
+	timestamp := sess.CreatedAt.Add(time.Millisecond)
+	for i := 1; i <= oldTurns; i++ {
 		turn := fmt.Sprintf("seed-%d", i)
 		for _, msg := range []model.Message{
 			model.NewUserMessage(fmt.Sprintf("seedmark%d ", i) + strings.Repeat("word ", 1200)),
@@ -1556,10 +1561,14 @@ func assertPreTailoringMultiToolMySQL(t *testing.T, retryFirst bool) {
 				author = "user"
 			}
 			e := event.New(turn, author)
+			e.Timestamp = timestamp
+			timestamp = timestamp.Add(time.Millisecond)
 			e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", turn
 			e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion, Choices: []model.Choice{{Message: msg}}}
 			require.NoError(t, svc.AppendEvent(ctx, sess, e))
-			expectedID = e.ID
+			if i == 2 {
+				expectedID = e.ID
+			}
 		}
 	}
 	primary := openai.New("gpt-4o-mini", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL),

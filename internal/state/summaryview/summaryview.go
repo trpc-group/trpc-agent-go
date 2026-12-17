@@ -678,8 +678,8 @@ func SnapshotForAsyncSummary(inv *agent.Invocation) (*View, bool) {
 type ordinaryAsyncViewKey struct{}
 
 // ContextForAsyncSummary keeps the ordinary request view available when
-// dispatch policy declines branch recovery or that recovery fails input proof.
-// It never upgrades the binding of the ordinary view.
+// dispatch policy declines branch recovery or a normalized view cannot be
+// sent to the async worker. It never upgrades the ordinary view's binding.
 func ContextForAsyncSummary(ctx context.Context, inv *agent.Invocation) context.Context {
 	view, _ := SnapshotForAsyncSummary(inv)
 	state, _ := agent.GetStateValue[*invocationState](inv, stateKey)
@@ -692,7 +692,7 @@ func ContextForAsyncSummary(ctx context.Context, inv *agent.Invocation) context.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if view.preTailoring && state != nil && state.view != nil {
+	if (view.preTailoring || view.normalizationAsyncOnly) && state != nil && state.view != nil {
 		// Invocation state and the attached view are immutable; retain the
 		// ordinary view without another history copy.
 		ctx = context.WithValue(ctx, ordinaryAsyncViewKey{}, state.view)
@@ -700,8 +700,8 @@ func ContextForAsyncSummary(ctx context.Context, inv *agent.Invocation) context.
 	return context.WithValue(ctx, contextKey{}, view)
 }
 
-// RestoreOrdinaryAsyncView leaves recovery untouched if the original ordinary
-// request view was not attached. Missing proof does not authorize a raw fallback.
+// RestoreOrdinaryAsyncView recovers the original binding, if attached. Missing
+// ordinary input does not authorize a raw fallback.
 func RestoreOrdinaryAsyncView(ctx context.Context) context.Context {
 	view, _ := ctx.Value(ordinaryAsyncViewKey{}).(*View)
 	if view == nil {

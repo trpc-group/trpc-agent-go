@@ -321,7 +321,7 @@ func TestPreTailoringQueueAndWorkerFailuresAreDistinct(t *testing.T) {
 	}
 }
 
-func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
+func TestPreTailoringRunSkipsOnlySupersededRange(t *testing.T) {
 	job, original := asyncApprovedJob(t)
 	var starts []summaryview.Boundary
 	var expectedTexts []string
@@ -361,17 +361,17 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 	}
 
 	require.ErrorIs(t, worker.runJob(withEnd(2, job.session)), temporary)
-	// An initial failure cannot complete a range. The second attempt covers
-	// and persists the whole range; only then is the identical job skipped.
+	// An initial failure cannot supersede the old checkpoint. Retry before
+	// skipping the identical job.
 	require.NoError(t, worker.runJob(withEnd(2, job.session)))
 	require.NoError(t, worker.runJob(withEnd(2, job.session)))
 	require.Len(t, starts, 2)
 
-	// A different range may advance, but a bounded partial write is not
-	// proof of completion. It must not suppress a later job for that range.
+	// A different range may advance. Even a partial write invalidates
+	// later jobs for the identical range with the same old checkpoint.
 	require.NoError(t, worker.runJob(withEnd(6, job.session)))
 	require.NoError(t, worker.runJob(withEnd(6, job.session)))
-	require.Len(t, starts, 6)
+	require.Len(t, starts, 4)
 	require.Equal(t, original.Items[0].Boundary, starts[2])
 	require.Empty(t, expectedTexts[2])
 
@@ -379,13 +379,13 @@ func TestPreTailoringRunSkipsIdenticalConfirmedRangeOnly(t *testing.T) {
 	recreated := job.session.Clone()
 	recreated.CreatedAt = recreated.CreatedAt.Add(time.Second)
 	require.NoError(t, worker.runJob(withEnd(2, recreated)))
-	require.Equal(t, original.Items[0].Boundary, starts[6])
-	require.Empty(t, expectedTexts[6])
+	require.Equal(t, original.Items[0].Boundary, starts[4])
+	require.Empty(t, expectedTexts[4])
 	other := recreated.Clone()
 	other.UserID = "another user"
 	require.NoError(t, worker.runJob(withEnd(2, other)))
-	require.Equal(t, original.Items[0].Boundary, starts[7])
-	require.Empty(t, expectedTexts[7])
+	require.Equal(t, original.Items[0].Boundary, starts[5])
+	require.Empty(t, expectedTexts[5])
 }
 
 func TestPreTailoringWorkerRefusesUnavailableOrMissingProof(t *testing.T) {

@@ -64,10 +64,10 @@ func (p SummaryDispatchPolicy) AllowsFilterKey(filterKey string) bool {
 }
 
 // contextForDispatch retains the original ordinary input when this policy
-// excludes branch recovery. The existing targets still decide whether to run
-// a full-session summary; it never receives the branch recovery view.
+// excludes the branch. A full-session-only target must not use the
+// recovery or normalization-only branch view.
 func (p SummaryDispatchPolicy) contextForDispatch(ctx context.Context, filterKey string) context.Context {
-	if summaryview.IsPreTailoring(ctx) && !p.AllowsFilterKey(filterKey) {
+	if (summaryview.IsPreTailoring(ctx) || summaryview.IsNormalizationAsyncOnly(ctx)) && !p.AllowsFilterKey(filterKey) {
 		return summaryview.RestoreOrdinaryAsyncView(ctx)
 	}
 	return ctx

@@ -82,7 +82,7 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 	if progress != nil {
 		progress.Lock()
 		defer progress.Unlock()
-		if matchesConfirmedRange(progress, writeSession, job.filterKey, initial) {
+		if matchesSupersededRange(progress, writeSession, job.filterKey, initial) {
 			return nil
 		}
 	}
@@ -122,15 +122,18 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 			return nil
 		}
 		result.CommittedSegments++
+		if progress != nil && result.CommittedSegments == 1 {
+			// The old predecessor is now stale even if this job only
+			// committed part of the range. Identical jobs cannot write
+			// from that predecessor again.
+			recordSupersededRange(progress, writeSession, job.filterKey, expected, initial)
+		}
 		next := writeSession.Summaries[job.filterKey]
 		if !advancePreTailoringView(view, next) {
 			result.Reason = "unmapped_boundary"
 			return nil
 		}
 		if len(view.Items) == 0 {
-			if progress != nil {
-				recordConfirmedRange(progress, writeSession, job.filterKey, expected, initial)
-			}
 			return nil
 		}
 	}
@@ -159,9 +162,9 @@ func reportPreTailoringFailureDetail(result *summarydiag.PreTailoringResult, err
 	}
 }
 
-// matchesConfirmedRange only suppresses an identical old request from this
-// invocation. Different ranges or checkpoints still go through the normal CAS.
-func matchesConfirmedRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, items []summaryview.Item) bool {
+// matchesSupersededRange suppresses only an identical job that started from
+// the old checkpoint. Different ranges or checkpoints still use normal CAS.
+func matchesSupersededRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, items []summaryview.Item) bool {
 	if len(p.Range) != len(items) || p.Scope != preTailoringSessionKey(sess) ||
 		!p.Generation.Equal(sess.CreatedAt) || p.FilterKey != filterKey ||
 		!reflect.DeepEqual(p.Checkpoint, sess.Summaries[filterKey]) {
@@ -175,7 +178,7 @@ func matchesConfirmedRange(p *summaryview.PreTailoringRun, sess *session.Session
 	return true
 }
 
-func recordConfirmedRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, expected *session.Summary, items []summaryview.Item) {
+func recordSupersededRange(p *summaryview.PreTailoringRun, sess *session.Session, filterKey string, expected *session.Summary, items []summaryview.Item) {
 	p.Scope, p.Generation, p.FilterKey = preTailoringSessionKey(sess), sess.CreatedAt, filterKey
 	p.Checkpoint, p.Range = expected, make([]summaryview.Boundary, len(items))
 	for i, item := range items {

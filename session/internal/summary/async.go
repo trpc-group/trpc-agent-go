@@ -167,9 +167,8 @@ func (w *AsyncSummaryWorker) EnqueueJob(
 		ReportPreTailoringQueueUnavailable(ctx, enqueueFailure)
 		return nil
 	}
-	// A view retained only for the async worker must not bypass the sync
-	// binding rules when the worker cannot accept it.
-	if summaryview.IsNormalizationAsyncOnly(ctx) {
+	job.ctx = contextForOrdinarySummaryFallback(job.ctx)
+	if summaryview.IsNormalizationAsyncOnly(job.ctx) {
 		return nil
 	}
 	// Fall back to synchronous processing using the same detached context that
