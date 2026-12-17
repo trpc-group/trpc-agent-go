@@ -11,6 +11,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -121,6 +122,11 @@ func (c *Client) QuickSearch(query string, limit int) (*SearchResponse, error) {
 
 // DetailedSearch performs a comprehensive search with all available metadata
 func (c *Client) DetailedSearch(query string, limit int, includeAll bool) (*SearchResponse, error) {
+	return c.DetailedSearchContext(context.Background(), query, limit, includeAll)
+}
+
+// DetailedSearchContext performs a comprehensive search with context propagation.
+func (c *Client) DetailedSearchContext(ctx context.Context, query string, limit int, includeAll bool) (*SearchResponse, error) {
 	if err := validateQuery(query); err != nil {
 		return nil, err
 	}
@@ -130,7 +136,7 @@ func (c *Client) DetailedSearch(query string, limit int, includeAll bool) (*Sear
 	} else {
 		params.Set("srprop", "snippet|titlesnippet|timestamp|wordcount|size")
 	}
-	return c.executeSearch(params)
+	return c.executeSearchContext(ctx, params)
 }
 
 // ExactTitleSearch searches for an exact article title match
@@ -220,9 +226,16 @@ type SearchOptions struct {
 
 // executeSearch is a helper method to execute search requests
 func (c *Client) executeSearch(params url.Values) (*SearchResponse, error) {
+	return c.executeSearchContext(context.Background(), params)
+}
+
+func (c *Client) executeSearchContext(ctx context.Context, params url.Values) (*SearchResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reqURL := fmt.Sprintf("%s?%s", c.baseURL, params.Encode())
 	// Create the HTTP request
-	req, err := http.NewRequest("GET", reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
