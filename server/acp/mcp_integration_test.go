@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,6 +40,17 @@ const (
 	mcpHelperToolEnv   = "ACP_TEST_MCP_TOOL_NAME"
 	mcpHelperBlockEnv  = "ACP_TEST_MCP_BLOCK_FILE"
 )
+
+type applicationHTTPReqHandler struct{}
+
+func (applicationHTTPReqHandler) Handle(
+	ctx context.Context,
+	client *http.Client,
+	request *http.Request,
+) (*http.Response, error) {
+	request.Header.Set("X-Application-Handler", "applied")
+	return client.Do(request.WithContext(ctx))
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv(mcpHelperEnv) == "1" {
@@ -256,6 +269,102 @@ func TestMCPMultipleServersUsePrefixedIsolatedTools(t *testing.T) {
 	require.NoError(t, err)
 	requireProcessExited(t, alphaPIDNumber)
 	requireProcessExited(t, betaPIDNumber)
+}
+
+func TestMCPHTTPToolsAndHeaders(t *testing.T) {
+	originalFactory := mcp.NewHTTPReqHandler
+	t.Cleanup(func() {
+		mcp.NewHTTPReqHandler = originalFactory
+	})
+	mcp.NewHTTPReqHandler = func(
+		string,
+		...mcp.HTTPReqHandlerOption,
+	) mcp.HTTPReqHandler {
+		return applicationHTTPReqHandler{}
+	}
+
+	const (
+		authorization = "Bearer acp-http-secret"
+		apiKey        = "acp-http-api-key"
+		featureFirst  = "first-feature"
+		featureSecond = "second-feature"
+	)
+	mcpServer := mcp.NewServer(
+		"acp-http-test",
+		"1.0.0",
+		mcp.WithStatelessMode(true),
+		mcp.WithPostSSEEnabled(false),
+		mcp.WithGetSSEEnabled(false),
+	)
+	mcpServer.RegisterTool(
+		mcp.NewTool("echo", mcp.WithDescription("Echo a message")),
+		func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			message, _ := request.Params.Arguments["message"].(string)
+			return mcp.NewTextResult(message), nil
+		},
+	)
+	mcpHandler := mcpServer.HTTPHandler()
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		features := request.Header.Values("X-Feature")
+		if request.Header.Get("Authorization") != authorization ||
+			request.Header.Get("X-API-Key") != apiKey ||
+			request.Header.Get("X-Application-Handler") != "applied" ||
+			len(features) != 2 ||
+			features[0] != featureFirst ||
+			features[1] != featureSecond {
+			http.Error(w, "missing MCP credentials", http.StatusUnauthorized)
+			return
+		}
+		mcpHandler.ServeHTTP(w, request)
+	}))
+	defer httpServer.Close()
+
+	server, err := New(
+		&testRunner{},
+		withSessionIDGenerator(func() string { return "mcp-http-session" }),
+	)
+	require.NoError(t, err)
+	protocolAgent := newProtocolAgent(server)
+	t.Cleanup(protocolAgent.shutdown)
+
+	response, err := protocolAgent.NewSession(
+		context.Background(),
+		acpsdk.NewSessionRequest{
+			Cwd: t.TempDir(),
+			McpServers: []acpsdk.McpServer{{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "Remote API",
+					Url:  httpServer.URL + "/mcp",
+					Headers: []acpsdk.HttpHeader{
+						{Name: "Authorization", Value: authorization},
+						{Name: "X-API-Key", Value: apiKey},
+						{Name: "X-Feature", Value: featureFirst},
+						{Name: "X-Feature", Value: featureSecond},
+					},
+				},
+			}},
+		},
+	)
+	require.NoError(t, err)
+
+	protocolAgent.mu.Lock()
+	session := protocolAgent.sessions[string(response.SessionId)]
+	protocolAgent.mu.Unlock()
+	require.NotNil(t, session)
+	result := callTool(
+		t,
+		context.Background(),
+		session.tools,
+		"remote_api_echo",
+		`{"message":"hello over HTTP"}`,
+	)
+	assert.Equal(t, "hello over HTTP", textToolResult(t, result))
+
+	_, err = protocolAgent.CloseSession(
+		context.Background(),
+		acpsdk.CloseSessionRequest{SessionId: response.SessionId},
+	)
+	require.NoError(t, err)
 }
 
 func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {
