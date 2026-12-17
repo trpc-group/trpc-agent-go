@@ -160,6 +160,12 @@ searchfilter.Equal("Title", "Beijing")   // Unquoted identifier, resolves to tit
 searchfilter.Equal(`"Title"`, "Beijing") // Quoted identifier, preserves Title
 ```
 
+Each store reads `pg_catalog.pg_get_keywords()` once during initialization and uses
+the connected server's rules for both filter columns and the configured metadata column.
+For example, PostgreSQL 15 accepts `system_user` as a bare column name. PostgreSQL 16
+and later require `"system_user"`. Recreate the store after a major server upgrade.
+Initialization fails if the keyword list cannot be read or is empty.
+
 Before upgrading, replace qualified names such as `docs.title` with the corresponding
 column name. For computed expressions, use a column that represents the same business value.
 

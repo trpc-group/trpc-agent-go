@@ -11,9 +11,9 @@ package pgvector
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -245,40 +245,75 @@ func TestFilterCustomColumnsIntegration(t *testing.T) {
 	require.Equal(t, "42703", pgErr.Code) // undefined_column
 }
 
-// TestFilterKeywordsIntegration checks the complete server catalog, including
-// keywords that were removed or reclassified since the last generation.
+// TestFilterKeywordsIntegration compares actual conversion with every keyword
+// on the connected server, including words reclassified between major versions.
 func TestFilterKeywordsIntegration(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("PGVECTOR_TEST_DSN"))
-	if dsn == "" {
-		t.Skip("set PGVECTOR_TEST_DSN to compare PostgreSQL keywords")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, dsn)
-	require.NoError(t, err)
-	defer conn.Close(ctx)
-
-	rows, err := conn.Query(ctx, "SELECT word, catcode::text FROM pg_catalog.pg_get_keywords()")
-	require.NoError(t, err)
-	defer rows.Close()
-	var want []string
-	for rows.Next() {
-		var word, category string
-		require.NoError(t, rows.Scan(&word, &category))
-		switch category {
-		case "R", "T":
-			want = append(want, word)
-		case "C", "U":
-			_, err := filterColumn(word)
-			require.NoError(t, err, "column keyword %q (%s)", word, category)
-		default:
-			t.Fatalf("unknown PostgreSQL keyword category %q for %q", category, word)
+	vs, ctx := newFilterIntegrationStore(t)
+	err := vs.client.Query(ctx, func(rows *sql.Rows) error {
+		for rows.Next() {
+			var word, category string
+			if err := rows.Scan(&word, &category); err != nil {
+				return err
+			}
+			_, err := vs.filterConverter.Convert(searchfilter.Equal(strings.ToUpper(word), "v"))
+			switch category {
+			case "R", "T":
+				require.Error(t, err, "bare keyword %q (%s)", word, category)
+			case "C", "U":
+				require.NoError(t, err, "column keyword %q (%s)", word, category)
+			default:
+				t.Fatalf("unknown PostgreSQL keyword category %q for %q", category, word)
+			}
+			_, err = vs.filterConverter.Convert(searchfilter.Equal(pgx.Identifier{word}.Sanitize(), "v"))
+			require.NoError(t, err)
 		}
+		return rows.Err()
+	}, "SELECT word, catcode::text FROM pg_catalog.pg_get_keywords()")
+	require.NoError(t, err)
+
+	// system_user is absent from the PG15 catalog and reserved from PG16.
+	var version int
+	err = vs.client.Query(ctx, func(rows *sql.Rows) error {
+		if !rows.Next() {
+			return sql.ErrNoRows
+		}
+		return rows.Scan(&version)
+	}, "SHOW server_version_num")
+	require.NoError(t, err)
+	column := "system_user"
+	if version >= 160000 {
+		column = `"system_user"`
 	}
-	require.NoError(t, rows.Err())
-	slices.Sort(want)
-	require.Equal(t, want, reservedColumns, "review keyword changes for PostgreSQL %s before running go generate",
-		conn.PgConn().ParameterStatus("server_version"))
+	for _, tc := range []struct {
+		name                 string
+		opt                  Option
+		field, value, wantID string
+	}{
+		{"bare", WithNameField(column), "system_user", "doc-2", "doc-2"},
+		{"quoted", WithNameField(column), `"system_user"`, "doc-2", "doc-2"},
+		{"metadata", WithMetadataField(column), "metadata.department", "IT", "doc-3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, ctx := newFilterIntegrationStore(t, tc.opt)
+			cond := searchfilter.Equal(tc.field, tc.value)
+			q := &vectorstore.SearchQuery{
+				SearchMode: vectorstore.SearchModeFilter,
+				Filter:     &vectorstore.SearchFilter{FilterCondition: cond},
+			}
+			if tc.name == "bare" && version >= 160000 {
+				_, err := store.Search(ctx, q)
+				require.ErrorContains(t, err, "requires double quotes")
+				return
+			}
+			require.Equal(t, []string{tc.wantID}, filterIDs(t, ctx, store, q))
+			n, err := store.UpdateByFilter(ctx, vectorstore.WithUpdateByFilterCondition(cond),
+				vectorstore.WithUpdateByFilterUpdates(map[string]any{"content": "updated"}))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			q.Filter.FilterCondition = searchfilter.Equal("content", "updated")
+			require.Equal(t, []string{tc.wantID}, filterIDs(t, ctx, store, q))
+		})
+	}
 }
 
 // TestMixedKeyRecallIntegration exercises the plan switch that can happen when

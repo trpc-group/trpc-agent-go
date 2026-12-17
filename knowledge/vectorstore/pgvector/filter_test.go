@@ -23,7 +23,7 @@ import (
 )
 
 func TestFilterColumnNames(t *testing.T) {
-	converter := &pgVectorConverter{metadataFieldName: "attrs"}
+	converter := &pgVectorConverter{metadataFieldName: "attrs", reservedColumns: map[string]bool{"select": true}}
 	for _, tc := range []struct{ field, want string }{
 		{"Title", `"title"`}, {`"Title"`, `"Title"`},
 		{"部门名称", `"部门名称"`}, {"ÉTÉ", `"ÉtÉ"`}, {"price$usd", `"price$usd"`},
@@ -149,23 +149,36 @@ func TestFilterConversionPanicReturnsError(t *testing.T) {
 }
 
 func TestFilterKeywords(t *testing.T) {
-	// Binary search requires a strictly ordered list, including after regeneration.
-	require.NotEmpty(t, reservedColumns)
-	require.IsIncreasing(t, reservedColumns)
-	for _, word := range reservedColumns {
-		_, err := filterColumn(strings.ToUpper(word))
-		require.Error(t, err, "bare keyword %q", word)
-		quoted := `"` + word + `"`
-		got, err := filterColumn(quoted)
+	tc := newTestClient(t)
+	defer tc.Close()
+	ctx := context.Background()
+	tc.expectFilterKeywords()
+	legacy, err := newFilterConverter(ctx, tc.client, "system_user")
+	require.NoError(t, err)
+	tc.mock.ExpectQuery("SELECT word FROM pg_catalog.pg_get_keywords").
+		WillReturnRows(sqlmock.NewRows([]string{"word"}).AddRow("select").AddRow("join").AddRow("system_user"))
+	current, err := newFilterConverter(ctx, tc.client, "system_user")
+	require.NoError(t, err)
+	for _, field := range []string{"SYSTEM_USER", "metadata.team"} {
+		_, err = legacy.Convert(searchfilter.Equal(field, "v"))
 		require.NoError(t, err)
-		require.Equal(t, quoted, got)
+		_, err = current.Convert(searchfilter.Equal(field, "v"))
+		require.Error(t, err)
 	}
-	// Both column-name (C) and unreserved (U) keywords are valid unquoted.
-	for _, word := range []string{"between", "name"} {
-		got, err := filterColumn(word)
+	for _, c := range []*pgVectorConverter{legacy, current} {
+		_, err = c.filterColumn("JOIN")
+		require.Error(t, err)
+		got, err := c.filterColumn(`"system_user"`)
 		require.NoError(t, err)
-		require.Equal(t, `"`+word+`"`, got)
+		require.Equal(t, `"system_user"`, got)
 	}
+	tc.mock.ExpectQuery("SELECT word").WillReturnRows(sqlmock.NewRows([]string{"word"}))
+	_, err = newFilterConverter(ctx, tc.client, "metadata")
+	require.ErrorContains(t, err, "empty server keyword list")
+	tc.mock.ExpectQuery("SELECT word").WillReturnError(sql.ErrConnDone)
+	_, err = newFilterConverter(ctx, tc.client, "metadata")
+	require.ErrorIs(t, err, sql.ErrConnDone)
+	tc.AssertExpectations(t)
 }
 
 func TestVectorFilterPlanScope(t *testing.T) {

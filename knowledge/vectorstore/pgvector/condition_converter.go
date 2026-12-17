@@ -10,6 +10,8 @@
 package pgvector
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -22,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/searchfilter"
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/source"
 	"trpc.group/trpc-go/trpc-agent-go/log"
+	"trpc.group/trpc-go/trpc-agent-go/storage/postgres"
 )
 
 var comparisonOperators = map[string]string{
@@ -42,6 +45,31 @@ type condConvertResult struct {
 // pgVectorConverter converts a filter condition to a postgres vector query.
 type pgVectorConverter struct {
 	metadataFieldName string
+	reservedColumns   map[string]bool
+}
+
+// Load the connected server's keyword rules once per store. For example,
+// system_user became reserved in PostgreSQL 16. Never share this map across stores.
+func newFilterConverter(ctx context.Context, client postgres.Client, metadataFieldName string) (*pgVectorConverter, error) {
+	const query = "SELECT word FROM pg_catalog.pg_get_keywords() WHERE catcode IN ('R', 'T')"
+	reserved := make(map[string]bool)
+	err := client.Query(ctx, func(rows *sql.Rows) error {
+		for rows.Next() {
+			var word string
+			if err := rows.Scan(&word); err != nil {
+				return err
+			}
+			reserved[word] = true
+		}
+		return rows.Err()
+	}, query)
+	if err != nil {
+		return nil, fmt.Errorf("pgvector load column keywords: %w", err)
+	}
+	if len(reserved) == 0 {
+		return nil, fmt.Errorf("pgvector: empty server keyword list")
+	}
+	return &pgVectorConverter{metadataFieldName: metadataFieldName, reservedColumns: reserved}, nil
 }
 
 // Convert converts a filter condition to a postgres vector query filter.
@@ -63,12 +91,8 @@ var (
 	quotedColumn = regexp.MustCompile(`^"([^"]|"")+"$`)
 )
 
-// Regenerate from a PostgreSQL 16 database selected by PGVECTOR_TEST_DSN.
-// Verify the result with TestFilterKeywordsIntegration before committing.
-//go:generate go run gen_keywords.go
-
 // filterColumn returns a quoted column for a condition format string.
-func filterColumn(name string) (string, error) {
+func (c *pgVectorConverter) filterColumn(name string) (string, error) {
 	if !utf8.ValidString(name) || strings.IndexByte(name, 0) >= 0 {
 		return "", fmt.Errorf("invalid filter column")
 	}
@@ -82,7 +106,7 @@ func filterColumn(name string) (string, error) {
 			return r
 		}, name)
 		// Implicitly quoting a keyword could change its meaning.
-		if _, reserved := slices.BinarySearch(reservedColumns, name); reserved {
+		if c.reservedColumns[name] {
 			return "", fmt.Errorf("reserved filter column requires double quotes")
 		}
 	case quotedColumn.MatchString(name):
@@ -105,7 +129,7 @@ func (c *pgVectorConverter) convertFieldName(field string) (*condConvertResult, 
 		}
 		field = c.metadataFieldName
 	}
-	column, err := filterColumn(field)
+	column, err := c.filterColumn(field)
 	if err != nil {
 		return nil, err
 	}

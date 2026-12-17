@@ -136,9 +136,8 @@ func New(opts ...Option) (*VectorStore, error) {
 	}
 
 	vs := &VectorStore{
-		client:          client,
-		option:          option,
-		filterConverter: &pgVectorConverter{metadataFieldName: option.metadataFieldName},
+		client: client,
+		option: option,
 	}
 
 	if err := vs.initDB(context.Background()); err != nil {
@@ -186,6 +185,11 @@ func (vs *VectorStore) initDB(ctx context.Context) error {
 		}
 	}
 
+	converter, err := newFilterConverter(ctx, vs.client, vs.option.metadataFieldName)
+	if err != nil {
+		return err
+	}
+	vs.filterConverter = converter
 	return nil
 }
 
