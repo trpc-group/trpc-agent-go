@@ -167,7 +167,7 @@ pgVS, err := vectorpgvector.New(
 | **Vector Search** | ❌ | 仅使用向量索引 |
 | **Keyword Search** | ✅ 必需 | 依赖 PostgreSQL `tsvector` 全文索引 |
 | **Hybrid Search** | ✅ 必需 | 同时使用向量索引和 `tsvector` 索引 |
-| **Filter Search** | ❌ | 仅过滤元数据 |
+| **Filter Search** | ❌ | 按 ID、元数据或字段条件过滤 |
 
 **如果未启用 `WithEnableTSVector(true)`**:
 
@@ -403,14 +403,28 @@ SELECT *,
        0.0 as text_score,
        1.0 as score
 FROM table_name
-WHERE [metadata filters]
+WHERE [filters]
 ORDER BY created_at DESC
 LIMIT 10
 ```
 
 **说明**:
-- 纯元数据过滤，不涉及向量或文本相似度
+- 按条件过滤，不计算向量或文本相似度
 - 所有结果 `score = 1.0`（因为都满足过滤条件）
 - 按创建时间降序排序
+
+#### 过滤字段
+
+`Search` 和 `UpdateByFilter` 的 `FilterCondition` 中，每个字段表示一个列名或一个元数据键。
+例如，按自定义列筛选可用 `searchfilter.Equal("status", "published")`，
+按元数据键筛选可用 `searchfilter.Equal("metadata.department", "HR")`。所有搜索模式都遵循这些规则。
+
+- 未加引号的 `Title` 对应 `title`，显式引用的 `"Title"` 保留大小写。
+  升级前请将表限定名和表达式改为单个列名。字段无效时，整次操作返回错误。
+- `metadata.` 后的内容是一个完整键，可包含点号或为空字符串。
+  使用 `WithMetadataField("attrs")` 时，仍按 `metadata.department` 筛选，
+  更新目标写作 `attrs.department`。更新目标的键不能为空。
+- 元数据键通过参数绑定。依赖固定键表达式索引的服务，应复测在同一连接上查询不同键时的执行计划。
+  应用仍需校验字段权限和租户访问范围。
 
 ---

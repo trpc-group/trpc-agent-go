@@ -1058,6 +1058,9 @@ func (vs *VectorStore) buildQueryFilter(qb queryFilterBuilder, cond *vectorstore
 		return err
 	}
 
+	if filter == nil || strings.TrimSpace(filter.cond) == "" {
+		return errors.New("pgvector: empty converted filter")
+	}
 	qb.addFilterCondition(filter)
 
 	return nil

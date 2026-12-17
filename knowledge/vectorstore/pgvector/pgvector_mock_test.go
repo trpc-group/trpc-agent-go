@@ -162,7 +162,7 @@ func newTestVectorStore(t *testing.T, opts ...Option) (*VectorStore, *testClient
 	vs := &VectorStore{
 		client:          tc.client,
 		option:          option,
-		filterConverter: &pgVectorConverter{},
+		filterConverter: &pgVectorConverter{metadataFieldName: option.metadataFieldName},
 	}
 
 	// Initialize DB (will use our mocked expectations)
@@ -254,7 +254,7 @@ func newTestVectorStoreWithTSVector(t *testing.T, opts ...Option) (*VectorStore,
 	vs := &VectorStore{
 		client:          tc.client,
 		option:          option,
-		filterConverter: &pgVectorConverter{},
+		filterConverter: &pgVectorConverter{metadataFieldName: option.metadataFieldName},
 	}
 
 	// Initialize DB (will use our mocked expectations)

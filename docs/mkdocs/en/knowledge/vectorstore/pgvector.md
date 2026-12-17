@@ -167,7 +167,7 @@ pgVS, err := vectorpgvector.New(
 | **Vector Search** | ❌ | Uses vector index only |
 | **Keyword Search** | ✅ Required | Depends on PostgreSQL `tsvector` full-text index |
 | **Hybrid Search** | ✅ Required | Uses both vector index and `tsvector` index |
-| **Filter Search** | ❌ | Metadata filtering only |
+| **Filter Search** | ❌ | Filter by ID, metadata or field conditions |
 
 **If `WithEnableTSVector(true)` is not enabled**:
 
@@ -403,14 +403,31 @@ SELECT *,
        0.0 as text_score,
        1.0 as score
 FROM table_name
-WHERE [metadata filters]
+WHERE [filters]
 ORDER BY created_at DESC
 LIMIT 10
 ```
 
 **Description**:
-- Pure metadata filtering, no vector or text similarity involved
+- Applies filters without computing vector or text similarity
 - All results have `score = 1.0` (as they all satisfy the filter conditions)
 - Sorted by creation time in descending order
+
+#### Filter fields
+
+For `Search` and `UpdateByFilter`, each field in a `FilterCondition` names one
+column or one metadata key. For example, use `searchfilter.Equal("status", "published")`
+for a custom column and `searchfilter.Equal("metadata.department", "HR")`
+for a metadata key. This applies to every search mode.
+
+- A bare `Title` resolves to `title`. Use `"Title"` for an exact mixed-case column.
+  Replace qualified names and expressions with a single column name before upgrading.
+  If a field is invalid, the whole operation fails.
+- The text after `metadata.` is one key, including dots or an empty string.
+  With `WithMetadataField("attrs")`, filter by `metadata.department` and use
+  `attrs.department` as the update target. Update targets require a nonempty key.
+- Metadata keys are bound as parameters. If your service relies on an expression
+  index for a fixed key, check query plans when reusing connections across keys.
+  Keep authorization checks for allowed fields and tenant access in the application.
 
 ---

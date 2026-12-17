@@ -1088,17 +1088,16 @@ func TestVectorStore_UpdateByFilter(t *testing.T) {
 	})
 
 	t.Run("update_with_custom_metadata_prefix", func(t *testing.T) {
-		vs, tc := newTestVectorStore(t)
+		vs, tc := newTestVectorStore(t, WithMetadataField("attrs"))
 		defer tc.Close()
 
 		tc.mock.ExpectExec("UPDATE documents SET").
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		// Use custom metadata field name prefix (default is "metadata")
 		rowsAffected, err := vs.UpdateByFilter(context.Background(),
 			vectorstore.WithUpdateByFilterDocumentIDs([]string{"doc1"}),
 			vectorstore.WithUpdateByFilterUpdates(map[string]any{
-				"metadata.custom_field": "custom_value",
+				"attrs.custom_field": "custom_value",
 			}),
 		)
 		require.NoError(t, err)

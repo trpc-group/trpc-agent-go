@@ -1,0 +1,245 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2025 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package pgvector
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/document"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/searchfilter"
+	"trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore"
+)
+
+// Set PGVECTOR_TEST_DSN to run against a disposable database with pgvector.
+func newFilterIntegrationStore(t *testing.T, opts ...Option) (*VectorStore, context.Context) {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("PGVECTOR_TEST_DSN"))
+	if dsn == "" {
+		t.Skip("set PGVECTOR_TEST_DSN to test pgvector filters")
+	}
+	table := fmt.Sprintf("filter_test_%d", time.Now().UnixNano())
+	opts = append(opts, WithPGVectorClientDSN(dsn), WithTable(table), WithIndexDimension(3))
+	vs, err := New(opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := vs.client.ExecContext(ctx, "DROP TABLE IF EXISTS "+table)
+		require.NoError(t, vs.Close())
+		require.NoError(t, err)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	for i, meta := range []map[string]any{
+		{"department": "HR", "year": "2025", "": "first", "topic": "policy"},
+		{
+			"department": "HR", "year": "2026", "topic": "policy",
+			"version.2026": "v", "客户's %d": "v", strings.Repeat("k", 129): "v", "0": "v",
+		},
+		{"department": "IT", "year": 2026, "topic": "manual", "": nil},
+		{"department": "Finance", "year": "2026", "topic": "budget"},
+	} {
+		id := fmt.Sprintf("doc-%d", i+1)
+		err := vs.Add(ctx, &document.Document{ID: id, Name: id, Content: "company policy", Metadata: meta}, []float64{1, 0, 0})
+		require.NoError(t, err)
+	}
+	return vs, ctx
+}
+
+func filterIDs(t *testing.T, ctx context.Context, vs *VectorStore, q *vectorstore.SearchQuery) []string {
+	t.Helper()
+	result, err := vs.Search(ctx, q)
+	require.NoError(t, err)
+	var ids []string
+	for _, doc := range result.Results {
+		ids = append(ids, doc.Document.ID)
+	}
+	return ids
+}
+
+func TestFilterSearchIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   vectorstore.SearchMode
+		fusion HybridFusionMode
+	}{
+		{"filter", vectorstore.SearchModeFilter, HybridFusionWeighted},
+		{"vector", vectorstore.SearchModeVector, HybridFusionWeighted},
+		{"keyword", vectorstore.SearchModeKeyword, HybridFusionWeighted},
+		{"weighted", vectorstore.SearchModeHybrid, HybridFusionWeighted},
+		{"rrf", vectorstore.SearchModeHybrid, HybridFusionRRF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs, ctx := newFilterIntegrationStore(t, WithHybridFusionMode(tc.fusion))
+			query := &vectorstore.SearchQuery{
+				SearchMode: tc.mode,
+				Query:      "policy",
+				Vector:     []float64{1, 0, 0},
+				Filter: &vectorstore.SearchFilter{
+					IDs:      []string{"doc-1", "doc-2", "doc-3"},
+					Metadata: map[string]any{"topic": "policy"},
+					FilterCondition: searchfilter.And(
+						searchfilter.Equal("metadata.department", "HR"),
+						searchfilter.Between("metadata.year", "2026", "2027"),
+					),
+				},
+			}
+			require.Equal(t, []string{"doc-2"}, filterIDs(t, ctx, vs, query))
+		})
+	}
+}
+
+func TestFilterMetadataIntegration(t *testing.T) {
+	for _, column := range []string{"metadata", "attrs"} {
+		t.Run(column, func(t *testing.T) {
+			vs, ctx := newFilterIntegrationStore(t, WithMetadataField(column))
+			check := func(cond *searchfilter.UniversalFilterCondition, want ...string) {
+				t.Helper()
+				q := &vectorstore.SearchQuery{SearchMode: vectorstore.SearchModeFilter, Filter: &vectorstore.SearchFilter{FilterCondition: cond}}
+				require.ElementsMatch(t, want, filterIDs(t, ctx, vs, q))
+			}
+			for _, key := range []string{"version.2026", "客户's %d", strings.Repeat("k", 129), "0"} {
+				check(searchfilter.Equal("metadata."+key, "v"), "doc-2")
+			}
+			check(searchfilter.Equal("metadata.", "first"), "doc-1")
+			check(searchfilter.Equal("metadata.missing", "v"))
+			check(searchfilter.Equal("metadata.year", "2026"), "doc-2", "doc-3", "doc-4")
+			check(searchfilter.GreaterThan("metadata.year", "2025"), "doc-2", "doc-3", "doc-4")
+			check(searchfilter.GreaterThanOrEqual("metadata.year", "2026"), "doc-2", "doc-3", "doc-4")
+			check(searchfilter.LessThan("metadata.year", "2026"), "doc-1")
+			check(searchfilter.LessThanOrEqual("metadata.year", "2025"), "doc-1")
+			check(searchfilter.NotEqual("metadata.department", "HR"), "doc-3", "doc-4")
+			check(searchfilter.In("metadata.department", "IT", "Finance"), "doc-3", "doc-4")
+			check(searchfilter.NotIn("metadata.department", "IT", "Finance"), "doc-1", "doc-2")
+			check(searchfilter.Like("metadata.topic", "pol%"), "doc-1", "doc-2")
+			check(searchfilter.NotLike("metadata.topic", "pol%"), "doc-3", "doc-4")
+			check(searchfilter.Or(searchfilter.Equal("name", "doc-1"), searchfilter.Equal("metadata.department", "IT")), "doc-1", "doc-3")
+			n, err := vs.Count(ctx, vectorstore.WithCountFilter(map[string]any{"year": 2026}))
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			page, err := vs.GetMetadata(ctx,
+				vectorstore.WithGetMetadataIDs([]string{"doc-2", "doc-3"}),
+				vectorstore.WithGetMetadataFilter(map[string]any{"department": "HR"}),
+				vectorstore.WithGetMetadataLimit(1))
+			require.NoError(t, err)
+			require.Len(t, page, 1)
+			require.Contains(t, page, "doc-2")
+
+			update := func(key string) (int64, error) {
+				return vs.UpdateByFilter(ctx, vectorstore.WithUpdateByFilterCondition(searchfilter.Equal("metadata.", "first")),
+					vectorstore.WithUpdateByFilterUpdates(map[string]any{column + "." + key: "done"}))
+			}
+			_, err = update("")
+			require.Error(t, err)
+			changed, err := update("status")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, changed)
+			check(searchfilter.Equal("metadata.status", "done"), "doc-1")
+
+			err = vs.DeleteByFilter(ctx, vectorstore.WithDeleteFilter(map[string]any{"department": "IT"}))
+			require.NoError(t, err)
+			check(nil, "doc-1", "doc-2", "doc-4")
+		})
+	}
+}
+
+func TestFilterUpdateIntegration(t *testing.T) {
+	vs, ctx := newFilterIntegrationStore(t)
+	hr := searchfilter.Equal("metadata.department", "HR")
+	update := func(cond *searchfilter.UniversalFilterCondition) (int64, error) {
+		return vs.UpdateByFilter(ctx, vectorstore.WithUpdateByFilterDocumentIDs([]string{"doc-2", "doc-3"}),
+			vectorstore.WithUpdateByFilterCondition(cond), vectorstore.WithUpdateByFilterUpdates(map[string]any{"content": "revised"}))
+	}
+	before, _, err := vs.Get(ctx, "doc-2")
+	require.NoError(t, err)
+	_, err = update(searchfilter.And(hr, searchfilter.Equal("docs.year", "2026")))
+	require.Error(t, err)
+	after, _, err := vs.Get(ctx, "doc-2")
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	n, err := update(searchfilter.Equal("metadata.department", "missing"))
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = update(hr)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	for _, id := range []string{"doc-1", "doc-2", "doc-3", "doc-4"} {
+		doc, _, err := vs.Get(ctx, id)
+		require.NoError(t, err)
+		if id == "doc-2" {
+			require.Equal(t, "revised", doc.Content)
+		} else {
+			require.Equal(t, "company policy", doc.Content)
+		}
+	}
+}
+
+func TestFilterCustomColumnsIntegration(t *testing.T) {
+	// Test PostgreSQL's default 63-byte boundary with an ASCII and a UTF-8 name.
+	asciiName := strings.Repeat("x", 63)
+	utf8Name := strings.Repeat("列", 21)
+	// Read the ID, skipping six stored fields, four extra fields and three scores.
+	build := func(row pgx.Row) (*vectorstore.ScoredDocument, []float64, error) {
+		doc := &document.Document{}
+		var unused [13]any
+		dest := []any{&doc.ID}
+		for i := range unused {
+			dest = append(dest, &unused[i])
+		}
+		if err := row.Scan(dest...); err != nil {
+			return nil, nil, err
+		}
+		return &vectorstore.ScoredDocument{Document: doc}, nil, nil
+	}
+	vs, ctx := newFilterIntegrationStore(t, WithNameField("title"), WithDocBuilder(build))
+	_, err := vs.client.ExecContext(ctx, `ALTER TABLE `+vs.option.table+
+		` ADD "Title" text, ADD 部门名称 text, ADD `+asciiName+` text DEFAULT 'a', ADD `+utf8Name+` text DEFAULT 'b'`)
+	require.NoError(t, err)
+	_, err = vs.client.ExecContext(ctx, `UPDATE `+vs.option.table+` SET "Title" = 'doc-1', 部门名称 = 'doc-3' WHERE id = 'doc-2'`)
+	require.NoError(t, err)
+	for _, tc := range []struct{ field, value, id string }{
+		{"Title", "doc-1", "doc-1"}, {`"Title"`, "doc-1", "doc-2"}, {"部门名称", "doc-3", "doc-2"},
+	} {
+		cond := searchfilter.Equal(tc.field, tc.value)
+		q := &vectorstore.SearchQuery{SearchMode: vectorstore.SearchModeFilter, Filter: &vectorstore.SearchFilter{FilterCondition: cond}}
+		require.Equal(t, []string{tc.id}, filterIDs(t, ctx, vs, q))
+		n, err := vs.UpdateByFilter(ctx,
+			vectorstore.WithUpdateByFilterCondition(cond),
+			vectorstore.WithUpdateByFilterUpdates(map[string]any{"content": tc.field}))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+		q.Filter.FilterCondition = searchfilter.Equal("content", tc.field)
+		require.Equal(t, []string{tc.id}, filterIDs(t, ctx, vs, q))
+	}
+	for _, tc := range []struct{ field, value string }{
+		{asciiName, "a"}, {asciiName + "x", "a"}, {utf8Name, "b"}, {utf8Name + "列", "b"},
+	} {
+		q := &vectorstore.SearchQuery{
+			SearchMode: vectorstore.SearchModeFilter,
+			Filter:     &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal(tc.field, tc.value)},
+		}
+		require.ElementsMatch(t, []string{"doc-1", "doc-2", "doc-3", "doc-4"}, filterIDs(t, ctx, vs, q))
+	}
+	_, err = vs.Search(ctx, &vectorstore.SearchQuery{
+		SearchMode: vectorstore.SearchModeFilter,
+		Filter:     &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("unknown_column", "v")},
+	})
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "42703", pgErr.Code) // undefined_column
+}
