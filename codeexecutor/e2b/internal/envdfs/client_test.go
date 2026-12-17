@@ -133,6 +133,12 @@ func newFilesystemServer(t *testing.T) (*Client, *filesystemHandler) {
 	headers.Set("X-Access-Token", "changed")
 	return client, h
 }
+
+// fixedSource adapts test readers whose reads never block.
+func fixedSource(r io.Reader) func(context.Context) io.Reader {
+	return func(context.Context) io.Reader { return r }
+}
+
 func TestFilesystemProtocolLifecycle(t *testing.T) {
 	c, h := newFilesystemServer(t)
 	ctx := context.Background()
@@ -140,7 +146,7 @@ func TestFilesystemProtocolLifecycle(t *testing.T) {
 	require.Equal(t, connect.CodeAlreadyExists, connect.CodeOf(c.MakeDir(ctx, "/work")))
 	for _, data := range [][]byte{nil, []byte("\x00中文\n__E2B_B64_END__\n"), bytes.Repeat([]byte{0xff, 0x00, 0x0a}, 100000)} {
 		path := "/work/a ?#&+\n中文.bin"
-		require.NoError(t, c.Write(ctx, path, bytes.NewReader(data)))
+		require.NoError(t, c.Write(ctx, path, fixedSource(bytes.NewReader(data))))
 		info, err := c.Stat(ctx, path)
 		require.NoError(t, err)
 		assert.Equal(t, int64(len(data)), info.Size)
@@ -151,7 +157,7 @@ func TestFilesystemProtocolLifecycle(t *testing.T) {
 			assert.Equal(t, int64(len(data)), got.Size)
 			assert.True(t, bytes.Equal(data[:min(int64(len(data)), limit)], got.Content))
 		}
-		require.NoError(t, c.Write(ctx, "/replacement", strings.NewReader("old")))
+		require.NoError(t, c.Write(ctx, "/replacement", fixedSource(strings.NewReader("old"))))
 		require.NoError(t, c.Move(ctx, path, "/replacement"))
 		_, err = c.Stat(ctx, path)
 		assert.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
@@ -171,7 +177,7 @@ func TestConcurrentFiles(t *testing.T) {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			t.Parallel()
 			path := fmt.Sprintf("/file-%d", i)
-			require.NoError(t, c.Write(context.Background(), path, strings.NewReader(path)))
+			require.NoError(t, c.Write(context.Background(), path, fixedSource(strings.NewReader(path))))
 			r, err := c.Read(context.Background(), path, 100)
 			require.NoError(t, err)
 			assert.Equal(t, path, string(r.Content))
@@ -194,7 +200,7 @@ func TestFilesystemErrorsAndNoRetry(t *testing.T) {
 	defer srv.Close()
 	c, err = NewClient(srv.URL, srv.Client(), nil)
 	require.NoError(t, err)
-	err = c.Write(context.Background(), "/file", strings.NewReader("data"))
+	err = c.Write(context.Background(), "/file", fixedSource(strings.NewReader("data")))
 	require.ErrorAs(t, err, &status)
 	assert.Equal(t, 503, status.StatusCode)
 	assert.Len(t, status.Body, 4096)
@@ -211,8 +217,9 @@ func TestClientValidation(t *testing.T) {
 	require.ErrorContains(t, err, "invalid Basic")
 	c, err := NewClient("http://localhost:1234", nil, nil)
 	require.NoError(t, err)
-	require.Error(t, c.Write(nil, "/file", strings.NewReader("data")))
+	require.Error(t, c.Write(nil, "/file", fixedSource(strings.NewReader("data"))))
 	require.Error(t, c.Write(context.Background(), "/file", nil))
+	require.Error(t, c.Write(context.Background(), "/file", fixedSource(nil)))
 	require.Error(t, c.Remove(context.Background(), ""))
 	require.Error(t, c.Move(context.Background(), "/file", "bad\x00path"))
 	_, err = c.Read(context.Background(), "/file", 0)
@@ -227,7 +234,7 @@ func TestClientValidation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = c.Stat(ctx, "/file")
 	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorIs(t, c.Write(ctx, "/file", strings.NewReader("x")), context.Canceled)
+	require.ErrorIs(t, c.Write(ctx, "/file", fixedSource(strings.NewReader("x"))), context.Canceled)
 	require.ErrorIs(t, c.MakeDir(ctx, "/dir"), context.Canceled)
 }
 
@@ -417,7 +424,7 @@ func TestRedirectAndClientConfiguration(t *testing.T) {
 	assert.EqualValues(t, 1, policies.Load())
 	assert.Same(t, originalTransport, supplied.Transport)
 	assert.Equal(t, time.Second, supplied.Timeout)
-	err = c.Write(context.Background(), "/file", strings.NewReader("data"))
+	err = c.Write(context.Background(), "/file", fixedSource(strings.NewReader("data")))
 	require.ErrorContains(t, err, "redirect of a mutation")
 	assert.Zero(t, leaked.Load())
 }
@@ -481,7 +488,7 @@ func TestTransferResponseInterrupted(t *testing.T) {
 				require.ErrorIs(t, err, errRead)
 				assert.Equal(t, "ab", string(result.Content))
 			} else {
-				require.ErrorIs(t, c.Write(context.Background(), "/file", strings.NewReader("data")), errRead)
+				require.ErrorIs(t, c.Write(context.Background(), "/file", fixedSource(strings.NewReader("data"))), errRead)
 			}
 			assert.True(t, body.closed)
 			assert.Equal(t, 1, calls)
@@ -499,7 +506,7 @@ func TestWriteEarlyResponseReleasesSource(t *testing.T) {
 	require.NoError(t, err)
 	source := &countedBody{Reader: strings.NewReader("data")}
 	var status *HTTPError
-	require.ErrorAs(t, c.Write(context.Background(), "/file", source), &status)
+	require.ErrorAs(t, c.Write(context.Background(), "/file", fixedSource(source)), &status)
 	require.Equal(t, http.StatusForbidden, status.StatusCode)
 	// A transport may still be processing the request after returning a response.
 	defer pending.Close()
@@ -507,6 +514,86 @@ func TestWriteEarlyResponseReleasesSource(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	assert.Zero(t, source.read)
 	assert.False(t, source.closed)
+}
+
+type readFunc func([]byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestWriteEarlyResponseStopsActiveRead(t *testing.T) {
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	copied := make(chan error, 1)
+	transport := roundTripper(func(req *http.Request) (*http.Response, error) {
+		go func() {
+			defer req.Body.Close()
+			_, err := io.Copy(io.Discard, req.Body)
+			copied <- err
+		}()
+		select {
+		case <-started:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader("denied")),
+		}, nil
+	})
+	c, err := NewClient("https://envd.test", &http.Client{Transport: transport}, nil)
+	require.NoError(t, err)
+	// The caller's deadline only bounds a broken implementation. The early
+	// response itself must stop the read without canceling the caller.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = c.Write(ctx, "/file", func(readCtx context.Context) io.Reader {
+		return readFunc(func([]byte) (int, error) {
+			close(started)
+			defer close(finished)
+			<-readCtx.Done()
+			return 0, readCtx.Err()
+		})
+	})
+	require.NoError(t, ctx.Err())
+	var status *HTTPError
+	require.ErrorAs(t, err, &status)
+	require.Equal(t, http.StatusForbidden, status.StatusCode)
+	require.Equal(t, "denied", status.Body)
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Write returned while the source was still in use")
+	}
+	select {
+	case err := <-copied:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("transport did not finish reading")
+	}
+}
+
+func TestWriteClientTimeoutStopsActiveRead(t *testing.T) {
+	// This transport cannot return until the source unblocks.
+	transport := roundTripper(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		_, err := io.Copy(io.Discard, req.Body)
+		return nil, err
+	})
+	c, err := NewClient("https://envd.test", &http.Client{Transport: transport, Timeout: 100 * time.Millisecond}, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var readErr error
+	err = c.Write(ctx, "/file", func(readCtx context.Context) io.Reader {
+		return readFunc(func([]byte) (int, error) {
+			<-readCtx.Done()
+			readErr = readCtx.Err()
+			return 0, readErr
+		})
+	})
+	require.NoError(t, ctx.Err())
+	require.ErrorIs(t, readErr, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestWriteReaderFailureAndCancellation(t *testing.T) {
@@ -518,7 +605,7 @@ func TestWriteReaderFailureAndCancellation(t *testing.T) {
 		return nil, err
 	})}, nil)
 	require.NoError(t, err)
-	require.ErrorIs(t, c.Write(context.Background(), "/file", failingReader{readErr}), readErr)
+	require.ErrorIs(t, c.Write(context.Background(), "/file", fixedSource(failingReader{readErr})), readErr)
 	assert.Equal(t, 1, calls)
 
 	started := make(chan struct{})
@@ -533,7 +620,9 @@ func TestWriteReaderFailureAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- c.Write(ctx, "/file", strings.NewReader("partial write may have occurred")) }()
+	go func() {
+		done <- c.Write(ctx, "/file", fixedSource(strings.NewReader("partial write may have occurred")))
+	}()
 	<-started
 	cancel()
 	select {

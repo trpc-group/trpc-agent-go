@@ -134,13 +134,14 @@ func downloadSize(resp *http.Response, limit int64) (size, expected int64, err e
 }
 
 // A transport may still be reading the request after an early response.
-// Releasing the source waits for any active read and prevents later reads.
-type uploadSource struct {
+// Close can race with Read and may be called by both Write and the transport.
+type uploadBody struct {
 	mu     sync.Mutex
 	reader io.Reader
+	cancel context.CancelFunc
 }
 
-func (s *uploadSource) Read(p []byte) (int, error) {
+func (s *uploadBody) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reader == nil {
@@ -149,25 +150,31 @@ func (s *uploadSource) Read(p []byte) (int, error) {
 	return s.reader.Read(p)
 }
 
-func (s *uploadSource) release() {
+func (s *uploadBody) Close() error {
+	// An active Read holds mu until the source sees cancellation.
+	s.cancel()
 	s.mu.Lock()
 	s.reader = nil
 	s.mu.Unlock()
+	return nil
 }
 
 // Write uploads a file using multipart HTTP, creating its parents and replacing
 // existing content according to envd semantics. It does not preserve or set
 // POSIX modes; callers needing specific modes must apply them separately.
-// The caller owns content and must supply a reader that returns promptly when
-// canceled. Write waits for any in-flight Read before returning and never
-// closes content. The caller may reuse it once Write returns.
+//
+// Write rejects a nil source or reader. The source must return promptly and
+// any blocking Read must stop when the context passed to source is canceled.
+// Caller cancellation, HTTP client timeouts, and early responses all stop
+// the upload. Write waits for active reads to finish and never closes the
+// caller's reader. The caller may reuse it as soon as Write returns.
 // A failed write may leave partial content. Mutations are never retried.
-func (c *Client) Write(ctx context.Context, path string, content io.Reader) error {
+func (c *Client) Write(ctx context.Context, path string, source func(context.Context) io.Reader) error {
 	if err := c.validate(ctx, path); err != nil {
 		return err
 	}
-	if content == nil {
-		return errors.New("envd filesystem: nil content reader")
+	if source == nil {
+		return errors.New("envd filesystem: nil upload source")
 	}
 	var framing bytes.Buffer
 	writer := multipart.NewWriter(&framing)
@@ -180,15 +187,32 @@ func (c *Client) Write(ctx context.Context, path string, content io.Reader) erro
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("envd filesystem: multipart footer: %w", err)
 	}
-	source := &uploadSource{reader: content}
-	defer source.release()
-	body := io.MultiReader(bytes.NewReader(prefix), source, bytes.NewReader(framing.Bytes()))
+	// Client.Timeout applies inside Do, but a source can block the transport
+	// itself. Give it the same deadline and a separate cancellation signal so
+	// stopping an upload leaves the response body readable.
+	if timeout := c.httpClient.Timeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	readCtx, stopRead := context.WithCancel(ctx)
+	defer stopRead()
+	content := source(readCtx)
+	if content == nil {
+		return errors.New("envd filesystem: nil content reader")
+	}
+	body := &uploadBody{
+		reader: io.MultiReader(bytes.NewReader(prefix), content, bytes.NewReader(framing.Bytes())),
+		cancel: stopRead,
+	}
 	req, err := c.fileRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	resp, err := c.httpClient.Do(req)
+	// RoundTrip may return before it closes the request body.
+	_ = body.Close()
 	if err != nil {
 		return operationError(ctx, "write", err)
 	}

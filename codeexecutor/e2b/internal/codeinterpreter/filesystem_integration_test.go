@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestIntegrationNativeFilesystem(t *testing.T) {
 			dir := root + "/" + tc.name
 			require.NoError(t, fs.MakeDir(ctx, dir))
 			file := dir + "/input.bin"
-			require.NoError(t, fs.Write(ctx, file, bytes.NewReader(content)))
+			require.NoError(t, fs.Write(ctx, file, func(context.Context) io.Reader { return bytes.NewReader(content) }))
 			info, err := fs.Stat(ctx, file)
 			require.NoError(t, err)
 			require.EqualValues(t, len(content), info.Size)
@@ -70,7 +71,7 @@ func TestIntegrationNativeFilesystem(t *testing.T) {
 			require.Zero(t, result.ExitCode, result.Stderr)
 			require.Equal(t, content, []byte(result.Stdout))
 			moved := dir + "/moved.bin"
-			require.NoError(t, fs.Write(ctx, moved, bytes.NewReader([]byte("old"))))
+			require.NoError(t, fs.Write(ctx, moved, func(context.Context) io.Reader { return bytes.NewReader([]byte("old")) }))
 			require.NoError(t, fs.Move(ctx, file, moved))
 			got, err = fs.Read(ctx, moved, int64(len(content))+1)
 			require.NoError(t, err)
