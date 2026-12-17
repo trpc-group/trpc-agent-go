@@ -1233,8 +1233,8 @@ llmagent.WithAddSessionSummary(true)
 
 - Session summary is **merged into the existing system message** if one exists, or prepended as a new system message if none exists
 - This ensures compatibility with models that require a single system message at the beginning (e.g., Qwen3.5 series)
-- Includes **all incremental events** after the summary point. When a synchronous intra-run summary advances the boundary inside the current invocation, request rebuilding also preserves the current user message and the latest complete pre-boundary tool round as a bounded resume tail
-- Preserves semantic continuity through compressed history, post-boundary events, and the bounded current-invocation resume tail; older covered tool rounds are represented only by the summary
+- Includes **all incremental events** after the summary point. When a synchronous intra-run summary advances the boundary inside the current invocation, request rebuilding preserves the current user message and, if no post-boundary events from the current invocation are retained, restores the latest complete pre-boundary tool round as a bounded resume tail
+- Preserves semantic continuity through compressed history, post-boundary events, and (when no post-boundary continuation exists) the bounded current-invocation resume tail; older covered tool rounds are represented only by the summary
 - **`WithMaxHistoryRuns` parameter is ignored**
 
 #### Summary Injection Mode
@@ -1367,14 +1367,18 @@ summary boundary covers events from the current invocation, the boundary is
 hard for ordinary covered history, but the rebuilt main-agent request keeps:
 
 1. The current invocation's user message.
-2. The latest complete tool round before the boundary, including all calls and
-   matching results in a parallel batch.
+2. The latest complete tool round before the boundary (including all calls and
+   matching results in a parallel batch), **only when no post-boundary events
+   from the current invocation are retained**.
 3. All incremental events after the boundary.
 
-Only that latest complete pre-boundary round is restored; earlier covered tool
-rounds remain represented by the summary. This small resume tail prevents the
-main model from treating a completed tool step as missing and repeating a
-side-effecting call. When context compaction is enabled, each restored tool-call
+When post-boundary events from the current invocation are already retained
+(for example, via `WithSkipRecent`), those live events already provide
+continuation context, so the pre-boundary resume tail is omitted and covered
+tool rounds remain represented only by the summary. Otherwise, only that latest
+complete pre-boundary round is restored; earlier covered tool rounds remain
+represented by the summary. This small resume tail prevents the main model from
+treating a completed tool step as missing and repeating a side-effecting call. When context compaction is enabled, each restored tool-call
 argument payload and each non-kept tool result is checked independently against
 `ContextCompactionToolResultMaxTokens`; only an item that exceeds the threshold
 is replaced with a protocol-preserving placeholder. When context compaction is

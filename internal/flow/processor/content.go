@@ -245,8 +245,9 @@ type contentRequestRuntimeConfig struct {
 }
 
 type projectedHistory struct {
-	messages []model.Message
-	items    []summaryview.Item
+	messages                  []model.Message
+	items                     []summaryview.Item
+	hasCompactedCurrentResult bool
 }
 
 // EventMessageProjector projects one event-derived message into the
@@ -1044,7 +1045,7 @@ func (p *ContentRequestProcessor) sessionHistoryAfterCutoff(
 		req,
 		summaryCutoff,
 	)
-	if p.hasCompactedCurrentInvocationToolResultsAfterCutoff(invocation, summaryCutoff) {
+	if history.hasCompactedCurrentResult {
 		invocation.SetState(contentHasCompactedToolResultsStateKey, true)
 	}
 	return history
@@ -1513,9 +1514,6 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		return projectedHistory{}
 	}
 	filter := inv.GetEventFilterKey()
-	var includedInvocationMessage bool
-
-	var events []event.Event
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
 	rounds := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
@@ -1533,88 +1531,84 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		eventCutoff,
 		toolCallIDsToRestoreByEvent,
 	)
-	resumeTail := p.latestCompleteToolRoundBeforeCutoff(
+
+	events, postCutoff := p.collectIncrementEvents(
 		sessionEvents,
 		inv,
-		req,
 		filter,
 		eventCutoff,
+		nativeToolResults,
+		toolCallIDsToRestoreByEvent,
+		nil,
 	)
-	for i, evt := range sessionEvents {
-		if restored, ok := nativeToolResults[i]; ok {
-			events = append(events, restored)
-			continue
-		}
-		if resumed, ok := resumeTail[i]; ok {
-			events = append(events, resumed)
-			continue
-		}
-		shouldInclude, isInvocationMessage := p.shouldIncludeEvent(
-			evt,
-			i,
+	resultEvents, assistantToolCallPairs := p.prepareIncrementEvents(
+		events,
+		inv,
+		req,
+		rounds,
+	)
+	toolCallRequestIDs := requestIDsWithToolCalls(resultEvents)
+	projectedByEvent := p.projectIncrementEvents(
+		resultEvents,
+		inv,
+		toolCallRequestIDs,
+		nil,
+	)
+
+	hasCompactedCurrentResult := false
+	if !eventCutoff.IsZero() &&
+		!hasProjectedCurrentInvocationContinuation(
+			resultEvents,
+			projectedByEvent,
 			inv,
+			postCutoff,
+		) {
+		resumeTail := p.latestCompleteToolRoundBeforeCutoff(
+			sessionEvents,
+			inv,
+			req,
 			filter,
 			eventCutoff,
 		)
-		if !shouldInclude {
-			restoredEvt, ok := p.restorePreCutoffToolCallEvent(
-				evt,
-				i,
+		if len(resumeTail) > 0 {
+			cache := buildProjectedEventCache(resultEvents, projectedByEvent)
+			events, _ = p.collectIncrementEvents(
+				sessionEvents,
 				inv,
 				filter,
 				eventCutoff,
-				toolCallIDsToRestoreByEvent[i],
+				nativeToolResults,
+				toolCallIDsToRestoreByEvent,
+				resumeTail,
 			)
-			if !ok {
-				continue
-			}
-			evt = restoredEvt
+			resultEvents, assistantToolCallPairs = p.prepareIncrementEvents(
+				events,
+				inv,
+				req,
+				rounds,
+			)
+			toolCallRequestIDs = requestIDsWithToolCalls(resultEvents)
+			projectedByEvent = p.projectIncrementEvents(
+				resultEvents,
+				inv,
+				toolCallRequestIDs,
+				cache,
+			)
+			hasCompactedCurrentResult = eventsHaveCompactedToolResult(resumeTail)
 		}
-		if isInvocationMessage {
-			includedInvocationMessage = true
+		if !hasCompactedCurrentResult {
+			hasCompactedCurrentResult = p.hasCompactedCoveredCurrentInvocationToolResults(
+				sessionEvents,
+				inv,
+				filter,
+				eventCutoff,
+			)
 		}
-		// use error fill message content if message content is empty
-		if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Message.Content == "" && evt.Response.Error != nil {
-			rsp := evt.Response.Clone()
-			rsp.Choices[0].Message.Content = fmt.Sprintf("type: %s, message: %s", rsp.Error.Type, rsp.Error.Message)
-			evt.Response = rsp
-		}
-		events = append(events, evt)
 	}
 
-	// insert invocation message
-	if !includedInvocationMessage && model.HasPayload(inv.Message) {
-		events = p.insertInvocationMessage(events, inv)
-	}
-
-	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
-	resultEvents := p.applyToolTranscriptMode(events, inv)
-	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
-	// Apply compaction to the already timeline-filtered projection. Tool-result
-	// policy (force-clean/keep) and historical passes must run for scoped modes
-	// such as request/invocation, not only when TimelineFilterAll is selected.
-	var stats ContextCompactionStats
-	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
-	resultEvents, stats = compactIncrementEvents(
-		context.Background(),
-		resultEvents,
-		inv.RunOptions.RequestID,
-		inv.InvocationID,
-		compactionCfg,
-	)
-	if stats.ToolResultsCompacted > 0 {
-		log.DebugfContext(
-			context.Background(),
-			"Context compaction omitted %d historical tool results (~%d tokens) for agent %s",
-			stats.ToolResultsCompacted,
-			stats.EstimatedTokensSaved,
-			inv.AgentName,
-		)
-	}
-	rounds.restoreDisplayCalls(resultEvents)
 	history := p.projectHistoryAcrossSummaryCutoff(
 		resultEvents,
+		projectedByEvent,
 		sessionEvents,
 		inv,
 		filter,
@@ -1652,7 +1646,255 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 			history.items[i].Message,
 		)
 	}
+	history.hasCompactedCurrentResult = hasCompactedCurrentResult
 	return history
+}
+
+type postCutoffEventSet struct {
+	ids  map[string]struct{}
+	noID []event.Event
+}
+
+func (s postCutoffEventSet) contains(evt event.Event) bool {
+	if evt.ID != "" {
+		_, ok := s.ids[evt.ID]
+		return ok
+	}
+	for _, candidate := range s.noID {
+		if candidate.RequestID == evt.RequestID &&
+			candidate.InvocationID == evt.InvocationID &&
+			candidate.Author == evt.Author &&
+			candidate.Object == evt.Object &&
+			candidate.Timestamp.Equal(evt.Timestamp) {
+			return true
+		}
+	}
+	return false
+}
+
+type cachedEventProjection struct {
+	evt      event.Event
+	messages []model.Message
+	used     bool
+}
+
+func buildProjectedEventCache(
+	retained []event.Event,
+	projected [][]model.Message,
+) []cachedEventProjection {
+	cache := make([]cachedEventProjection, len(retained))
+	for i, evt := range retained {
+		cache[i] = cachedEventProjection{
+			evt:      evt,
+			messages: projected[i],
+		}
+	}
+	return cache
+}
+
+func takeCachedProjection(
+	cache []cachedEventProjection,
+	evt event.Event,
+) ([]model.Message, bool) {
+	for i := range cache {
+		if cache[i].used {
+			continue
+		}
+		if eventMatchesForProjection(cache[i].evt, evt) {
+			cache[i].used = true
+			return cache[i].messages, true
+		}
+	}
+	return nil, false
+}
+
+func eventMatchesForProjection(a, b event.Event) bool {
+	if a.ID != b.ID ||
+		a.Author != b.Author ||
+		a.RequestID != b.RequestID ||
+		a.InvocationID != b.InvocationID ||
+		a.Object != b.Object ||
+		a.Branch != b.Branch ||
+		!a.Timestamp.Equal(b.Timestamp) {
+		return false
+	}
+	if (a.Response == nil) != (b.Response == nil) {
+		return false
+	}
+	if a.Response == nil {
+		return true
+	}
+	if len(a.Response.Choices) != len(b.Response.Choices) {
+		return false
+	}
+	for i := range a.Response.Choices {
+		if !model.MessagesEqual(
+			a.Response.Choices[i].Message,
+			b.Response.Choices[i].Message,
+		) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *ContentRequestProcessor) collectIncrementEvents(
+	sessionEvents []event.Event,
+	inv *agent.Invocation,
+	filter string,
+	eventCutoff eventHistoryCutoff,
+	nativeToolResults map[int]event.Event,
+	toolCallIDsToRestoreByEvent map[int]map[string]struct{},
+	resumeTail map[int]event.Event,
+) ([]event.Event, postCutoffEventSet) {
+	var (
+		events                    []event.Event
+		includedInvocationMessage bool
+		postCutoff                postCutoffEventSet
+	)
+	for i, evt := range sessionEvents {
+		if restored, ok := nativeToolResults[i]; ok {
+			events = append(events, restored)
+			continue
+		}
+		if resumed, ok := resumeTail[i]; ok {
+			events = append(events, resumed)
+			continue
+		}
+		shouldInclude, isInvocationMessage := p.shouldIncludeEvent(
+			evt,
+			i,
+			inv,
+			filter,
+			eventCutoff,
+		)
+		if !shouldInclude {
+			restoredEvt, ok := p.restorePreCutoffToolCallEvent(
+				evt,
+				i,
+				inv,
+				filter,
+				eventCutoff,
+				toolCallIDsToRestoreByEvent[i],
+			)
+			if !ok {
+				continue
+			}
+			evt = restoredEvt
+		} else if !eventCutoff.excludesEvent(i, evt) {
+			if evt.ID != "" {
+				if postCutoff.ids == nil {
+					postCutoff.ids = make(map[string]struct{})
+				}
+				postCutoff.ids[evt.ID] = struct{}{}
+			} else {
+				postCutoff.noID = append(postCutoff.noID, evt)
+			}
+		}
+		if isInvocationMessage {
+			includedInvocationMessage = true
+		}
+		evt = fillEmptyErrorEventContent(evt)
+		events = append(events, evt)
+	}
+
+	// insert invocation message
+	if !includedInvocationMessage && model.HasPayload(inv.Message) {
+		events = p.insertInvocationMessage(events, inv)
+	}
+	return events, postCutoff
+}
+
+func (p *ContentRequestProcessor) prepareIncrementEvents(
+	events []event.Event,
+	inv *agent.Invocation,
+	req *model.Request,
+	rounds nativeToolRoundBindings,
+) ([]event.Event, map[string]string) {
+	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
+	resultEvents := p.applyToolTranscriptMode(events, inv)
+	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
+	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	// Apply compaction to the already timeline-filtered projection. Tool-result
+	// policy (force-clean/keep) and historical passes must run for scoped modes
+	// such as request/invocation, not only when TimelineFilterAll is selected.
+	var stats ContextCompactionStats
+	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
+	resultEvents, stats = compactIncrementEvents(
+		context.Background(),
+		resultEvents,
+		inv.RunOptions.RequestID,
+		inv.InvocationID,
+		compactionCfg,
+	)
+	if stats.ToolResultsCompacted > 0 {
+		log.DebugfContext(
+			context.Background(),
+			"Context compaction omitted %d historical tool results (~%d tokens) for agent %s",
+			stats.ToolResultsCompacted,
+			stats.EstimatedTokensSaved,
+			inv.AgentName,
+		)
+	}
+	rounds.restoreDisplayCalls(resultEvents)
+	return resultEvents, assistantToolCallPairs
+}
+
+func (p *ContentRequestProcessor) projectIncrementEvents(
+	retained []event.Event,
+	inv *agent.Invocation,
+	toolCallRequestIDs map[string]struct{},
+	cache []cachedEventProjection,
+) [][]model.Message {
+	currentRequestID := inv.RunOptions.RequestID
+	projectedByEvent := make([][]model.Message, len(retained))
+	for i, evt := range retained {
+		if cached, ok := takeCachedProjection(cache, evt); ok {
+			projectedByEvent[i] = cached
+			continue
+		}
+		projectedByEvent[i] = p.projectMessagesForEvent(
+			inv,
+			evt,
+			currentRequestID,
+			toolCallRequestIDs,
+		)
+	}
+	return projectedByEvent
+}
+
+func hasProjectedCurrentInvocationContinuation(
+	retained []event.Event,
+	projectedByEvent [][]model.Message,
+	inv *agent.Invocation,
+	postCutoff postCutoffEventSet,
+) bool {
+	if inv == nil {
+		return false
+	}
+	for i, evt := range retained {
+		if len(projectedByEvent[i]) == 0 {
+			continue
+		}
+		if messageorigin.IsSeedHistory(inv, evt.ID) ||
+			!isCurrentInvocationEvent(evt, inv) ||
+			!postCutoff.contains(evt) {
+			continue
+		}
+		if projectedMessagesHaveContinuation(projectedByEvent[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectedMessagesHaveContinuation(messages []model.Message) bool {
+	for _, msg := range messages {
+		if msg.Role != model.RoleUser && msg.Role != model.RoleSystem {
+			return true
+		}
+	}
+	return false
 }
 
 func sessionEventsSnapshot(sess *session.Session) []event.Event {
@@ -1846,6 +2088,7 @@ func (p *ContentRequestProcessor) canMatchToolRound(
 
 func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 	retained []event.Event,
+	projectedByEvent [][]model.Message,
 	all []event.Event,
 	inv *agent.Invocation,
 	filter string,
@@ -1895,13 +2138,12 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 		)
 		p.observeSyntheticErrorUserMerge(inv, evt, mergedUser, merged)
 	}
-	projectedByEvent := make([][]model.Message, len(retained))
-	for i, evt := range retained {
-		projectedByEvent[i] = p.projectMessagesForEvent(
+	if len(projectedByEvent) != len(retained) {
+		projectedByEvent = p.projectIncrementEvents(
+			retained,
 			inv,
-			evt,
-			currentRequestID,
 			toolCallRequestIDs,
+			nil,
 		)
 	}
 
@@ -2211,8 +2453,9 @@ func addToolCallIDToRestore(
 }
 
 // latestCompleteToolRoundBeforeCutoff returns a bounded resume tail for the
-// most recent completed tool round in the current invocation. Earlier covered
-// rounds remain represented only by the session summary.
+// most recent completed tool round in the current invocation. Callers invoke
+// this fallback only when no model-visible post-cutoff continuation events
+// from the current invocation are retained.
 func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 	events []event.Event,
 	inv *agent.Invocation,
@@ -2248,6 +2491,59 @@ func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 			p.contextCompactionConfigForInvocation(inv, req),
 		),
 	)
+}
+
+func (p *ContentRequestProcessor) hasProjectedCurrentInvocationContinuationAfterCutoff(
+	events []event.Event,
+	inv *agent.Invocation,
+	filter string,
+	cutoff eventHistoryCutoff,
+) bool {
+	if inv == nil || cutoff.IsZero() {
+		return false
+	}
+	for i, evt := range events {
+		if cutoff.excludesEvent(i, evt) {
+			continue
+		}
+		// Check eligibility before inspecting evt.Choices so nil-Response
+		// events are skipped safely.
+		if !p.canMatchToolRound(evt, inv, filter) {
+			continue
+		}
+		if messageorigin.IsSeedHistory(inv, evt.ID) ||
+			!isCurrentInvocationEvent(evt, inv) ||
+			isCurrentInvocationUserMessage(evt, inv) {
+			continue
+		}
+		evt = fillEmptyErrorEventContent(evt)
+		projected := p.projectMessagesForEvent(
+			inv,
+			evt,
+			inv.RunOptions.RequestID,
+			nil,
+		)
+		if projectedMessagesHaveContinuation(projected) {
+			return true
+		}
+	}
+	return false
+}
+
+func fillEmptyErrorEventContent(evt event.Event) event.Event {
+	if evt.Response == nil || len(evt.Response.Choices) == 0 ||
+		evt.Response.Choices[0].Message.Content != "" ||
+		evt.Response.Error == nil {
+		return evt
+	}
+	rsp := evt.Response.Clone()
+	rsp.Choices[0].Message.Content = fmt.Sprintf(
+		"type: %s, message: %s",
+		rsp.Error.Type,
+		rsp.Error.Message,
+	)
+	evt.Response = rsp
+	return evt
 }
 
 func (p *ContentRequestProcessor) isCoveredCurrentInvocationEvent(
@@ -3135,7 +3431,7 @@ func (p *ContentRequestProcessor) omitsSyntheticErrorEvent(
 func requestIDsWithToolCalls(events []event.Event) map[string]struct{} {
 	requestIDs := make(map[string]struct{})
 	for _, evt := range events {
-		if evt.RequestID == "" || len(evt.Choices) == 0 {
+		if evt.RequestID == "" || evt.Response == nil || len(evt.Choices) == 0 {
 			continue
 		}
 		for _, choice := range evt.Choices {
@@ -3463,6 +3759,7 @@ func eventHasProviderData(evt event.Event) bool {
 // current invocation message, including content equality semantics.
 func isStrictInvocationMessage(evt event.Event, inv *agent.Invocation) bool {
 	return inv.RunOptions.RequestID == evt.RequestID &&
+		evt.Response != nil &&
 		len(evt.Choices) > 0 &&
 		invocationMessageEqual(inv.Message, evt.Choices[0].Message)
 }
@@ -3474,6 +3771,7 @@ func isStrictInvocationMessage(evt event.Event, inv *agent.Invocation) bool {
 // from other invocations that may share the same request scope.
 func isCurrentInvocationUserMessage(evt event.Event, inv *agent.Invocation) bool {
 	return isCurrentInvocationEvent(evt, inv) &&
+		evt.Response != nil &&
 		len(evt.Choices) > 0 &&
 		evt.Choices[0].Message.Role == model.RoleUser
 }
@@ -3513,6 +3811,14 @@ func (p *ContentRequestProcessor) hasCompactedCurrentInvocationToolResultsAfterC
 
 	events := sessionEventsSnapshot(inv.Session)
 	eventCutoff := newEventHistoryCutoff(events, cutoff)
+	if p.hasProjectedCurrentInvocationContinuationAfterCutoff(
+		events,
+		inv,
+		filter,
+		eventCutoff,
+	) {
+		return false
+	}
 
 	resumeTail := p.latestCompleteToolRoundBeforeCutoff(
 		events,
@@ -3521,11 +3827,32 @@ func (p *ContentRequestProcessor) hasCompactedCurrentInvocationToolResultsAfterC
 		filter,
 		eventCutoff,
 	)
-	for _, evt := range resumeTail {
+	if eventsHaveCompactedToolResult(resumeTail) {
+		return true
+	}
+	return p.hasCompactedCoveredCurrentInvocationToolResults(
+		events,
+		inv,
+		filter,
+		eventCutoff,
+	)
+}
+
+func eventsHaveCompactedToolResult(events map[int]event.Event) bool {
+	for _, evt := range events {
 		if eventHasCompactedToolResult(evt) {
 			return true
 		}
 	}
+	return false
+}
+
+func (p *ContentRequestProcessor) hasCompactedCoveredCurrentInvocationToolResults(
+	events []event.Event,
+	inv *agent.Invocation,
+	filter string,
+	eventCutoff eventHistoryCutoff,
+) bool {
 	// Keep the predicate useful for callers inspecting partially persisted
 	// histories where the matching tool-call event is not available yet.
 	for i, evt := range events {
