@@ -239,6 +239,7 @@ func inferenceInvocationWithUsage(
 		invocationID        string
 		finalResponse       *model.Message
 		finalByInvID        = make(map[string]*model.Message)
+		transfers           = make(map[string]string)
 		fallbackFinal       *model.Message
 		executionTrace      *trace.Trace
 		inferenceTokenUsage *model.Usage
@@ -249,6 +250,11 @@ func inferenceInvocationWithUsage(
 	for event := range events {
 		if event == nil {
 			continue
+		}
+		// Intermediate handoffs may emit only tool or partial events.
+		if event.ParentMetadata != nil && event.ParentMetadata.TriggerType == agent.TriggerTypeTransfer &&
+			event.ParentInvocationID != "" && event.InvocationID != "" {
+			transfers[event.ParentInvocationID] = event.InvocationID
 		}
 		if event.Response != nil && !event.Response.IsPartial {
 			inferenceTokenUsage = tokenusage.Add(inferenceTokenUsage, event.Response.Usage)
@@ -305,6 +311,9 @@ func inferenceInvocationWithUsage(
 	}
 	if finalResponse == nil && invocationID != "" {
 		finalResponse = finalByInvID[invocationID]
+		if finalResponse == nil {
+			finalResponse = transferFinalResponse(invocationID, transfers, finalByInvID)
+		}
 	}
 	if finalResponse == nil {
 		finalResponse = fallbackFinal
@@ -348,6 +357,21 @@ func selectToolMockEntries(invocation *evalset.Invocation, opts *options) ([]*to
 	default:
 		return nil, fmt.Errorf("invalid tool mock mode %q", opts.toolMockMode)
 	}
+}
+
+// Follow only explicit handoffs rooted at the evaluated invocation. An
+// AgentTool subtree can itself transfer without owning the user's answer.
+func transferFinalResponse(root string, transfers map[string]string, finals map[string]*model.Message) *model.Message {
+	id := root
+	// Even malformed events with cyclic parent links must terminate.
+	for hops := 0; hops <= len(transfers); hops++ {
+		next, ok := transfers[id]
+		if !ok {
+			return finals[id]
+		}
+		id = next
+	}
+	return nil
 }
 
 func eventFinalResponse(evt *event.Event) *model.Message {
