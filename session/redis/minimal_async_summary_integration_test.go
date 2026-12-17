@@ -898,6 +898,85 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 	}
 }
 
+func TestMinimalAsyncSummaryRealRedisLegacyTimestamp(t *testing.T) {
+	url := minimalSummaryRealRedisURL(t)
+	for name, mode := range map[string]CompatMode{"hashidx": CompatModeNone, "zset": CompatModeTransition} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			prefix := "summary-timestamp-" + uuid.NewString()
+			svc, err := NewService(WithRedisClientURL(url), WithKeyPrefix(prefix), WithCompatMode(mode))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			key := session.Key{AppName: "app", UserID: "test-user", SessionID: "test-session"}
+			t.Cleanup(func() { require.NoError(t, svc.DeleteSession(context.Background(), key)) })
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+
+			create, read := svc.hashidxClient.CreateSummaryIfPrior, svc.hashidxClient.GetSummary
+			ordinary := svc.hashidxClient.CreateSummary
+			if mode == CompatModeTransition {
+				create, read, ordinary = svc.zsetClient.CreateSummaryIfPrior, svc.zsetClient.GetSummary, svc.zsetClient.CreateSummary
+			}
+			for _, stamp := range []string{
+				"2032-01-01T07:59:59.999999999+08:00", // Precision and year rollover.
+				"2032-03-01T07:59:59.999999999+08:00", // Leap day rollover.
+				"2032-03-01T00:00:00.100000000+00:00", // UTC offset and insignificant zeros.
+				"2032-03-01T00:00:00.100000000Z",
+				"2032-02-29T19:00:00.12345678-05:00",
+			} {
+				t.Run(stamp, func(t *testing.T) {
+					filter := key.AppName
+					at, err := time.Parse(time.RFC3339Nano, stamp)
+					require.NoError(t, err)
+					raw := fmt.Sprintf(`{%q:{"summary":"legacy","updated_at":%q,"boundary":{"last_event_id":"event-1","cutoff_at":%q}}}`, filter, stamp, stamp)
+					if mode == CompatModeTransition {
+						require.NoError(t, svc.redisClient.HSet(ctx, prefix+":"+zset.GetSessionSummaryKey(key), key.SessionID, raw).Err())
+					} else {
+						require.NoError(t, svc.redisClient.Set(ctx, hashidx.GetSessionSummaryKey(prefix, key), raw, 0).Err())
+					}
+					summaries, err := read(ctx, key)
+					require.NoError(t, err)
+					expected := summaries[filter].Clone()
+					require.NotNil(t, expected)
+					// The Go caller can present an equivalent canonical timestamp
+					// even if the existing Redis entry uses an offset or extra zeros.
+					expected.UpdatedAt = expected.UpdatedAt.UTC()
+					expected.Boundary.CutoffAt = expected.Boundary.CutoffAt.UTC()
+					write := func(candidate, prior *session.Summary, generation time.Time, want util.SummaryWriteResult) {
+						t.Helper()
+						got, err := create(ctx, key, filter, candidate, 0, generation, prior)
+						require.NoError(t, err)
+						require.Equal(t, want, got)
+					}
+					next := &session.Summary{
+						Summary: "new", UpdatedAt: at.UTC().Add(time.Nanosecond),
+						Boundary: session.NewSummaryBoundaryWithEventID(filter, at.Add(time.Nanosecond), "event-2"),
+					}
+					same := expected.Clone()
+					same.Summary = "different wording"
+					write(same, expected, sess.CreatedAt, util.SummaryWriteStale)
+					wrongEvent := expected.Clone()
+					wrongEvent.Boundary.LastEventID = "wrong"
+					write(next, wrongEvent, sess.CreatedAt, util.SummaryWriteStale)
+					write(next, expected, sess.CreatedAt.Add(time.Second), util.SummaryWriteStale)
+					write(next, expected, sess.CreatedAt, util.SummaryWriteApplied)
+					stored, err := read(ctx, key)
+					require.NoError(t, err)
+					require.Equal(t, "new", stored[filter].Summary)
+					require.True(t, stored[filter].UpdatedAt.Equal(next.UpdatedAt))
+					equalOffset := next.Clone()
+					equalOffset.UpdatedAt = next.UpdatedAt.In(time.FixedZone("offset", 8*60*60))
+					equalOffset.Summary = "ordinary same cutoff"
+					outcome, err := ordinary(ctx, key, filter, equalOffset, 0)
+					require.NoError(t, err)
+					require.Equal(t, util.SummaryWriteStale, outcome)
+				})
+			}
+		})
+	}
+}
+
 func minimalSummaryRealRedisURL(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("TRPC_AGENT_REAL_REDIS_RECOVERY_URL")
