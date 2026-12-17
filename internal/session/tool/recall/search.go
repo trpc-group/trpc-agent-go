@@ -1199,7 +1199,7 @@ func unusableCaptionHit(result session.EventSearchResult) bool {
 		return false
 	}
 	supported := false
-	message.VisitHistory(evt.Response, func(msg *model.Message, _ model.Role, _ string) bool {
+	message.VisitHistoryMessages(evt.Response, func(msg *model.Message, _ model.Role) bool {
 		supported = !matchesEmptyCaption || matchesIndexText(indexed, msg)
 		return !supported
 	})
