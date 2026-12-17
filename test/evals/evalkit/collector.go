@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -71,7 +72,7 @@ type Collector struct {
 	toolCallOrder              []string
 	toolSeq                    int
 	toolStartedAt              map[string]time.Time
-	pendingToolCalls           map[string]struct{}
+	pendingToolCalls           map[string]string // call key to parent invocation ID
 	toolResultSeen             map[string]struct{}
 	orphanToolResults          int
 	authors                    []string
@@ -139,7 +140,7 @@ func NewCollectorWithLabel(caseID, label string) (*Collector, error) {
 		stepKeys:         make(map[string]struct{}),
 		toolCalls:        make(map[string]*ToolCallRecord),
 		toolStartedAt:    make(map[string]time.Time),
-		pendingToolCalls: make(map[string]struct{}),
+		pendingToolCalls: make(map[string]string),
 		toolResultSeen:   make(map[string]struct{}),
 		usageKeys:        make(map[string]struct{}),
 		startedAt:        time.Now(),
@@ -562,8 +563,8 @@ func (c *Collector) onEvent(
 	return nil, nil
 }
 
-func scopedToolKey(runIndex int, requestID, callID string) string {
-	return fmt.Sprintf("%d\x00%s\x00%s", runIndex, requestID, callID)
+func scopedToolKey(runIndex int, e *event.Event, callID string) string {
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s", runIndex, e.RequestID, e.InvocationID, callID)
 }
 
 func (c *Collector) recordToolCalls(e *event.Event, root bool, turnIdx int) {
@@ -575,7 +576,7 @@ func (c *Collector) recordToolCalls(e *event.Event, root bool, turnIdx int) {
 		runIndex := len(c.runs)
 		requestID := e.RequestID
 		for i, tc := range tcs {
-			key := scopedToolKey(runIndex, requestID, tc.ID)
+			key := scopedToolKey(runIndex, e, tc.ID)
 			if tc.ID == "" {
 				key = fmt.Sprintf("%d\x00%s\x00anon:%s#%d#%s#%d",
 					runIndex, requestID, e.InvocationID, c.treeSteps, tc.Function.Name, i)
@@ -625,7 +626,7 @@ func (c *Collector) recordToolCalls(e *event.Event, root bool, turnIdx int) {
 			if _, ok := c.toolStartedAt[key]; !ok {
 				c.toolStartedAt[key] = time.Now()
 			}
-			c.pendingToolCalls[key] = struct{}{}
+			c.pendingToolCalls[key] = e.ParentInvocationID
 		}
 	}
 }
@@ -636,7 +637,7 @@ func (c *Collector) nextCallOccurrenceLocked(runIndex int, callID string) int {
 	occurrence := 1
 	for _, key := range c.toolCallOrder {
 		rec := c.toolCalls[key]
-		if rec != nil && rec.RunIndex == runIndex && rec.CallID == callID {
+		if rec != nil && rec.RunIndex == runIndex && rec.CallID == callID && rec.CallOccurrence > 0 {
 			occurrence++
 		}
 	}
@@ -653,22 +654,21 @@ func (c *Collector) recordToolResult(e *event.Event, turnIdx int) {
 			continue
 		}
 		runIndex := len(c.runs)
-		requestID := e.RequestID
-		key := c.matchToolResultLocked(runIndex, requestID, msg.ToolID)
-		if key == "" {
-			// No call with the same identity exists. Keep the result as an
-			// orphan so trajectory completeness still fails.
+		key := c.matchToolResultLocked(runIndex, e, msg.ToolID)
+		orphan := key == ""
+		if orphan {
+			// Keep the unmatched result for diagnostics, but do not attribute
+			// a tool name to a call we never saw.
 			c.orphanToolResults++
 			c.toolSeq++
-			key = scopedToolKey(runIndex, requestID, msg.ToolID)
+			key = scopedToolKey(runIndex, e, msg.ToolID)
 			rec := &ToolCallRecord{
 				CallID:       msg.ToolID,
-				Name:         msg.ToolName,
 				StepIndex:    c.treeSteps,
 				TurnIndex:    turnIdx,
 				Seq:          c.toolSeq,
 				RunIndex:     runIndex,
-				RequestID:    requestID,
+				RequestID:    e.RequestID,
 				InvocationID: e.InvocationID,
 				Author:       e.Author,
 			}
@@ -681,7 +681,7 @@ func (c *Collector) recordToolResult(e *event.Event, turnIdx int) {
 		c.toolResultSeen[key] = struct{}{}
 		rec := c.toolCalls[key]
 		delete(c.pendingToolCalls, key)
-		if rec.Name == "" {
+		if !orphan && rec.Name == "" {
 			rec.Name = msg.ToolName
 		}
 		rec.ResultObserved = true
@@ -699,14 +699,12 @@ func (c *Collector) recordToolResult(e *event.Event, turnIdx int) {
 }
 
 // matchToolResultLocked resolves a tool result to the call it belongs to.
-// Identity is RequestID + CallID: a delayed result may only close an earlier
-// run when its request ID matches, and a result observed before a call never
-// closes the later call.
-func (c *Collector) matchToolResultLocked(runIndex int, requestID, callID string) string {
+// A delayed result needs a matching request or invocation ID to close a prior run.
+func (c *Collector) matchToolResultLocked(runIndex int, e *event.Event, callID string) string {
 	if callID == "" {
 		return ""
 	}
-	exact := scopedToolKey(runIndex, requestID, callID)
+	exact := scopedToolKey(runIndex, e, callID)
 	if rec, ok := c.toolCalls[exact]; ok && !rec.ResultObserved {
 		return exact
 	}
@@ -716,15 +714,25 @@ func (c *Collector) matchToolResultLocked(runIndex int, requestID, callID string
 		if rec == nil || rec.ResultObserved || rec.CallID != callID {
 			continue
 		}
-		requestMatches := requestID == "" || rec.RequestID == "" || rec.RequestID == requestID
-		if !requestMatches {
+		if e.RequestID != "" && rec.RequestID != "" && rec.RequestID != e.RequestID {
 			continue
+		}
+		if e.InvocationID != "" && rec.InvocationID != "" && rec.InvocationID != e.InvocationID {
+			// Graph model and tool nodes run in separate invocations under
+			// the same graph. Ordinary sibling invocations cannot share results.
+			if len(e.StateDelta[graph.MetadataKeyTool]) == 0 || e.ParentInvocationID == "" ||
+				c.pendingToolCalls[key] != e.ParentInvocationID {
+				continue
+			}
 		}
 		switch {
 		case rec.RunIndex == runIndex && sameRun == "":
 			sameRun = key
 		case rec.RunIndex == runIndex-1 && previousRun == "":
-			previousRun = key
+			if (e.RequestID != "" && rec.RequestID == e.RequestID) ||
+				(e.InvocationID != "" && rec.InvocationID == e.InvocationID) {
+				previousRun = key
+			}
 		}
 	}
 	if sameRun != "" {
@@ -1338,8 +1346,12 @@ func requestContainsToolResult(requests []RequestRecord, record ToolCallRecord) 
 	if record.CallID == "" || record.CallOccurrence <= 0 {
 		return false
 	}
+	want := record.CallOccurrence
 	for _, req := range requests {
-		if req.RunIndex != record.RunIndex || req.Index < record.CallRequest {
+		if req.RunIndex != record.RunIndex || req.Truncated || req.Index < record.CallRequest-1 {
+			continue
+		}
+		if record.TurnIndex != 0 && req.Turn != record.TurnIndex {
 			continue
 		}
 		ordinal := 0
@@ -1350,6 +1362,12 @@ func requestContainsToolResult(requests []RequestRecord, record ToolCallRecord) 
 					continue
 				}
 				ordinal++
+				// The request that produced this call may already contain
+				// its ID from earlier turns. Skip every such occurrence.
+				if req.Index < record.CallRequest {
+					want = max(want, ordinal+1)
+					continue
+				}
 				open = append(open, ordinal)
 			}
 			if msg.Role != model.RoleTool || msg.ToolID != record.CallID {
@@ -1360,7 +1378,7 @@ func requestContainsToolResult(requests []RequestRecord, record ToolCallRecord) 
 			}
 			closed := open[len(open)-1]
 			open = open[:len(open)-1]
-			if closed == record.CallOccurrence {
+			if closed == want && (record.Name == "" || msg.ToolName == "" || msg.ToolName == record.Name) {
 				return true
 			}
 		}

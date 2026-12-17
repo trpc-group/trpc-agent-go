@@ -295,24 +295,19 @@ func completionHistoryAssertion(st *Stream, sess *session.Session) AssertionResu
 			continue
 		}
 		bodies := sessionEventAnswerBodies(sess, comp.ID)
-		storedCorrect := false
 		for _, body := range bodies {
-			if body == comp.Content {
-				storedCorrect = true
+			if body != comp.Content {
+				mismatches = append(mismatches,
+					fmt.Sprintf("%s: stored answer %q differs from %q", comp.ID, body, comp.Content))
 				break
 			}
-		}
-		if len(bodies) > 0 && !storedCorrect {
-			mismatches = append(mismatches,
-				fmt.Sprintf("%s: stored answer %q differs from %q", comp.ID, bodies[0], comp.Content))
-			continue
 		}
 		count := sessionAnswerCountForRequest(sess, comp.Content, comp.RequestID)
 		if count > 1 {
 			mismatches = append(mismatches, fmt.Sprintf("%s: answer stored %d times", comp.ID, count))
 			continue
 		}
-		if count == 0 && !storedCorrect {
+		if count == 0 && len(bodies) == 0 {
 			mismatches = append(mismatches, comp.ID+": answer missing from history")
 		}
 	}

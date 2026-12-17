@@ -10,7 +10,6 @@ package suites
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -27,15 +26,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit"
 	"trpc.group/trpc-go/trpc-agent-go/test/evals/evalkit/scripted"
 )
-
-func mustMarshalMsgs(t *testing.T, msgs []model.Message) string {
-	t.Helper()
-	b, err := json.Marshal(msgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
 
 func TestCheckParseStrictGraphRouteRejectsNonExact(t *testing.T) {
 	skipHelperUnitTest(t)
@@ -78,44 +68,71 @@ func TestLargeLogToolBoundsAndCancellation(t *testing.T) {
 func TestCheckCompactionAndRecoveryPositiveAndNegative(t *testing.T) {
 	skipHelperUnitTest(t)
 	const sentinel = "SENTINEL-X9"
-	goodReq2 := mustMarshalMsgs(t, []model.Message{
-		{Role: model.RoleTool, ToolID: "call-log", ToolName: "large_log", Content: "[elided] historical tool result\nevent_id: evt-1\ntool_call_id: call-log"},
-	})
-	goodReq3 := mustMarshalMsgs(t, []model.Message{
-		{Role: model.RoleTool, ToolID: "call-log", ToolName: "large_log", Content: "[elided] historical tool result\nevent_id: evt-1\ntool_call_id: call-log"},
-		{Role: model.RoleTool, ToolID: "call-load", ToolName: "session_load", Content: "recovered " + sentinel},
-	})
-	goodSnap := &evalkit.TraceSnapshot{
-		FinalAnswer: "The sentinel is " + sentinel,
-		ToolCalls: []evalkit.ToolCallRecord{
-			{CallID: "call-log", Name: "large_log", Arguments: `{"lines":240}`, Result: "full log " + sentinel},
-			{CallID: "call-load", Name: "session_load", Arguments: `{"event_id":"evt-1"}`, Result: "recovered " + sentinel},
+	snapshot := func() *evalkit.TraceSnapshot {
+		placeholder := model.NewToolMessage("call-log", "large_log", "[elided] event_id: evt-1 tool_call_id: call-log")
+		return &evalkit.TraceSnapshot{
+			FinalAnswer: sentinel,
+			ToolCalls: []evalkit.ToolCallRecord{
+				{CallID: "call-log", Name: "large_log", TurnIndex: 1, ResultObserved: true, Result: "full log " + sentinel},
+				{CallID: "page-1", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 2,
+					Arguments: `{"event_id":"evt-1"}`, ResultObserved: true, Result: "first page"},
+				{CallID: "page-2", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 3,
+					Arguments: `{"event_id":"evt-1","tool_call_id":"call-log"}`, ResultObserved: true, Result: sentinel},
+			},
+			Requests: []evalkit.RequestRecord{
+				{Index: 0, Turn: 1, Messages: []model.Message{model.NewToolMessage("call-log", "large_log", sentinel)}},
+				{Index: 1, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder}},
+				{Index: 2, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, model.NewToolMessage("page-1", "session_load", "first page")}},
+				{Index: 3, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, model.NewToolMessage("page-2", "session_load", sentinel)}},
+			},
+		}
+	}
+	if got := checkCompactionAndRecovery(snapshot(), sentinel); !evalkit.AllPassed(got) {
+		t.Fatalf("recovery on a later page must pass: %+v", got)
+	}
+	for name, change := range map[string]func(*evalkit.TraceSnapshot){
+		"load in first turn": func(s *evalkit.TraceSnapshot) {
+			s.ToolCalls[2].TurnIndex, s.ToolCalls[2].RunIndex = 1, 0
 		},
-		ProjectedRequests: []string{goodReq2, goodReq3},
-	}
-	if !evalkit.AllPassed(checkCompactionAndRecovery(goodSnap, sentinel, true)) {
-		t.Fatalf("valid compaction trace must pass: %+v", checkCompactionAndRecovery(goodSnap, sentinel, true))
-	}
-
-	// Negative 1: Turn 3 re-compressed session_load result into a placeholder.
-	recompressedReq3 := mustMarshalMsgs(t, []model.Message{
-		{Role: model.RoleTool, ToolID: "call-log", ToolName: "large_log", Content: "[elided] event_id: evt-1"},
-		{Role: model.RoleTool, ToolID: "call-load", ToolName: "session_load", Content: "[elided] event_id: evt-2"},
-	})
-	badRecompress := *goodSnap
-	badRecompress.ProjectedRequests = []string{goodReq2, recompressedReq3}
-	if evalkit.AllPassed(checkCompactionAndRecovery(&badRecompress, sentinel, true)) {
-		t.Fatal("Turn 3 re-compressed session_load result must fail")
-	}
-
-	// Negative 2: Placeholder still leaked original sentinel.
-	leakedPlaceholder := mustMarshalMsgs(t, []model.Message{
-		{Role: model.RoleTool, ToolID: "call-log", ToolName: "large_log", Content: "[elided] event_id: evt-1 " + sentinel},
-	})
-	badLeaked := *goodSnap
-	badLeaked.ProjectedRequests = []string{leakedPlaceholder, goodReq3}
-	if evalkit.AllPassed(checkCompactionAndRecovery(&badLeaked, sentinel, false)) {
-		t.Fatal("placeholder retaining original sentinel must fail")
+		"raw log before recovery": func(s *evalkit.TraceSnapshot) {
+			s.Requests[1].Messages = append(s.Requests[1].Messages, model.NewAssistantMessage(sentinel))
+		},
+		"placeholder only after load": func(s *evalkit.TraceSnapshot) {
+			s.Requests[1].Messages = nil
+		},
+		"wrong event": func(s *evalkit.TraceSnapshot) {
+			s.ToolCalls[2].Arguments = `{"event_id":"other"}`
+		},
+		"wrong original tool": func(s *evalkit.TraceSnapshot) {
+			s.ToolCalls[2].Arguments = `{"event_id":"evt-1","tool_call_id":"other"}`
+		},
+		"trace only": func(s *evalkit.TraceSnapshot) {
+			s.ToolCalls[2].ResultObserved = false
+		},
+		"no request after load": func(s *evalkit.TraceSnapshot) {
+			s.Requests = s.Requests[:3]
+		},
+		"result before load": func(s *evalkit.TraceSnapshot) {
+			s.Requests[2].Messages = s.Requests[3].Messages
+			s.Requests = s.Requests[:3]
+		},
+		"wrong result ID": func(s *evalkit.TraceSnapshot) {
+			s.Requests[3].Messages[1].ToolID = "other"
+		},
+		"result in another turn": func(s *evalkit.TraceSnapshot) {
+			s.Requests[3].Turn = 3
+		},
+		"recompressed result": func(s *evalkit.TraceSnapshot) {
+			s.Requests[3].Messages[1].Content = "[elided] event_id: evt-2"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := snapshot()
+			change(s)
+			if evalkit.AllPassed(checkCompactionAndRecovery(s, sentinel)) {
+				t.Fatal("the final answer alone must not prove recovery")
+			}
+		})
 	}
 }
 

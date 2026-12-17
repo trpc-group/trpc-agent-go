@@ -289,6 +289,24 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 	if !requestContainsToolResult(secondClosed, second) {
 		t.Fatal("the second occurrence needs its own later result")
 	}
+
+	// The first call of a new run may reuse an ID already in the model's history.
+	reused := ToolCallRecord{Name: "lookup", CallID: "call-1", RunIndex: 1, TurnIndex: 2, CallRequest: 3, CallOccurrence: 1}
+	requests := []RequestRecord{
+		{RunIndex: 1, Turn: 2, Index: 2, Messages: []model.Message{call, result}},
+		{RunIndex: 1, Turn: 2, Index: 3, Messages: []model.Message{call, result, call}},
+	}
+	if requestContainsToolResult(requests, reused) {
+		t.Fatal("the previous turn's result must not close the new call")
+	}
+	requests[1].Messages = append(requests[1].Messages, result)
+	if !requestContainsToolResult(requests, reused) {
+		t.Fatal("the new call's own result must count even when its ID is reused")
+	}
+	requests[1].Turn++
+	if requestContainsToolResult(requests, reused) {
+		t.Fatal("a later turn must not prove delivery in the original turn")
+	}
 }
 
 func TestToolIDReuseKeepsTraceResultsSeparate(t *testing.T) {
@@ -393,6 +411,44 @@ func TestToolResultIdentityScopesLateResults(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
+	t.Run("different invocation in the same request", func(t *testing.T) {
+		collector, err := NewCollector("wrong-invocation")
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := result("r1")
+		other.InvocationID = "sibling"
+		original := call("r1")
+		original.ParentInvocationID, other.ParentInvocationID = "parent", "parent"
+		_, _ = collector.onEvent(t.Context(), nil, original)
+		_, _ = collector.onEvent(t.Context(), nil, other)
+		closeRun(t, collector, "r1")
+		snap := collector.Snapshot()
+		if snap.TrajectoryComplete || len(snap.ToolCalls) != 2 || snap.ToolCalls[0].ResultObserved ||
+			AssertToolCalled(&snap, ToolMatcher{Name: "lookup", ResultContains: "ok"}).Passed {
+			t.Fatalf("another invocation's result must not count: %+v", snap.ToolCalls)
+		}
+	})
+
+	t.Run("same id in concurrent invocations", func(t *testing.T) {
+		collector, err := NewCollector("concurrent-invocations")
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherCall, otherResult := call("r1"), result("r1")
+		otherCall.InvocationID, otherResult.InvocationID = "sibling", "sibling"
+		otherResult.Choices[0].Message.Content = "other"
+		for _, e := range []*event.Event{call("r1"), otherCall, otherResult, result("r1")} {
+			_, _ = collector.onEvent(t.Context(), nil, e)
+		}
+		closeRun(t, collector, "r1")
+		snap := collector.Snapshot()
+		if !snap.TrajectoryComplete || len(snap.ToolCalls) != 2 ||
+			snap.ToolCalls[0].Result != "ok" || snap.ToolCalls[1].Result != "other" {
+			t.Fatalf("each invocation must get its own result: %+v", snap.ToolCalls)
+		}
+	})
 
 	t.Run("same id in two runs", func(t *testing.T) {
 		collector, err := NewCollector("same-id")
@@ -972,6 +1028,14 @@ func TestStoredAnswerBodyMustMatchEvent(t *testing.T) {
 	}}
 	if got := completionHistoryAssertion(stream, correctBody); !got.Passed {
 		t.Fatalf("correct body at the completion ID must pass: %+v", got)
+	}
+	for _, events := range [][]event.Event{
+		{correctBody.Events[0], wrongBody.Events[0]},
+		{wrongBody.Events[0], correctBody.Events[0]},
+	} {
+		if got := completionHistoryAssertion(stream, &session.Session{Events: events}); got.Passed {
+			t.Fatal("a correct copy must not hide a conflicting body under the same ID")
+		}
 	}
 }
 

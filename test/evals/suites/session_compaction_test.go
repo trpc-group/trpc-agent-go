@@ -12,11 +12,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
-	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 
@@ -64,7 +64,7 @@ func TestSessionCompactionAndRecovery(t *testing.T) {
 					"Do not call large_log again.",
 			},
 			PostCheck: func(_ context.Context, s *evalkit.TraceSnapshot, _ *evalkit.EvalOutcome) []evalkit.AssertionResult {
-				return checkCompactionAndRecovery(s, sentinel, false)
+				return checkCompactionAndRecovery(s, sentinel)
 			},
 		}, nil
 	})
@@ -124,7 +124,7 @@ type sessionLoadArguments struct {
 	After      int    `json:"after"`
 }
 
-func checkCompactionAndRecovery(s *evalkit.TraceSnapshot, sentinel string, requireTurn3NotRecompressed bool) []evalkit.AssertionResult {
+func checkCompactionAndRecovery(s *evalkit.TraceSnapshot, sentinel string) []evalkit.AssertionResult {
 	results := evalkit.AssertToolSubset(s, "large_log", "session_load")
 	results = append(results, evalkit.AssertToolCount(s, "large_log", 1))
 	results = append(results, evalkit.AssertContainsTokens(s, sentinel))
@@ -136,95 +136,77 @@ func checkCompactionAndRecovery(s *evalkit.TraceSnapshot, sentinel string, requi
 			break
 		}
 	}
-	if largeLog == nil || largeLog.CallID == "" {
+	if largeLog == nil || largeLog.TurnIndex != 1 || largeLog.CallID == "" || !largeLog.ResultObserved {
 		return append(results, evalkit.AssertionResult{
 			Name:    "compaction_evidence",
 			Passed:  false,
-			Message: "large_log call ID is missing",
+			Message: "turn 1 must produce a large_log result with a call ID",
 		})
 	}
 
-	placeholder, placeholderEventID := findCompactionPlaceholder(snapshotRequests(s), largeLog.CallID)
+	first := slices.IndexFunc(s.Requests, func(req evalkit.RequestRecord) bool {
+		return req.Turn == 2
+	})
+	if first < 0 {
+		return append(results, evalkit.AssertionResult{
+			Name:    "compaction_evidence",
+			Message: "missing the first model request of turn 2",
+		})
+	}
+	req := s.Requests[first]
+	placeholder, eventID := findPlaceholderForTool(messagesOf(req), largeLog.CallID)
 	results = append(results, evalkit.AssertionResult{
 		Name:     "placeholder_text",
-		Passed:   placeholder != "" && strings.Contains(placeholder, "[elided]") && strings.Contains(placeholder, "event_id:"),
-		Expected: "[elided] ... event_id:",
+		Passed:   strings.Contains(placeholder, "[elided]") && eventID != "",
+		Expected: "turn 2 starts with a large_log placeholder and event_id",
 		Actual:   placeholder,
-		Message:  "matches the current framework placeholder",
 	})
-	results = append(results, evalkit.AssertionResult{
-		Name:     "original_payload_removed",
-		Passed:   placeholder != "" && !strings.Contains(placeholder, sentinel),
-		Expected: "original sentinel absent from compacted message",
-		Message:  "checks the exact tool message",
-	})
+	removed := evalkit.AssertRequestExcludes(s, first, sentinel)
+	removed.Name = "original_payload_removed"
+	results = append(results, removed)
 
-	var loads []*evalkit.ToolCallRecord
-	var loadArgs sessionLoadArguments
-	for i := range s.ToolCalls {
-		if s.ToolCalls[i].Name != "session_load" {
+	// Recovery can span multiple pages. The page containing the sentinel
+	// must reach the model under that same session_load call ID.
+	var target sessionLoadArguments
+	var recovered, delivered bool
+	for _, load := range s.ToolCalls {
+		if load.Name != "session_load" || load.TurnIndex != 2 || load.RunIndex != req.RunIndex ||
+			load.CallRequest <= req.Index || load.CallID == "" {
 			continue
 		}
 		var args sessionLoadArguments
-		if err := json.Unmarshal([]byte(s.ToolCalls[i].Arguments), &args); err != nil {
+		if err := json.Unmarshal([]byte(load.Arguments), &args); err != nil ||
+			args.EventID == "" || args.EventID != eventID ||
+			(args.ToolCallID != "" && args.ToolCallID != largeLog.CallID) {
 			continue
 		}
-		if placeholderEventID != "" && args.EventID == placeholderEventID {
-			loads = append(loads, &s.ToolCalls[i])
-			loadArgs = args
+		target = args
+		if !load.ResultObserved || !strings.Contains(load.Result, sentinel) {
+			continue
 		}
-	}
-	results = append(results, evalkit.AssertionResult{
-		Name:     "session_load_target",
-		Passed:   len(loads) > 0,
-		Expected: "session_load event_id matches placeholder event_id " + placeholderEventID,
-		Actual:   loadArgs,
-		Message:  "checks recovery targets the same event",
-	})
-
-	var recoveredLoad *evalkit.ToolCallRecord
-	for _, load := range loads {
-		if strings.Contains(load.Result, sentinel) {
-			recoveredLoad = load
+		recovered = true
+		delivered = slices.ContainsFunc(s.Requests[first+1:], func(next evalkit.RequestRecord) bool {
+			return next.Turn == 2 && next.RunIndex == load.RunIndex && next.Index >= load.CallRequest &&
+				!next.Truncated && requestToolContains(next, load.CallID, sentinel)
+		})
+		if delivered {
 			break
 		}
 	}
-	results = append(results, evalkit.AssertionResult{
+	return append(results, evalkit.AssertionResult{
+		Name:     "session_load_target",
+		Passed:   target.EventID != "",
+		Expected: "turn 2 session_load targets the large_log event " + eventID,
+		Actual:   target,
+	}, evalkit.AssertionResult{
 		Name:     "session_load_recovered",
-		Passed:   recoveredLoad != nil,
-		Expected: "a session_load result contains " + sentinel,
-		Message:  "checks the recovered payload",
+		Passed:   recovered,
+		Expected: "an observed session_load result contains " + sentinel,
+	}, evalkit.AssertionResult{
+		Name:     "session_load_result_in_request",
+		Passed:   delivered,
+		Expected: "a later turn 2 request carries that session_load result and sentinel",
 	})
-
-	if requireTurn3NotRecompressed {
-		kept := recoveredLoad != nil && lastRequestHasToolResult(snapshotRequests(s), recoveredLoad.CallID, sentinel)
-		results = append(results, evalkit.AssertionResult{
-			Name:     "session_load_not_self_compressed",
-			Passed:   kept,
-			Expected: "Turn 3 request still contains the recovered session_load result, not a placeholder",
-			Actual:   kept,
-			Message:  "exposes Pass 1 re-compacting the recovery result",
-		})
-	}
-	return results
-}
-
-func findCompactionPlaceholder(requests []string, toolID string) (content, eventID string) {
-	for _, raw := range requests {
-		var messages []model.Message
-		if err := json.Unmarshal([]byte(raw), &messages); err != nil {
-			continue
-		}
-		for _, message := range messages {
-			if message.Role != model.RoleTool || message.ToolID != toolID {
-				continue
-			}
-			if strings.Contains(strings.ToLower(message.Content), "elided") {
-				return message.Content, extractEventID(message.Content)
-			}
-		}
-	}
-	return "", ""
 }
 
 func extractEventID(content string) string {
@@ -243,20 +225,4 @@ func extractEventID(content string) string {
 		return strings.TrimSpace(rest)
 	}
 	return ""
-}
-
-func lastRequestHasToolResult(requests []string, toolID, sentinel string) bool {
-	if len(requests) == 0 {
-		return false
-	}
-	var messages []model.Message
-	if err := json.Unmarshal([]byte(requests[len(requests)-1]), &messages); err != nil {
-		return false
-	}
-	for _, message := range messages {
-		if message.Role == model.RoleTool && message.ToolID == toolID {
-			return strings.Contains(message.Content, sentinel)
-		}
-	}
-	return false
 }
