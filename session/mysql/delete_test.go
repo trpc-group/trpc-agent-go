@@ -11,6 +11,7 @@ package mysql
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -310,4 +311,34 @@ func TestDeleteConversationsSecondBatch(t *testing.T) {
 			})
 		}
 	}
+}
+
+type cancelAfterDeleteResult struct {
+	driver.Result
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterDeleteResult) RowsAffected() (int64, error) {
+	n, err := r.Result.RowsAffected()
+	r.cancel()
+	return n, err
+}
+
+func TestDeleteConversationsCanceledAfterLastBatch(t *testing.T) {
+	svc, mock, key := newDeleteTestService(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	expectDeleteScan(mock, svc, key).WillReturnRows(requestIDRows(t, "B")).RowsWillBeClosed()
+	expectTrimMutation(mock, svc, key, []int{1}).WillReturnResult(cancelAfterDeleteResult{
+		Result: sqlmock.NewResult(0, 1),
+		cancel: cancel,
+	})
+	mock.ExpectRollback()
+
+	res, err := svc.DeleteConversations(ctx, key, WithRequestIDs([]string{"B"}))
+	require.Nil(t, res)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrCommitUnknown)
+	// database/sql may finish the automatic rollback asynchronously.
+	require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, time.Second, time.Millisecond)
 }
