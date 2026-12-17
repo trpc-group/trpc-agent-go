@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -208,6 +209,68 @@ func TestRunner_Run_AwaitUserReplyRoutingRetriesFailedAppend(t *testing.T) {
 	require.Equal(t, 1, parent.calls)
 }
 
+func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	appendErr := errors.New("hook failed")
+	reply := model.NewUserMessage("reply")
+	rewrite := agent.WithUserMessageRewriter(func(
+		context.Context, *agent.UserMessageRewriteArgs,
+	) ([]model.Message, error) {
+		return []model.Message{model.NewUserMessage("first"), reply}, nil
+	})
+	for _, tc := range []struct {
+		name        string
+		opts        []agent.RunOption
+		skipFirst   bool
+		wantEvents  int
+		wantPending bool
+	}{
+		{name: "error after saving reply", wantEvents: 1},
+		{name: "error after saving rewritten input", opts: []agent.RunOption{rewrite}, wantEvents: 1},
+		{name: "skip first then fail", opts: []agent.RunOption{rewrite}, skipFirst: true, wantPending: true},
+		{
+			name:       "error after saving only seed history",
+			opts:       []agent.RunOption{agent.WithMessages([]model.Message{model.NewUserMessage("old")})},
+			wantEvents: 1, wantPending: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(
+				func(_ *session.AppendEventContext, next func() error) error {
+					calls++
+					if tc.skipFirst {
+						if calls == 1 {
+							return nil
+						}
+						return appendErr
+					}
+					require.NoError(t, next())
+					return appendErr
+				},
+			))
+			state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
+			require.NoError(t, err)
+			_, err = svc.CreateSession(ctx, key, state)
+			require.NoError(t, err)
+			child := &awaitReplyTrackingAgent{name: "child"}
+			r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(ctx, key.UserID, key.SessionID, reply, tc.opts...)
+			require.ErrorIs(t, err, appendErr)
+			require.Nil(t, events)
+			require.Zero(t, child.calls)
+			sess, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEvents, sess.GetEventCount())
+			_, pending, err := agent.PendingAwaitUserReplyRoute(sess)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPending, pending)
+		})
+	}
+}
+
 func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 	ctx := context.Background()
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
@@ -218,18 +281,27 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 		partialWrite bool
 		newRoute     bool
 		failRestore  bool
+		member       bool
 	}{
 		{name: "already appended part of the reply", partialWrite: true},
 		{name: "another turn set a route", newRoute: true},
 		{name: "restore failed", failRestore: true},
+		{name: "member append failed before storing", member: true},
+		{name: "member stored part of the reply", member: true, partialWrite: true},
+		{name: "root unavailable after member append failed", member: true, failRestore: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			turnKey := key
+			if tc.member {
+				turnKey.SessionID = "member-session"
+			}
 			var svc *sessioninmemory.SessionService
 			var failed bool
 			svc = sessioninmemory.NewSessionService(
 				sessioninmemory.WithAppendEventHook(func(
 					c *session.AppendEventContext, next func() error,
 				) error {
+					require.Equal(t, turnKey, c.Key)
 					if tc.partialWrite && c.Session.GetEventCount() == 0 {
 						return next()
 					}
@@ -242,9 +314,9 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 					return appendErr
 				}),
 				sessioninmemory.WithGetSessionHook(func(
-					_ *session.GetSessionContext, next func() (*session.Session, error),
+					c *session.GetSessionContext, next func() (*session.Session, error),
 				) (*session.Session, error) {
-					if failed && tc.failRestore {
+					if failed && tc.failRestore && c.Key == key {
 						return nil, readErr
 					}
 					return next()
@@ -252,9 +324,17 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 			)
 			state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
 			require.NoError(t, err)
-			_, err = svc.CreateSession(ctx, key, state)
+			root, err := svc.CreateSession(ctx, key, state)
 			require.NoError(t, err)
 			child := &awaitReplyTrackingAgent{name: "child"}
+			if tc.member {
+				member, err := svc.CreateSession(ctx, turnKey, nil)
+				require.NoError(t, err)
+				child.subAgents = []agent.Agent{&awaitReplyTrackingAgent{name: "member"}}
+				routing, err := sessionroute.CurrentTurnRouteState("child", "member", root, member)
+				require.NoError(t, err)
+				require.NoError(t, svc.UpdateSessionState(ctx, key, routing))
+			}
 			r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
 			t.Cleanup(func() { require.NoError(t, r.Close()) })
 			rewrite := agent.WithUserMessageRewriter(func(
@@ -274,12 +354,18 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 			require.NoError(t, err)
 			pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
 			require.NoError(t, err)
-			if tc.newRoute {
+			switch {
+			case tc.newRoute:
 				require.True(t, ok)
 				require.Equal(t, "other", pending.AgentName)
-			} else {
-				require.Equal(t, 1, sess.GetEventCount())
+			case tc.partialWrite:
+				turn, err := svc.GetSession(ctx, turnKey)
+				require.NoError(t, err)
+				require.Equal(t, 1, turn.GetEventCount())
 				require.False(t, ok)
+			default:
+				require.True(t, ok)
+				require.Equal(t, "child", pending.AgentName)
 			}
 		})
 	}

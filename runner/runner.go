@@ -751,7 +751,9 @@ func (r *runner) Run(
 		persistedCurrentTurnMessages,
 		ro,
 	); err != nil {
-		err = r.handleTurnAppendError(persistCtx, sessionKey, invocation, consumedRoute, err)
+		err = r.handleTurnAppendError(
+			persistCtx, sessionKey, currentTurnSession, invocation, consumedRoute, err,
+		)
 		finishRunnerLatencySpan(persistSpan, persistStarted, err)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
@@ -1013,14 +1015,17 @@ func (r *runner) appendMessagesAsSessionEvents(
 		)
 		agent.InjectIntoEvent(invocation, evt)
 		evt = r.applyEventPlugins(ctx, invocation, evt)
-		if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+		err := r.sessionService.AppendEvent(ctx, sess, evt)
+		// An append hook can return an error after storing the event. Keep
+		// the ID so route recovery can check it against the stored transcript.
+		if pending.currentTurn {
+			messageorigin.MarkCurrentTurn(invocation, evt.ID)
+		}
+		if err != nil {
 			return err
 		}
 		if pending.seededHistory {
 			messageorigin.MarkSeedHistory(invocation, evt.ID)
-		}
-		if pending.currentTurn {
-			messageorigin.MarkCurrentTurn(invocation, evt.ID)
 		}
 	}
 	return nil
@@ -1049,7 +1054,11 @@ func (r *runner) appendIncomingMessage(
 	)
 	agent.InjectIntoEvent(invocation, evt)
 	evt = r.applyEventPlugins(ctx, invocation, evt)
-	return r.sessionService.AppendEvent(ctx, sess, evt)
+	err := r.sessionService.AppendEvent(ctx, sess, evt)
+	if err != nil {
+		messageorigin.MarkCurrentTurn(invocation, evt.ID)
+	}
+	return err
 }
 
 func (r *runner) Cancel(requestID string) bool {

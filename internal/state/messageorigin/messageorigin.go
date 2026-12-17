@@ -55,17 +55,6 @@ func IsSeedHistory(inv *agent.Invocation, eventID string) bool {
 	return contains(inv, eventID, originSeedHistory)
 }
 
-// HasCurrentTurn reports whether any input for the active turn was persisted.
-func HasCurrentTurn(inv *agent.Invocation) bool {
-	origins, _ := agent.GetStateValue[eventOrigins](inv, messageoriginkey.Key)
-	for _, value := range origins {
-		if value&originCurrentTurn != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // IsCurrentTurn reports whether an event is input for the active turn.
 func IsCurrentTurn(inv *agent.Invocation, eventID string) bool {
 	return contains(inv, eventID, originCurrentTurn)

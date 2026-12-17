@@ -92,16 +92,15 @@ func (r *runner) applyAwaitUserReplyRoute(
 func (r *runner) handleTurnAppendError(
 	ctx context.Context,
 	key session.Key,
+	turn *session.Session,
 	inv *agent.Invocation,
 	route agent.AwaitUserReplyRoute,
 	appendErr error,
 ) error {
-	// A rewritten reply can span several events. Once any of them was
-	// appended, the turn has already consumed the route.
-	if route.LookupPath == "" || messageorigin.HasCurrentTurn(inv) {
+	if route.LookupPath == "" {
 		return appendErr
 	}
-	if err := r.restoreAwaitUserReplyRoute(ctx, key, route); err != nil {
+	if err := r.restoreAwaitUserReplyRoute(ctx, key, turn, inv, route); err != nil {
 		return errors.Join(appendErr, fmt.Errorf("runner: restore await_user_reply route: %w", err))
 	}
 	return appendErr
@@ -112,13 +111,30 @@ func (r *runner) handleTurnAppendError(
 func (r *runner) restoreAwaitUserReplyRoute(
 	ctx context.Context,
 	key session.Key,
+	turn *session.Session,
+	inv *agent.Invocation,
 	route agent.AwaitUserReplyRoute,
 ) error {
 	ctx, cancel := sessionPersistenceContext(ctx)
 	defer cancel()
-	latest, err := r.sessionService.GetSession(ctx, key, session.WithEventNum(1))
+	// Hooks can skip a write or fail after storing it. Only events from
+	// this reply in the stored transcript count, not seeded history.
+	turnKey := keyFromSession(turn)
+	latest, err := r.sessionService.GetSession(ctx, turnKey)
 	if err != nil || latest == nil {
 		return err
+	}
+	for _, evt := range latest.GetEvents() {
+		if messageorigin.IsCurrentTurn(inv, evt.ID) {
+			return nil
+		}
+	}
+	// A member session can own the transcript, but the root owns the route.
+	if turnKey != key {
+		latest, err = r.sessionService.GetSession(ctx, key, session.WithEventNum(1))
+		if err != nil || latest == nil {
+			return err
+		}
 	}
 	if _, pending, err := agent.PendingAwaitUserReplyRoute(latest); err != nil || pending {
 		return err
