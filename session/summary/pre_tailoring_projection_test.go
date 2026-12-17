@@ -423,6 +423,78 @@ func TestPreTailoringUsesUnchangedPrefixBeforeShorteningFirstGroup(t *testing.T)
 	}
 }
 
+func TestPreTailoringKeepsFittingMappedPrefixVerbatim(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		protectedTail   bool
+		providerRetry   bool
+		previousSummary bool
+	}{
+		{name: "protected suffix", protectedTail: true},
+		{name: "protected suffix on overflow retry", protectedTail: true, providerRetry: true},
+		{name: "prefix must fit with the previous summary", protectedTail: true, previousSummary: true},
+		{name: "full mapped input still benefits from projection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			toolResult := "Tool finding: " + strings.Repeat("useful data ", 15) + "full detail"
+			const protectedText = "UNANSWERED_TAIL"
+			now := time.Unix(920, 0)
+			later := []event.Event{
+				newSummaryPrefixEvent("user2", "response5", "user", model.RoleUser, "second question", now),
+				newSummaryPrefixEvent("assistant2", "response6", "root", model.RoleAssistant, "SECOND_GROUP_RESULT", now.Add(time.Second)),
+			}
+			if tc.protectedTail {
+				later = append(later, newSummaryPrefixEvent("unanswered", "response7", "user", model.RoleUser,
+					protectedText+strings.Repeat(" pending context", 600), now.Add(2*time.Second)))
+			}
+			sess, ctx := scopedToolProjectionFixture(t, toolResult, later...)
+			capture := &retrySummaryModel{contextWindow: 100_000}
+			prompt := WithPrompt("Previous: {previous_summary}\nConversation: {conversation_text}")
+			if tc.previousSummary {
+				view, ok := summaryview.FromContext(ctx)
+				require.True(t, ok)
+				view.PreviousSummary = strings.Repeat("prior checkpoint detail ", 60)
+				ctx = isummarycontext.WithPreviousSummary(summaryview.ContextWithView(ctx, view), view.PreviousSummary)
+			}
+			sizer := NewSummarizer(capture, prompt).(*sessionSummarizer)
+			completeTokens := summaryPrefixRequestTokens(t, sizer, sess.Events[:6])
+			budget := completeTokens - 15
+			wantCalls := 1
+			if tc.protectedTail {
+				budget = completeTokens + 16
+				fullTokens := summaryPrefixRequestTokens(t, sizer, sess.Events[:7])
+				require.Greater(t, fullTokens, budget)
+				if tc.providerRetry {
+					budget = fullTokens
+					require.Greater(t, budget/2, completeTokens)
+					capture.responses = append(capture.responses, &model.Response{
+						Done: true, Error: &model.ResponseError{Type: "context_length_exceeded"},
+					})
+					wantCalls++
+				}
+			}
+			capture.inputBudget = budget
+			capture.responses = append(capture.responses, &model.Response{
+				Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("compacted")}},
+			})
+			_, err := NewSummarizer(capture, prompt, WithRequestInputTokenBudget(budget)).Summarize(ctx, sess)
+			require.NoError(t, err)
+			require.Len(t, capture.requests, wantCalls)
+			text := capture.requests[wantCalls-1].Messages[0].Content
+			require.Contains(t, text, "SECOND_GROUP_RESULT")
+			require.NotContains(t, text, protectedText)
+			require.Equal(t, "assistant2", string(sess.State[lastIncludedEventIDKey]))
+			if tc.protectedTail && !tc.previousSummary {
+				require.Contains(t, text, toolResult)
+				require.NotContains(t, text, summaryToolMiddleOmitted)
+				require.NotContains(t, text, summaryToolPayloadOmitted)
+			} else {
+				require.Contains(t, text, summaryToolMiddleOmitted)
+			}
+		})
+	}
+}
+
 func TestPreTailoringReportsMeasuredSingleGroup(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

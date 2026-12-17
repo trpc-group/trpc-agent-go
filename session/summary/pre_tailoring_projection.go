@@ -172,6 +172,30 @@ func (s *sessionSummarizer) projectToolResultsThrough(
 		return nil, nil
 	}
 
+	// If leaving an incomplete tail raw already makes this prefix fit,
+	// shortening a tool result cannot advance its checkpoint any further.
+	// Require the previous summary to fit as well: this probe should not
+	// trade its text for a verbatim tool result.
+	if end < len(source.prefixEvents) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		candidateSource.input.conversationText = joinSummaryEventTexts(candidateSource.prefixTexts)
+		request, err := s.buildStandaloneSummaryRequest(candidateSource.input)
+		if err != nil {
+			return nil, err
+		}
+		fits, err := summaryRequestFits(ctx, request, budget)
+		if err != nil {
+			return nil, err
+		}
+		if fits {
+			candidateSource.projectedToolKeep = projectionKeeps(&candidateSource, 0)
+			*source = candidateSource
+			return request, nil
+		}
+	}
+
 	texts := append([]string(nil), candidateSource.prefixTexts...)
 	kept := projectionKeeps(&candidateSource, len(candidates))
 	for i, candidate := range candidates {
