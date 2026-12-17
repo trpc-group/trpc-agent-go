@@ -1,0 +1,413 @@
+# ACP Client
+
+## 概述
+
+`agent/acpagent` 将外部 Agent Client Protocol（ACP）v1 进程适配为框架的
+`agent.Agent` 接口。ACP 使用标准输入输出上的逐行 JSON-RPC，外部 Agent 自己管理模型
+凭证、工具、文件访问和命令执行。
+
+ACP 包是独立 Go module：
+
+```text
+trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+不使用 ACP 的应用不需要在模块依赖图中引入 `acp-go-sdk`。
+
+## 安装
+
+```bash
+go get trpc.group/trpc-go/trpc-agent-go/agent/acpagent
+```
+
+## 基本用法
+
+`acpagent.New` 只校验配置，不启动外部进程。第一次调用 `Run` 时启动共享 ACP 进程。
+
+```go
+import (
+	"context"
+	"log"
+	"os"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent/acpagent"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithStderrWriter(os.Stderr),
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer ag.Close()
+
+r := runner.NewRunner("acp-client-example", ag)
+defer r.Close()
+
+events, err := r.Run(
+	context.Background(),
+	"user-1",
+	"session-1",
+	model.NewUserMessage("检查当前工作区并总结项目。"),
+)
+if err != nil {
+	log.Fatal(err)
+}
+for event := range events {
+	// 消费框架事件。
+	_ = event
+}
+```
+
+name、command 和绝对工作目录为必填项。ACP 传输错误、不支持的协议版本和进程启动错误
+会在构造阶段或首次运行时返回。
+
+## 进程与 Session 生命周期
+
+一个完整的 `session.Key` 对应一个 ACP Session。后续 Prompt 通常复用该 ACP Session，
+不会重复加载历史。
+
+进程退出后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
+
+1. `session/resume`
+2. `session/load`
+3. `session/new`
+
+当 Agent 不支持 `session/resume` 和 `session/load` 时，`session/new` 会创建替代
+ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历史，也不会重放之前的
+Prompt；只有当前 Prompt 会发送到替代 Session。
+
+最终生效的启动配置发生变化时，持久化的 ACP Session 会失效。launch fingerprint
+包含 command、args、work directory 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
+环境变量值只进入哈希，不写入 Session 状态。
+
+ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。Prompt
+事件不会再把该 identity 写入 `StateDelta`，因此旧 binding 的迟到事件不能覆盖较新的
+持久化 Session 映射。
+
+`ACPAgent.CloseSession` 关闭指定框架 Session 对应的 ACP Session。未建立映射时重复关闭
+是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。只要发起了关闭请求，任何错误
+都会使本地 binding 退役，因为关闭结果无法确认。缺少关闭能力，或在发送前的请求 metadata
+失败时，保留 binding。
+
+`ACPAgent.Close` 停止共享进程，可重复、可并发调用。
+
+进程初始化由 `WithInitializeTimeout` 限制，默认超时为一分钟。`ACPAgent.Close` 会直接
+取消正在进行的初始化，不会等待该超时；startup 清理由内部关闭超时限制。
+等待其他调用者完成 startup 的调用方会响应自己的 context 取消，不会继承 leader 的
+初始化超时。
+
+一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
+
+相同 `session.Key` 的并发获取会合并为一次 ACP Session 操作。如果调用方加入的是
+另一个框架 Session 实例的获取操作，例如框架在旧实例仍在获取时重建了 Session，
+`Run` 会返回 `ErrSessionInstanceChanged`，不会把 Prompt 发送到另一个 Session
+实例的 ACP Session。Session 实例身份由 `Session.CreatedAt` 判断。调用方可以通过
+`errors.Is(err, acpagent.ErrSessionInstanceChanged)` 识别该情况。适配器不会自动重试
+该冲突；请重新读取当前框架 Session 后再次发起调用。
+
+替换框架 Session 时，旧 ACP binding 会在活跃 Prompt 释放 gate 后退役。仍持有旧
+binding 的 Run 会重新获取当前 canonical binding，而不会向已关闭的 ACP Session 发送
+Prompt。旧调用也不能反向替换由更新框架 Session 创建的 binding。如果关闭被替换的 ACP
+Session 失败，旧 binding 仍会在本地移除，后续获取可以恢复或创建替代 Session。
+
+`Run` 的 context 被取消后，普通事件会停止发送，适配器会发送 `session/cancel`。在原始
+Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受新的 Prompt。终止错误
+事件会在有限时间内尽力发送。如果无法在超时前确认，适配器会尝试关闭 ACP Session；
+若 Agent 不支持关闭或关闭失败，则退役 ACP process。持久化的 ACP Session ID 会同时
+清除，后续 Run 会创建新的 Session，而不会恢复状态不确定的旧 Session。
+
+如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
+完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役
+ACP process，等待中的调用会通过新 process 重新获取 Session。调用方不读取事件
+channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。
+
+每次 `Run` 都通过独立投递路径发送事件，对外的 event channel 默认带 256 个缓冲槽，
+可通过 `WithEventChannelBufferSize` 或 `agent.WithEventChannelBufferSize` 调整。
+Prompt 清理和 ACP Session gate 不会因等待事件消费者而无限占用。若消费者停止读取，
+partial 事件可能在有限投递超时后被丢弃。完整 tool-call 和 tool-result 事件使用独立的
+durable 投递路径，不会因为 partial 事件积压而被丢弃。如果 durable 事件在限定时间内
+仍无法投递，成功 final response 会被替换为明确的 delivery-incomplete terminal
+error。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
+会记录 warning。
+
+## Prompt 内容
+
+当前适配器会把：
+
+- 消息文本转换为 ACP text block
+- 带 URL 的 file content part 转换为 ACP resource link
+- Agent 声明 `promptCapabilities.embeddedContext` 时，无 URL 且有 data 的 file
+  content part 转换为 ACP embedded resource
+- Agent 声明对应 `promptCapabilities` 时，把 image/audio content part
+  转换为 ACP image/audio block
+
+inline image/audio 数据和 base64 data URL 会转换为 ACP image/audio block。其他带 URL
+的 image/audio content part 会转换为 ACP resource link，因为 ACP image/audio block
+承载 inline media。Agent 未声明对应 prompt capability 时，该 media part 会被丢弃并
+记录 warning，剩余文本仍可继续发送。
+
+带 URL 的 file content part 始终使用 ACP resource link。无 URL 的 file 只有在包含
+data 且 Agent 声明 `embeddedContext` 时才会内嵌：文本类 MIME 使用 embedded text
+resource，其他 payload 使用 base64 blob resource。inline file resource 默认限制为
+1 MiB 原始数据；capability 不可用或超过限制时会丢弃并记录 warning。可通过
+`WithPromptInlineResourceMaxBytes` 调整上限，设置为 0 会禁用 embedded file。
+
+Agent 已声明能力但 media payload 无效，以及其他不支持的 content part 类型，会返回
+错误。丢弃不支持的 media/file 后没有可发送内容时，也会返回空 Prompt 错误。
+
+Agent message chunk 会保留文本；图片和音频 block 会转换为框架 image/audio content part，
+内嵌文本或二进制资源会转换为 file content part。无效 payload 会使 Prompt 失败，而不是
+被静默丢弃。
+
+ACP 工具调用执行期间会以 partial assistant tool-call 事件流式输出。工具进入
+`completed` 或 `failed` 状态时，适配器会同时产生完整的 assistant tool-call 事件和标准
+tool-result 事件，使工具 ID、参数、状态、原始输出和文本结果进入框架 Session 历史。
+
+没有专门框架映射的已知 ACP update，例如 available commands、current mode、
+session info、usage、user message chunk 和不稳定 plan update，会作为 partial
+extension event 输出到 `trpc_agent.acp.session_update`。payload 包含 update kind
+和原始 ACP update 对象。
+
+最终 Prompt 事件会无碰撞地映射 ACP stop reason：
+
+| ACP stop reason | 框架 `FinishReason` |
+| --- | --- |
+| `end_turn` | `stop` |
+| `max_tokens` | `length` |
+| `max_turn_requests` | `max_turn_requests` |
+| `refusal` | `refusal` |
+| `cancelled` | `cancelled` |
+| 空值 | `nil` |
+| 未知非空值 | 原始 ACP 值 |
+
+## 认证
+
+当 `session/new`、`session/load` 或 `session/resume` 返回需要认证时，可以使用
+`WithAuthMethodSelector` 或 `WithAuthMethodSelectorFunc` 选择 Agent 声明支持的认证方法。
+
+认证是进程级状态：一个 ACP process 只维护一份认证状态，并由其承载的所有 Session 共享。
+selector 只接收 Agent 声明的认证方法，不得因为触发认证的 Session 操作不同而返回不同结果。
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithAuthMethodSelectorFunc(
+		func(_ context.Context, challenge acpagent.AuthChallenge) (acpagent.AuthSelection, error) {
+			for _, method := range challenge.Methods {
+				if method.Type == acpagent.AuthMethodTypeAgent {
+					return acpagent.AuthSelection{MethodID: method.ID}, nil
+				}
+			}
+			return acpagent.AuthSelection{}, errors.New("no Agent Auth method")
+		},
+	),
+)
+```
+
+API key 等供应商参数可以通过 `AuthSelection.Meta` 传递。这些值是进程级参数，不得依赖
+具体框架 Session 或 invocation。
+
+Terminal 认证由应用侧负责实现。需要通过交互式终端或应用自有 UI 认证时，实现
+`TerminalAuthHandler` 并通过 `WithTerminalAuthHandler` 传入。传入非 nil handler 时，
+适配器会向 Agent 宣告 `auth.terminal`；handler 为 nil 时该能力保持关闭。handler 会收到
+配置的 command、基础参数与 method 附加参数、合并后的环境变量、工作目录和 method
+metadata。仅当登录成功时返回 nil；随后适配器会重试被中断的 Session 操作。
+参数和环境变量覆盖值可能来自 ACP 对端。handler 必须自行校验，并在应用会影响到可执行
+文件查找、运行时加载或 TLS 信任的覆盖值前取得用户批准。
+
+未设置 selector 时，需要认证的挑战会以 `AuthRequiredError` 返回给调用方。
+
+认证成功后，适配器会重试 Session 获取。`session/prompt` 返回认证错误后不会自动重试。
+
+每次共享 Session 获取由 `WithSessionAcquireTimeout` 限制，默认五分钟。该超时覆盖
+`session/new`、`session/load`、`session/resume` 以及本次获取所需的认证。它不会改变
+单个调用方的等待时长，调用方仍由自己的 context 控制。超时结束后，后续调用可以重新
+发起获取。如果交互式 Terminal 认证可能需要更长时间，应调大该超时。
+
+## 工具权限
+
+外部 Agent 请求执行工具时，适配器使用当前 invocation 的
+`agent.RunOptions.ToolPermissionPolicy` 进行判断。权限策略属于每次 `Run` 的选项，不是
+`acpagent` 构造选项。
+权限回调会继承 invocation context 中的 values 和 deadline，同时会在对应的入站 ACP
+权限请求结束时取消。
+
+未配置策略时采用 fail-closed：Agent 提供 `reject_once` 时选择该选项，否则取消请求。
+
+```go
+func permissionPolicy(
+	_ context.Context,
+	request *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	if request.Metadata.Destructive {
+		return tool.DenyPermission("destructive tools require approval"), nil
+	}
+	return tool.AllowPermission(), nil
+}
+
+events, err := r.Run(
+	ctx,
+	userID,
+	sessionID,
+	model.NewUserMessage(prompt),
+	agent.WithToolPermissionPolicyFunc(permissionPolicy),
+)
+```
+
+生产环境应结合当前用户、工具元数据、参数和应用授权规则决定 allow、deny 或 ask。
+allow-all 只适合演示和受控环境。
+
+## Metadata
+
+`WithMetaProvider` 或 `WithMetaProviderFunc` 为出站 ACP 消息附加业务 `_meta`。Provider
+可以获取 operation、target、框架 Session key、invocation ID 和 ACP Session ID。
+与当前 Prompt turn 关联的回调会继承 invocation context，并在 invocation 或对应入站
+ACP 请求结束时取消。
+
+一次 `initialize` 请求会针对以下 target 分别调用 Provider：
+
+- `MetaTargetRequest`
+- `MetaTargetClientCapabilities`
+- `MetaTargetAuthCapabilities`
+
+Session 创建、加载、恢复、Prompt、关闭、配置更新和权限响应会在适用的请求或响应 target
+上调用 Provider。认证场景中，`AuthSelection.Meta` 与 Provider metadata 合并，顶层 key
+冲突时 `AuthSelection.Meta` 优先。
+
+`initialize` 和 `authenticate` 是进程级操作，其 `MetaRequest` 和 `InboundMeta` 不包含
+框架 Session key、invocation ID 或 ACP Session ID。Session 级操作会提供该 Session
+对应的标识信息。
+
+权限结果为 cancelled 时仍会调用 Provider。若 Provider 对 cancelled 结果返回错误，适配器
+会记录错误、省略响应 metadata，并保留 cancelled outcome。其他权限结果的 Provider 错误
+仍会作为请求错误返回。若在解析响应 metadata 期间 turn 被取消，最终 outcome 会改为
+cancelled，不受此前权限决策影响。
+
+Provider 错误不得包含凭证或其他敏感诊断信息；非 cancelled 权限响应 metadata 的错误
+会返回给 ACP 对端。
+
+`WithMetaObserver` 或 `WithMetaObserverFunc` 观察 Agent 返回的 `_meta`。观察是 best
+effort，不得阻塞协议处理，也不能修改响应。与当前 Prompt turn 关联的 metadata 会使用
+继承 invocation context 的 observer context，并在 invocation 或对应入站 ACP 消息
+结束时取消。凭证和其他敏感 metadata 不应写入日志。
+
+[Codex 示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codex#custom-gateway-authentication-through-_meta)
+展示了自建 gateway 如何通过 `clientCapabilities.auth._meta` 声明能力，并通过
+`authenticate._meta.gateway` 携带认证 header。
+
+## 扩展方法
+
+`WithExtensionMethodHandler` 或 `WithExtensionMethodHandlerFunc` 处理以下划线开头的 ACP
+扩展方法。Handler 接收方法名和原始 JSON 参数，并同时用于请求和通知。
+
+不支持的方法应返回 `acpagent.ErrExtensionMethodNotHandled`。未配置 Handler 时，扩展请求
+返回 `MethodNotFound`，扩展通知会被忽略。
+
+```go
+ag, err := acpagent.New(
+	"my-acp-agent",
+	acpagent.WithCommand("my-agent"),
+	acpagent.WithArgs("--acp"),
+	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithExtensionMethodHandlerFunc(
+		func(ctx context.Context, call acpagent.ExtensionMethodCall) (any, error) {
+			return nil, acpagent.ErrExtensionMethodNotHandled
+		},
+	),
+)
+```
+
+扩展名称、参数 schema 和语义由具体 ACP Agent 定义。
+
+[CodeBuddy 示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient/codebuddy#authentication-url-delivery)
+使用该 handler 在 `authenticate` 等待完成期间接收交互式登录 URL。
+
+## Session 配置
+
+适配器提供 active ACP Session 声明的 select 和 boolean 配置项：
+
+- `SessionConfigSelectOptions`
+- `SessionConfigBooleanOptions`
+- `SetSessionConfigSelectOption`
+- `SetSessionConfigBooleanOption`
+
+getter 直接返回缓存快照，不等待当前 Prompt；框架 Session 没有 ACP 绑定时返回
+`(nil, false)`。
+
+setter 会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时返回
+`ErrSessionNotActive`。进程退出后，setter 会返回该错误，直到后续 Prompt 恢复
+Session。
+
+如果 setter 收到对端明确返回的 Unknown Session 错误，适配器会退役并移除本地 ACP
+binding，同时保留持久化 Session 状态。下一次 Prompt 可以恢复原 Session 或创建替代
+Session。其他配置拒绝错误仍保留 binding。请求发送前取消或超时同样保留 binding；
+请求发送后的取消或超时表示远端结果不确定，适配器会退役本地 binding，但不会关闭
+远端 Session。下一次 Prompt 会恢复 Session 和完整配置快照。
+
+`config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
+删除、更新或重排配置。适配器不会合并不同快照的字段。成功 response 会原子替换此前
+已处理的通知快照；response 之后处理的通知会原子替换 response 快照。
+Session 创建或恢复期间收到的通知会暂存，并在 ACP Session binding 发布时应用。
+
+## 诊断
+
+`WithStderrWriter` 设置外部进程标准错误的输出目标。默认按行转发到框架日志；传入非 nil
+writer 后改为接收原始输出；传入 nil 关闭 stderr 转发。
+
+框架日志中的 ACP RPC 错误会保留数字错误码和经过清理、限制长度的远端 message，
+但不记录结构化 `Data`，因为其中可能包含凭证、gateway header 和登录 URL。返回给
+调用方的错误仍保留完整、可检查的 RPC 错误。
+
+框架不会关闭或 flush 该 writer。进程运行期间，内部 goroutine 可能调用该 writer。
+
+## 可观测性
+
+每次 `Run` 都会接入框架 Agent telemetry。开启 tracing 时，适配器创建
+`invoke_agent <name>` span，并记录输入 Prompt、最终响应、finish reason、token usage、
+time to first token 和终止错误。Prompt 事件在进入投递队列时即被观测，因此消费者读取
+较慢或 partial event 被丢弃不会改变 ACP 执行结果的记录。
+
+适配器还会通过配置的 OpenTelemetry meter provider 记录 invoke-agent 请求数、执行耗时、
+time to first token 以及输入/输出 token usage。只有 ACP Agent 上报 usage 时才会产生
+token 指标。`agent.WithDisableTracing(true)` 只关闭本次 Run 的 span，不会关闭 metrics。
+
+同步的 Prompt 校验失败和 Session 获取失败也会作为失败调用记录到 trace 和 metrics。
+
+## 构造选项
+
+| Option | 说明 |
+| --- | --- |
+| `WithDescription` | 设置 `agent.Info` 返回的描述。 |
+| `WithCommand` | 设置外部 ACP 可执行文件。必填。 |
+| `WithArgs` | 追加进程参数，不进行 shell 展开。 |
+| `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
+| `WithWorkDir` | 设置必填的绝对工作目录。 |
+| `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
+| `WithSessionAcquireTimeout` | 限制单次共享 Session 获取；默认五分钟。 |
+| `WithPromptInlineResourceMaxBytes` | 设置 inline file resource 原始数据上限；默认 1 MiB，0 表示禁用 embedded file。 |
+| `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
+| `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |
+| `WithTerminalAuthHandler` | 启用应用侧 Terminal 认证；非 nil handler 会宣告 `auth.terminal`。 |
+| `WithMetaProvider` | 添加出站 ACP `_meta`。 |
+| `WithMetaProviderFunc` | 将函数适配为 metadata provider。 |
+| `WithMetaObserver` | 观察入站 ACP `_meta`。 |
+| `WithMetaObserverFunc` | 将函数适配为 metadata observer。 |
+| `WithStderrWriter` | 设置原始 stderr 处理方式。 |
+| `WithExtensionMethodHandler` | 处理下划线开头的 ACP 扩展方法。 |
+| `WithExtensionMethodHandlerFunc` | 将函数适配为扩展方法 handler。 |
+
+## 相关示例
+
+可运行示例参见 [ACP client examples](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient)，
+包括 Claude、CodeBuddy、Codex、Cursor、DSH、Gemini、Hermes、OpenCode 和 Pi。
+每个示例 README 说明安装、认证、启动命令、限制和能力矩阵。
