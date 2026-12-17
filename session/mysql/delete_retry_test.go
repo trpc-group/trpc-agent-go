@@ -11,37 +11,18 @@ package mysql
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
-	storage "trpc.group/trpc-go/trpc-agent-go/storage/mysql"
 )
-
-// retryAfterRollback runs the same callback again after a known rollback.
-type retryAfterRollback struct{ storage.Client }
-
-func (c retryAfterRollback) Transaction(ctx context.Context, fn storage.TxFunc, opts ...storage.TxOption) error {
-	retry := errors.New("force rollback before commit")
-	err := c.Client.Transaction(ctx, func(tx *sql.Tx) error {
-		if err := fn(tx); err != nil {
-			return err
-		}
-		return retry
-	}, opts...)
-	if !errors.Is(err, retry) {
-		return err
-	}
-	return c.Client.Transaction(ctx, fn, opts...)
-}
 
 func TestDeleteConversationsRetriedTransaction(t *testing.T) {
 	for _, tc := range []string{"partial", "inactive", "begin failure", "scan failure", "commit failure"} {
 		t.Run(tc, func(t *testing.T) {
 			svc, mock, key := newDeleteTestService(t, true)
-			svc.mysqlClient = retryAfterRollback{svc.mysqlClient}
+			svc.mysqlClient = trimRetryClient{svc.mysqlClient}
 			expectDeleteScan(mock, svc, key).WillReturnRows(requestIDRows(t, "B", "D")).RowsWillBeClosed()
 			expectTrimMutation(mock, svc, key, []int{1, 2}).WillReturnResult(sqlmock.NewResult(0, 2))
 			mock.ExpectRollback()

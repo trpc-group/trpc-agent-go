@@ -118,12 +118,15 @@ func (s *Service) TrimConversations(
 		selected := selectTrimEvents(events, opt.count)
 		if len(selected) > 0 {
 			ids := make([]int64, len(selected))
-			deleted = make([]event.Event, len(selected))
-			for i, row := range selected {
-				ids[i], deleted[i] = row.id, row.event
+			for i := range selected {
+				ids[i] = selected[i].id
 			}
 			if err := s.deleteConversationEvents(ctx, tx, key, ids, false); err != nil {
 				return fmt.Errorf("delete trim events: %w", err)
+			}
+			deleted = make([]event.Event, len(selected))
+			for i, row := range selected {
+				deleted[i] = row.event
 			}
 		}
 		return ctx.Err()
