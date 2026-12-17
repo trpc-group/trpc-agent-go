@@ -2240,6 +2240,13 @@ ts := toolsearch.New(presetTools,
 | `WithEmbeddingFailOpen()` | Embedding 失败时回退到内置关键字匹配（仅当 `WithSemanticToolIndex` 开启时生效）。 |
 | `WithName(name)` | 覆盖插件默认名 `tool_search`（同一 Runner 内需唯一）。 |
 
+语义索引选项（传给 `toolsearch.NewSemanticToolIndex`）：`WithVectorStore(...)` 选择向量库
+（默认内存）；`WithEmbeddingCache(cache)` 共享一个 `EmbeddingCache`，在同一进程内重复索引或
+新建索引时跳过名称、描述和入参 schema 未变化的工具的重复 embedding（内存缓存仅在进程
+生命周期内有效）；`WithEmbeddingStore(store)` 接受任意 `EmbeddingStore` 实现（用于持久化
+或跨进程共享的缓存——条目仅按工具内容作为键、不区分 embedder，请为每个 embedding 模型
+使用独立的 store）。
+
 ##### 语义（Embedding）搜索
 
 默认情况下，`tool_search` 的 `queries` 路径使用内置的关键字匹配来打分。通过 `WithSemanticToolIndex(...)` 可以切换成基于 embedding 的语义搜索：每个延迟工具的名称、描述、参数 schema 会被写入向量库，关键字查询将改用向量相似度而不是字面重合度进行排序。按 `tool_names` 精确加载和按 namespace 列出的路径不受影响，仍走确定性索引。

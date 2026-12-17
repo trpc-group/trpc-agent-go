@@ -2484,6 +2484,14 @@ ts := toolsearch.New(presetTools,
 | `WithEmbeddingFailOpen()` | On embedding failure, fall back to keyword matching (only effective when `WithSemanticToolIndex` is set). |
 | `WithName(name)` | Override the default plugin name `tool_search` (must be unique within a Runner). |
 
+Semantic index options (passed to `toolsearch.NewSemanticToolIndex`): `WithVectorStore(...)` selects
+the vector store (default in-memory), `WithEmbeddingCache(cache)` shares an `EmbeddingCache` so
+repeated indexing or fresh indexes within the same process skip re-embedding tools whose name,
+description, and input schema are unchanged (the in-memory cache lives for the process lifetime
+only), and `WithEmbeddingStore(store)` accepts any `EmbeddingStore` implementation (for persistent
+or process-shared caches — use a separate store per embedding model, since entries are keyed by
+tool content, not by embedder).
+
 ##### Semantic (Embedding) Search
 
 By default the `tool_search` `queries` path ranks deferred tools with a
