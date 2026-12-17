@@ -151,8 +151,9 @@ dots and quotes.
 
 ### Column names and case
 
-PostgreSQL [folds unquoted names to lowercase](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)
-and preserves the case of double-quoted names. The filter preserves this distinction.
+The filter follows [PostgreSQL's identifier rules](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)
+for UTF-8 names. In unquoted column names, it lowercases only ASCII letters A–Z.
+For example, `ÉTÉ` becomes `ÉtÉ`. Double-quoted names retain their original case.
 If a table has both `title` and `"Title"`, these two conditions read different columns.
 
 ```go

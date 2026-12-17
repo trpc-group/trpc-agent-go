@@ -150,7 +150,8 @@ cond := searchfilter.And(
 ### 列名与大小写
 
 过滤器沿用 [PostgreSQL 的列名解析规则](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)。
-未加双引号时，列名中的 ASCII 大写字母会转成小写。显式加双引号时，列名保留原有大小写。
+对于未加双引号的 UTF-8 列名，过滤器只将 ASCII 大写字母 A–Z 转为小写。例如，`ÉTÉ` 会变成 `ÉtÉ`。
+显式加双引号时，列名保留原有大小写。
 如果表中同时有 `title` 和 `"Title"`，下面两种写法会选中不同的列。
 
 ```go
