@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/searchfilter"
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore"
@@ -165,4 +166,55 @@ func TestFilterKeywords(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, `"`+word+`"`, got)
 	}
+}
+
+func TestVectorFilterPlanScope(t *testing.T) {
+	converter := &pgVectorConverter{metadataFieldName: "attrs"}
+	ordinary := searchfilter.Equal("status", "active")
+	for _, cond := range []*searchfilter.UniversalFilterCondition{
+		searchfilter.Equal("metadata.department", "HR"),
+		searchfilter.In("metadata.department", "HR", "IT"),
+		searchfilter.NotLike("metadata.topic", "test%"),
+		searchfilter.Between("metadata.year", "2024", "2026"),
+	} {
+		qb := newVectorQueryBuilder(defaultOptions)
+		filter, err := converter.Convert(searchfilter.And(ordinary, searchfilter.Or(ordinary, cond)))
+		require.NoError(t, err)
+		qb.addFilterCondition(filter)
+		require.True(t, qb.bindsMetadataKey)
+	}
+	qb := newVectorQueryBuilder(defaultOptions)
+	filter, err := converter.Convert(ordinary)
+	require.NoError(t, err)
+	qb.addFilterCondition(filter)
+	qb.addMetadataFilter(map[string]any{"department": "HR"})
+	require.False(t, qb.bindsMetadataKey)
+}
+
+func TestVectorFilterLegacyClient(t *testing.T) {
+	vs, tc := newTestVectorStore(t)
+	defer tc.Close()
+	q := &vectorstore.SearchQuery{
+		SearchMode: vectorstore.SearchModeVector, Vector: []float64{1, 0, 0},
+		Filter: &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata.department", "HR")},
+	}
+	tc.mock.ExpectBegin()
+	tc.mock.ExpectExec("SET LOCAL plan_cache_mode = force_custom_plan").WillReturnResult(sqlmock.NewResult(0, 0))
+	tc.mock.ExpectQuery("SELECT").WithArgs(sqlmock.AnyArg(), "department", "HR").
+		WillReturnRows(sqlmock.NewRows([]string{"id"})).RowsWillBeClosed()
+	tc.mock.ExpectCommit()
+	_, err := vs.Search(context.Background(), q)
+	require.NoError(t, err)
+
+	tc.mock.ExpectBegin()
+	tc.mock.ExpectExec("SET LOCAL").WillReturnError(sql.ErrConnDone)
+	tc.mock.ExpectRollback()
+	_, err = vs.Search(context.Background(), q)
+	require.ErrorIs(t, err, sql.ErrConnDone)
+
+	q.Filter.FilterCondition = searchfilter.Equal("name", "HR")
+	tc.mock.ExpectQuery("SELECT").WithArgs(sqlmock.AnyArg(), "HR").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	_, err = vs.Search(context.Background(), q)
+	require.NoError(t, err)
+	tc.AssertExpectations(t)
 }

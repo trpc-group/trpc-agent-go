@@ -818,7 +818,7 @@ func TestVectorStore_ExecuteSearch_ParseError(t *testing.T) {
 			AddRow("test_001", "Test", "Content", "invalid_json", "{}", 1000000, 2000000, 0.9, 0.0, 0.9))
 
 	query := "SELECT * FROM documents"
-	result, err := vs.executeSearch(context.Background(), query, []any{}, vectorstore.SearchModeVector)
+	result, err := vs.executeSearch(context.Background(), query, []any{}, vectorstore.SearchModeVector, false)
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "parse document")

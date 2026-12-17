@@ -422,7 +422,7 @@ func (vs *VectorStore) searchByVector(ctx context.Context, query *vectorstore.Se
 	}
 
 	sql, args := qb.build(vs.getMaxResult(query.Limit))
-	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeVector)
+	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeVector, qb.bindsMetadataKey)
 }
 
 // searchByKeyword performs full-text search.
@@ -443,7 +443,7 @@ func (vs *VectorStore) searchByKeyword(ctx context.Context, query *vectorstore.S
 	}
 
 	sql, args := qb.build(vs.getMaxResult(query.Limit))
-	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeKeyword)
+	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeKeyword, false)
 }
 
 // searchByHybrid combines vector similarity and keyword matching.
@@ -485,7 +485,7 @@ func (vs *VectorStore) searchByHybridWeighted(ctx context.Context, query *vector
 	}
 
 	sqlStr, args := qb.build(vs.getMaxResult(query.Limit))
-	return vs.executeSearch(ctx, sqlStr, args, vectorstore.SearchModeHybrid)
+	return vs.executeSearch(ctx, sqlStr, args, vectorstore.SearchModeHybrid, false)
 }
 
 // rrfRankedID holds an ID and its rank from a sub-search.
@@ -494,14 +494,9 @@ type rrfRankedID struct {
 	rank int
 }
 
-// searchByHybridRRF performs hybrid search using Reciprocal Rank Fusion.
-// It runs vector and text sub-searches in parallel, fuses ranks in Go, then
-// fetches full documents for the top-N fused results.
-func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore.SearchQuery) (*vectorstore.SearchResult, error) {
-	limit := vs.getMaxResult(query.Limit)
-	rrfK := vs.option.rrfParams.K
-	candidateLimit := limit * vs.option.rrfParams.CandidateRatio
-
+// queryRRFRanks builds both branches before starting either query. Only the
+// vector branch orders by distance and needs a key-specific plan.
+func (vs *VectorStore) queryRRFRanks(ctx context.Context, query *vectorstore.SearchQuery, candidateLimit int) ([]rrfRankedID, []rrfRankedID, error) {
 	vector := pgvector.NewVector(convertToFloat32Vector(query.Vector))
 
 	// Build vector rank query.
@@ -509,7 +504,7 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	vectorRB.args = append(vectorRB.args, vector)
 	vectorRB.argIndex++
 	if err := vs.buildQueryFilter(vectorRB, query.Filter); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	vectorSQL, vectorArgs := vectorRB.buildVectorRankQuery(candidateLimit)
 
@@ -523,7 +518,7 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 		textQueryPos := textRB.argIndex
 		textRB.argIndex++
 		if err := vs.buildQueryFilter(textRB, query.Filter); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		textSQL, textArgs = textRB.buildTextRankQuery(textQueryPos, candidateLimit)
 	}
@@ -538,13 +533,13 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	textCh := make(chan rankResult, 1)
 
 	go func() {
-		ranks, err := vs.executeRankQuery(ctx, vectorSQL, vectorArgs)
+		ranks, err := vs.executeRankQuery(ctx, vectorSQL, vectorArgs, vectorRB.bindsMetadataKey)
 		vectorCh <- rankResult{ranks: ranks, err: err}
 	}()
 
 	if hasTextQuery {
 		go func() {
-			ranks, err := vs.executeRankQuery(ctx, textSQL, textArgs)
+			ranks, err := vs.executeRankQuery(ctx, textSQL, textArgs, false)
 			textCh <- rankResult{ranks: ranks, err: err}
 		}()
 	} else {
@@ -555,10 +550,26 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	textResult := <-textCh
 
 	if vectorResult.err != nil {
-		return nil, fmt.Errorf("pgvector rrf vector search: %w", vectorResult.err)
+		return nil, nil, fmt.Errorf("pgvector rrf vector search: %w", vectorResult.err)
 	}
 	if textResult.err != nil {
-		return nil, fmt.Errorf("pgvector rrf text search: %w", textResult.err)
+		return nil, nil, fmt.Errorf("pgvector rrf text search: %w", textResult.err)
+	}
+
+	return vectorResult.ranks, textResult.ranks, nil
+}
+
+// searchByHybridRRF performs hybrid search using Reciprocal Rank Fusion.
+// It runs vector and text sub-searches in parallel, fuses ranks in Go, then
+// fetches full documents for the top-N fused results.
+func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore.SearchQuery) (*vectorstore.SearchResult, error) {
+	limit := vs.getMaxResult(query.Limit)
+	rrfK := vs.option.rrfParams.K
+	candidateLimit := limit * vs.option.rrfParams.CandidateRatio
+
+	vectorRanks, textRanks, err := vs.queryRRFRanks(ctx, query, candidateLimit)
+	if err != nil {
+		return nil, err
 	}
 
 	// Fuse ranks using RRF formula: score(d) = sum(1/(k + rank_i))
@@ -568,7 +579,7 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	}
 	scoreMap := make(map[string]*rrfScore)
 
-	for _, r := range vectorResult.ranks {
+	for _, r := range vectorRanks {
 		s, ok := scoreMap[r.id]
 		if !ok {
 			s = &rrfScore{}
@@ -576,7 +587,7 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 		}
 		s.vectorScore = 1.0 / float64(rrfK+r.rank)
 	}
-	for _, r := range textResult.ranks {
+	for _, r := range textRanks {
 		s, ok := scoreMap[r.id]
 		if !ok {
 			s = &rrfScore{}
@@ -629,7 +640,7 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	fetchSQL := buildFetchByIDsQuery(vs.option, len(fetchIDs))
 	docMap := make(map[string]*vectorstore.ScoredDocument)
 
-	err := vs.client.Query(ctx, func(rows *sql.Rows) error {
+	err = vs.client.Query(ctx, func(rows *sql.Rows) error {
 		for rows.Next() {
 			scoredDoc, _, err := vs.option.docBuilder(rows)
 			if err != nil {
@@ -670,10 +681,40 @@ func (vs *VectorStore) searchByHybridRRF(ctx context.Context, query *vectorstore
 	return &vectorstore.SearchResult{Results: results}, nil
 }
 
+// A generic plan cannot select a fixed-key expression index. An approximate
+// vector scan may then discard every candidate during post-filtering.
+func (vs *VectorStore) queryRows(ctx context.Context, customPlan bool, fn postgres.HandlerFunc, query string, args ...any) error {
+	if !customPlan {
+		return vs.client.Query(ctx, fn, query, args...)
+	}
+	if client, ok := vs.client.(interface {
+		QueryWithoutStatementCache(context.Context, postgres.HandlerFunc, string, ...any) error
+	}); ok {
+		return client.QueryWithoutStatementCache(ctx, fn, query, args...)
+	}
+
+	// Older clients and custom drivers only accept SQL parameters. Scope the
+	// planner setting to this transaction so pooled connections cannot leak it.
+	return vs.client.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_custom_plan"); err != nil {
+			return fmt.Errorf("set pgvector query plan: %w", err)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		if err := fn(rows); err != nil {
+			return err
+		}
+		return rows.Err()
+	})
+}
+
 // executeRankQuery executes a rank query and returns (id, rank) pairs.
-func (vs *VectorStore) executeRankQuery(ctx context.Context, query string, args []any) ([]rrfRankedID, error) {
+func (vs *VectorStore) executeRankQuery(ctx context.Context, query string, args []any, customPlan bool) ([]rrfRankedID, error) {
 	var ranks []rrfRankedID
-	err := vs.client.Query(ctx, func(rows *sql.Rows) error {
+	err := vs.queryRows(ctx, customPlan, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var id string
 			var rank int
@@ -701,16 +742,16 @@ func (vs *VectorStore) searchByFilter(ctx context.Context, query *vectorstore.Se
 	}
 
 	sql, args := qb.build(vs.getMaxResult(query.Limit))
-	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeFilter)
+	return vs.executeSearch(ctx, sql, args, vectorstore.SearchModeFilter, false)
 }
 
 // executeSearch executes the search query and returns results.
-func (vs *VectorStore) executeSearch(ctx context.Context, query string, args []any, searchMode vectorstore.SearchMode) (*vectorstore.SearchResult, error) {
+func (vs *VectorStore) executeSearch(ctx context.Context, query string, args []any, searchMode vectorstore.SearchMode, customPlan bool) (*vectorstore.SearchResult, error) {
 	result := &vectorstore.SearchResult{
 		Results: make([]*vectorstore.ScoredDocument, 0),
 	}
 
-	err := vs.client.Query(ctx, func(rows *sql.Rows) error {
+	err := vs.queryRows(ctx, customPlan, func(rows *sql.Rows) error {
 		for rows.Next() {
 			scoredDoc, _, err := vs.option.docBuilder(rows)
 			if err != nil {

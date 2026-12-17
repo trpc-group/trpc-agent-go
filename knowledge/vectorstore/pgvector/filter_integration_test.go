@@ -280,3 +280,85 @@ func TestFilterKeywordsIntegration(t *testing.T) {
 	require.Equal(t, want, reservedColumns, "review keyword changes for PostgreSQL %s before running go generate",
 		conn.PgConn().ParameterStatus("server_version"))
 }
+
+// TestMixedKeyRecallIntegration exercises the plan switch that can happen when
+// differently distributed metadata keys share a prepared statement. The exact
+// sort is independent of the approximate index and runs before it exists.
+func TestMixedKeyRecallIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("PGVECTOR_TEST_DSN"))
+	if dsn == "" {
+		t.Skip("set PGVECTOR_TEST_DSN to test vector recall")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	table := fmt.Sprintf("test_recall_%d", time.Now().UnixNano())
+	_, err = conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector")
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, fmt.Sprintf(sqlCreateTable, table, "id", "name", "content", "embedding", 3,
+		"metadata", "created_at", "updated_at"))
+	require.NoError(t, err)
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, err := conn.Exec(cleanup, "DROP TABLE "+table)
+		require.NoError(t, err)
+	}()
+	_, err = conn.Exec(ctx, "SELECT setseed(0.342)")
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, "INSERT INTO "+table+`
+        SELECT n::text, n::text, 'policy', ARRAY[random(),random(),random()]::vector(3),
+               jsonb_build_object('category',(n % 1000)::text,'department',(n % 10)::text), 1, 1
+        FROM generate_series(1,80000) AS n`)
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, "CREATE INDEX ON "+table+" ((metadata ->> 'category'))")
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, "ANALYZE "+table)
+	require.NoError(t, err)
+	rows, err := conn.Query(ctx, "SELECT id FROM "+table+`
+        WHERE metadata ->> 'category' = '345' ORDER BY embedding <=> '[1,0,0]'::vector LIMIT 10`)
+	require.NoError(t, err)
+	exact, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Len(t, exact, 10)
+
+	for _, kind := range []VectorIndexType{VectorIndexHNSW, VectorIndexIVFFlat} {
+		t.Run(string(kind), func(t *testing.T) {
+			vs, err := New(WithPGVectorClientDSN(dsn), WithIndexDimension(3), WithTable(table), WithVectorIndexType(kind))
+			require.NoError(t, err)
+			defer vs.Close()
+			for _, tc := range []struct {
+				name   string
+				mode   vectorstore.SearchMode
+				fusion HybridFusionMode
+			}{
+				{"vector", vectorstore.SearchModeVector, HybridFusionWeighted},
+				{"rrf", vectorstore.SearchModeHybrid, HybridFusionRRF},
+				{"weighted", vectorstore.SearchModeHybrid, HybridFusionWeighted},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					vs.option.fusionMode = tc.fusion
+					// No text query: the RRF result must come from its vector branch.
+					search := func(key, value string) []string {
+						t.Helper()
+						return filterIDs(t, ctx, vs, &vectorstore.SearchQuery{
+							SearchMode: tc.mode, Vector: []float64{1, 0, 0}, Limit: 10,
+							Filter: &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata."+key, value)},
+						})
+					}
+					// Warm up a non-indexed key before switching to the selective one.
+					for i := 0; i < 10; i++ {
+						search("department", fmt.Sprint(i))
+					}
+					for i := 0; i < 3; i++ {
+						require.Equal(t, exact, search("category", "345"))
+					}
+				})
+			}
+		})
+		_, err = conn.Exec(ctx, "DROP INDEX IF EXISTS "+table+"_embedding_idx")
+		require.NoError(t, err)
+	}
+}

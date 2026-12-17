@@ -186,9 +186,22 @@ If you rename the storage column with `WithMetadataField("attrs")`, the filter s
 
 Filters can use `metadata.` to match an existing empty JSON key. Update targets require a nonempty key.
 
-**Upgrade check** If you rely on expression indexes for fixed metadata keys, alternate
-between keys on a reused connection and compare plans and latency. Bound keys can share
-a prepared statement, and a generic plan may no longer use the fixed-key index.
+### Recall with metadata filters
+
+Different keys can share a prepared statement. A generic plan may miss a fixed-key
+expression index and scan a limited set of approximate neighbors before filtering.
+Even when many documents match, that can leave too few results or none.
+
+For vector search and the vector branch of RRF, a bound metadata key triggers a
+query-specific plan. The updated pgx client caches the statement description
+instead of reusing a named statement. Older or custom clients without this
+capability use a transaction with `SET LOCAL plan_cache_mode = force_custom_plan`.
+This fallback adds round trips and requires transaction support. The setting
+expires when the transaction ends. Other searches keep their existing behavior.
+
+Approximate indexes can still return fewer than K matches. When upgrading, alternate
+between common and selective keys on reused connections. Compare document IDs with
+an exact search, empty-result rates, execution plans and latency.
 
 ## Full-Text Search
 

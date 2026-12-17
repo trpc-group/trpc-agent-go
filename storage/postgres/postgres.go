@@ -16,7 +16,8 @@ import (
 	"errors"
 	"fmt"
 
-	_ "github.com/jackc/pgx/v5/stdlib" // pgx driver for database/sql
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func init() {
@@ -152,8 +153,46 @@ func (c *sqlClient) Query(ctx context.Context, handler HandlerFunc, query string
 	if err != nil {
 		return fmt.Errorf("query: %w", err)
 	}
+	return handleRows(rows, handler)
+}
 
-	// Ensure rows are always closed, even on panic
+// QueryWithoutStatementCache lets callers that depend on parameter-specific
+// plans avoid reusing a named statement. Other queries keep their configured mode.
+func (c *sqlClient) QueryWithoutStatementCache(ctx context.Context, handler HandlerFunc, query string, args ...any) error {
+	conn, err := c.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire postgres connection: %w", err)
+	}
+	defer conn.Close()
+	err = conn.Raw(func(driverConn any) error {
+		if pg, ok := driverConn.(*stdlib.Conn); ok {
+			args = uncachedQueryArgs(pg.Conn().Config(), args)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("inspect postgres connection: %w", err)
+	}
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("query: %w", err)
+	}
+
+	return handleRows(rows, handler)
+}
+
+func uncachedQueryArgs(cfg *pgx.ConnConfig, args []any) []any {
+	if cfg.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		return args
+	}
+	mode := pgx.QueryExecModeCacheDescribe
+	if cfg.DescriptionCacheCapacity == 0 {
+		mode = pgx.QueryExecModeDescribeExec
+	}
+	return append([]any{mode}, args...)
+}
+
+func handleRows(rows *sql.Rows, handler HandlerFunc) error {
 	defer rows.Close()
 
 	// Execute handler with rows

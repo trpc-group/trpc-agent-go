@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -601,4 +602,39 @@ func TestDefaultClientBuilder_PingError(t *testing.T) {
 	require.Error(t, err)
 	// The error should be about ping or connection failure
 	require.Contains(t, err.Error(), "postgres")
+}
+
+func TestUncachedQueryArgs(t *testing.T) {
+	args := []any{"category", "345"}
+	for _, tc := range []struct {
+		mode     pgx.QueryExecMode
+		capacity int
+		want     []any
+	}{
+		{pgx.QueryExecModeCacheStatement, 512, []any{pgx.QueryExecModeCacheDescribe, "category", "345"}},
+		{pgx.QueryExecModeCacheStatement, 0, []any{pgx.QueryExecModeDescribeExec, "category", "345"}},
+		{pgx.QueryExecModeCacheDescribe, 512, args},
+		{pgx.QueryExecModeDescribeExec, 0, args},
+		{pgx.QueryExecModeSimpleProtocol, 0, args},
+		{pgx.QueryExecModeExec, 0, args},
+	} {
+		cfg := &pgx.ConnConfig{DefaultQueryExecMode: tc.mode, DescriptionCacheCapacity: tc.capacity}
+		require.Equal(t, tc.want, uncachedQueryArgs(cfg, args))
+	}
+}
+
+func TestQueryWithoutStatementCache(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	c := &sqlClient{db: db}
+	mock.ExpectQuery("SELECT").WithArgs("value").WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("value")).RowsWillBeClosed()
+	handlerErr := errors.New("handler error")
+	err = c.QueryWithoutStatementCache(context.Background(), func(rows *sql.Rows) error {
+		require.True(t, rows.Next())
+		return handlerErr
+	}, "SELECT $1", "value")
+	require.ErrorIs(t, err, handlerErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Zero(t, db.Stats().InUse)
 }

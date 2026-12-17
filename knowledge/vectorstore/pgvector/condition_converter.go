@@ -34,8 +34,9 @@ var comparisonOperators = map[string]string{
 }
 
 type condConvertResult struct {
-	cond string
-	args []any
+	bindsMetadataKey bool
+	cond             string
+	args             []any
 }
 
 // pgVectorConverter converts a filter condition to a postgres vector query.
@@ -110,7 +111,7 @@ func (c *pgVectorConverter) convertFieldName(field string) (*condConvertResult, 
 	}
 	if metadata {
 		// Bind a single text key, including an empty key or one containing dots.
-		return &condConvertResult{cond: column + " ->> ($%d::text)", args: []any{key}}, nil
+		return &condConvertResult{cond: column + " ->> ($%d::text)", args: []any{key}, bindsMetadataKey: true}, nil
 	}
 	return &condConvertResult{cond: column}, nil
 }
@@ -150,15 +151,14 @@ func (c *pgVectorConverter) buildInCondition(cond *searchfilter.UniversalFilterC
 	}
 
 	itemNum := value.Len()
-	condResult := condConvertResult{args: make([]any, 0, len(field.args)+itemNum)}
-	condResult.args = append(condResult.args, field.args...)
+	field.args = slices.Grow(field.args, itemNum)
 	args := make([]string, 0, itemNum)
 	for i := 0; i < itemNum; i++ {
-		condResult.args = append(condResult.args, value.Index(i).Interface())
+		field.args = append(field.args, value.Index(i).Interface())
 		args = append(args, "$%d")
 	}
-	condResult.cond = fmt.Sprintf(`%s %s (%s)`, field.cond, strings.ToUpper(cond.Operator), strings.Join(args, ", "))
-	return &condResult, nil
+	field.cond = fmt.Sprintf(`%s %s (%s)`, field.cond, strings.ToUpper(cond.Operator), strings.Join(args, ", "))
+	return field, nil
 }
 
 func (c *pgVectorConverter) buildLogicalCondition(cond *searchfilter.UniversalFilterCondition) (*condConvertResult, error) {
@@ -182,6 +182,7 @@ func (c *pgVectorConverter) buildLogicalCondition(cond *searchfilter.UniversalFi
 
 		condResult.cond = fmt.Sprintf("(%s) %s (%s)", condResult.cond, strings.ToUpper(cond.Operator), childFilter.cond)
 		condResult.args = append(condResult.args, childFilter.args...)
+		condResult.bindsMetadataKey = condResult.bindsMetadataKey || childFilter.bindsMetadataKey
 	}
 
 	if condResult == nil {
@@ -202,10 +203,9 @@ func (c *pgVectorConverter) buildComparisonCondition(cond *searchfilter.Universa
 		return nil, err
 	}
 
-	return &condConvertResult{
-		cond: fmt.Sprintf(`%s %s `, field.cond, operator) + "$%d",
-		args: append(field.args, cond.Value),
-	}, nil
+	field.cond += " " + operator + " $%d"
+	field.args = append(field.args, cond.Value)
+	return field, nil
 }
 
 func (c *pgVectorConverter) buildLikeCondition(cond *searchfilter.UniversalFilterCondition) (*condConvertResult, error) {
@@ -217,10 +217,9 @@ func (c *pgVectorConverter) buildLikeCondition(cond *searchfilter.UniversalFilte
 		return nil, fmt.Errorf("like operator value must be a string: %v", cond.Value)
 	}
 
-	return &condConvertResult{
-		cond: fmt.Sprintf(`%s %s `, field.cond, strings.ToUpper(cond.Operator)) + "$%d",
-		args: append(field.args, cond.Value),
-	}, nil
+	field.cond += " " + strings.ToUpper(cond.Operator) + " $%d"
+	field.args = append(field.args, cond.Value)
+	return field, nil
 }
 
 func (c *pgVectorConverter) buildBetweenCondition(cond *searchfilter.UniversalFilterCondition) (*condConvertResult, error) {
@@ -235,9 +234,7 @@ func (c *pgVectorConverter) buildBetweenCondition(cond *searchfilter.UniversalFi
 
 	args := append(field.args, value.Index(0).Interface())
 	args = append(args, field.args...)
-	args = append(args, value.Index(1).Interface())
-	return &condConvertResult{
-		cond: field.cond + " >= $%d AND " + field.cond + " <= $%d",
-		args: args,
-	}, nil
+	field.args = append(args, value.Index(1).Interface())
+	field.cond += " >= $%d AND " + field.cond + " <= $%d"
+	return field, nil
 }
