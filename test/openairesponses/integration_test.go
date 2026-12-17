@@ -388,13 +388,17 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
-func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
+func TestRunnerSkipsUnconfirmedCallRepeatedInTerminal(t *testing.T) {
 	const a = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":1}"}`
 	const changed = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":99}"}`
 	const b = `{"type":"function_call","id":"fc_b","call_id":"call_b","name":"calculator","arguments":"{\"a\":2}"}`
-	for _, tc := range []struct{ name, terminalA string }{
-		{"same arguments", a},
-		{"changed arguments", changed},
+	for _, tc := range []struct {
+		name, terminalA string
+		brokenDone      bool
+	}{
+		{"same arguments", a, false},
+		{"changed arguments", changed, false},
+		{"unreadable done for B", changed, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests, calls atomic.Int32
@@ -403,10 +407,15 @@ func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
 				body := mustReadJSONBody(t, r)
 				switch requests.Add(1) {
 				case 1:
-					writeSSE(w,
-						`{"type":"response.output_item.done","output_index":0,"item":`+a+`}`,
+					frames := []string{
+						`{"type":"response.output_item.done","output_index":0,"item":` + a + `}`,
 						`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{\"a\":"}`,
-						`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+tc.terminalA+","+b+`]}}`)
+					}
+					if tc.brokenDone {
+						frames = append(frames, `{"type":"response.output_item.done","output_index":1,"item":`+b)
+					}
+					writeSSE(w, append(frames,
+						`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+tc.terminalA+","+b+`]}}`)...)
 				case 2:
 					nextInput <- body["input"]
 					writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}}`)
@@ -432,6 +441,112 @@ func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &items))
 			require.JSONEq(t, a, string(items[len(items)-2]))
 			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"2"}`, string(items[len(items)-1]))
+		})
+	}
+}
+
+func TestRunnerReplaysConfirmedCallWithoutTerminalOutput(t *testing.T) {
+	const confirmed = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":1}"}`
+	// The event is missing its closing brace, and no earlier frame described this call.
+	const truncated = `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"calculator","arguments":"{\"a\":2}"}`
+	for _, tc := range []struct {
+		name, outputField string
+	}{
+		{name: "empty output array", outputField: `,"output":[]`},
+		{name: "omitted output field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, calls atomic.Int32
+			nextInput := make(chan json.RawMessage, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := mustReadJSONBody(t, r)
+				switch requests.Add(1) {
+				case 1:
+					writeSSE(w,
+						`{"type":"response.output_item.done","output_index":0,"item":`+confirmed+`}`,
+						truncated,
+						`{"type":"response.completed","response":{"id":"r1","status":"completed"`+tc.outputField+`}}`)
+				case 2:
+					nextInput <- body["input"]
+					writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}}`)
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			agent := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+				llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+			r := runner.NewRunner("native", agent)
+			defer r.Close()
+
+			events, failures := runSearch(t, r, model.NewUserMessage("calculate"))
+			require.Empty(t, failures)
+			require.Equal(t, "done", finalText(events))
+			require.EqualValues(t, 2, requests.Load())
+			require.EqualValues(t, 1, calls.Load())
+
+			raw := <-nextInput
+			require.Equal(t, []string{"message:user", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
+			var items []json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &items))
+			require.JSONEq(t, confirmed, string(items[len(items)-2]))
+			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"2"}`, string(items[len(items)-1]))
+		})
+	}
+}
+
+func TestRunnerUsesTerminalCallWhenAssistantDoneIsUnreadable(t *testing.T) {
+	const message = `{"type":"message","id":"msg_progress","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"calculating"}]}`
+	const call = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":1}"}`
+	const terminalCall = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":99}"}`
+	const messageDone = `{"type":"response.output_item.done","output_index":0,"item":` + message + `}`
+	for _, tc := range []struct {
+		name, messageFrame, wantCall, wantResult string
+	}{
+		{name: "matching assistant done", messageFrame: messageDone, wantCall: call, wantResult: "2"},
+		// Without the staged message, prefer the terminal batch rather than mixing sources.
+		{name: "unreadable assistant done", messageFrame: messageDone[:len(messageDone)-1], wantCall: terminalCall, wantResult: "100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, calls atomic.Int32
+			nextInput := make(chan json.RawMessage, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := mustReadJSONBody(t, r)
+				switch requests.Add(1) {
+				case 1:
+					writeSSE(w,
+						`{"type":"response.output_item.done","output_index":1,"item":`+call+`}`,
+						tc.messageFrame,
+						`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+message+","+terminalCall+`]}}`)
+				case 2:
+					nextInput <- body["input"]
+					writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}}`)
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			a := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+				llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}))
+			r := runner.NewRunner("native", a)
+			defer r.Close()
+
+			events, failures := runSearch(t, r, model.NewUserMessage("calculate"))
+			require.Empty(t, failures)
+			require.Equal(t, "done", finalText(events))
+			require.EqualValues(t, 2, requests.Load())
+			require.EqualValues(t, 1, calls.Load())
+
+			raw := <-nextInput
+			require.Equal(t, []string{"message:user", "message:assistant", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
+			var items []json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &items))
+			require.JSONEq(t, message, string(items[len(items)-3]))
+			require.JSONEq(t, tc.wantCall, string(items[len(items)-2]))
+			// The calculator returns the argument plus one.
+			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"`+tc.wantResult+`"}`, string(items[len(items)-1]))
 		})
 	}
 }

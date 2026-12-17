@@ -595,10 +595,14 @@ These three cases have different contracts:
   are sent unchanged with that native item on the next request. Treat them as
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
-  and cannot commit content, tool calls, or ProviderData. Only
-  a successful `response.completed` event with fully
-  validated supported output commits a response. EOF after unknown events is an
-  error.
+  and cannot commit content, tool calls, or ProviderData. The adapter uses
+  the JSON `type` in `data:`, not the SSE `event:` name. If decoding fails
+  (even for plain text under `event: error`), it logs a debug diagnostic
+  without the payload and skips the frame. This can drop a delta or item.
+  Decoded failures such as `error` and `response.failed` stop the stream,
+  as do decoded events missing `type` and stream read errors. Only a valid
+  `response.completed` with fully validated supported output commits the
+  response. EOF before a terminal event is an error.
 - An unknown output-item type or nested message content-part type is a schema
   addition, not an unknown field. The adapter rejects the completion
   explicitly rather than dropping the item or treating it as executable

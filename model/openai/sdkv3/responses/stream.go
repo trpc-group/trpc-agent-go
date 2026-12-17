@@ -83,8 +83,9 @@ func (m *Model) handleStreaming(
 		}
 		var event responses.ResponseStreamEventUnion
 		if err := json.Unmarshal(data, &event); err != nil {
-			emit(apiErrorResponse(fmt.Errorf("openai/responses: decode stream event: %w", err)))
-			return
+			// Skip this frame without relaxing terminal validation.
+			log.DebugfContext(ctx, "openai/responses: skipped stream event reason=json_decode_failed payload_bytes=%d", len(data))
+			continue
 		}
 		if event.Type == "" {
 			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
