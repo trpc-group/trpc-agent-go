@@ -93,7 +93,7 @@ func TestSessionSummaryInjection(t *testing.T) {
 			return fmt.Errorf("reload session after summary: %w", err)
 		}
 		sumText, ok := sessSvc.GetSessionSummaryText(ctx, sess, session.WithSummaryFilterKey(appName))
-		summaryHasBudget := strings.Contains(sumText, budget) || strings.Contains(sumText, "84,200")
+		summaryHasBudget := containsAmount(sumText, budget)
 		run.Assert(evalkit.AssertionResult{
 			Name:     "summary_generated",
 			Passed:   ok && strings.TrimSpace(sumText) != "" && strings.Contains(sumText, projCode) && summaryHasBudget,
@@ -118,23 +118,44 @@ func TestSessionSummaryInjection(t *testing.T) {
 }
 
 func checkSummaryInjectionTurn2(snap *evalkit.TraceSnapshot, projCode, budget string) []evalkit.AssertionResult {
-	budgetInSystem := evalkit.AssertRequestRoleContains(snap, 0, model.RoleSystem, budget)
-	budgetFormattedInSystem := evalkit.AssertRequestRoleContains(snap, 0, model.RoleSystem, "84,200")
+	budgetInRole := func(role model.Role) bool {
+		if len(snap.Requests) == 0 || snap.Requests[0].Truncated {
+			return false
+		}
+		for _, msg := range snap.Requests[0].Messages {
+			if msg.Role != role {
+				continue
+			}
+			if containsAmount(msg.Content, budget) {
+				return true
+			}
+			for _, part := range msg.ContentParts {
+				if part.Text != nil && containsAmount(*part.Text, budget) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	return []evalkit.AssertionResult{
 		evalkit.AssertRequestEvidence(snap, 1),
 		evalkit.AssertRequestRoleContains(snap, 0, model.RoleSystem, projCode),
 		{
 			Name:     "request_0_role_system_contains_budget",
-			Passed:   budgetInSystem.Passed || budgetFormattedInSystem.Passed,
-			Expected: fmt.Sprintf("role=system message containing %q or %q", budget, "84,200"),
-			Actual:   budgetInSystem.Actual,
+			Passed:   budgetInRole(model.RoleSystem),
+			Expected: budget,
 			Message:  "the summary injected into role=system must carry the budget fact",
 		},
 		evalkit.AssertTurnMessages(snap, 0, model.RoleUser, 1),
 		evalkit.AssertTurnMessages(snap, 0, model.RoleAssistant, 0),
 		evalkit.AssertRequestRoleExcludes(snap, 0, model.RoleUser, projCode),
-		evalkit.AssertRequestRoleExcludes(snap, 0, model.RoleUser, budget),
+		{
+			Name:     "request_0_role_user_excludes_budget",
+			Passed:   !budgetInRole(model.RoleUser),
+			Expected: "no budget in the question",
+			Message:  "the budget must come from the summary",
+		},
 		evalkit.AssertContainsTokens(snap, projCode),
-		evalkit.AssertContainsAny(snap, budget, "84,200"),
+		assertAmount(snap.FinalAnswer, budget),
 	}
 }

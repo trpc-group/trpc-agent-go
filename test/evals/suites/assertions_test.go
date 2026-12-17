@@ -143,6 +143,32 @@ func TestCheckResponsesTwoHopChainPositiveAndNegative(t *testing.T) {
 	}
 }
 
+func TestExactAmount(t *testing.T) {
+	skipHelperUnitTest(t)
+	for _, tc := range []struct {
+		answer, amount string
+		pass           bool
+	}{
+		{"INV-42 USD 741.83", "741.83", true},
+		{"Total: $741.83. Invoice INV-42", "741.83", true},
+		{"INV-42 USD 1741.83", "741.83", false},
+		{"INV-42 USD 1,741.83", "741.83", false},
+		{"INV-42 USD 741.831", "741.83", false},
+		{"INV-42 USD -741.83", "741.83", false},
+		{"QUOTE-12-1 USD 19400", "19400", true},
+		{"QUOTE-12-1 $19,400.00", "19400", true},
+		{"QUOTE-12-1 USD 119400", "19400", false},
+		{"QUOTE-12-1 USD 19,400.01", "19400", false},
+		{"QUOTE-12-1 USD 19,400.01k", "19400", false},
+		{"QUOTE-19400-1 USD 99", "19400", false},
+		{"SUMPROJ-84200-1", "84200", false},
+	} {
+		if got := assertAmount(tc.answer, tc.amount); got.Passed != tc.pass {
+			t.Errorf("assertAmount(%q, %q) = %t, want %t", tc.answer, tc.amount, got.Passed, tc.pass)
+		}
+	}
+}
+
 func TestCheckSummaryInjectionTurn2PositiveAndNegative(t *testing.T) {
 	skipHelperUnitTest(t)
 	const (
@@ -162,6 +188,27 @@ func TestCheckSummaryInjectionTurn2PositiveAndNegative(t *testing.T) {
 	}
 	if results := checkSummaryInjectionTurn2(goodSnap, projCode, budget); !evalkit.AllPassed(results) {
 		t.Fatalf("valid summary-only Turn 2 request must pass: %+v", results)
+	}
+
+	for _, tc := range []struct {
+		name, system, user, answer string
+	}{
+		{"wrong injected budget", "184,200", "", "84200"},
+		{"wrong answer", "84200", "", "184200"},
+		{"budget leaked in question", "84200", "84,200", "84200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := &evalkit.TraceSnapshot{
+				FinalAnswer: projCode + " USD " + tc.answer,
+				Requests: []evalkit.RequestRecord{{Messages: []model.Message{
+					{Role: model.RoleSystem, Content: projCode + " budget " + tc.system},
+					{Role: model.RoleUser, Content: "What is the budget? " + tc.user},
+				}}},
+			}
+			if evalkit.AllPassed(checkSummaryInjectionTurn2(snap, projCode, budget)) {
+				t.Fatal("invalid summary evidence passed")
+			}
+		})
 	}
 
 	// Negative 1: Summary missing from RoleSystem while Turn 1 raw history stays in request.

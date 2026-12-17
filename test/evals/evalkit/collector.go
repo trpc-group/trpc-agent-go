@@ -685,12 +685,12 @@ func (c *Collector) recordToolResult(e *event.Event, turnIdx int) {
 			rec.Name = msg.ToolName
 		}
 		rec.ResultObserved = true
-		if msg.Content != "" || rec.Result == "" {
-			rec.Result = msg.Content
-		}
+		// A delayed event supersedes trace evidence even when its body is empty.
+		rec.ResultObservedFromTrace = false
+		rec.Result = msg.Content
+		rec.Error = ""
 		if e.Response.Error != nil {
 			rec.Error = e.Response.Error.Message
-			rec.ResultObserved = true
 		}
 		if started, ok := c.toolStartedAt[key]; ok {
 			rec.DurationMs = time.Since(started).Milliseconds()
@@ -877,7 +877,7 @@ func (c *Collector) afterRun(_ context.Context, args *plugin.AfterRunArgs) error
 				if !nested {
 					c.rootToolCalls++
 				}
-			} else {
+			} else if !rec.ResultObserved {
 				if rec.Result == "" && toolCall.Result != nil {
 					rec.Result = stringify(toolCall.Result)
 					rec.ResultObservedFromTrace = true

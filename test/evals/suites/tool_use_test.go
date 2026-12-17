@@ -103,7 +103,8 @@ func TestToolRoundtripDynamicLookup(t *testing.T) {
 						Actual:   callID,
 						Message:  "verifies framework fed the tool result back to the next model call",
 					},
-					evalkit.AssertContainsTokens(s, invoiceCode, "741.83"),
+					evalkit.AssertContainsTokens(s, invoiceCode),
+					assertAmount(s.FinalAnswer, fmt.Sprint(total)),
 				}
 			},
 		}, nil

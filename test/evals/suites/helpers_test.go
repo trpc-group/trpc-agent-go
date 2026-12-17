@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,6 +154,35 @@ func intPtr(v int) *int { return &v }
 func boolPtr(v bool) *bool { return &v }
 
 func floatPtr(v float64) *float64 { return &v }
+
+// Match the whole amount, excluding numeric fragments of IDs such as INV-19400-1.
+// A trailing comma or period is punctuation only when no digit follows.
+var amountPattern = regexp.MustCompile(`(?i)(?:^|[^\w.,$+-])(?:USD|\$)?` +
+	`(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?` +
+	`(?:USD)?(?:$|[^\w.,-]|[.,](?:\D|$))`)
+
+func containsAmount(text, want string) bool {
+	for _, match := range amountPattern.FindAllStringSubmatch(text, -1) {
+		value := strings.ReplaceAll(match[1], ",", "")
+		if fraction := strings.TrimRight(match[2], "0"); fraction != "" {
+			value += "." + fraction
+		}
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func assertAmount(answer, want string) evalkit.AssertionResult {
+	return evalkit.AssertionResult{
+		Name:     "exact_amount",
+		Passed:   containsAmount(answer, want),
+		Expected: want,
+		Actual:   answer,
+		Message:  "the answer must include the exact amount",
+	}
+}
 
 // snapshotRequests returns one complete JSON message list per captured request.
 // Structured Requests are never truncated, unlike the display-oriented

@@ -10,6 +10,7 @@ package suites
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -113,6 +114,7 @@ func TestMultiAgentAgentToolExclusiveDelegate(t *testing.T) {
 	evalkit.RunEvalCase(t, spec, func(t *testing.T, _ context.Context, _ int) (*evalkit.EvalCasePlan, error) {
 		cfg := config(t)
 		quoteCode := uniqueToken("QUOTE")
+		const price = 19400
 		var childToolCalls atomic.Int32
 
 		pricingLookup := function.NewFunctionTool(
@@ -120,7 +122,7 @@ func TestMultiAgentAgentToolExclusiveDelegate(t *testing.T) {
 				SKU string `json:"sku"`
 			}) (map[string]any, error) {
 				childToolCalls.Add(1)
-				return map[string]any{"sku": "ENT-500", "quote_code": quoteCode, "price_usd": 19400}, nil
+				return map[string]any{"sku": "ENT-500", "quote_code": quoteCode, "price_usd": price}, nil
 			},
 			function.WithName("secret_pricing_lookup"),
 			function.WithDescription("Look up confidential enterprise SKU quote code and price."),
@@ -160,7 +162,7 @@ func TestMultiAgentAgentToolExclusiveDelegate(t *testing.T) {
 						Message:  "child agent's exclusive tool must run once",
 					},
 					evalkit.AssertContainsTokens(s, quoteCode),
-					evalkit.AssertContainsAny(s, "19400", "19,400"),
+					assertAmount(s.FinalAnswer, strconv.Itoa(price)),
 				}
 			},
 		}, nil

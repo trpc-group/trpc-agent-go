@@ -146,11 +146,42 @@ func TestTraceWithoutResultKeepsToolOpen(t *testing.T) {
 }
 
 func TestToolResultEventClosesCallWithCompleteTrace(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		late, matches bool
+	}{
+		{name: "delivered", content: `{"code":"INV-42"}`, matches: true},
+		{name: "empty"},
+		{name: "different", content: "WRONG"},
+		{name: "empty after trace", late: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := toolResultSnapshot(t, tc.content, tc.late)
+			if len(snap.ToolCalls) != 1 {
+				t.Fatalf("expected one call, got %+v", snap.ToolCalls)
+			}
+			call := snap.ToolCalls[0]
+			if !call.ResultObserved || call.ResultObservedFromTrace || call.Result != tc.content {
+				t.Fatalf("expected observed content %q, got %+v", tc.content, call)
+			}
+			if !tc.late && !snap.TrajectoryComplete {
+				t.Fatal("an empty result event still closes the call")
+			}
+			got := AssertToolCalled(&snap, ToolMatcher{Name: "lookup", ResultContains: "INV-42"})
+			if got.Passed != tc.matches {
+				t.Fatalf("result match = %t, want %t", got.Passed, tc.matches)
+			}
+		})
+	}
+}
+
+func toolResultSnapshot(t *testing.T, content string, late bool) TraceSnapshot {
+	t.Helper()
 	collector, err := NewCollector("tool-event-result")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = collector.onEvent(context.Background(), nil, &event.Event{
+	_, _ = collector.onEvent(t.Context(), nil, &event.Event{
 		InvocationID: "inv-1",
 		RequestID:    "req-1",
 		Response: &model.Response{
@@ -165,7 +196,7 @@ func TestToolResultEventClosesCallWithCompleteTrace(t *testing.T) {
 			}}},
 		},
 	})
-	_, _ = collector.onEvent(context.Background(), nil, &event.Event{
+	result := &event.Event{
 		InvocationID: "inv-1",
 		RequestID:    "req-1",
 		Response: &model.Response{
@@ -173,10 +204,13 @@ func TestToolResultEventClosesCallWithCompleteTrace(t *testing.T) {
 			Choices: []model.Choice{{Message: model.Message{
 				Role:    model.RoleTool,
 				ToolID:  "call-1",
-				Content: `{"ok":true}`,
+				Content: content,
 			}}},
 		},
-	})
+	}
+	if !late {
+		_, _ = collector.onEvent(t.Context(), nil, result)
+	}
 	completion := &event.Event{
 		RequestID: "req-1",
 		Response: &model.Response{
@@ -190,23 +224,20 @@ func TestToolResultEventClosesCallWithCompleteTrace(t *testing.T) {
 				Tools: []trace.Tool{{
 					ID:     "call-1",
 					Name:   "lookup",
-					Result: "ok",
+					Result: "INV-42",
 				}},
 			}},
 		},
 	}
-	if err := collector.afterRun(context.Background(), &plugin.AfterRunArgs{
+	if err := collector.afterRun(t.Context(), &plugin.AfterRunArgs{
 		CompletionEvent: completion,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap := collector.Snapshot()
-	if !snap.TrajectoryComplete {
-		t.Fatalf("event-observed result must complete the trajectory: %+v", snap.ToolCalls)
+	if late {
+		_, _ = collector.onEvent(t.Context(), nil, result)
 	}
-	if len(snap.ToolCalls) != 1 || !snap.ToolCalls[0].ResultObserved {
-		t.Fatalf("tool call = %+v, want ResultObserved=true", snap.ToolCalls)
-	}
+	return collector.Snapshot()
 }
 
 func TestRequestAssertionsUseStructuredEvidence(t *testing.T) {
