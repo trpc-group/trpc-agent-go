@@ -195,10 +195,10 @@ func TestFilterCustomColumnsIntegration(t *testing.T) {
 	// Test PostgreSQL's default 63-byte boundary with an ASCII and a UTF-8 name.
 	asciiName := strings.Repeat("x", 63)
 	utf8Name := strings.Repeat("列", 21)
-	// Read the ID, skipping six stored fields, four extra fields and three scores.
+	// Read the ID, skipping six stored fields, six extra fields and three scores.
 	build := func(row pgx.Row) (*vectorstore.ScoredDocument, []float64, error) {
 		doc := &document.Document{}
-		var unused [13]any
+		var unused [15]any
 		dest := []any{&doc.ID}
 		for i := range unused {
 			dest = append(dest, &unused[i])
@@ -210,11 +210,17 @@ func TestFilterCustomColumnsIntegration(t *testing.T) {
 	}
 	vs, ctx := newFilterIntegrationStore(t, WithNameField("title"), WithDocBuilder(build))
 	_, err := vs.client.ExecContext(ctx, `ALTER TABLE `+vs.option.table+
-		` ADD "Title" text, ADD 部门名称 text, ADD `+asciiName+` text DEFAULT 'a', ADD `+utf8Name+` text DEFAULT 'b'`)
+		` ADD "Title" text, ADD 部门名称 text, ADD "rate%" text, ADD "rate%%" text,`+
+		` ADD `+asciiName+` text DEFAULT 'a', ADD `+utf8Name+` text DEFAULT 'b'`)
 	require.NoError(t, err)
 	_, err = vs.client.ExecContext(ctx, `UPDATE `+vs.option.table+` SET "Title" = 'doc-1', 部门名称 = 'doc-3' WHERE id = 'doc-2'`)
 	require.NoError(t, err)
+	_, err = vs.client.ExecContext(ctx, `UPDATE `+vs.option.table+` SET "rate%" = 'yes' WHERE id = 'doc-3'`)
+	require.NoError(t, err)
+	_, err = vs.client.ExecContext(ctx, `UPDATE `+vs.option.table+` SET "rate%%" = 'yes' WHERE id = 'doc-4'`)
+	require.NoError(t, err)
 	for _, tc := range []struct{ field, value, id string }{
+		{`"rate%"`, "yes", "doc-3"}, {`"rate%%"`, "yes", "doc-4"},
 		{"Title", "doc-1", "doc-1"}, {`"Title"`, "doc-1", "doc-2"}, {"部门名称", "doc-3", "doc-2"},
 	} {
 		cond := searchfilter.Equal(tc.field, tc.value)
@@ -423,16 +429,19 @@ func checkMixedKeyRecall(t *testing.T, ctx context.Context, vs *VectorStore, exa
 	}
 }
 
-// The old format string collapsed %% into %. Both keys can exist, so checking
-// the affected row count alone would miss an update to the wrong document.
+// Earlier filters could collapse doubled percent signs or single quotes.
+// Check the actual IDs because both spellings can match the same number of rows.
 func TestLiteralMetadataKeyTargetsIntegration(t *testing.T) {
 	vs, ctx := newFilterIntegrationStore(t)
-	keys := []string{"rate%", "rate%%", "折扣.率%", "折扣.率%%"}
+	keys := []string{"rate%", "rate%%", "折扣.率%", "折扣.率%%", "O'Reilly", "O''Reilly"}
 	for i, key := range keys {
 		doc := &document.Document{ID: fmt.Sprintf("doc-%d", i+1), Content: "initial", Metadata: map[string]any{key: "yes"}}
 		require.NoError(t, vs.Add(ctx, doc, []float64{1, 0, 0}))
 	}
-	expected := []string{"initial", "initial", "initial", "initial"}
+	expected := make([]string, len(keys))
+	for i := range expected {
+		expected[i] = "initial"
+	}
 	for i, key := range keys {
 		t.Run(key, func(t *testing.T) {
 			cond := searchfilter.Equal("metadata."+key, "yes")

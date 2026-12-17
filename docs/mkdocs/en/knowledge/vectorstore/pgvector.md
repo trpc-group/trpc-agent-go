@@ -192,21 +192,26 @@ If you rename the storage column with `WithMetadataField("attrs")`, the filter s
 
 Filters can use `metadata.` to match an existing empty JSON key. Update targets require a nonempty key.
 
-### Migrating percent signs in saved filters
+### Migrating pre-escaped filter fields
 
-Earlier versions treated `%%` as one percent sign when formatting SQL. Metadata keys
-now pass through literally. If an application doubled percent signs to work around
-the old behavior, change the saved filter to match the key stored in JSON.
+Earlier versions collapsed `%%` to one percent sign when formatting SQL. Some applications
+also doubled single quotes in metadata keys to represent one quote in a SQL string.
+The store now binds metadata keys literally and preserves every percent sign in
+double-quoted column names. Match each saved field to the actual key or column.
 
-| Key stored in JSON | Field to use after upgrading |
+| Stored key or column | Field to use after upgrading |
 | --- | --- |
-| `rate%` | `metadata.rate%` |
-| `rate%%` | `metadata.rate%%` |
+| JSON key `rate%` | `metadata.rate%` |
+| JSON key `rate%%` | `metadata.rate%%` |
+| JSON key `O'Reilly` | `metadata.O'Reilly` |
+| JSON key `O''Reilly` | `metadata.O''Reilly` |
+| Column `rate%` | `"rate%"` |
+| Column `rate%%` | `"rate%%"` |
 
-Both keys can exist. A global replacement could redirect a batch update to a
-different document even when the affected row count stays the same. Before resuming
-batch jobs, compare the selected IDs and updated content on a test copy. Keep
-`LIKE` patterns in comparison values unchanged.
+Both spellings in each pair can exist. A global replacement could redirect a batch
+update to a different document even when the affected row count stays the same.
+Before resuming batch jobs, check selected IDs, updated content and untouched
+documents on a test copy. Keep `LIKE` patterns in comparison values unchanged.
 
 ### Recall with metadata filters
 
@@ -214,12 +219,26 @@ Different keys can share a prepared statement. A generic plan may miss a fixed-k
 expression index and scan a limited set of approximate neighbors before filtering.
 Even when many documents match, that can leave too few results or none.
 
-For vector search and the vector branch of RRF, a bound metadata key triggers a
-query-specific plan. The updated pgx client caches the statement description
-instead of reusing a named statement. Older or custom clients without this
-capability use a transaction with `SET LOCAL plan_cache_mode = force_custom_plan`.
-This fallback adds round trips and requires transaction support. The setting
-expires when the transaction ends. Other searches keep their existing behavior.
+When a `FilterCondition` binds a `metadata.` key, vector search and the vector branch of
+RRF run `SET LOCAL plan_cache_mode = force_custom_plan` and the search in one transaction.
+PostgreSQL plans the query using the current key and value. The setting expires when
+the transaction ends. This also applies to requests that fall back to vector search
+when full-text search is disabled. IDs, ordinary columns and `SearchFilter.Metadata`
+maps alone do not trigger this transaction. Filter-only queries, keyword search,
+weighted hybrid search and the RRF text branch keep their existing execution paths.
+
+### Upgrading pgvector independently
+
+You can upgrade `knowledge/vectorstore/pgvector` without upgrading `storage/postgres`.
+The default client supports the transaction. Each affected query adds `BEGIN`,
+`SET LOCAL` and `COMMIT`, increasing network round trips and the time a connection
+stays busy. Check latency and pool wait times under a representative load.
+
+Custom `postgres.Client` implementations must return keyword rows through `Query`
+during initialization and support `Transaction` and `SET LOCAL` for these searches.
+Inside the transaction, the store calls `tx.QueryContext` directly. Check that routing,
+metrics and timeouts implemented in a `Client.Query` wrapper also apply to the
+transaction path. If the transaction or planner setting fails, the search returns an error.
 
 Approximate indexes can still return fewer than K matches. When upgrading, alternate
 between common and selective keys on reused connections. Compare document IDs with
