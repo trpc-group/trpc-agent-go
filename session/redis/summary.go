@@ -229,7 +229,6 @@ func (s *Service) getSummaryFromZSet(ctx context.Context, key session.Key, filte
 // EnqueueSummaryJob enqueues a summary job for asynchronous processing.
 func (s *Service) EnqueueSummaryJob(ctx context.Context, sess *session.Session, filterKey string, force bool) error {
 	if !isummary.HasSummarizer(s.opts.summarizer) {
-		isummary.ReportPreTailoringQueueUnavailable(ctx, "worker_unavailable")
 		return nil
 	}
 
