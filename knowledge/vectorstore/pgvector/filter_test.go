@@ -12,6 +12,7 @@ package pgvector
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -204,9 +205,11 @@ func TestVectorFilterPlanScope(t *testing.T) {
 	require.False(t, qb.bindsMetadataKey)
 }
 
-func TestVectorFilterLegacyClient(t *testing.T) {
+func TestVectorFilterTransaction(t *testing.T) {
 	vs, tc := newTestVectorStore(t)
 	defer tc.Close()
+	client := &filterClient{Client: vs.client}
+	vs.client = client
 	q := &vectorstore.SearchQuery{
 		SearchMode: vectorstore.SearchModeVector, Vector: []float64{1, 0, 0},
 		Filter: &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata.department", "HR")},
@@ -218,6 +221,8 @@ func TestVectorFilterLegacyClient(t *testing.T) {
 	tc.mock.ExpectCommit()
 	_, err := vs.Search(context.Background(), q)
 	require.NoError(t, err)
+	require.Equal(t, 1, client.transactions)
+	require.Zero(t, client.queries)
 
 	tc.mock.ExpectBegin()
 	tc.mock.ExpectExec("SET LOCAL").WillReturnError(sql.ErrConnDone)
@@ -225,9 +230,95 @@ func TestVectorFilterLegacyClient(t *testing.T) {
 	_, err = vs.Search(context.Background(), q)
 	require.ErrorIs(t, err, sql.ErrConnDone)
 
+	tc.mock.ExpectBegin()
+	tc.mock.ExpectExec("SET LOCAL").WillReturnResult(sqlmock.NewResult(0, 0))
+	tc.mock.ExpectQuery("SELECT").WillReturnError(context.Canceled)
+	tc.mock.ExpectRollback()
+	_, err = vs.Search(context.Background(), q)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, client.queries)
+
 	q.Filter.FilterCondition = searchfilter.Equal("name", "HR")
 	tc.mock.ExpectQuery("SELECT").WithArgs(sqlmock.AnyArg(), "HR").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	_, err = vs.Search(context.Background(), q)
 	require.NoError(t, err)
+	require.Equal(t, 1, client.queries)
+	tc.AssertExpectations(t)
+}
+
+// Track the hooks a client wrapper sees. The SELECT inside a transaction goes
+// directly through sql.Tx, so it must not be counted as a Client.Query call.
+type filterClient struct {
+	postgres.Client
+	queries, transactions int
+	txErr                 error
+}
+
+func (c *filterClient) Query(ctx context.Context, handler postgres.HandlerFunc, query string, args ...any) error {
+	c.queries++
+	return c.Client.Query(ctx, handler, query, args...)
+}
+
+func (c *filterClient) Transaction(ctx context.Context, fn postgres.TxFunc) error {
+	c.transactions++
+	if c.txErr != nil {
+		return c.txErr
+	}
+	return c.Client.Transaction(ctx, fn)
+}
+
+func TestFilterClientWithoutTransactions(t *testing.T) {
+	vs, tc := newTestVectorStoreWithTSVector(t)
+	defer tc.Close()
+	unsupported := errors.New("transactions unsupported")
+	vs.client = &filterClient{Client: vs.client, txErr: unsupported}
+	key := &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata.department", "HR")}
+	column := &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("name", "HR")}
+	mapping := &vectorstore.SearchFilter{Metadata: map[string]any{"department": "HR"}}
+	for _, tt := range []struct {
+		name   string
+		mode   vectorstore.SearchMode
+		filter *vectorstore.SearchFilter
+		wantTx bool
+	}{
+		{"column", vectorstore.SearchModeVector, column, false},
+		{"map", vectorstore.SearchModeVector, mapping, false},
+		{"filter", vectorstore.SearchModeFilter, key, false},
+		{"keyword", vectorstore.SearchModeKeyword, key, false},
+		{"weighted", vectorstore.SearchModeHybrid, key, false},
+		{"vector", vectorstore.SearchModeVector, key, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if !tt.wantTx {
+				tc.mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			}
+			result, err := vs.Search(context.Background(), &vectorstore.SearchQuery{
+				SearchMode: tt.mode, Query: "policy", Vector: []float64{1, 0, 0}, Filter: tt.filter,
+			})
+			if tt.wantTx {
+				require.ErrorIs(t, err, unsupported)
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+			}
+			tc.AssertExpectations(t)
+		})
+	}
+
+	// The RRF text branch still uses Query, even if the vector branch fails.
+	vs.option.fusionMode = HybridFusionRRF
+	q := &vectorstore.SearchQuery{
+		SearchMode: vectorstore.SearchModeHybrid, Query: "policy", Vector: []float64{1, 0, 0}, Filter: key,
+	}
+	tc.mock.ExpectQuery("SELECT").WithArgs("policy", "department", "HR").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "rank"}))
+	_, err := vs.Search(context.Background(), q)
+	require.ErrorIs(t, err, unsupported)
+	tc.AssertExpectations(t)
+
+	// With full-text disabled, hybrid search falls back to vector search.
+	vs.option.enableTSVector = false
+	_, err = vs.Search(context.Background(), q)
+	require.ErrorIs(t, err, unsupported)
 	tc.AssertExpectations(t)
 }

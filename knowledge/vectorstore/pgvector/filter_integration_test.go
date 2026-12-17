@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/document"
 	"trpc.group/trpc-go/trpc-agent-go/knowledge/searchfilter"
@@ -361,40 +362,64 @@ func TestMixedKeyRecallIntegration(t *testing.T) {
 
 	for _, kind := range []VectorIndexType{VectorIndexHNSW, VectorIndexIVFFlat} {
 		t.Run(string(kind), func(t *testing.T) {
-			vs, err := New(WithPGVectorClientDSN(dsn), WithIndexDimension(3), WithTable(table), WithVectorIndexType(kind))
-			require.NoError(t, err)
-			defer vs.Close()
-			for _, tc := range []struct {
-				name   string
-				mode   vectorstore.SearchMode
-				fusion HybridFusionMode
-			}{
-				{"vector", vectorstore.SearchModeVector, HybridFusionWeighted},
-				{"rrf", vectorstore.SearchModeHybrid, HybridFusionRRF},
-				{"weighted", vectorstore.SearchModeHybrid, HybridFusionWeighted},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					vs.option.fusionMode = tc.fusion
-					// No text query: the RRF result must come from its vector branch.
-					search := func(key, value string) []string {
-						t.Helper()
-						return filterIDs(t, ctx, vs, &vectorstore.SearchQuery{
-							SearchMode: tc.mode, Vector: []float64{1, 0, 0}, Limit: 10,
-							Filter: &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata."+key, value)},
-						})
-					}
-					// Warm up a non-indexed key before switching to the selective one.
-					for i := 0; i < 10; i++ {
-						search("department", fmt.Sprint(i))
-					}
-					for i := 0; i < 3; i++ {
-						require.Equal(t, exact, search("category", "345"))
-					}
+			for _, plan := range []string{"auto", "force_generic_plan", "force_custom_plan"} {
+				t.Run(plan, func(t *testing.T) {
+					// Use a separate pool per mode, including when the DSN is in keyword/value form.
+					cfg, err := pgx.ParseConfig(dsn)
+					require.NoError(t, err)
+					cfg.RuntimeParams["plan_cache_mode"] = plan
+					name := stdlib.RegisterConnConfig(cfg)
+					defer stdlib.UnregisterConnConfig(name)
+					vs, err := New(WithPGVectorClientDSN(name), WithIndexDimension(3), WithTable(table), WithVectorIndexType(kind))
+					require.NoError(t, err)
+					defer vs.Close()
+					checkMixedKeyRecall(t, ctx, vs, exact)
+					// SET LOCAL must expire when the search returns the connection to the pool.
+					err = vs.client.Query(ctx, func(rows *sql.Rows) error {
+						require.True(t, rows.Next())
+						var got string
+						require.NoError(t, rows.Scan(&got))
+						require.Equal(t, plan, got)
+						return rows.Err()
+					}, "SHOW plan_cache_mode")
+					require.NoError(t, err)
 				})
 			}
 		})
 		_, err = conn.Exec(ctx, "DROP INDEX IF EXISTS "+table+"_embedding_idx")
 		require.NoError(t, err)
+	}
+}
+
+func checkMixedKeyRecall(t *testing.T, ctx context.Context, vs *VectorStore, exact []string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		mode   vectorstore.SearchMode
+		fusion HybridFusionMode
+	}{
+		{"vector", vectorstore.SearchModeVector, HybridFusionWeighted},
+		{"rrf", vectorstore.SearchModeHybrid, HybridFusionRRF},
+		{"weighted", vectorstore.SearchModeHybrid, HybridFusionWeighted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs.option.fusionMode = tc.fusion
+			// No text query: the RRF result must come from its vector branch.
+			search := func(key, value string) []string {
+				t.Helper()
+				return filterIDs(t, ctx, vs, &vectorstore.SearchQuery{
+					SearchMode: tc.mode, Vector: []float64{1, 0, 0}, Limit: 10,
+					Filter: &vectorstore.SearchFilter{FilterCondition: searchfilter.Equal("metadata."+key, value)},
+				})
+			}
+			// Warm up a non-indexed key before switching to the selective one.
+			for i := 0; i < 10; i++ {
+				search("department", fmt.Sprint(i))
+			}
+			for i := 0; i < 3; i++ {
+				require.Equal(t, exact, search("category", "345"))
+			}
+		})
 	}
 }
 

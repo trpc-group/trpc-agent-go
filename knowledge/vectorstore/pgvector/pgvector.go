@@ -691,14 +691,9 @@ func (vs *VectorStore) queryRows(ctx context.Context, customPlan bool, fn postgr
 	if !customPlan {
 		return vs.client.Query(ctx, fn, query, args...)
 	}
-	if client, ok := vs.client.(interface {
-		QueryWithoutStatementCache(context.Context, postgres.HandlerFunc, string, ...any) error
-	}); ok {
-		return client.QueryWithoutStatementCache(ctx, fn, query, args...)
-	}
 
-	// Older clients and custom drivers only accept SQL parameters. Scope the
-	// planner setting to this transaction so pooled connections cannot leak it.
+	// Avoiding a named statement alone cannot override force_generic_plan.
+	// Keep the setting and the query on the same transaction and connection.
 	return vs.client.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SET LOCAL plan_cache_mode = force_custom_plan"); err != nil {
 			return fmt.Errorf("set pgvector query plan: %w", err)
