@@ -13,6 +13,44 @@ This example shows how to wire the top-level `guardrail` plugin with the built-i
   - `hostexec_kill_session` is denied by policy
 - Observe approval logs for approved and denied review decisions
 
+With a reviewer configured, the approval plugin makes runner-managed LLMAgents
+wait until the runner has processed the completed assistant/tool-call event
+before tool callbacks run. This includes serial and parallel tools and candidate
+attempts. When the session stores the intact response, the reviewer can read
+the current assistant message and all its tool calls. Append failures are
+logged and allow tool processing to continue. A failed completion wait stops
+tool processing. Existing transcript filters and size limits still apply.
+
+With `agent.WithGraphTerminalMessagesOnly(true)`, completed hidden graph messages
+remain available for session processing and approval review while staying out
+of the caller-visible stream, candidate selector input, and AgentTool results.
+Event plugins may replace an event, including its ID, without discarding the
+original producer's completion notification.
+
+With a reviewer configured, edits to a completed tool-call event do not
+rewrite the arguments used for execution.
+If an event plugin changes the assistant text or tool-call summaries, or hides
+the event from the tool invocation's transcript, approval-required calls in
+that response are denied before contacting the reviewer. Changing only the
+event ID or keeping the event visible under a different filter key is allowed.
+The edited event still goes through normal persistence and
+stream filtering. The runner does not restore redacted text. Reusing a blocked
+tool-call ID in the same transcript scope during that run remains blocked.
+This check applies to edits before approval. Candidate attempts use their own
+sessions and finish review before the runner replays the selected events.
+
+Partial responses remain streaming. Standalone agents without a completion
+consumer and runs without a configured reviewer retain their existing behavior.
+Approval still runs in `BeforeTool`; this does not change callback ordering or
+the `Reviewer` interface.
+
+For native Graph LLM nodes, enable
+`agent.WithGraphEmitFinalModelResponses(true)` to make completed model responses
+available in the session transcript. Graph normally orders these events using
+its node barrier. When executor events are disabled, the node waits for the
+tool-call event itself to be processed before proceeding to the tools node.
+The default response emission policy is unchanged.
+
 ## Prerequisites
 
 - Go 1.21 or later

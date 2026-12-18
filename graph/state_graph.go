@@ -39,6 +39,7 @@ import (
 	promptstate "trpc.group/trpc-go/trpc-agent-go/internal/prompt/adapter/state"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	istructure "trpc.group/trpc-go/trpc-agent-go/internal/structure"
@@ -2101,6 +2102,18 @@ func emitModelResponseEvent(
 				&session.Session{ID: config.SessionID},
 			),
 		)
+	}
+	// When executor events are disabled, node barriers are acknowledged inside
+	// the executor, before the runner can append this response for review.
+	if agent.IsGraphExecutorEventsDisabled(eventInvocation) &&
+		ev.IsToolCallResponse() && !ev.IsPartial &&
+		barrier.Enabled(eventInvocation) && barrier.ToolCallPersistenceRequired(eventInvocation) {
+		ev.RequiresCompletion = true
+		key := agent.GetAppendEventNoticeKey(ev.ID)
+		if err := agent.EmitEvent(ctx, eventInvocation, config.EventChan, ev); err != nil {
+			return err
+		}
+		return eventInvocation.AddNoticeChannelAndWait(ctx, key, defaultBarrierWaitTimeout)
 	}
 	return agent.EmitEvent(ctx, eventInvocation, config.EventChan, ev)
 }

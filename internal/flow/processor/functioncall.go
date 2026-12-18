@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
@@ -5058,6 +5059,10 @@ func (f *FunctionCallResponseProcessor) handleStreamInnerEvent(
 ) error {
 	if err := flushPendingGraphToolError(innerEventState, ev, structuredErrors); err != nil {
 		return err
+	}
+	if ev != nil && eventvisibility.IsHidden(ctx, ev.ID) {
+		// Forward for persistence and acknowledgement without accumulating text.
+		return event.EmitEvent(ctx, eventChan, ev)
 	}
 	filteredEvent, shouldEmit := filterForwardedInnerTextEvent(
 		ev,
