@@ -36,6 +36,8 @@ type Client struct {
 // the HTTP client configuration, borrowing its transport without owning it.
 // Remote endpoints require HTTPS; credentialless loopback HTTP is allowed for
 // debugging. Requests, including redirects, cannot leave the configured origin.
+// Download redirects must preserve the escaped path and raw query. Redirects
+// of mutations are rejected.
 // Basic Authorization selects the same user for RPC and HTTP file requests;
 // otherwise envd selects its default user. Framing headers belong to the client.
 // The caller supplies operation deadlines through contexts or HTTPClient.Timeout.
@@ -111,8 +113,19 @@ func newHTTPClient(httpClient *http.Client, u *url.URL) *http.Client {
 		} else if len(via) >= 10 {
 			return errors.New("envd filesystem: too many redirects")
 		}
-		if len(via) > 0 && via[0].Method != http.MethodGet {
+		if len(via) == 0 {
+			return nil
+		}
+		first := via[0]
+		if first.Method != http.MethodGet {
 			return errors.New("envd filesystem: refusing redirect of a mutation")
+		}
+		// Read may need Stat on the original path. Keep the endpoint, file
+		// and execution user identical, even when the response has a length.
+		// The transport enforces the origin boundary for every request.
+		if req.URL != nil && origin(req.URL) == origin(first.URL) &&
+			req.URL.RequestURI() != first.URL.RequestURI() {
+			return errors.New("envd filesystem: refusing redirect to a different download target")
 		}
 		return nil
 	}

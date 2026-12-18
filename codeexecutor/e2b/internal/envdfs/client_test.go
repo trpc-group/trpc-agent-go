@@ -429,6 +429,70 @@ func TestRedirectAndClientConfiguration(t *testing.T) {
 	assert.Zero(t, leaked.Load())
 }
 
+func TestReadRejectsRedirectToDifferentFile(t *testing.T) {
+	h := &filesystemHandler{files: map[string][]byte{"/a": []byte("original")}}
+	_, rpc := filesystemconnect.NewFilesystemHandler(h)
+	var downloads, stats atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/files" {
+			stats.Add(1)
+			rpc.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Query().Get("path") == "/a" {
+			http.Redirect(w, r, "/files?path=%2Fb", http.StatusFound)
+			return
+		}
+		downloads.Add(1)
+		// Without a length, the client would combine /b's data with Stat(/a).
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("other"))
+	}))
+	defer srv.Close()
+	c, err := NewClient(srv.URL, srv.Client(), nil)
+	require.NoError(t, err)
+	got, err := c.Read(context.Background(), "/a", 3)
+	require.ErrorContains(t, err, "download target", "returned %+v", got)
+	assert.Empty(t, got)
+	assert.Zero(t, downloads.Load())
+	assert.Zero(t, stats.Load())
+}
+
+func TestReadRedirectPreservesDownloadTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, location string
+		allowed        bool
+	}{
+		{"same target", "https://envd.test:443/files?path=%2Fa#download", true},
+		{"different endpoint", "/other?path=%2Fa", false},
+		{"different user", "/files?path=%2Fa&username=other", false},
+		{"ambiguous path", "/files?path=%2Fa&path=%2Fb", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			transport := roundTripper(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: http.StatusFound,
+						Header: http.Header{"Location": {tc.location}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, ContentLength: 2,
+					Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			})
+			c, err := NewClient("https://envd.test", &http.Client{Transport: transport}, nil)
+			require.NoError(t, err)
+			got, err := c.Read(context.Background(), "/a", 2)
+			if !tc.allowed {
+				require.ErrorContains(t, err, "download target")
+				require.Equal(t, 1, calls)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, ReadResult{Content: []byte("ok"), Size: 2}, got)
+		})
+	}
+}
+
 func TestReadRedirectPolicy(t *testing.T) {
 	rejected := errors.New("redirect rejected by caller")
 	for _, custom := range []bool{false, true} {
@@ -441,7 +505,7 @@ func TestReadRedirectPolicy(t *testing.T) {
 				}
 				return &http.Response{
 					StatusCode: http.StatusFound,
-					Header:     http.Header{"Location": {"http://localhost:80/files"}},
+					Header:     http.Header{"Location": {"http://localhost:80" + req.URL.RequestURI()}},
 					Body:       http.NoBody,
 				}, nil
 			})}
