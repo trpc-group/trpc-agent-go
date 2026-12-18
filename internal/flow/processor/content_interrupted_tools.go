@@ -11,6 +11,7 @@ package processor
 
 import (
 	"bytes"
+	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -19,10 +20,19 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Request-only unknown outputs currently apply to Responses function calls.
+// Among provider-native records, only Responses supports missing outputs.
 // A matching protocol and model name alone do not define how another adapter
 // represents a missing result.
-const responsesHistoryProtocol = "openai.responses"
+const (
+	responsesHistoryProtocol = "openai.responses"
+
+	interruptedToolMissingResult = "No result is available for this tool call. " +
+		"The previous run may have been interrupted before the result was recorded. " +
+		"The tool may already have run, and its outcome is unknown."
+
+	longRunningToolMissingResult = "No result is available for this long-running tool call yet. " +
+		"The tool may still be running, and its outcome is unknown."
+)
 
 type projectNativeCalls func(*model.ProviderData) (model.Message, error)
 
@@ -47,43 +57,39 @@ type nativeToolRoundBinding struct {
 
 type nativeToolRoundBindings map[string]nativeToolRoundBinding
 
-// Bind the last native assistant reply of each superseded invocation if it
-// contains function calls. The detached snapshot uses wire IDs for result
-// matching and summary boundaries. Keep the stored display for projection.
-func (p *ContentRequestProcessor) bindNativeToolRounds(
+// Only the last assistant reply of an older invocation can be interrupted.
+// Ordinary calls already carry their wire IDs. For Responses, bind the native
+// calls on the detached snapshot and keep the display for projection.
+func (p *ContentRequestProcessor) bindToolRounds(
 	inv *agent.Invocation, filter string, events []event.Event, project projectNativeCalls,
-) nativeToolRoundBindings {
-	if project == nil {
-		return nil
+) (nativeToolRoundBindings, map[string]bool) {
+	turns := p.visibleUserTurns(inv, filter, events)
+	if turns.latestID == "" {
+		return nil, nil
 	}
-	// Only a Runner user turn can supersede a pending round. In particular,
-	// an AgentTool's input is not evidence that its parent was interrupted.
-	root := inv
-	for root.GetParentInvocation() != nil {
-		root = root.GetParentInvocation()
-	}
-	latestUserIndex, latestUserInvocation, userInvocations := p.visibleUserTurns(inv, filter, events)
-	if latestUserInvocation == "" {
-		return nil
-	}
+	ordinary := make(map[string]bool)
+	seenReply := make(map[string]bool)
 	rounds := make(nativeToolRoundBindings)
 	seenNativeReply := make(map[string]bool)
 	for i := len(events) - 1; i >= 0; i-- {
 		evt := &events[i]
-		if !p.canMatchToolRound(*evt, inv, filter) {
+		if !p.canMatchToolRound(*evt, inv, filter) || !turns.supersedes(evt, i) {
 			continue
 		}
-		if evt.ID == "" || evt.InvocationID == "" || evt.ParentInvocationID != "" || evt.InvocationID == root.InvocationID ||
-			evt.InvocationID == latestUserInvocation || seenNativeReply[evt.InvocationID] {
+		if len(evt.Choices) != 1 {
 			continue
 		}
-		// A call can arrive after a newer user message. Its own user turn
-		// must be visible to identify it as an earlier invocation in that case.
-		if i > latestUserIndex && !userInvocations[evt.InvocationID] {
+		msg := &evt.Choices[0].Message
+		if msg.Role != model.RoleAssistant {
 			continue
 		}
-		msg := responsesAssistantMessage(evt)
-		if msg == nil {
+		if !seenReply[evt.InvocationID] && evt.Choices[0].Delta.ProviderData == nil &&
+			ordinaryResultIndexes(msg, nil) != nil {
+			ordinary[evt.ID] = true
+		}
+		seenReply[evt.InvocationID] = true
+		if project == nil || evt.ParentInvocationID != "" || seenNativeReply[evt.InvocationID] ||
+			msg.ProviderData == nil || msg.ProviderData.Protocol != responsesHistoryProtocol {
 			continue
 		}
 		seenNativeReply[evt.InvocationID] = true
@@ -98,42 +104,86 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 		rounds[evt.ID] = nativeToolRoundBinding{source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls}
 		msg.ToolCalls = native.ToolCalls
 	}
-	return rounds
+	return rounds, ordinary
 }
 
-// A completed Responses record is a single assistant choice. Native tool
-// results can also carry provider data and must not hide the preceding call.
-func responsesAssistantMessage(evt *event.Event) *model.Message {
-	if evt.Response == nil || len(evt.Choices) != 1 {
+// The async matcher places real results next to their call. Match only
+// within that batch because IDs can be reused in later turns. Leave an
+// ambiguous batch or a projector's unmatched output to the usual sanitizer.
+func ordinaryResultIndexes(msg *model.Message, results []model.Message) map[string]int {
+	if msg.Role != model.RoleAssistant || msg.ProviderData != nil || len(results) >= len(msg.ToolCalls) {
 		return nil
 	}
-	msg := &evt.Choices[0].Message
-	if msg.Role != model.RoleAssistant || msg.ProviderData == nil || msg.ProviderData.Protocol != responsesHistoryProtocol {
-		return nil
+	indexes := make(map[string]int, len(msg.ToolCalls))
+	for _, call := range msg.ToolCalls {
+		if _, duplicate := indexes[call.ID]; duplicate || strings.TrimSpace(call.ID) == "" {
+			return nil
+		}
+		indexes[call.ID] = -1
 	}
-	return msg
+	for i, result := range results {
+		if index, ok := indexes[result.ToolID]; !ok || index >= 0 || result.ProviderData != nil {
+			return nil
+		}
+		indexes[result.ToolID] = i
+	}
+	return indexes
+}
+
+// Only a top-level user turn can supersede a pending round. AgentTool
+// input and an empty resume must leave the active root's calls pending.
+type userTurnIndex struct {
+	activeID    string
+	latestID    string
+	latestIndex int
+	users       map[string]bool
+	parents     map[string]string
 }
 
 func (p *ContentRequestProcessor) visibleUserTurns(
 	inv *agent.Invocation, filter string, events []event.Event,
-) (int, string, map[string]bool) {
-	last := -1
-	seen := make(map[string]bool)
+) userTurnIndex {
+	root := inv
+	for root.GetParentInvocation() != nil {
+		root = root.GetParentInvocation()
+	}
+	turns := userTurnIndex{
+		activeID: root.InvocationID,
+		users:    make(map[string]bool),
+		parents:  make(map[string]string),
+	}
 	for i := range events {
 		evt := &events[i]
+		if evt.ParentInvocationID != "" {
+			turns.parents[evt.InvocationID] = evt.ParentInvocationID
+		}
 		if isUserTurnEvent(evt) && p.canMatchToolRound(*evt, inv, filter) {
-			seen[evt.InvocationID] = true
-			last = i
+			turns.users[evt.InvocationID] = true
+			turns.latestID, turns.latestIndex = evt.InvocationID, i
 		}
 	}
 	// Runner may provide its new input before it appears in the snapshot.
-	if inv.GetParentInvocation() == nil && inv.Message.Role == model.RoleUser && model.HasPayload(inv.Message) && !seen[inv.InvocationID] {
-		return len(events), inv.InvocationID, seen
+	if root == inv && inv.Message.Role == model.RoleUser && model.HasPayload(inv.Message) && !turns.users[inv.InvocationID] {
+		turns.latestID, turns.latestIndex = inv.InvocationID, len(events)
 	}
-	if last >= 0 {
-		return last, events[last].InvocationID, seen
+	return turns
+}
+
+func (turns userTurnIndex) supersedes(evt *event.Event, index int) bool {
+	if evt.ID == "" || evt.InvocationID == "" {
+		return false
 	}
-	return -1, "", seen
+	// Bound the walk even if a stored parent chain contains a cycle.
+	owner := evt.InvocationID
+	for depth := 0; turns.parents[owner] != ""; depth++ {
+		if depth >= len(turns.parents) {
+			return false
+		}
+		owner = turns.parents[owner]
+	}
+	// A call recorded after the newer input needs a visible older turn.
+	return owner != turns.activeID && owner != turns.latestID &&
+		(index < turns.latestIndex || turns.users[owner])
 }
 
 func (rounds nativeToolRoundBindings) restoreDisplayCalls(events []event.Event) {
@@ -259,29 +309,43 @@ func uniqueToolCallPositions(messages []model.Message) map[string]int {
 // compaction. They must neither evict a real message nor be reported as
 // compacted successful results.
 func (history projectedHistory) withInterruptedToolResults(
-	rounds nativeToolRoundBindings,
+	rounds nativeToolRoundBindings, ordinary map[string]bool,
 ) projectedHistory {
-	if len(rounds) == 0 || len(history.items) != len(history.messages) {
+	if (len(rounds) == 0 && len(ordinary) == 0) || len(history.items) != len(history.messages) {
 		return history
 	}
 	// Native histories can contain nested messages between a call and its
 	// output. An existing output anywhere after the call answers it, even
 	// when the content is empty.
 	results := make(map[string]int)
-	for i, msg := range history.messages {
-		if msg.Role == model.RoleTool && msg.ProviderData == nil {
-			results[msg.ToolID] = i
+	if len(rounds) > 0 {
+		for i, msg := range history.messages {
+			if msg.Role == model.RoleTool && msg.ProviderData == nil {
+				results[msg.ToolID] = i
+			}
 		}
 	}
 	var out projectedHistory
 	start := 0
 	for i, item := range history.items {
-		if _, ok := rounds[item.EffectiveEvent.ID]; !ok {
+		id := item.EffectiveEvent.ID
+		if _, ok := rounds[id]; !ok && !ordinary[id] {
 			continue
 		}
 		next := i + 1
 		for next < len(history.items) && history.items[next].Message.Role == model.RoleTool {
 			next++
+		}
+		if ordinary[id] {
+			indexes := ordinaryResultIndexes(&history.messages[i], history.messages[i+1:next])
+			if indexes == nil {
+				continue
+			}
+			out.messages = append(out.messages, history.messages[start:i+1]...)
+			out.items = append(out.items, history.items[start:i+1]...)
+			history.appendOrdinaryResults(&out, i, indexes)
+			start = next
+			continue
 		}
 		missing := missingResponsesToolResults(history.messages[i].ToolCalls, i, results)
 		if len(missing) == 0 {
@@ -302,14 +366,30 @@ func (history projectedHistory) withInterruptedToolResults(
 }
 
 func missingResponsesToolResults(calls []model.ToolCall, callIndex int, results map[string]int) []model.Message {
-	const missingResult = "No result is available for this tool call. " +
-		"The previous run may have been interrupted before the result was recorded. " +
-		"The tool may already have run, and its outcome is unknown."
 	var missing []model.Message
 	for _, call := range calls {
 		if index, ok := results[call.ID]; !ok || index <= callIndex {
-			missing = append(missing, model.NewToolMessage(call.ID, call.Function.Name, missingResult))
+			missing = append(missing, model.NewToolMessage(call.ID, call.Function.Name, interruptedToolMissingResult))
 		}
 	}
 	return missing
+}
+
+// Keep the call order for adapters that pair results by position. Real
+// results retain their event metadata, even when their payload is empty.
+func (history projectedHistory) appendOrdinaryResults(out *projectedHistory, i int, indexes map[string]int) {
+	for _, call := range history.messages[i].ToolCalls {
+		if offset := indexes[call.ID]; offset >= 0 {
+			j := i + 1 + offset
+			out.messages = append(out.messages, history.messages[j])
+			out.items = append(out.items, history.items[j])
+			continue
+		}
+		content := interruptedToolMissingResult
+		if _, ok := history.items[i].EffectiveEvent.LongRunningToolIDs[call.ID]; ok {
+			content = longRunningToolMissingResult
+		}
+		msg := model.NewToolMessage(call.ID, call.Function.Name, content)
+		appendProjectedHistory(out, event.Event{}, summaryview.Boundary{}, []model.Message{msg}, false)
+	}
 }

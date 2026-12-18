@@ -693,21 +693,27 @@ eventChan, err := r.Run(
 eventChan, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("刚才发生了什么？"))
 ```
 
-在新的顶层用户轮次中，若沿用发起普通函数调用的 Responses 模型，LLMAgent 会按调用 ID 匹配
-已保存的结果，不会重跑这些调用。真实结果会保留，包括空结果，以及能够明确归属到调用的
-迟到结果。每个缺失结果仅在发给模型的请求中标记为“上次运行可能在结果记录前被打断，
+当新一轮用户消息取代旧的待处理调用时，LLMAgent 在组装模型请求时按调用 ID 匹配已保存的结果。
+这适用于最后一条助手回复中的普通工具调用（例如 Chat Completions，`ProviderData == nil`），
+也适用于沿用原 Responses 模型的原生函数调用。历史组装不会主动执行工具。
+已保存的空结果和能明确匹配到调用的迟到结果都会保留。
+每个缺失结果仅在发给模型的请求中标记为“上次运行可能在结果记录前被打断，
 执行状态未知”。Session 保留原始事件。如果之后保存了真实结果，下次请求会用它替换占位。
 模型先前的回答可能仍说结果未知，提示词缓存也可能只能复用到这处变更之前。
 
 使用自定义模型包装器时，如果发新消息仍报 `function call "..." has no tool result`，
 请检查包装器是否将 `model.ProviderDataProjector` 转发给底层 Responses 模型，以便 Runner 匹配原生调用 ID。
 使用工具命名空间时，还需要转发
-`model.ProviderDataRequestProjector` 以解析注册的工具名。Chat、`tool_search` 和其他
+`model.ProviderDataRequestProjector` 以解析注册的工具名。`tool_search` 和其他
 provider action 保持原有行为。
 
 Runner 默认合并保存并行工具的结果。如果 A 已返回、B 仍在运行，停止时整批结果还没写入
 Session，模型会看到 A 和 B 都是未知。开启 `agent.WithToolResultEventPerCallEnabled(true)`
 后，如果 A 的结果已经写入 Session，模型能看到 A 的真实结果，只有 B 标为未知。
+
+普通工具调用 ID 为空或批次内有重复时，沿用原有历史清理逻辑。
+“结果未知”只表示没有可用的响应。模型仍能发起新调用。若只需汇报进度，可在本轮隐藏业务工具，
+并在工具执行端使用幂等键或状态查询保护写操作。
 
 #### 中断恢复（工具优先继续执行）
 

@@ -18,6 +18,15 @@ cd examples/canceltool
 go run -race .
 ```
 
+## Continue after stopping
+
+Send a new user message on the same session to ask what happened. For ordinary
+multi-tool rounds, pass `agent.WithToolResultEventPerCallEnabled(true)` to the
+**initial** Run to make completed results available before the batch finishes.
+The next model request can then include the saved results and an unknown
+outcome for each missing result. The framework does not save those placeholders
+as tool output. See [Runner](../../docs/mkdocs/en/runner.md#continue-the-conversation-after-stopping-a-tool).
+
 ## See also
 
 - `examples/cancelrun` (interactive context cancellation)

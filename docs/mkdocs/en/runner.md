@@ -727,10 +727,12 @@ Send a new user message with the same `userID` and `sessionID`.
 eventChan, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("What happened?"))
 ```
 
-When a new top-level user turn continues with the same Responses model that
-issued the ordinary function calls, LLMAgent matches saved results by call ID without
-re-executing those calls. It preserves real results, including empty results
-and late results that can be attributed to a call unambiguously. For each
+When a new top-level user turn supersedes a pending call, LLMAgent matches
+saved results by call ID while building the request. This applies to ordinary
+calls in the last assistant reply (for example, Chat Completions with
+`ProviderData == nil`) and native function calls on the same Responses model.
+Building history does not invoke tools. It preserves empty results and late
+results that can be attributed to a call unambiguously. For each
 missing result, the outgoing request gets a placeholder explaining that the
 previous run may have stopped before the outcome was recorded. The Session
 retains the original events. If a real result is saved later, the next request
@@ -741,13 +743,18 @@ If a new user message still fails with `function call "..." has no tool result`
 when using a custom model wrapper, check that the wrapper forwards
 `model.ProviderDataProjector` to the underlying Responses model so Runner can
 match the native call IDs. For tool namespaces, also forward `model.ProviderDataRequestProjector` to resolve
-registered tool names. Chat, `tool_search`, and other provider actions retain
+registered tool names. `tool_search` and other provider actions retain
 their existing behavior.
 
 By default, Runner saves parallel tool results together. If A returns while B
 is running and the run stops before the combined result is saved, both appear
 as unknown. With `agent.WithToolResultEventPerCallEnabled(true)`, a result
 already saved for A reaches the model and only B appears as unknown.
+
+Ordinary batches without unique, nonempty call IDs fall back to the usual
+history sanitizer. The model can still request a new call when the outcome
+is unknown. For status-only turns, consider hiding business tools. Protect
+writes with idempotency keys or explicit status checks at the tool boundary.
 
 #### Resume Interrupted Runs (tools-first resume)
 
