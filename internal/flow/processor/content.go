@@ -1518,7 +1518,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	var events []event.Event
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
-	rounds := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
+	rounds, ordinary := p.bindToolRounds(inv, filter, sessionEvents, projector)
 	eventCutoff := newEventHistoryCutoff(sessionEvents, cutoff)
 	toolCallIDsToRestoreByEvent := p.toolCallIDsToRestoreByEvent(
 		sessionEvents,
@@ -1598,7 +1598,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		compactionCfg.choiceSourceEventIDs = choiceSources
 	}
 	resultEvents = p.rearrangeLatestFuncRespWithSources(resultEvents, choiceSources)
-	resultEvents = p.rearrangeAsyncFuncRespHistWithSources(resultEvents, choiceSources)
+	resultEvents = p.rearrangeAsyncFuncRespHistWithSources(resultEvents, choiceSources, ordinary)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
@@ -1645,7 +1645,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		}
 		history.messages = history.messages[startIdx:]
 	}
-	history = history.withInterruptedToolResults(rounds)
+	history = history.withInterruptedToolResults(rounds, ordinary)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {
 		if _, ok := rounds[history.items[i].EffectiveEvent.ID]; ok {
@@ -1870,14 +1870,24 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 		cutoff,
 	)
 
-	eligibleBoundaries := make(map[string]summaryview.Boundary)
+	eligible := make(map[string]int)
 	for i, evt := range all {
 		if evt.ID == "" || cutoff.excludesEvent(i, evt) {
 			continue
 		}
-		eligibleBoundaries[evt.ID] = summaryview.Boundary{
-			EventID:   evt.ID,
-			Timestamp: evt.Timestamp,
+		eligible[evt.ID] = i
+	}
+	// The async matcher moves late results next to their calls. A summary
+	// ending there must not skip the intervening user input in storage.
+	nextUser := len(all)
+	for i := len(retained) - 1; i >= 0; i-- {
+		evt := &retained[i]
+		if index, ok := eligible[evt.ID]; ok {
+			if isUserTurnEvent(evt) {
+				nextUser = index
+			} else if index > nextUser && evt.IsToolResultResponse() {
+				delete(eligible, evt.ID)
+			}
 		}
 	}
 
@@ -1952,7 +1962,10 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 				mergeNextUser = false
 			}
 		}
-		boundary := eligibleBoundaries[evt.ID]
+		var boundary summaryview.Boundary
+		if index, ok := eligible[evt.ID]; ok {
+			boundary = summaryview.Boundary{EventID: evt.ID, Timestamp: all[index].Timestamp}
+		}
 		mergedUser, merged := appendProjectedHistory(
 			&history,
 			evt,
@@ -4009,6 +4022,11 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	var functionCallIDs []string
 	for i := len(events) - 2; i >= 0; i-- {
 		evt := &events[i]
+		// Rebuilding the tail from an older call would discard the new
+		// user input. Let the async matcher move only the late result.
+		if isUserTurnEvent(evt) {
+			return events
+		}
 		if evt.IsToolCallResponse() {
 			callIDs := evt.GetToolCallIDs()
 			functionCallIDSet := toMap(callIDs)
@@ -4065,12 +4083,13 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 	events []event.Event,
 ) []event.Event {
-	return p.rearrangeAsyncFuncRespHistWithSources(events, nil)
+	return p.rearrangeAsyncFuncRespHistWithSources(events, nil, nil)
 }
 
 func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 	events []event.Event,
 	sources choiceSourceEventIDs,
+	ordinary map[string]bool,
 ) []event.Event {
 	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
 	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent, sources)
@@ -4103,7 +4122,7 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 				responseMatches,
 			)
 			if !allToolCallIDsMatched(callIDs, events, responseMatches) &&
-				perToolCallResultRound {
+				perToolCallResultRound && !ordinary[evt.ID] {
 				// Keep persisted events for audit, but do not project a
 				// provider-invalid partial tool round into a later model
 				// request. Preserve assistant payload unrelated to the calls.
@@ -4132,7 +4151,9 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 				for _, match := range responseMatches {
 					responseEvents = append(responseEvents, filterToolResponseEvent(events, match, sources))
 				}
-				mergedEvent := p.mergeFunctionResponseEventsWithSources(responseEvents, sources)
+				mergedEvent := mergeMatchedToolResults(
+					responseEvents, sources, ordinary[evt.ID],
+				)
 				if perToolCallResultRound {
 					mergedEvent = orderToolResultChoicesByCallOrder(
 						mergedEvent,
@@ -4493,6 +4514,17 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
 	functionResponseEvents []event.Event,
 	sources choiceSourceEventIDs,
 ) event.Event {
+	return mergeMatchedToolResults(functionResponseEvents, sources, false)
+}
+
+// Once the async matcher has bound an old result to its call, even an
+// empty tool response answers that call. Dropping it would fabricate an
+// unknown outcome. Preserve legacy filtering on other merge paths.
+func mergeMatchedToolResults(
+	functionResponseEvents []event.Event,
+	sources choiceSourceEventIDs,
+	keepEmpty bool,
+) event.Event {
 	if len(functionResponseEvents) == 0 {
 		return event.Event{}
 	}
@@ -4516,7 +4548,7 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
 			if message.ToolID == "" {
 				message = choice.Delta
 			}
-			if message.ToolID != "" && model.HasPayload(message) {
+			if message.ToolID != "" && (model.HasPayload(message) || (keepEmpty && message.Role == model.RoleTool)) {
 				allChoices = append(allChoices, choice)
 				if sources != nil {
 					choiceSources = append(choiceSources, sources.eventID(evt, choiceIndex))
