@@ -763,6 +763,13 @@ func (p *regularParser) parseNumber() bool {
 	}
 	p.consumeDigits()
 
+	// A number token needs at least one digit before the optional fractional part. A
+	// token like "e" or "E5" has none, so it is not a number and is left to the
+	// unquoted-string parser instead of being completed into an invalid token.
+	if p.i == start && (p.i >= len(p.text) || p.text[p.i] != '.') {
+		p.i = start
+		return false
+	}
 	if repaired, ok := p.parseNumberFraction(start); repaired || !ok {
 		return repaired
 	}
@@ -773,10 +780,7 @@ func (p *regularParser) parseNumber() bool {
 		p.i = start
 		return false
 	}
-	if p.i <= start {
-		return false
-	}
-	p.appendNumberRunes(start, p.i)
+	p.appendNumberToken(start, p.i, false)
 	return true
 }
 
@@ -791,7 +795,8 @@ func (p *regularParser) parseNumberLeadingSign(start int) (repaired bool, ok boo
 		p.repairNumberEndingWithNumericSymbol(start)
 		return true, true
 	}
-	if p.i >= len(p.text) || !isDigit(p.text[p.i]) {
+	// A fractional part may follow the sign directly, as in "-.5".
+	if p.i >= len(p.text) || (!isDigit(p.text[p.i]) && p.text[p.i] != '.') {
 		p.i = start
 		return false, false
 	}
@@ -857,18 +862,42 @@ func (p *regularParser) skipNumberExponentSign() {
 	}
 }
 
-// appendNumberRunes appends the parsed number to the output and quotes invalid leading-zero numbers.
-func (p *regularParser) appendNumberRunes(start int, end int) {
-	numRunes := p.text[start:end]
-	if p.hasInvalidLeadingZero(numRunes) {
-		p.output = append(p.output, []rune(jsonStringify(string(numRunes)))...)
+// appendNumberToken appends the number token text[start:end] to the output, applying the
+// repairs the parser makes for truncated numbers everywhere else: a token with an empty
+// integer part such as ".5" is completed with a leading zero, and padTrailingZero appends
+// the zero the token was truncated at, turning "1." into "1.0". A token with an invalid
+// leading zero is quoted as a string.
+func (p *regularParser) appendNumberToken(start int, end int, padTrailingZero bool) {
+	token := p.text[start:end]
+	if p.hasInvalidLeadingZero(token) {
+		quoted := string(token)
+		if padTrailingZero {
+			quoted += "0"
+		}
+		p.output = append(p.output, []rune(jsonStringify(quoted))...)
 		return
 	}
-	p.output = append(p.output, numRunes...)
+	if len(token) > 0 && token[0] == '-' {
+		p.output = append(p.output, '-')
+		token = token[1:]
+	}
+	// An empty integer part means the token starts at the decimal point, so a zero has
+	// to be filled in. A bare "-" is completed by the trailing zero instead.
+	if len(token) > 0 && token[0] == '.' {
+		p.output = append(p.output, '0')
+	}
+	p.output = append(p.output, token...)
+	if padTrailingZero {
+		p.output = append(p.output, '0')
+	}
 }
 
-// hasInvalidLeadingZero reports whether numRunes begins with a leading zero followed by a digit.
+// hasInvalidLeadingZero reports whether numRunes has a leading zero followed by a digit.
+// A leading '-' is skipped so that "-01" is treated like "01".
 func (p *regularParser) hasInvalidLeadingZero(numRunes []rune) bool {
+	if len(numRunes) > 0 && numRunes[0] == '-' {
+		numRunes = numRunes[1:]
+	}
 	if len(numRunes) < 2 {
 		return false
 	}
@@ -1068,8 +1097,7 @@ func (p *regularParser) atEndOfNumber() bool {
 
 // repairNumberEndingWithNumericSymbol appends a trailing zero to complete a truncated number token.
 func (p *regularParser) repairNumberEndingWithNumericSymbol(start int) {
-	p.output = append(p.output, p.text[start:p.i]...)
-	p.output = append(p.output, '0')
+	p.appendNumberToken(start, p.i, true)
 }
 
 // escapeControlCharacter returns the escaped representation of a control character.
