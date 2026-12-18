@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
+	sessionwindow "trpc.group/trpc-go/trpc-agent-go/session/internal/window"
 	storage "trpc.group/trpc-go/trpc-agent-go/storage/postgres"
 )
 
@@ -1086,6 +1087,17 @@ func extractEventText(
 	}
 	if len(evt.Response.Choices) == 0 {
 		return "", ""
+	}
+	// Parallel tool results share one index row. Ordinary responses still
+	// use the first candidate and retain the existing index formatting.
+	if len(evt.Choices) > 1 {
+		for i := range evt.Choices {
+			msg := &evt.Choices[i].Message
+			if msg.Role == model.RoleTool || msg.ToolID != "" {
+				text, role, _ := sessionwindow.ExtractEventText(evt)
+				return text, role
+			}
+		}
 	}
 	msg := evt.Response.Choices[0].Message
 	if len(msg.ToolCalls) > 0 {
