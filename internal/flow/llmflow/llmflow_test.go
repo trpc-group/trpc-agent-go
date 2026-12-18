@@ -472,12 +472,13 @@ func TestMaybeConsumeQueuedUserMessages_NoQueue(t *testing.T) {
 	inv := agent.NewInvocation()
 	ch := make(chan *event.Event, 1)
 
-	err := f.maybeConsumeQueuedUserMessages(
+	drained, err := f.maybeConsumeQueuedUserMessages(
 		context.Background(),
 		inv,
 		ch,
 	)
 	require.NoError(t, err)
+	require.Zero(t, drained)
 	require.Empty(t, ch)
 }
 
@@ -526,12 +527,13 @@ func TestMaybeConsumeQueuedUserMessages_DrainsInOrder(t *testing.T) {
 		}
 	}()
 
-	err := f.maybeConsumeQueuedUserMessages(
+	drained, err := f.maybeConsumeQueuedUserMessages(
 		context.Background(),
 		inv,
 		ch,
 	)
 	require.NoError(t, err)
+	require.Equal(t, 2, drained)
 	<-done
 	require.Equal(t, "second", inv.Message.Content)
 	require.Nil(t, steer.Drain(inv))
@@ -549,7 +551,7 @@ func TestMaybeConsumeQueuedUserMessages_ContextCanceledOnEmit(
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := f.maybeConsumeQueuedUserMessages(
+	_, err := f.maybeConsumeQueuedUserMessages(
 		ctx,
 		inv,
 		make(chan *event.Event),

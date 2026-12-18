@@ -15,14 +15,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/plugin"
 )
 
 // gatedFinalModel blocks each call until release is closed, then answers with
-// a final assistant response (no tool calls).
+// a final assistant response (no tool calls). With respErr set, the final
+// response carries that error instead, the way a provider reports an error
+// inside a successful HTTP reply.
 type gatedFinalModel struct {
 	requests chan *model.Request
 	release  chan struct{}
+	respErr  *model.ResponseError
 }
 
 func (*gatedFinalModel) Info() model.Info { return model.Info{Name: "gated-final"} }
@@ -38,6 +43,15 @@ func (m *gatedFinalModel) GenerateContent(
 		return nil, ctx.Err()
 	}
 	out := make(chan *model.Response, 1)
+	if m.respErr != nil {
+		out <- &model.Response{
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Error:  m.respErr,
+		}
+		close(out)
+		return out, nil
+	}
 	out <- &model.Response{
 		Object: model.ObjectTypeChatCompletion,
 		Done:   true,
@@ -121,4 +135,119 @@ func TestRunner_FinalResponseWithEmptySteerQueueEndsRun(t *testing.T) {
 	for range events {
 	}
 	require.Len(t, m.requests, 1)
+}
+
+// collectSteerRun drains events and reports whether the follow-up was consumed
+// and how many runner completion events were emitted.
+func collectSteerRun(events <-chan *event.Event, followUp string) (consumed bool, completions int) {
+	for ev := range events {
+		if ev.Response == nil {
+			continue
+		}
+		if ev.Object == model.ObjectTypeRunnerCompletion {
+			completions++
+		}
+		for _, c := range ev.Choices {
+			if c.Message.Role == model.RoleUser && c.Message.Content == followUp {
+				consumed = true
+			}
+		}
+	}
+	return consumed, completions
+}
+
+// A final response that carries a model error ends the run, even with a
+// follow-up queued: the follow-up must not trigger another model call.
+func TestRunner_SteerQueuedDuringTerminalErrorIsNotConsumed(t *testing.T) {
+	const followUp = "follow-up"
+	m := &gatedFinalModel{
+		requests: make(chan *model.Request, 4),
+		release:  make(chan struct{}),
+		respErr:  &model.ResponseError{Type: "api_error", Message: "upstream failed"},
+	}
+	r := NewRunner("steer-error", llmagent.New("agent", llmagent.WithModel(m)))
+	defer r.Close()
+
+	events, err := r.Run(
+		context.Background(),
+		"user",
+		"session",
+		model.NewUserMessage("first"),
+		agent.WithRequestID("req"),
+	)
+	require.NoError(t, err)
+
+	<-m.requests
+	require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage(followUp)))
+	close(m.release)
+
+	consumed, completions := collectSteerRun(events, followUp)
+	require.False(t, consumed, "follow-up was consumed after a terminal error")
+	require.Equal(t, 1, completions)
+	require.Empty(t, m.requests, "model was called again after a terminal error")
+}
+
+// isFlowStartEvent matches the empty event llmflow emits at the top of each
+// loop iteration and waits on before draining queued messages.
+func isFlowStartEvent(e *event.Event) bool {
+	return e != nil && e.Response != nil && e.RequiresCompletion &&
+		e.Object == "" && len(e.Choices) == 0 && e.Error == nil
+}
+
+// If the only follow-up is withdrawn after the final response but before the
+// next iteration drains it, the run ends without calling the model again.
+func TestRunner_SteerWithdrawnBeforeDrainEndsRun(t *testing.T) {
+	const followUp = "follow-up"
+	m := &gatedFinalModel{
+		requests: make(chan *model.Request, 4),
+		release:  make(chan struct{}),
+	}
+	var r Runner
+	starts := 0
+	withdraw := &testPlugin{
+		name: "withdraw-on-second-start",
+		reg: func(registry *plugin.Registry) {
+			registry.OnEvent(func(
+				_ context.Context,
+				_ *agent.Invocation,
+				e *event.Event,
+			) (*event.Event, error) {
+				if !isFlowStartEvent(e) {
+					return e, nil
+				}
+				starts++
+				if starts == 2 {
+					// The flow is blocked on this event's completion notice,
+					// so the follow-up is still queued and not yet drained.
+					require.True(t, CancelQueuedUserMessages(r, "req"))
+				}
+				return e, nil
+			})
+		},
+	}
+	r = NewRunner(
+		"steer-withdraw",
+		llmagent.New("agent", llmagent.WithModel(m)),
+		WithPlugins(withdraw),
+	)
+	defer r.Close()
+
+	events, err := r.Run(
+		context.Background(),
+		"user",
+		"session",
+		model.NewUserMessage("first"),
+		agent.WithRequestID("req"),
+	)
+	require.NoError(t, err)
+
+	<-m.requests
+	require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage(followUp)))
+	close(m.release)
+
+	consumed, completions := collectSteerRun(events, followUp)
+	require.Equal(t, 2, starts, "expected exactly one follow-up iteration")
+	require.False(t, consumed, "withdrawn follow-up was consumed")
+	require.Equal(t, 1, completions)
+	require.Empty(t, m.requests, "model was called again with no new message")
 }
