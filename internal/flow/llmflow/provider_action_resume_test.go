@@ -308,7 +308,7 @@ func TestProviderActionSourceSurvivesToolCallAcknowledgement(t *testing.T) {
 	defer cancel()
 	inv := agent.NewInvocation()
 	barrier.Enable(inv)
-	barrier.RequireToolCallPersistence(inv)
+	barrier.RequireToolCallPersistence(inv, nil)
 	events := make(chan *event.Event, 1)
 	p := streamingResponseProcessor{flow: &Flow{}, ctx: ctx, eventChan: events, currentInvocation: inv, llmRequest: &model.Request{}}
 	msg := model.NewAssistantMessage("")

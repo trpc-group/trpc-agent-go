@@ -1650,12 +1650,24 @@ func (r *runner) processSingleAgentEvent(
 	if shouldPersistInterruptedAssistant(loop) {
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
+	// Isolate in-place event edits from the response used to execute tools.
+	original := agentEvent
+	check := agentEvent.IsToolCallResponse() && !agentEvent.IsPartial && barrier.ToolCallPersistenceRequired(loop.invocation)
+	if check {
+		isolated := *agentEvent
+		isolated.Response = agentEvent.Response.Clone()
+		isolated.Choices = cloneChoices(isolated.Choices)
+		agentEvent = &isolated
+	}
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,
 		agentEvent,
 		traceDetails,
 	)
+	if check {
+		barrier.CheckToolCallEvent(loop.invocation, original, agentEvent)
+	}
 	if agentEvent == nil {
 		completion.notify(ctx, loop.invocation, agentEvent)
 		return nil

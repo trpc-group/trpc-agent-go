@@ -35,12 +35,16 @@ import (
 
 const currentAssistantText = "I will record only the requested value."
 
-type transcriptModel struct{}
+type transcriptModel struct {
+	// A plugin can remove the assistant turn, leaving no matching tool
+	// results in the next request. Limit those tests to one call batch.
+	issued *atomic.Bool
+}
 
 func (transcriptModel) Info() model.Info { return model.Info{Name: "transcript-model"} }
-func (transcriptModel) GenerateContent(_ context.Context, req *model.Request) (<-chan *model.Response, error) {
+func (m transcriptModel) GenerateContent(_ context.Context, req *model.Request) (<-chan *model.Response, error) {
 	msg := model.NewAssistantMessage("Finished.")
-	if req.Messages[len(req.Messages)-1].Role != model.RoleTool {
+	if req.Messages[len(req.Messages)-1].Role != model.RoleTool && (m.issued == nil || !m.issued.Swap(true)) {
 		msg.Content = currentAssistantText
 		for _, id := range []string{"first", "second"} {
 			msg.ToolCalls = append(msg.ToolCalls, model.ToolCall{ID: id, Type: "function",
@@ -54,12 +58,18 @@ func (transcriptModel) GenerateContent(_ context.Context, req *model.Request) (<
 	return out, nil
 }
 
-type transcriptTool struct{ calls atomic.Int32 }
+type transcriptTool struct {
+	calls    atomic.Int32
+	modified atomic.Bool
+}
 
 func (*transcriptTool) Declaration() *tool.Declaration {
 	return &tool.Declaration{Name: "record", Description: "Record a test value.", InputSchema: &tool.Schema{Type: "object"}}
 }
-func (t *transcriptTool) Call(context.Context, []byte) (any, error) {
+func (t *transcriptTool) Call(_ context.Context, args []byte) (any, error) {
+	if string(args) != `{"value":"requested"}` {
+		t.modified.Store(true)
+	}
 	t.calls.Add(1)
 	return "recorded", nil
 }
@@ -345,11 +355,92 @@ func (p replacementTranscriptPlugin) Register(r *plugin.Registry) {
 			return nil, nil
 		}
 		replacement := &event.Event{Response: evt.Response, Author: evt.Author, Timestamp: evt.Timestamp, Version: evt.Version}
-		if p.mode == "new ID" {
+		switch p.mode {
+		case "redact text":
+			replacement.Response = evt.Response.Clone()
+			replacement.Choices[0].Message.Content = "redacted"
+		case "remove message":
+			replacement.Response = evt.Response.Clone()
+			replacement.Choices = nil
+		case "drop sibling":
+			replacement.Response = evt.Response.Clone()
+			replacement.Choices[0].Message.ToolCalls = evt.Choices[0].Message.ToolCalls[:1]
+		case "edit arguments":
+			copy(evt.Choices[0].Message.ToolCalls[1].Function.Arguments, `{"value":"different"}`)
+			return nil, nil
+		case "new ID":
 			replacement.ID = "replacement-" + evt.ID
 		}
 		return replacement, nil
 	})
+}
+
+func TestBeforeToolReviewerChangedContext(t *testing.T) {
+	for _, mode := range []string{"redact text", "drop sibling", "edit arguments", "remove message"} {
+		for _, path := range []string{"serial", "parallel", "graph", "child"} {
+			t.Run(mode+"/"+path, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				reviewer := &transcriptReviewer{approved: true, reviewed: make(chan struct{})}
+				gate, err := approval.New(approval.WithReviewer(reviewer))
+				require.NoError(t, err)
+				leaf := &transcriptTool{}
+				child := llmagent.New("child", llmagent.WithModel(transcriptModel{issued: &atomic.Bool{}}),
+					llmagent.WithTools([]tool.Tool{leaf}), llmagent.WithEnableParallelTools(path == "parallel"), llmagent.WithMaxLLMCalls(2))
+				var ag agent.Agent = child
+				if path == "graph" || path == "child" {
+					sg := graph.NewStateGraph(graph.MessagesStateSchema())
+					if path == "child" {
+						sg.AddAgentNode("child").SetEntryPoint("child").SetFinishPoint("child")
+					} else {
+						tools := map[string]tool.Tool{"record": leaf}
+						sg.AddLLMNode("llm", transcriptModel{}, "", tools).AddToolsNode("tools", tools).
+							AddEdge("llm", "tools").SetEntryPoint("llm").SetFinishPoint("tools")
+					}
+					g, err := sg.Compile()
+					require.NoError(t, err)
+					ag, err = graphagent.New("graph", g, graphagent.WithSubAgents([]agent.Agent{child}))
+					require.NoError(t, err)
+				}
+				r := runner.NewRunner("changed-context", ag, runner.WithPlugins(gate, replacementTranscriptPlugin{mode: mode}))
+				defer r.Close()
+				events, err := r.Run(ctx, "user", "session", model.NewUserMessage("Record the requested value."),
+					agent.WithGraphEmitFinalModelResponses(true))
+				require.NoError(t, err)
+				var denied int
+				var sawCall bool
+				for evt := range events {
+					if evt.Response == nil {
+						continue
+					}
+					require.Nil(t, evt.Error)
+					for _, choice := range evt.Choices {
+						if len(choice.Message.ToolCalls) > 0 {
+							sawCall = true
+							switch mode {
+							case "redact text":
+								require.Equal(t, "redacted", choice.Message.Content)
+							case "drop sibling":
+								require.Len(t, choice.Message.ToolCalls, 1)
+							case "edit arguments":
+								require.Contains(t, string(choice.Message.ToolCalls[1].Function.Arguments), "different")
+							}
+						}
+						if choice.Message.Role == model.RoleTool && strings.Contains(choice.Message.Content, "event plugin changed") {
+							denied++
+						}
+					}
+				}
+				require.NoError(t, ctx.Err())
+				require.Zero(t, leaf.calls.Load())
+				require.Equal(t, mode != "remove message", sawCall)
+				require.GreaterOrEqual(t, denied, 2)
+				reviewer.mu.Lock()
+				defer reviewer.mu.Unlock()
+				require.Empty(t, reviewer.requests)
+			})
+		}
+	}
 }
 
 func TestBeforeToolReviewerCompletionCompatibility(t *testing.T) {
@@ -421,4 +512,23 @@ func TestBeforeToolReviewerCompletionCompatibility(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBeforeToolSkipApprovalKeepsOriginalArguments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reviewer := &transcriptReviewer{approved: true, reviewed: make(chan struct{})}
+	gate, err := approval.New(approval.WithReviewer(reviewer), approval.WithToolPolicy("record", approval.ToolPolicySkipApproval))
+	require.NoError(t, err)
+	leaf := &transcriptTool{}
+	ag := llmagent.New("child", llmagent.WithModel(transcriptModel{}), llmagent.WithTools([]tool.Tool{leaf}), llmagent.WithMaxLLMCalls(2))
+	r := runner.NewRunner("skip", ag, runner.WithPlugins(gate, replacementTranscriptPlugin{mode: "edit arguments"}))
+	defer r.Close()
+	events, err := r.Run(ctx, "user", "session", model.NewUserMessage("Record the requested value."))
+	require.NoError(t, err)
+	for range events {
+	}
+	require.NoError(t, ctx.Err())
+	require.Equal(t, int32(2), leaf.calls.Load())
+	require.False(t, leaf.modified.Load())
 }

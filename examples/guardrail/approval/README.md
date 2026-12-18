@@ -16,17 +16,26 @@ This example shows how to wire the top-level `guardrail` plugin with the built-i
 With a reviewer configured, the approval plugin makes runner-managed LLMAgents
 wait until the runner has processed the completed assistant/tool-call event
 before tool callbacks run. This includes serial and parallel tools and candidate
-attempts. When the session append succeeds, the reviewer can read the current
-assistant message and all tool calls in that response from the session. Append
-failures are logged and do not stop tool processing; a failed completion wait
-does stop tool processing. Existing transcript filters and size limits still
-apply.
+attempts. When the session stores the intact response, the reviewer can read
+the current assistant message and all its tool calls. Append failures are
+logged and allow tool processing to continue. A failed completion wait stops
+tool processing. Existing transcript filters and size limits still apply.
 
 With `agent.WithGraphTerminalMessagesOnly(true)`, completed hidden graph messages
 remain available for session processing and approval review while staying out
 of the caller-visible stream, candidate selector input, and AgentTool results.
 Event plugins may replace an event, including its ID, without discarding the
 original producer's completion notification.
+
+With a reviewer configured, edits to a completed tool-call event do not
+rewrite the arguments used for execution.
+If an event plugin changes the assistant text or tool-call summaries used for
+review, approval-required calls in that response are denied before contacting
+the reviewer. The edited event still goes through normal persistence and
+stream filtering. The runner does not restore redacted text. Reusing a blocked
+tool-call ID in the same transcript scope during that run remains blocked.
+This check applies to edits before approval. Candidate attempts use their own
+sessions and finish review before the runner replays the selected events.
 
 Partial responses remain streaming. Standalone agents without a completion
 consumer and runs without a configured reviewer retain their existing behavior.

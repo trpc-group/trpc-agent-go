@@ -995,7 +995,7 @@ func TestProcessModelResponse_ToolCallAcknowledgement(t *testing.T) {
 				barrier.Enable(inv)
 			}
 			if !tc.noReviewer {
-				barrier.RequireToolCallPersistence(inv)
+				barrier.RequireToolCallPersistence(inv, nil)
 			}
 			msg := model.NewAssistantMessage("Inspect the file.")
 			msg.ToolCalls = []model.ToolCall{{

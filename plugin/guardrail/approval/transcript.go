@@ -13,10 +13,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin/guardrail/approval/review"
 	guardtranscript "trpc.group/trpc-go/trpc-agent-go/plugin/guardrail/internal/transcript"
@@ -38,6 +40,9 @@ func (p *Plugin) buildRequest(ctx context.Context, args *tool.BeforeToolArgs) (*
 		},
 	}
 	invocation, ok := agent.InvocationFromContext(ctx)
+	if barrier.ToolCallEventChanged(invocation, args.ToolCallID) {
+		return nil, fmt.Errorf("event plugin changed the assistant or tool-call review context")
+	}
 	if !ok || invocation == nil || invocation.Session == nil {
 		return req, nil
 	}
@@ -231,4 +236,18 @@ func compactJSON(input []byte) string {
 		return buffer.String()
 	}
 	return string(input)
+}
+
+// Compare the same projection used to build the transcript, before budgeting.
+// Event IDs, usage and other metadata do not contribute to review.
+func preservesReviewContext(original, processed *event.Event) bool {
+	if processed == nil || processed.Response == nil || processed.IsPartial || len(original.Choices) != len(processed.Choices) {
+		return false
+	}
+	for i, choice := range original.Choices {
+		if !slices.Equal(messageToTranscriptEntries(choice.Message), messageToTranscriptEntries(processed.Choices[i].Message)) {
+			return false
+		}
+	}
+	return true
 }

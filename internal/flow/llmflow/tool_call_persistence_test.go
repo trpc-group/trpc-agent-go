@@ -48,7 +48,7 @@ func TestToolCallPersistenceBeforeResponseProcessors(t *testing.T) {
 			defer cancel()
 			inv := agent.NewInvocation()
 			if tc.required {
-				barrier.RequireToolCallPersistence(inv)
+				barrier.RequireToolCallPersistence(inv, nil)
 			}
 			if tc.consumer {
 				barrier.Enable(inv)
@@ -98,7 +98,7 @@ func TestToolCallPersistenceWithoutAcknowledgement(t *testing.T) {
 	defer cancel()
 	inv := agent.NewInvocation()
 	barrier.Enable(inv)
-	barrier.RequireToolCallPersistence(inv)
+	barrier.RequireToolCallPersistence(inv, nil)
 	post := &persistenceObserver{}
 	f := New(nil, []flow.ResponseProcessor{post}, Options{})
 	msg := model.NewAssistantMessage("Inspect the file.")
@@ -120,7 +120,7 @@ func TestToolCallPersistenceCanceledAfterEmission(t *testing.T) {
 	defer cancel()
 	inv := agent.NewInvocation()
 	barrier.Enable(inv)
-	barrier.RequireToolCallPersistence(inv)
+	barrier.RequireToolCallPersistence(inv, nil)
 	post := &persistenceObserver{}
 	f := New(nil, []flow.ResponseProcessor{post}, Options{})
 	msg := model.NewAssistantMessage("Inspect the file.")

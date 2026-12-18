@@ -71,7 +71,7 @@ func (p *Plugin) Register(r *plugin.Registry) {
 	if p.reviewer != nil {
 		r.BeforeAgent(func(_ context.Context, args *agent.BeforeAgentArgs) (*agent.BeforeAgentResult, error) {
 			if args != nil {
-				barrier.RequireToolCallPersistence(args.Invocation)
+				barrier.RequireToolCallPersistence(args.Invocation, preservesReviewContext)
 			}
 			return nil, nil
 		})
