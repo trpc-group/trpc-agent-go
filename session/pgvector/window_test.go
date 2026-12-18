@@ -301,6 +301,25 @@ func TestGetEventWindow_QueryError(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestWindowEntry_EmptyFirstToolResult(t *testing.T) {
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewToolMessage("call-a", "first", "")},
+		{Message: model.NewToolMessage("call-b", "second", "beta")},
+	}}}
+	text, role := extractEventText(evt)
+	assert.Equal(t, "second: beta", text)
+	assert.Equal(t, model.RoleTool, role)
+
+	raw, err := json.Marshal(evt)
+	require.NoError(t, err)
+	entry, ok, err := decodeWindowEntry(raw, time.Now(), makeRoleFilter([]model.Role{model.RoleTool}))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, entry.Event.Choices, 2)
+	assert.Equal(t, "call-b", entry.Event.Choices[1].Message.ToolID)
+	assert.Equal(t, "beta", entry.Event.Choices[1].Message.Content)
+}
+
 func TestExtractWindowEventText_UsesContentParts(t *testing.T) {
 	text1 := "first"
 	text2 := "second"

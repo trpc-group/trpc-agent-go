@@ -918,6 +918,37 @@ func TestBuildIndexText_UsesBuilder(t *testing.T) {
 	)
 }
 
+func TestAsyncIndexEvent_ParallelToolResults(t *testing.T) {
+	emb := &mockEmbedder{embedding: []float64{0.1, 0.2, 0.3}}
+	s, mock, db := newTestService(t, emb)
+	defer db.Close()
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewToolMessage("call-a", "first", "alpha")},
+		{Message: model.NewToolMessage("call-b", "second", "beta")},
+	}}}
+	raw, err := json.Marshal(evt)
+	require.NoError(t, err)
+	const want = "first: alpha\nsecond: beta"
+	mock.ExpectExec("UPDATE session_events SET").
+		WithArgs(want, string(model.RoleTool), anyVectorArg{}, "app", "user", "sess", string(raw)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt)
+	assert.Equal(t, 1, emb.callCount)
+	assert.Equal(t, want, emb.lastText)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestExtractEventText_OnlyFirstAssistantCandidate(t *testing.T) {
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewAssistantMessage("first")},
+		{Message: model.NewAssistantMessage("alternative")},
+	}}}
+	text, role := extractEventText(evt)
+	assert.Equal(t, "first", text)
+	assert.Equal(t, model.RoleAssistant, role)
+}
+
 func TestAsyncIndexEvent_Success(t *testing.T) {
 	emb := &mockEmbedder{
 		embedding: []float64{0.1, 0.2, 0.3},
