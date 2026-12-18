@@ -238,10 +238,11 @@ func compactJSON(input []byte) string {
 	return string(input)
 }
 
-// Compare the same projection used to build the transcript, before budgeting.
-// Event IDs, usage and other metadata do not contribute to review.
+// Use the same visibility and message projection as collectTranscriptEntries.
+// The original filter key identifies the tool invocation's transcript scope.
 func preservesReviewContext(original, processed *event.Event) bool {
-	if processed == nil || processed.Response == nil || processed.IsPartial || len(original.Choices) != len(processed.Choices) {
+	if !processed.Filter(original.FilterKey) || processed.Response == nil || processed.IsPartial ||
+		len(original.Choices) != len(processed.Choices) {
 		return false
 	}
 	for i, choice := range original.Choices {

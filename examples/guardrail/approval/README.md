@@ -29,9 +29,11 @@ original producer's completion notification.
 
 With a reviewer configured, edits to a completed tool-call event do not
 rewrite the arguments used for execution.
-If an event plugin changes the assistant text or tool-call summaries used for
-review, approval-required calls in that response are denied before contacting
-the reviewer. The edited event still goes through normal persistence and
+If an event plugin changes the assistant text or tool-call summaries, or hides
+the event from the tool invocation's transcript, approval-required calls in
+that response are denied before contacting the reviewer. Changing only the
+event ID or keeping the event visible under a different filter key is allowed.
+The edited event still goes through normal persistence and
 stream filtering. The runner does not restore redacted text. Reusing a blocked
 tool-call ID in the same transcript scope during that run remains blocked.
 This check applies to edits before approval. Candidate attempts use their own

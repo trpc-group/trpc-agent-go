@@ -356,6 +356,16 @@ func (p replacementTranscriptPlugin) Register(r *plugin.Registry) {
 		}
 		replacement := &event.Event{Response: evt.Response, Author: evt.Author, Timestamp: evt.Timestamp, Version: evt.Version}
 		switch p.mode {
+		case "hidden replacement":
+			replacement.FilterKey = "unrelated"
+		case "hidden in place":
+			evt.FilterKey = "unrelated"
+			return nil, nil
+		case "hidden legacy branch":
+			replacement.Version = event.InitVersion
+			replacement.Branch = "unrelated"
+		case "visible descendant":
+			replacement.FilterKey = evt.FilterKey + event.FilterKeyDelimiter + "nested"
 		case "redact text":
 			replacement.Response = evt.Response.Clone()
 			replacement.Choices[0].Message.Content = "redacted"
@@ -376,7 +386,10 @@ func (p replacementTranscriptPlugin) Register(r *plugin.Registry) {
 }
 
 func TestBeforeToolReviewerChangedContext(t *testing.T) {
-	for _, mode := range []string{"redact text", "drop sibling", "edit arguments", "remove message"} {
+	for _, mode := range []string{
+		"redact text", "drop sibling", "edit arguments", "remove message",
+		"hidden replacement", "hidden in place", "hidden legacy branch",
+	} {
 		for _, path := range []string{"serial", "parallel", "graph", "child"} {
 			t.Run(mode+"/"+path, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -445,7 +458,7 @@ func TestBeforeToolReviewerChangedContext(t *testing.T) {
 
 func TestBeforeToolReviewerCompletionCompatibility(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
-		for _, mode := range []string{"unchanged", "backfill ID", "new ID"} {
+		for _, mode := range []string{"unchanged", "backfill ID", "new ID", "visible descendant"} {
 			for _, terminalOnly := range []bool{false, true} {
 				t.Run(fmt.Sprintf("parallel=%v/replacement=%s/terminalOnly=%v", parallel, mode, terminalOnly), func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
