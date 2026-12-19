@@ -28,8 +28,10 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/graphagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	responses "trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
@@ -458,14 +460,17 @@ func TestToolResultNativeAfterToolMessagesRewriteAndParallelPanicContinueAfterSQ
 func TestRunnerRecoversFromMalformedNativeFunctionArguments(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, parallel := range []bool{false, true} {
-			t.Run(fmt.Sprintf("stream=%t/parallel=%t", stream, parallel), func(t *testing.T) {
-				testRunnerArgumentRecovery(t, stream, parallel)
+			t.Run(fmt.Sprintf("llmagent/stream=%t/parallel=%t", stream, parallel), func(t *testing.T) {
+				testRunnerArgumentRecovery(t, stream, parallel, false)
+			})
+			t.Run(fmt.Sprintf("graph/stream=%t/parallel=%t", stream, parallel), func(t *testing.T) {
+				testRunnerArgumentRecovery(t, stream, parallel, true)
 			})
 		}
 	}
 }
 
-func testRunnerArgumentRecovery(t *testing.T, stream, parallel bool) {
+func testRunnerArgumentRecovery(t *testing.T, stream, parallel, graphMode bool) {
 	t.Helper()
 	// These are complete, correlated items. Only their arguments are bad.
 	// One sibling is valid; the next model response corrects one bad call.
@@ -483,15 +488,33 @@ func testRunnerArgumentRecovery(t *testing.T, stream, parallel bool) {
 		before.Add(1)
 		return nil, nil
 	})
-	a := llmagent.New("native", llmagent.WithModel(newSearchModel(srv)),
-		llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
-		llmagent.WithTools([]tool.Tool{integrationCalculator(&executions)}), llmagent.WithEnableParallelTools(parallel),
-		llmagent.WithToolCallbacks(callbacks))
+	m := newSearchModel(srv)
+	calculator := integrationCalculator(&executions)
+	cfg := model.GenerationConfig{Stream: stream}
+	var a agent.Agent
+	var opts []agent.RunOption
+	if graphMode {
+		tools := map[string]tool.Tool{"calculator": calculator}
+		g, err := graph.NewStateGraph(graph.MessagesStateSchema()).
+			AddLLMNode("llm", m, "Use calculator.", tools, graph.WithGenerationConfig(cfg)).
+			AddToolsNode("tools", tools, graph.WithEnableParallelTools(parallel), graph.WithToolCallbacks(callbacks)).
+			AddToolsConditionalEdges("llm", "tools", graph.End).
+			AddEdge("tools", "llm").SetEntryPoint("llm").Compile()
+		require.NoError(t, err)
+		a, err = graphagent.New("native", g)
+		require.NoError(t, err)
+		opts = append(opts, agent.WithGraphEmitFinalModelResponses(true))
+	} else {
+		a = llmagent.New("native", llmagent.WithModel(m), llmagent.WithGenerationConfig(cfg),
+			llmagent.WithTools([]tool.Tool{calculator}), llmagent.WithEnableParallelTools(parallel),
+			llmagent.WithToolCallbacks(callbacks))
+	}
 	path := filepath.Join(t.TempDir(), "args.db")
 	svc := openToolResultNativeSQLite(t, path)
 	r := runner.NewRunner("native", a, runner.WithSessionService(svc))
 	t.Cleanup(func() { _ = r.Close() })
-	events := runToolResultNative(t, r, "calculate both", agent.WithToolCallArgumentsJSONRepairEnabled(true))
+	events := runToolResultNative(t, r, "calculate both",
+		append(opts, agent.WithToolCallArgumentsJSONRepairEnabled(true))...)
 	require.Empty(t, toolResultNativeErrors(events))
 	require.Equal(t, "done", finalText(events))
 	requests := fixture.requests()
@@ -542,7 +565,7 @@ func testRunnerArgumentRecovery(t *testing.T, stream, parallel bool) {
 	require.NoError(t, svc.Close())
 	svc = openToolResultNativeSQLite(t, path)
 	r = runner.NewRunner("native", a, runner.WithSessionService(svc))
-	events = runToolResultNative(t, r, "explain")
+	events = runToolResultNative(t, r, "explain", opts...)
 	require.Empty(t, toolResultNativeErrors(events))
 	require.Equal(t, "done", finalText(events))
 	requests = fixture.requests()

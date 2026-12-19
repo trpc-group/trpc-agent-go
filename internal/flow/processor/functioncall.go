@@ -255,7 +255,9 @@ type toolCallExecution struct {
 	// side effects has therefore already run, so a later failure while
 	// rendering that result is a presentation failure and the session-state
 	// effects behind it must still be recorded.
-	resultProduced    bool
+	resultProduced bool
+	// A malformed call never started, but its siblings may still run.
+	argumentsRejected bool
 	shouldIgnoreError bool
 	skipSummarization bool
 }
@@ -1767,7 +1769,7 @@ func (p *FunctionCallResponseProcessor) executeSingleToolCallSequentialResult(
 	choices := execution.choices
 	modifiedArgs := execution.modifiedArgs
 	traceError := toolTraceError(err)
-	unstarted := isToolAdmissionError(err)
+	unstarted := execution.argumentsRejected || isToolAdmissionError(err)
 	var returnErr error
 	if err != nil {
 		choice := p.createErrorChoice(index, toolCall.ID, err.Error())
@@ -2212,7 +2214,7 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 			toolArgs:   modifiedArgs,
 			toolName:   tc.Function.Name,
 			traceError: toolTraceError(err),
-			unstarted:  isToolAdmissionError(err),
+			unstarted:  execution.argumentsRejected || isToolAdmissionError(err),
 		})
 		// Return the critical error so the errgroup cancels siblings.
 		// Ignorable errors return nil here and travel only via toolResult.err.
@@ -2986,6 +2988,7 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	if err := ctx.Err(); err != nil {
 		return execution, admissionError(err)
 	}
+	originalName := toolCall.Function.Name
 	toolCall, tl, shouldIgnoreError, err := p.resolveToolCallTarget(ctx, invocation, toolCall, tools)
 	execution.shouldIgnoreError = shouldIgnoreError
 	if err != nil || tl == nil {
@@ -2995,7 +2998,8 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	// Check the original, not compatibility-remapped arguments. Reject only
 	// this locally-owned call; do not enter a tool, callback, or tool retry.
 	if argErr := responseshistory.CheckLocalCallArguments(toolCallArgsOriginFromContext(ctx).protocol,
-		toolCall.Function.Name, execution.modifiedArgs); argErr != nil {
+		originalName, execution.modifiedArgs); argErr != nil {
+		execution.argumentsRejected = true
 		execution.shouldIgnoreError = true
 		execution.ctx = withSkippedToolSkipSummarization(ctx)
 		return execution, argErr

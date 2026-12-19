@@ -172,7 +172,7 @@ func readProjection(items []Item) ([]string, string, []string, error) {
 		case FunctionCall:
 			args, err := item.FunctionArguments()
 			if err != nil || !ValidArguments([]byte(args)) {
-				return nil, "", nil, fmt.Errorf("item %d: function_call item %q has invalid JSON arguments", i, item.ID)
+				return nil, "", nil, fmt.Errorf("item %d: function_call %q has invalid JSON arguments", i, item.CallID)
 			}
 			callIDs = append(callIDs, item.CallID)
 		case Message:

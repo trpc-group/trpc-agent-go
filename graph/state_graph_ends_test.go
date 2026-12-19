@@ -315,7 +315,13 @@ func TestToolsNodeRejectsOnlyTheMalformedResponsesCall(t *testing.T) {
 				{ID: "good-id", Type: "function", Function: model.FunctionDefinitionParam{Name: "good", Arguments: []byte("{}")}},
 			},
 		}
-		res, err := node(context.Background(), State{StateKeyMessages: []model.Message{message}})
+		events := make(chan *event.Event, 8)
+		res, err := node(context.Background(), State{
+			StateKeyMessages:       []model.Message{message},
+			StateKeyCurrentNodeID:  "tools",
+			StateKeyLastResponseID: "resp",
+			StateKeyExecContext:    &ExecutionContext{InvocationID: "inv", EventChan: events},
+		})
 		require.NoError(t, err)
 		require.False(t, bad.called, "even a raw tool that ignores arguments must not be entered")
 		require.True(t, good.called)
@@ -326,6 +332,27 @@ func TestToolsNodeRejectsOnlyTheMalformedResponsesCall(t *testing.T) {
 		require.Contains(t, msgs[0].Content, "not executed")
 		require.Equal(t, "good-id", msgs[1].ToolID)
 		require.JSONEq(t, `"ok"`, msgs[1].Content)
+
+		close(events)
+		var rejected int
+		for ev := range events {
+			var metadata ToolExecutionMetadata
+			require.NoError(t, json.Unmarshal(ev.StateDelta[MetadataKeyTool], &metadata))
+			if metadata.ToolID != "bad-id" {
+				continue
+			}
+			rejected++
+			require.Equal(t, ToolExecutionPhaseComplete, metadata.Phase)
+			require.Equal(t, "resp", metadata.ResponseID)
+			require.Equal(t, "inv", metadata.InvocationID)
+			require.Equal(t, "tools", ev.Author)
+			require.NotNil(t, ev.Response)
+			require.Nil(t, ev.Response.Error)
+			require.Equal(t, model.ObjectTypeToolResponse, ev.Response.Object)
+			require.Len(t, ev.Response.Choices, 1)
+			require.Equal(t, msgs[0], ev.Response.Choices[0].Message)
+		}
+		require.Equal(t, 1, rejected, "one rejection result and no tool-start event")
 	}
 }
 

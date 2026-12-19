@@ -6208,14 +6208,6 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 	}
 	defer release()
 
-	// A rejected argument string is a tool result, not a graph node failure.
-	// No tool started, so no callback, tool-start event or retry is necessary.
-	if err := config.checkNativeArguments(ctx); err != nil {
-		recordGraphToolExecutionTrace(ctx, originalInvocation, traceStepID, config.TraceRecorder,
-			config.ToolCallIndex, name, id, config.ToolCall.Function.Arguments, nil, nil, err)
-		return model.NewToolMessage(id, name, err.Error()), nil
-	}
-
 	startTime := time.Now()
 
 	// Extract current node ID from state for event authoring.
@@ -6238,6 +6230,25 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 				sessInfo.UserID = s.UserID
 			}
 		}
+	}
+
+	// Runner rebuilds history from events, so a rejected call needs the same
+	// tool message in the event stream and graph state, without a start event.
+	if err := config.checkNativeArguments(ctx); err != nil {
+		recordGraphToolExecutionTrace(ctx, originalInvocation, traceStepID, config.TraceRecorder,
+			config.ToolCallIndex, name, id, config.ToolCall.Function.Arguments, nil, nil, err)
+		msg := model.NewToolMessage(id, name, err.Error())
+		emitToolCompleteEvent(ctx, originalInvocation, toolCompleteEventConfig{
+			EventChan:     config.EventChan,
+			InvocationID:  invocationIDOrFallback(originalInvocation, config.InvocationID),
+			ToolName:      name,
+			ToolID:        id,
+			NodeID:        nodeID,
+			ResponseID:    responseID,
+			StartTime:     startTime,
+			resultMessage: &msg,
+		})
+		return msg, nil
 	}
 
 	// Keep the original invocation as a fallback when callbacks return a bare context.
