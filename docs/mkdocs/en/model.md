@@ -2409,6 +2409,54 @@ go run ./tools -streaming=false
 
 Type `/exit` to quit. In `tools`, use two turns in the same process, such as `Calculate 123 * 456.` and then `Add 789 to that result.` The session retains the first result for the second turn and is discarded when the process exits. The example README shows an illustrative transcript.
 
+### Audio input and video understanding
+
+Use `msg.AddAudioData(wavBytes, "wav")` or `msg.AddAudioFilePath(path)`
+for WAV or MP3. A function can return `model.ToolResultContent` by value
+with a `ContentTypeAudio` part. Both paths send `input_audio`.
+Function audio stays in the original `function_call_output`.
+
+Choose one video mode per request. The model, project and endpoint need
+access to the video tool.
+
+| Video source | User message | Reader |
+| --- | --- | --- |
+| Application asset | `msg.AddVideoAssetID("render-v1")` | An application `video.Reader`, compatible with ordinary functions |
+| File already uploaded to the Files API | `msg.AddVideoFileID("file-abc123")` | The provider, with no client-executed tools in that request |
+
+```go
+// reader implements responses/video.Reader for the caller's authorized assets.
+llm := responses.New("gpt-6.3-astra", responses.WithClientVideoRead(reader))
+msg := model.NewUserMessage("Check audio sync and give timestamps.")
+msg.AddVideoAssetID("render-v1")
+```
+
+Pass `llm` to `LLMAgent` and call `Runner.Run` once. The model requests
+metadata or intervals as needed. `Reader.Metadata` returns source properties
+and `Reader.Read` supplies timestamped frames and audio. Client reads use
+the default `store=false`. Hosted reads require only the uploaded file ID.
+The adapter leaves downloads and uploads to the application.
+
+A render tool can return a versioned reference when the asset is ready
+and authorized.
+
+```go
+return model.ToolResultContent{
+    {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
+}, nil
+```
+
+Function outputs cannot contain video references. The adapter sends
+the batch of results in call order followed in the same request by a
+media-only user item for new references. The same model can inspect the
+render. Session history retains the tool origin and call ID. Plain IDs
+in text or JSON do not attach assets. Check access, retention and size
+before replay because frames and audio may be stored in `ProviderData`.
+
+See the [runnable example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/openairesponses#audio-and-video),
+[reader contract](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses/video)
+and [video history and limits](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#video-input).
+
 ### Images returned by tools
 
 For a custom ReadImage tool, use `ToolResultMessages` to return one `RoleTool`
@@ -2638,7 +2686,7 @@ the [adapter README](https://github.com/trpc-group/trpc-agent-go/tree/main/model
 - Every request sends the full client-managed conversation. `store=false` is the default. `WithStore(true)` changes provider-side storage only. In ordinary `LLMAgent` and `Runner` use, application code does not read or edit `Message.ProviderData`. Treat that record as sensitive conversation state. Registering a Responses model that is never selected does not change a legacy session.
 - Downstream modules need a root release that contains `Message.ProviderData` and `Info.ProviderDataProtocol`; tool search also needs `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`, and `tool.ToolSetDescriber`, and the examples use `tool/deferred`. Publish the required root release before the adapter release. Repository-relative `replace` directives are for local development and are not inherited. `model.Message` and `model.Info` gained fields, so positional composite literals for those structs must use keyed fields even in applications that never select Responses.
 - Message JSON stores `Message.ProviderData` under `provider_data`, with `provider`, `model`, and `payload` keys. The payload is opaque to the framework. The `Info` JSON key is `ProviderDataProtocol` and is omitted when empty. The framework validates the record and the receiving adapter’s support for its protocol. Pending native actions require the original producer. Older framework versions may drop the unknown `provider_data` field when they rewrite a session, so do not route native sessions through older writers.
-- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than tool search, background execution, approval interactions, and provider compaction are outside this adapter. Unknown output types, including hosted-tool calls, fail. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
+- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than tool search and video reads, background execution, approval interactions, and provider compaction are outside this adapter. Unknown output types, including hosted-tool calls, fail. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
 - Function calls run through the framework's tool executor rather than OpenAI-hosted tools. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
 - For non-empty terminal output, the adapter prefers a valid, ordered `output_item.done` sequence containing a function call if it accounts for all terminal items other than `function_call` in order. Otherwise it uses valid terminal output. Each selected call must be complete, but not every preview needs a done event. With A done, B only streamed as an argument delta, and terminal `[A, B]`, only A runs. With done `[A, B]` and terminal `[B, C]`, A and B run with their done arguments. The adapter never merges the two lists. With empty terminal output, all observed slots must have done items.
 - An unknown tool gets a not-found result under its original `call_id`, not a substitute from the terminal. A selected client search runs through the configured handler even if the terminal omits it. Without a handler, a streamed search alongside a registered ordinary function gets an empty `tool_search_output` and the function can still run. When tools are disabled, the search fails without invoking the handler.

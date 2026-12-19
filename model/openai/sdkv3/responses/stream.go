@@ -473,7 +473,7 @@ type reasoningCandidates struct {
 }
 
 func validCompletedItem(item *responses.ResponseOutputItemUnion) bool {
-	_, err := responseshistory.ReadCompletedItem([]byte(item.RawJSON()))
+	_, err := responseshistory.ReadCompletedActionItem([]byte(item.RawJSON()))
 	return err == nil
 }
 

@@ -820,6 +820,26 @@ func TestMessage_AddAudioURL(t *testing.T) {
 	assert.Equal(t, "audio/mpeg", msg.ContentParts[0].Audio.Format)
 }
 
+func TestVideoReferences(t *testing.T) {
+	var msg Message
+	msg.AddVideoAssetID("clip-v1")
+	msg.AddVideoFileID("file-123")
+	expected := []ContentPart{
+		{Type: ContentTypeVideo, Video: &Video{AssetID: "clip-v1"}},
+		{Type: ContentTypeVideo, Video: &Video{FileID: "file-123"}},
+	}
+	require.Equal(t, expected, msg.ContentParts)
+	raw, err := json.Marshal(msg.ContentParts)
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"type":"video","video":{"asset_id":"clip-v1","data":null}},{"type":"video","video":{"file_id":"file-123","data":null}}]`, string(raw))
+	var restored []ContentPart
+	require.NoError(t, json.Unmarshal(raw, &restored))
+	require.Equal(t, expected, restored)
+	raw, err = json.Marshal(Video{URL: "old"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"url":"old","data":null}`, string(raw))
+}
+
 func TestMessage_AddVideoURL(t *testing.T) {
 	msg := &Message{}
 	msg.AddVideoURL("https://example.com/video.mp4", "video/mp4")

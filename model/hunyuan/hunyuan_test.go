@@ -1559,6 +1559,17 @@ func TestAudioToURLOrBase64(t *testing.T) {
 	}))
 }
 
+func TestVideoReferencesAreNotEncodedAsEmptyUploads(t *testing.T) {
+	msg := model.NewUserMessage("look")
+	msg.AddVideoAssetID("asset")
+	msg.AddVideoFileID("file-123")
+	got, err := convertMessage(msg)
+	require.NoError(t, err)
+	for _, part := range got.Contents {
+		assert.NotEqual(t, "video_url", part.Type)
+	}
+}
+
 func TestVideoToURLOrBase64(t *testing.T) {
 	assert.Equal(t, "https://example.com/video.mp4", videoToURLOrBase64(&model.Video{
 		URL:  "https://example.com/video.mp4",

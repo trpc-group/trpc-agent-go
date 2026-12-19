@@ -75,3 +75,51 @@ func TestReadToolSearchRequiresConsumerSupport(t *testing.T) {
 	require.JSONEq(t, `{"query":"invoice"}`, string(items[0].SearchArguments()))
 	require.Equal(t, result, string(items[1].Raw))
 }
+
+func TestReadVideoRequiresConsumerSupport(t *testing.T) {
+	const call = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","execution":"client","video_id":"v1","start_seconds":0,"end_seconds":1,"modalities":["audio"],"future":9007199254740993}`
+	const output = `{"type":"video_read_call_output","status":"completed","execution":"client","call_id":"r","output":"silent"}`
+	raw := json.RawMessage("[" + call + "," + output + "]")
+	for _, read := range []func(json.RawMessage) ([]Item, error){ReadCompleted, ReadCompletedWithToolSearch} {
+		_, err := read(raw)
+		require.ErrorContains(t, err, "unsupported native item type")
+	}
+	items, err := ReadCompletedWithActions(raw)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	require.True(t, items[0].IsVideoCall())
+	require.True(t, items[1].IsVideoOutput())
+	require.Equal(t, call, string(items[0].Raw))
+	require.Equal(t, output, string(items[1].Raw))
+	require.Equal(t, "v1", items[0].VideoID)
+}
+
+func TestReadVideoNormalizesOnlyImplicitClientRead(t *testing.T) {
+	const read = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","video_id":"v1","future":9007199254740993}`
+	raw := json.RawMessage(read)
+	_, err := ReadCompletedItem(raw)
+	require.ErrorContains(t, err, "unsupported native item type")
+	item, err := ReadCompletedActionItem(raw)
+	require.NoError(t, err)
+	require.Equal(t, "client", item.Execution)
+	require.Contains(t, string(item.Raw), `"execution":"client"`)
+	require.Contains(t, string(item.Raw), `"future":9007199254740993`)
+	require.Equal(t, read, string(raw))
+}
+
+func TestReadVideoRejectsInvalidRecords(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"video_metadata_call","id":"m","execution":"client","video_id":"v"}`,
+		`{"type":"video_metadata_call","call_id":"c","execution":"client","video_id":"v"}`,
+		`{"type":"video_metadata_call","id":"m","call_id":"c","execution":"server","video_id":"v"}`,
+		`{"type":"video_metadata_call","id":"m","call_id":"c","execution":"client","file_id":"file-x","video_id":"v"}`,
+		`{"type":"video_read_call","id":"r","call_id":"c","status":"in_progress","execution":"client","video_id":"v"}`,
+		`{"type":"video_read_call","id":"r","call_id":"c","status":"completed","execution":"","video_id":"v"}`,
+		`{"type":"video_read_call_output","call_id":"c","execution":"server","status":"completed"}`,
+		`{"type":"video_read_call_output","call_id":"c","execution":"server","status":"completed","output":null}`,
+		`{"type":"video_metadata_call_output","call_id":"c","execution":"client","output":"failed"}`,
+	} {
+		_, err := ReadCompletedActionItem(json.RawMessage(raw))
+		require.Error(t, err, raw)
+	}
+}

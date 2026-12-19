@@ -639,7 +639,7 @@ func convertMessage(msg model.Message) (*hunyuan.ChatCompletionMessageParam, err
 					})
 				}
 			case model.ContentTypeVideo:
-				if part.Video != nil {
+				if part.Video != nil && part.Video.AssetID == "" && part.Video.FileID == "" {
 					contents = append(contents, &hunyuan.ChatCompletionMessageContentParam{
 						Type: "video_url",
 						VideoUrl: &hunyuan.ChatCompletionContentVideoUrlParam{

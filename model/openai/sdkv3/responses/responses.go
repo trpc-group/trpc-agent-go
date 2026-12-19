@@ -23,9 +23,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
 )
 
-type builtinTools = modelrequest.BuiltinTools
+type builtinTools = modelrequest.RequestTools
 
 // Model implements model.Model using the official OpenAI Responses API.
 // It supports concurrent requests.
@@ -38,6 +39,7 @@ type Model struct {
 	channelBufferSize         int
 	extraFields               map[string]any
 	toolSearch                toolSearchConfig
+	videoReader               video.Reader
 }
 
 // New creates a Responses API adapter with client-managed history and
@@ -59,7 +61,7 @@ func New(name string, opts ...Option) *Model {
 	))
 	clientOpts = append(clientOpts, o.openaiOptions...)
 	return &Model{
-		builtinTools:              builtinTools(o.toolSearch.mode == toolSearchClient),
+		builtinTools:              o.builtinTools(),
 		client:                    openai.NewClient(clientOpts...),
 		name:                      name,
 		store:                     o.store,
@@ -67,6 +69,7 @@ func New(name string, opts ...Option) *Model {
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
 		toolSearch:                o.toolSearch,
+		videoReader:               o.videoReader,
 	}
 }
 
@@ -91,11 +94,12 @@ func (m *Model) ProjectProviderData(data *model.ProviderData) (model.Message, er
 	return m.ProjectProviderDataWithRequest(nil, data)
 }
 
-// ProjectProviderDataWithRequest rebuilds fields after a native payload edit,
-// resolving namespaced function calls against request's registered tools. It
-// implements model.ProviderDataRequestProjector. Neither argument is modified,
-// and no API request or tool execution is performed. With a nil request,
-// namespaced calls cannot be resolved and return an error.
+// ProjectProviderDataWithRequest implements model.ProviderDataRequestProjector.
+// It rebuilds display fields after a native payload edit, resolves namespaced
+// functions against request tools, and checks video calls against explicit
+// references. With a nil request, namespaced calls fail and video references
+// are checked only when completing the calls. Projection does not modify
+// either argument, contact the API, or run tools.
 func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *model.ProviderData) (model.Message, error) {
 	message := model.Message{Role: model.RoleAssistant, ProviderData: data}
 	if data == nil {
@@ -111,7 +115,15 @@ func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *mod
 	if items == nil {
 		return model.Message{}, errors.New("openai/responses: provider data payload must be an item array")
 	}
-	projected, _, err := projectOutput(items, projectionToolPlan(request))
+	plan := projectionToolPlan(request)
+	if plan != nil {
+		sources, err := collectVideoSources(request.Messages)
+		if err != nil {
+			return model.Message{}, err
+		}
+		plan.videos = sources
+	}
+	projected, _, err := projectOutput(items, plan)
 	if err != nil {
 		return model.Message{}, err
 	}

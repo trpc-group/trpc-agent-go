@@ -22,8 +22,17 @@ type BuiltinTools bool
 
 func (b BuiltinTools) hasBuiltinTools() bool { return bool(b) }
 
-// HasBuiltinTools reports whether the selected model supplies its own tool surface.
-func HasBuiltinTools(m model.Model) bool {
+// RequestTools lets an adapter signal a tool that is only offered for some
+// inputs. The predicate must be side-effect free and safe for concurrent calls.
+type RequestTools func(*model.Request) bool
+
+func (f RequestTools) hasRequestTools(req *model.Request) bool { return f != nil && f(req) }
+
+// HasBuiltinTools reports whether the selected model supplies tools for req.
+func HasBuiltinTools(m model.Model, req *model.Request) bool {
+	if surface, ok := m.(interface{ hasRequestTools(*model.Request) bool }); ok {
+		return surface.hasRequestTools(req)
+	}
 	if surface, ok := m.(interface{ hasBuiltinTools() bool }); ok {
 		return surface.hasBuiltinTools()
 	}

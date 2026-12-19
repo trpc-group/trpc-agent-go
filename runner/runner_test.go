@@ -1018,6 +1018,13 @@ func TestEnqueueUserMessage_Errors(t *testing.T) {
 	)
 	require.ErrorIs(t, err, ErrInvalidQueuedUserMessage)
 
+	for _, video := range []*model.Video{{AssetID: "clip"}, {FileID: "file-123"}} {
+		msg := model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{{
+			Type: model.ContentTypeVideo, Video: video,
+		}}}
+		require.ErrorIs(t, EnqueueUserMessage(r, "req-1", msg), ErrRunNotFound)
+	}
+
 	textPart := "hello from part"
 	err = EnqueueUserMessage(
 		r,

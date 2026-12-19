@@ -12,6 +12,7 @@ package responses
 import (
 	"github.com/openai/openai-go/v3/option"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
 )
 
 const defaultChannelBufferSize = 256
@@ -43,6 +44,7 @@ type options struct {
 	openaiOptions             []option.RequestOption
 	extraFields               map[string]any
 	toolSearch                toolSearchConfig
+	videoReader               video.Reader
 }
 
 func defaultOptions() options {
@@ -64,6 +66,17 @@ func WithAPIKey(key string) Option {
 func WithBaseURL(url string) Option {
 	return func(o *options) {
 		o.baseURL = url
+	}
+}
+
+// WithClientVideoRead enables client-executed video reads for explicit
+// model.Video.AssetID references. The reader must authorize each access.
+// The adapter uses stateless replay (store=false) and only declares the
+// video tool when a reference is present. Hosted FileID reads need no reader.
+// The last reader wins. Passing nil disables client video reads.
+func WithClientVideoRead(reader video.Reader) Option {
+	return func(o *options) {
+		o.videoReader = reader
 	}
 }
 

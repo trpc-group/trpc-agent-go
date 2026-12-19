@@ -60,10 +60,11 @@ recovery contract.
   not promoted to `instructions` or relabeled as developer messages. Native
   Responses items are replayed separately, and text-only tool results remain strings.
 - Text, reasoning summaries, refusals, and ordered local function calls.
-- Input text, images, and files; JSON schema output and supported generation
-  parameters. Tool declarations are sent as non-strict function schemas.
-- Local function outputs containing text and images through explicit
-  `RoleTool.ContentParts`; text-only tool outputs keep their string format.
+- User text, images, files, [audio](#audio-input) and [video references](#video-input).
+  JSON schema output and supported generation parameters. Tool declarations are sent as non-strict function schemas.
+- Local function outputs with text, images and audio through explicit
+  `RoleTool.ContentParts`. Text-only outputs keep their string format.
+  A tool can return an authorized client video for the same model to inspect.
 - Streaming text, refusal, and reasoning previews, followed by one
   authoritative completed response. Tool calls are exposed only in that
   response. After a successful terminal with non-empty output, the adapter
@@ -105,13 +106,127 @@ recovery contract.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-Only `message`, `reasoning`, `function_call`, `tool_search_call`, and
-`tool_search_output` output item types are supported; the tool search items
-are described in [Tool search](#tool-search). Unknown output types fail
-explicitly, including hosted-tool calls. Audio/video input, other hosted tools,
+The adapter supports `message`, `reasoning`, `function_call`,
+[tool search](#tool-search) calls and outputs, and the four native video
+items below. Unknown output types fail explicitly. Other hosted tools,
 background execution, approval interactions, `conversation`,
-`previous_response_id`, and provider compaction are outside this initial
-contract. Unsupported Chat-specific parameters fail validation.
+`previous_response_id` and provider compaction remain unsupported.
+
+## Audio input
+
+Use `msg.AddAudioData(wavBytes, "wav")` or `msg.AddAudioFilePath(path)`
+for a user recording. For a function result, return
+`model.ToolResultContent` by value with an explicit audio part.
+
+```go
+return model.ToolResultContent{
+    {Type: model.ContentTypeAudio, Audio: &model.Audio{Data: mp3Bytes, Format: "mp3"}},
+}, nil
+```
+
+Both routes send `input_audio.audio_url` as an inline base64 data URL.
+Function audio stays in `function_call_output.output` with its original
+`call_id`. The adapter accepts WAV and MP3 bytes or a complete audio data
+URL in `Audio.URL`. A non-empty URL takes precedence. Remote URLs, raw PCM
+and uploaded audio IDs are outside this adapter's audio contract. Each URL
+is limited to 50 MiB including the prefix. Check clip duration, decoded audio
+size and model access against the
+[provider's audio limits](https://developers.openai.com/api/docs/guides/audio-understanding).
+
+## Video input
+
+Choose one execution mode per conversation. The adapter adds one
+`video_read` declaration for the references present in the request.
+A plain text request without video history gets no video tool. Use the
+[media example](../../../../examples/openairesponses#audio-and-video)
+to try both paths.
+
+| Source | User message | Who reads the video | Can call local functions |
+| --- | --- | --- | --- |
+| Application asset | `msg.AddVideoAssetID("render-v1")` | Your `video.Reader` | Yes |
+| Files API upload | `msg.AddVideoFileID("file-abc123")` | The provider | No, hosted reads cannot share a request with tools requiring a client handoff |
+
+A keyed `model.Video` in `Message.ContentParts` works the same way. Provide
+exactly one of `AssetID` or `FileID`, without `URL` or `Data`. The adapter
+does not fetch or upload videos. For hosted reads, upload the file with
+`purpose=user_data` first and manage its lifetime. A compatible endpoint and
+organization must enable the [video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding).
+The adapter has no model allowlist.
+
+### Application-managed video
+
+```go
+// reader implements video.Reader in model/openai/sdkv3/responses/video.
+llm := responses.New("gpt-6.3-astra", responses.WithClientVideoRead(reader))
+msg := model.NewUserMessage("Find the first scene change.")
+msg.AddVideoAssetID("render-v1")
+```
+
+Register the model with `LLMAgent` and pass `msg` to `Runner.Run` as usual.
+The model can request metadata, a time range, frames, audio, or both.
+Implement [two methods](video/reader.go) on the application's reader.
+
+```go
+Metadata(ctx context.Context, assetID string) (video.Metadata, error)
+Read(ctx context.Context, assetID string, req video.ReadRequest) (video.Segment, error)
+```
+
+Use an immutable asset ID of 1–64 UTF-8 bytes. The provider receives
+the ID and the requested samples. Authorize each access, honor the context
+and bound decoding work. The model can request a read before metadata.
+Return JPEG or PNG frames in strictly increasing source time in
+`[Start, End)`. Crop in source pixels before resizing. For audio, return
+one WAV or M4A clip of at least 12.5 ms starting at `Start`. Omit audio
+when returning frames from a silent source. Use `Segment.Diagnostic` alone
+for a brief, safe explanation of an unavailable interval. Return an error
+to stop the round on access or service failures. Avoid secrets in errors
+because the framework can log them.
+
+### A video returned by a function
+
+An ordinary function can introduce a new asset to the main model by returning
+a typed part. For asynchronous jobs, do this only once the result is authorized
+and readable. Include the asset ID in any accompanying status text so the
+model can associate several results with their attachments.
+
+```go
+status := `{"asset_id":"render-v1"}`
+return model.ToolResultContent{
+    {Type: model.ContentTypeText, Text: &status},
+    {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
+}, nil
+```
+
+`function_call_output` cannot contain `input_video_reference`. The adapter
+sends the ordinary results in call order, then one media-only `user` item
+for new references in that batch. A video-only result gets a JSON
+`video_ids` list as its function output. The session keeps the original
+tool message and `call_id`. No tool text becomes a user instruction.
+Plain IDs in text or JSON never attach media. Reusing a retained version
+in another tool result does not attach it again. Returning a hosted
+`FileID` from a function is unsupported.
+
+### Completion and replay
+
+The native items are `video_metadata_call`, `video_read_call`,
+`video_metadata_call_output` and `video_read_call_output`. Hosted calls and
+results arrive together. Client calls leave `Done=false` until answered.
+`LLMAgent` uses `ProviderActionCompleter` to obtain results, persist them
+with `ToolName=responses.VideoReadToolName`, and continue. Direct callers
+of `GenerateContent` own that loop. Each call makes one model request.
+Client mode requires `store=false`. Keep the original reference, encrypted
+reasoning, call order, matching results and `compression` in history.
+The same wrapper, Graph and resume constraints as
+[client search](#tool-search-boundaries) apply. A saved result is replayed
+without invoking the reader again.
+
+Frames and soundtrack bytes persist in `ProviderData`. Recheck tenant,
+user and asset access before loading or replaying sessions. Apply retention
+and size limits to the whole history, including old media. Each frame may
+be up to 50 MiB before encoding. All inline image and audio URLs together
+must be under 512 MiB per request. The provider also limits decoded audio.
+Keep calls paired with their outputs when trimming history. If the reference
+was removed, attach it again before requesting new reads.
 
 ## Tool search
 
@@ -561,8 +676,9 @@ authenticated downloads, and image size limits in the application as needed.
   already encoded `data:image/...;base64,...` URL. As for user images, a
   non-empty image URL takes precedence over data; absent format defaults to PNG.
 - JSON arrays and base64 strings in `Content` remain ordinary text. Convert
-  application-specific result formats explicitly in the callback. Files,
-  audio, and video in tool outputs remain unsupported.
+  application-specific result formats explicitly in the callback. Generic
+  files remain unsupported in function outputs. See [Audio input](#audio-input)
+  and [Video input](#video-input) for their distinct mappings.
 - Keep binary data out of default JSON text and use a concise `Content`
   description to avoid also sending the image as text. History retention and
   compaction policies still apply; retained image bytes are persisted as part
@@ -903,7 +1019,7 @@ compression or deduplication of the native payload is performed in this version.
 The existing non-native model path keeps its defaults. Messages without
 ProviderData keep their request projection, JSON encoding, persistence,
 routing, and Graph cache keys. Registering a Responses model that is never
-selected does not change a legacy session. `model.Message` and `model.Info`
+selected does not change a legacy session. `model.Message`, `model.Info` and `model.Video`
 gained fields, so code that builds them with positional composite literals
 must switch to keyed fields. This is a source-compatibility exception even for
 applications that do not select Responses. An empty `Info.ProviderDataProtocol` is
@@ -921,7 +1037,9 @@ cannot be promised.
 This adapter requires a root module version containing `Message.ProviderData` and
 `Info.ProviderDataProtocol`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
-and `tool.ToolSetDescriber`. The keyword handler uses the shared lexical scoring
+and `tool.ToolSetDescriber`. Video support requires `model.Video.AssetID`,
+`model.Video.FileID`, the video-aware history reader and request-dependent
+built-in tool detection in the root module. The keyword handler uses the shared lexical scoring
 package `internal/toolsearch/lexical` from the root module. The examples above also
 use `tool/deferred`. Pin the adapter to the root release that contains its
 internal dependencies. Repository-relative

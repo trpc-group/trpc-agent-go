@@ -353,7 +353,7 @@ func TestContentPartsMapToInputContent(t *testing.T) {
 		{name: "empty file", part: model.ContentPart{Type: model.ContentTypeFile, File: &model.File{Name: "a.txt"}},
 			want: "file content part has no file_id, url, or data"},
 		{name: "audio", part: model.ContentPart{Type: model.ContentTypeAudio},
-			want: fmt.Sprintf("%s content parts are not supported", model.ContentTypeAudio)},
+			want: "audio content part is empty"},
 		{name: "unknown", part: model.ContentPart{Type: "hologram"}, want: `unsupported content part type "hologram"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

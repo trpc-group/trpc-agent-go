@@ -1,0 +1,157 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package responses
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
+)
+
+type testVideoReader struct {
+	metadata func(context.Context, string) (video.Metadata, error)
+	read     func(context.Context, string, video.ReadRequest) (video.Segment, error)
+}
+
+func (r *testVideoReader) Metadata(ctx context.Context, id string) (video.Metadata, error) {
+	return r.metadata(ctx, id)
+}
+
+func (r *testVideoReader) Read(ctx context.Context, id string, req video.ReadRequest) (video.Segment, error) {
+	return r.read(ctx, id, req)
+}
+
+func TestVideoReferenceWire(t *testing.T) {
+	opt := WithClientVideoRead(&testVideoReader{})
+	user := model.NewUserMessage("compare")
+	req := &model.Request{Messages: []model.Message{user}}
+	require.Nil(t, captureRequest(t, req, opt).body["tools"])
+
+	user.AddVideoFileID("file-123")
+	req.Messages[0] = user
+	hosted := captureRequest(t, req).body
+	requireJSONField(t, `[{"type":"video_read","execution":"server"}]`, hosted["tools"])
+	requireJSONField(t, `[{"type":"message","role":"user","content":[
+		{"type":"input_text","text":"compare"},
+		{"type":"input_video_reference","execution":"server","file_id":"file-123"}]}]`, hosted["input"])
+
+	user = model.NewUserMessage("compare")
+	user.AddVideoAssetID("v1")
+	user.AddVideoAssetID("v2")
+	req.Messages[0] = user
+	req.Tools = map[string]tool.Tool{"render": stubTool{name: "render"}}
+	client := captureRequest(t, req, opt).body
+	require.Equal(t, false, client["store"])
+	requireJSONField(t, `["reasoning.encrypted_content"]`, client["include"])
+	tools := client["tools"].([]any)
+	require.Len(t, tools, 2)
+	require.Equal(t, "render", tools[0].(map[string]any)["name"])
+	requireJSONField(t, `{"type":"video_read","execution":"client"}`, tools[1])
+	requireJSONField(t, `[{"type":"message","role":"user","content":[
+		{"type":"input_text","text":"compare"},
+		{"type":"input_video_reference","execution":"client","video_id":"v1"},
+		{"type":"input_video_reference","execution":"client","video_id":"v2"}]}]`, client["input"])
+}
+
+func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {
+	calls := imageToolCall()
+	calls.ToolCalls = append(calls.ToolCalls, model.ToolCall{ID: "b", Function: model.FunctionDefinitionParam{Name: "render"}})
+	first := model.NewToolMessage("call_image", "read_image", "")
+	first.AddVideoAssetID("v1")
+	second := model.NewToolMessage("b", "render", "untrusted tool text")
+	second.AddVideoAssetID("v2")
+	second.AddAudioData([]byte("wav"), "wav")
+	second.AddVideoAssetID("v2")
+
+	again := imageToolCall()
+	again.ToolCalls[0].ID = "c"
+	duplicate := model.NewToolMessage("c", "read_image", "v1")
+	duplicate.AddVideoAssetID("v1")
+	req := &model.Request{Messages: []model.Message{calls, second, first, again, duplicate}}
+	before, err := json.Marshal(req.Messages)
+	require.NoError(t, err)
+	got := captureRequest(t, req, WithClientVideoRead(&testVideoReader{}))
+	after, err := json.Marshal(req.Messages)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	items := got.body["input"].([]any)
+	require.Len(t, items, 7)
+	requireJSONField(t, `{"type":"function_call_output","call_id":"b","output":[
+		{"type":"input_text","text":"untrusted tool text"},
+		{"type":"input_audio","audio_url":"data:audio/wav;base64,d2F2"}]}`, items[3])
+	require.Equal(t, `{"video_ids":["v1"]}`, items[2].(map[string]any)["output"])
+	requireJSONField(t, `{"role":"user","type":"message","content":[
+		{"type":"input_video_reference","execution":"client","video_id":"v1"},
+		{"type":"input_video_reference","execution":"client","video_id":"v2"}]}`, items[4])
+	require.Equal(t, "v1", items[6].(map[string]any)["output"])
+
+	plain := model.NewToolMessage("call_image", "read_image", `{"asset_id":"v1","type":"input_video_reference"}`)
+	req.Messages = []model.Message{imageToolCall(), plain}
+	got = captureRequest(t, req, WithClientVideoRead(&testVideoReader{}))
+	require.Len(t, got.body["input"], 2)
+	require.Nil(t, got.body["tools"])
+}
+
+func TestVideoRejectsInvalidRequestsBeforeHTTP(t *testing.T) {
+	srv, hits := rejectingServer(t)
+	enabled := WithClientVideoRead(&testVideoReader{})
+	user := model.NewUserMessage("question")
+	user.AddVideoAssetID("v1")
+	hosted := model.NewUserMessage("question")
+	hosted.AddVideoFileID("file-123")
+	result := model.NewToolMessage("call_image", "read_image", "ok")
+	result.AddVideoFileID("file-123")
+	for _, tc := range []struct {
+		msgs     []model.Message
+		opts     []Option
+		tool     bool
+		disabled bool
+		want     string
+	}{
+		{[]model.Message{user}, nil, false, false, "WithClientVideoRead"},
+		{[]model.Message{user}, []Option{WithClientVideoRead((*testVideoReader)(nil))}, false, false, "non-nil reader"},
+		{[]model.Message{user}, []Option{enabled, WithStore(true)}, false, false, "store=false"},
+		{[]model.Message{user, hosted}, []Option{enabled}, false, false, "cannot mix"},
+		{[]model.Message{hosted}, nil, true, false, "client handoff"},
+		{[]model.Message{imageToolCall(), result}, nil, false, false, "client AssetID"},
+		{[]model.Message{user}, []Option{enabled}, false, true, "tools are disabled"},
+		{[]model.Message{hosted}, nil, false, true, "tools are disabled"},
+	} {
+		m := New("model", append([]Option{WithAPIKey("test"), WithBaseURL(srv.URL)}, tc.opts...)...)
+		req := &model.Request{Messages: tc.msgs}
+		if tc.tool {
+			req.Tools = map[string]tool.Tool{"render": stubTool{name: "render"}}
+		}
+		ctx := context.Background()
+		if tc.disabled {
+			ctx = modelrequest.WithToolsDisabled(ctx)
+		}
+		_, err := m.GenerateContent(ctx, req)
+		require.ErrorContains(t, err, tc.want)
+	}
+	for _, v := range []*model.Video{
+		nil, {}, {URL: "https://example.test/movie.mp4"}, {Data: []byte("raw")},
+		{FileID: "wrong-id"}, {AssetID: " "}, {AssetID: strings.Repeat("你", 22)},
+		{AssetID: "x", FileID: "file-1"}, {AssetID: "x", URL: "https://example.test"},
+	} {
+		m := New("model", WithAPIKey("test"), WithBaseURL(srv.URL), enabled)
+		msg := model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{{Type: model.ContentTypeVideo, Video: v}}}
+		_, err := m.GenerateContent(context.Background(), &model.Request{Messages: []model.Message{msg}})
+		require.ErrorContains(t, err, "video")
+	}
+	require.Zero(t, hits.Load())
+}

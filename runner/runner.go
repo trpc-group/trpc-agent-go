@@ -4340,7 +4340,9 @@ func queuedUserMessageContentPartsSupported(parts []model.ContentPart) bool {
 			if part.Video == nil {
 				return false
 			}
-			if !queuedUserMessageURLOrDataSupported(part.Video.URL, part.Video.Data) {
+			if strings.TrimSpace(part.Video.AssetID) == "" &&
+				strings.TrimSpace(part.Video.FileID) == "" &&
+				!queuedUserMessageURLOrDataSupported(part.Video.URL, part.Video.Data) {
 				return false
 			}
 		case model.ContentTypeFile:

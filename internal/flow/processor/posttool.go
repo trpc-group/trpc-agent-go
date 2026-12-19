@@ -131,8 +131,8 @@ func (p *PostToolRequestProcessor) ProcessRequest(
 
 	hasToolResult := hasPendingToolResultMessages(req.Messages) ||
 		hasCompactedToolResultMessages(invocation)
-	// A model may offer a search tool before the agent has any registered tools.
-	if !hasToolResult && p.requireModelToolsBeforeResult && (invocation == nil || !modelrequest.HasBuiltinTools(invocation.Model)) {
+	// A model may offer tools based on the input even without registered functions.
+	if !hasToolResult && p.requireModelToolsBeforeResult && (invocation == nil || !modelrequest.HasBuiltinTools(invocation.Model, req)) {
 		return
 	}
 	if !hasToolResult && !p.promptBeforeToolResult {
