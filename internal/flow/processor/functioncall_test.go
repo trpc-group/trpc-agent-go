@@ -1203,6 +1203,46 @@ func (m *mockStateDeltaTool) StateDelta(
 	return m.delta
 }
 
+func TestMalformedResponsesCallSkipsResultHookAndPreservesSibling(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			inv, ctx := newExecutionTraceProcessorInvocation(t)
+			var hooked []string
+			p := NewFunctionCallResponseProcessor(parallel, nil,
+				WithPostToolResultHook(func(_ context.Context, _ *agent.Invocation, ev *event.Event) {
+					hooked = append(hooked, ev.GetToolResultIDs()...)
+				}))
+			tools := map[string]tool.Tool{
+				"lookup": &mockCallableTool{
+					declaration: &tool.Declaration{Name: "lookup"},
+					callFn: func(_ context.Context, args []byte) (any, error) {
+						assert.Equal(t, "{}", string(args))
+						return "ok", nil
+					},
+				},
+			}
+			rsp := newToolCallResponseWithCalls([]model.ToolCall{
+				{ID: "bad", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{")}},
+				{ID: "good", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")}},
+			})
+			rsp.Choices[0].Message.ProviderData = &model.ProviderData{Protocol: "openai.responses"}
+			p.ProcessResponse(ctx, inv, &model.Request{Tools: tools}, rsp, make(chan *event.Event, 4))
+			assert.Equal(t, []string{"good"}, hooked)
+			tr := agent.BuildExecutionTrace(inv, atrace.TraceStatusCompleted)
+			require.NotNil(t, tr)
+			require.Len(t, tr.Steps, 1)
+			recorded := tr.Steps[0].Tools
+			require.Len(t, recorded, 2)
+			require.Equal(t, "bad", recorded[0].ID)
+			require.Contains(t, recorded[0].Error, "was not executed")
+			require.Nil(t, recorded[0].Arguments)
+			require.Nil(t, recorded[0].Result)
+			require.Equal(t, "good", recorded[1].ID)
+			require.Equal(t, "ok", recorded[1].Result)
+		})
+	}
+}
+
 func TestExecuteToolCall_MapsSubAgentToTransfer(t *testing.T) {
 	ctx := context.Background()
 	p := NewFunctionCallResponseProcessor(false, nil)
@@ -1253,6 +1293,15 @@ func TestExecuteToolCall_MapsSubAgentToTransfer(t *testing.T) {
 	require.NoError(t, json.Unmarshal(capturedArgs, &got))
 	assert.Equal(t, "weather-agent", got.AgentName)
 	assert.Equal(t, "What's the weather like in Tokyo?", got.Message)
+
+	// A compatibility mapping can turn null into a valid transfer request.
+	// Reject the original arguments and identify the call the model actually made.
+	capturedArgs = nil
+	ctx = withNativeProviderDataToolCallArgs(ctx, &model.ProviderData{Protocol: "openai.responses"})
+	pc.Function.Arguments = []byte("null")
+	_, err = p.executeToolCall(ctx, inv, pc, tools, 0, nil)
+	require.ErrorContains(t, err, `tool "weather-agent" was not executed`)
+	require.Empty(t, capturedArgs)
 }
 
 func TestExecuteSingleToolCallSequential_AttachesMappedToolStateDelta(
@@ -10571,10 +10620,10 @@ func TestExecuteToolWithCallbacks_LegacyChildOverridesInheritedNativeRepairMarke
 	}
 
 	base := context.Background()
-	parent := withNativeProviderDataToolCallArgs(base, true)
-	legacyChild := withNativeProviderDataToolCallArgs(parent, false)
-	require.False(t, hasNativeProviderDataToolCallArgs(legacyChild))
-	require.Equal(t, base, withNativeProviderDataToolCallArgs(base, false),
+	parent := withNativeProviderDataToolCallArgs(base, &model.ProviderData{Protocol: "test.native"})
+	legacyChild := withNativeProviderDataToolCallArgs(parent, nil)
+	require.False(t, toolCallArgsOriginFromContext(legacyChild).native)
+	require.Equal(t, base, withNativeProviderDataToolCallArgs(base, nil),
 		"legacy calls without an inherited marker keep the original context")
 
 	_, _, _, _, _, err := proc.executeToolWithCallbacks(

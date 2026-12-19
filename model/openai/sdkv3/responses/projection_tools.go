@@ -42,7 +42,15 @@ func reconcileProjectedToolNames(request *model.Request, before, after *model.Pr
 		fn := wireFunction{namespace: item.Namespace, name: item.Name}
 		var name string
 		var mapped bool
-		if old, ok := previous.byCall[item.CallID]; ok && old.identity == fn {
+		old, ok := previous.byCall[item.CallID]
+		sameCall := ok && old.identity == fn
+		// Preserve a malformed string returned by the model across unrelated
+		// edits, but never let a callback introduce one into a native record.
+		arguments, _ := item.FunctionArguments() // readCompleted checked the wire string.
+		if (!sameCall || arguments != old.arguments) && !responseshistory.ValidArguments([]byte(arguments)) {
+			return fmt.Errorf("function call %q after callback: arguments must be a JSON object", item.CallID)
+		}
+		if sameCall {
 			name, mapped = old.name, true
 		}
 		if !mapped && !previous.conflicting[fn] {
@@ -65,8 +73,9 @@ func reconcileProjectedToolNames(request *model.Request, before, after *model.Pr
 }
 
 type projectedCallName struct {
-	identity wireFunction
-	name     string
+	identity  wireFunction
+	name      string
+	arguments string
 }
 
 type projectedNames struct {
@@ -87,7 +96,8 @@ func previousToolNames(items []nativeItem, calls []model.ToolCall) projectedName
 			continue
 		}
 		fn := wireFunction{namespace: item.Namespace, name: item.Name}
-		names.byCall[item.CallID] = projectedCallName{identity: fn, name: name}
+		arguments, _ := item.FunctionArguments()
+		names.byCall[item.CallID] = projectedCallName{identity: fn, name: name, arguments: arguments}
 		if prior, exists := names.byIdentity[fn]; exists && prior != name {
 			names.conflicting[fn] = true
 		}

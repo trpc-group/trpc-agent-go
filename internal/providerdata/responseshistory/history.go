@@ -143,9 +143,10 @@ func (item *Item) validate() error {
 		if strings.TrimSpace(item.Name) == "" {
 			return fmt.Errorf("function_call item %q has an empty name", item.ID)
 		}
-		args, err := item.FunctionArguments()
-		if err != nil || !ValidArguments([]byte(args)) {
-			return fmt.Errorf("function_call item %q has invalid JSON arguments", item.ID)
+		// The wire field is a string. Its contents are model output, not
+		// part of the enclosing item's JSON or its call/result identity.
+		if raw := bytes.TrimSpace(item.Arguments); len(raw) == 0 || raw[0] != '"' {
+			return fmt.Errorf("function_call %q arguments must be a string", item.CallID)
 		}
 	case ToolSearchCall, ToolSearchOutput:
 		return item.validateToolSearch()
@@ -193,4 +194,13 @@ func (item Item) SearchArguments() []byte {
 func ValidArguments(arguments []byte) bool {
 	arguments = bytes.TrimSpace(arguments)
 	return len(arguments) > 0 && arguments[0] == '{' && json.Valid(arguments)
+}
+
+// CheckLocalCallArguments checks a Responses call before a framework executor
+// invokes a local tool. Other protocols retain their own argument contracts.
+func CheckLocalCallArguments(protocol, name string, arguments []byte) error {
+	if protocol != Protocol || ValidArguments(arguments) {
+		return nil
+	}
+	return fmt.Errorf("tool %q was not executed: arguments must be a JSON object; send a corrected call", name)
 }

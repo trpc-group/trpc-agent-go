@@ -302,6 +302,60 @@ func TestToolArgumentRepairSkipsNativeProviderDataCalls(t *testing.T) {
 	}
 }
 
+func TestToolsNodeRejectsOnlyTheMalformedResponsesCall(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		bad := &captureTool{name: "bad", result: "unexpected"}
+		good := &captureTool{name: "good", result: "ok"}
+		node := NewToolsNodeFunc(map[string]tool.Tool{"bad": bad, "good": good}, WithEnableParallelTools(parallel))
+		message := model.Message{
+			Role:         model.RoleAssistant,
+			ProviderData: &model.ProviderData{Protocol: "openai.responses"},
+			ToolCalls: []model.ToolCall{
+				{ID: "bad-id", Type: "function", Function: model.FunctionDefinitionParam{Name: "bad", Arguments: []byte("{")}},
+				{ID: "good-id", Type: "function", Function: model.FunctionDefinitionParam{Name: "good", Arguments: []byte("{}")}},
+			},
+		}
+		events := make(chan *event.Event, 8)
+		res, err := node(context.Background(), State{
+			StateKeyMessages:       []model.Message{message},
+			StateKeyCurrentNodeID:  "tools",
+			StateKeyLastResponseID: "resp",
+			StateKeyExecContext:    &ExecutionContext{InvocationID: "inv", EventChan: events},
+		})
+		require.NoError(t, err)
+		require.False(t, bad.called, "even a raw tool that ignores arguments must not be entered")
+		require.True(t, good.called)
+		msgs := res.(State)[StateKeyMessages].([]model.Message)
+		require.Len(t, msgs, 2)
+		require.Equal(t, model.RoleTool, msgs[0].Role)
+		require.Equal(t, "bad-id", msgs[0].ToolID)
+		require.Contains(t, msgs[0].Content, "not executed")
+		require.Equal(t, "good-id", msgs[1].ToolID)
+		require.JSONEq(t, `"ok"`, msgs[1].Content)
+
+		close(events)
+		var rejected int
+		for ev := range events {
+			var metadata ToolExecutionMetadata
+			require.NoError(t, json.Unmarshal(ev.StateDelta[MetadataKeyTool], &metadata))
+			if metadata.ToolID != "bad-id" {
+				continue
+			}
+			rejected++
+			require.Equal(t, ToolExecutionPhaseComplete, metadata.Phase)
+			require.Equal(t, "resp", metadata.ResponseID)
+			require.Equal(t, "inv", metadata.InvocationID)
+			require.Equal(t, "tools", ev.Author)
+			require.NotNil(t, ev.Response)
+			require.Nil(t, ev.Response.Error)
+			require.Equal(t, model.ObjectTypeToolResponse, ev.Response.Object)
+			require.Len(t, ev.Response.Choices, 1)
+			require.Equal(t, msgs[0], ev.Response.Choices[0].Message)
+		}
+		require.Equal(t, 1, rejected, "one rejection result and no tool-start event")
+	}
+}
+
 func (t *captureTool) Declaration() *tool.Declaration {
 	return &tool.Declaration{Name: t.name}
 }
