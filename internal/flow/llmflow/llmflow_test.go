@@ -649,6 +649,19 @@ func newFinalAnswerModel(queue *steer.Queue) *enqueueOnFirstCallModel {
 	}
 }
 
+// currentMessageRequestProcessor sends the invocation's current message, which
+// the flow replaces with each follow-up it drains.
+type currentMessageRequestProcessor struct{}
+
+func (*currentMessageRequestProcessor) ProcessRequest(
+	_ context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	_ chan<- *event.Event,
+) {
+	req.Messages = append(req.Messages, invocation.Message)
+}
+
 // runSteerFlow runs the flow to the end, acknowledging every event that waits
 // for completion. onStart runs at each iteration's start event, before it is
 // acknowledged, so the flow has not drained the queue yet.
@@ -658,9 +671,7 @@ func runSteerFlow(
 	onStart func(start int),
 ) (starts int) {
 	t.Helper()
-	f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{
-		messages: []model.Message{model.NewUserMessage("first")},
-	}}, nil, Options{})
+	f := New([]flow.RequestProcessor{&currentMessageRequestProcessor{}}, nil, Options{})
 	eventChan, err := f.Run(context.Background(), inv)
 	require.NoError(t, err)
 	for evt := range eventChan {
@@ -690,6 +701,7 @@ func TestRun_ConsumesFollowUpQueuedDuringFinalModelCall(t *testing.T) {
 	m := newFinalAnswerModel(queue)
 	inv := agent.NewInvocation(
 		agent.WithInvocationID("inv-steer-final"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
 		agent.WithInvocationAgent(&minimalAgent{}),
 		agent.WithInvocationModel(m),
 	)
@@ -698,6 +710,7 @@ func TestRun_ConsumesFollowUpQueuedDuringFinalModelCall(t *testing.T) {
 	starts := runSteerFlow(t, inv, nil)
 
 	require.Equal(t, 2, m.calls, "follow-up was not sent to the model")
+	require.Equal(t, "follow-up", m.LastRequest().Messages[0].Content)
 	require.Equal(t, 2, starts)
 	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
 }
@@ -707,6 +720,7 @@ func TestRun_EndsWhenFollowUpWithdrawnBeforeDrain(t *testing.T) {
 	m := newFinalAnswerModel(queue)
 	inv := agent.NewInvocation(
 		agent.WithInvocationID("inv-steer-withdrawn"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
 		agent.WithInvocationAgent(&minimalAgent{}),
 		agent.WithInvocationModel(m),
 	)
