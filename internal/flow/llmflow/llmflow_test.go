@@ -616,6 +616,113 @@ func TestRun_ClosesQueuedUserMessagesAfterTerminalStep(t *testing.T) {
 	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
 }
 
+// enqueueOnFirstCallModel queues a follow-up while its first call is running,
+// the way a user steers during the final model call.
+type enqueueOnFirstCallModel struct {
+	*mockModel
+	queue *steer.Queue
+	calls int
+}
+
+func (m *enqueueOnFirstCallModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	m.calls++
+	if m.calls == 1 {
+		m.queue.Enqueue(model.NewUserMessage("follow-up"))
+	}
+	return m.mockModel.GenerateContent(ctx, req)
+}
+
+func newFinalAnswerModel(queue *steer.Queue) *enqueueOnFirstCallModel {
+	return &enqueueOnFirstCallModel{
+		mockModel: &mockModel{
+			responses: []*model.Response{{
+				Done: true,
+				Choices: []model.Choice{
+					{Message: model.NewAssistantMessage("done")},
+				},
+			}},
+		},
+		queue: queue,
+	}
+}
+
+// runSteerFlow runs the flow to the end, acknowledging every event that waits
+// for completion. onStart runs at each iteration's start event, before it is
+// acknowledged, so the flow has not drained the queue yet.
+func runSteerFlow(
+	t *testing.T,
+	inv *agent.Invocation,
+	onStart func(start int),
+) (starts int) {
+	t.Helper()
+	f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{
+		messages: []model.Message{model.NewUserMessage("first")},
+	}}, nil, Options{})
+	eventChan, err := f.Run(context.Background(), inv)
+	require.NoError(t, err)
+	for evt := range eventChan {
+		if evt == nil || !evt.RequiresCompletion {
+			continue
+		}
+		if evt.Response != nil && evt.Object == "" &&
+			len(evt.Choices) == 0 && evt.Error == nil {
+			starts++
+			if onStart != nil {
+				onStart(starts)
+			}
+		}
+		require.NoError(
+			t,
+			inv.NotifyCompletion(
+				context.Background(),
+				agent.GetAppendEventNoticeKey(evt.ID),
+			),
+		)
+	}
+	return starts
+}
+
+func TestRun_ConsumesFollowUpQueuedDuringFinalModelCall(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-final"),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, nil)
+
+	require.Equal(t, 2, m.calls, "follow-up was not sent to the model")
+	require.Equal(t, 2, starts)
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
+func TestRun_EndsWhenFollowUpWithdrawnBeforeDrain(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-withdrawn"),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, func(start int) {
+		if start == 2 {
+			require.Len(t, queue.Discard(), 1)
+		}
+	})
+
+	require.Equal(t, 1, m.calls, "model was called again with no new message")
+	require.Equal(t, 2, starts)
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
 // TestProcessStreamingResponses_RepairsToolCallArgumentsWhenEnabled verifies tool call arguments are repaired when enabled.
 func TestProcessStreamingResponses_RepairsToolCallArgumentsWhenEnabled(t *testing.T) {
 	f := New(nil, nil, Options{})
