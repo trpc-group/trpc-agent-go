@@ -38,11 +38,13 @@ var (
 )
 
 // Default borrows logging utilities from zap.
+// It writes to os.Stderr so default diagnostic logs do not corrupt stdout-based
+// protocols such as ACP or stdio MCP servers.
 // You may replace it with whatever logger you like as long as it implements log.Logger interface.
 var Default Logger = zap.New(
 	zapcore.NewCore(
 		zapcore.NewConsoleEncoder(encoderConfig),
-		zapcore.AddSync(os.Stdout),
+		zapcore.AddSync(os.Stderr),
 		zapLevel,
 	),
 	zap.AddCaller(),
@@ -50,12 +52,12 @@ var Default Logger = zap.New(
 ).Sugar()
 
 // ContextDefault is the default logger used by *Context helpers.
-// It uses a separate zap logger so that caller information for helpers
-// like DebugContext can be tuned independently of Default.
+// It uses a separate zap logger writing to os.Stderr so that caller information
+// for helpers like DebugContext can be tuned independently of Default.
 var ContextDefault Logger = zap.New(
 	zapcore.NewCore(
 		zapcore.NewConsoleEncoder(encoderConfig),
-		zapcore.AddSync(os.Stdout),
+		zapcore.AddSync(os.Stderr),
 		zapLevel,
 	),
 	zap.AddCaller(),
