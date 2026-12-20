@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -699,6 +700,69 @@ func TestProcessStreamingResponses_RejectsEmptyCompletedToolCallNameBeforeEmit(t
 	require.ErrorContains(t, err, `id="call-empty-name"`)
 	require.Nil(t, lastEvent)
 	require.Empty(t, eventChan)
+}
+
+func TestRunOneStepRejectedToolCallTelemetry(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			recorder := useSpanRecorder(t)
+			reader := sdkmetric.NewManualReader()
+			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			defer provider.Shutdown(context.Background())
+			counter, err := provider.Meter(semconvmetrics.MeterNameChat).Int64Counter("chat.requests")
+			require.NoError(t, err)
+			old := itelemetry.ChatMetricTRPCAgentGoClientRequestCnt
+			itelemetry.ChatMetricTRPCAgentGoClientRequestCnt = counter
+			defer func() { itelemetry.ChatMetricTRPCAgentGoClientRequestCnt = old }()
+
+			var responses []*model.Response
+			if partial {
+				responses = append(responses, &model.Response{
+					ID:        "first",
+					IsPartial: true,
+					Usage:     &model.Usage{PromptTokens: 7},
+					Choices:   []model.Choice{{Delta: model.NewAssistantMessage("prior")}},
+				})
+			}
+			invalid := model.Message{
+				Role:      model.RoleAssistant,
+				ToolCalls: []model.ToolCall{{ID: "incomplete"}},
+			}
+			responses = append(responses, &model.Response{
+				ID:      "last",
+				Done:    true,
+				Choices: []model.Choice{{Message: invalid}},
+			})
+			f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{
+				messages: []model.Message{model.NewUserMessage("test")},
+			}}, nil, Options{})
+			inv := agent.NewInvocation(agent.WithInvocationModel(&mockModel{responses: responses}))
+			_, err = f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+			require.ErrorContains(t, err, "tool call function name is empty")
+
+			var metrics metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &metrics))
+			require.True(t, resourceMetricsContainAttribute(metrics,
+				semconvtrace.KeyErrorType, semconvtrace.ValueDefaultErrorType))
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			span := spans[0]
+			attrs := attribute.NewSet(span.Attributes()...)
+			require.Equal(t, codes.Error, span.Status().Code)
+			require.Equal(t, err.Error(), span.Status().Description)
+			require.True(t, attributeSetContains(attrs, semconvtrace.KeyGenAIOperationName, itelemetry.OperationChat))
+			require.True(t, attributeSetContains(attrs, semconvtrace.KeyErrorType, semconvtrace.ValueDefaultErrorType))
+			output, ok := attrs.Value(semconvtrace.KeyGenAIOutputMessages)
+			require.Equal(t, partial, ok)
+			if partial {
+				usage, found := attrs.Value(semconvtrace.KeyGenAIUsageInputTokens)
+				require.True(t, found)
+				require.Equal(t, int64(7), usage.AsInt64())
+				require.Contains(t, output.AsString(), "prior")
+				require.NotContains(t, output.AsString(), "incomplete")
+			}
+		})
+	}
 }
 
 func TestValidateCompletedToolCallNames(t *testing.T) {

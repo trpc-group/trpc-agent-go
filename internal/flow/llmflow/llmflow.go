@@ -55,6 +55,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
+	semconvtrace "trpc.group/trpc-go/trpc-agent-go/telemetry/semconv/trace"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
@@ -1263,6 +1264,7 @@ func (p *streamingResponseProcessor) process(
 		return false
 	}
 	if err := validateCompletedToolCallNames(response); err != nil {
+		p.traceToolCallValidationError(eventInvocation, err)
 		*p.err = err
 		responseErr = err
 		return false
@@ -1313,6 +1315,24 @@ func (p *streamingResponseProcessor) process(
 		responseSpan.SetAttributes(latencyResponseAttrs(response)...)
 	}
 	return true
+}
+
+func (p *streamingResponseProcessor) traceToolCallValidationError(inv *agent.Invocation, err error) {
+	if !p.startedSpan || !p.span.IsRecording() {
+		return
+	}
+	// A rejected first chunk still needs a chat operation. Omit the invalid
+	// payload and preserve any previously traced response and usage.
+	p.chatTraceState.TraceChat(p.span, &itelemetry.TraceChatAttributes{
+		Invocation: observabilityInvocationForCurrent(inv, p.observabilityInvocation),
+	})
+	p.span.SetAttributes(
+		attribute.String(semconvtrace.KeyErrorType,
+			itelemetry.ToErrorType(err, semconvtrace.ValueDefaultErrorType)),
+		attribute.String(semconvtrace.KeyErrorMessage, err.Error()),
+	)
+	p.span.SetStatus(codes.Error, err.Error())
+	p.span.RecordError(err)
 }
 
 func validateCompletedToolCallNames(response *model.Response) error {
