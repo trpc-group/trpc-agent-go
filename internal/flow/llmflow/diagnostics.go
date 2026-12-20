@@ -74,6 +74,16 @@ func startLatencySpan(
 	return ctx, span, started
 }
 
+// restoreLatencyParent keeps callback changes to the context, including an
+// explicitly replaced span, while leaving the framework's diagnostic scope.
+func restoreLatencyParent(ctx, parent context.Context, span oteltrace.Span) context.Context {
+	if span == nil || !span.SpanContext().IsValid() ||
+		!oteltrace.SpanContextFromContext(ctx).Equal(span.SpanContext()) {
+		return ctx
+	}
+	return oteltrace.ContextWithSpan(ctx, oteltrace.SpanFromContext(parent))
+}
+
 func finishLatencySpan(span oteltrace.Span, started bool, err error) {
 	if !started {
 		return

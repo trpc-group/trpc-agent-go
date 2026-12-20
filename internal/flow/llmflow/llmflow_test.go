@@ -5037,3 +5037,79 @@ func TestProcessStreamingResponses_CallbackClearsTotalTokens(t *testing.T) {
 	require.Equal(t, int64(100), attrs[semconvtrace.KeyGenAIUsageInputTokens].AsInt64())
 	require.Equal(t, int64(11), attrs[semconvtrace.KeyGenAIUsageOutputTokens].AsInt64())
 }
+
+func TestRunOneStepStreamingLatencySpanParents(t *testing.T) {
+	recorder := useSpanRecorder(t)
+	type chunkKey struct{}
+	chunks := 0
+	callbacks := model.NewCallbacks().RegisterAfterModel(
+		func(ctx context.Context, _ *model.AfterModelArgs) (*model.AfterModelResult, error) {
+			if chunks > 0 {
+				require.Equal(t, chunks, ctx.Value(chunkKey{}))
+			}
+			chunks++
+			return &model.AfterModelResult{
+				Context: context.WithValue(ctx, chunkKey{}, chunks),
+			}, nil
+		},
+	)
+	f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{
+		messages: []model.Message{model.NewUserMessage("test")},
+	}}, nil, Options{ModelCallbacks: callbacks})
+	call := model.ToolCall{
+		ID:       "call",
+		Function: model.FunctionDefinitionParam{Name: "lookup"},
+	}
+	msg := model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{call}}
+	inv := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.RunOptions{LatencyDiagnosticsEnabled: true}),
+		agent.WithInvocationModel(&mockModel{responses: []*model.Response{
+			{IsPartial: true, Choices: []model.Choice{{Delta: msg}}},
+			{Done: true, Choices: []model.Choice{{Message: msg}}},
+		}}),
+	)
+	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+	require.NoError(t, err)
+	require.Equal(t, 2, chunks)
+	spans := make(map[string][]sdktrace.ReadOnlySpan)
+	for _, span := range recorder.Ended() {
+		spans[span.Name()] = append(spans[span.Name()], span)
+	}
+	require.Len(t, spans[latencySpanCallLLM], 1)
+	callID := spans[latencySpanCallLLM][0].SpanContext().SpanID()
+	for _, name := range []string{latencySpanGenerateContent, latencySpanStreamResponses} {
+		require.Len(t, spans[name], 1)
+		require.Equal(t, callID, spans[name][0].Parent().SpanID(), name)
+	}
+	streamID := spans[latencySpanStreamResponses][0].SpanContext().SpanID()
+	require.Len(t, spans[latencySpanProcessResponse], 2)
+	for i, response := range spans[latencySpanProcessResponse] {
+		require.Equal(t, streamID, response.Parent().SpanID())
+		for _, name := range []string{latencySpanAfterModel, latencySpanEmitResponse, latencySpanPostprocess} {
+			require.Len(t, spans[name], 2)
+			require.Equal(t, response.SpanContext().SpanID(), spans[name][i].Parent().SpanID(), name)
+		}
+	}
+}
+
+func TestBeforeModelLatencyPreservesCallbackContext(t *testing.T) {
+	useSpanRecorder(t)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	custom, span := trace.Tracer.Start(parent, "custom")
+	defer span.End()
+	callbacks := model.NewCallbacks().RegisterBeforeModel(
+		func(context.Context, *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			return &model.BeforeModelResult{Context: custom}, nil
+		},
+	)
+	f := New(nil, nil, Options{ModelCallbacks: callbacks})
+	inv := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.RunOptions{LatencyDiagnosticsEnabled: true}),
+	)
+	ctx, _, err := f.runBeforeModelCallbacks(context.Background(), inv, &model.Request{}, &mockModel{})
+	require.NoError(t, err)
+	require.Equal(t, span.SpanContext().SpanID(), oteltrace.SpanContextFromContext(ctx).SpanID())
+	cancel()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+}
