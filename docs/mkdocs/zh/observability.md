@@ -15,6 +15,39 @@ tRPC-Agent-Go 框架内置了全面的可观测（Observability）功能，基�
 
 Chat span 将包含 token 计数的 `Usage` 视为快照。若后续快照（包括 after-model callback 替换的快照）的 `TotalTokens == 0`，已记录的 `gen_ai.usage.total_tokens` 会被更新为 `0`。nil、空 Usage 和仅包含耗时信息的 Usage 保留之前的 total；尚未记录过非零 total 时，不输出值为零的 total 属性。
 
+### 上下文窗口可观测性
+
+开启 telemetry 后，LLM flow 的每次模型调用都会复用现有 tracing 与 metrics
+链路上报上下文窗口占用，无需额外设置 `RunOption`。当 chat span 不记录且上下文窗口
+chat 指标未初始化时不会采集。
+
+chat span 会写入以下扩展属性：
+
+| 属性 | 含义 |
+|------|------|
+| `gen_ai.usage.context_window.limit` | 模型上下文窗口上限（token）。 |
+| `gen_ai.usage.context_window.used_tokens` | 当前窗口占用量：模型返回 usage 时使用归一化输入 token，否则使用本地估算。 |
+| `gen_ai.usage.context_window.estimated_tokens` | 消息与可见工具声明的本地估算总量。 |
+| `gen_ai.usage.context_window.usage_ratio` | `used_tokens / limit`。 |
+| `gen_ai.usage.context_window.input_token_delta` | 模型输入 token 减去本地估算量。 |
+| `gen_ai.usage.context_window.segments` | 分项 JSON 数组，元素为 `{category, source, name, estimated_tokens, window_ratio}`。 |
+| `gen_ai.usage.context_window.incomplete` | 归因或计数不完整时存在且为 `true`。 |
+| `gen_ai.usage.context_window.tailored` | 模型适配器报告裁剪时存在且为 `true`。 |
+
+分项只包含标签和计数，不包含提示词正文。`gen_ai.usage.context_window.segments`
+遵循 `SpanAttributePolicy`，可像其他 JSON payload 属性一样被 Drop、Omit 或 Truncate。
+
+chat 指标新增两个直方图：
+
+- `trpc_agent_go.client.context_window.usage`（单位 `{token}`）：各分项估算 token，
+  标签包含 `trpc_agent_go.context_window.category`、
+  `trpc_agent_go.context_window.source` 以及常规 chat 属性。
+- `trpc_agent_go.client.context_window.usage_ratio`（单位 `1`）：每次调用的窗口占用比例，
+  带常规 chat 属性。
+
+可通过 `metric.SetHistogramBuckets` 调整默认分桶。该分项数据覆盖 LLM flow 执行的模型调用，
+与 `agent.WithContextWindowUsage` 范围一致；绕过 LLM flow 自行构造请求的模型调用不产生分项。
+
 ## 与不同的监控平台集成
 
 ### Langfuse 集成

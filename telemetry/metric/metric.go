@@ -100,6 +100,26 @@ func InitMeterProvider(mp metric.MeterProvider) error {
 	); err != nil {
 		return fmt.Errorf("failed to create chat metric TRPCAgentGoClientOutputTokenPerTime: %w", err)
 	}
+	if itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsage, err = histogram.NewDynamicInt64Histogram(
+		mp,
+		metrics.MeterNameChat,
+		metrics.MetricTRPCAgentGoClientContextWindowUsage,
+		metric.WithDescription("Estimated token usage of context window segments"),
+		metric.WithUnit("{token}"),
+		metric.WithExplicitBucketBoundaries(100, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, 200000),
+	); err != nil {
+		return fmt.Errorf("failed to create chat metric TRPCAgentGoClientContextWindowUsage: %w", err)
+	}
+	if itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsageRatio, err = histogram.NewDynamicFloat64Histogram(
+		mp,
+		metrics.MeterNameChat,
+		metrics.MetricTRPCAgentGoClientContextWindowUsageRatio,
+		metric.WithDescription("Context window occupancy ratio"),
+		metric.WithUnit("1"),
+		metric.WithExplicitBucketBoundaries(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
+	); err != nil {
+		return fmt.Errorf("failed to create chat metric TRPCAgentGoClientContextWindowUsageRatio: %w", err)
+	}
 
 	itelemetry.ExecuteToolMeter = mp.Meter(
 		metrics.MeterNameExecuteTool,
@@ -187,6 +207,16 @@ func setChatHistogramBuckets(metricName string, boundaries []float64) error {
 			return fmt.Errorf("chat metric %s not initialized", metricName)
 		}
 		return itelemetry.ChatMetricTRPCAgentGoClientOutputTokenPerTime.SetBuckets(boundaries)
+	case metrics.MetricTRPCAgentGoClientContextWindowUsage:
+		if itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsage == nil {
+			return fmt.Errorf("chat metric %s not initialized", metricName)
+		}
+		return itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsage.SetBuckets(boundaries)
+	case metrics.MetricTRPCAgentGoClientContextWindowUsageRatio:
+		if itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsageRatio == nil {
+			return fmt.Errorf("chat metric %s not initialized", metricName)
+		}
+		return itelemetry.ChatMetricTRPCAgentGoClientContextWindowUsageRatio.SetBuckets(boundaries)
 	default:
 		return fmt.Errorf("unknown or unsupported chat histogram metric: %s", metricName)
 	}

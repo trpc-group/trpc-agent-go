@@ -83,7 +83,7 @@ func startUsageRecorder(
 		agent.WithInvocationRunOptions(opts),
 	)
 	inv.AgentName = "agent"
-	ctx, recorder := Start(context.Background(), inv, req)
+	ctx, recorder := Start(context.Background(), inv, req, false)
 	require.NotNil(t, recorder)
 	return ctx, recorder, inv
 }
@@ -99,7 +99,7 @@ func segmentCounts(u agent.ContextWindowUsage) map[string]int {
 func finalUsage(t *testing.T, r *Recorder, ctx context.Context, inv *agent.Invocation) agent.ContextWindowUsage {
 	t.Helper()
 	var got agent.ContextWindowUsage
-	r.observe = func(_ context.Context, u agent.ContextWindowUsage) { got = u }
+	r.AddObserver(func(_ context.Context, u agent.ContextWindowUsage) { got = u })
 	r.Prepare(ctx, inv, usageTestModel{})
 	r.Finish(ctx)
 	return got
@@ -310,4 +310,68 @@ func TestPrepareMarksIncompleteForMissingDeclaration(t *testing.T) {
 			require.Nil(t, u.EstimatedTotal)
 		})
 	}
+}
+
+func TestStartCollectWithoutUserObserver(t *testing.T) {
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("hello")}}
+	inv := agent.NewInvocation(agent.WithInvocationModel(usageTestModel{}))
+
+	if _, r := Start(context.Background(), inv, req, false); r != nil {
+		t.Fatal("expected nil recorder when collection is disabled")
+	}
+
+	ctx, r := Start(context.Background(), inv, req, true)
+	require.NotNil(t, r)
+	var got agent.ContextWindowUsage
+	r.AddObserver(func(_ context.Context, u agent.ContextWindowUsage) { got = u })
+	r.Prepare(ctx, inv, usageTestModel{})
+	r.Finish(ctx)
+	require.NotNil(t, got.EstimatedTotal)
+	require.Positive(t, *got.EstimatedTotal)
+}
+
+func TestFinishRunsAllObserversInOrderAndIsolatesPanics(t *testing.T) {
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("hello")}}
+	ctx, r, inv := startUsageRecorder(t, &usageTestCounter{}, req)
+	var order []string
+	r.observers = nil
+	r.AddObserver(func(_ context.Context, _ agent.ContextWindowUsage) {
+		order = append(order, "panic")
+		panic("observer failed")
+	})
+	r.AddObserver(func(_ context.Context, u agent.ContextWindowUsage) {
+		order = append(order, "after")
+		require.Equal(t, len("hello"), *u.EstimatedTotal)
+	})
+	r.Prepare(ctx, inv, usageTestModel{})
+	require.NotPanics(t, func() { r.Finish(ctx) })
+	require.Equal(t, []string{"panic", "after"}, order)
+}
+
+func TestFinishClonesSegmentsPerObserver(t *testing.T) {
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("hello")}}
+	ctx, r, inv := startUsageRecorder(t, &usageTestCounter{}, req)
+	r.observers = nil
+	r.AddObserver(func(_ context.Context, u agent.ContextWindowUsage) {
+		for i := range u.Segments {
+			u.Segments[i].EstimatedTokens = 0
+		}
+	})
+	r.counts[key{"conversation", "history", ""}] = 3
+	var got agent.ContextWindowUsage
+	r.AddObserver(func(_ context.Context, u agent.ContextWindowUsage) { got = u })
+	r.Prepare(ctx, inv, usageTestModel{})
+	r.Finish(ctx)
+	require.NotEmpty(t, got.Segments)
+	for _, seg := range got.Segments {
+		require.Positive(t, seg.EstimatedTokens)
+	}
+}
+
+func TestNilRecorderFinishAndAddObserver(t *testing.T) {
+	var r *Recorder
+	require.NotPanics(t, func() {
+		r.Finish(context.Background())
+		r.AddObserver(func(context.Context, agent.ContextWindowUsage) {})
+	})
 }

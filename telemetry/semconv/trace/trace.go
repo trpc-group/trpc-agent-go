@@ -109,6 +109,39 @@ const (
 	ValueGenAIUsageInputTokensCacheAccountingInclusive = "inclusive" // #nosec G101 - this is an attribute value, not a credential.
 	// ValueGenAIUsageInputTokensCacheAccountingExclusive indicates input_tokens excludes prompt cache read/creation counts.
 	ValueGenAIUsageInputTokensCacheAccountingExclusive = "exclusive" // #nosec G101 - this is an attribute value, not a credential.
+	// KeyGenAIUsageContextWindowLimit is the attribute key for the model context window limit in tokens.
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowLimit = "gen_ai.usage.context_window.limit" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowUsedTokens is the attribute key for the tokens
+	// occupying the context window. It uses normalized input tokens when the
+	// provider reported usage and falls back to the local estimate otherwise.
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowUsedTokens = "gen_ai.usage.context_window.used_tokens" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowEstimatedTokens is the attribute key for the local
+	// estimate of the complete request (messages plus visible tool declarations).
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowEstimatedTokens = "gen_ai.usage.context_window.estimated_tokens" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowInputTokenDelta is the attribute key for provider
+	// input tokens minus the local estimate. It can include protocol, tokenizer,
+	// and provider-side tailoring effects.
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowInputTokenDelta = "gen_ai.usage.context_window.input_token_delta" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowUsageRatio is the attribute key for the context
+	// window occupancy ratio (used tokens divided by the window limit).
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowUsageRatio = "gen_ai.usage.context_window.usage_ratio" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowSegments is the attribute key for the JSON array
+	// of context window segment estimates (category, source, name, tokens, ratio).
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowSegments = "gen_ai.usage.context_window.segments" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowIncomplete is the attribute key for whether the
+	// breakdown has known attribution gaps or counting errors.
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowIncomplete = "gen_ai.usage.context_window.incomplete" // #nosec G101 - this is a metric key name, not a credential.
+	// KeyGenAIUsageContextWindowTailored is the attribute key for whether a model
+	// adapter reported provider-side request transformation.
+	// Note: This is an extension field; it is not part of the upstream GenAI semantic conventions yet.
+	KeyGenAIUsageContextWindowTailored = "gen_ai.usage.context_window.tailored" // #nosec G101 - this is a metric key name, not a credential.
 	// KeyGenAIProviderName is the attribute key for provider name.
 	KeyGenAIProviderName = "gen_ai.provider.name"
 	// KeyGenAIAgentDescription is the attribute key for agent description.

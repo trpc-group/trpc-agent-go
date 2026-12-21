@@ -1553,6 +1553,9 @@ Counting errors mark the snapshot `Incomplete` rather than mixing counters.
   appear only in the aggregate estimate.
 
 Observation leaves budgets and compaction unchanged.
+When telemetry is enabled, the same snapshot is also written to the chat span
+and reported through context window chat metrics without setting this option.
+See [Observability](observability.md) for the attribute and metric names.
 
 ## 📊 Event Processing
 

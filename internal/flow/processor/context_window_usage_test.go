@@ -35,7 +35,7 @@ func observeSegments(inv *agent.Invocation, req *model.Request) (context.Context
 			counts[part.Source+"/"+part.Name] += part.EstimatedTokens
 		}
 	})(&inv.RunOptions)
-	ctx, meter := contextusage.Start(context.Background(), inv, req)
+	ctx, meter := contextusage.Start(context.Background(), inv, req, false)
 	return ctx, func() map[string]int {
 		meter.Prepare(ctx, inv, usageModel{})
 		meter.Finish(ctx)
