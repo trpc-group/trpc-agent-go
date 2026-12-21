@@ -362,6 +362,7 @@ func (c mcpServerConfig) toolSetOptions() []toolmcp.ToolSetOption {
 	if c.http == nil {
 		return options
 	}
+	options = append(options, toolmcp.WithSessionReconnect(3))
 	mcpOptions := []tmcp.ClientOption{
 		tmcp.WithClientGetSSEEnabled(false),
 		// Stateful transports add session headers even without static headers.

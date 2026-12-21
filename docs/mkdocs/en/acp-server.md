@@ -236,6 +236,10 @@ ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP
 
 All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.
 
+HTTP MCP clients enable the shared `tool/mcp.WithSessionReconnect(3)` policy. If the remote server expires a session, the client can initialize a new session and retry the operation within the same ACP session. Each failed operation allows at most three reconnection attempts. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.
+
+This shared policy also retries connection failures such as EOF and connection resets. A remote tool may already have executed before such a failure, so tools with side effects should tolerate repeated calls. Errors that do not match the shared reconnect policy, such as HTTP 500, are returned without reconnecting.
+
 ## Client File Tools
 
 ACP client file tools are disabled by default. Enable the capabilities that the application is prepared to expose:

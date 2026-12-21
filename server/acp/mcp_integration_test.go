@@ -21,6 +21,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,6 +367,214 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 		acpsdk.CloseSessionRequest{SessionId: response.SessionId},
 	)
 	require.NoError(t, err)
+}
+
+func TestMCPHTTPPromptRecoversExpiredSession(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		headers []acpsdk.HttpHeader
+	}{
+		{name: "no static headers"},
+		{
+			name: "static headers",
+			headers: []acpsdk.HttpHeader{
+				{Name: "Authorization", Value: "Bearer reconnect-test-key"},
+				{Name: "X-Feature", Value: "first"},
+				{Name: "X-Feature", Value: "second"},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var executions atomic.Int32
+			newHandler := func() http.Handler {
+				server := mcp.NewServer("reconnect-test", "1.0.0",
+					mcp.WithStatelessMode(false),
+					mcp.WithPostSSEEnabled(false),
+					mcp.WithGetSSEEnabled(false),
+				)
+				server.RegisterTool(mcp.NewTool("echo"),
+					func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						executions.Add(1)
+						return mcp.NewTextResult("ok"), nil
+					},
+				)
+				return server.HTTPHandler()
+			}
+			var mu sync.Mutex
+			currentHandler := newHandler()
+			var initializeHeaders, callHeaders []http.Header
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if len(test.headers) > 0 &&
+					(r.Header.Get("Authorization") != test.headers[0].Value ||
+						!assert.Equal(t, []string{"first", "second"}, r.Header.Values("X-Feature"))) {
+					http.Error(w, "missing configured headers", http.StatusUnauthorized)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var request struct {
+					Method string `json:"method"`
+				}
+				if err := json.Unmarshal(body, &request); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				switch request.Method {
+				case "initialize":
+					initializeHeaders = append(initializeHeaders, r.Header.Clone())
+				case "tools/call":
+					callHeaders = append(callHeaders, r.Header.Clone())
+				}
+				handler := currentHandler
+				mu.Unlock()
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(remote.Close)
+
+			run := &testRunner{}
+			server, err := New(run)
+			require.NoError(t, err)
+			protocolAgent := newProtocolAgent(server)
+			t.Cleanup(protocolAgent.shutdown)
+			ctx, cancel := context.WithTimeout(context.Background(), defaultMCPInitTimeout)
+			defer cancel()
+			session, err := protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
+				Cwd: t.TempDir(),
+				McpServers: []acpsdk.McpServer{{Http: &acpsdk.McpServerHttpInline{
+					Name: "remote", Url: remote.URL + "/mcp", Headers: test.headers,
+				}}},
+			})
+			require.NoError(t, err)
+			var results []string
+			run.run = func(ctx context.Context) <-chan *event.Event {
+				result := callTool(t, ctx, run.lastCall().options.AdditionalTools, "remote_echo", `{}`)
+				results = append(results, textToolResult(t, result))
+				events := make(chan *event.Event)
+				close(events)
+				return events
+			}
+			for i := 0; i < 3; i++ {
+				if i == 1 {
+					// Replace the remote server at the same URL so its old session is unknown.
+					mu.Lock()
+					currentHandler = newHandler()
+					mu.Unlock()
+				}
+				response, err := protocolAgent.Prompt(ctx, acpsdk.PromptRequest{
+					SessionId: session.SessionId,
+					Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("use the tool")},
+				})
+				require.NoError(t, err)
+				assert.Equal(t, acpsdk.StopReasonEndTurn, response.StopReason)
+			}
+			assert.Equal(t, []string{"ok", "ok", "ok"}, results)
+			assert.Equal(t, int32(3), executions.Load())
+			assert.Equal(t, 3, run.callCount())
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, initializeHeaders, 2)
+			for _, headers := range initializeHeaders {
+				assert.Empty(t, headers.Get("Mcp-Session-Id"))
+			}
+			require.Len(t, callHeaders, 4)
+			oldID := callHeaders[0].Get("Mcp-Session-Id")
+			newID := callHeaders[2].Get("Mcp-Session-Id")
+			require.NotEmpty(t, oldID)
+			require.NotEmpty(t, newID)
+			assert.NotEqual(t, oldID, newID)
+			assert.Equal(t, oldID, callHeaders[1].Get("Mcp-Session-Id"))
+			assert.Equal(t, newID, callHeaders[3].Get("Mcp-Session-Id"))
+		})
+	}
+}
+
+func TestMCPHTTPSessionReconnectFailures(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		status           int
+		cancelInitialize bool
+		wantInitializes  int32
+		wantCalls        int32
+	}{
+		{name: "persistent 404", status: http.StatusNotFound, wantInitializes: 4, wantCalls: 4},
+		{name: "HTTP 500", status: http.StatusInternalServerError, wantInitializes: 1, wantCalls: 1},
+		{name: "canceled reinitialization", status: http.StatusNotFound, cancelInitialize: true, wantInitializes: 2, wantCalls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultMCPInitTimeout)
+			defer cancel()
+			var initializes, calls, executions atomic.Int32
+			server := mcp.NewServer("reconnect-failure-test", "1.0.0",
+				mcp.WithStatelessMode(false),
+				mcp.WithPostSSEEnabled(false),
+				mcp.WithGetSSEEnabled(false),
+			)
+			server.RegisterTool(mcp.NewTool("echo"),
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					executions.Add(1)
+					return mcp.NewTextResult("ok"), nil
+				},
+			)
+			handler := server.HTTPHandler()
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var request struct {
+					Method string `json:"method"`
+				}
+				if err := json.Unmarshal(body, &request); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				switch request.Method {
+				case "initialize":
+					assert.Empty(t, r.Header.Get("Mcp-Session-Id"))
+					if initializes.Add(1) > 1 && test.cancelInitialize {
+						cancel()
+						<-r.Context().Done()
+						return
+					}
+				case "tools/call":
+					calls.Add(1)
+					assert.NotEmpty(t, r.Header.Get("Mcp-Session-Id"))
+					http.Error(w, "remote MCP request rejected", test.status)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(remote.Close)
+			tools, toolSets, err := initializeMCPServers(ctx, []acpsdk.McpServer{{
+				Http: &acpsdk.McpServerHttpInline{Name: "remote", Url: remote.URL + "/mcp"},
+			}})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, closeMCPServers(context.Background(), toolSets, defaultShutdownTimeout))
+			})
+			candidate := findTool(tools, "remote_echo")
+			require.NotNil(t, candidate)
+			callable, ok := candidate.(tool.CallableTool)
+			require.True(t, ok)
+			result, err := callable.Call(ctx, []byte(`{}`))
+			assert.Nil(t, result)
+			if test.cancelInitialize {
+				assert.ErrorIs(t, err, context.Canceled)
+			} else {
+				assert.ErrorContains(t, err, fmt.Sprintf("status code %d", test.status))
+			}
+			assert.Equal(t, test.wantInitializes, initializes.Load())
+			assert.Equal(t, test.wantCalls, calls.Load())
+			assert.Zero(t, executions.Load())
+		})
+	}
 }
 
 func TestMCPHTTPStatefulRedirects(t *testing.T) {
