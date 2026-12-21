@@ -1871,26 +1871,7 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 		cutoff,
 	)
 
-	eligible := make(map[string]int)
-	for i, evt := range all {
-		if evt.ID == "" || cutoff.excludesEvent(i, evt) {
-			continue
-		}
-		eligible[evt.ID] = i
-	}
-	// The async matcher moves late results next to their calls. A summary
-	// ending there must not skip the intervening user input in storage.
-	nextUser := len(all)
-	for i := len(retained) - 1; i >= 0; i-- {
-		evt := &retained[i]
-		if index, ok := eligible[evt.ID]; ok {
-			if isUserTurnEvent(evt) {
-				nextUser = index
-			} else if index > nextUser && evt.IsToolResultResponse() {
-				delete(eligible, evt.ID)
-			}
-		}
-	}
+	eligible := eligibleSummaryBoundaryIndexes(all, retained, cutoff)
 
 	var history projectedHistory
 	appendEvent := func(
@@ -1978,6 +1959,33 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 		mergeNextUser = false
 	}
 	return history
+}
+
+func eligibleSummaryBoundaryIndexes(
+	all, retained []event.Event,
+	cutoff eventHistoryCutoff,
+) map[string]int {
+	eligible := make(map[string]int)
+	for i, evt := range all {
+		if evt.ID == "" || cutoff.excludesEvent(i, evt) {
+			continue
+		}
+		eligible[evt.ID] = i
+	}
+	// The async matcher moves late results next to their calls. A summary
+	// ending there must not skip the intervening user input in storage.
+	nextUser := len(all)
+	for i := len(retained) - 1; i >= 0; i-- {
+		evt := &retained[i]
+		if index, ok := eligible[evt.ID]; ok {
+			if isUserTurnEvent(evt) {
+				nextUser = index
+			} else if index > nextUser && evt.IsToolResultResponse() {
+				delete(eligible, evt.ID)
+			}
+		}
+	}
+	return eligible
 }
 
 func appendProjectedHistory(
