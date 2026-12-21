@@ -37,7 +37,8 @@ type Client struct {
 // Remote endpoints require HTTPS; credentialless loopback HTTP is allowed for
 // debugging. Requests, including redirects, cannot leave the configured origin.
 // Download redirects must preserve the escaped path and raw query. Redirects
-// of mutations are rejected.
+// of mutations are rejected. Mutations omit Idempotency-Key and
+// X-Idempotency-Key to prevent automatic HTTP transport retries.
 // Basic Authorization selects the same user for RPC and HTTP file requests;
 // otherwise envd selects its default user. Framing headers belong to the client.
 // The caller supplies operation deadlines through contexts or HTTPClient.Timeout.
@@ -181,6 +182,15 @@ func (c *Client) addHeaders(h http.Header) {
 		h[k] = append([]string(nil), values...)
 	}
 }
+
+// Connect provides GetBody for unary POSTs, so either header would allow
+// net/http to replay a mutation after a lost response.
+func (c *Client) addMutationHeaders(h http.Header) {
+	c.addHeaders(h)
+	h.Del("Idempotency-Key")
+	h.Del("X-Idempotency-Key")
+}
+
 func operationError(ctx context.Context, op string, err error) error {
 	if ctx.Err() != nil {
 		err = ctx.Err()

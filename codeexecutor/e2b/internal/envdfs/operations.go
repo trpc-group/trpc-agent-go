@@ -41,7 +41,7 @@ func (c *Client) MakeDir(ctx context.Context, path string) error {
 		return err
 	}
 	req := connect.NewRequest(&filesystem.MakeDirRequest{Path: path})
-	c.addHeaders(req.Header())
+	c.addMutationHeaders(req.Header())
 	if _, err := c.rpc.MakeDir(ctx, req); err != nil {
 		return operationError(ctx, "make directory", err)
 	}
@@ -55,7 +55,7 @@ func (c *Client) Remove(ctx context.Context, path string) error {
 		return err
 	}
 	req := connect.NewRequest(&filesystem.RemoveRequest{Path: path})
-	c.addHeaders(req.Header())
+	c.addMutationHeaders(req.Header())
 	if _, err := c.rpc.Remove(ctx, req); err != nil {
 		return operationError(ctx, "remove", err)
 	}
@@ -71,7 +71,7 @@ func (c *Client) Move(ctx context.Context, source, destination string) error {
 		return err
 	}
 	req := connect.NewRequest(&filesystem.MoveRequest{Source: source, Destination: destination})
-	c.addHeaders(req.Header())
+	c.addMutationHeaders(req.Header())
 	if _, err := c.rpc.Move(ctx, req); err != nil {
 		return operationError(ctx, "move", err)
 	}

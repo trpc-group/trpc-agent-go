@@ -32,7 +32,7 @@ func TestIntegrationNativeFilesystem(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	opts := &SandboxOpts{Template: os.Getenv("E2B_TEMPLATE"), Timeout: 180}
+	opts := &SandboxOpts{Template: os.Getenv("E2B_TEMPLATE"), Timeout: 180 * time.Second}
 	if user := os.Getenv("E2B_ENVD_USER"); user != "" {
 		opts.Headers = map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"))}
 	}

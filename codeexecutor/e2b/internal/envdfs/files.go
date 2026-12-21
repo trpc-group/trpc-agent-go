@@ -33,6 +33,7 @@ type ReadResult struct {
 // Read returns at most limit bytes; limit must be positive. Range is requested
 // but a server ignoring it is supported with a bounded local read. Responses
 // must use identity encoding so Size and limits refer to original bytes.
+// The returned byte count must also match the bounded size when Stat supplies it.
 // All response bodies are closed before return. On an interrupted transfer,
 // partial content may accompany an error and must not be treated as success.
 func (c *Client) Read(ctx context.Context, path string, limit int64) (ReadResult, error) {
@@ -58,10 +59,14 @@ func (c *Client) Read(ctx context.Context, path string, limit int64) (ReadResult
 		return result, err
 	}
 	// Close the download before another RPC, including with MaxConnsPerHost=1.
-	if result.Size < 0 {
-		result.Size, err = c.downloadStatSize(ctx, path)
+	if result.Size >= 0 {
+		return result, nil
 	}
-	return result, err
+	result.Size, err = c.downloadStatSize(ctx, path)
+	if err != nil {
+		return result, err
+	}
+	return checkDownloadLength(ctx, result, min(result.Size, limit))
 }
 
 func readDownload(ctx context.Context, resp *http.Response, limit int64) (ReadResult, error) {
@@ -79,10 +84,17 @@ func readDownload(ctx context.Context, resp *http.Response, limit int64) (ReadRe
 	if err != nil {
 		return result, operationError(ctx, "read body", err)
 	}
-	if expected >= 0 && int64(len(result.Content)) < min(expected, limit) {
+	if expected < 0 {
+		return result, nil
+	}
+	return checkDownloadLength(ctx, result, min(expected, limit))
+}
+
+func checkDownloadLength(ctx context.Context, result ReadResult, expected int64) (ReadResult, error) {
+	if int64(len(result.Content)) < expected {
 		return result, operationError(ctx, "read body", io.ErrUnexpectedEOF)
 	}
-	if expected >= 0 && int64(len(result.Content)) > expected {
+	if int64(len(result.Content)) > expected {
 		return ReadResult{}, errors.New("envd filesystem: response exceeds declared content range")
 	}
 	return result, nil
@@ -166,7 +178,8 @@ func (s *uploadBody) Close() error {
 // Write rejects a nil source or reader. The source must return promptly and
 // any blocking Read must stop when the context passed to source is canceled.
 // Caller cancellation, HTTP client timeouts, and early responses all stop
-// the upload. Write waits for active reads to finish and never closes the
+// the upload. A success response before the upload finishes is an error.
+// Write waits for active reads to finish and never closes the
 // caller's reader. The caller may reuse it as soon as Write returns.
 // A failed write may leave partial content. Mutations are never retried.
 func (c *Client) Write(ctx context.Context, path string, source func(context.Context) io.Reader) error {
@@ -201,8 +214,9 @@ func (c *Client) Write(ctx context.Context, path string, source func(context.Con
 	if content == nil {
 		return errors.New("envd filesystem: nil content reader")
 	}
+	footer := bytes.NewReader(framing.Bytes())
 	body := &uploadBody{
-		reader: io.MultiReader(bytes.NewReader(prefix), content, bytes.NewReader(framing.Bytes())),
+		reader: io.MultiReader(bytes.NewReader(prefix), content, footer),
 		cancel: stopRead,
 	}
 	req, err := c.fileRequest(ctx, http.MethodPost, path, body)
@@ -219,6 +233,11 @@ func (c *Client) Write(ctx context.Context, path string, source func(context.Con
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return operationError(ctx, "write", responseError(resp))
+	}
+	// MultiReader reaches the footer only after the source returns EOF.
+	// Close has stopped all reads, so the remaining length is stable.
+	if footer.Len() != 0 {
+		return operationError(ctx, "write", errors.New("server acknowledged an incomplete upload"))
 	}
 	// Bound even a malformed success body. The endpoint acknowledges the write
 	// through its status; returned path metadata is not needed by callers.
@@ -242,7 +261,11 @@ func (c *Client) fileRequest(ctx context.Context, method, path string, body io.R
 	if err != nil {
 		return nil, fmt.Errorf("envd filesystem: request: %w", err)
 	}
-	c.addHeaders(req.Header)
+	if method == http.MethodPost {
+		c.addMutationHeaders(req.Header)
+	} else {
+		c.addHeaders(req.Header)
+	}
 	return req, nil
 }
 

@@ -81,6 +81,13 @@ func newFilesystemServer(t *testing.T) (*Client, *filesystemHandler) {
 	h := &filesystemHandler{files: map[string][]byte{}, directories: map[string]bool{}}
 	_, rpc := filesystemconnect.NewFilesystemHandler(h)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key"} {
+			if r.Method == http.MethodGet || r.URL.Path == filesystemconnect.FilesystemStatProcedure {
+				assert.Equal(t, "request-id", r.Header.Get(key))
+			} else {
+				assert.NotContains(t, r.Header, key)
+			}
+		}
 		assert.Equal(t, "token", r.Header.Get("X-Access-Token"))
 		assert.Equal(t, "Basic YWxpY2U6", r.Header.Get("Authorization"))
 		if strings.HasPrefix(r.URL.Path, "/filesystem.Filesystem/") {
@@ -128,6 +135,8 @@ func newFilesystemServer(t *testing.T) (*Client, *filesystemHandler) {
 	}))
 	t.Cleanup(server.Close)
 	headers := http.Header{"Authorization": {"Basic YWxpY2U6"}, "X-Access-Token": {"token"}, "Content-Type": {"wrong"}, "Range": {"bytes=10-20"}, "Accept-Encoding": {"gzip"}, "Connect-Timeout-Ms": {"1"}}
+	headers.Set("Idempotency-Key", "request-id")
+	headers.Set("X-Idempotency-Key", "request-id")
 	client, err := NewClient(server.URL, server.Client(), headers)
 	require.NoError(t, err)
 	headers.Set("X-Access-Token", "changed")
@@ -294,7 +303,11 @@ func TestReadResponseBoundaries(t *testing.T) {
 	}
 }
 func TestReadUnknownLengthUsesStat(t *testing.T) {
-	h := &filesystemHandler{files: map[string][]byte{"/file": []byte("abcdef")}}
+	h := &filesystemHandler{files: map[string][]byte{
+		"/file":  []byte("abcdef"),
+		"/short": []byte("abcdef"),
+		"/long":  []byte("abcdef"),
+	}}
 	_, rpc := filesystemconnect.NewFilesystemHandler(h)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/files" {
@@ -303,7 +316,14 @@ func TestReadUnknownLengthUsesStat(t *testing.T) {
 		}
 		w.WriteHeader(200)
 		w.(http.Flusher).Flush()
-		_, _ = w.Write([]byte("abcdef"))
+		switch r.URL.Query().Get("path") {
+		case "/short":
+			_, _ = io.WriteString(w, "ab")
+		case "/long":
+			_, _ = io.WriteString(w, "abcdefgh")
+		default:
+			_, _ = io.WriteString(w, "abcdef")
+		}
 	}))
 	defer srv.Close()
 	transport := &http.Transport{MaxConnsPerHost: 1}
@@ -314,6 +334,17 @@ func TestReadUnknownLengthUsesStat(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 6, got.Size)
 	assert.Equal(t, "abc", string(got.Content))
+
+	got, err = c.Read(context.Background(), "/file", 10)
+	require.NoError(t, err)
+	assert.Equal(t, "abcdef", string(got.Content))
+	assert.EqualValues(t, 6, got.Size)
+
+	got, err = c.Read(context.Background(), "/short", 10)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Equal(t, "ab", string(got.Content))
+	_, err = c.Read(context.Background(), "/long", 10)
+	assert.Error(t, err)
 
 	// A successful download can race with removal before the size lookup.
 	_, err = c.Read(context.Background(), "/vanished", 3)
@@ -585,6 +616,15 @@ type readFunc func([]byte) (int, error)
 func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestWriteEarlyResponseStopsActiveRead(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusOK} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			testWriteEarlyResponseStopsActiveRead(t, code)
+		})
+	}
+}
+
+func testWriteEarlyResponseStopsActiveRead(t *testing.T, code int) {
+	t.Helper()
 	started := make(chan struct{})
 	finished := make(chan struct{})
 	copied := make(chan error, 1)
@@ -600,7 +640,7 @@ func TestWriteEarlyResponseStopsActiveRead(t *testing.T) {
 			return nil, req.Context().Err()
 		}
 		return &http.Response{
-			StatusCode: http.StatusForbidden,
+			StatusCode: code,
 			Body:       io.NopCloser(strings.NewReader("denied")),
 		}, nil
 	})
@@ -619,10 +659,14 @@ func TestWriteEarlyResponseStopsActiveRead(t *testing.T) {
 		})
 	})
 	require.NoError(t, ctx.Err())
-	var status *HTTPError
-	require.ErrorAs(t, err, &status)
-	require.Equal(t, http.StatusForbidden, status.StatusCode)
-	require.Equal(t, "denied", status.Body)
+	if code == http.StatusOK {
+		assert.ErrorContains(t, err, "incomplete upload")
+	} else {
+		var status *HTTPError
+		require.ErrorAs(t, err, &status)
+		require.Equal(t, code, status.StatusCode)
+		require.Equal(t, "denied", status.Body)
+	}
 	select {
 	case <-finished:
 	default:
