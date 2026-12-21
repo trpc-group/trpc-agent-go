@@ -213,8 +213,8 @@ in another tool result does not attach it again. Returning a hosted
 ### Completion and replay
 
 The native items are `video_metadata_call`, `video_read_call`,
-`video_metadata_call_output` and `video_read_call_output`. Hosted calls and
-results arrive together. Client calls leave `Done=false` until answered.
+`video_metadata_call_output` and `video_read_call_output`. The provider handles
+hosted reads within one response. Client calls leave `Done=false` until answered.
 `LLMAgent` uses `ProviderActionCompleter` to obtain results, persist them
 with `ToolName=responses.VideoReadToolName`, and continue. Direct callers
 of `GenerateContent` own that loop. Each call makes one model request.
@@ -223,6 +223,13 @@ reasoning, call order, matching results and `compression` in history.
 The same wrapper, Graph and resume constraints as
 [client search](#tool-search-boundaries) apply. A saved result is replayed
 without invoking the reader again.
+
+A hosted read can omit its result or return timestamps without media.
+The assistant's answer and the full response output remain in the session.
+On the next request the adapter omits only the affected `video_read_call`
+and its matching result if the interval, sampling parameters or media needed
+for replay are missing. It keeps the file reference, complete reads and
+diagnostic strings. The model can request another read of the file.
 
 During recovery, `ProjectProviderDataWithRequest` can identify interrupted
 functions before the full history is available. The adapter checks video

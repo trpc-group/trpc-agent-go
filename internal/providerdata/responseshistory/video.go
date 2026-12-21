@@ -55,20 +55,24 @@ func (item *Item) validateVideoCall() error {
 	}
 	item.VideoID, item.FileID = ref.VideoID, ref.FileID
 	// VideoReadCall may omit execution in a response. Its input counterpart
-	// requires it. Infer it only for an unambiguous local reference.
-	if item.Type == VideoReadCall && item.Execution == "" && item.VideoID != "" && item.FileID == "" {
+	// requires it. Infer it only from a single unambiguous reference.
+	hasVideo, hasFile := item.VideoID != "", item.FileID != ""
+	if item.Type == VideoReadCall && item.Execution == "" && hasVideo != hasFile {
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(item.Raw, &fields); err != nil {
 			return err
 		}
 		if _, explicit := fields["execution"]; !explicit {
-			fields["execution"] = json.RawMessage(`"client"`)
+			item.Execution = "client"
+			if hasFile {
+				item.Execution = "server"
+			}
+			fields["execution"] = json.RawMessage(`"` + item.Execution + `"`)
 			raw, err := json.Marshal(fields)
 			if err != nil {
 				return err
 			}
 			item.Raw = raw
-			item.Execution = "client"
 		}
 	}
 	switch item.Execution {
@@ -91,26 +95,40 @@ func (item *Item) validateVideoOutput() error {
 		return fmt.Errorf("%s has unsupported execution %q", item.Type, item.Execution)
 	}
 	var result struct {
-		Output videoOutputKind `json:"output"`
+		Output videoOutput `json:"output"`
 	}
+	result.Output.hostedRead = item.Type == VideoReadOutput && item.Execution == "server"
 	if err := json.Unmarshal(item.Raw, &result); err != nil {
 		return err
 	}
-	if result.Output == 0 {
+	if result.Output.hostedRead {
+		item.MissingVideoMedia = result.Output.kind == 0
+		return nil
+	}
+	if result.Output.kind == 0 {
 		return fmt.Errorf("%s %q requires an output object or diagnostic", item.Type, item.CallID)
 	}
-	if item.Type == VideoMetadataOutput && item.Execution == "client" && result.Output != '{' {
+	if item.Type == VideoMetadataOutput && item.Execution == "client" && result.Output.kind != '{' {
 		return fmt.Errorf("client %s requires a metadata object", item.Type)
 	}
 	return nil
 }
 
-// Avoid copying large encoded images just to check the output envelope.
-type videoOutputKind byte
+type videoOutput struct {
+	hostedRead bool
+	kind       byte
+}
 
-func (kind *videoOutputKind) UnmarshalJSON(data []byte) error {
+func (out *videoOutput) UnmarshalJSON(data []byte) error {
 	switch data[0] {
 	case '{':
+		if out.hostedRead {
+			available, err := hasHostedMedia(data)
+			if available {
+				out.kind = '{'
+			}
+			return err
+		}
 		if len(bytes.TrimSpace(data[1:len(data)-1])) == 0 {
 			return fmt.Errorf("empty video output object")
 		}
@@ -125,6 +143,39 @@ func (kind *videoOutputKind) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("expected video output object or diagnostic")
 	}
-	*kind = videoOutputKind(data[0])
+	out.kind = data[0]
+	return nil
+}
+
+// Hosted responses can include timestamps without the media URLs required
+// on input. Never synthesize a result or replay only part of a read.
+func hasHostedMedia(data []byte) (bool, error) {
+	var media struct {
+		Frames []struct {
+			ImageURL mediaURLPresent `json:"image_url"`
+		} `json:"frames"`
+		Audio *struct {
+			AudioURL mediaURLPresent `json:"audio_url"`
+		} `json:"audio"`
+	}
+	if err := json.Unmarshal(data, &media); err != nil {
+		return false, err
+	}
+	for _, frame := range media.Frames {
+		if !frame.ImageURL {
+			return false, nil
+		}
+	}
+	if media.Audio != nil {
+		return bool(media.Audio.AudioURL), nil
+	}
+	return len(media.Frames) > 0, nil
+}
+
+// Check presence without copying potentially large base64 strings.
+type mediaURLPresent bool
+
+func (present *mediaURLPresent) UnmarshalJSON(data []byte) error {
+	*present = len(data) > 2 && data[0] == '"'
 	return nil
 }

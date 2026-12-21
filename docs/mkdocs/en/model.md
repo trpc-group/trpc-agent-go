@@ -2437,6 +2437,10 @@ and `Reader.Read` supplies timestamped frames and audio. Client reads use
 the default `store=false`. Hosted reads require only the uploaded file ID.
 The adapter leaves downloads and uploads to the application.
 
+If a hosted read omits its result or returns timestamps without media,
+the session keeps the answer and the original response. Follow-up requests
+skip only the affected read and its result. The model can read the file again.
+
 A render tool can return a versioned reference when the asset is ready
 and authorized.
 

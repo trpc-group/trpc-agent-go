@@ -40,8 +40,13 @@ type frameParams struct {
 	} `json:"crop"`
 }
 
+var errMissingReadParams = errors.New("missing video read parameters")
+
 func (p *frameParams) options() (*video.FrameOptions, error) {
-	if p == nil || p.FPS <= 0 {
+	if p == nil {
+		return nil, errMissingReadParams
+	}
+	if p.FPS <= 0 {
 		return nil, errors.New("frames require a positive fps")
 	}
 	opts := &video.FrameOptions{FPS: p.FPS}
@@ -76,7 +81,10 @@ func parseVideoRead(call nativeItem) (video.ReadRequest, error) {
 	if err := json.Unmarshal(call.Raw, &raw); err != nil {
 		return req, fmt.Errorf("decode video read: %w", err)
 	}
-	if raw.Start == nil || raw.End == nil || *raw.Start < 0 || *raw.End <= *raw.Start ||
+	if raw.Start == nil || raw.End == nil || len(raw.Modalities) == 0 {
+		return req, errMissingReadParams
+	}
+	if *raw.Start < 0 || *raw.End <= *raw.Start ||
 		*raw.End >= float64(math.MaxInt64)/float64(time.Second) {
 		return req, errors.New("invalid video read interval")
 	}
@@ -98,9 +106,6 @@ func parseVideoRead(call nativeItem) (video.ReadRequest, error) {
 		default:
 			return req, errors.New("invalid or duplicate video read modality")
 		}
-	}
-	if !frames && !req.Audio {
-		return req, errors.New("missing video read modalities")
 	}
 	if frames {
 		var err error

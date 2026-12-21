@@ -181,7 +181,68 @@ func TestVideoProjectionAndAfterModelEdits(t *testing.T) {
 const (
 	hostedMetadataCall   = `{"type":"video_metadata_call","execution":"server","id":"vm","file_id":"file-demo","call_id":"hosted"}`
 	hostedMetadataOutput = `{"type":"video_metadata_call_output","execution":"server","id":"vmo","call_id":"hosted","output":"unavailable"}`
+	hostedReadCall       = `{"type":"video_read_call","id":"vr","file_id":"file-demo","call_id":"read","status":"completed","start_seconds":0,"end_seconds":1,"modalities":["audio","frames"],"frames":{"fps":1}}`
+	hostedReadOutput     = `{"type":"video_read_call_output","id":"vro","execution":"server","call_id":"read","status":"completed","output":%s}`
 )
+
+func TestHostedVideoReadReplay(t *testing.T) {
+	const frame = `{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,YQ=="}`
+	const audio = `{"start_seconds":0,"audio_url":"data:audio/pcm;base64,AQID"}`
+	user := model.NewUserMessage("inspect")
+	user.AddVideoFileID("file-demo")
+	for _, tc := range []struct {
+		name, call, output string
+		replay             bool
+	}{
+		{"audio alone", hostedReadCall, `{"audio":` + audio + `}`, true},
+		{"frames alone", hostedReadCall, `{"frames":[` + frame + `]}`, true},
+		{"no media", hostedReadCall, `{}`, false},
+		{"missing audio URL", hostedReadCall, `{"audio":{"start_seconds":0}}`, false},
+		{"missing one frame URL", hostedReadCall, `{"frames":[` + frame + `,{"timestamp_seconds":0.5}],"audio":` + audio + `}`, false},
+		{"missing interval", strings.Replace(hostedReadCall, `"start_seconds":0,`, "", 1), `"diagnostic"`, false},
+		{"missing sampling", strings.Replace(hostedReadCall, `,"frames":{"fps":1}`, "", 1), `"diagnostic"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := fmt.Sprintf(hostedReadOutput, tc.output)
+			msg := videoResponse(tc.call, output).Choices[0].Message
+			original := string(msg.ProviderData.Payload)
+			req := &model.Request{Messages: []model.Message{user, msg, model.NewUserMessage("continue")}}
+			input := captureRequest(t, req).body["input"].([]any)
+			require.JSONEq(t, original, string(msg.ProviderData.Payload))
+			if !tc.replay {
+				require.Len(t, input, 2)
+				return
+			}
+			require.Len(t, input, 4)
+			requireJSONField(t, strings.Replace(tc.call, `"file_id":`, `"execution":"server","file_id":`, 1), input[1])
+			requireJSONField(t, output, input[2])
+		})
+	}
+}
+
+func TestHostedVideoReadOmissionStillChecksReferencesAndPairing(t *testing.T) {
+	user := model.NewUserMessage("inspect")
+	user.AddVideoFileID("file-demo")
+	call := videoResponse(hostedReadCall).Choices[0].Message
+	result := videoResponse(fmt.Sprintf(hostedReadOutput, `"missing"`)).Choices[0].Message
+	invalid := videoResponse(strings.Replace(hostedReadCall, `"end_seconds":1`, `"end_seconds":0`, 1)).Choices[0].Message
+	incomplete := videoResponse(strings.Replace(intervalCall, `"start_seconds":1.5,`, "", 1)).Choices[0].Message
+	m := New("gpt-5")
+	for _, tc := range []struct {
+		msgs []model.Message
+		want string
+	}{
+		{[]model.Message{call}, "no matching server video reference"},
+		{[]model.Message{user, result}, "no matching preceding"},
+		{[]model.Message{user, call, call}, "duplicate video_read_call"},
+		{[]model.Message{user, call, result}, "duplicate video_read_call_output"},
+		{[]model.Message{user, invalid}, "invalid video read interval"},
+		{[]model.Message{videoRequest().Messages[0], incomplete}, "missing video read parameters"},
+	} {
+		_, _, err := m.buildParams(t.Context(), &model.Request{Messages: tc.msgs})
+		require.ErrorContains(t, err, tc.want)
+	}
+}
 
 func TestVideoTranscriptPairsAndCallIDCollisions(t *testing.T) {
 	const function = `{"type":"function_call","call_id":"read","name":"render","arguments":"{}"}`

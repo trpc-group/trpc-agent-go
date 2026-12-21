@@ -17,11 +17,12 @@ import (
 )
 
 type trackedAction struct {
-	order     int
-	kind      string
-	execution string
-	producer  string
-	answered  bool
+	order      int
+	kind       string
+	execution  string
+	producer   string
+	closed     bool
+	omitReplay bool
 }
 
 func actionOutputType(callType string) string {
@@ -42,17 +43,23 @@ func (t *callTracker) trackAction(item nativeItem, role model.Role, producer str
 	if _, ok := t.called[item.CallID]; ok || t.actions[item.CallID] != nil {
 		return fmt.Errorf("duplicate %s call_id %q", item.Type, item.CallID)
 	}
+	call := &trackedAction{order: len(t.called) + len(t.actions), kind: item.Type, execution: item.Execution, producer: producer}
 	if item.IsVideoCall() {
 		if err := t.sources.check(item); err != nil {
 			return err
 		}
-		if item.Type == responseshistory.VideoReadCall {
-			if _, err := parseVideoRead(item); err != nil {
-				return fmt.Errorf("video_read_call %q: %w", item.CallID, err)
-			}
+	}
+	if item.Type == responseshistory.VideoReadCall {
+		// Hosted responses may omit parameters required for replay.
+		// Invalid parameters and incomplete client calls still fail.
+		_, err := parseVideoRead(item)
+		if err == errMissingReadParams && item.Execution == executionServer {
+			call.omitReplay = true
+		} else if err != nil {
+			return fmt.Errorf("video_read_call %q: %w", item.CallID, err)
 		}
 	}
-	t.actions[item.CallID] = &trackedAction{order: len(t.called) + len(t.actions), kind: item.Type, execution: item.Execution, producer: producer}
+	t.actions[item.CallID] = call
 	t.actionOrder = append(t.actionOrder, item.CallID)
 	return nil
 }
@@ -78,19 +85,28 @@ func (t *callTracker) trackResult(item nativeItem, role model.Role, producer str
 	if call.producer != producer {
 		return fmt.Errorf("%s %q belongs to model %q, but its call belongs to model %q", item.Type, item.CallID, producer, call.producer)
 	}
-	if call.answered {
+	if call.closed {
 		return fmt.Errorf("duplicate %s for call_id %q", item.Type, item.CallID)
 	}
-	call.answered = true
+	call.closed = true
+	call.omitReplay = call.omitReplay || item.MissingVideoMedia
 	return nil
 }
 
-// Hosted results must be in the same native response. Client results arrive
-// as separate tool messages and must all be present before replay.
+// Hosted reads end with the response even if the provider omitted a result.
+// Client results arrive as separate tool messages and are required for replay.
 func (t *callTracker) checkActionResults(requireClient bool) error {
 	for _, id := range t.actionOrder {
 		call := t.actions[id]
-		if !call.answered && (requireClient || call.execution == executionServer) {
+		if call.closed {
+			continue
+		}
+		if call.execution == executionServer && call.kind == responseshistory.VideoReadCall {
+			call.closed = true
+			call.omitReplay = true
+			continue
+		}
+		if requireClient || call.execution == executionServer {
 			return fmt.Errorf("%s %s %q has no %s", call.execution, call.kind, id, actionOutputType(call.kind))
 		}
 	}

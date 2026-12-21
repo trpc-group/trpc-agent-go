@@ -293,6 +293,61 @@ func TestRunnerVideoHostedTranscriptReplay(t *testing.T) {
 	}
 }
 
+func TestRunnerHostedVideoKeepsAnswerWhenReadResultsAreMissing(t *testing.T) {
+	const read = `{"type":"video_read_call","id":"vr%[1]s","execution":"server","file_id":"file-demo","call_id":"%[1]s",
+		"status":"completed","start_seconds":0,"end_seconds":3,"modalities":["audio"]}`
+	const reasoning = `{"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"}`
+	const omitted = `{"type":"video_read_call_output","id":"vro2","execution":"server","call_id":"2","status":"completed"}`
+	const diagnostic = `{"type":"video_read_call_output","id":"vro3","execution":"server","call_id":"3","status":"completed","output":"No audio"}`
+	const message = `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"uncertain","annotations":[],"logprobs":[]}]}`
+	// Interleave the calls so matching adjacent items would drop the diagnostic.
+	firstRead, secondRead, thirdRead := fmt.Sprintf(read, "1"), fmt.Sprintf(read, "2"), fmt.Sprintf(read, "3")
+	original := fmt.Sprintf("[%s,%s,%s,%s,%s,%s,%s]", reasoning, firstRead, secondRead, thirdRead, omitted, diagnostic, message)
+	want := fmt.Sprintf("[%s,%s,%s,%s]", reasoning, thirdRead, diagnostic, message)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, original, messageOutput("next", "answered"))
+			a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
+			svc := openToolResultNativeSQLite(t, filepath.Join(t.TempDir(), "reads.db"))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+			defer r.Close()
+			msg := model.NewUserMessage("what was said?")
+			msg.AddVideoFileID("file-demo")
+			events, failures := runSearch(t, r, msg)
+			require.Empty(t, failures)
+			require.Equal(t, "uncertain", finalText(events))
+			events, failures = runSearch(t, r, model.NewUserMessage("when?"))
+			require.Empty(t, failures)
+			require.Equal(t, "answered", finalText(events))
+			requests := server.requests()
+			require.Len(t, requests, 2)
+			requireAppendOnlySearchRequests(t, requests)
+			var items []json.RawMessage
+			require.NoError(t, json.Unmarshal(requests[1]["input"], &items))
+			var first []json.RawMessage
+			require.NoError(t, json.Unmarshal(requests[0]["input"], &first))
+			require.Len(t, items, len(first)+5)
+			replayed, err := json.Marshal(items[len(first) : len(items)-1])
+			require.NoError(t, err)
+			require.JSONEq(t, want, string(replayed))
+
+			sess, err := svc.GetSession(t.Context(), session.Key{AppName: "watch", UserID: "user", SessionID: "session"})
+			require.NoError(t, err)
+			for _, evt := range sess.Events {
+				if evt.Response != nil && len(evt.Choices) > 0 && evt.Choices[0].Message.Content == "uncertain" {
+					data := evt.Choices[0].Message.ProviderData
+					require.NotNil(t, data)
+					require.JSONEq(t, original, string(data.Payload))
+					return
+				}
+			}
+			t.Fatal("missing original assistant message")
+		})
+	}
+}
+
 func TestRunnerVideoMixedFunctionAndReadOrder(t *testing.T) {
 	// The model asks the ordinary function first. LLMAgent completes client
 	// actions first. The next HTTP request must still follow call order.

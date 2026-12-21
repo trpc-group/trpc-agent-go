@@ -94,7 +94,7 @@ func TestReadVideoRequiresConsumerSupport(t *testing.T) {
 	require.Equal(t, "v1", items[0].VideoID)
 }
 
-func TestReadVideoNormalizesOnlyImplicitClientRead(t *testing.T) {
+func TestReadVideoNormalizesImplicitExecution(t *testing.T) {
 	const read = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","video_id":"v1","future":9007199254740993}`
 	raw := json.RawMessage(read)
 	_, err := ReadCompletedItem(raw)
@@ -105,6 +105,14 @@ func TestReadVideoNormalizesOnlyImplicitClientRead(t *testing.T) {
 	require.Contains(t, string(item.Raw), `"execution":"client"`)
 	require.Contains(t, string(item.Raw), `"future":9007199254740993`)
 	require.Equal(t, read, string(raw))
+
+	const hosted = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","file_id":"file-demo"}`
+	raw = json.RawMessage(hosted)
+	item, err = ReadCompletedActionItem(raw)
+	require.NoError(t, err)
+	require.Equal(t, "server", item.Execution)
+	require.Contains(t, string(item.Raw), `"execution":"server"`)
+	require.Equal(t, hosted, string(raw))
 }
 
 func TestReadVideoRejectsInvalidRecords(t *testing.T) {
@@ -115,7 +123,10 @@ func TestReadVideoRejectsInvalidRecords(t *testing.T) {
 		`{"type":"video_metadata_call","id":"m","call_id":"c","execution":"client","file_id":"file-x","video_id":"v"}`,
 		`{"type":"video_read_call","id":"r","call_id":"c","status":"in_progress","execution":"client","video_id":"v"}`,
 		`{"type":"video_read_call","id":"r","call_id":"c","status":"completed","execution":"","video_id":"v"}`,
-		`{"type":"video_read_call_output","call_id":"c","execution":"server","status":"completed"}`,
+		`{"type":"video_read_call","id":"r","call_id":"c","status":"completed","execution":"","file_id":"file-demo"}`,
+		`{"type":"video_read_call","id":"r","call_id":"c","status":"completed","file_id":"file-demo","video_id":"v"}`,
+		`{"type":"video_read_call_output","call_id":"c","execution":"client","status":"completed"}`,
+		`{"type":"video_metadata_call_output","call_id":"c","execution":"server"}`,
 		`{"type":"video_read_call_output","call_id":"c","execution":"server","status":"completed","output":null}`,
 		`{"type":"video_metadata_call_output","call_id":"c","execution":"client","output":"failed"}`,
 	} {

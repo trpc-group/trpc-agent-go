@@ -379,8 +379,18 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 		if err := calls.track(item, msg.Role, msg.ProviderData.Model); err != nil {
 			return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
 		}
+	}
+	if err := calls.checkActionResults(false); err != nil {
+		return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
+	}
+	// Decide whether to replay a hosted read only after matching all its
+	// results. The original ProviderData remains intact in the session.
+	for _, item := range native {
 		rawItem := item.Raw
 		if item.IsVideoCall() || item.IsVideoOutput() {
+			if calls.actions[item.CallID].omitReplay {
+				continue
+			}
 			// The v3 SDK has no video variants. Replay the native item.
 			items = append(items, param.Override[responses.ResponseInputItemUnionParam](rawItem))
 			continue
@@ -402,9 +412,6 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 			return nil, fmt.Errorf("openai/responses: decode provider data item: %w", err)
 		}
 		items = append(items, input.ToParam())
-	}
-	if err := calls.checkActionResults(false); err != nil {
-		return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
 	}
 	return items, nil
 }

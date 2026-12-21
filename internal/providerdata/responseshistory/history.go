@@ -57,6 +57,8 @@ type Item struct {
 	Summary   []struct {
 		Text string `json:"text"`
 	} `json:"summary"`
+	// MissingVideoMedia marks a hosted read result without replayable media or a diagnostic.
+	MissingVideoMedia bool `json:"-"`
 }
 
 // Content contains a message's text or refusal and its original annotations.
@@ -122,7 +124,7 @@ func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 }
 
 // ReadCompletedActionItem also accepts video actions. Raw retains encoded
-// unless an implicit client execution mode must be made explicit for replay.
+// unless an implicit video execution mode must be made explicit for replay.
 // Treat both buffers as read-only.
 func ReadCompletedActionItem(encoded json.RawMessage) (Item, error) {
 	return readCompletedItem(encoded, actionItems)
