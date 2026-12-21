@@ -168,15 +168,13 @@ func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSou
 		if modelrequest.ToolsDisabled(ctx) {
 			return errors.New("openai/responses: server video requested while tools are disabled")
 		}
-		for _, p := range plan.params {
-			if p.OfToolSearch == nil || p.OfToolSearch.Execution == responses.ToolSearchToolExecutionClient {
-				return errors.New("openai/responses: server video cannot be combined with tools requiring a client handoff")
-			}
+		if plan.requiresClientHandoff {
+			return errors.New("openai/responses: server video cannot be combined with tools requiring a client handoff")
 		}
 	}
-	plan.params = append(plan.params, param.Override[responses.ToolUnionParam](map[string]string{
+	plan.addTool(param.Override[responses.ToolUnionParam](map[string]string{
 		"type": VideoReadToolName, "execution": sources.execution,
-	}))
+	}), sources.execution)
 	return nil
 }
 

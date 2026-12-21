@@ -15,11 +15,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openai/openai-go/v3/responses"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/deferred"
 )
 
 type testVideoReader struct {
@@ -65,6 +67,78 @@ func TestVideoReferenceWire(t *testing.T) {
 		{"type":"input_text","text":"compare"},
 		{"type":"input_video_reference","execution":"client","video_id":"v1"},
 		{"type":"input_video_reference","execution":"client","video_id":"v2"}]}]`, client["input"])
+}
+
+func TestServerVideoWithWebSearch(t *testing.T) {
+	// Use the SDK declaration directly so this check is independent of the
+	// public option used to configure web search.
+	user := model.NewUserMessage("compare")
+	user.AddVideoFileID("file-123")
+	req := &model.Request{Messages: []model.Message{user}}
+	sources, err := collectVideoSources(req.Messages)
+	require.NoError(t, err)
+	m := New("gpt-5")
+	web := responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch)
+	plan := &toolPlan{}
+	plan.addTool(web, executionServer)
+	require.NoError(t, m.planVideo(t.Context(), plan, sources))
+	requireJSONField(t, `[{"type":"web_search"},{"type":"video_read","execution":"server"}]`, plan.params)
+
+	// A hosted tool added later must not clear an earlier client handoff.
+	req.Tools = map[string]tool.Tool{"render": stubTool{name: "render"}}
+	mixed, err := m.planTools(t.Context(), req)
+	require.NoError(t, err)
+	mixed.addTool(web, executionServer)
+	require.ErrorContains(t, m.planVideo(t.Context(), mixed, sources), "client handoff")
+}
+
+func TestServerVideoOnlyChecksExposedTools(t *testing.T) {
+	user := model.NewUserMessage("compare")
+	user.AddVideoFileID("file-123")
+	req := &model.Request{
+		Messages: []model.Message{user},
+		Tools:    map[string]tool.Tool{"missing": nil, "skipped": declarationlessTool{}},
+	}
+	reader := WithClientVideoRead(&testVideoReader{})
+	got := captureRequest(t, req, reader)
+	requireJSONField(t, `[{"type":"video_read","execution":"server"}]`, got.body["tools"])
+
+	// Prior hosted search keeps its declaration even without current functions.
+	history := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "gpt-5", Payload: json.RawMessage(`[
+		{"type":"tool_search_call","execution":"server","call_id":null,"status":"completed","arguments":{"paths":[]}},
+		{"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[]}]`),
+	}}
+	req.Messages = []model.Message{model.NewUserMessage("find tools"), history, user}
+	got = captureRequest(t, req, reader, WithHostedToolSearch())
+	requireJSONField(t, `[{"type":"tool_search"},{"type":"video_read","execution":"server"}]`, got.body["tools"])
+}
+
+func TestServerVideoRejectsClientHandoff(t *testing.T) {
+	srv, hits := rejectingServer(t)
+	user := model.NewUserMessage("compare")
+	user.AddVideoFileID("file-123")
+	client := WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		name  string
+		opt   Option
+		tools map[string]tool.Tool
+	}{
+		{"client search without functions", client, nil},
+		{"hosted search with deferred function", WithHostedToolSearch(),
+			map[string]tool.Tool{"render": deferred.Tool(stubTool{name: "render"})}},
+		{"hosted search with namespace", WithHostedToolSearch(),
+			agentTools(t, nil, deferred.ToolSet(crmToolSet()))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), tc.opt)
+			_, err := m.GenerateContent(t.Context(), &model.Request{Messages: []model.Message{user}, Tools: tc.tools})
+			require.ErrorContains(t, err, "client handoff")
+		})
+	}
+	require.Zero(t, hits.Load())
 }
 
 func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {

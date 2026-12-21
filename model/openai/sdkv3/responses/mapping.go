@@ -741,8 +741,8 @@ func messageText(msg model.Message) (string, error) {
 	return b.String(), nil
 }
 
-func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error) {
-	result := make([]responses.ToolUnionParam, 0, len(tools))
+func (p *toolPlan) addFunctions(tools map[string]tool.Tool) error {
+	p.params = slices.Grow(p.params, len(tools))
 	for _, key := range sortedToolKeys(tools) {
 		decl := toolDeclaration(tools[key])
 		if decl == nil {
@@ -750,11 +750,11 @@ func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error
 		}
 		fn, err := functionToolParam(decl)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		result = append(result, responses.ToolUnionParam{OfFunction: &fn})
+		p.addTool(responses.ToolUnionParam{OfFunction: &fn}, executionClient)
 	}
-	return result, nil
+	return nil
 }
 
 func toolDeclaration(t tool.Tool) *tool.Declaration {

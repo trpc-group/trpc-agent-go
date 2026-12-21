@@ -100,6 +100,9 @@ type wireFunction struct {
 type toolPlan struct {
 	videos *videoSources
 	params []responses.ToolUnionParam
+	// Only declarations sent with this request count, not all registered
+	// tools or functions remembered for history replay.
+	requiresClientHandoff bool
 	// functions maps namespaced wire functions to request tool keys.
 	functions map[wireFunction]string
 	// flat maps the wire names of functions outside namespaces to request
@@ -117,6 +120,15 @@ type toolPlan struct {
 	searchOrigins map[wireFunction]string
 	// deferred lists client tool search candidates in request key order.
 	deferred []ToolSearchEntry
+}
+
+// Record execution when adding a tool. The SDK union may contain an opaque
+// override, and hosted search can expose functions that still run locally.
+func (p *toolPlan) addTool(param responses.ToolUnionParam, execution string) {
+	p.params = append(p.params, param)
+	if execution == executionClient {
+		p.requiresClientHandoff = true
+	}
 }
 
 // projectionToolPlan resolves stable tool identities without re-evaluating
@@ -298,7 +310,7 @@ func (m *Model) planTools(ctx context.Context, request *model.Request) (*toolPla
 		return nil, err
 	}
 	if p.client || anyDeferred || history.seen {
-		p.plan.params = append(p.plan.params, m.toolSearchParam())
+		p.addToolSearch()
 	}
 	return p.plan, nil
 }
@@ -325,11 +337,9 @@ func plainToolPlan(request *model.Request) (*toolPlan, error) {
 	if len(request.Tools) == 0 {
 		return plan, nil
 	}
-	params, err := convertTools(request.Tools)
-	if err != nil {
+	if err := plan.addFunctions(request.Tools); err != nil {
 		return nil, err
 	}
-	plan.params = params
 	return plan, nil
 }
 
@@ -346,7 +356,7 @@ type toolEntry struct {
 }
 
 // toolEntries lists request tools in request key order and reports the
-// ToolSets that have deferred members. Like convertTools, it skips nil tools
+// ToolSets that have deferred members. Like addFunctions, it skips nil tools
 // and tools without a declaration.
 func toolEntries(ctx context.Context, tools map[string]tool.Tool) ([]toolEntry, map[string]bool) {
 	entries := make([]toolEntry, 0, len(tools))
@@ -433,7 +443,7 @@ func (p *toolPlanner) addTopLevel(e toolEntry) error {
 		fn.DeferLoading = openai.Bool(true)
 	}
 	p.topLevel[fn.Name] = struct{}{}
-	p.plan.params = append(p.plan.params, responses.ToolUnionParam{OfFunction: &fn})
+	p.plan.addTool(responses.ToolUnionParam{OfFunction: &fn}, executionClient)
 	return nil
 }
 
@@ -462,9 +472,9 @@ func (p *toolPlanner) addNamespaced(e toolEntry) error {
 	if !ok {
 		group = &namespaceGroup{description: description}
 		p.groups[e.namespace] = group
-		p.plan.params = append(p.plan.params, responses.ToolUnionParam{
+		p.plan.addTool(responses.ToolUnionParam{
 			OfNamespace: &responses.NamespaceToolParam{Name: e.namespace},
-		})
+		}, executionClient)
 	}
 	group.tools = append(group.tools, responses.NamespaceToolToolUnionParam{OfFunction: &member})
 	return nil
@@ -509,9 +519,9 @@ func (p *toolPlanner) finishNamespaces() error {
 	return nil
 }
 
-func (m *Model) toolSearchParam() responses.ToolUnionParam {
-	if m.toolSearch.mode == toolSearchClient {
-		return responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{
+func (p *toolPlanner) addToolSearch() {
+	if p.client {
+		p.plan.addTool(responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{
 			Execution:   responses.ToolSearchToolExecutionClient,
 			Description: openai.String(clientToolSearchDescription),
 			Parameters: map[string]any{
@@ -525,9 +535,10 @@ func (m *Model) toolSearchParam() responses.ToolUnionParam {
 				"required":             []string{"query"},
 				"additionalProperties": false,
 			},
-		}}
+		}}, executionClient)
+		return
 	}
-	return responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{}}
+	p.plan.addTool(responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{}}, executionServer)
 }
 
 func namespaceFunctionParam(name string, decl *tool.Declaration, deferred bool) (responses.NamespaceToolToolFunctionParam, error) {
