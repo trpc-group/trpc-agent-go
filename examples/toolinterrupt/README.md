@@ -33,6 +33,12 @@ This matches the common protocol order:
   - Sends the external tool result back with the original `tool_call_id`.
   - The next `runner.Run` continues the same session from that result.
 
+Keep the original ID when returning a result. If two calls with the same
+ID are still pending, a reply carrying only that ID may leave both outcomes
+unknown. For example, if two orders share one ID, the result for the second
+order can disambiguate a late reply for the first when the second result
+matches its own invocation and request.
+
 Use `agent.WithToolExecutionFilter(...)` when the tool is already registered on
 the agent and only its execution policy should change for a run.
 

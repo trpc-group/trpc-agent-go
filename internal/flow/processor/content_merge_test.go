@@ -813,10 +813,12 @@ func TestToolResultPrefersInvocationForReusedID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := c
 			r.InvocationID, r.RequestID = tc.inv, tc.req
-			got := p.rearrangeAsyncFuncRespHist([]event.Event{old, current, r})
-			require.Len(t, got, 3)
-			require.Equal(t, current, got[1])
-			require.Equal(t, "C", got[2].Choices[0].Message.Content)
+			// A bare ID can still resolve a single candidate. With two
+			// indistinguishable calls it must not claim the newer one.
+			got := p.rearrangeAsyncFuncRespHist([]event.Event{current, r})
+			require.Len(t, got, 2)
+			require.Equal(t, "C", got[1].Choices[0].Message.Content)
+			require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{old, current, r}))
 		})
 	}
 	t.Run("no request IDs", func(t *testing.T) {
@@ -832,7 +834,7 @@ func TestToolResultPrefersInvocationForReusedID(t *testing.T) {
 	})
 	t.Run("multiple same-round candidates", func(t *testing.T) {
 		got := toolResponseMatchesByCallEvent([]event.Event{old, old, current, a})
-		require.Contains(t, got, 2)
+		require.Empty(t, got)
 	})
 }
 
@@ -1025,5 +1027,53 @@ func TestResumedAgentToolBranches(t *testing.T) {
 			toolresultround.SetSource(&wrong, source)
 			require.Equal(t, []event.Event{parent, a}, project([]event.Event{parent, a, wrong}, nil))
 		}
+	})
+}
+
+func TestLegacyResultWaitsForStrongerMatches(t *testing.T) {
+	call := func(id string, ids ...string) event.Event {
+		e := toolTranscriptTestEvent(id, id, testCallMessage(t, false, "", ids...), "")
+		e.ID = id
+		return e
+	}
+	result := func(inv, id string) event.Event {
+		return toolTranscriptTestEvent(inv, inv, model.NewToolMessage(id, "lookup", inv), model.ObjectTypeToolResponse)
+	}
+	a, c := call("A", "x"), call("C", "x")
+	late := result("resume", "x")
+	t.Run("later explicit source", func(t *testing.T) {
+		strong := result("other", "x")
+		toolresultround.SetSource(&strong, c.ID)
+		got := toolResponseMatchesByCallEvent([]event.Event{a, c, late, strong})
+		require.Equal(t, []matchedToolResponseEvent{{2, []int{0}}}, got[0])
+		require.Equal(t, []matchedToolResponseEvent{{3, []int{0}}}, got[1])
+	})
+	t.Run("no future call", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{a, late, c, result("A", "x")})
+		require.Equal(t, []matchedToolResponseEvent{{3, []int{0}}}, got[0])
+		require.Empty(t, got[2])
+	})
+	t.Run("two ambiguous results", func(t *testing.T) {
+		other := result("another", "x")
+		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{a, c, late, other}))
+		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{a, late, other}))
+	})
+	t.Run("sequential external results", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{a, late, c, result("another", "x")})
+		require.Equal(t, []matchedToolResponseEvent{{1, []int{0}}}, got[0])
+		require.Equal(t, []matchedToolResponseEvent{{3, []int{0}}}, got[2])
+	})
+	t.Run("mixed event and choice ordering", func(t *testing.T) {
+		old := call("A", "x", "y", "z")
+		mixed := result("resume", "y")
+		mixed.Choices = append(mixed.Choices, late.Choices[0])
+		got := toolResponseMatchesByCallEvent([]event.Event{old, c, mixed, result("A", "z"), result("C", "x")})
+		require.Equal(t, []matchedToolResponseEvent{{2, []int{0, 1}}, {3, []int{0}}}, got[0])
+		require.Equal(t, []matchedToolResponseEvent{{4, []int{0}}}, got[1])
+	})
+	t.Run("filtered result cannot resolve ambiguity", func(t *testing.T) {
+		got := toolResponseMatchesByCallEventFiltered([]event.Event{a, c, late, result("C", "x")},
+			func(i int, _ event.Event) bool { return i != 3 })
+		require.Empty(t, got)
 	})
 }

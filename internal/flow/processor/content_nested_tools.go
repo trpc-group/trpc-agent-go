@@ -122,7 +122,7 @@ func completedToolBranches(
 			// result in the same tail can also complete the current call.
 			w := toolExecutionWindow{callIndex + 1, match.eventIndex}
 			if _, marked := toolresultround.Source(result); !marked {
-				if callIndex != tail || !sameToolResultRound(*call, *result) {
+				if callIndex != tail || !sameToolResultRound(call, result) {
 					continue
 				}
 				// Only an explicit trigger can identify a child before the call.

@@ -4280,7 +4280,7 @@ func hasPerToolCallResultRound(
 	callEvent := events[callEventIndex]
 	for i := callEventIndex + 1; i < len(events); i++ {
 		candidate := &events[i]
-		if !sameToolResultRound(callEvent, *candidate) {
+		if !sameToolResultRound(&callEvent, candidate) {
 			continue
 		}
 		if candidate.IsUserMessage() || candidate.IsToolCallResponse() {
@@ -4293,7 +4293,7 @@ func hasPerToolCallResultRound(
 	return false
 }
 
-func sameToolResultRound(callEvent, candidate event.Event) bool {
+func sameToolResultRound(callEvent, candidate *event.Event) bool {
 	if callEvent.InvocationID == "" ||
 		callEvent.InvocationID != candidate.InvocationID {
 		return false
@@ -4379,8 +4379,9 @@ type matchedToolResponseEvent struct {
 	choiceIndices []int
 }
 
-// Prefer a pending call in the result's invocation. Older events and
-// externally supplied results may require the nearest pending call by ID.
+// Match sources and execution identities before using a bare tool call ID.
+// A late legacy result may otherwise consume a newer call whose own result
+// is still ahead in the history.
 func toolResponseMatchesByCallEvent(events []event.Event) map[int][]matchedToolResponseEvent {
 	return toolResponseMatchesByCallEventFiltered(events, nil)
 }
@@ -4391,8 +4392,8 @@ func toolResponseMatchesByCallEventFiltered(
 ) map[int][]matchedToolResponseEvent {
 	responseMatchesByCallEvent := make(map[int][]matchedToolResponseEvent)
 	pending := make(map[string][]int)
-	// Only an invocation with a displaced call can override the nearest match.
-	// Avoid scanning old calls for results supplied by a new invocation.
+	var deferred map[string][]deferredToolResult
+	// Only a displaced invocation can have a match before the last call.
 	displaced := make(map[string]bool)
 	nativeSources := make(map[string]int)
 	for i, evt := range events {
@@ -4432,14 +4433,24 @@ func toolResponseMatchesByCallEventFiltered(
 			callIndex, marked := providerActionCallIndex(evt, choice, nativeSources)
 			if !marked {
 				calls := pending[responseID]
-				pos := len(calls) - 1
+				if len(calls) == 0 {
+					continue
+				}
+				var pos int
 				if hasSource {
 					pos = toolCallPositionBySource(events, calls, source)
-				} else if pos > 0 && evt.InvocationID != "" && displaced[evt.InvocationID] {
-					pos = preferredToolCall(events, calls, &evt)
-				}
-				if pos < 0 {
-					continue
+					if pos < 0 {
+						continue
+					}
+				} else {
+					pos = toolCallPositionByRound(events, calls, &evt, displaced)
+					if pos < 0 {
+						if deferred == nil {
+							deferred = make(map[string][]deferredToolResult)
+						}
+						deferred[responseID] = append(deferred[responseID], deferredToolResult{i, choiceIndex})
+						continue
+					}
 				}
 				callIndex = calls[pos]
 				if len(calls) == 1 {
@@ -4455,7 +4466,39 @@ func toolResponseMatchesByCallEventFiltered(
 			}
 		}
 	}
+	for id, results := range deferred {
+		matchDeferredToolResults(responseMatchesByCallEvent, pending[id], results)
+	}
 	return responseMatchesByCallEvent
+}
+
+type deferredToolResult struct {
+	eventIndex, choiceIndex int
+}
+
+// Both lists are chronological. Resolve only a single remaining call that
+// precedes the result. If two calls can claim it, later bare IDs cannot
+// distinguish them either. Never let a result claim a future call.
+func matchDeferredToolResults(
+	matches map[int][]matchedToolResponseEvent,
+	calls []int,
+	results []deferredToolResult,
+) {
+	for i, result := range results {
+		if len(calls) == 0 || calls[0] >= result.eventIndex {
+			continue
+		}
+		if len(calls) > 1 && calls[1] < result.eventIndex {
+			return
+		}
+		// Two results competing for one call are equally ambiguous.
+		if i+1 < len(results) && (len(calls) == 1 || calls[1] >= results[i+1].eventIndex) {
+			return
+		}
+		call := calls[0]
+		calls = calls[1:]
+		matches[call] = appendToolResponseChoice(matches[call], result.eventIndex, result.choiceIndex)
+	}
 }
 
 func choiceHasNativeAssistantRecord(choice model.Choice) bool {
@@ -4508,17 +4551,27 @@ func toolCallPositionBySource(events []event.Event, calls []int, source string) 
 	})
 }
 
-// Override the nearest pending call only when one older call uniquely
-// matches the result's invocation and request.
-func preferredToolCall(events []event.Event, calls []int, result *event.Event) int {
+// A round is evidence only when exactly one pending call matches it.
+func toolCallPositionByRound(
+	events []event.Event, calls []int, result *event.Event, displaced map[string]bool,
+) int {
 	last := len(calls) - 1
-	chosen := last
-	for i := last; i >= 0; i-- {
-		if !sameToolResultRound(events[calls[i]], *result) {
+	if result.InvocationID == "" {
+		return -1
+	}
+	if last == 0 || !displaced[result.InvocationID] {
+		if sameToolResultRound(&events[calls[last]], result) {
+			return last
+		}
+		return -1
+	}
+	chosen := -1
+	for i, call := range calls {
+		if !sameToolResultRound(&events[call], result) {
 			continue
 		}
-		if i == last || chosen != last {
-			return last
+		if chosen >= 0 {
+			return -1
 		}
 		chosen = i
 	}
@@ -4539,16 +4592,23 @@ func appendToolResponseChoice(
 	eventIndex int,
 	choiceIndex int,
 ) []matchedToolResponseEvent {
+	// Deferred choices can precede an already matched event or belong
+	// earlier in the same event. Preserve both orders during replay.
+	pos := len(matches)
 	for i := range matches {
-		if matches[i].eventIndex != eventIndex {
-			continue
+		if matches[i].eventIndex > eventIndex {
+			pos = i
+			break
 		}
-		matches[i].choiceIndices = append(matches[i].choiceIndices, choiceIndex)
-		return matches
+		if matches[i].eventIndex == eventIndex {
+			choices := matches[i].choiceIndices
+			at, _ := slices.BinarySearch(choices, choiceIndex)
+			matches[i].choiceIndices = slices.Insert(choices, at, choiceIndex)
+			return matches
+		}
 	}
-	return append(matches, matchedToolResponseEvent{
-		eventIndex:    eventIndex,
-		choiceIndices: []int{choiceIndex},
+	return slices.Insert(matches, pos, matchedToolResponseEvent{
+		eventIndex: eventIndex, choiceIndices: []int{choiceIndex},
 	})
 }
 

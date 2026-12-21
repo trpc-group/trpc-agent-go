@@ -205,3 +205,36 @@ func TestInterruptedOrdinaryLastVisibleReply(t *testing.T) {
 		})
 	}
 }
+
+// A legacy resume used a different invocation and request, with no saved
+// source. The later C result is the first evidence that distinguishes A and C.
+func TestInterruptedLegacyResumeReusesToolID(t *testing.T) {
+	events := timedTestEvents(time.Now(),
+		toolTranscriptTestEvent("r1", "i1", testCallMessage(t, false, "", "x", "y"), ""),
+		toolTranscriptTestEvent("r2", "i2", model.NewUserMessage("second"), ""),
+		toolTranscriptTestEvent("r2", "i2", testCallMessage(t, false, "", "x", "y"), ""),
+		toolTranscriptTestEvent("resume", "resumed", model.NewToolMessage("x", "lookup", "A"), model.ObjectTypeToolResponse),
+		toolTranscriptTestEvent("r2", "i2", model.NewToolMessage("x", "lookup", "C"), model.ObjectTypeToolResponse),
+		toolTranscriptTestEvent("r2", "i2", model.NewToolMessage("y", "lookup", "D"), model.ObjectTypeToolResponse),
+	)
+	events[1].Author = "user"
+	for _, i := range []int{3, 4, 5} {
+		toolresultround.Mark(&events[i], i != 5)
+	}
+	for _, n := range []int{4, 6} {
+		inv := testInvocation(persistTestEvents(t, events[:n]), "i3", "r3", model.NewUserMessage("status"))
+		req := &model.Request{}
+		NewContentRequestProcessor().ProcessRequest(context.Background(), inv, req, nil)
+		require.Len(t, req.Messages, 8)
+		require.Contains(t, req.Messages[2].Content, "outcome is unknown")
+		if n == 4 {
+			for _, i := range []int{1, 5, 6} {
+				require.Contains(t, req.Messages[i].Content, "outcome is unknown")
+			}
+			continue
+		}
+		require.Equal(t, "A", req.Messages[1].Content)
+		require.Equal(t, "C", req.Messages[5].Content)
+		require.Equal(t, "D", req.Messages[6].Content)
+	}
+}
