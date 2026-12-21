@@ -43,6 +43,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytoken"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
@@ -612,12 +613,17 @@ func (f *Flow) resumePendingToolCalls(
 		return
 	}
 	resumed = true
-	if providerdata.ResponseRequestsActions(lastResp) && invocation.Session != nil {
+	actions := providerdata.ResponseRequestsActions(lastResp)
+	if invocation.Session != nil && (actions || !providerdata.ResponseHasData(lastResp)) {
 		invocation.Session.EventMu.RLock()
 		for i := len(invocation.Session.Events) - 1; i >= 0; i-- {
 			evt := &invocation.Session.Events[i]
 			if evt.Response == lastResp {
-				ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				if actions {
+					ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				} else {
+					ctx = processor.WithToolCallSource(ctx, invocation.InvocationID, toolresultround.CallSource(evt))
+				}
 				break
 			}
 		}
@@ -1485,6 +1491,9 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		processor.MarkProviderActionSource(llmResponseEvent)
 		// Event consumers may edit extensions as soon as the event is published.
 		sourceID = processor.ProviderActionSource(llmResponseEvent)
+	} else if response.IsToolCallResponse() && !response.IsPartial && !providerdata.ResponseHasData(response) {
+		// Event.Clone assigns a new ID. Keep the original for a later resume.
+		toolresultround.SetSource(llmResponseEvent, llmResponseEvent.ID)
 	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span

@@ -751,10 +751,15 @@ is running and the run stops before the combined result is saved, both appear
 as unknown. With `agent.WithToolResultEventPerCallEnabled(true)`, a result
 already saved for A reaches the model and only B appears as unknown.
 
-If two pending rounds reuse a call ID, LLMAgent prefers a unique match on
-invocation and request IDs. Otherwise it keeps the nearest pending call with
-that ID. Hidden synthetic error messages do not count as assistant replies
-when identifying the interrupted round.
+When `agent.WithResume(true)` executes pending ordinary calls, their results
+refer back to the original assistant event. If a newer round reuses a call ID,
+a late result still belongs to the original call. If that call is no longer
+visible, LLMAgent leaves the newer call unanswered until its own result arrives.
+
+For results without a source, including older records, LLMAgent prefers a
+unique match on invocation and request IDs, then the nearest pending call
+with the same call ID. Hidden synthetic errors do not count as assistant
+replies when identifying the interrupted round.
 
 Ordinary batches without unique, nonempty call IDs fall back to the usual
 history sanitizer. The model can still request a new call when the outcome

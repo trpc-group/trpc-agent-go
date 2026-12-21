@@ -711,7 +711,11 @@ Runner 默认合并保存并行工具的结果。如果 A 已返回、B 仍在�
 Session，模型会看到 A 和 B 都是未知。开启 `agent.WithToolResultEventPerCallEnabled(true)`
 后，如果 A 的结果已经写入 Session，模型能看到 A 的真实结果，只有 B 标为未知。
 
-多轮待完成的调用复用同一个调用 ID 时，LLMAgent 优先选择与结果的 InvocationID 和
+使用 `agent.WithResume(true)` 恢复普通工具调用时，结果会记录原始助手事件的来源。
+即使新一轮复用了调用 ID，迟到的结果仍归属于原调用。原调用已不可见时，
+新调用会继续等待自己的结果。
+
+对未记录来源的结果（包括旧版本保存的结果），LLMAgent 优先选择 InvocationID 和
 RequestID 唯一匹配的调用。无法唯一匹配时，沿用最近的同 ID 待完成调用。
 判断最后一条助手回复时，会跳过已隐藏的框架合成错误提示。
 

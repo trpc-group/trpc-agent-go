@@ -830,3 +830,61 @@ func TestToolResultPrefersInvocationForReusedID(t *testing.T) {
 		require.Contains(t, got, 2)
 	})
 }
+
+func TestToolResultSourceSurvivesReplay(t *testing.T) {
+	call := func(id string) event.Event {
+		e := toolTranscriptTestEvent(id, id, testCallMessage(t, false, "", "shared"), "")
+		e.ID = id
+		return e
+	}
+	result := func(value string) event.Event {
+		return toolTranscriptTestEvent("resume", "resume",
+			model.NewToolMessage("shared", "lookup", value), model.ObjectTypeToolResponse)
+	}
+	old, newer := call("old"), call("new")
+	resumed, current := result("first"), result("second")
+	toolresultround.SetSource(&resumed, old.ID)
+
+	t.Run("legacy call without marker", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{old, newer, resumed})
+		require.Contains(t, got, 0)
+		require.NotContains(t, got, 1)
+	})
+	toolresultround.SetSource(&old, old.ID)
+	toolresultround.SetSource(&newer, newer.ID)
+	old = *old.Clone()
+	require.NotEqual(t, "old", old.ID)
+	t.Run("clone and persistence", func(t *testing.T) {
+		// Even results with identical execution metadata can have different origins.
+		events := persistTestEvents(t, []event.Event{old, newer, resumed, current})
+		p := NewContentRequestProcessor()
+		got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(events))
+		require.Len(t, got, 4)
+		require.Equal(t, "first", got[1].Choices[0].Message.Content)
+		require.Equal(t, "second", got[3].Choices[0].Message.Content)
+	})
+	t.Run("filtered source", func(t *testing.T) {
+		got := toolResponseMatchesByCallEventFiltered([]event.Event{old, newer, resumed, current},
+			func(i int, _ event.Event) bool { return i != 0 })
+		require.Len(t, got, 1)
+		require.Equal(t, 3, got[1][0].eventIndex)
+	})
+	t.Run("already answered", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{old, newer, resumed, resumed, current})
+		require.Len(t, got[0], 1)
+		require.Equal(t, 4, got[1][0].eventIndex)
+	})
+	t.Run("source must precede the result", func(t *testing.T) {
+		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{newer, resumed, old}))
+	})
+	t.Run("different tool in the same batch", func(t *testing.T) {
+		other := call("old")
+		other.Choices[0].Message.ToolCalls[0].ID = "other"
+		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{other, newer, resumed}))
+	})
+	t.Run("invalid source", func(t *testing.T) {
+		invalid := result("invalid")
+		toolresultround.SetSource(&invalid, "")
+		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{old, newer, invalid}))
+	})
+}

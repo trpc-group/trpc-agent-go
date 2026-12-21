@@ -4066,6 +4066,10 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	for i := functionCallEventIdx + 1; i < len(events); i++ {
 		evt := &events[i]
 		if evt.IsToolResultResponse() {
+			// Pre-merging would apply one result's source to the entire tail.
+			if _, marked := toolresultround.Source(evt); marked {
+				return events
+			}
 			responseIDs := toMap(evt.GetToolResultIDs())
 			for _, callID := range functionCallIDs {
 				if responseIDs[callID] {
@@ -4414,6 +4418,7 @@ func toolResponseMatchesByCallEventFiltered(
 		if !evt.IsToolResultResponse() {
 			continue
 		}
+		source, hasSource := toolresultround.Source(&evt)
 		for choiceIndex, choice := range evt.Response.Choices {
 			responseID := toolResponseIDFromChoice(choice)
 			if responseID == "" {
@@ -4422,12 +4427,14 @@ func toolResponseMatchesByCallEventFiltered(
 			callIndex, marked := providerActionCallIndex(evt, choice, nativeSources)
 			if !marked {
 				calls := pending[responseID]
-				if len(calls) == 0 {
-					continue
-				}
 				pos := len(calls) - 1
-				if pos > 0 && evt.InvocationID != "" && displaced[evt.InvocationID] {
+				if hasSource {
+					pos = toolCallPositionBySource(events, calls, source)
+				} else if pos > 0 && evt.InvocationID != "" && displaced[evt.InvocationID] {
 					pos = preferredToolCall(events, calls, &evt)
+				}
+				if pos < 0 {
+					continue
 				}
 				callIndex = calls[pos]
 				if len(calls) == 1 {
@@ -4483,6 +4490,17 @@ func providerActionCallIndex(
 	}
 	// A marked result never falls back to an unrelated projected call.
 	return -1, true
+}
+
+// A result with an explicit source can only answer that pending call.
+// If it was filtered out or already answered, ignore the result.
+func toolCallPositionBySource(events []event.Event, calls []int, source string) int {
+	if source == "" {
+		return -1
+	}
+	return slices.IndexFunc(calls, func(i int) bool {
+		return !eventHasProviderData(events[i]) && toolresultround.CallSource(&events[i]) == source
+	})
 }
 
 // Override the nearest pending call only when one older call uniquely

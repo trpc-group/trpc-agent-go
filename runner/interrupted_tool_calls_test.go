@@ -18,7 +18,9 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -114,4 +116,106 @@ func TestCancelToolCalls_OrdinaryHistoryOnNewUserTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResumeToolCallWithReusedID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	call := func() *model.Response {
+		msg := model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "shared", Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")},
+		}}}
+		return &model.Response{Done: true, Choices: []model.Choice{{Message: msg}}}
+	}
+	answer := func() *model.Response {
+		return &model.Response{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}}
+	}
+	mdl := &sequentialModel{name: "ordinary", responses: []*model.Response{
+		call(), call(), answer(), answer(), answer(), answer(),
+	}}
+	// Both executions use the same tool, arguments and wire ID.
+	started := make(chan string, 3)
+	release := map[string]chan struct{}{"resume": make(chan struct{}), "new": make(chan struct{})}
+	lookup := function.NewFunctionTool(func(tc context.Context, _ struct{}) (string, error) {
+		inv, _ := agent.InvocationFromContext(tc)
+		id := inv.RunOptions.RequestID
+		started <- id
+		select {
+		case <-tc.Done():
+			return "", tc.Err()
+		case <-release[id]:
+			return id + " value", nil
+		}
+	}, function.WithName("lookup"), function.WithDescription("Get the current value."))
+	ag := llmagent.New("ordinary", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{lookup}))
+	replace := &testPlugin{name: "replace-result", reg: func(reg *plugin.Registry) {
+		reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e.Response != nil && e.IsToolResultResponse() {
+				replacement := *e
+				replacement.Extensions = nil
+				return &replacement, nil
+			}
+			return e, nil
+		})
+	}}
+	r := NewRunner("app", ag, WithSessionService(svc), WithPlugins(replace))
+	defer r.Close()
+	run := func(id string, msg model.Message, opts ...agent.RunOption) <-chan *event.Event {
+		t.Helper()
+		ch, err := r.Run(ctx, "u", "s", msg, append(opts, agent.WithRequestID(id))...)
+		require.NoError(t, err)
+		return ch
+	}
+	wait := func(id string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			require.Equal(t, id, got)
+		case <-ctx.Done():
+			t.Fatalf("tool did not start for %s", id)
+		}
+	}
+	// Wait for both the stored call and dispatch before advancing the next run.
+	start := func(id string) <-chan *event.Event {
+		t.Helper()
+		ch := run(id, model.NewUserMessage(id))
+		for e := range ch {
+			if e.Response != nil && e.IsToolCallResponse() {
+				wait(id)
+				return ch
+			}
+		}
+		t.Fatalf("missing tool call for %s", id)
+		return nil
+	}
+	first := start("initial")
+	require.True(t, r.(ManagedRunner).Cancel("initial"))
+	<-drainChannel(first)
+	resumed := run("resume", model.Message{}, agent.WithResume(true))
+	wait("resume")
+	newer := start("new")
+	close(release["resume"])
+	<-drainChannel(resumed)
+	check := func(id, want string) {
+		t.Helper()
+		<-drainChannel(run(id, model.NewUserMessage("status")))
+		require.NoError(t, ctx.Err())
+		requests := mdl.Requests()
+		var values []string
+		for _, msg := range requests[len(requests)-1].messages {
+			if msg.Role == model.RoleTool {
+				values = append(values, msg.Content)
+			}
+		}
+		require.Len(t, values, 2)
+		require.Contains(t, values[0], "resume value")
+		require.Contains(t, values[1], want)
+	}
+	check("early", "outcome is unknown")
+	close(release["new"])
+	<-drainChannel(newer)
+	check("final", "new value")
 }
