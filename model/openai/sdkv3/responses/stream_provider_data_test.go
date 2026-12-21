@@ -71,9 +71,8 @@ func TestStreamProviderDataUsesDoneReasoningCiphertext(t *testing.T) {
 	require.JSONEq(t, doneReasoning, string(input[1]), "the full done reasoning item is replayed without editing or re-encrypting it")
 }
 
-func TestStreamUsesCompletedOutput(t *testing.T) {
+func TestStreamReasoningReplay(t *testing.T) {
 	const message = `{"type":"message","id":"final","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer"}]}`
-	const preview = `{"type":"message","id":"preview","role":"assistant","status":"completed","content":[]}`
 	const reason = `{"type":"reasoning","id":"rs","summary":[]}`
 	const other = `{"type":"reasoning","id":"other","summary":[],"encrypted_content":"other-state"}`
 	const first = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"state-1"}`
@@ -82,7 +81,6 @@ func TestStreamUsesCompletedOutput(t *testing.T) {
 	const largeDone = `{"type":"reasoning","id":"rs","summary":[],"extension":9007199254740993,"encrypted_content":"first"}`
 	const largeFinal = `{"type":"reasoning","id":"rs","summary":[],"extension":9007199254740992,"encrypted_content":"final"}`
 	const pending = `{"type":"reasoning","id":"rs","status":"in_progress","summary":[],"encrypted_content":"unfinished"}`
-	const call = `{"type":"function_call","call_id":"call","name":"calculator","arguments":"{}"}`
 	done := func(index int, item string) string {
 		return fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, index, item)
 	}
@@ -94,15 +92,15 @@ func TestStreamUsesCompletedOutput(t *testing.T) {
 		events               []string
 		final, want, summary string
 	}{
-		{"duplicate index and changed reasoning ID", []string{done(0, other), done(0, preview)}, reason + "," + message, reason + "," + message, ""},
-		{"missing done item and changed message ID", []string{done(0, preview)}, reason + "," + message, reason + "," + message, ""},
-		{"done-only tool call", []string{done(-1, call)}, message, message, ""},
+		{"terminal-only ciphertext", nil, first + "," + message, first + "," + message, ""},
+		{"done-only ciphertext", []string{done(0, first)}, message, first + "," + message, ""},
+		{"terminal repeats only one reasoning item", []string{done(0, first), done(1, other)}, reason + "," + message, first + "," + other + "," + message, ""},
 		{"unique reasoning ID across slots", []string{done(1, changed)}, reason + "," + message, changed + "," + message, "done summary"},
 		{"repeated ID in distinct slots", []string{done(1, second), done(0, first)}, reason + "," + reason + "," + message, first + "," + second + "," + message, ""},
 		{"same ID and slot is ambiguous", []string{done(0, first), done(0, second)}, reason + "," + message, reason + "," + message, ""},
 		{"indexed and unindexed candidates", []string{done(0, first), `{"type":"response.output_item.done","item":` + second + `}`}, reason + "," + message, reason + "," + message, ""},
 		{"negative index before indexed candidate", []string{done(-1, first), done(0, second)}, reason + "," + message, reason + "," + message, ""},
-		{"overlapping but shifted slots", []string{done(0, preview), done(1, first), done(2, second)}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
+		{"overlapping but shifted slots", []string{done(1, first), done(2, second)}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
 		{"terminal omits one repeated ID", []string{done(0, first), done(1, second)}, reason + "," + message, reason + "," + message, ""},
 		{"duplicate slot invalidates other slots", []string{done(1, second), done(0, first), done(0, first)}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
 		{"slot matches but summary differs", []string{done(0, changed), done(1, second)}, reason + "," + reason + "," + message, reason + "," + second + "," + message, ""},
@@ -112,7 +110,7 @@ func TestStreamUsesCompletedOutput(t *testing.T) {
 		{"done reasoning lacks ciphertext", []string{done(0, reason)}, first + "," + message, first + "," + message, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := collectStream(t, append(tc.events, completed(tc.final))...)
+			got := collectStream(t, append(tc.events, done(3, message), completed(tc.final))...)
 			require.Len(t, got, 1)
 			require.Nil(t, got[0].Error)
 			require.True(t, got[0].Done)

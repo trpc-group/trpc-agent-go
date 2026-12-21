@@ -19,13 +19,12 @@ import (
 
 	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/require"
-	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 const emptyCompletedEvent = `{"type":"response.completed","response":{"id":"resp_terminal","status":"completed","created_at":1700000000,"output":[]}}`
 
-func TestStreamEmptyCompletionAfterOutputIsRejected(t *testing.T) {
+func TestStreamPreviewsDoNotCommitWithoutDone(t *testing.T) {
 	functionCall := `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"calculator","arguments":""}`
 	for _, tc := range []struct {
 		name           string
@@ -85,7 +84,7 @@ func TestStreamEmptyCompletionAfterOutputIsRejected(t *testing.T) {
 			if tc.wantNoPreviews {
 				require.Len(t, got, 1)
 			} else {
-				require.GreaterOrEqual(t, len(got), 2)
+				require.Len(t, got, 2)
 				preview := got[0]
 				require.True(t, preview.IsPartial)
 				require.False(t, preview.Done)
@@ -93,35 +92,42 @@ func TestStreamEmptyCompletionAfterOutputIsRejected(t *testing.T) {
 				require.Equal(t, tc.wantContent, preview.Choices[0].Delta.Content)
 				require.Equal(t, tc.wantReasoning, preview.Choices[0].Delta.ReasoningContent)
 			}
-			var terminals int
-			for _, resp := range got {
-				if resp.Done {
-					terminals++
-				}
-				require.NotEqual(t, "hello", messageContent(resp), "streamed text must not become the committed message")
-			}
-			require.Equal(t, 1, terminals)
-			respErr := requireTerminalError(t, got)
-			require.Contains(t, respErr.Message, "response.completed output is empty after streamed output")
-			require.Empty(t, got[len(got)-1].Choices)
+			checkEmptyStreamCompletion(t, got[len(got)-1])
 		})
 	}
 }
 
-func TestStreamNonEmptyCompletionRemainsAuthoritative(t *testing.T) {
-	message := `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"final"}]}`
-	got := collectStream(t,
-		`{"type":"response.output_text.delta","delta":"hello"}`,
-		`{"type":"response.completed","response":{"id":"resp_final","status":"completed","output":[`+message+`]}}`,
-	)
-	require.Equal(t, "hello", got[0].Choices[0].Delta.Content)
-	final := got[len(got)-1]
+func checkEmptyStreamCompletion(t *testing.T, final *model.Response) {
+	t.Helper()
 	require.Nil(t, final.Error)
 	require.True(t, final.Done)
 	require.False(t, final.IsPartial)
-	require.Equal(t, "final", final.Choices[0].Message.Content)
-	require.Empty(t, final.Choices[0].Message.ToolCalls)
-	require.NotNil(t, final.Choices[0].Message.ProviderData)
+	require.Len(t, final.Choices, 1)
+	msg := final.Choices[0].Message
+	require.Empty(t, msg.Content)
+	require.Empty(t, msg.ReasoningContent)
+	require.Empty(t, msg.ToolCalls)
+	require.Nil(t, msg.ProviderData)
+	require.NotNil(t, final.Choices[0].FinishReason)
+	require.Equal(t, "stop", *final.Choices[0].FinishReason)
+}
+
+func TestStreamTerminalOnlyTextAndCallsAreNotCommitted(t *testing.T) {
+	const message = `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"final"}]}`
+	const call = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{}"}`
+	const search = `{"type":"tool_search_call","execution":"client","call_id":"s","arguments":{}}`
+	for _, output := range []string{message, call, search, message + "," + call} {
+		got := collectStream(t,
+			`{"type":"response.output_text.delta","delta":"preview"}`,
+			`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+output+`],"usage":{"total_tokens":7}}}`,
+		)
+		require.Len(t, got, 2)
+		require.Equal(t, "preview", got[0].Choices[0].Delta.Content)
+		checkEmptyStreamCompletion(t, got[1])
+		require.Equal(t, "r", got[1].ID)
+		require.NotNil(t, got[1].Usage)
+		require.Equal(t, 7, got[1].Usage.TotalTokens)
+	}
 }
 
 func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
@@ -138,18 +144,17 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 		name   string
 		done   []string
 		output []string
-		want   []string // nil means the terminal itself is invalid.
+		want   []string // nil means a done item is invalid.
 	}{
-		{"preserve unknown terminal text and reasoning instead of inventing slots", []string{a, b, c}, []string{msg, changed, reason}, []string{msg, changed, reason}},
+		{"only reasoning can come from the terminal", []string{a, b, c}, []string{reason, msg, changed}, []string{reason, a, b, c}},
 		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, []string{msg, a, b}},
 		{"full membership uses done arguments", []string{a, b}, []string{a, changed}, []string{a, b}},
 		{"crossed gaps use only done calls", []string{a, b}, []string{changed, c}, []string{a, b}},
 		{"reordered calls use done order", []string{a, b, c}, []string{c, a}, []string{a, b, c}},
 		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, []string{a, msg, b}},
-		{"ambiguous chronology retains terminal-only text", []string{a, b}, []string{changed, msg, c}, []string{changed, msg, c}},
-		{"terminal only", nil, []string{b, c}, []string{b, c}},
-		{"duplicate done IDs cannot add a call", []string{a, a, b}, []string{b}, []string{b}},
-		{"invalid done does not poison terminal", []string{a, malformed, c}, []string{c}, []string{c}},
+		{"terminal-only text is ignored", []string{a, b}, []string{changed, msg, c}, []string{a, b}},
+		{"duplicate done IDs fail validation", []string{a, a, b}, []string{b}, nil},
+		{"invalid done cannot be replaced", []string{a, malformed, c}, []string{c}, nil},
 		{"unknown namespace retains the done batch", []string{unresolved, b}, []string{changed, c}, []string{unresolved, b}},
 		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, []string{a, b}},
 	} {
@@ -171,71 +176,27 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 	}
 }
 
-func TestStreamRepeatedDoneAssistantMessageWithoutStatus(t *testing.T) {
+func TestStreamUsesDoneMessageAndInfersOnlyMissingStatus(t *testing.T) {
 	const message = `{"type":"message","id":"m","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"same","annotations":[]}],"provider_extra":{"exact":9007199254740993}}`
-	const call = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{\"a\":1}"}`
-	const changedCall = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{\"a\":99}"}`
-	withStatus := func(item, status string) string {
-		return `{"status":` + status + "," + item[1:]
+	completed := `{"status":"completed",` + message[1:]
+	changed := strings.Replace(completed, `"same"`, `"changed"`, 1)
+	terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + changed + `]}}`
+	for _, item := range []string{message, completed} {
+		got := collectStream(t, `{"type":"response.output_item.done","item":`+item+`}`, terminal)
+		require.Len(t, got, 1)
+		require.Nil(t, got[0].Error)
+		msg := got[0].Choices[0].Message
+		require.Equal(t, "same", msg.Content)
+		require.JSONEq(t, "["+completed+"]", string(msg.ProviderData.Payload))
+		require.Contains(t, string(msg.ProviderData.Payload), "9007199254740993")
 	}
-	completed := withStatus(message, `"completed"`)
-	changedText := strings.Replace(message, `"same"`, `"changed"`, 1)
-	changedID := strings.Replace(message, `"id":"m"`, `"id":"other"`, 1)
-	changedNumber := strings.Replace(message, "9007199254740993", "9007199254740992", 1)
-	nonAssistant := strings.Replace(message, `"role":"assistant"`, `"role":"user"`, 1)
-	incompleteContent := strings.Replace(message, `"text":"same",`, "", 1)
-	for _, tt := range []struct {
-		name, done, terminal, wantMessage, wantCall string
-	}{
-		{"status omitted on both copies", message, message, completed, call},
-		{"status omitted only on done", message, completed, completed, call},
-		{"status omitted only on terminal", completed, message, completed, call},
-		{"terminal explicitly null", message, withStatus(message, "null"), "", ""},
-		{"terminal explicitly in progress", message, withStatus(message, `"in_progress"`), "", ""},
-		{"terminal explicitly incomplete", message, withStatus(message, `"incomplete"`), "", ""},
-		{"done explicitly null", withStatus(message, "null"), message, "", ""},
-		{"done explicitly incomplete uses the valid terminal", withStatus(message, `"incomplete"`), completed, completed, changedCall},
-		{"different text retains valid terminal", message, withStatus(changedText, `"completed"`), withStatus(changedText, `"completed"`), changedCall},
-		{"different text with no terminal status", message, changedText, "", ""},
-		{"different item id with no terminal status", message, changedID, "", ""},
-		{"different large number with no terminal status", message, changedNumber, "", ""},
-		{"non-assistant message", nonAssistant, nonAssistant, "", ""},
-		{"incomplete message content", incompleteContent, incompleteContent, "", ""},
-		{"no done message", "", message, "", ""},
+	for _, invalid := range []string{
+		strings.Replace(completed, `"completed"`, "null", 1),
+		strings.Replace(completed, `"completed"`, `"incomplete"`, 1),
+		strings.Replace(message, `"role":"assistant"`, `"role":"user"`, 1),
+		strings.Replace(message, `"text":"same",`, "", 1),
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			events := []string{`{"type":"response.output_item.done","output_index":1,"item":` + call + `}`}
-			if tt.done != "" {
-				events = append(events, `{"type":"response.output_item.done","output_index":0,"item":`+tt.done+`}`)
-			}
-			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + tt.terminal + "," + changedCall + `]}}`
-			got := collectStream(t, append(events, terminal)...)
-			if tt.wantMessage == "" {
-				requireTerminalError(t, got)
-				return
-			}
-			require.Len(t, got, 1)
-			require.Nil(t, got[0].Error)
-			require.True(t, got[0].Done)
-			payload := string(got[0].Choices[0].Message.ProviderData.Payload)
-			require.JSONEq(t, "["+tt.wantMessage+","+tt.wantCall+"]", payload)
-			require.Contains(t, payload, "9007199254740993")
-		})
-	}
-	for _, tt := range []struct {
-		name string
-		done []string
-	}{
-		{name: "terminal-only message"},
-		{name: "repeated done message without a staged function", done: []string{
-			`{"type":"response.output_item.done","output_index":0,"item":` + message + `}`,
-		}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + message + `]}}`
-			err := requireTerminalError(t, collectStream(t, append(tt.done, terminal)...))
-			require.Contains(t, err.Message, "want completed")
-		})
+		requireTerminalError(t, collectStream(t, `{"type":"response.output_item.done","item":`+invalid+`}`, terminal))
 	}
 }
 
@@ -258,92 +219,33 @@ func TestPartialTerminalDoesNotFabricateUnfinishedSibling(t *testing.T) {
 			}
 			require.Len(t, got, 1)
 			require.Nil(t, got[0].Error)
-			require.JSONEq(t, "["+a+","+b+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+			require.JSONEq(t, "["+b+","+a+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
 		})
 	}
 }
 
-func TestStreamCallSelectionDiagnostics(t *testing.T) {
-	const a = `{"type":"function_call","call_id":"a","name":"calculator","arguments":"{\"a\":1}"}`
-	const b = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":2}"}`
-	const done = `{"type":"response.output_item.done","output_index":0,"item":` + a + `}`
-	const doneB = `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`
-	const invalid = `{"type":"response.output_item.done","output_index":-1,"item":` + a + `}`
-	const delta = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{"}`
-	const terminal = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + a + `,` + b + `]}}`
-	const ambiguous = "openai/responses: selected=terminal reason=ambiguous_positions"
-	const skipped = "openai/responses: selected=done reason=missing_done skipped_slots=1"
-	for _, tc := range []struct {
-		name   string
-		events []string
-		calls  int
-		want   []string
-	}{
-		{"negative index", []string{invalid, terminal}, 2, []string{ambiguous}},
-		{"duplicate index", []string{done, done, terminal}, 2, []string{ambiguous}},
-		{"missing done", []string{done, delta, terminal}, 1, []string{skipped}},
-		{"terminal only", []string{terminal}, 2, nil},
-		{"both done", []string{done, delta, doneB, terminal}, 2, nil},
+func TestStreamDoneItemsIgnoreUnfinishedPreviewsAndIndexGaps(t *testing.T) {
+	const a = `{"type":"function_call","call_id":"a","name":"calculator","arguments":"{}"}`
+	const b = `{"type":"function_call","call_id":"b","name":"calculator","arguments":"{}"}`
+	const first = `{"type":"response.output_item.done","output_index":1,"item":` + a + `}`
+	for _, tc := range []struct{ name, frame, want string }{
+		{"added sibling", `{"type":"response.output_item.added","output_index":2,"item":` + b + `}`, a},
+		{"content part", `{"type":"response.content_part.added","output_index":0,"part":{"type":"output_text","text":""}}`, a},
+		{"argument delta", `{"type":"response.function_call_arguments.delta","item_id":"fc2","delta":"{"}`, a},
+		{"text preview", `{"type":"response.output_text.delta","delta":"partial"}`, a},
+		{"sparse index", `{"type":"response.output_item.done","output_index":2147483647,"item":` + b + `}`, a + "," + b},
+		{"same index with distinct call IDs", `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`, a + "," + b},
+		{"mixed indexing", `{"type":"response.output_item.done","item":` + b + `}`, a + "," + b},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs []string
-			previous := log.DebugfContext
-			t.Cleanup(func() { log.DebugfContext = previous })
-			log.DebugfContext = func(_ context.Context, format string, args ...any) {
-				logs = append(logs, fmt.Sprintf(format, args...))
+			for _, response := range []string{`{"id":"r"}`, `{"id":"r","output":[]}`, `{"id":"r","status":"completed","output":[` + b + `]}`} {
+				got := collectStream(t, first, tc.frame, `{"type":"response.completed","response":`+response+`}`)
+				final := got[len(got)-1]
+				require.Nil(t, final.Error)
+				require.True(t, final.Done)
+				require.Equal(t, "r", final.ID)
+				require.JSONEq(t, "["+tc.want+"]", string(final.Choices[0].Message.ProviderData.Payload))
 			}
-			got := collectStream(t, tc.events...)
-			require.Len(t, got, 1)
-			require.Nil(t, got[0].Error)
-			require.Len(t, got[0].Choices[0].Message.ToolCalls, tc.calls)
-			require.Equal(t, tc.want, logs)
-		})
-	}
-}
-
-func TestStreamCompletedEventStatusDoesNotChooseOutput(t *testing.T) {
-	const a = `{"type":"function_call","id":"fc_a","call_id":"a","name":"calculator","arguments":"{\"a\":1}"}`
-	const b = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":2}"}`
-	const c = `{"type":"function_call","id":"fc_c","call_id":"c","name":"calculator","arguments":"{\"a\":3}"}`
-	const changed = `{"type":"function_call","id":"fc_b","call_id":"b","name":"calculator","arguments":"{\"a\":99}"}`
-	const message = `{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"calculating"}]}`
-	const invalid = `{"type":"function_call","name":"calculator","arguments":"{}"}`
-	for _, tt := range []struct {
-		name                 string
-		done, terminal, want []string
-	}{
-		{"terminal omits both done calls", []string{a, message, b}, []string{message, c}, []string{a, message, b}},
-		{"same number of items", []string{a, message, b}, []string{changed, message, c}, []string{a, message, b}},
-		{"more items in terminal", []string{message, b}, []string{changed, message, c}, []string{message, b}},
-		{"terminal only", nil, []string{message, c}, []string{message, c}},
-		{"no usable done calls", []string{message, invalid}, []string{message, c}, []string{message, c}},
-		{"id and done only", []string{a, message, b}, nil, []string{a, message, b}},
-		{"id only with no observed output", nil, nil, nil},
-		{"empty output with no observed output", nil, []string{}, nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var frames []string
-			for i := len(tt.done) - 1; i >= 0; i-- {
-				frames = append(frames, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, tt.done[i]))
-			}
-			response := `{"id":"r"`
-			if tt.terminal != nil {
-				response += `,"error":null,"incomplete_details":null,"output":[` + strings.Join(tt.terminal, ",") + "]"
-			}
-			got := collectStream(t, append(frames, `{"type":"response.completed","response":`+response+`}}`)...)
-			require.Len(t, got, 1)
-			final := got[0]
-			require.Nil(t, final.Error)
-			require.True(t, final.Done)
-			require.Equal(t, "r", final.ID)
-			msg := final.Choices[0].Message
-			if len(tt.want) == 0 {
-				require.Empty(t, msg.ToolCalls)
-				require.Empty(t, msg.Content)
-				require.Nil(t, msg.ProviderData)
-				return
-			}
-			require.JSONEq(t, "["+strings.Join(tt.want, ",")+"]", string(msg.ProviderData.Payload))
 		})
 	}
 }
@@ -352,7 +254,6 @@ func TestStreamCompletedEventRejectsContradictoryOrMalformedEnvelope(t *testing.
 	const call = `{"type":"function_call","id":"fc","call_id":"c","name":"calculator","arguments":"{}"}`
 	const output = `,"output":[` + call + `]`
 	const done = `{"type":"response.output_item.done","output_index":0,"item":` + call + `}`
-	const preview = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc","delta":"{}"}`
 	for _, tt := range []struct {
 		name, response string
 		frame          string
@@ -375,7 +276,6 @@ func TestStreamCompletedEventRejectsContradictoryOrMalformedEnvelope(t *testing.
 		{"object output", `{"id":"r","output":{}}`, done},
 		{"string output", `{"id":"r","output":"[]"}`, done},
 		{"invalid output item", `{"id":"r","output":[null]}`, ""},
-		{"preview without a complete item", `{"id":"r"}`, preview},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var frames []string
@@ -409,20 +309,9 @@ func TestStreamEmptyCompletionWithoutOutputStaysValid(t *testing.T) {
 		`{"type":"response.completed","response":{"id":"resp_empty","status":"completed","created_at":1700000000,"output":[]}}`,
 	)
 	require.Len(t, got, 1)
-	final := got[0]
-	require.Nil(t, final.Error)
-	require.True(t, final.Done)
-	require.False(t, final.IsPartial)
-	require.Empty(t, final.Choices[0].Message.Content)
-	require.Empty(t, final.Choices[0].Message.ReasoningContent)
-	require.Empty(t, final.Choices[0].Message.ToolCalls)
-	require.Nil(t, final.Choices[0].Message.ProviderData)
-	require.NotNil(t, final.Choices[0].FinishReason)
-	require.Equal(t, "stop", *final.Choices[0].FinishReason)
+	checkEmptyStreamCompletion(t, got[0])
 }
 
-// The completed event is the commit boundary. A done item is the smallest
-// complete unit that may be used when that event omits its output snapshot.
 func TestStreamDoneItemsWithoutRepeatedOutput(t *testing.T) {
 	const message = `{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello"}]}`
 	const call = `{"type":"function_call","id":"fc","call_id":"call_1","name":"calculator","arguments":"{}"}`
@@ -433,11 +322,11 @@ func TestStreamDoneItemsWithoutRepeatedOutput(t *testing.T) {
 		name   string
 		events []string
 	}{
-		{"indexed, done out of order", []string{
-			`{"type":"response.output_item.done","output_index":1,"item":` + call + `}`,
+		{"indexed, message received first", []string{
 			`{"type":"response.output_text.delta","output_index":0,"delta":"earlier"}`,
 			`{"type":"response.vendor.trace","output_index":9,"item_id":"unknown"}`,
-			indexedMessage, emptyCompletedEvent,
+			indexedMessage, `{"type":"response.output_item.done","output_index":1,"item":` + call + `}`,
+			emptyCompletedEvent,
 		}},
 		{"unindexed done events, terminal only carries ID", []string{
 			`{"type":"response.output_item.done","item":` + message + `}`,
@@ -462,24 +351,15 @@ func TestStreamDoneItemsWithoutRepeatedOutput(t *testing.T) {
 	}
 }
 
-func TestStreamDoneItemsMustCoverObservedOutput(t *testing.T) {
+func TestStreamInvalidDoneItemsStillFail(t *testing.T) {
 	const call = `{"type":"function_call","id":"fc1","call_id":"one","name":"calculator","arguments":"{}"}`
-	const other = `{"type":"function_call","id":"fc2","call_id":"two","name":"calculator","arguments":"{}"}`
 	const done = `{"type":"response.output_item.done","output_index":0,"item":` + call + `}`
 	for _, tc := range []struct {
 		name  string
 		event string
 	}{
-		{"added-only sibling", `{"type":"response.output_item.added","output_index":1,"item":` + other + `}`},
-		{"content-part-only sibling", `{"type":"response.content_part.added","output_index":1,"item_id":"fc2","part":{"type":"output_text","text":""}}`},
-		{"delta-only sibling", `{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}`},
-		{"unindexed unresolved sibling", `{"type":"response.function_call_arguments.delta","item_id":"fc2","delta":"{"}`},
-		{"unattributable preview", `{"type":"response.output_text.delta","delta":"partial"}`},
-		{"duplicate slot with conflicting call", `{"type":"response.output_item.done","output_index":0,"item":` + other + `}`},
-		{"mixed indexed and unindexed done", `{"type":"response.output_item.done","item":` + other + `}`},
-		{"sparse index", `{"type":"response.output_item.done","output_index":2147483647,"item":` + other + `}`},
-		{"negative index", `{"type":"response.output_item.done","output_index":-1,"item":` + other + `}`},
-		{"null is not an omitted index", `{"type":"response.output_item.done","output_index":null,"item":` + other + `}`},
+		{"duplicate call ID", done},
+		{"arguments must be a string", `{"type":"response.output_item.done","item":{"type":"function_call","call_id":"two","name":"calculator","arguments":{}}}`},
 		{"message explicitly incomplete", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":"incomplete","content":[]}}`},
 		{"message status explicitly null", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":null,"content":[]}}`},
 		{"message text part has no text", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text"}]}}`},

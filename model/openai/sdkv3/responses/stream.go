@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -41,9 +40,6 @@ const (
 	eventResponseCancelled             = "response.cancelled"
 	eventResponseOutputTextDelta       = "response.output_text.delta"
 	eventResponseRefusalDelta          = "response.refusal.delta"
-	eventResponseFunctionCallArgsDelta = "response.function_call_arguments.delta"
-	eventResponseFunctionCallArgsDone  = "response.function_call_arguments.done"
-	eventResponseOutputItemAdded       = "response.output_item.added"
 	eventResponseOutputItemDone        = "response.output_item.done"
 	eventResponseReasoningSummaryDelta = "response.reasoning_summary_text.delta"
 	eventResponseReasoningTextDelta    = "response.reasoning_text.delta"
@@ -91,8 +87,7 @@ func (m *Model) handleStreaming(
 			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
 			return
 		}
-		terminal, keepGoing := handleStreamEvent(ctx, m.name, acc, &event, emit)
-		if !keepGoing || terminal {
+		if !handleStreamEvent(m.name, acc, &event, emit) {
 			return
 		}
 	}
@@ -112,98 +107,41 @@ type streamAccumulator struct {
 	id        string
 	created   int64
 	reasoning map[string]*reasoningCandidates
-	staged    stagedOutput
+	done      []responses.ResponseOutputItemUnion
 	// tools maps namespaced function calls in the completed response back to
 	// request tools.
 	tools *toolPlan
 }
 
+// handleStreamEvent reports whether the decoder should read another event.
 func handleStreamEvent(
-	ctx context.Context,
 	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
 	emit func(*model.Response) bool,
-) (bool, bool) {
+) bool {
 	switch event.Type {
 	case eventResponseCreated, eventResponseInProgress:
 		if event.Response.ID != "" {
 			acc.id = event.Response.ID
 			acc.created = createdUnix(&event.Response)
 		}
-		return false, true
 	case eventResponseOutputTextDelta, eventResponseRefusalDelta:
-		if event.Delta == "" {
-			return false, true
-		}
-		acc.staged.observe(event)
-		return false, emit(projectPartial(modelName, acc, event.Delta, ""))
+		return event.Delta == "" || emit(projectPartial(modelName, acc, event.Delta, ""))
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
-		if event.Delta == "" {
-			return false, true
-		}
-		acc.staged.observe(event)
-		return false, emit(projectPartial(modelName, acc, "", event.Delta))
+		return event.Delta == "" || emit(projectPartial(modelName, acc, "", event.Delta))
 	case eventResponseOutputItemDone:
 		if outputItemObserved(event.Item) {
-			acc.staged.observe(event)
+			acc.done = append(acc.done, event.Item)
+			acc.recordReasoning(event)
 		}
-		acc.recordReasoning(event)
-		return false, true
-	case eventResponseCompleted, eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
-		return handleTerminalStreamEvent(ctx, modelName, acc, event, emit)
-	case eventResponseOutputItemAdded:
-		// The item stays private until response.completed. Its presence still
-		// shows that native output was produced.
-		if outputItemObserved(event.Item) {
-			acc.staged.observe(event)
-		}
-		return false, true
-	case eventResponseFunctionCallArgsDelta:
-		if event.Delta != "" {
-			acc.staged.observe(event)
-		}
-		return false, true
-	case eventResponseFunctionCallArgsDone:
-		// Arguments stay private until a successful terminal event.
-		// A call name, argument payload, or item ID still shows that a
-		// function call was produced.
-		var legacy struct {
-			Name string `json:"name"`
-		}
-		// New SDK versions no longer declare name on this event. Preserve
-		// detection of output from compatible services that still send it.
-		_ = json.Unmarshal([]byte(event.RawJSON()), &legacy)
-		if legacy.Name != "" || event.Arguments != "" || event.ItemID != "" {
-			acc.staged.observe(event)
-		}
-		return false, true
-	default:
-		// A known item-scoped event (e.g. content_part.added) can reveal a
-		// missing sibling even though it does not produce a visible preview.
-		// Vendor extensions and keepalives cannot claim an output slot.
-		if (event.JSON.OutputIndex.Raw() != "" || event.ItemID != "") && event.AsAny() != nil {
-			acc.staged.observe(event)
-		}
-		return false, true
-	}
-}
-
-// handleTerminalStreamEvent projects a terminal stream event. A response is
-// committed only for a valid completed snapshot.
-func handleTerminalStreamEvent(
-	ctx context.Context,
-	modelName string,
-	acc *streamAccumulator,
-	event *responses.ResponseStreamEventUnion,
-	emit func(*model.Response) bool,
-) (bool, bool) {
-	switch event.Type {
 	case eventResponseCompleted:
-		return true, emit(projectCompletedStreamEvent(ctx, modelName, acc, event.Response))
+		emit(projectCompletedStreamEvent(modelName, acc, event.Response))
+		return false
 	case eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
 		if event.Response.Status != "" {
-			return true, emit(responseStatusError(&event.Response))
+			emit(responseStatusError(&event.Response))
+			return false
 		}
 		message := event.Message
 		if message == "" {
@@ -212,13 +150,13 @@ func handleTerminalStreamEvent(
 		result := apiErrorResponse(errors.New(message))
 		result.Error.Code = strPtr(event.Code)
 		result.Error.Param = strPtr(event.Param)
-		return true, emit(result)
-	default:
-		return false, true
+		emit(result)
+		return false
 	}
+	return true
 }
 
-func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
+func projectCompletedStreamEvent(modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
 	if resp.Status != responses.ResponseStatusCompleted {
 		// The completed event can establish an omitted status, independently
 		// of which output is usable. An explicit status always takes precedence.
@@ -237,24 +175,9 @@ func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *str
 		return apiErrorResponse(errors.New("openai/responses: invalid response.completed output"))
 	}
 
-	output := resp.Output
-	if len(output) == 0 {
-		var err error
-		if output, err = acc.staged.completed(); err != nil {
-			return apiErrorResponse(err)
-		}
-	} else {
-		staged := acc.staged.preferredCompletedCalls(output, acc.tools)
-		acc.selectReplayReasoning(output)
-		if staged != nil {
-			output = staged
-			// Indexed batches omit only observed slots that never received done.
-			if skipped := len(acc.staged.indexed) - len(staged); skipped > 0 {
-				log.DebugfContext(ctx, "openai/responses: selected=done reason=missing_done skipped_slots=%d", skipped)
-			}
-		} else if acc.staged.doneCalls > 0 && acc.staged.ambiguousPositions() {
-			log.DebugfContext(ctx, "openai/responses: selected=terminal reason=ambiguous_positions")
-		}
+	output, err := acc.completedOutput(resp.Output)
+	if err != nil {
+		return apiErrorResponse(err)
 	}
 	resp.Output = output
 	final, err := projectRequestResponse(&resp, modelName, acc.tools)
@@ -268,175 +191,61 @@ func absentOrNull(f respjson.Field) bool {
 	return f.Raw() == respjson.Omitted || f.Raw() == respjson.Null
 }
 
-// stagedOutput records items in case response.completed omits some or all of them.
-// A nil indexed slot is an observed item for which no full done event arrived.
-type stagedOutput struct {
-	indexed    map[int64]*responses.ResponseOutputItemUnion
-	ordered    []responses.ResponseOutputItemUnion
-	previewIDs map[string]struct{}
-	ambiguous  bool
-	doneCalls  int
-}
-
-func (s *stagedOutput) observe(e *responses.ResponseStreamEventUnion) {
-	if s.ambiguous {
-		return
-	}
-	done := e.Type == eventResponseOutputItemDone
-	if done && e.Item.Type == outputTypeFunctionCall {
-		s.doneCalls++
-	}
-	if e.JSON.OutputIndex.Raw() == "" {
-		if done {
-			s.ordered = append(s.ordered, e.Item)
-			return
-		}
-		id := firstNonEmpty(e.ItemID, e.Item.ID)
-		if id == "" {
-			s.ambiguous = true
-			return
-		}
-		if s.previewIDs == nil {
-			s.previewIDs = make(map[string]struct{})
-		}
-		s.previewIDs[id] = struct{}{}
-		return
-	}
-	if !e.JSON.OutputIndex.Valid() || e.OutputIndex < 0 {
-		s.ambiguous = true
-		return
-	}
-	if s.indexed == nil {
-		s.indexed = make(map[int64]*responses.ResponseOutputItemUnion)
-	}
-	prior, seen := s.indexed[e.OutputIndex]
-	switch {
-	case done && prior != nil:
-		s.ambiguous = true
-	case done:
-		s.indexed[e.OutputIndex] = &e.Item
-	case !seen:
-		s.indexed[e.OutputIndex] = nil
-	}
-}
-
-func (s *stagedOutput) ambiguousPositions() bool {
-	return s.ambiguous || (len(s.indexed) != 0 && len(s.ordered) != 0)
-}
-
-func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) {
-	const problem = "openai/responses: response.completed output is empty after streamed output"
-	if s.ambiguousPositions() {
-		return nil, errors.New(problem + ": ambiguous output item positions")
-	}
-	items := s.ordered
-	if len(s.indexed) != 0 {
-		// Bound allocation by the observed item count, not a wire-provided index.
-		items = make([]responses.ResponseOutputItemUnion, len(s.indexed))
-		for i := range items {
-			item := s.indexed[int64(i)]
-			if item == nil {
-				return nil, fmt.Errorf("%s: missing output_item.done at index %d", problem, i)
-			}
-			items[i] = *item
-		}
-	}
-	for i := range items {
-		delete(s.previewIDs, items[i].ID)
-	}
-	if len(s.previewIDs) != 0 {
-		return nil, errors.New(problem + ": preview without a matching output_item.done")
-	}
-	for i := range items {
-		if items[i].Type == outputTypeMessage {
-			if err := completeDoneMessage(&items[i]); err != nil {
-				return nil, fmt.Errorf("openai/responses: output_item.done at index %d: %w", i, err)
-			}
-		}
-	}
-	return items, nil
-}
-
-// preferredCompletedCalls selects an independent ordered batch, not a union
-// with terminal calls. Malformed staged items cannot replace valid terminal
-// output. The terminal's non-call items must be accounted for, so a
-// protocol ambiguity never discards visible text or provider replay state.
-func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutputItemUnion, tools *toolPlan) []responses.ResponseOutputItemUnion {
-	if s.doneCalls == 0 || s.ambiguousPositions() {
-		return nil
-	}
-	items := append([]responses.ResponseOutputItemUnion(nil), s.ordered...)
-	for _, index := range slices.Sorted(maps.Keys(s.indexed)) {
-		if item := s.indexed[index]; item != nil {
-			items = append(items, *item)
-		}
-	}
-	for i := range items {
-		if items[i].Type == outputTypeMessage && completeDoneMessage(&items[i]) != nil {
-			return nil
-		}
-	}
-	if !containsOrderedNonCalls(items, output) {
-		return nil
-	}
-	// Projection validates native items and call IDs. An unknown function is
-	// still a call: keep its identity so the tool executor can report it missing.
-	if _, _, err := projectOutput(items, tools); err != nil {
-		return nil
-	}
-	return items
-}
-
-// Every non-call terminal item must match a staged item in order. Use raw
-// typed values so provider-specific metadata and large numbers aren't dropped.
-func containsOrderedNonCalls(staged, terminal []responses.ResponseOutputItemUnion) bool {
-	stagedReasoning, terminalReasoning := reasoningIDCounts(staged), reasoningIDCounts(terminal)
-	next := 0
-	for i := range terminal {
-		item := &terminal[i]
-		if item.Type == outputTypeFunctionCall {
+// Messages and tool calls come only from done events in arrival order.
+// Only reasoning may supply additional replay state at completion.
+func (acc *streamAccumulator) completedOutput(terminal []responses.ResponseOutputItemUnion) ([]responses.ResponseOutputItemUnion, error) {
+	for i := range acc.done {
+		if acc.done[i].Type != outputTypeMessage {
 			continue
 		}
-		uniqueReason := item.ID != "" && stagedReasoning[item.ID] == 1 && terminalReasoning[item.ID] == 1
-		for next < len(staged) && !sameStagedNonCall(&staged[next], item, uniqueReason) {
-			next++
+		if err := completeDoneMessage(&acc.done[i]); err != nil {
+			return nil, fmt.Errorf("openai/responses: output_item.done at position %d: %w", i, err)
 		}
-		if next == len(staged) {
-			return false
-		}
-		next++
 	}
-	return true
+	positions, err := terminalReasoningPositions(terminal)
+	if err != nil || len(positions) == 0 {
+		return acc.done, err
+	}
+	acc.selectReplayReasoning(terminal, positions)
+	done := slices.DeleteFunc(acc.done, func(item responses.ResponseOutputItemUnion) bool {
+		return item.Type == outputTypeReasoning && len(positions[item.ID]) != 0
+	})
+	// Preserve the terminal reasoning positions, filling the other positions
+	// from done events even when the two output lists differ in length.
+	out := terminal[:0]
+	for i := range terminal {
+		if terminal[i].Type == outputTypeReasoning {
+			out = append(out, terminal[i])
+		} else if len(done) != 0 {
+			out = append(out, done[0])
+			done = done[1:]
+		}
+	}
+	return append(out, done...), nil
 }
 
-func reasoningIDCounts(items []responses.ResponseOutputItemUnion) map[string]int {
-	counts := make(map[string]int)
-	for _, item := range items {
-		if item.Type == outputTypeReasoning {
-			counts[item.ID]++
+// Check for unsupported output types even though terminal copies of
+// messages and calls never supply their contents or arguments.
+func terminalReasoningPositions(output []responses.ResponseOutputItemUnion) (map[string][]int, error) {
+	positions := make(map[string][]int)
+	for i := range output {
+		item := &output[i]
+		switch item.Type {
+		case outputTypeReasoning:
+			positions[item.ID] = append(positions[item.ID], i)
+		case outputTypeFunctionCall, outputTypeToolSearchCall, outputTypeToolSearchOutput:
+			continue
+		case outputTypeMessage:
+			for _, part := range item.Content {
+				if part.Type != contentTypeOutputText && part.Type != contentTypeRefusal {
+					return nil, fmt.Errorf("openai/responses: message item %q has unsupported content type %q", item.ID, part.Type)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("openai/responses: unsupported native item type %q", item.Type)
 		}
 	}
-	return counts
-}
-
-func sameStagedNonCall(done, terminal *responses.ResponseOutputItemUnion, uniqueReason bool) bool {
-	if done.Type != terminal.Type {
-		return false
-	}
-	if done.Type == outputTypeMessage && done.Role == string(model.RoleAssistant) &&
-		done.Status == string(responses.ResponseOutputMessageStatusCompleted) &&
-		terminal.JSON.Status.Raw() == respjson.Omitted {
-		// completeDoneMessage has checked the staged content and supplied
-		// any missing status. Compare the terminal copy without changing it.
-		return equalRawOutputItems(done, terminal, "status")
-	}
-	if done.Type == outputTypeReasoning && uniqueReason {
-		// A staged reasoning item can supply ciphertext, but must not erase
-		// ciphertext from its matching terminal item.
-		return (done.EncryptedContent != "" || terminal.EncryptedContent == "") &&
-			sameReasoningExceptCiphertext(done, terminal)
-	}
-	return equalRawOutputItems(done, terminal, "")
+	return positions, nil
 }
 
 func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
@@ -450,7 +259,7 @@ func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
 		}
 	}
 	if item.JSON.Status.Raw() != respjson.Omitted {
-		return nil // projectOutput validates explicit values; never override them.
+		return nil // projectOutput validates explicit values.
 	}
 	// The two completion events establish status. Persist only that implied
 	// field so native replay can validate this otherwise unchanged message.
@@ -508,19 +317,12 @@ func (acc *streamAccumulator) recordReasoning(event *responses.ResponseStreamEve
 
 // selectReplayReasoning keeps the terminal order and replaces only complete,
 // identifiable reasoning items with the provider's replayable done items.
-func (acc *streamAccumulator) selectReplayReasoning(output []responses.ResponseOutputItemUnion) {
-	if len(acc.reasoning) == 0 {
-		return
-	}
-	positions := make(map[string][]int)
-	for i := range output {
-		id := output[i].ID
-		if output[i].Type == outputTypeReasoning && acc.reasoning[id] != nil {
-			positions[id] = append(positions[id], i)
-		}
-	}
+func (acc *streamAccumulator) selectReplayReasoning(output []responses.ResponseOutputItemUnion, positions map[string][]int) {
 	for id, indices := range positions {
 		candidates := acc.reasoning[id]
+		if candidates == nil {
+			continue
+		}
 		if len(indices) == 1 && candidates.unique != nil {
 			final := &output[indices[0]]
 			if validCompletedItem(final) {
@@ -554,10 +356,6 @@ func (c *reasoningCandidates) covers(indices []int) bool {
 }
 
 func sameReasoningExceptCiphertext(a, b *responses.ResponseOutputItemUnion) bool {
-	return equalRawOutputItems(a, b, "encrypted_content")
-}
-
-func equalRawOutputItems(a, b *responses.ResponseOutputItemUnion, ignoreField string) bool {
 	fields := func(item *responses.ResponseOutputItemUnion) map[string]any {
 		var values map[string]any
 		decoder := json.NewDecoder(strings.NewReader(item.RawJSON()))
@@ -565,7 +363,7 @@ func equalRawOutputItems(a, b *responses.ResponseOutputItemUnion, ignoreField st
 		if err := decoder.Decode(&values); err != nil {
 			return nil
 		}
-		delete(values, ignoreField)
+		delete(values, "encrypted_content")
 		return values
 	}
 	left, right := fields(a), fields(b)

@@ -299,8 +299,11 @@ The full contract is in the
   message. Partial tool calls, partial tool-result previews, reasoning text,
   and native ProviderData payloads are not displayed as completed tool activity.
   The Runner executes those committed local calls.
-- A stream that ends without a valid completed response is an error. Partial
-  function calls from that stream are not executed.
+- Streaming providers must send `response.output_item.done` events for
+  messages and tools. A call that only appears in `response.completed`
+  will not run. If your provider sends only terminal output, use
+  `-streaming=false`. Runner waits for successful completion before executing
+  any of the calls.
 - Assistant messages carry native `ProviderData` for the next request. Its
   opaque payload is stored under `provider_data` in `Message` JSON. `Content`
   and `ReasoningContent` are editable display fields; `ToolCalls` controls

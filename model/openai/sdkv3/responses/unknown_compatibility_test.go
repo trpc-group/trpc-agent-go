@@ -114,7 +114,7 @@ func TestKeepaliveAndUnknownStreamExtensionsAreNotProjected(t *testing.T) {
 }
 
 func TestStreamSkipsUndecodableEvents(t *testing.T) {
-	const done = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}]}}`
+	const done = `{"type":"response.output_item.done","item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}}`
 	var logs []string
 	previous := log.DebugfContext
 	t.Cleanup(func() { log.DebugfContext = previous })
@@ -126,7 +126,7 @@ func TestStreamSkipsUndecodableEvents(t *testing.T) {
 		"relay processing request",
 		`{"type":"response.output_text.delta","delta":"hello"}`,
 		`{"type":"response.output_text.delta","delta":" world`,
-		done,
+		done, emptyCompletedEvent,
 		`{"type":"error","message":"late error after completion"}`,
 	)
 	require.Len(t, got, 2)
@@ -142,20 +142,27 @@ func TestStreamSkipsUndecodableEvents(t *testing.T) {
 	}, logs, "diagnostics must not include provider payloads")
 }
 
-func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
+func TestStreamUsesJSONTypeForNamedSSEEvents(t *testing.T) {
 	const preview = `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n"
 	const plain = "event: error\ndata: upstream timeout\n\n"
 	const typed = "event: error\n" + `data: {"type":"error","code":"server_error","message":"upstream timeout"}` + "\n\n"
-	const completed = `data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}]}}` + "\n\n"
-	for _, tc := range []struct{ name, tail, wantErr string }{
-		{"plain text then completion", plain + completed, ""},
-		{"plain text then EOF", plain, "stream ended before a terminal response event"},
-		{"typed error then completion", typed + completed, "upstream timeout"},
+	const done = `data: {"type":"response.output_item.done","item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}}` + "\n\n"
+	const completed = "data: " + emptyCompletedEvent + "\n\n"
+	const broken = "event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","delta":` + "\n\n"
+	for _, tc := range []struct {
+		name, stream, wantErr string
+		wantEmpty             bool
+	}{
+		{"plain text then completion", preview + plain + done + completed, "", false},
+		{"damaged named text delta", preview + broken + done + completed, "", false},
+		{"damaged text only", broken + completed, "", true},
+		{"plain text then EOF", preview + plain, "stream ended before a terminal response event", false},
+		{"typed error then completion", preview + typed + completed, "upstream timeout", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, preview+tc.tail)
+				_, _ = io.WriteString(w, tc.stream)
 			}))
 			t.Cleanup(srv.Close)
 			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
@@ -165,6 +172,11 @@ func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
 			})
 			require.NoError(t, err)
 			got := collect(t, ch)
+			if tc.wantEmpty {
+				require.Len(t, got, 1)
+				checkEmptyStreamCompletion(t, got[0])
+				return
+			}
 			require.Len(t, got, 2)
 			require.True(t, got[0].IsPartial)
 			require.Equal(t, "hello", got[0].Choices[0].Delta.Content)
@@ -180,11 +192,12 @@ func TestStreamSSEErrorEventUsesResponsesPayload(t *testing.T) {
 }
 
 func TestStreamDecodeFailureDoesNotMaskTerminalErrors(t *testing.T) {
+	requireTerminalError(t, collectStream(t, "PING", `{"error":{"message":"request denied"}}`, emptyCompletedEvent))
 	for _, tc := range []struct{ name, frame, want string }{
 		{"broken completion", `{"type":"response.completed","response":{`, "stream ended before a terminal response event"},
 		{"invalid completion", `{"type":"response.completed","response":{"id":"r","status":"completed","output":{}}}`, "invalid response.completed output"},
 		{"typed error", `{"type":"error","message":"request denied"}`, "request denied"},
-		{"untyped error", `{"error":{"message":"request denied"}}`, "stream event has no type"},
+		{"missing type", `{"delta":"missing type"}`, "stream event has no type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := collectStream(t, "not a JSON event", tc.frame)

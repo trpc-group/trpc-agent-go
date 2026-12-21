@@ -88,11 +88,11 @@ func TestSDKDefaultRetryPreservesNativeHistoryAcrossSQLiteReopen(t *testing.T) {
 					if !streaming {
 						return retryResponse(req, http.StatusOK, response, ""), nil
 					}
-					event, err := json.Marshal(map[string]any{"type": "response.completed", "response": json.RawMessage(response)})
+					stream, err := completedStream([]byte(response))
 					if err != nil {
 						return nil, err
 					}
-					result := retryResponse(req, http.StatusOK, "data: "+string(event)+"\n\n", "")
+					result := retryResponse(req, http.StatusOK, string(stream), "")
 					result.Header.Set("Content-Type", "text/event-stream")
 					return result, nil
 				})
