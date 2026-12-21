@@ -171,3 +171,6 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		TransferType: "agent_handoff",
 	}, nil
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*Tool) ToolOrigin() tool.Origin { return tool.OriginSubAgent }

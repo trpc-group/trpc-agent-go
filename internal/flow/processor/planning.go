@@ -15,6 +15,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/planner"
@@ -83,6 +84,7 @@ func (p *PlanningRequestProcessor) ProcessRequest(
 		// Check if planning instruction already exists to avoid duplication.
 		if !hasSystemMessage(req.Messages, planningInstruction) {
 			instructionMsg := model.NewSystemMessage(planningInstruction)
+			contextusage.Add(ctx, req, "system_prompt", "planning", planningInstruction)
 			req.Messages = append([]model.Message{instructionMsg}, req.Messages...)
 			log.DebugContext(
 				ctx,

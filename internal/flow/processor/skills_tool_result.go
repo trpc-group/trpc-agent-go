@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
@@ -233,16 +234,19 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		if !ok {
 			continue
 		}
+		contextusage.SkillResult(ctx, req, skillName, *msg, out)
 		msg.Content = out
 		materialized[skillName] = struct{}{}
 	}
 
+	usage := skillUsage{meter: contextusage.For(ctx, req)}
 	fallbackContent := p.buildFallbackSystemContent(
 		ctx,
 		inv,
 		repo,
 		loaded,
 		materialized,
+		&usage,
 	)
 	if fallbackContent == "" {
 		p.removeLoadedContextMessage(req)
@@ -253,6 +257,7 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		p.removeLoadedContextMessage(req)
 	} else {
 		p.upsertLoadedContextMessage(req, fallbackContent)
+		usage.record(ctx, "skills_loaded", fallbackContent, 0)
 	}
 	return loaded
 }
@@ -509,6 +514,7 @@ func (p *SkillsToolResultRequestProcessor) buildFallbackSystemContent(
 	repo skill.Repository,
 	loaded []string,
 	materialized map[string]struct{},
+	usage *skillUsage,
 ) string {
 	var missing []string
 	for _, name := range loaded {
@@ -537,6 +543,7 @@ func (p *SkillsToolResultRequestProcessor) buildFallbackSystemContent(
 			continue
 		}
 		appended = true
+		start := b.Len()
 		if strings.TrimSpace(sk.Body) != "" {
 			b.WriteString("\n[Loaded] ")
 			b.WriteString(name)
@@ -561,6 +568,7 @@ func (p *SkillsToolResultRequestProcessor) buildFallbackSystemContent(
 				appended = true
 			}
 		}
+		usage.mark(name, start, b.Len())
 	}
 	if !appended {
 		return ""

@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -142,6 +143,7 @@ func (p *PostToolRequestProcessor) ProcessRequest(
 	systemMsgIndex := findSystemMessageIndex(req.Messages)
 	if systemMsgIndex >= 0 {
 		appendPostToolPrompt(&req.Messages[systemMsgIndex], p.prompt)
+		contextusage.Add(ctx, req, "system_prompt", "post_tool", p.prompt)
 		return
 	}
 
@@ -149,6 +151,7 @@ func (p *PostToolRequestProcessor) ProcessRequest(
 		return
 	}
 
+	contextusage.Add(ctx, req, "system_prompt", "post_tool", p.prompt)
 	req.Messages = append(
 		[]model.Message{model.NewSystemMessage(p.prompt)},
 		req.Messages...,

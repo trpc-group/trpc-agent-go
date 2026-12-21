@@ -122,6 +122,11 @@ func (t *autoMemoryPollutingTool) PollutesAutoMemory() bool {
 	return true
 }
 
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (t *autoMemoryPollutingTool) ToolOrigin() tool.Origin {
+	return tool.OriginKnowledge
+}
+
 type options struct {
 	toolName            string
 	toolDescription     string

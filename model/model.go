@@ -56,6 +56,15 @@ type Model interface {
 	Info() Info
 }
 
+// TokenCounterProvider is an optional model capability for context usage
+// estimates. Wrappers can forward it when a single counter applies.
+type TokenCounterProvider interface {
+	// TokenCounter returns the explicitly configured counter, or nil to use
+	// the framework default. An implicit tailoring fallback is not a configured
+	// counter. The method and the shared counter must support concurrent use.
+	TokenCounter() TokenCounter
+}
+
 // ProviderDataProjector is an optional model capability for rebuilding message
 // fields after an AfterModel callback edits native provider data. It does not
 // change the Model interface or the behavior of messages without ProviderData.

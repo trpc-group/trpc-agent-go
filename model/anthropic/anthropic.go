@@ -67,10 +67,11 @@ type Model struct {
 	chatResponseCallback       ChatResponseCallbackFunc
 	chatChunkCallback          ChatChunkCallbackFunc
 	chatStreamCompleteCallback ChatStreamCompleteCallbackFunc
-	enableTokenTailoring       bool                    // Enable automatic token tailoring.
-	maxInputTokens             int                     // Max input tokens for token tailoring.
-	contextWindow              int                     // Context window for this model instance.
-	tokenCounter               model.TokenCounter      // Token counter for token tailoring.
+	enableTokenTailoring       bool               // Enable automatic token tailoring.
+	maxInputTokens             int                // Max input tokens for token tailoring.
+	contextWindow              int                // Context window for this model instance.
+	tokenCounter               model.TokenCounter // Token counter for token tailoring.
+	tokenCounterConfigured     bool
 	tailoringStrategy          model.TailoringStrategy // Tailoring strategy for token tailoring.
 	// Token tailoring budget parameters (instance-level overrides).
 	protocolOverheadTokens int
@@ -122,6 +123,7 @@ func New(name string, opts ...Option) *Model {
 		enableTokenTailoring:       o.enableTokenTailoring,
 		contextWindow:              o.contextWindow,
 		tokenCounter:               o.tokenCounter,
+		tokenCounterConfigured:     o.tokenCounterConfigured,
 		tailoringStrategy:          o.tailoringStrategy,
 		maxInputTokens:             o.maxInputTokens,
 		protocolOverheadTokens:     o.tokenTailoringConfig.ProtocolOverheadTokens,
@@ -135,6 +137,14 @@ func New(name string, opts ...Option) *Model {
 		cacheMessages:              o.cacheMessages,
 		showToolCallDelta:          o.showToolCallDelta,
 	}
+}
+
+// TokenCounter returns the counter set by WithTokenCounter, or nil if unset.
+func (m *Model) TokenCounter() model.TokenCounter {
+	if !m.tokenCounterConfigured {
+		return nil
+	}
+	return m.tokenCounter
 }
 
 // Info returns the model information.

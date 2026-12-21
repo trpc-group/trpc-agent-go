@@ -83,3 +83,6 @@ func (t *ListDocsTool) Call(ctx context.Context, args []byte) (any, error) {
 
 var _ tool.Tool = (*ListDocsTool)(nil)
 var _ tool.CallableTool = (*ListDocsTool)(nil)
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*ListDocsTool) ToolOrigin() tool.Origin { return tool.OriginSkill }

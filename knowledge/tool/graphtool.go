@@ -153,11 +153,11 @@ func NewGraphTraverseTool(kb knowledge.GraphKnowledge, opts ...GraphToolOption) 
 		}
 		return graphTraverseToolResult(result, req.IncludeContent), nil
 	}
-	return function.NewFunctionTool(
+	return tool.WithOrigin(function.NewFunctionTool(
 		fn,
 		function.WithName(options.toolName),
 		function.WithDescription(options.toolDescription),
-	)
+	), tool.OriginKnowledge)
 }
 
 // NewGraphFindPathsTool creates a tool for finding paths in graph knowledge.
@@ -189,11 +189,11 @@ func NewGraphFindPathsTool(kb knowledge.GraphKnowledge, opts ...GraphToolOption)
 		}
 		return graphPathToolResult(result, req.IncludeContent), nil
 	}
-	return function.NewFunctionTool(
+	return tool.WithOrigin(function.NewFunctionTool(
 		fn,
 		function.WithName(options.toolName),
 		function.WithDescription(options.toolDescription),
-	)
+	), tool.OriginKnowledge)
 }
 
 func graphTraverseToolResult(result *graph.TraverseResult, includeContent bool) *graph.TraverseResult {

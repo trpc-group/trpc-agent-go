@@ -68,7 +68,8 @@ type options struct {
 	// enableTokenTailoring enables automatic token tailoring based on model context window.
 	enableTokenTailoring bool
 	// tokenCounter count tokens for token tailoring.
-	tokenCounter model.TokenCounter
+	tokenCounter           model.TokenCounter
+	tokenCounterConfigured bool
 	// tailoringStrategy defines the strategy for token tailoring.
 	tailoringStrategy model.TailoringStrategy
 	// maxInputTokens is the max input tokens for token tailoring.
@@ -172,14 +173,15 @@ func WithContextWindow(tokens int) Option {
 	}
 }
 
-// WithTokenCounter sets the TokenCounter used for token tailoring.
-// If not provided and token limit is enabled, a SimpleTokenCounter will be used.
+// WithTokenCounter supplies the counter for opt-in context usage estimates
+// and the default tailoring strategy. Nil is ignored.
 func WithTokenCounter(counter model.TokenCounter) Option {
 	return func(opts *options) {
 		if counter == nil {
 			return
 		}
 		opts.tokenCounter = counter
+		opts.tokenCounterConfigured = true
 	}
 }
 

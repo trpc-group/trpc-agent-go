@@ -2662,3 +2662,6 @@ func (t *RunTool) saveArtifacts(
 	}
 	return refs, nil
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*RunTool) ToolOrigin() tool.Origin { return tool.OriginSkill }

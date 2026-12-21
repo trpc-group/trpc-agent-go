@@ -2705,6 +2705,38 @@ func TestRunner_EmptyMessageHandling(t *testing.T) {
 	assert.Len(t, sess.Events, 0)
 }
 
+func TestRunnerContextWindowInput(t *testing.T) {
+	m := &staticModel{name: "test", content: "OK"}
+	r := NewRunner("usage", llmagent.New("agent", llmagent.WithModel(m)))
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	run := func(sessionID, input string, history int, opts ...agent.RunOption) {
+		t.Helper()
+		var snapshot agent.ContextWindowUsage
+		opts = append(opts, agent.WithContextWindowUsage(counter, func(_ context.Context, u agent.ContextWindowUsage) {
+			snapshot = u
+		}))
+		events, err := r.Run(context.Background(), "user", sessionID, model.NewUserMessage(input), opts...)
+		require.NoError(t, err)
+		for range events {
+		}
+		counts := make(map[string]int)
+		for _, seg := range snapshot.Segments {
+			counts[seg.Source] += seg.EstimatedTokens
+		}
+		require.Equal(t, len(input), counts["current_input"])
+		require.Equal(t, history, counts["history"])
+		require.False(t, snapshot.Incomplete)
+	}
+	run("normal", "hello", 0)
+	run("normal", "second", len("helloOK"))
+	// All seed events share this invocation's IDs. Only the trailing user
+	// message represents the current input, even when the prompt repeats.
+	run("seed", "hello", len("helloOK"), agent.WithMessages([]model.Message{
+		model.NewUserMessage("hello"), model.NewAssistantMessage("OK"), model.NewUserMessage("hello"),
+	}))
+}
+
 func TestRunner_SkipAppendingSeedUserMessage(t *testing.T) {
 	sessionService := sessioninmemory.NewSessionService()
 	mockAgent := &mockAgent{name: "test-agent"}

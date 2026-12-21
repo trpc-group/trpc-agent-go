@@ -46,6 +46,7 @@ type Model struct {
 	maxInputTokens             int
 	contextWindow              int
 	tokenCounter               model.TokenCounter
+	tokenCounterConfigured     bool
 	tailoringStrategy          model.TailoringStrategy
 	tokenTailoringConfig       *model.TokenTailoringConfig
 }
@@ -107,6 +108,7 @@ func New(modelName string, opts ...Option) (*Model, error) {
 		maxInputTokens:             options.MaxInputTokens,
 		contextWindow:              options.ContextWindow,
 		tokenCounter:               options.TokenCounter,
+		tokenCounterConfigured:     options.tokenCounterConfigured,
 		tailoringStrategy:          tailoringStrategy,
 		tokenTailoringConfig:       options.TokenTailoringConfig,
 	}
@@ -192,6 +194,14 @@ func (m *Model) runChatStreamCompleteCallback(
 	}
 	defer imodel.RecoverCallbackPanic(ctx, "chat stream complete callback")
 	m.chatStreamCompleteCallback(ctx, hfRequest, streamErr)
+}
+
+// TokenCounter returns the counter set by WithTokenCounter, or nil if unset.
+func (m *Model) TokenCounter() model.TokenCounter {
+	if !m.tokenCounterConfigured {
+		return nil
+	}
+	return m.tokenCounter
 }
 
 // Info returns basic information about the model.

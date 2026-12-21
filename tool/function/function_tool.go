@@ -482,3 +482,9 @@ func unmarshalToolArgs(ctx context.Context, data []byte, v any) error {
 func (j *jsonUnmarshaler) Unmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*FunctionTool[I, O]) ToolOrigin() tool.Origin { return tool.OriginFunction }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*StreamableFunctionTool[I, O]) ToolOrigin() tool.Origin { return tool.OriginFunction }

@@ -251,7 +251,8 @@ func WithContextWindow(tokens int) Option {
 	}
 }
 
-// WithTokenCounter supplies a custom token counter for token tailoring.
+// WithTokenCounter supplies a shared counter for token tailoring and opt-in
+// context usage estimates on providers that support model.TokenCounterProvider.
 func WithTokenCounter(counter model.TokenCounter) Option {
 	return func(o *Options) {
 		o.TokenCounter = counter

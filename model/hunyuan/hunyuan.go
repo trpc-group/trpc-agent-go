@@ -46,9 +46,10 @@ type Model struct {
 	chatResponseCallback       ChatResponseCallbackFunc
 	chatChunkCallback          ChatChunkCallbackFunc
 	chatStreamCompleteCallback ChatStreamCompleteCallbackFunc
-	enableTokenTailoring       bool                    // Enable automatic token tailoring.
-	maxInputTokens             int                     // Max input tokens for token tailoring.
-	tokenCounter               model.TokenCounter      // Token counter for token tailoring.
+	enableTokenTailoring       bool               // Enable automatic token tailoring.
+	maxInputTokens             int                // Max input tokens for token tailoring.
+	tokenCounter               model.TokenCounter // Token counter for token tailoring.
+	tokenCounterConfigured     bool
 	tailoringStrategy          model.TailoringStrategy // Tailoring strategy for token tailoring.
 	// Token tailoring budget parameters (instance-level overrides).
 	protocolOverheadTokens int
@@ -110,7 +111,8 @@ type options struct {
 	// enableTokenTailoring enables automatic token tailoring based on model context window.
 	enableTokenTailoring bool
 	// tokenCounter count tokens for token tailoring.
-	tokenCounter model.TokenCounter
+	tokenCounter           model.TokenCounter
+	tokenCounterConfigured bool
 	// tailoringStrategy defines the strategy for token tailoring.
 	tailoringStrategy model.TailoringStrategy
 	// maxInputTokens is the max input tokens for token tailoring.
@@ -165,6 +167,7 @@ func New(name string, opts ...Option) *Model {
 		chatStreamCompleteCallback: o.chatStreamCompleteCallback,
 		enableTokenTailoring:       o.enableTokenTailoring,
 		tokenCounter:               o.tokenCounter,
+		tokenCounterConfigured:     o.tokenCounterConfigured,
 		tailoringStrategy:          o.tailoringStrategy,
 		maxInputTokens:             o.maxInputTokens,
 		contextWindow:              o.contextWindow,
@@ -177,6 +180,14 @@ func New(name string, opts ...Option) *Model {
 	}
 
 	return m
+}
+
+// TokenCounter returns the counter set by WithTokenCounter, or nil if unset.
+func (m *Model) TokenCounter() model.TokenCounter {
+	if !m.tokenCounterConfigured {
+		return nil
+	}
+	return m.tokenCounter
 }
 
 // Info returns the model information.

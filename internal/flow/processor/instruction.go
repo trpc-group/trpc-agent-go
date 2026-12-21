@@ -17,6 +17,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	promptstate "trpc.group/trpc-go/trpc-agent-go/internal/prompt/adapter/state"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -189,7 +190,7 @@ func (p *InstructionRequestProcessor) ProcessRequest(
 	}
 
 	// Update the request messages with processed instructions.
-	p.updateRequestMessages(req, processedInstruction, processedSystemPrompt)
+	p.updateRequestMessages(ctx, req, processedInstruction, processedSystemPrompt)
 
 	// Send a preprocessing event.
 	p.sendPreprocessingEvent(ctx, invocation, ch)
@@ -317,24 +318,27 @@ func (p *InstructionRequestProcessor) injectStateIntoContent(
 }
 
 // updateRequestMessages updates the request messages with processed instructions.
-func (p *InstructionRequestProcessor) updateRequestMessages(req *model.Request, processedInstruction, processedSystemPrompt string) {
+func (p *InstructionRequestProcessor) updateRequestMessages(ctx context.Context, req *model.Request, processedInstruction, processedSystemPrompt string) {
 	systemMsgIndex := findSystemMessageIndex(req.Messages)
 
 	if systemMsgIndex >= 0 {
-		p.updateExistingSystemMessage(req, systemMsgIndex, processedInstruction, processedSystemPrompt)
+		p.updateExistingSystemMessage(ctx, req, systemMsgIndex, processedInstruction, processedSystemPrompt)
 	} else {
 		p.createNewSystemMessage(req, processedInstruction, processedSystemPrompt)
+		contextusage.Add(ctx, req, "rules", "global_instruction", processedSystemPrompt)
+		contextusage.Add(ctx, req, "system_prompt", "instruction", processedInstruction)
 	}
 }
 
 // updateExistingSystemMessage updates an existing system message with new instructions.
 func (p *InstructionRequestProcessor) updateExistingSystemMessage(
-	req *model.Request, systemMsgIndex int, processedInstruction, processedSystemPrompt string,
+	ctx context.Context, req *model.Request, systemMsgIndex int, processedInstruction, processedSystemPrompt string,
 ) {
 	systemMsg := &req.Messages[systemMsgIndex]
 
 	if processedInstruction != "" && !containsInstruction(systemMsg.Content, processedInstruction) {
 		systemMsg.Content += "\n\n" + processedInstruction
+		contextusage.Add(ctx, req, "system_prompt", "instruction", processedInstruction)
 		log.Debugf(
 			"Instruction request processor: appended instruction to " +
 				"existing system message",
@@ -343,6 +347,7 @@ func (p *InstructionRequestProcessor) updateExistingSystemMessage(
 
 	if processedSystemPrompt != "" && !containsInstruction(systemMsg.Content, processedSystemPrompt) {
 		systemMsg.Content = processedSystemPrompt + "\n\n" + systemMsg.Content
+		contextusage.Add(ctx, req, "rules", "global_instruction", processedSystemPrompt)
 		log.Debugf(
 			"Instruction request processor: prepended system prompt to " +
 				"existing system message",

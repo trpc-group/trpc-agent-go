@@ -28,6 +28,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
@@ -162,6 +163,7 @@ type contextCompactionTailProcessor interface {
 }
 
 type contextCompactionRebuildPlan struct {
+	windowRecorder               *contextusage.Recorder
 	beforeContent                *model.Request
 	contentProcessor             *processor.ContentRequestProcessor
 	tailProcessors               []contextCompactionTailProcessor
@@ -965,6 +967,7 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 			invocation.Model = originalModel
 		}()
 	}
+	ctx, windowRecorder := contextusage.Start(ctx, invocation, llmRequest)
 	// 1. Preprocess (prepare request).
 	rebuildPlan := f.preprocess(ctx, invocation, llmRequest, eventChan)
 	if invocation.EndInvocation {
@@ -999,17 +1002,25 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 	}
 	// 2. Call LLM (get response sequence).
 	ctx, responseSeq, modelCalled, err := f.callLLM(ctx, invocation, llmRequest, callModel)
+	if modelCalled && windowRecorder != nil && err != nil {
+		windowRecorder.Finish(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var lastCompleteUsage *model.Usage
-	if modelCalled && invocation != nil && invocation.RunOptions.ExecutionTraceEnabled {
+	if modelCalled && invocation != nil && (invocation.RunOptions.ExecutionTraceEnabled || windowRecorder != nil) {
 		modelResponseSeq := responseSeq
 		responseSeq = func(yield func(*model.Response) bool) {
 			modelResponseSeq(func(response *model.Response) bool {
 				if response != nil && !response.IsPartial && response.Usage != nil {
 					usage := *response.Usage
-					lastCompleteUsage = &usage
+					if invocation.RunOptions.ExecutionTraceEnabled {
+						lastCompleteUsage = &usage
+					}
+					if windowRecorder != nil {
+						windowRecorder.ObserveUsage(&usage)
+					}
 				}
 				return yield(response)
 			})
@@ -1026,6 +1037,9 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 		span,
 		startedSpan,
 	)
+	if modelCalled && windowRecorder != nil {
+		windowRecorder.Finish(ctx)
+	}
 	if lastCompleteUsage != nil {
 		tracecapture.AddInvocationStepUsage(
 			agent.NewInvocationContext(ctx, invocation),
@@ -1857,7 +1871,10 @@ func (f *Flow) preprocess(
 			if ok &&
 				contentProcessor.AddSessionSummary &&
 				contentProcessor.TimelineFilterMode == processor.TimelineFilterAll {
+				meter := contextusage.For(ctx, llmRequest)
+				meter.Checkpoint()
 				rebuildPlan = &contextCompactionRebuildPlan{
+					windowRecorder:   meter,
 					beforeContent:    cloneRequestForContextCompaction(llmRequest),
 					contentProcessor: contentProcessor,
 				}
@@ -1914,6 +1931,7 @@ func sanitizeRequestMessages(
 		req.Tools,
 	)
 	req.Messages = result.Messages
+	contextusage.For(ctx, req).CheckSanitized(before, result.Messages)
 	summaryview.RebaseAfterTransform(
 		invocation,
 		before,
@@ -2213,6 +2231,7 @@ func (f *Flow) rebuildRequestForContextCompaction(
 	if rebuilt.Tools == nil {
 		rebuilt.Tools = make(map[string]tool.Tool)
 	}
+	rebuildPlan.windowRecorder.Rebuild(rebuilt)
 	rebuildPlan.contentProcessor.ProcessRequest(ctx, invocation, rebuilt, nil)
 	for _, tailProcessor := range rebuildPlan.tailProcessors {
 		tailProcessor.RebuildRequestForContextCompaction(
@@ -2850,6 +2869,10 @@ func (f *Flow) callLLM(
 			finalizationInstruction,
 		)
 	}
+	windowRecorder := contextusage.For(ctx, llmRequest)
+	if finalizing {
+		contextusage.Add(ctx, llmRequest, "system_prompt", "call_limit", finalizationInstruction)
+	}
 	// Run before model callbacks if they exist.
 	ctx, customResp, err := f.runBeforeModelCallbacks(ctx, invocation, llmRequest, callModel)
 	if err != nil {
@@ -2899,6 +2922,7 @@ func (f *Flow) callLLM(
 			finalizationMessage,
 		),
 	)
+	windowRecorder.Prepare(ctx, invocation, callModel)
 	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
 		ctx,
 		func(record imodelrequest.TokenTailoringRecord) {
@@ -2927,12 +2951,18 @@ func (f *Flow) callLLM(
 			)
 		},
 	)
+	reportInjection := func() {
+		if windowRecorder != nil && len(tailoringObserver.Snapshot()) > 0 {
+			windowRecorder.Tailored()
+		}
+		reportSummaryInjection(ctx, invocation, llmRequest)
+	}
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
 		// against the request as observed at that failure; do not also
 		// attach a seq finalizer.
-		reportSummaryInjection(ctx, invocation, llmRequest)
+		reportInjection()
 		return ctx, nil, true, err
 	}
 	// Eager GenerateContent has already mutated llmRequest. A lazy
@@ -2940,9 +2970,6 @@ func (f *Flow) callLLM(
 	// seq runs. Report once after the seq ends or is stopped early, and
 	// always attach that finalizer so a disabled call span cannot skip
 	// the record.
-	reportInjection := func() {
-		reportSummaryInjection(ctx, invocation, llmRequest)
-	}
 	if started {
 		finishSpanOnReturn = false
 		seq = withResponseSeqFinalizer(seq, func() {
@@ -3272,6 +3299,11 @@ func (f *Flow) runBeforeModelCallbacks(
 		return withInvocationContextIfMissing(ctx, invocation), resp, nil
 	}
 	ctx = withInvocationContextIfMissing(ctx, invocation)
+	if f.modelCallbacks != nil && len(f.modelCallbacks.BeforeModel) > 0 {
+		if meter := contextusage.For(ctx, llmRequest); meter != nil {
+			defer meter.BeforeEdit(ctx, "")()
+		}
+	}
 	newCtx, resp, err := runBeforeModelCallbacksWith(ctx, invocation, llmRequest, f.modelCallbacks, preserveTools)
 	if err != nil {
 		log.ErrorfContext(newCtx, "Before model callback failed for agent %s: %v", invocation.AgentName, err)
@@ -3352,6 +3384,7 @@ func wrapBeforeModelCallbacksWithInvocation(
 					result.Context,
 					invocationFromContextOrFallback(ctx, invocation),
 				)
+				resultCtx = contextusage.Rebind(ctx, resultCtx, args.Request)
 				clonedResult.Context = enforceCallLimitFinalizationToolFree(
 					resultCtx,
 					invocation,

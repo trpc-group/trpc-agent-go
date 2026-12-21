@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -122,7 +123,7 @@ func (p *TimeRequestProcessor) ProcessRequest(
 	timeContent := p.formatTimePrompt(currentTime)
 
 	// Add time information to the system message.
-	p.addTimeToSystemMessage(req, timeContent)
+	p.addTimeToSystemMessage(ctx, req, timeContent)
 }
 
 // SupportsContextCompactionRebuild reports that time decoration can be safely
@@ -199,13 +200,14 @@ func (p *TimeRequestProcessor) effectiveTimeFormat() string {
 }
 
 // addTimeToSystemMessage adds time information to the system message.
-func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeContent string) {
+func (p *TimeRequestProcessor) addTimeToSystemMessage(ctx context.Context, req *model.Request, timeContent string) {
 	// Find existing system message or create new one.
 	systemMsgIndex := findLastSystemMessageIndex(req.Messages)
 
 	if systemMsgIndex >= 0 {
 		// There's already a system message, check if it contains time info.
 		if !containsTimeInfo(req.Messages[systemMsgIndex].Content, timeContent) {
+			contextusage.Add(ctx, req, "system_prompt", "time", timeContent)
 			// Append time info to existing system message.
 			if req.Messages[systemMsgIndex].Content == "" {
 				req.Messages[systemMsgIndex].Content = timeContent
@@ -217,6 +219,7 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 	} else {
 		// No existing system message, create new one.
 		timeMsg := model.NewSystemMessage(timeContent)
+		contextusage.Add(ctx, req, "system_prompt", "time", timeContent)
 		req.Messages = append([]model.Message{timeMsg}, req.Messages...)
 	}
 }
