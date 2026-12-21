@@ -211,8 +211,10 @@ func (m *Model) handleNonStreaming(
 func (m *Model) requestOptions(ctx context.Context, request *model.Request) []option.RequestOption {
 	var opts []option.RequestOption
 	disabled := modelrequest.ToolsDisabled(ctx)
+	// Do not let a model-level JSON path overwrite the request's typed choice.
+	requestChoice := request != nil && hasToolChoice(request.ExtraFields)
 	for key, value := range m.extraFields {
-		if skipJSONExtraField(key, disabled) {
+		if skipJSONExtraField(key, disabled) || (requestChoice && isToolChoiceField(key)) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
@@ -243,7 +245,7 @@ func skipJSONExtraField(key string, disabled bool) bool {
 			return true
 		}
 	}
-	return key == "tool_choice" || key == extraFieldInclude
+	return key == extraFieldToolChoice || key == extraFieldInclude
 }
 
 func apiErrorResponse(err error) *model.Response {

@@ -1001,6 +1001,11 @@ paths for additional parameters such as `reasoning.summary` and `tool_choice`.
 Colon prefixes and backslash escapes are rejected. Managed model, input, tool,
 storage, and continuation fields stay protected.
 
+If `Request.ExtraFields` sets `tool_choice` or any `tool_choice.*` path, the
+request replaces the entire model-level choice. For example, setting
+`"tool_choice": "none"` for one request overrides a model default of
+`"tool_choice.type": "web_search"` without changing the declared tools.
+
 The exact field `include` is additive, unlike other extra fields where a
 request value replaces a model value. A missing value, nil, or an empty list
 adds no names. Any other value must be an array of nonempty strings, given as `[]string`, a

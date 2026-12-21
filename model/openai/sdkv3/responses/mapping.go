@@ -52,7 +52,8 @@ const (
 
 	// extraFieldInclude is the only extra-field key consumed as an additive
 	// include list. Nested and indexed paths keep the managed-field rejection.
-	extraFieldInclude = "include"
+	extraFieldInclude    = "include"
+	extraFieldToolChoice = "tool_choice"
 )
 
 var officialReasoningEfforts = map[string]shared.ReasoningEffort{
@@ -166,10 +167,13 @@ func (m *Model) buildRequestParams(
 	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
 		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
-	if err := applyToolChoice(&params, m.extraFields); err != nil {
-		return responses.ResponseNewParams{}, err
+	// Choose one source for the entire choice. Dotted paths are applied
+	// later by requestOptions and must not inherit a different tool's name.
+	choiceFields := m.extraFields
+	if hasToolChoice(request.ExtraFields) {
+		choiceFields = request.ExtraFields
 	}
-	if err := applyToolChoice(&params, request.ExtraFields); err != nil {
+	if err := applyToolChoice(&params, choiceFields); err != nil {
 		return responses.ResponseNewParams{}, err
 	}
 	return params, nil
@@ -274,11 +278,25 @@ func parseIncludeNames(raw any) ([]string, error) {
 	return names, nil
 }
 
+func isToolChoiceField(key string) bool {
+	root, _, _ := strings.Cut(key, ".")
+	return root == extraFieldToolChoice
+}
+
+func hasToolChoice(fields map[string]any) bool {
+	for key := range fields {
+		if isToolChoiceField(key) {
+			return true
+		}
+	}
+	return false
+}
+
 func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any) error {
 	if params == nil || fields == nil {
 		return nil
 	}
-	raw, ok := fields["tool_choice"]
+	raw, ok := fields[extraFieldToolChoice]
 	if !ok {
 		return nil
 	}

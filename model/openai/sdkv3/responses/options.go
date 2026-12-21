@@ -159,6 +159,9 @@ func WithClientToolSearch(handler ToolSearchHandler) Option {
 // valid. Colon prefixes and backslash escapes are rejected.
 // Managed fields such as input, tools, and previous_response_id are rejected.
 //
+// Setting "tool_choice" or any "tool_choice.*" path in Request.ExtraFields
+// replaces the entire model-level tool choice for that request.
+//
 // The exact key "include" is additive. A nil value or empty list adds no names.
 // Any other value must be an array of nonempty strings: []string, []any
 // containing strings, or another slice or array whose elements are strings.
