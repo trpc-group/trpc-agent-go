@@ -161,6 +161,51 @@ successful final response is replaced by an explicit delivery-incomplete
 terminal error. The final response or terminal error is attempted separately,
 and a warning is logged when partial or terminal events are dropped.
 
+## Deployment boundaries
+
+Each `ACPAgent` instance owns one shared local subprocess, started lazily on the
+first run. All sessions on that instance use the configured working directory,
+process environment, and process-scoped authentication. The subprocess inherits
+the host environment with `WithEnv` overrides. The adapter does not create
+per-session home directories, workspaces, or OS isolation boundaries.
+
+The complete `session.Key` separates session bindings and event routing, and
+the prompt gate serializes prompts on the same ACP Session. These mechanisms do
+not isolate files, credentials, or resource usage between sessions. Process exit
+or retirement after an unconfirmed cancellation can affect other sessions on
+the same instance. Tool permission checks apply to requests made by the external
+agent; they do not enforce an OS sandbox for the agent or its child processes.
+
+Applications can expose this adapter through a Runner and existing server
+packages such as `server/openai`, `server/a2a`, or `server/trpcagent`, while
+keeping the internal ACP connection on stdio. The application owns caller
+authentication, session access control, and the choice of which sessions may
+share an instance. Use separate instances and deployment-enforced boundaries
+when callers require independent files or credentials. This adapter provides
+no built-in instance pool, idle eviction, resource quotas, or remote ACP
+transport. There is no automatic idle process recycling.
+
+Close the `ACPAgent` explicitly when its owning application or pool releases
+it. `Runner.Close()` does not automatically close the supplied agent or agents
+created by a Runner factory. See
+[Runner resource ownership](runner.md#resource-ownership-inside-agent-factories).
+
+Persisting an ACP session ID in the framework Session Service does not persist
+the external agent's files, login cache, or conversation store. Recovery after
+moving to another process or host depends on the external agent's capabilities
+and access to its own persisted state. Prompt gates and binding locks are local
+to an adapter instance; a shared Session Service does not coordinate concurrent
+runs across service replicas.
+
+The repository's `codeexecutor/sandbox` runtime provides OS sandboxing and a
+full-duplex `StartProcess` API, but this adapter does not integrate with it.
+Configuring a sandbox code executor on another agent does not sandbox this ACP
+subprocess. Sandbox process integration and managed service deployment are
+follow-up work. See
+[sandbox backend support](https://github.com/trpc-group/trpc-agent-go/tree/main/codeexecutor/sandbox/docs)
+and the [OpenClaw sandbox service example](https://github.com/trpc-group/trpc-agent-go/tree/main/openclaw/examples/sandbox_service_execution)
+for existing runtime capabilities and deployment validation.
+
 ## Prompt content
 
 The current adapter converts:
@@ -469,6 +514,7 @@ failed invocations in both traces and metrics.
 | `WithWorkDir` | Sets the required absolute working directory. |
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithSessionAcquireTimeout` | Bounds one shared Session acquisition; defaults to five minutes. |
+| `WithEventChannelBufferSize` | Sets the default public event channel buffer; defaults to 256. |
 | `WithPromptInlineResourceMaxBytes` | Sets the raw inline file resource limit; defaults to 1 MiB, zero disables embedded files. |
 | `WithAuthMethodSelector` | Chooses an advertised Agent Auth method. |
 | `WithAuthMethodSelectorFunc` | Adapts a function to an Agent Auth selector. |

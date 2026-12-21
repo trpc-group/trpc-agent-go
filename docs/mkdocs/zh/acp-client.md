@@ -137,6 +137,38 @@ durable 投递路径，不会因为 partial 事件积压而被丢弃。如果 du
 error。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
 会记录 warning。
 
+## 部署边界
+
+每个 `ACPAgent` 实例持有一个共享的本地子进程，在首次 `Run` 时启动。该实例承载的所有
+Session 使用配置的工作目录、进程环境和进程级认证。子进程继承宿主环境，并应用
+`WithEnv` 覆盖项。适配器不会为每个 Session 创建独立 HOME、workspace 或操作系统隔离域。
+
+完整的 `session.Key` 隔离 Session binding 和事件路由，prompt gate 保证同一个 ACP
+Session 的 Prompt 串行执行。这些机制不会隔离 Session 之间的文件、凭据或资源使用。
+进程退出，或因无法确认取消完成而退役进程时，可能影响同一实例上的其他 Session。
+工具权限策略只处理外部 Agent 发起的权限请求，不会为 Agent 及其子进程建立 OS 沙箱。
+
+应用可以通过 Runner 和现有的 `server/openai`、`server/a2a` 或 `server/trpcagent`
+对外提供服务，内部 ACP 连接继续使用 stdio。调用方认证、Session 访问控制以及哪些
+Session 可以共享实例，由应用负责。如果调用方需要独立文件或凭据，应使用独立实例，
+并由部署环境落实隔离。适配器不内置实例池、空闲淘汰、资源配额或远端 ACP transport，
+也不会自动按空闲时间回收进程。
+
+应用或实例池释放实例时，应显式调用 `ACPAgent.Close`。`Runner.Close()` 不会自动关闭
+传入的 Agent 或 Runner factory 创建的 Agent。参见
+[Runner 资源所有权说明](../en/runner.md#resource-ownership-inside-agent-factories)。
+
+框架 Session Service 持久化 ACP Session ID，不会同时持久化外部 Agent 的文件、登录
+缓存或对话存储。迁移到其他进程或宿主后的恢复，取决于外部 Agent 的能力及其能否访问
+自身的持久化状态。prompt gate 和 binding lock 只在适配器实例内生效，共享 Session
+Service 不会协调不同服务副本上的并发 Run。
+
+仓库已有 `codeexecutor/sandbox` OS 沙箱和支持双向独立标准流的 `StartProcess` API，
+但当前适配器尚未与其集成。在其他 Agent 上配置 sandbox code executor，不会使这个 ACP
+子进程进入沙箱。沙箱进程接入和受管理的服务部署属于后续工作。已有能力及部署验证可参考
+[沙箱后端说明](https://github.com/trpc-group/trpc-agent-go/tree/main/codeexecutor/sandbox/docs) 和
+[OpenClaw 沙箱服务示例](https://github.com/trpc-group/trpc-agent-go/tree/main/openclaw/examples/sandbox_service_execution)。
+
 ## Prompt 内容
 
 当前适配器会把：
@@ -394,6 +426,7 @@ token 指标。`agent.WithDisableTracing(true)` 只关闭本次 Run 的 span，�
 | `WithWorkDir` | 设置必填的绝对工作目录。 |
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithSessionAcquireTimeout` | 限制单次共享 Session 获取；默认五分钟。 |
+| `WithEventChannelBufferSize` | 设置对外 event channel 的默认缓冲大小；默认 256。 |
 | `WithPromptInlineResourceMaxBytes` | 设置 inline file resource 原始数据上限；默认 1 MiB，0 表示禁用 embedded file。 |
 | `WithAuthMethodSelector` | 选择 Agent 声明的认证方法。 |
 | `WithAuthMethodSelectorFunc` | 将函数适配为认证方法 selector。 |

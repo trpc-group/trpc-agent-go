@@ -53,6 +53,20 @@ The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
 > arguments. Run this example only in a controlled workspace. Dedicated
 > examples using `clienthelper.RunOnce` do not enable this policy.
 
+## Deployment scope
+
+These examples launch a local ACP subprocess. Each `ACPAgent` instance shares
+its working directory, inherited environment, and process authentication across
+its sessions. Framework session IDs separate bindings and event routing; they
+do not create independent filesystems, credentials, or OS sandboxes.
+
+Applications exposing an ACP-backed Runner through a server must own caller
+authentication, session access control, instance sharing, and explicit
+`ACPAgent.Close()` cleanup. The adapter has no built-in instance pool, idle
+recycling, resource quotas, or integration with `codeexecutor/sandbox`. See the
+[deployment boundaries](../../docs/mkdocs/en/acp-client.md#deployment-boundaries)
+for the current contract and the scope of follow-up service deployment work.
+
 ## Interactive commands
 
 - `/close-session`: implemented by the generic example, Claude, Codex,
