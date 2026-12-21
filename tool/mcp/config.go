@@ -85,14 +85,16 @@ type ConnectionConfig struct {
 	ClientInfo mcp.Implementation `json:"client_info,omitempty"`
 }
 
-// SessionReconnectConfig defines configuration for automatic session reconnection.
+// SessionReconnectConfig configures bounded recovery of confirmed stateful HTTP
+// session rejection and locally unavailable clients before request dispatch.
+// Ambiguous operation failures do not authorize replay or session replacement.
 type SessionReconnectConfig struct {
-	// EnableAutoReconnect enables automatic session reconnection when session expires.
-	// Default: false
+	// EnableAutoReconnect enables session recovery for operations safe to retry.
+	// The zero value disables recovery.
 	EnableAutoReconnect bool `json:"enable_auto_reconnect"`
 	// MaxReconnectAttempts specifies the maximum number of reconnection attempts
-	// within the session lifecycle to prevent infinite reconnection loops.
-	// Valid range: 1-10, default: 3
+	// per operation to prevent infinite loops.
+	// The option constructors clamp this value to the range 1-10.
 	MaxReconnectAttempts int `json:"max_reconnect_attempts"`
 }
 
@@ -164,10 +166,19 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 	}
 }
 
-// WithSessionReconnect enables automatic session reconnection with specified max attempts.
-// maxAttempts: maximum number of reconnection attempts (valid range: 1-10, recommended: 3)
-// When enabled, the session manager will automatically attempt to recreate
-// the MCP session when it receives session-expired errors from the transport layer.
+// WithSessionReconnect enables bounded session recovery; maxAttempts is clamped
+// to 1-10. Recovery is disabled by default. For Streamable HTTP (including
+// streamable_http), tools/call and tools/list may retry after a confirmed HTTP
+// 404 on a single request carrying the current nonempty session ID. Local nil
+// or disconnected clients can be restored before dispatch.
+//
+// EOF, resets, response loss, and business/session keyword errors do not trigger
+// replacement or replay, including on SSE and STDIO. A failed tool may have
+// executed; inspect remote effects before deciding to invoke it again.
+// Classification depends on SDK v0.0.21 legacy HTTP status error structure and
+// outgoing HTTP traces. Missing evidence fails closed. Custom HTTP handlers must
+// faithfully report responses; handlers, SDK retries, and application/model
+// retries remain independently configured and can execute a tool more than once.
 func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Clamp to valid range
@@ -184,8 +195,10 @@ func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	}
 }
 
-// WithSessionReconnectConfig enables automatic session reconnection with custom configuration.
-// This provides full control over reconnection behavior for advanced use cases.
+// WithSessionReconnectConfig enables the same conservative session recovery as
+// WithSessionReconnect using config.MaxReconnectAttempts, clamped to 1-10.
+// It sets EnableAutoReconnect to true. See WithSessionReconnect for the recovery
+// evidence requirements and execution uncertainty boundary.
 func WithSessionReconnectConfig(config SessionReconnectConfig) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Always enable auto reconnect when using this option

@@ -1315,25 +1315,47 @@ with `llmagent.WithRefreshToolSetsOnRun(true)` or pre-load tools with
 
 ### Session Reconnection Support
 
-MCP ToolSet supports automatic session reconnection to recover from server restarts or session expiration.
+MCP ToolSet supports opt-in, bounded session recovery. Recovery is disabled by default.
 
 ```go
-// SSE/Streamable HTTP transports support session reconnection
-sseToolSet := mcp.NewMCPToolSet(
+toolSet := mcp.NewMCPToolSet(
     mcp.ConnectionConfig{
-        Transport: "sse",
-        ServerURL: "http://localhost:8080/sse",
+        Transport: "streamable",
+        ServerURL: "http://localhost:8080/mcp",
         Timeout:   10 * time.Second,
     },
-    mcp.WithSessionReconnect(3), // Enable session reconnection with max 3 attempts
+    mcp.WithSessionReconnect(3),
 )
 ```
 
-**Reconnection Features:**
+For Streamable HTTP (including `streamable_http`), `tools/call` and `tools/list`
+can recover a confirmed expired session: a single outgoing request must carry
+the current nonempty `Mcp-Session-Id`, and the SDK must report an actual HTTP 404
+through its known status error structure. The rejected request has not executed;
+a new client initializes without the old ID and retries within the configured
+bound. Every retry is classified separately: a 404 followed by response loss stops
+immediately. Local nil or disconnected clients can also recover before dispatch.
 
-- 🔄 **Auto Reconnect**: Automatically recreates session when connection loss or expiration is detected
-- 🎯 **Independent Retries**: Each tool call gets independent reconnection attempts
-- 🛡️ **Conservative Strategy**: Only triggers reconnection for clear connection/session errors to avoid infinite loops
+EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
+and business errors mentioning session keywords do not trigger replacement or
+replay. `isError` tool results remain ordinary results. This restriction applies
+to listing too: replacing a client may DELETE a healthy remote session when
+`WithSessionTermination` is enabled, even though listing itself is read-only.
+A later listing can restore a confirmed expired session for future operations;
+it does not establish whether a previous failed tool executed.
+
+This intentionally tightens legacy substring-based recovery, including SSE and
+STDIO transport failures. Potentially dispatched tool failures retain SDK error
+causes and report execution uncertainty. Reconcile remote effects before deciding
+to invoke the tool again; session recovery provides no exactly-once guarantee.
+
+Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
+and per-operation HTTP traces. Missing, changed, or duplicate session headers,
+missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
+status-like errors fail closed. Custom handlers must faithfully return responses.
+User headers, hooks, handler/factory options, and cleanup settings remain intact.
+Explicit SDK retries, handlers, and application/model retries are independent
+and can still execute a tool more than once.
 
 ### Dynamic MCP Tool Discovery (LLMAgent Option)
 

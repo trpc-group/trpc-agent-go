@@ -1245,25 +1245,40 @@ mcpToolSet := toolmcp.NewMCPToolSet(
 
 ### 会话重连支持
 
-MCP ToolSet 支持自动会话重连，当服务器重启或会话过期时自动恢复连接。
+MCP ToolSet 支持显式启用、有次数限制的会话恢复，默认关闭。
 
 ```go
-// SSE/Streamable HTTP 传输支持会话重连
-sseToolSet := mcp.NewMCPToolSet(
+toolSet := mcp.NewMCPToolSet(
     mcp.ConnectionConfig{
-        Transport: "sse",
-        ServerURL: "http://localhost:8080/sse",
+        Transport: "streamable",
+        ServerURL: "http://localhost:8080/mcp",
         Timeout:   10 * time.Second,
     },
-    mcp.WithSessionReconnect(3), // 启用会话重连，最多尝试3次
+    mcp.WithSessionReconnect(3),
 )
 ```
 
-**重连特性：**
+Streamable HTTP（包括 `streamable_http`）上的 `tools/call` 和 `tools/list`
+可恢复已确认的过期会话：单次实际发送的请求必须携带当前非空 `Mcp-Session-Id`，
+且 SDK 通过已知状态错误结构报告真实 HTTP 404。该请求被拒绝而未执行，新的
+客户端不携带旧 ID 初始化，并在配置次数内重试。每次重试独立判断证据；404 后
+若响应丢失，立即停止重试。发送前本地 nil 或已断开的客户端也可恢复。
 
-- 🔄 **自动重连**：检测到连接断开或会话过期时自动重建会话
-- 🎯 **独立重试**：每次工具调用独立计数，不会因早期失败影响后续调用
-- 🛡️ **保守策略**：仅针对明确的连接/会话错误触发重连，避免配置错误导致的无限循环
+EOF、连接重置、broken pipe、响应丢失、HTTP 500、无会话 404、工具名称和业务
+错误中的会话关键词均不触发客户端替换或重放。`isError` 工具结果仍正常返回。
+列表查询也遵守该限制：启用 `WithSessionTermination` 时，替换客户端可能 DELETE
+健康远端会话。后续列表查询可以恢复已确认过期的会话，供未来操作使用；它不能
+证明此前失败的工具是否已执行。
+
+这是对旧字符串匹配恢复语义的有意收紧，也适用于 SSE 和 STDIO 的传输错误。
+可能已经发送的工具失败保留 SDK 错误原因，并提示执行结果可能不确定。再次
+调用前应核实远端副作用；会话恢复不保证恰好执行一次。
+
+判断依赖 SDK v0.0.21 旧协议非 SSE HTTP 状态错误结构和每次操作的 HTTP trace。
+缺失、修改或重复的会话头、缺失 trace、多次 HTTP 发送、未知错误包装和 handler
+伪造的状态文案均不允许恢复。自定义 handler 必须如实返回响应。用户请求头、
+钩子、handler/factory 选项和清理设置保持有效。显式 SDK 重试、handler 及
+应用/模型重试独立配置，仍可能导致工具执行多次。
 
 ### MCP 工具的动态发现与更新（LLMAgent 配置项）
 
