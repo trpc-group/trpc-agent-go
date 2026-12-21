@@ -232,7 +232,7 @@ Server 名称会经过规范化，并且在会话内必须唯一。工具名称�
 
 所有会话 MCP server 和 ACP 客户端文件工具之间的工具名称也必须唯一。发现重名时会拒绝创建会话，并关闭已经启动的 MCP server。
 
-ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。HTTP header value 会按凭据处理，不会出现在日志或错误响应中。
+ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。MCP server 负责避免在返回的错误和工具结果中包含凭据。Adapter 不对远端响应文本进行通用凭据脱敏；这些文本可能进入日志、ACP updates 和后续模型请求。
 
 HTTP MCP URL 必须是包含非空主机名的绝对 HTTP 或 HTTPS URL。`http://:8080/mcp` 等配置会在连接任何 MCP server 前被拒绝，并返回 `Invalid params`。
 

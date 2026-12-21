@@ -232,7 +232,7 @@ Server names are normalized and must be unique within a session. Tool names are 
 
 Tool names must also be unique across all session MCP servers and ACP client file tools. A collision rejects session creation and closes any MCP servers that were already started.
 
-ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP transports are not supported. HTTP header values are treated as credentials and are not included in logs or error responses.
+ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP transports are not supported. MCP servers are responsible for keeping credentials out of returned errors and tool results. The adapter does not apply general credential redaction to remote response text, which can propagate to logs, ACP updates, and subsequent model requests.
 
 HTTP MCP URLs must be absolute HTTP or HTTPS URLs with a nonempty hostname. Configurations such as `http://:8080/mcp` are rejected with `Invalid params` before any MCP server is contacted.
 
