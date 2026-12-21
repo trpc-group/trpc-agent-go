@@ -2294,14 +2294,14 @@ func main() {
     sessionID := "demo-session"
 
     llm := responses.New("gpt-5")
-    agent := llmagent.New(
+    assistant := llmagent.New(
         "responses-chat",
         llmagent.WithModel(llm),
         llmagent.WithDescription("A concise chat assistant."),
         llmagent.WithInstruction("Answer the user's questions clearly and concisely."),
         llmagent.WithGenerationConfig(model.GenerationConfig{Stream: false}),
     )
-    r := runner.NewRunner("responses-chat-example", agent)
+    r := runner.NewRunner("responses-chat-example", assistant)
     defer r.Close()
 
     events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("Hello"))
@@ -2387,6 +2387,29 @@ go run ./tools -streaming=false
 - **Runner 运行 LLMAgent 时**，`agent.WithResume(true)` 会在执行挂起的原生工具调用前核对产生该调用的协议和模型名。此时换模型会在工具执行前报错。
 - **Graph 从 checkpoint 恢复时**，如果中断点在工具节点前，Graph 会先执行工具，随后由下一个 LLM 节点选择模型。
   工具结果写入 checkpoint 后，即使下游模型报错，从最新 checkpoint 恢复也会复用已保存的结果。显式重放工具执行前的旧 checkpoint，可能再次执行同一个工具调用。
+
+### 按次运行限制可调用的工具
+
+假设 Agent 已注册查询发票（`lookup_invoice`）和提交报销（`submit_expense`）两个工具。
+在支持 `allowed_tools` 的端点上，可以只允许模型查询发票，同时保留两份工具定义，
+提高复用提示词前缀缓存的机会。示例中的 `agent` 是 `trpc.group/trpc-go/trpc-agent-go/agent` 包。
+
+```go
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{
+        "tool_choice": map[string]any{
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": []map[string]any{{"type": "function", "name": "lookup_invoice"}},
+        },
+    }),
+)
+```
+
+`auto` 允许模型直接回答。`required` 要求每次带有该配置的模型请求都调用工具。
+如果只想调整某一步，在 `BeforeModel` 回调中整体替换本次请求的 `tool_choice`。
+需要模型直接回答时，设为 `"none"`。工具定义仍会发送给服务商，本地执行仍需鉴权。
+覆盖规则详见[适配器工具选择说明](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#choosing-a-subset-of-tools)。
 
 ### 工具搜索
 
