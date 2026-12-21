@@ -2388,6 +2388,25 @@ go run ./tools -streaming=false
 - **Graph 从 checkpoint 恢复时**，如果中断点在工具节点前，Graph 会先执行工具，随后由下一个 LLM 节点选择模型。
   工具结果写入 checkpoint 后，即使下游模型报错，从最新 checkpoint 恢复也会复用已保存的结果。显式重放工具执行前的旧 checkpoint，可能再次执行同一个工具调用。
 
+### 网页搜索
+
+在创建模型时加上 `responses.WithHostedTools(responses.WebSearch{})`，模型就可以按需搜索网页。
+搜索由服务端执行，回答和引用在同一次响应中返回。下面的示例将搜索范围限定在 Go 官方域名。
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+    }),
+)
+```
+
+框架会在完成消息的 `Message.ProviderData.Payload` 中保留 `web_search_call` 和回答里的 URL 引用。
+[聊天示例](https://github.com/trpc-group/trpc-agent-go/blob/main/examples/openairesponses/chat/main.go)
+演示了开启 `-web-search` 后如何读取这些信息。网页搜索不会进入本地的 `Message.ToolCalls`。
+如果某个用户无权使用网页搜索，请为这次运行选择未开启该能力的模型。
+处理新消息和回放历史消息都需要根模块支持 `web_search_call`。
+
 ### 工具搜索
 
 工具搜索（tool search）让模型在需要时再加载工具定义。它需要在 Responses 模型上显式开启，
@@ -2522,8 +2541,8 @@ billing := staticToolSet{
 - 每次请求都发送客户端维护的完整对话。默认 `store=false`。`WithStore(true)` 只改变提供方侧的存储。在普通的 `LLMAgent` 和 `Runner` 用法中，业务代码不需要读取或修改 `Message.ProviderData`。请把该记录视为敏感的对话状态。注册了 Responses 模型但从未选中它，不会改写已有的旧会话。
 - 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
-- 通过 `previous_response_id` 或 `conversation` 做服务端续接、工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。未知输出类型（包括托管工具调用）会直接失败。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
-- 函数调用由框架中的工具执行器处理，不使用 OpenAI 托管工具。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
+- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。未知输出类型会直接失败。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 本地函数调用由框架中的工具执行器处理。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
 - 终帧输出非空时，如果 `output_item.done` 序列包含函数调用、校验通过，且能按顺序对应终帧中除 `function_call` 外的所有条目，就优先用这批 done；否则用合法的终帧输出。要求完整的是每条入选的调用，不是每个预览都要有 done。比如 A 有 done，B 只有参数增量，终帧是 `[A, B]`，只执行 A。done 是 `[A, B]`，终帧是 `[B, C]`，就按 done 的参数执行 A 和 B，不拼两份清单。终帧输出为空时，所有已观察到的位置都要有对应的 done。
 - 遇到未注册的工具，按原 `call_id` 返回找不到工具，不换成终帧里的其他工具。选中的客户端搜索即使没在终帧里重复出现，也会调用已配置的 handler。未配置时，如果同一批流式输出里还有已注册的普通函数，就给搜索返回空的 `tool_search_output`，普通函数仍可执行。禁用工具时，搜索报错，不调 handler。
 - 历史、回调、摘要、兼容性、恢复、模块版本和发布要求见 [Responses 适配器 README](https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md)。

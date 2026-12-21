@@ -543,8 +543,8 @@ func TestNonStreamErrorsAreTerminalResponses(t *testing.T) {
 			wantType: model.ErrorTypeAPIError},
 		{name: "queued", body: `{"id":"r","status":"queued","output":[]}`,
 			wantMsg: "responses request did not complete: status queued", wantType: model.ErrorTypeAPIError},
-		{name: "unsupported output", body: `{"id":"r","status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed"}]}`,
-			wantMsg: `unsupported native item type "web_search_call"`, wantType: model.ErrorTypeAPIError},
+		{name: "unsupported output", body: `{"id":"r","status":"completed","output":[{"type":"file_search_call","id":"fs","status":"completed"}]}`,
+			wantMsg: `unsupported native item type "file_search_call"`, wantType: model.ErrorTypeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -615,8 +615,8 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
 		{name: "completed with unsupported output", events: []string{
-			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed"}]}}`,
-		}, want: `unsupported native item type "web_search_call"`},
+			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"file_search_call","id":"fs","status":"completed"}]}}`,
+		}, want: `unsupported native item type "file_search_call"`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

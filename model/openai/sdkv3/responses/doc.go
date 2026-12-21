@@ -24,6 +24,8 @@
 // supplies a local keyword handler for the request's deferred candidates.
 // Each Run borrows returned tool objects. The application owns their
 // resources and any bindings it needs to recover across Runs.
+// WithHostedTools(WebSearch{}) offers provider-executed web search. Web search
+// calls and citations remain in the completed message's native output.
 // Other hosted tools, background execution, and server-managed continuation
 // require additional runtime capabilities and are outside this adapter's contract.
 package responses

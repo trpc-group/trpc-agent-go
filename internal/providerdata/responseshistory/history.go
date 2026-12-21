@@ -25,6 +25,7 @@ const Protocol = "openai.responses"
 const (
 	Message          = "message"
 	FunctionCall     = "function_call"
+	WebSearchCall    = "web_search_call"
 	Reasoning        = "reasoning"
 	ToolSearchCall   = "tool_search_call"
 	ToolSearchOutput = "tool_search_output"
@@ -61,7 +62,7 @@ type Content struct {
 	Annotations json.RawMessage `json:"annotations"`
 }
 
-// ReadCompleted reads message, reasoning, and function call items in order.
+// ReadCompleted reads message, reasoning, function call, and web search items in order.
 // Consumers must opt into tool search so they can handle paired search results.
 func ReadCompleted(payload json.RawMessage) ([]Item, error) {
 	return readCompleted(payload, false)
@@ -114,6 +115,8 @@ func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 
 func (item *Item) validate() error {
 	switch item.Type {
+	case WebSearchCall:
+		return item.validateWebSearch()
 	case Message, Reasoning, FunctionCall, ToolSearchCall, ToolSearchOutput:
 	default:
 		return fmt.Errorf("unsupported native item type %q", item.Type)
@@ -151,6 +154,17 @@ func (item *Item) validate() error {
 		return item.validateToolSearch()
 	}
 	return nil
+}
+
+func (item *Item) validateWebSearch() error {
+	// The provider can finish a response even when a search failed.
+	// No local action or matching tool result is needed in either case.
+	switch item.Status {
+	case "", "completed", "failed", "incomplete":
+		return nil
+	default:
+		return fmt.Errorf("web_search_call item %q has nonterminal status %q", item.ID, item.Status)
+	}
 }
 
 func (item *Item) validateToolSearch() error {

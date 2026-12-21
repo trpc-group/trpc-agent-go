@@ -45,6 +45,7 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 		{"object instead of array", "{}", "must be an item array"},
 		{"invalid second item", `[{"type":"reasoning","id":"r"},42]`, "item 1: decode:"},
 		{"unknown type", `[{"type":"other"}]`, "unsupported native item type"},
+		{"pending web search", `[{"type":"web_search_call","id":"ws","status":"searching"}]`, "nonterminal status"},
 		{"missing reasoning id", `[{"type":"reasoning"}]`, "empty id"},
 		{"unfinished call", `[{"type":"function_call","status":"in_progress"}]`, "want completed"},
 		{"missing message status", `[{"type":"message","id":"m","role":"assistant"}]`, "want completed"},
@@ -59,6 +60,17 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 			require.Nil(t, items)
 		})
+	}
+}
+
+func TestReadWebSearchInCompletedResponse(t *testing.T) {
+	for _, status := range []string{"", "completed", "failed", "incomplete"} {
+		raw := `{"type":"web_search_call","id":"ws","status":"` + status + `","action":{"type":"open_page","url":"https://example.org"}}`
+		items, err := ReadCompleted(json.RawMessage("[" + raw + "]"))
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		require.Equal(t, WebSearchCall, items[0].Type)
+		require.Equal(t, raw, string(items[0].Raw))
 	}
 }
 

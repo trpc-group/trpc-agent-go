@@ -26,6 +26,7 @@ import (
 	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -99,6 +100,9 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if strings.TrimSpace(m.name) == "" {
 		return responses.ResponseNewParams{}, nil, fmt.Errorf("openai/responses: model name cannot be empty")
 	}
+	if m.hostedTools.err != nil {
+		return responses.ResponseNewParams{}, nil, m.hostedTools.err
+	}
 	if err := validateExtraFields(m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -110,7 +114,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	params, err := m.buildRequestParams(request, items, plan)
+	params, err := m.buildRequestParams(ctx, request, items, plan)
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -118,6 +122,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 }
 
 func (m *Model) buildRequestParams(
+	ctx context.Context,
 	request *model.Request,
 	items responses.ResponseInputParam,
 	plan *toolPlan,
@@ -146,15 +151,20 @@ func (m *Model) buildRequestParams(
 	if request.ReasoningEffort != nil && strings.TrimSpace(*request.ReasoningEffort) != "" {
 		params.Reasoning.Effort = officialReasoningEfforts[*request.ReasoningEffort]
 	}
-	if len(plan.params) > 0 {
-		params.Tools = plan.params
-	}
 	if request.StructuredOutput != nil {
 		format, ok := convertStructuredOutput(request.StructuredOutput)
 		if !ok {
 			return responses.ResponseNewParams{}, fmt.Errorf("openai/responses: unsupported structured output type %q", request.StructuredOutput.Type)
 		}
 		params.Text.Format = format
+	}
+	// A tool-free finalization must also suppress model-level declarations
+	// and forced choices, which are absent from request.Tools.
+	if modelrequest.ToolsDisabled(ctx) {
+		return params, nil
+	}
+	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
+		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err
@@ -283,6 +293,12 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		}
 	case map[string]any:
 		typ, _ := value["type"].(string)
+		if typ == "web_search" && len(value) == 1 {
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfHostedTool: &responses.ToolChoiceTypesParam{Type: "web_search"},
+			}
+			return nil
+		}
 		name, _ := value["name"].(string)
 		if (typ == "" || typ == "function") && strings.TrimSpace(name) != "" {
 			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{

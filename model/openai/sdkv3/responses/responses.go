@@ -37,6 +37,7 @@ type Model struct {
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	extraFields               map[string]any
+	hostedTools               hostedTools
 	toolSearch                toolSearchConfig
 }
 
@@ -66,6 +67,7 @@ func New(name string, opts ...Option) *Model {
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
+		hostedTools:               o.hostedTools,
 		toolSearch:                o.toolSearch,
 	}
 }
@@ -140,7 +142,7 @@ func (m *Model) GenerateContent(
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := m.requestOptions(request)
+	reqOpts := m.requestOptions(ctx, request)
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -206,10 +208,11 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(request *model.Request) []option.RequestOption {
+func (m *Model) requestOptions(ctx context.Context, request *model.Request) []option.RequestOption {
 	var opts []option.RequestOption
+	disabled := modelrequest.ToolsDisabled(ctx)
 	for key, value := range m.extraFields {
-		if skipJSONExtraField(key) {
+		if skipJSONExtraField(key, disabled) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
@@ -218,7 +221,7 @@ func (m *Model) requestOptions(request *model.Request) []option.RequestOption {
 		return opts
 	}
 	for key, value := range request.ExtraFields {
-		if skipJSONExtraField(key) {
+		if skipJSONExtraField(key, disabled) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
@@ -232,7 +235,14 @@ func (m *Model) requestOptions(request *model.Request) []option.RequestOption {
 // skipJSONExtraField reports keys consumed while building typed parameters.
 // Applying them again with sjson would replace those typed values. In
 // particular, a raw include value would discard the merged include list.
-func skipJSONExtraField(key string) bool {
+func skipJSONExtraField(key string, disabled bool) bool {
+	if disabled {
+		// A path such as tool_choice.type must not re-enable a forced tool.
+		root, _, _ := strings.Cut(key, ".")
+		if modelrequest.IsToolControlField(root) {
+			return true
+		}
+	}
 	return key == "tool_choice" || key == extraFieldInclude
 }
 

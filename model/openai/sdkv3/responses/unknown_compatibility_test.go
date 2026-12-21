@@ -119,8 +119,8 @@ func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.
 	}{
 		{
 			name: "output item",
-			item: `{"type":"web_search_call","id":"ws_1","status":"completed","call_id":"call_fake","name":"calculator","arguments":"{}"}`,
-			want: `unsupported native item type "web_search_call"`,
+			item: `{"type":"file_search_call","id":"fs_1","status":"completed","call_id":"call_fake","name":"calculator","arguments":"{}"}`,
+			want: `unsupported native item type "file_search_call"`,
 		},
 		{
 			name: "nested content part",

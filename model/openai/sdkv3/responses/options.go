@@ -42,6 +42,7 @@ type options struct {
 	httpClientOptions         []model.HTTPClientOption
 	openaiOptions             []option.RequestOption
 	extraFields               map[string]any
+	hostedTools               hostedTools
 	toolSearch                toolSearchConfig
 }
 

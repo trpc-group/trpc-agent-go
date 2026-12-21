@@ -105,13 +105,56 @@ recovery contract.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-Only `message`, `reasoning`, `function_call`, `tool_search_call`, and
-`tool_search_output` output item types are supported; the tool search items
-are described in [Tool search](#tool-search). Unknown output types fail
-explicitly, including hosted-tool calls. Audio/video input, other hosted tools,
+Supported output items are `message`, `reasoning`, `function_call`,
+`web_search_call`, `tool_search_call`, and `tool_search_output`.
+Unknown output types fail explicitly. Audio/video input, other hosted tools,
 background execution, approval interactions, `conversation`,
 `previous_response_id`, and provider compaction are outside this initial
 contract. Unsupported Chat-specific parameters fail validation.
+
+## Web search
+
+Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
+provider search the web. The zero value declares only `{"type":"web_search"}`.
+The provider executes the search. It requires no local tool registration,
+callback, or `function_call_output`. [Tool search](#tool-search) discovers
+local tools and can be enabled independently on the same model.
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+        SearchContextSize: "low",
+    }),
+)
+```
+
+- `Filters` accepts `AllowedDomains` and `BlockedDomains`. Omit the URL scheme.
+  `UserLocation` supplies an approximate location. Leave `ExternalWebAccess`
+  nil for the provider default, or pass a pointer to false for cache-only search.
+- `WebSearch.ExtraFields` supplies additional JSON keys on the tool itself.
+  `WithExtraFields` sets request fields. For example, use
+  `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
+  to require a web search for that request. A model-level choice applies to
+  every step. A tool-free finalization omits the declaration and choice.
+- The provider may use search queries derived from the conversation. Local
+  function permissions and callbacks do not intercept hosted searches.
+  Select a model without web search for runs that must not offer it.
+
+Streaming and non-streaming completions retain the ordered `web_search_call`
+items and `url_citation` annotations in `Message.ProviderData.Payload`.
+They are replayed with the original reasoning and answer even when a later
+request no longer offers web search. Use a root framework version whose
+Responses history reader recognizes `web_search_call` before deploying the adapter.
+
+The [chat example](../../../../examples/openairesponses/chat/main.go) decodes
+the payload as the SDK's output item array. Display citations as prominent,
+clickable links in the corresponding text. Their offsets refer to the original
+text, so avoid applying them to a rewritten answer. To also request the sources
+consulted during a search, set
+`responses.WithExtraFields(map[string]any{"include": []string{"web_search_call.action.sources"}})`.
+These sources can include pages the answer did not cite.
+See the [OpenAI web search guide](https://developers.openai.com/api/docs/guides/tools-web-search).
 
 ## Tool search
 
