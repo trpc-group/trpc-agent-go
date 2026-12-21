@@ -76,7 +76,7 @@ func (p *ContentRequestProcessor) bindToolRounds(
 		if !p.canMatchToolRound(*evt, inv, filter) || !turns.supersedes(evt, i) {
 			continue
 		}
-		if len(evt.Choices) != 1 {
+		if len(evt.Choices) != 1 || p.omitsSyntheticErrorEvent(evt) {
 			continue
 		}
 		msg := &evt.Choices[0].Message

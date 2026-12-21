@@ -769,3 +769,64 @@ func TestLatestToolResultWithNestedWork(t *testing.T) {
 		}
 	}
 }
+
+func TestToolResultPrefersInvocationForReusedID(t *testing.T) {
+	call := func(inv string, ids ...string) event.Event {
+		return toolTranscriptTestEvent("req-"+inv, inv, testCallMessage(t, false, "", ids...), "")
+	}
+	result := func(inv, id, content string) event.Event {
+		return toolTranscriptTestEvent("req-"+inv, inv, model.NewToolMessage(id, "lookup", content), model.ObjectTypeToolResponse)
+	}
+	p := NewContentRequestProcessor()
+	old, current := call("a", "x"), call("c", "x")
+	a, c := result("a", "x", "A"), result("c", "x", "C")
+	for _, tc := range []struct {
+		name   string
+		events []event.Event
+		want   []string
+	}{
+		{"late first", []event.Event{old, current, a, c}, []string{"C"}},
+		{"current first", []event.Event{old, current, c, a}, []string{"C"}},
+		{"mixed tail", []event.Event{old, call("c", "x", "y"), result("c", "y", "Y"), a, c}, []string{"Y", "C"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(tc.events))
+			require.Len(t, got, 4)
+			require.Equal(t, "A", got[1].Choices[0].Message.Content)
+			var values []string
+			for _, choice := range got[3].Choices {
+				values = append(values, choice.Message.Content)
+			}
+			require.Equal(t, tc.want, values)
+		})
+	}
+	for _, tc := range []struct{ name, inv, req string }{
+		{"no metadata", "", ""},
+		{"external result", "resume", "new-request"},
+		{"conflicting request", "a", "other-request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := c
+			r.InvocationID, r.RequestID = tc.inv, tc.req
+			got := p.rearrangeAsyncFuncRespHist([]event.Event{old, current, r})
+			require.Len(t, got, 3)
+			require.Equal(t, current, got[1])
+			require.Equal(t, "C", got[2].Choices[0].Message.Content)
+		})
+	}
+	t.Run("no request IDs", func(t *testing.T) {
+		first, second, late := old, current, a
+		first.RequestID, second.RequestID, late.RequestID = "", "", ""
+		got := toolResponseMatchesByCallEvent([]event.Event{first, second, late})
+		require.Contains(t, got, 0)
+		require.NotContains(t, got, 1)
+	})
+	t.Run("duplicate ID in one batch is consumed once", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{call("a", "x", "x"), a, a})
+		require.Len(t, got[0], 1)
+	})
+	t.Run("multiple same-round candidates", func(t *testing.T) {
+		got := toolResponseMatchesByCallEvent([]event.Event{old, old, current, a})
+		require.Contains(t, got, 2)
+	})
+}

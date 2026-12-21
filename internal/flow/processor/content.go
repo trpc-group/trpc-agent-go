@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -4071,12 +4072,41 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	resultEvents := make([]event.Event, functionCallEventIdx+1)
 	copy(resultEvents, events[:functionCallEventIdx+1])
 
+	// Merging keeps only the first event's metadata. When an ID is reused,
+	// let the async matcher bind mixed results before merging them.
+	if mixedToolResultOrigins(functionResponseEvents) &&
+		hasEarlierToolCallID(events[:functionCallEventIdx], functionCallIDs) {
+		return append(resultEvents, functionResponseEvents...)
+	}
 	if len(functionResponseEvents) > 0 {
 		mergedEvent := p.mergeFunctionResponseEventsWithSources(functionResponseEvents, sources)
 		resultEvents = append(resultEvents, mergedEvent)
 	}
 
 	return resultEvents
+}
+
+func mixedToolResultOrigins(results []event.Event) bool {
+	for i := 1; i < len(results); i++ {
+		if results[i].InvocationID != results[0].InvocationID || results[i].RequestID != results[0].RequestID {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEarlierToolCallID(events []event.Event, ids []string) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		if !events[i].IsToolCallResponse() {
+			continue
+		}
+		for _, id := range events[i].GetToolCallIDs() {
+			if slices.Contains(ids, id) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rearrangeEventsForAsyncFunctionResponsesInHistory rearranges the async function_response events in the history.
@@ -4327,18 +4357,13 @@ func compareToolResultChoiceOrder(
 	return leftOrder < rightOrder
 }
 
-type pendingToolCallRound struct {
-	eventIndex int
-	pendingIDs map[string]struct{}
-}
-
 type matchedToolResponseEvent struct {
 	eventIndex    int
 	choiceIndices []int
 }
 
-// toolResponseMatchesByCallEvent matches tool-result choices to the nearest
-// preceding tool-call round that is still waiting for the result ID.
+// Prefer a pending call in the result's invocation. Older events and
+// externally supplied results may require the nearest pending call by ID.
 func toolResponseMatchesByCallEvent(events []event.Event) map[int][]matchedToolResponseEvent {
 	return toolResponseMatchesByCallEventFiltered(events, nil)
 }
@@ -4348,7 +4373,10 @@ func toolResponseMatchesByCallEventFiltered(
 	includeEvent func(int, event.Event) bool,
 ) map[int][]matchedToolResponseEvent {
 	responseMatchesByCallEvent := make(map[int][]matchedToolResponseEvent)
-	var pendingCallRounds []pendingToolCallRound
+	pending := make(map[string][]int)
+	// Only an invocation with a displaced call can override the nearest match.
+	// Avoid scanning old calls for results supplied by a new invocation.
+	displaced := make(map[string]bool)
 	nativeSources := make(map[string]int)
 	for i, evt := range events {
 		evt := evt
@@ -4359,14 +4387,20 @@ func toolResponseMatchesByCallEventFiltered(
 			nativeSources[source] = i
 		}
 		if evt.IsToolCallResponse() {
-			ids := evt.GetToolCallIDs()
-			if len(ids) == 0 {
-				continue
+			// The singleton is read-only. Appending to it creates a private slice.
+			single := []int{i}
+			for _, id := range evt.GetToolCallIDs() {
+				calls := pending[id]
+				if len(calls) == 0 {
+					pending[id] = single
+					continue
+				}
+				previous := calls[len(calls)-1]
+				if previous != i {
+					displaced[events[previous].InvocationID] = true
+					pending[id] = append(calls, i)
+				}
 			}
-			pendingCallRounds = append(pendingCallRounds, pendingToolCallRound{
-				eventIndex: i,
-				pendingIDs: toStringSet(ids),
-			})
 			continue
 		}
 		if !evt.IsToolResultResponse() {
@@ -4379,7 +4413,20 @@ func toolResponseMatchesByCallEventFiltered(
 			}
 			callIndex, marked := providerActionCallIndex(evt, choice, nativeSources)
 			if !marked {
-				callIndex = takePendingToolCallRound(pendingCallRounds, responseID)
+				calls := pending[responseID]
+				if len(calls) == 0 {
+					continue
+				}
+				pos := len(calls) - 1
+				if pos > 0 && evt.InvocationID != "" && displaced[evt.InvocationID] {
+					pos = preferredToolCall(events, calls, &evt)
+				}
+				callIndex = calls[pos]
+				if len(calls) == 1 {
+					delete(pending, responseID)
+				} else {
+					pending[responseID] = slices.Delete(calls, pos, pos+1)
+				}
 			}
 			if callIndex >= 0 {
 				responseMatchesByCallEvent[callIndex] = appendToolResponseChoice(
@@ -4430,14 +4477,21 @@ func providerActionCallIndex(
 	return -1, true
 }
 
-func takePendingToolCallRound(rounds []pendingToolCallRound, responseID string) int {
-	for i := len(rounds) - 1; i >= 0; i-- {
-		if _, ok := rounds[i].pendingIDs[responseID]; ok {
-			delete(rounds[i].pendingIDs, responseID)
-			return rounds[i].eventIndex
+// Override the nearest pending call only when one older call uniquely
+// matches the result's invocation and request.
+func preferredToolCall(events []event.Event, calls []int, result *event.Event) int {
+	last := len(calls) - 1
+	chosen := last
+	for i := last; i >= 0; i-- {
+		if !sameToolResultRound(events[calls[i]], *result) {
+			continue
 		}
+		if i == last || chosen != last {
+			return last
+		}
+		chosen = i
 	}
-	return -1
+	return chosen
 }
 
 func toolResponseIDFromChoice(choice model.Choice) string {
@@ -4578,15 +4632,6 @@ func toMap(ids []string) map[string]bool {
 	m := make(map[string]bool)
 	for _, id := range ids {
 		m[id] = true
-	}
-	return m
-}
-
-// toStringSet converts IDs to a set for membership checks.
-func toStringSet(ids []string) map[string]struct{} {
-	m := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		m[id] = struct{}{}
 	}
 	return m
 }

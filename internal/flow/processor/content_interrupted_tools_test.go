@@ -16,6 +16,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -134,4 +136,72 @@ func TestInterruptedOrdinaryResultsStayWithTheirTurn(t *testing.T) {
 	require.Contains(t, req.Messages[1].Content, "outcome is unknown")
 	require.Equal(t, next, req.Messages[2])
 	require.Equal(t, "second result", req.Messages[4].Content)
+}
+
+func TestInterruptedOrdinaryLateResultWithReusedID(t *testing.T) {
+	next := model.NewUserMessage("other order")
+	events := timedTestEvents(time.Now(),
+		toolTranscriptTestEvent("r1", "i1", testCallMessage(t, false, "", "shared", "pending"), ""),
+		toolTranscriptTestEvent("r2", "i2", next, ""),
+		toolTranscriptTestEvent("r2", "i2", testCallMessage(t, false, "", "shared"), ""),
+		toolTranscriptTestEvent("r1", "i1", model.NewToolMessage("shared", "lookup", "first result"), model.ObjectTypeToolResponse),
+		toolTranscriptTestEvent("r2", "i2", model.NewToolMessage("shared", "lookup", "second result"), model.ObjectTypeToolResponse),
+	)
+	events[1].Author = "user"
+	toolresultround.Mark(&events[3], true)
+	// The older result arrives after the second call but before its result.
+	inv := testInvocation(persistTestEvents(t, events), "i3", "r3", model.NewUserMessage("status"))
+	req := &model.Request{}
+	NewContentRequestProcessor().ProcessRequest(context.Background(), inv, req, nil)
+	require.Len(t, req.Messages, 7)
+	require.Equal(t, events[3].Choices[0].Message, req.Messages[1])
+	require.Equal(t, "pending", req.Messages[2].ToolID)
+	require.Contains(t, req.Messages[2].Content, "outcome is unknown")
+	require.Equal(t, next, req.Messages[3])
+	require.Equal(t, events[4].Choices[0].Message, req.Messages[5])
+	require.Equal(t, "status", req.Messages[6].Content)
+}
+
+func TestInterruptedOrdinaryLastVisibleReply(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		synthetic, include, wantBatch bool
+	}{
+		{"hidden fallback", true, false, true},
+		{"visible fallback", true, true, false},
+		{"real reply", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := toolTranscriptTestEvent("r1", "i1", model.NewAssistantMessage("answer"), "")
+			if tc.synthetic {
+				reply = *event.NewErrorEvent("i1", "test-agent", "flow_error", "stop")
+				reply.RequestID = "r1"
+				reply.Response.Choices = []model.Choice{{Message: model.NewAssistantMessage("fallback")}}
+				errorcontent.MarkSynthetic(&reply)
+			}
+			events := timedTestEvents(time.Now(),
+				toolTranscriptTestEvent("r1", "i1", testCallMessage(t, false, "", "a", "b"), ""),
+				toolTranscriptTestEvent("r1", "i1", model.NewToolMessage("a", "lookup", "recorded"), model.ObjectTypeToolResponse),
+				reply,
+			)
+			toolresultround.Mark(&events[1], true)
+			inv := testInvocation(events, "i2", "r2", model.NewUserMessage("status"))
+			req := &model.Request{}
+			p := NewContentRequestProcessor(WithIncludeSyntheticErrorMessages(tc.include))
+			p.ProcessRequest(context.Background(), inv, req, nil)
+			require.NotEmpty(t, req.Messages)
+			require.Equal(t, "status", req.Messages[len(req.Messages)-1].Content)
+			if !tc.wantBatch {
+				require.Len(t, req.Messages, 2)
+				require.Equal(t, reply.Choices[0].Message.Content, req.Messages[0].Content)
+				require.Empty(t, req.Messages[0].ToolCalls)
+				return
+			}
+			require.Len(t, req.Messages, 4)
+			require.Equal(t, events[0].Choices[0].Message.ToolCalls, req.Messages[0].ToolCalls)
+			require.Equal(t, events[1].Choices[0].Message, req.Messages[1])
+			require.Equal(t, "b", req.Messages[2].ToolID)
+			require.Contains(t, req.Messages[2].Content, "outcome is unknown")
+		})
+	}
 }
