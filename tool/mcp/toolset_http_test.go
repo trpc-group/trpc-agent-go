@@ -296,6 +296,51 @@ func mcpJSONRPCResponse(status int, id any, result any) *http.Response {
 	return mcpHTTPResponse(status, string(body))
 }
 
+func TestToolSet_ConcurrentCallsShareStreamableSession(t *testing.T) {
+	server := tmcp.NewServer("echo", "1.0",
+		tmcp.WithStatelessMode(false),
+		tmcp.WithPostSSEEnabled(false),
+		tmcp.WithGetSSEEnabled(false),
+	)
+	server.RegisterTool(
+		tmcp.NewTool("echo", tmcp.WithString("text", tmcp.Required())),
+		func(_ context.Context, req *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
+			text, _ := req.Params.Arguments["text"].(string)
+			return tmcp.NewTextResult(text), nil
+		},
+	)
+	srv := httptest.NewServer(server.HTTPHandler())
+	defer srv.Close()
+	ts := NewMCPToolSet(
+		ConnectionConfig{Transport: "streamable", ServerURL: srv.URL + server.Path(), Timeout: 5 * time.Second},
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+	require.NoError(t, ts.Init(context.Background()))
+	tools := ts.Tools(context.Background())
+	require.Len(t, tools, 1)
+	callable, ok := tools[0].(tool.CallableTool)
+	require.True(t, ok)
+
+	t.Run("parallel", func(t *testing.T) {
+		for i := 0; i < 4; i++ {
+			value := fmt.Sprintf("call-%d", i)
+			t.Run(value, func(t *testing.T) {
+				t.Parallel()
+				args := fmt.Sprintf(`{"text":%q}`, value)
+				result, err := callable.Call(context.Background(), []byte(args))
+				require.NoError(t, err)
+				data, err := json.Marshal(result)
+				require.NoError(t, err)
+				require.JSONEq(t, fmt.Sprintf(`[{"type":"text","text":%q}]`, value), string(data))
+			})
+		}
+	})
+	sessions, err := server.GetActiveSessions()
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+}
+
 func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 	var initCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -111,7 +111,6 @@ func runMCPTestServer() {
 }
 
 func TestMCPPromptUsesStdioToolsAndEnvironment(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	run := &testRunner{}
 	server, err := New(
 		run,
@@ -195,7 +194,6 @@ func TestMCPPromptUsesStdioToolsAndEnvironment(t *testing.T) {
 }
 
 func TestMCPMultipleServersUsePrefixedIsolatedTools(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	server, err := New(
 		&testRunner{},
 		withSessionIDGenerator(func() string { return "mcp-multiple" }),
@@ -259,7 +257,6 @@ func TestMCPMultipleServersUsePrefixedIsolatedTools(t *testing.T) {
 }
 
 func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	server, err := New(
 		&testRunner{},
 		withSessionIDGenerator(func() string { return "mcp-tool-collision" }),
@@ -290,7 +287,6 @@ func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {
 }
 
 func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	server, err := New(
 		&testRunner{},
 		WithClientFileWriteEnabled(true),
@@ -339,7 +335,6 @@ func TestMCPToolNameConflictsWithACPFileTool(t *testing.T) {
 }
 
 func TestCanceledNewSessionClosesPreparedMCPServers(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	server, err := New(
@@ -369,7 +364,6 @@ func TestCanceledNewSessionClosesPreparedMCPServers(t *testing.T) {
 }
 
 func TestMCPCallToolUsesPromptContextInsteadOfInitTimeout(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	tools, toolSets, err := initializeMCPServersWithTimeout(
 		context.Background(),
 		[]acpsdk.McpServer{testStdioMCPServer("calltimeout", "value", "")},
@@ -403,7 +397,6 @@ func TestMCPCallToolUsesPromptContextInsteadOfInitTimeout(t *testing.T) {
 }
 
 func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	nextSessionID := 0
 	server, err := New(
 		&testRunner{},
@@ -464,7 +457,6 @@ func TestMCPSessionsUseSeparateProcesses(t *testing.T) {
 }
 
 func TestMCPInitializationFailureCleansUpAndDoesNotUseSessionID(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	server, err := New(
 		&testRunner{},
 		withSessionIDGenerator(func() string { return "mcp-after-failure" }),
@@ -535,7 +527,6 @@ func TestMCPNewSessionRejectedDuringShutdownSkipsToolsetInitialization(t *testin
 }
 
 func TestMCPPromptCancellationCancelsToolCall(t *testing.T) {
-	skipRealMCPProcessTestUnderRace(t)
 	run := &testRunner{}
 	server, err := New(
 		run,
@@ -734,11 +725,4 @@ func requireProcessExited(t *testing.T, pid int) {
 		}
 		return processHasExited(process)
 	}, 5*time.Second, 20*time.Millisecond, "expected process %d to exit", pid)
-}
-
-func skipRealMCPProcessTestUnderRace(t *testing.T) {
-	t.Helper()
-	if raceDetectorEnabled {
-		t.Skip("skipping real stdio process test under race due to trpc-mcp-go v0.0.10 Cmd.Wait race")
-	}
 }
