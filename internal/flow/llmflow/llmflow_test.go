@@ -737,6 +737,78 @@ func TestRun_EndsWhenFollowUpWithdrawnBeforeDrain(t *testing.T) {
 	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
 }
 
+// enqueueAfterDrainProcessor enqueues a replacement follow-up when the queued
+// messages span of the second drain ends empty. The span ends in a defer, so
+// this runs after Drain returns and before the flow retries CloseIfEmpty.
+type enqueueAfterDrainProcessor struct {
+	*tracetest.SpanRecorder
+	queue    *steer.Queue
+	drains   []int
+	accepted bool
+}
+
+func (p *enqueueAfterDrainProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
+	if span.Name() != latencySpanQueuedMessages {
+		return
+	}
+	for _, attr := range span.Attributes() {
+		if attr.Key != "llmflow.queued_messages" {
+			continue
+		}
+		drained := int(attr.Value.AsInt64())
+		p.drains = append(p.drains, drained)
+		if len(p.drains) == 2 && drained == 0 {
+			p.accepted = p.queue.Enqueue(model.NewUserMessage("replacement"))
+		}
+		return
+	}
+}
+
+// Not parallel: useSpanRecorder swaps the global tracer.
+func TestRun_ConsumesFollowUpEnqueuedAfterEmptyDrain(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+
+	useSpanRecorder(t)
+	provider, ok := trace.TracerProvider.(*sdktrace.TracerProvider)
+	require.True(t, ok)
+	processor := &enqueueAfterDrainProcessor{
+		SpanRecorder: tracetest.NewSpanRecorder(),
+		queue:        queue,
+	}
+	provider.RegisterSpanProcessor(processor)
+
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-replacement"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+		agent.WithInvocationRunOptions(agent.RunOptions{
+			LatencyDiagnosticsEnabled: true,
+		}),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, func(start int) {
+		if start == 2 {
+			discarded := queue.Discard()
+			require.Len(t, discarded, 1)
+			require.Equal(t, "follow-up", discarded[0].Content)
+		}
+	})
+
+	require.True(t, processor.accepted)
+	require.Equal(t, []int{0, 0, 1}, processor.drains)
+	// Three iterations, but only two model calls.
+	require.Equal(t, 3, starts)
+	require.Equal(t, 2, m.calls)
+	req := m.LastRequest()
+	require.Len(t, req.Messages, 1)
+	require.Equal(t, model.RoleUser, req.Messages[0].Role)
+	require.Equal(t, "replacement", req.Messages[0].Content)
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
 // TestProcessStreamingResponses_RepairsToolCallArgumentsWhenEnabled verifies tool call arguments are repaired when enabled.
 func TestProcessStreamingResponses_RepairsToolCallArgumentsWhenEnabled(t *testing.T) {
 	f := New(nil, nil, Options{})
