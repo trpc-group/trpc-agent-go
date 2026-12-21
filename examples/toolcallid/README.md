@@ -11,6 +11,11 @@ This example shows how to attach the official `toolcallid` plugin to one real `l
   - tool execution context via `tool.ToolCallIDFromContext`
   - runner event stream tool call and tool result messages
 
+If the Chat Completions provider omits a call ID, the OpenAI adapter assigns
+a fresh `auto_call_<UUID>` when the call is complete. The tool context and
+the final call event use that same ID. A partial streaming delta may still
+have an empty ID.
+
 ## Prerequisites
 
 - Go 1.21 or later

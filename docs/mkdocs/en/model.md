@@ -2279,6 +2279,12 @@ responses. Tool calls are accumulated internally and only exposed once in the
 final aggregated response via `Response.Choices[0].Message.ToolCalls`. This
 keeps the stream clean for typical chat UIs that only render assistant text.
 
+In streaming and non-streaming Chat Completions, the adapter keeps each
+provider-supplied tool call ID. If the ID is missing or empty, the completed
+call gets a fresh `auto_call_<UUID>`. Earlier versions used the position in
+the response, which can repeat across turns. Treat the ID as opaque and
+return it unchanged with the tool result.
+
 For advanced use cases (for example, when the model streams document content
 inside tool arguments and you need to display it incrementally), you can turn
 on raw tool call deltas with `WithShowToolCallDelta`:
@@ -2301,8 +2307,8 @@ When `WithShowToolCallDelta(true)` is enabled:
     - `Type` comes from the provider `type` field (for example, `"function"`).
     - `Function.Name` and `Function.Arguments` mirror the original tool name
       and JSON-encoded arguments string.
-    - `ID` and `Index` preserve the tool call identity so callers can stitch
-      fragments together.
+    - `ID` can be empty on a delta. A generated ID appears only on the
+      completed call.
 - The final aggregated response still exposes the merged tool calls in
   `Response.Choices[0].Message.ToolCalls`, so existing tool execution logic
   (for example, `FunctionCallResponseProcessor`) continues to work unchanged.
@@ -2311,8 +2317,8 @@ Typical integration pattern when this flag is enabled:
 
 1. Read `Response.Choices[0].Delta.ToolCalls[*].Function.Arguments` on each
    partial response.
-2. Group chunks by tool call `ID` and append the `Arguments` fragments in
-   order.
+2. Group fragments within the response by call `Index` when present, or by
+   the provider ID when available. Append the `Arguments` fragments in order.
 3. Once the accumulated string forms valid JSON, unmarshal it into your
    business struct (for example, `{ "content": "..." }`) and use it for
    progressive UI rendering.

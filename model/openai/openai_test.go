@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	openai "github.com/openai/openai-go"
 	openaigo "github.com/openai/openai-go"
 	openaiopt "github.com/openai/openai-go/option"
@@ -3640,7 +3641,7 @@ func TestModel_GenerateContent_StreamingBatchProcessing(t *testing.T) {
 			expectedCount: 1,
 		},
 		{
-			name: "ToolCall_NoID_Synthesized", // first tool call lacks id entirely; expect synthesized auto_call_0.
+			name: "ToolCall_NoID_Synthesized",
 			chunks: []string{
 				`data: {"id":"test","object":"chat.completion.chunk","created":1699200000,"model":"gpt-3.5-turbo","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`,
 				`data: {"id":"test","object":"chat.completion.chunk","created":1699200000,"model":"gpt-3.5-turbo","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"calc","arguments":"{\"a\":1}"}}]},"finish_reason":null}]}`,
@@ -4223,10 +4224,42 @@ func TestModel_GenerateContent_KimiThinkingPayload(t *testing.T) {
 	}
 }
 
-// TestModel_GenerateContent_NonStreaming_ToolCallNoID_Synthesized verifies that
-// when the provider omits tool_call.id in a non-streaming response, we synthesize
-// a stable ID (auto_call_<index>). This covers the non-streaming code path in
-// model/openai/openai.go around mapping ChatCompletion -> model.Response.
+func requireGeneratedToolCallID(t *testing.T, id string) {
+	t.Helper()
+	suffix, ok := strings.CutPrefix(id, "auto_call_")
+	require.True(t, ok, "missing fallback ID prefix in %q", id)
+	parsed, err := uuid.Parse(suffix)
+	require.NoError(t, err)
+	require.Equal(t, uuid.Version(4), parsed.Version())
+}
+
+func TestMissingToolCallIDsAcrossCompletions(t *testing.T) {
+	m := New("test", WithAPIKey("test-key"))
+	fn := openai.ChatCompletionMessageToolCallFunction{Name: "lookup", Arguments: "{}"}
+	completion := openai.ChatCompletion{Choices: []openai.ChatCompletionChoice{{
+		Message: openai.ChatCompletionMessage{ToolCalls: []openai.ChatCompletionMessageToolCall{
+			{Function: fn}, {Function: fn}, {ID: "auto_call_0", Function: fn},
+		}},
+	}}}
+	seen := make(map[string]bool)
+	// Reuse the same provider payload and call positions on every turn.
+	for i := 0; i < 2; i++ {
+		acc := openai.ChatCompletionAccumulator{ChatCompletion: completion}
+		for _, calls := range [][]model.ToolCall{
+			m.createResponseFromCompletion(&completion).Choices[0].Message.ToolCalls,
+			m.processAccumulatedToolCalls(acc, nil, nil),
+		} {
+			require.Len(t, calls, 3)
+			require.Equal(t, "auto_call_0", calls[2].ID, "preserve even a fallback-looking provider ID")
+			for _, call := range calls[:2] {
+				requireGeneratedToolCallID(t, call.ID)
+				require.False(t, seen[call.ID], "reused ID %q", call.ID)
+				seen[call.ID] = true
+			}
+		}
+	}
+}
+
 func TestModel_GenerateContent_NonStreaming_ToolCallNoID_Synthesized(t *testing.T) {
 	// Mock server returning a non-streaming chat completion with tool_calls
 	// where the tool_call lacks an ID.
@@ -4297,7 +4330,7 @@ func TestModel_GenerateContent_NonStreaming_ToolCallNoID_Synthesized(t *testing.
 	toolCalls := resp.Choices[0].Message.ToolCalls
 	require.Lenf(t, toolCalls, 1, "Expected 1 tool call, got %d", len(toolCalls))
 	// The adapter should synthesize an ID for the first tool call.
-	assert.Equalf(t, "auto_call_0", toolCalls[0].ID, "Expected synthesized tool call ID 'auto_call_0', got '%s'", toolCalls[0].ID)
+	requireGeneratedToolCallID(t, toolCalls[0].ID)
 	assert.Equalf(t, "calc", toolCalls[0].Function.Name, "Expected function name 'calc', got '%s'", toolCalls[0].Function.Name)
 	assert.Equalf(t, `{"a":1}`, string(toolCalls[0].Function.Arguments), "Expected function arguments '{\"a\":1}', got '%s'", string(toolCalls[0].Function.Arguments))
 }
