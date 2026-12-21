@@ -745,7 +745,7 @@ func Test_rearrangeAsyncFuncRespHist_FiltersMixedResponseEventAcrossRounds(t *te
 
 func TestLatestToolResultWithNestedWork(t *testing.T) {
 	for _, native := range []bool{false, true} {
-		for _, resultRun := range []string{"call-run", "resume-run"} {
+		for _, resultRun := range []string{"call-run", "resume-run", "marked-resume"} {
 			call := toolTranscriptTestEvent("call-run", "parent", testCallMessage(t, native, "", "member"), "")
 			task := toolTranscriptTestEvent(resultRun, "child", model.NewUserMessage("private member task"), "")
 			task.Author = "user"
@@ -753,8 +753,13 @@ func TestLatestToolResultWithNestedWork(t *testing.T) {
 			reply := toolTranscriptTestEvent(resultRun, "child", model.NewAssistantMessage("private intermediate reply"), "")
 			reply.ParentInvocationID = "parent"
 			result := toolTranscriptTestEvent(resultRun, "parent", model.NewToolMessage("member", "lookup", "final member result"), model.ObjectTypeToolResponse)
-			if resultRun == "resume-run" {
+			if resultRun != "call-run" {
 				task.ParentInvocationID, reply.ParentInvocationID, result.InvocationID = "resume-parent", "resume-parent", "resume-parent"
+				if !native && resultRun == "marked-resume" {
+					call.ID = "original-call"
+					toolresultround.SetSource(&call, call.ID)
+					toolresultround.SetSource(&result, call.ID)
+				}
 			}
 			events := []event.Event{call, task, reply, result}
 			p := NewContentRequestProcessor()
@@ -886,5 +891,139 @@ func TestToolResultSourceSurvivesReplay(t *testing.T) {
 		invalid := result("invalid")
 		toolresultround.SetSource(&invalid, "")
 		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{old, newer, invalid}))
+	})
+}
+
+func TestResumedAgentToolBranches(t *testing.T) {
+	call := func(id string, tools ...string) event.Event {
+		e := toolTranscriptTestEvent(id, id, testCallMessage(t, false, "", tools...), "")
+		e.ID = id
+		toolresultround.SetSource(&e, id)
+		return e
+	}
+	result := func(inv, source, toolID, value string) event.Event {
+		e := toolTranscriptTestEvent(inv, inv, model.NewToolMessage(toolID, "member", value), model.ObjectTypeToolResponse)
+		e.ID = value
+		if source != "" {
+			toolresultround.SetSource(&e, source)
+		}
+		return e
+	}
+	child := func(inv, parent, trigger string) event.Event {
+		e := toolTranscriptTestEvent("resume", inv, model.NewAssistantMessage(inv), "")
+		e.ParentInvocationID = parent
+		e.ParentMetadata = &event.ParentInvocationMetadata{TriggerType: event.TriggerTypeToolCall, TriggerID: trigger}
+		return e
+	}
+	p := NewContentRequestProcessor()
+	project := func(events []event.Event, sources choiceSourceEventIDs) []event.Event {
+		latest := p.rearrangeLatestFuncRespWithSources(events, sources)
+		return p.rearrangeAsyncFuncRespHistWithSources(latest, sources, nil)
+	}
+	parent := call("parent", "a", "b")
+	a, b := child("first", "resume", "a"), child("second", "resume", "b")
+	ra := result("resume", "parent", "a", "one")
+
+	t.Run("child input saved before its parent call", func(t *testing.T) {
+		input := child("early", "parent", "a")
+		input.Author = "user"
+		input.Choices[0].Message = model.NewUserMessage("member task")
+		peer := child("peer", "parent", "b")
+		older := child("earlier", "parent", "a")
+		user := toolTranscriptTestEvent("parent", "parent", model.NewUserMessage("request"), "")
+		user.Author = "user"
+		reply := result("parent", "", "a", "answer")
+		events := []event.Event{older, user, input, peer, parent, reply}
+		require.Equal(t, []event.Event{older, user, peer, parent, reply}, project(events, nil))
+	})
+
+	t.Run("later user turns retain shared history", func(t *testing.T) {
+		next := toolTranscriptTestEvent("next", "next", model.NewUserMessage("next question"), "")
+		next.Author = "user"
+		got := project([]event.Event{parent, a, ra, next}, nil)
+		require.Equal(t, []event.Event{parent, ra, a, next}, got)
+	})
+
+	t.Run("parallel branches and descendants", func(t *testing.T) {
+		grand := child("grand", "first", "nested")
+		leaf := child("leaf", "grand", "deep")
+		peer := child("peer", "other", "a")
+		transfer := child("handoff", "resume", "a")
+		transfer.ParentMetadata.TriggerType = event.TriggerTypeTransfer
+		// Descendants can arrive before an event identifying their parent.
+		events := []event.Event{parent, leaf, a, peer, b, grand, transfer, ra}
+		before := append([]event.Event(nil), events...)
+		require.Equal(t, []event.Event{parent, ra, peer, b, transfer}, project(events, nil))
+		require.Equal(t, before, events)
+		first := result("resume", "parent", "a", "one")
+		second := result("resume", "parent", "b", "two")
+		toolresultround.Mark(&second, true)
+		toolresultround.Mark(&first, false)
+		sources := make(choiceSourceEventIDs)
+		got := project([]event.Event{parent, a, b, second, grand, leaf, first}, sources)
+		require.Len(t, got, 2)
+		require.Equal(t, []string{"a", "b"}, got[1].GetToolResultIDs())
+		require.Equal(t, []string{"one", "two"}, sources[got[1].Response])
+	})
+
+	t.Run("mixed origins preserve independent late results", func(t *testing.T) {
+		old := call("old", "a", "x")
+		user := toolTranscriptTestEvent("user", "user", model.NewUserMessage("another order"), "")
+		user.Author = "user"
+		late := result("old", "", "a", "late")
+		extra := result("another-resume", "old", "x", "extra")
+		for _, tail := range [][]event.Event{{late, extra, ra}, {ra, extra, late}} {
+			input := append([]event.Event{old, user, parent, a, b}, tail...)
+			got := project(input, nil)
+			require.Len(t, got, 6)
+			require.Equal(t, old, got[0])
+			values := make(map[string]string)
+			for _, choice := range got[1].Choices {
+				values[choice.Message.ToolID] = choice.Message.Content
+			}
+			require.Equal(t, map[string]string{"a": "late", "x": "extra"}, values)
+			require.Equal(t, []event.Event{user, parent, ra, b}, got[2:])
+		}
+	})
+
+	t.Run("nested tool reuses the parent ID", func(t *testing.T) {
+		nested := call("inner", "a")
+		nested.InvocationID, nested.ParentInvocationID, nested.ParentMetadata = a.InvocationID, a.ParentInvocationID, a.ParentMetadata
+		inner := result("first", "", "a", "inner result")
+		inner.ParentInvocationID, inner.ParentMetadata = a.ParentInvocationID, a.ParentMetadata
+		got := project([]event.Event{parent, a, nested, inner, ra}, nil)
+		require.Equal(t, []event.Event{parent, ra}, got)
+	})
+
+	t.Run("overlapping branches with the same ID", func(t *testing.T) {
+		old := call("old", "a")
+		newer := call("new", "a")
+		user := toolTranscriptTestEvent("new", "new", model.NewUserMessage("new order"), "")
+		user.Author = "user"
+		next := child("other", "new", "a")
+		late := result("resume", "old", "a", "old value")
+		current := result("new", "", "a", "new value")
+		for _, tail := range [][]event.Event{{late, current}, {current, late}} {
+			input := append([]event.Event{old, a, user, newer, next}, tail...)
+			require.Equal(t, []event.Event{old, late, user, newer, current}, project(input, nil))
+		}
+	})
+
+	t.Run("ambiguous child and unrelated history stay visible", func(t *testing.T) {
+		unknown := child("unknown", "resume", "")
+		unknown.ParentMetadata = nil
+		past := child("past", "resume", "a")
+		prior := toolTranscriptTestEvent("earlier", "earlier", model.NewUserMessage("history"), "")
+		prior.Author = "user"
+		input := []event.Event{past, prior, parent, unknown, a, ra}
+		require.Equal(t, []event.Event{past, prior, parent, ra, unknown}, project(input, nil))
+	})
+
+	t.Run("unmatched results do not authorize cleanup", func(t *testing.T) {
+		for _, source := range []string{"missing", ""} {
+			wrong := result("resume", "parent", "a", "ignored")
+			toolresultround.SetSource(&wrong, source)
+			require.Equal(t, []event.Event{parent, a}, project([]event.Event{parent, a, wrong}, nil))
+		}
 	})
 }

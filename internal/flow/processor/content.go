@@ -4066,7 +4066,8 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	for i := functionCallEventIdx + 1; i < len(events); i++ {
 		evt := &events[i]
 		if evt.IsToolResultResponse() {
-			// Pre-merging would apply one result's source to the entire tail.
+			// Preserve individual sources. The async pass hides nested work
+			// after matching each result to its original call.
 			if _, marked := toolresultround.Source(evt); marked {
 				return events
 			}
@@ -4135,9 +4136,13 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 ) []event.Event {
 	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
 	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent, sources)
+	hidden := latestToolChildren(events, responseMatchesByCallEvent)
 
 	var resultEvents []event.Event
 	for i, evt := range events {
+		if evt.ParentInvocationID != "" && hidden[evt.InvocationID] {
+			continue
+		}
 		// Create a local copy to avoid implicit memory aliasing.
 		// This bug is fixed in go 1.22.
 		// See: https://tip.golang.org/doc/go1.22#language

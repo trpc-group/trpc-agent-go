@@ -783,6 +783,12 @@ saved. If a later user message already superseded an older function call,
 its missing result gets the same request-only placeholder described above.
 Only the current pending round is eligible for execution during resume.
 
+When a resumed call invokes an `AgentTool`, the child starts a new task without
+inheriting the parent's `WithResume(true)`. The first parent model request after
+the tool returns includes the tool result and omits the completed branch's
+nested messages. Session events remain available to later turns according to
+the configured history scope.
+
 **Known limitation of explicit resume.** If parallel calls A and B were issued
 and the last event is A's result, Runner skips tool recovery and reports B's
 missing result before sending a Responses request. Send a new user message in

@@ -738,6 +738,10 @@ eventChan, err := r.Run(ctx, userID, sessionID, model.Message{}, agent.WithResum
 仍按原有方式恢复；已被后续用户消息取代的旧函数调用轮次，则按上文所述仅修复发出的请求，
 不会重新执行其中的工具。
 
+恢复调用 `AgentTool` 时，子 Agent 会启动新任务，不会继承父级的 `WithResume(true)`。
+父模型在工具返回后的第一次请求中会收到工具结果，不会把已完成分支的子任务或回复
+再当作用户消息。原始事件仍保存在 Session 中，后续轮次的可见性由历史作用域决定。
+
 **显式恢复的已知限制。** 并行调用 A 和 B 时，如果最后一条事件是 A 的结果，B 的结果尚未保存，
 Runner 会跳过工具恢复，并在发送 Responses 请求前报告缺少 B 的结果。此时可以在同一 Session
 发新消息继续聊。模型会收到 A 的真实结果和 B 的状态未知提示，Runner 不会重新执行这两个工具。
