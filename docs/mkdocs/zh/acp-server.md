@@ -234,6 +234,8 @@ Server 名称会经过规范化，并且在会话内必须唯一。工具名称�
 
 ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。HTTP header value 会按凭据处理，不会出现在日志或错误响应中。
 
+HTTP MCP URL 必须是包含非空主机名的绝对 HTTP 或 HTTPS URL。`http://:8080/mcp` 等配置会在连接任何 MCP server 前被拒绝，并返回 `Invalid params`。
+
 所有 HTTP MCP 客户端都拒绝跨源重定向，包括未配置 headers 的客户端，因为有状态服务端可以分配会话 ID，并由客户端在后续请求中发送。直接请求和同源重定向仍然受支持。
 
 HTTP MCP 客户端启用共享的 `tool/mcp.WithSessionReconnect(3)` 策略。远端会话失效后，客户端可以重新初始化会话并重试操作，同一 ACP 会话能够继续使用工具。每次失败操作最多尝试重连三次。Prompt 期间的重连遵循该 prompt 的取消和超时。配置的 HTTP headers 和同源重定向保护也会应用于新客户端。

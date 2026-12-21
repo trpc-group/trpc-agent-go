@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -367,6 +368,44 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 		acpsdk.CloseSessionRequest{SessionId: response.SessionId},
 	)
 	require.NoError(t, err)
+}
+
+func TestMCPHTTPMissingHostnameRejectedBeforeConnection(t *testing.T) {
+	var requests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(remote.Close)
+	remoteURL, err := url.Parse(remote.URL)
+	require.NoError(t, err)
+
+	for _, scheme := range []string{"http", "https"} {
+		t.Run(scheme, func(t *testing.T) {
+			server, err := New(&testRunner{})
+			require.NoError(t, err)
+			protocolAgent := newProtocolAgent(server)
+			t.Cleanup(protocolAgent.shutdown)
+			ctx, cancel := context.WithTimeout(context.Background(), defaultMCPInitTimeout)
+			defer cancel()
+			response, err := protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
+				Cwd: t.TempDir(),
+				McpServers: []acpsdk.McpServer{
+					// All configurations must be validated before any server is contacted.
+					{Http: &acpsdk.McpServerHttpInline{Name: "valid", Url: remote.URL + "/mcp"}},
+					{Http: &acpsdk.McpServerHttpInline{
+						Name: "invalid", Url: scheme + "://:" + remoteURL.Port() + "/mcp",
+					}},
+				},
+			})
+			var requestError *acpsdk.RequestError
+			require.ErrorAs(t, err, &requestError)
+			assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+			assert.Empty(t, response.SessionId)
+			assert.Empty(t, protocolAgent.sessions)
+			assert.Zero(t, requests.Load())
+		})
+	}
 }
 
 func TestMCPHTTPPromptRecoversExpiredSession(t *testing.T) {

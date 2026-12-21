@@ -234,6 +234,8 @@ Tool names must also be unique across all session MCP servers and ACP client fil
 
 ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP transports are not supported. HTTP header values are treated as credentials and are not included in logs or error responses.
 
+HTTP MCP URLs must be absolute HTTP or HTTPS URLs with a nonempty hostname. Configurations such as `http://:8080/mcp` are rejected with `Invalid params` before any MCP server is contacted.
+
 All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.
 
 HTTP MCP clients enable the shared `tool/mcp.WithSessionReconnect(3)` policy. If the remote server expires a session, the client can initialize a new session and retry the operation within the same ACP session. Each failed operation allows at most three reconnection attempts. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.

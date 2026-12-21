@@ -320,7 +320,7 @@ func validateMCPHTTPURL(serverName, rawURL string) error {
 		})
 	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || !parsed.IsAbs() || parsed.Host == "" ||
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return acpsdk.NewInvalidParams(map[string]any{
 			"mcpServer": serverName,

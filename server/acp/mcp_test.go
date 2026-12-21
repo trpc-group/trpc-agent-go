@@ -229,6 +229,40 @@ func TestValidateMCPServer(t *testing.T) {
 	}
 }
 
+func TestValidateMCPHTTPURL(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{name: "HTTP domain", url: "http://example.com/mcp"},
+		{name: "HTTPS domain", url: "https://example.com/mcp"},
+		{name: "localhost with port", url: "http://localhost:8080/mcp"},
+		{name: "IPv4 with port", url: "http://127.0.0.1:8080/mcp"},
+		{name: "IPv6", url: "http://[::1]/mcp"},
+		{name: "IPv6 with port", url: "http://[::1]:8080/mcp"},
+		{name: "surrounding whitespace", url: " https://example.com/mcp "},
+		{name: "empty", wantErr: true},
+		{name: "relative", url: "example.com/mcp", wantErr: true},
+		{name: "non-HTTP scheme", url: "ftp://example.com/mcp", wantErr: true},
+		{name: "malformed port", url: "http://example.com:invalid/mcp", wantErr: true},
+		{name: "missing host", url: "http:///mcp", wantErr: true},
+		{name: "HTTP port without hostname", url: "http://:8080/mcp", wantErr: true},
+		{name: "HTTPS port without hostname", url: "https://:443/mcp", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateMCPHTTPURL("remote", test.url)
+			if !test.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			var requestError *acpsdk.RequestError
+			require.ErrorAs(t, err, &requestError)
+			assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+		})
+	}
+}
+
 func TestMCPHeaders(t *testing.T) {
 	assert.Nil(t, mcpHeaders(nil))
 	headers := mcpHeaders([]acpsdk.HttpHeader{
