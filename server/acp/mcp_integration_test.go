@@ -10,10 +10,12 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -363,6 +365,149 @@ func TestMCPHTTPToolsAndHeaders(t *testing.T) {
 		acpsdk.CloseSessionRequest{SessionId: response.SessionId},
 	)
 	require.NoError(t, err)
+}
+
+func TestMCPHTTPStatefulRedirects(t *testing.T) {
+	originalFactory := mcp.NewHTTPReqHandler
+	t.Cleanup(func() {
+		mcp.NewHTTPReqHandler = originalFactory
+	})
+	mcp.NewHTTPReqHandler = func(string, ...mcp.HTTPReqHandlerOption) mcp.HTTPReqHandler {
+		return applicationHTTPReqHandler{}
+	}
+	for _, config := range []struct {
+		name    string
+		headers []acpsdk.HttpHeader
+	}{
+		{name: "no static headers"},
+		{
+			name:    "static headers",
+			headers: []acpsdk.HttpHeader{{Name: "X-API-Key", Value: "redirect-test-key"}},
+		},
+	} {
+		t.Run(config.name, func(t *testing.T) {
+			mcpServer := mcp.NewServer(
+				"redirect-test", "1.0.0",
+				mcp.WithStatelessMode(false),
+				mcp.WithPostSSEEnabled(false),
+				mcp.WithGetSSEEnabled(false),
+			)
+			mcpServer.RegisterTool(mcp.NewTool("echo"),
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return mcp.NewTextResult("ok"), nil
+				},
+			)
+			mcpHandler := mcpServer.HTTPHandler()
+			crossOriginHeaders := make(chan http.Header, 4)
+			crossOriginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				crossOriginHeaders <- r.Header.Clone()
+				mcpHandler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(crossOriginServer.Close)
+			callHeaders := make(chan http.Header, 8)
+			httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Application-Handler") != "applied" {
+					http.Error(w, "missing application header", http.StatusUnauthorized)
+					return
+				}
+				for _, header := range config.headers {
+					if r.Header.Get(header.Name) != header.Value {
+						http.Error(w, "missing configured header", http.StatusUnauthorized)
+						return
+					}
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var request struct {
+					Method string `json:"method"`
+					Params struct {
+						Arguments struct {
+							Redirect string `json:"redirect"`
+							Status   int    `json:"status"`
+						} `json:"arguments"`
+					} `json:"params"`
+				}
+				if err := json.Unmarshal(body, &request); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if request.Method == "tools/call" {
+					callHeaders <- r.Header.Clone()
+					if r.URL.Path == "/mcp" && request.Params.Arguments.Redirect != "" {
+						http.Redirect(w, r, request.Params.Arguments.Redirect, request.Params.Arguments.Status)
+						return
+					}
+				}
+				r.URL.Path = "/mcp"
+				mcpHandler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(httpServer.Close)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultMCPInitTimeout)
+			defer cancel()
+			tools, toolSets, err := initializeMCPServers(ctx, []acpsdk.McpServer{{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "remote", Url: httpServer.URL + "/mcp", Headers: config.headers,
+				},
+			}})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, closeMCPServers(context.Background(), toolSets, defaultShutdownTimeout))
+			})
+			candidate := findTool(tools, "remote_echo")
+			require.NotNil(t, candidate)
+			callable, ok := candidate.(tool.CallableTool)
+			require.True(t, ok)
+			for _, test := range []struct {
+				name     string
+				redirect string
+				status   int
+				wantErr  bool
+			}{
+				{name: "direct"},
+				{name: "same origin 307", redirect: "/redirected", status: http.StatusTemporaryRedirect},
+				{name: "same origin 308", redirect: "/redirected", status: http.StatusPermanentRedirect},
+				{name: "cross origin 307", redirect: crossOriginServer.URL + "/mcp", status: http.StatusTemporaryRedirect, wantErr: true},
+				{name: "cross origin 308", redirect: crossOriginServer.URL + "/mcp", status: http.StatusPermanentRedirect, wantErr: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					arguments, err := json.Marshal(map[string]any{"redirect": test.redirect, "status": test.status})
+					require.NoError(t, err)
+					result, err := callable.Call(ctx, arguments)
+					if test.wantErr {
+						assert.ErrorContains(t, err, errMCPCrossOriginRedirect.Error())
+						assert.Nil(t, result)
+					} else {
+						require.NoError(t, err)
+						assert.Equal(t, "ok", textToolResult(t, result))
+					}
+					select {
+					case headers := <-callHeaders:
+						assert.NotEmpty(t, headers.Get("Mcp-Session-Id"))
+					default:
+						t.Fatal("tools/call did not reach the configured origin")
+					}
+					if !test.wantErr && test.redirect != "" {
+						select {
+						case headers := <-callHeaders:
+							assert.NotEmpty(t, headers.Get("Mcp-Session-Id"))
+						default:
+							t.Fatal("tools/call did not follow the same-origin redirect")
+						}
+					}
+					select {
+					case headers := <-crossOriginHeaders:
+						t.Errorf("cross-origin request received session ID %q", headers.Get("Mcp-Session-Id"))
+					default:
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestMCPToolNameCollisionClosesAllServers(t *testing.T) {

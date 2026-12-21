@@ -234,6 +234,8 @@ Server 名称会经过规范化，并且在会话内必须唯一。工具名称�
 
 ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。HTTP header value 会按凭据处理，不会出现在日志或错误响应中。
 
+所有 HTTP MCP 客户端都拒绝跨源重定向，包括未配置 headers 的客户端，因为有状态服务端可以分配会话 ID，并由客户端在后续请求中发送。直接请求和同源重定向仍然受支持。
+
 ## 客户端文件工具
 
 ACP 客户端文件工具默认关闭。应用需要显式开启准备暴露的能力：

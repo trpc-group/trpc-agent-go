@@ -234,6 +234,8 @@ Tool names must also be unique across all session MCP servers and ACP client fil
 
 ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP transports are not supported. HTTP header values are treated as credentials and are not included in logs or error responses.
 
+All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.
+
 ## Client File Tools
 
 ACP client file tools are disabled by default. Enable the capabilities that the application is prepared to expose:
