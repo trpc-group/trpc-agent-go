@@ -250,7 +250,7 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, projected.ToolCalls, 1)
 	require.Equal(t, "lookup", projected.ToolCalls[0].Function.Name)
-	require.NoError(t, reconcileProjectedToolNames(request, nil, call, nil, projected.ToolCalls))
+	require.NoError(t, reconcileProjectedTools(request, nil, call, nil, projected.ToolCalls))
 	bindings, err := providerdata.ResolveActionBindings(request, projected)
 	require.NoError(t, err)
 	require.Equal(t, []providerdata.ActionBinding{{

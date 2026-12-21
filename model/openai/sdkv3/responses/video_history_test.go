@@ -138,29 +138,57 @@ func TestVideoInvalidReplayAndUnsolicitedAccess(t *testing.T) {
 	_, err := m.CompleteProviderActions(ctx, videoRequest(), videoResponse(intervalCall))
 	require.ErrorContains(t, err, "does not answer")
 	bad := strings.Replace(intervalCall, `"clip"`, `"outside"`, 1)
-	// An after-model edit may replace a native call. With the original
-	// request available, reject an unreferenced asset during reprojection.
-	data := videoResponse(bad).Choices[0].Message.ProviderData
-	_, err = m.ProjectProviderDataWithRequest(videoRequest(), data)
+	_, err = m.CompleteProviderActions(t.Context(), videoRequest(), videoResponse(bad))
 	require.ErrorContains(t, err, "no matching client video reference")
-	_, err = m.ProjectProviderData(data)
-	require.NoError(t, err)
-	_, err = m.ProjectProviderDataWithRequest(videoRequest(), call.ProviderData)
-	require.NoError(t, err)
 	_, plan, err := m.buildParams(t.Context(), videoRequest())
 	require.NoError(t, err)
 	_, err = projectRequestResponse(decodeResponse(t, `{"status":"completed","output":[`+bad+`]}`), "gpt-5", plan)
 	require.ErrorContains(t, err, "no matching client video reference")
 }
 
+func TestVideoProjectionAndAfterModelEdits(t *testing.T) {
+	m := New("gpt-5", WithClientVideoRead(&testVideoReader{}))
+	call := videoResponse(intervalCall).Choices[0].Message.ProviderData
+	// Recovery projects calls before the request history has been assembled.
+	_, err := m.ProjectProviderData(call)
+	require.NoError(t, err)
+	_, err = m.ProjectProviderDataWithRequest(&model.Request{}, call)
+	require.NoError(t, err)
+
+	// Callback reconciliation has the original request, even if it was empty.
+	edit := func(req *model.Request, items ...string) error {
+		out := videoResponse(`{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ready"}]}`)
+		before := providerdata.SnapshotResponse(out)
+		out.Choices[0].Message.ProviderData = videoResponse(items...).Choices[0].Message.ProviderData
+		return providerdata.ReprojectResponse(before, out, m, req)
+	}
+	require.NoError(t, edit(videoRequest(), intervalCall))
+	require.ErrorContains(t, edit(&model.Request{}, intervalCall), "no matching client video reference")
+	bad := strings.Replace(intervalCall, `"clip"`, `"outside"`, 1)
+	err = edit(videoRequest(), metadataCall, bad)
+	require.ErrorContains(t, err, "output item 1")
+	require.ErrorContains(t, err, "no matching client video reference")
+
+	// Hosted calls have no local Reader to check the file ID later.
+	user := model.NewUserMessage("inspect")
+	user.AddVideoFileID("file-demo")
+	req := &model.Request{Messages: []model.Message{user}}
+	require.NoError(t, edit(req, hostedMetadataCall, hostedMetadataOutput))
+	other := strings.Replace(hostedMetadataCall, "file-demo", "file-other", 1)
+	require.ErrorContains(t, edit(req, other, hostedMetadataOutput), "no matching server video reference")
+}
+
+const (
+	hostedMetadataCall   = `{"type":"video_metadata_call","execution":"server","id":"vm","file_id":"file-demo","call_id":"hosted"}`
+	hostedMetadataOutput = `{"type":"video_metadata_call_output","execution":"server","id":"vmo","call_id":"hosted","output":"unavailable"}`
+)
+
 func TestVideoTranscriptPairsAndCallIDCollisions(t *testing.T) {
-	const hosted = `{"type":"video_metadata_call","execution":"server","id":"vm","file_id":"file-demo","call_id":"hosted"}`
-	const result = `{"type":"video_metadata_call_output","execution":"server","id":"vmo","call_id":"hosted","output":"unavailable"}`
 	const function = `{"type":"function_call","call_id":"read","name":"render","arguments":"{}"}`
 	for _, tc := range []struct{ items, want string }{
-		{hosted, "has no video_metadata_call_output"},
-		{result, "no matching preceding"},
-		{hosted + "," + result + "," + result, "duplicate video_metadata_call_output"},
+		{hostedMetadataCall, "has no video_metadata_call_output"},
+		{hostedMetadataOutput, "no matching preceding"},
+		{hostedMetadataCall + "," + hostedMetadataOutput + "," + hostedMetadataOutput, "duplicate video_metadata_call_output"},
 		{function + "," + intervalCall, "duplicate video_read_call"},
 		{intervalCall + "," + function, "duplicate function call"},
 		{metadataCall + `,{"type":"video_metadata_call_output","call_id":"meta","execution":"client","output":{"duration_seconds":1,"width":1,"height":1,"has_audio":false,"source_fps":1}}`, "must be recorded on a tool message"},

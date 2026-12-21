@@ -98,8 +98,8 @@ func (t *callTracker) checkActionResults(requireClient bool) error {
 }
 
 func (s *videoSources) check(item nativeItem) error {
-	// Standalone projection has no request. Always check again with the
-	// current request before invoking an application reader.
+	// History projection may not have the full request. Always check again
+	// with the current request before invoking an application reader.
 	if s != nil && (s.execution != item.Execution || !s.ids[firstNonEmpty(item.VideoID, item.FileID)]) {
 		return fmt.Errorf("%s %q has no matching %s video reference", item.Type, item.CallID, item.Execution)
 	}

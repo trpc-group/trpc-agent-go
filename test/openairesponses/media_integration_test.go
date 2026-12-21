@@ -35,9 +35,10 @@ const (
 	renderAgain = `[{"type":"function_call","id":"fc2","call_id":"render2","name":"render","arguments":"{\"prompt\":\"stay yellow after 2s\"}"}]`
 	videoMeta   = `[{"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"},
 		{"type":"video_metadata_call","id":"vm","call_id":"meta","execution":"client","video_id":"v1"}]`
-	videoRead = `[{"type":"video_read_call","id":"vr","call_id":"read","execution":"client","video_id":"v1",
+	videoReadItem = `{"type":"video_read_call","id":"vr","call_id":"read","execution":"client","video_id":"v1",
 		"status":"completed","start_seconds":1.96,"end_seconds":2.04,"compression":0.05,
-		"frames":{"fps":25},"modalities":["frames","audio"],"future":9007199254740993}]`
+		"frames":{"fps":25},"modalities":["frames","audio"],"future":9007199254740993}`
+	videoRead = "[" + videoReadItem + "]"
 )
 
 type renderReader struct {
@@ -105,7 +106,10 @@ func TestRunnerVideoToolResultAndSQLiteReplay(t *testing.T) {
 				"video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output",
 				"function_call", "function_call_output"}, inputTypes(input))
 			require.Equal(t, "render1", input[2].CallID)
-			require.JSONEq(t, `"{\"asset_id\":\"v1\"}"`, string(input[2].Output))
+			require.JSONEq(t, `[
+				{"type":"input_text","text":"{\"asset_id\":\"v1\"}"},
+				{"type":"input_text","text":"{\"video_ids\":[\"v1\"]}"}
+			]`, string(input[2].Output))
 			require.JSONEq(t, `[{"type":"input_video_reference","video_id":"v1","execution":"client"}]`, string(input[3].Content))
 			require.Equal(t, "meta", input[6].CallID)
 			require.JSONEq(t, `{"width":640,"height":360,"source_fps":25,"duration_seconds":4,"has_audio":true}`, string(input[6].Output))
@@ -116,6 +120,7 @@ func TestRunnerVideoToolResultAndSQLiteReplay(t *testing.T) {
 			require.Contains(t, string(requests[4]["input"]), `"future":9007199254740993`)
 			require.Contains(t, string(requests[4]["input"]), `"compression":0.05`)
 			require.Contains(t, string(requests[4]["input"]), `"encrypted_content":"opaque"`)
+			require.JSONEq(t, `"{\"asset_id\":\"v2\"}"`, string(input[10].Output))
 			require.NoError(t, r.Close())
 			require.NoError(t, svc.Close())
 
@@ -138,6 +143,7 @@ func TestRunnerVideoToolResultAndSQLiteReplay(t *testing.T) {
 					if msg.Role == model.RoleTool && msg.ToolID == "render1" {
 						assets++
 						require.Len(t, msg.ContentParts, 2)
+						require.Equal(t, `{"asset_id":"v1"}`, *msg.ContentParts[0].Text)
 						require.Equal(t, "v1", msg.ContentParts[1].Video.AssetID)
 					}
 				}

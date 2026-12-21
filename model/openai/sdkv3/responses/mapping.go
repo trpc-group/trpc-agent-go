@@ -671,13 +671,14 @@ func imageToURLOrBase64(image *model.Image) string {
 	return "data:image/" + format + ";base64," + base64.StdEncoding.EncodeToString(image.Data)
 }
 
-// convertToolOutput keeps text-only results in their original string form.
-// Explicit image or audio parts opt into the native content array. JSON in Content
-// is ordinary tool text, even when it resembles a provider content array.
-func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCallOutputOutputUnionParam, error) {
+// convertToolOutput keeps text-only results as strings. Only typed media
+// parts can attach content. Tool text, including JSON, is never parsed.
+func (t *callTracker) convertToolOutput(
+	msg model.Message, attachments *model.Message,
+) (responses.ResponseInputItemFunctionCallOutputOutputUnionParam, error) {
 	var output responses.ResponseInputItemFunctionCallOutputOutputUnionParam
 	hasMedia := slices.ContainsFunc(msg.ContentParts, func(part model.ContentPart) bool {
-		return part.Type == model.ContentTypeImage || part.Type == model.ContentTypeAudio
+		return part.Type == model.ContentTypeImage || part.Type == model.ContentTypeAudio || part.Type == model.ContentTypeVideo
 	})
 	if !hasMedia {
 		text, err := messageText(msg)
@@ -688,6 +689,7 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 		return output, nil
 	}
 
+	var videoIDs []string
 	parts := make(responses.ResponseFunctionCallOutputItemListParam, 0, len(msg.ContentParts)+1)
 	if msg.Content != "" {
 		parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(msg.Content))
@@ -697,6 +699,17 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 		case model.ContentTypeText:
 			if part.Text != nil {
 				parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(*part.Text))
+			}
+		case model.ContentTypeVideo:
+			// References travel separately after the batch. Keep the IDs on
+			// every producing call, even for assets already in the request.
+			fresh, err := t.sources.add(part, model.RoleTool)
+			if err != nil {
+				return output, err
+			}
+			videoIDs = append(videoIDs, part.Video.AssetID)
+			if fresh {
+				attachments.ContentParts = append(attachments.ContentParts, part)
 			}
 		case model.ContentTypeAudio:
 			audio, err := audioPart(part.Audio)
@@ -717,8 +730,16 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 			})
 		case "":
 		default:
-			return output, fmt.Errorf("tool messages only support text, image and audio content, got %s", part.Type)
+			return output, fmt.Errorf("tool messages only support text, image, audio and video content, got %s", part.Type)
 		}
+	}
+	if len(videoIDs) > 0 {
+		ids, _ := json.Marshal(map[string][]string{"video_ids": videoIDs})
+		if len(parts) == 0 {
+			output.OfString = openai.String(string(ids))
+			return output, nil
+		}
+		parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(string(ids)))
 	}
 	output.OfResponseFunctionCallOutputItemArray = parts
 	return output, nil

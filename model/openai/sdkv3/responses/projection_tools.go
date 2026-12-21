@@ -16,10 +16,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Existing calls already carry the actual request's projection. Reuse it when
-// the native identity is unchanged, or another call had that same identity.
-// Rebuilding a plan after a callback cannot safely rerun contextual deferral.
-func reconcileProjectedToolNames(request *model.Request, before, after *model.ProviderData, beforeCalls, afterCalls []model.ToolCall) error {
+// AfterModel reconciliation has the originating request. Unlike history
+// projection, it can check video references even when the request was empty.
+func reconcileProjectedTools(request *model.Request, before, after *model.ProviderData, beforeCalls, afterCalls []model.ToolCall) error {
 	var oldItems []nativeItem
 	var err error
 	if before != nil {
@@ -32,7 +31,12 @@ func reconcileProjectedToolNames(request *model.Request, before, after *model.Pr
 	if err != nil {
 		return err
 	}
+	if err := validateEditedVideoCalls(request, newItems); err != nil {
+		return err
+	}
 
+	// Reuse the original projection for unchanged native identities. Rebuilding
+	// a plan after a callback cannot safely rerun contextual deferral.
 	previous := previousToolNames(oldItems, beforeCalls)
 	replacements := make(map[string]string)
 	for _, item := range newItems {

@@ -186,22 +186,26 @@ because the framework can log them.
 
 An ordinary function can introduce a new asset to the main model by returning
 a typed part. For asynchronous jobs, do this only once the result is authorized
-and readable. Include the asset ID in any accompanying status text so the
-model can associate several results with their attachments.
+and readable. The adapter associates each video with its function call,
+so the status text can omit the asset ID.
 
 ```go
-status := `{"asset_id":"render-v1"}`
+status := `{"status":"ready"}`
 return model.ToolResultContent{
     {Type: model.ContentTypeText, Text: &status},
     {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
 }, nil
 ```
 
+For a video-only result the function output is the string
+`{"video_ids":["render-v1"]}`. If the tool also returns text, images or
+audio, the adapter appends that JSON as a separate `input_text` item
+after the original content in the same `function_call_output`.
+
 `function_call_output` cannot contain `input_video_reference`. The adapter
-sends the ordinary results in call order, then one media-only `user` item
-for new references in that batch. A video-only result gets a JSON
-`video_ids` list as its function output. The session keeps the original
-tool message and `call_id`. No tool text becomes a user instruction.
+sends the results in call order, then one media-only `user` item for new
+references in that batch. The session keeps the original tool message
+and `call_id`. No tool text becomes a user instruction.
 Plain IDs in text or JSON never attach media. Reusing a retained version
 in another tool result does not attach it again. Returning a hosted
 `FileID` from a function is unsupported.
@@ -219,6 +223,11 @@ reasoning, call order, matching results and `compression` in history.
 The same wrapper, Graph and resume constraints as
 [client search](#tool-search-boundaries) apply. A saved result is replayed
 without invoking the reader again.
+
+During recovery, `ProjectProviderDataWithRequest` can identify interrupted
+functions before the full history is available. The adapter checks video
+references when reconciling `AfterModel` edits against the original request,
+replaying history and dispatching client reads.
 
 Frames and soundtrack bytes persist in `ProviderData`. Recheck tenant,
 user and asset access before loading or replaying sessions. Apply retention

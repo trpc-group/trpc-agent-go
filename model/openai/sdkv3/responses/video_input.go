@@ -11,7 +11,6 @@ package responses
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -141,6 +140,25 @@ func collectVideoSources(messages []model.Message) (*videoSources, error) {
 	return sources, nil
 }
 
+func validateEditedVideoCalls(request *model.Request, items []nativeItem) error {
+	if request == nil || !slices.ContainsFunc(items, nativeItem.IsVideoCall) {
+		return nil
+	}
+	sources, err := collectVideoSources(request.Messages)
+	if err != nil {
+		return err
+	}
+	for i, item := range items {
+		if !item.IsVideoCall() {
+			continue
+		}
+		if err := sources.check(item); err != nil {
+			return fmt.Errorf("openai/responses: output item %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func (m *Model) checkClientVideo(ctx context.Context) error {
 	if modelrequest.ToolsDisabled(ctx) {
 		return errors.New("openai/responses: client video requested while tools are disabled")
@@ -208,38 +226,6 @@ func (t *callTracker) resultOrder(id string) int {
 
 func isVideoPart(p model.ContentPart) bool { return p.Type == model.ContentTypeVideo }
 
-// splitToolVideos works on the request copy only. function_call_output
-// cannot contain a video reference. Preserve the ordinary result and queue
-// only explicit video parts for a separate media message after the batch.
-func (s *videoSources) splitToolVideos(msg model.Message, attachments *model.Message) (model.Message, error) {
-	if !slices.ContainsFunc(msg.ContentParts, isVideoPart) {
-		return msg, nil
-	}
-	parts := make([]model.ContentPart, 0, len(msg.ContentParts))
-	var ids []string
-	for _, part := range msg.ContentParts {
-		if part.Type != model.ContentTypeVideo {
-			parts = append(parts, part)
-			continue
-		}
-		fresh, err := s.add(part, model.RoleTool)
-		if err != nil {
-			return msg, err
-		}
-		ids = append(ids, part.Video.AssetID)
-		if fresh {
-			attachments.ContentParts = append(attachments.ContentParts, part)
-		}
-	}
-	msg.ContentParts = parts
-	if msg.Content == "" && len(parts) == 0 {
-		// A video-only tool still needs an identifiable function output.
-		b, _ := json.Marshal(map[string][]string{"video_ids": ids})
-		msg.Content = string(b)
-	}
-	return msg, nil
-}
-
 func (m *Model) toolInputs(batch []model.Message, index int, calls *callTracker) (responses.ResponseInputParam, error) {
 	var items responses.ResponseInputParam
 	attachments := model.Message{Role: model.RoleUser}
@@ -262,11 +248,7 @@ func (m *Model) toolInputs(batch []model.Message, index int, calls *callTracker)
 		if _, ok := calls.completed[callID]; ok {
 			return nil, fmt.Errorf("openai/responses: duplicate tool result for call_id %q", callID)
 		}
-		msg, err := calls.sources.splitToolVideos(msg, &attachments)
-		if err != nil {
-			return nil, fmt.Errorf("openai/responses: tool result %q: %w", callID, err)
-		}
-		output, err := convertToolOutput(msg)
+		output, err := calls.convertToolOutput(msg, &attachments)
 		if err != nil {
 			return nil, fmt.Errorf("openai/responses: tool result %q: %w", callID, err)
 		}

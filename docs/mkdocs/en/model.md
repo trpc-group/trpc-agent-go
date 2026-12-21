@@ -2446,6 +2446,11 @@ return model.ToolResultContent{
 }, nil
 ```
 
+The adapter includes `{"video_ids":["render-v1"]}` in the corresponding
+function output. For video alone this is a string. When the tool also
+returns text, images or audio, the adapter appends the JSON as a separate
+`input_text` item. The tool can omit the ID from its status text.
+
 Function outputs cannot contain video references. The adapter sends
 the batch of results in call order followed in the same request by a
 media-only user item for new references. The same model can inspect the

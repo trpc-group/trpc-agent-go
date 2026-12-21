@@ -640,7 +640,7 @@ func forEachSearchFunction(tools []json.RawMessage, visit func(wireFunction)) {
 }
 
 func init() {
-	providerdata.RegisterActionDecoder(responseProvider, resolveActionBindings, clientActionIDs, reconcileProjectedToolNames)
+	providerdata.RegisterActionDecoder(responseProvider, resolveActionBindings, clientActionIDs, reconcileProjectedTools)
 }
 
 func resolveActionBindings(request *model.Request, message model.Message) ([]providerdata.ActionBinding, error) {

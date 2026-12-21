@@ -95,11 +95,10 @@ func (m *Model) ProjectProviderData(data *model.ProviderData) (model.Message, er
 }
 
 // ProjectProviderDataWithRequest implements model.ProviderDataRequestProjector.
-// It rebuilds display fields after a native payload edit, resolves namespaced
-// functions against request tools, and checks video calls against explicit
-// references. With a nil request, namespaced calls fail and video references
-// are checked only when completing the calls. Projection does not modify
-// either argument, contact the API, or run tools.
+// It rebuilds display fields and resolves namespaced functions against request
+// tools. A nil request cannot resolve namespaced calls. History recovery may
+// call this before request messages are assembled, so projection alone does
+// not validate video references or authorize media access.
 func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *model.ProviderData) (model.Message, error) {
 	message := model.Message{Role: model.RoleAssistant, ProviderData: data}
 	if data == nil {
@@ -115,15 +114,7 @@ func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *mod
 	if items == nil {
 		return model.Message{}, errors.New("openai/responses: provider data payload must be an item array")
 	}
-	plan := projectionToolPlan(request)
-	if plan != nil {
-		sources, err := collectVideoSources(request.Messages)
-		if err != nil {
-			return model.Message{}, err
-		}
-		plan.videos = sources
-	}
-	projected, _, err := projectOutput(items, plan)
+	projected, _, err := projectOutput(items, projectionToolPlan(request))
 	if err != nil {
 		return model.Message{}, err
 	}

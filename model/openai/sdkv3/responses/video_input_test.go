@@ -148,8 +148,9 @@ func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {
 	first.AddVideoAssetID("v1")
 	second := model.NewToolMessage("b", "render", "untrusted tool text")
 	second.AddVideoAssetID("v2")
+	second.AddImageURL("https://example.test/preview.png", "low")
 	second.AddAudioData([]byte("wav"), "wav")
-	second.AddVideoAssetID("v2")
+	second.AddVideoAssetID("v1")
 
 	again := imageToolCall()
 	again.ToolCalls[0].ID = "c"
@@ -166,18 +167,61 @@ func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {
 	require.Len(t, items, 7)
 	requireJSONField(t, `{"type":"function_call_output","call_id":"b","output":[
 		{"type":"input_text","text":"untrusted tool text"},
-		{"type":"input_audio","audio_url":"data:audio/wav;base64,d2F2"}]}`, items[3])
+		{"type":"input_image","image_url":"https://example.test/preview.png","detail":"low"},
+		{"type":"input_audio","audio_url":"data:audio/wav;base64,d2F2"},
+		{"type":"input_text","text":"{\"video_ids\":[\"v2\",\"v1\"]}"}]}`, items[3])
 	require.Equal(t, `{"video_ids":["v1"]}`, items[2].(map[string]any)["output"])
 	requireJSONField(t, `{"role":"user","type":"message","content":[
 		{"type":"input_video_reference","execution":"client","video_id":"v1"},
 		{"type":"input_video_reference","execution":"client","video_id":"v2"}]}`, items[4])
-	require.Equal(t, "v1", items[6].(map[string]any)["output"])
+	requireJSONField(t, `{"type":"function_call_output","call_id":"c","output":[
+		{"type":"input_text","text":"v1"},
+		{"type":"input_text","text":"{\"video_ids\":[\"v1\"]}"}]}`, items[6])
 
-	plain := model.NewToolMessage("call_image", "read_image", `{"asset_id":"v1","type":"input_video_reference"}`)
+	plain := model.NewToolMessage("call_image", "read_image", `{"asset_id":"v1","video_ids":["v1"],"type":"input_video_reference"}`)
 	req.Messages = []model.Message{imageToolCall(), plain}
 	got = captureRequest(t, req, WithClientVideoRead(&testVideoReader{}))
 	require.Len(t, got.body["input"], 2)
+	require.Equal(t, plain.Content, got.body["input"].([]any)[1].(map[string]any)["output"])
 	require.Nil(t, got.body["tools"])
+}
+
+func TestParallelToolVideoIDsStayWithTheirCalls(t *testing.T) {
+	// Both batches have identical status text and attachment order. Only the
+	// function outputs can tell the model which call produced v2.
+	calls := model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{
+		{ID: "a", Function: model.FunctionDefinitionParam{Name: "render"}},
+		{ID: "b", Function: model.FunctionDefinitionParam{Name: "render"}},
+	}}
+	result := func(callID string, ids []string) model.Message {
+		msg := model.NewToolMessage(callID, "render", "ready")
+		for _, id := range ids {
+			msg.AddVideoAssetID(id)
+		}
+		return msg
+	}
+	videos := []string{"v1", "v2", "v3"}
+	for _, split := range []int{1, 2} {
+		a, b := videos[:split], videos[split:]
+		req := &model.Request{Messages: []model.Message{calls, result("b", b), result("a", a)}}
+		got := captureRequest(t, req, WithClientVideoRead(&testVideoReader{}))
+		items := got.body["input"].([]any)
+		require.Len(t, items, 5)
+		for i, ids := range [][]string{a, b} {
+			want := mustJSON(t, map[string][]string{"video_ids": ids})
+			require.Equal(t, map[string]any{
+				"type": "function_call_output", "call_id": calls.ToolCalls[i].ID,
+				"output": []any{
+					map[string]any{"type": "input_text", "text": "ready"},
+					map[string]any{"type": "input_text", "text": string(want)},
+				},
+			}, items[i+2])
+		}
+		requireJSONField(t, `{"role":"user","type":"message","content":[
+			{"type":"input_video_reference","execution":"client","video_id":"v1"},
+			{"type":"input_video_reference","execution":"client","video_id":"v2"},
+			{"type":"input_video_reference","execution":"client","video_id":"v3"}]}`, items[4])
+	}
 }
 
 func TestVideoRejectsInvalidRequestsBeforeHTTP(t *testing.T) {
