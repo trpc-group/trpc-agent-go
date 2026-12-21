@@ -1989,7 +1989,11 @@ func (f *Flow) maybeCompactContextBeforeLLM(
 		rebuildPlan.contentProcessor.ContextCompactionConfig.TokenCounter,
 	)
 	if decision.err == nil {
-		summaryview.Finalize(invocation, decisionRequest, decision.tokenCount)
+		summaryview.Finalize(
+			invocation,
+			decisionRequest,
+			decision.messageTokenCount,
+		)
 	}
 	if started {
 		span.SetAttributes(contextCompactionAttrs(decision, decisionRequest)...)
@@ -2185,7 +2189,7 @@ func (f *Flow) runContextCompaction(
 		summaryview.Finalize(
 			invocation,
 			postDecisionRequest,
-			postDecision.tokenCount,
+			postDecision.messageTokenCount,
 		)
 	} else {
 		log.DebugfContext(
@@ -2513,14 +2517,24 @@ func syncCompactContextDecision(
 	if counter == nil {
 		counter = summarytoken.Get()
 	}
-	tokens, err := counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
-	decision.tokenCount = tokens
+	estimate, err := imodelrequest.EstimateRequestInput(ctx, counter, req)
 	if err != nil {
 		decision.err = err
 		return decision
 	}
-
-	decision.shouldCompact = tokens >= decision.threshold
+	decision.messageTokenCount = estimate.MessageTokens
+	decision.toolTokenCount = estimate.ToolTokens
+	// Visible tool declarations are sent to the model and consume context
+	// window tokens, so the compaction threshold must include them.
+	decision.tokenCount = estimate.TotalTokens
+	switch {
+	case estimate.ToolTokens >= decision.contextWindow:
+		// Even an empty conversation cannot fit this tool surface; refreshing
+		// the summary cannot bring the request within the window.
+		decision.skipReason = contextCompactionSkipReasonToolDeclarationsExceedWindow
+	case decision.tokenCount >= decision.threshold:
+		decision.shouldCompact = true
+	}
 	return decision
 }
 

@@ -1396,7 +1396,7 @@ When a Pass 1 placeholder or Pass 2 truncation marker is created from an event w
 
 Additionally:
 
-- If `WithAddSessionSummary(true)` is also enabled and the rebuilt request still approaches the model context window, the framework performs one synchronous `CreateSessionSummary(...)` retry before calling the model
+- If `WithAddSessionSummary(true)` is also enabled and the rebuilt request still approaches the model context window, the framework performs one synchronous `CreateSessionSummary(...)` retry before calling the model. The trigger estimate includes messages and visible tool declarations (`req.Tools`).
 - Model-layer token tailoring remains the final fallback. It trims whole message rounds, so keep recovered slices small enough that they still fit in the final provider request
 - Request estimates for the pre-LLM summary trigger and automatic summary checks
   use the agent's explicit `WithContextCompactionTokenCounter(...)`, otherwise

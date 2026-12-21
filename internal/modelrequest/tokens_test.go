@@ -95,6 +95,26 @@ func TestEstimateRequestTokensMessagesAndTools(t *testing.T) {
 		"tool declarations are counted in sorted name order")
 }
 
+func TestEstimateRequestInputBreakdown(t *testing.T) {
+	counter := &recordingCounter{perCall: 1}
+	req := &model.Request{
+		Messages: []model.Message{model.NewUserMessage("hello")},
+		Tools: map[string]tool.Tool{
+			"alpha": &declarationTool{declaration: &tool.Declaration{Name: "alpha"}},
+			"zeta":  &declarationTool{declaration: &tool.Declaration{Name: "zeta"}},
+		},
+	}
+	estimate, err := EstimateRequestInput(context.Background(), counter, req)
+	require.NoError(t, err)
+	require.Equal(t, 5, estimate.MessageTokens)
+	require.Equal(t, 2, estimate.ToolTokens)
+	require.Equal(t, 7, estimate.TotalTokens)
+
+	tools, err := EstimateToolDeclarationsTokens(context.Background(), counter, nil)
+	require.NoError(t, err)
+	require.Zero(t, tools)
+}
+
 func TestEstimateRequestTokensFallsBackToToolName(t *testing.T) {
 	counter := &recordingCounter{}
 	req := &model.Request{

@@ -19,19 +19,27 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// EstimateRequestTokens estimates the input token count of req using counter.
-// Messages are counted in one range call when present. Visible tool
-// declarations are then counted in sorted tool-name order. A nil request
-// estimates zero tokens.
-func EstimateRequestTokens(
+// RequestTokenEstimate breaks down the local estimate of a model-visible
+// request. MessageTokens counts messages in one range call. ToolTokens counts
+// visible tool declarations in sorted tool-name order. Nil requests and empty
+// fields estimate zero tokens.
+type RequestTokenEstimate struct {
+	MessageTokens int
+	ToolTokens    int
+	TotalTokens   int
+}
+
+// EstimateRequestInput estimates the messages and tool declarations of req.
+// The total is the sum of both parts.
+func EstimateRequestInput(
 	ctx context.Context,
 	counter model.TokenCounter,
 	req *model.Request,
-) (int, error) {
+) (RequestTokenEstimate, error) {
 	if req == nil {
-		return 0, nil
+		return RequestTokenEstimate{}, nil
 	}
-	tokens := 0
+	var estimate RequestTokenEstimate
 	if len(req.Messages) > 0 {
 		messageTokens, err := counter.CountTokensRange(
 			ctx,
@@ -40,27 +48,61 @@ func EstimateRequestTokens(
 			len(req.Messages),
 		)
 		if err != nil {
-			return 0, err
+			return RequestTokenEstimate{}, err
 		}
-		tokens = messageTokens
+		estimate.MessageTokens = messageTokens
 	}
-	names := make([]string, 0, len(req.Tools))
-	for name := range req.Tools {
+	toolTokens, err := EstimateToolDeclarationsTokens(ctx, counter, req.Tools)
+	if err != nil {
+		return RequestTokenEstimate{}, err
+	}
+	estimate.ToolTokens = toolTokens
+	estimate.TotalTokens = estimate.MessageTokens + toolTokens
+	return estimate, nil
+}
+
+// EstimateToolDeclarationsTokens estimates the tokens of visible tool
+// declarations in sorted tool-name order.
+func EstimateToolDeclarationsTokens(
+	ctx context.Context,
+	counter model.TokenCounter,
+	tools map[string]tool.Tool,
+) (int, error) {
+	if len(tools) == 0 {
+		return 0, nil
+	}
+	names := make([]string, 0, len(tools))
+	for name := range tools {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	total := 0
 	for _, name := range names {
 		var decl *tool.Declaration
-		if t := req.Tools[name]; t != nil {
+		if t := tools[name]; t != nil {
 			decl = t.Declaration()
 		}
 		toolTokens, err := CountToolDeclarationTokens(ctx, counter, name, decl)
 		if err != nil {
 			return 0, err
 		}
-		tokens += toolTokens
+		total += toolTokens
 	}
-	return tokens, nil
+	return total, nil
+}
+
+// EstimateRequestTokens estimates the input token count of req using counter.
+// It is equivalent to EstimateRequestInput(...).TotalTokens.
+func EstimateRequestTokens(
+	ctx context.Context,
+	counter model.TokenCounter,
+	req *model.Request,
+) (int, error) {
+	estimate, err := EstimateRequestInput(ctx, counter, req)
+	if err != nil {
+		return 0, err
+	}
+	return estimate.TotalTokens, nil
 }
 
 // CountToolDeclarationTokens estimates the tokens of one tool declaration as a

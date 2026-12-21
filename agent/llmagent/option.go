@@ -389,7 +389,8 @@ type Options struct {
 	EnableContextCompaction bool
 	// ContextCompactionThresholdRatio controls when the pre-LLM synchronous
 	// summary retry triggers, expressed as a fraction of the model context
-	// window. This retry only applies when AddSessionSummary is enabled.
+	// window. The request estimate includes messages and visible tool
+	// declarations. This retry only applies when AddSessionSummary is enabled.
 	ContextCompactionThresholdRatio float64
 	// ContextCompactionToolResultMaxTokens sets the token threshold above
 	// which
@@ -1828,8 +1829,9 @@ func WithEnableContextCompaction(enable bool) Option {
 }
 
 // WithContextCompactionThresholdRatio sets the fraction of the model context
-// window at which pre-LLM synchronous summary retry triggers. This retry is
-// only available when AddSessionSummary is enabled.
+// window at which pre-LLM synchronous summary retry triggers. The request
+// estimate includes messages and visible tool declarations. This retry is only
+// available when AddSessionSummary is enabled.
 func WithContextCompactionThresholdRatio(ratio float64) Option {
 	return func(opts *Options) {
 		if ratio > 0 && ratio <= 1 {

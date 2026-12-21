@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytoken"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -247,14 +248,19 @@ func TestContextWindowUsageMessageBudgets(t *testing.T) {
 		)},
 	}
 	for _, observe := range []bool{false, true} {
-		opts := agent.NewRunOptions(agent.WithModelContextWindow(2000))
+		opts := agent.NewRunOptions(agent.WithModelContextWindow(20000))
 		if observe {
 			agent.WithContextWindowUsage(counter, func(context.Context, agent.ContextWindowUsage) {})(&opts)
 		}
 		inv := agent.NewInvocation(agent.WithInvocationModel(&mockModel{}), agent.WithInvocationRunOptions(opts))
 		decision := syncCompactContextDecision(ctx, inv, req, 0.5, counter)
 		require.NoError(t, decision.err)
-		require.Equal(t, len("hello"), decision.tokenCount)
+		estimate, err := modelrequest.EstimateRequestInput(ctx, counter, req)
+		require.NoError(t, err)
+		require.Positive(t, estimate.ToolTokens)
+		require.Equal(t, len("hello"), decision.messageTokenCount)
+		require.Equal(t, estimate.ToolTokens, decision.toolTokenCount)
+		require.Equal(t, estimate.TotalTokens, decision.tokenCount)
 		require.False(t, decision.shouldCompact)
 
 		summaryview.AttachProjection(inv, &summaryview.View{
@@ -266,6 +272,56 @@ func TestContextWindowUsageMessageBudgets(t *testing.T) {
 		require.Equal(t, 1, budget.calls, "only the message range should be counted")
 		require.Equal(t, 1, summaryview.BindingFromInvocation(inv).RequestTokens)
 	}
+}
+
+type toolCountErrorCounter struct{}
+
+func (toolCountErrorCounter) CountTokens(context.Context, model.Message) (int, error) {
+	return 0, errors.New("tool declaration count failed")
+}
+
+func (toolCountErrorCounter) CountTokensRange(context.Context, []model.Message, int, int) (int, error) {
+	return len("hello"), nil
+}
+
+func TestContextWindowUsageCompactionCountsTools(t *testing.T) {
+	ctx := context.Background()
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	req := &model.Request{
+		Messages: []model.Message{model.NewUserMessage("hello")},
+		Tools: map[string]tool.Tool{"huge": function.NewFunctionTool(
+			func(context.Context, struct{}) (int, error) { return 1, nil },
+			function.WithName("huge"),
+			function.WithDescription(strings.Repeat("x", 5200)),
+		)},
+	}
+	inv := agent.NewInvocation(
+		agent.WithInvocationModel(&mockModel{}),
+		agent.WithInvocationRunOptions(agent.NewRunOptions(agent.WithModelContextWindow(10000))),
+	)
+	decision := syncCompactContextDecision(ctx, inv, req, 0.5, counter)
+	require.NoError(t, decision.err)
+	require.Equal(t, len("hello"), decision.messageTokenCount)
+	require.Positive(t, decision.toolTokenCount)
+	require.Equal(t, decision.messageTokenCount+decision.toolTokenCount, decision.tokenCount)
+	require.GreaterOrEqual(t, decision.tokenCount, decision.threshold)
+	require.True(t, decision.shouldCompact)
+	require.Empty(t, decision.skipReason)
+
+	smallWindowInv := agent.NewInvocation(
+		agent.WithInvocationModel(&mockModel{}),
+		agent.WithInvocationRunOptions(agent.NewRunOptions(agent.WithModelContextWindow(2000))),
+	)
+	decision = syncCompactContextDecision(ctx, smallWindowInv, req, 0.5, counter)
+	require.NoError(t, decision.err)
+	require.GreaterOrEqual(t, decision.toolTokenCount, decision.contextWindow)
+	require.False(t, decision.shouldCompact)
+	require.Equal(t, contextCompactionSkipReasonToolDeclarationsExceedWindow, decision.skipReason)
+
+	decision = syncCompactContextDecision(ctx, inv, req, 0.5, toolCountErrorCounter{})
+	require.Error(t, decision.err)
+	require.False(t, decision.shouldCompact)
+	require.Zero(t, decision.tokenCount)
 }
 
 func TestContextWindowUsagePluginAndToolOrigins(t *testing.T) {
