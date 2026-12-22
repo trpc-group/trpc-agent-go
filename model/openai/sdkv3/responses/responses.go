@@ -230,8 +230,10 @@ func (m *Model) requestOptions(ctx context.Context, request *model.Request) []op
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
-	// Finalization must also suppress tool fields added by SDK options or
-	// legacy dotted paths after the typed request has been serialized.
+	// SDK options can reintroduce tool controls after serialization.
+	// During finalization, clear the Responses fields for tool declarations,
+	// tool choice, and parallel calls. The shared ExtraFields filter also
+	// recognizes keys from other APIs.
 	if disabled {
 		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
 			option.WithJSONDel("parallel_tool_calls"))
