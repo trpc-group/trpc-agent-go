@@ -2279,6 +2279,16 @@ responses. Tool calls are accumulated internally and only exposed once in the
 final aggregated response via `Response.Choices[0].Message.ToolCalls`. This
 keeps the stream clean for typical chat UIs that only render assistant text.
 
+In streaming and non-streaming Chat Completions, the adapter keeps each
+provider-supplied tool call ID. If the ID is missing or empty, the completed
+call gets a fresh ID prefixed with `auto_call_`. The adapter currently encodes
+a UUID in unpadded Base32 for a total of 36 characters including the prefix.
+If you use a custom gateway, check that it accepts these IDs in the message
+history. Plugins may rewrite IDs before tool execution.
+
+Earlier versions used the call position, which can repeat across turns.
+Treat the final ID as opaque and return it unchanged with the tool result.
+
 For advanced use cases (for example, when the model streams document content
 inside tool arguments and you need to display it incrementally), you can turn
 on raw tool call deltas with `WithShowToolCallDelta`:
@@ -2301,8 +2311,8 @@ When `WithShowToolCallDelta(true)` is enabled:
     - `Type` comes from the provider `type` field (for example, `"function"`).
     - `Function.Name` and `Function.Arguments` mirror the original tool name
       and JSON-encoded arguments string.
-    - `ID` and `Index` preserve the tool call identity so callers can stitch
-      fragments together.
+    - `ID` can be empty on a delta. A generated ID appears only on the
+      completed call.
 - The final aggregated response still exposes the merged tool calls in
   `Response.Choices[0].Message.ToolCalls`, so existing tool execution logic
   (for example, `FunctionCallResponseProcessor`) continues to work unchanged.
@@ -2311,8 +2321,8 @@ Typical integration pattern when this flag is enabled:
 
 1. Read `Response.Choices[0].Delta.ToolCalls[*].Function.Arguments` on each
    partial response.
-2. Group chunks by tool call `ID` and append the `Arguments` fragments in
-   order.
+2. Group fragments within the response by call `Index` when present, or by
+   the provider ID when available. Append the `Arguments` fragments in order.
 3. Once the accumulated string forms valid JSON, unmarshal it into your
    business struct (for example, `{ "content": "..." }`) and use it for
    progressive UI rendering.
@@ -2754,9 +2764,10 @@ the [adapter README](https://github.com/trpc-group/trpc-agent-go/tree/main/model
 - Every request sends the full client-managed conversation. `store=false` is the default. `WithStore(true)` changes provider-side storage only. In ordinary `LLMAgent` and `Runner` use, application code does not read or edit `Message.ProviderData`. Treat that record as sensitive conversation state. Registering a Responses model that is never selected does not change a legacy session.
 - Downstream modules need a root release that contains `Message.ProviderData` and `Info.ProviderDataProtocol`; tool search also needs `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`, and `tool.ToolSetDescriber`, and the examples use `tool/deferred`. Publish the required root release before the adapter release. Repository-relative `replace` directives are for local development and are not inherited. `model.Message` and `model.Info` gained fields, so positional composite literals for those structs must use keyed fields even in applications that never select Responses.
 - Message JSON stores `Message.ProviderData` under `provider_data`, with `provider`, `model`, and `payload` keys. The payload is opaque to the framework. The `Info` JSON key is `ProviderDataProtocol` and is omitted when empty. The framework validates the record and the receiving adapter’s support for its protocol. Pending native actions require the original producer. Older framework versions may drop the unknown `provider_data` field when they rewrite a session, so do not route native sessions through older writers.
-- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than tool search and video reads, background execution, approval interactions, and provider compaction are outside this adapter. Unknown output types, including hosted-tool calls, fail. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
+- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than tool search and video reads, background execution, approval interactions, and provider compaction are outside this adapter. Unknown types in streamed done items or non-streaming output, including hosted-tool calls, cause an error. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
 - Function calls run through the framework's tool executor rather than OpenAI-hosted tools. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
-- For non-empty terminal output, the adapter prefers a valid, ordered `output_item.done` sequence containing a function call if it accounts for all terminal items other than `function_call` in order. Otherwise it uses valid terminal output. Each selected call must be complete, but not every preview needs a done event. With A done, B only streamed as an argument delta, and terminal `[A, B]`, only A runs. With done `[A, B]` and terminal `[B, C]`, A and B run with their done arguments. The adapter never merges the two lists. With empty terminal output, all observed slots must have done items.
+- In streaming mode, the adapter collects messages, tool calls, and reasoning items from `response.output_item.done` events in arrival order. Deltas are previews. If A is complete and B only has an argument delta, only A runs after a successful `response.completed`. The adapter ignores its `output` field. Text, calls, and encrypted reasoning sent only there are lost. For providers that send items only in the terminal event, use non-streaming mode.
+- The adapter skips undecodable SSE payloads. This tolerates non-JSON keepalives but can also lose text or individual calls. A decoded error or a disconnect before completion still prevents execution.
 - An unknown tool gets a not-found result under its original `call_id`, not a substitute from the terminal. A selected client search runs through the configured handler even if the terminal omits it. Without a handler, a streamed search alongside a registered ordinary function gets an empty `tool_search_output` and the function can still run. When tools are disabled, the search fails without invoking the handler.
 - History, callbacks, summaries, compatibility, recovery, module versioning, and release requirements are specified in the [Responses adapter README](https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md).
 

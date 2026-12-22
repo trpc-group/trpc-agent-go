@@ -142,7 +142,7 @@ func writeNativeRoutingAnswer(w http.ResponseWriter, responseID, text string) {
 	if err != nil {
 		panic(err)
 	}
-	writeSSE(w, `{"type":"response.completed","response":{"id":"`+responseID+`","status":"completed","output":`+string(output)+`}}`)
+	writeCompletedStream(w, `{"id":"`+responseID+`","status":"completed","output":`+string(output)+`}`)
 }
 
 func openNativeRoutingSQLite(t *testing.T, path string) *sqlite.Service {

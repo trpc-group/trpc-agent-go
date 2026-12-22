@@ -10,7 +10,9 @@
 package openairesponses_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -51,6 +53,35 @@ func writeSSE(w http.ResponseWriter, events ...string) {
 			flusher.Flush()
 		}
 	}
+}
+
+// completedStream emits a normal stream for fixtures that also serve the
+// same response without streaming. Use writeSSE for custom event sequences.
+func completedStream(response []byte) ([]byte, error) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, response); err != nil {
+		return nil, err
+	}
+	var resp struct{ Output []json.RawMessage }
+	if err := json.Unmarshal(compact.Bytes(), &resp); err != nil {
+		return nil, err
+	}
+	var stream bytes.Buffer
+	for i, item := range resp.Output {
+		fmt.Fprintf(&stream, "data: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":%s}\n\n", i, item)
+	}
+	fmt.Fprintf(&stream, "data: {\"type\":\"response.completed\",\"response\":%s}\n\n", compact.Bytes())
+	return stream.Bytes(), nil
+}
+
+func writeCompletedStream(w http.ResponseWriter, response string) {
+	body, err := completedStream([]byte(response))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = w.Write(body)
 }
 
 func requireTerminalError(t *testing.T, got []*model.Response) *model.ResponseError {
