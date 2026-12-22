@@ -564,3 +564,187 @@ func TestToolSet_SessionTerminationWaitsForInFlightCall(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, sessions)
 }
+
+func TestToolSet_SessionTerminationConcurrentCloseTimeout(t *testing.T) {
+	const timeout = 40 * time.Millisecond
+	s := newCleanupServer(t, false)
+	started := make(chan context.Context, 1)
+	var attempts atomic.Int32
+	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: s.remote.URL + s.server.Path(),
+		Timeout: 5 * time.Second}, WithSessionTermination(timeout), WithMCPOptions(
+		tmcp.WithClientGetSSEEnabled(false),
+		tmcp.WithHTTPReqHandler(cleanupRequestHandler(func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				attempts.Add(1)
+				started <- ctx
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return client.Do(req.WithContext(ctx))
+		}))))
+	t.Cleanup(func() { _ = ts.Close() })
+	require.NoError(t, ts.Init(context.Background()))
+	client := ts.sessionManager.client
+	results := make(chan error, 8)
+	begin := time.Now()
+	go func() { results <- ts.Close() }()
+	var cleanupCtx context.Context
+	select {
+	case cleanupCtx = <-started:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not start")
+	}
+	deadline, ok := cleanupCtx.Deadline()
+	require.True(t, ok)
+	require.False(t, deadline.Before(begin.Add(timeout)))
+	require.False(t, deadline.After(time.Now().Add(timeout)), "cleanup must use its own timeout, not ConnectionConfig.Timeout")
+	for i := 0; i < 7; i++ {
+		go func() { results <- ts.Close() }()
+	}
+	for i := 0; i < 8; i++ {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("cleanup timeout did not release concurrent Close calls")
+		}
+	}
+	require.ErrorIs(t, cleanupCtx.Err(), context.DeadlineExceeded)
+	require.Equal(t, int32(1), attempts.Load())
+	require.Equal(t, tmcp.StateDisconnected, client.GetState())
+}
+
+func TestToolSet_SessionTerminationCancelsGetStream(t *testing.T) {
+	for _, outcome := range []string{"success", "unsupported", "timeout"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := newCleanupServer(t, false)
+			getStarted := make(chan context.Context, 2)
+			getFinished := make(chan struct{}, 2)
+			var attempts atomic.Int32
+			ts := s.toolSet(WithSessionTermination(40*time.Millisecond), WithSessionReconnect(1), WithMCPOptions(
+				tmcp.WithClientGetSSEEnabled(true),
+				tmcp.WithHTTPReqHandler(cleanupRequestHandler(func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+					switch req.Method {
+					case http.MethodGet:
+						getStarted <- ctx
+						<-ctx.Done()
+						getFinished <- struct{}{}
+						return nil, ctx.Err()
+					case http.MethodDelete:
+						attempts.Add(1)
+						if outcome == "unsupported" {
+							return mcpHTTPResponse(http.StatusMethodNotAllowed, ""), nil
+						}
+						if outcome == "timeout" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+					}
+					return client.Do(req.WithContext(ctx))
+				}))))
+			t.Cleanup(func() { _ = ts.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, ts.Init(ctx))
+			awaitGet := func() context.Context {
+				t.Helper()
+				select {
+				case getCtx := <-getStarted:
+					return getCtx
+				case <-ctx.Done():
+					t.Fatal("GET stream did not start")
+					return nil
+				}
+			}
+			awaitGetClose := func(getCtx context.Context) {
+				t.Helper()
+				select {
+				case <-getFinished:
+					require.ErrorIs(t, getCtx.Err(), context.Canceled)
+				case <-ctx.Done():
+					t.Fatal("retired GET stream did not stop")
+				}
+			}
+			oldGetCtx := awaitGet()
+			s.failCall.Store(true)
+			_, err := ts.Tools(ctx)[0].(tool.CallableTool).Call(ctx, []byte(`{}`))
+			require.NoError(t, err)
+			awaitGetClose(oldGetCtx)
+			newGetCtx := awaitGet()
+			require.NoError(t, newGetCtx.Err(), "replacement stream must remain live")
+			require.NoError(t, ts.Close())
+			awaitGetClose(newGetCtx)
+			require.NoError(t, ts.Close())
+			require.Equal(t, int32(2), attempts.Load())
+		})
+	}
+}
+
+func TestToolSet_SessionTerminationCloseDuringReconnect(t *testing.T) {
+	s := newCleanupServer(t, false)
+	started, release := make(chan struct{}), make(chan struct{})
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	var ids []string
+	ts := s.toolSet(WithSessionTermination(time.Second), WithSessionReconnect(1), WithMCPOptions(
+		tmcp.WithHTTPReqHandler(cleanupRequestHandler(func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				mu.Lock()
+				ids = append(ids, req.Header.Get("Mcp-Session-Id"))
+				mu.Unlock()
+				if attempts.Add(1) == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			}
+			return client.Do(req.WithContext(ctx))
+		}))))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, ts.Init(ctx))
+	old := ts.sessionManager.client.(tmcp.SessionClient)
+	oldID := old.GetSessionID()
+	callable := ts.Tools(ctx)[0].(tool.CallableTool)
+	s.failCall.Store(true)
+	called := make(chan error, 1)
+	go func() { _, err := callable.Call(ctx, []byte(`{}`)); called <- err }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("reconnect cleanup did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- ts.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close bypassed the retiring-client owner: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("Close did not finish after reconnect")
+	}
+	select {
+	case <-called:
+		// The replacement can close before the retried call acquires its read lock.
+	case <-ctx.Done():
+		t.Fatal("concurrent call did not finish")
+	}
+	require.NoError(t, ts.Close())
+	require.Equal(t, tmcp.StateDisconnected, old.GetState())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, ids, 2)
+	require.Equal(t, oldID, ids[0])
+	require.NotEqual(t, ids[0], ids[1])
+	require.Equal(t, []string{ids[0], ids[1]}, s.deleted())
+	require.Equal(t, int32(2), s.initCount.Load())
+	require.Nil(t, ts.sessionManager.client)
+}

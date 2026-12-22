@@ -1182,6 +1182,11 @@ local close; custom hooks and handlers must honor context cancellation for the
 timeout to bound the attempt. The timeout does not bound local close or waiting
 for in-flight operations to release the session lock.
 
+Stop issuing new tool calls and tool refreshes before final `Close()`. This
+option preserves the existing lifecycle: `Close()` releases the current client
+and does not permanently disable the ToolSet. A concurrent or later call can
+establish another connection through initialization or automatic reconnect.
+
 Important ownership boundaries:
 
 - `llmagent.WithToolSets(...)` only attaches a `ToolSet` to an Agent for

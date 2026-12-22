@@ -148,6 +148,9 @@ func WithMCPOptions(options ...mcp.ClientOption) ToolSetOption {
 // Configure static headers or hooks that can authenticate without request values
 // for final Close. Custom HTTP hooks and handlers must honor context cancellation
 // for the timeout to bound cleanup; termination runs synchronously before Close.
+// The timeout does not bound waiting for in-flight operations or local Close.
+// Stop new tool calls and tool refreshes before final Close: this option does not
+// change the existing ability of later calls to reconnect a closed ToolSet.
 func WithSessionTermination(timeout time.Duration) ToolSetOption {
 	return func(c *toolSetConfig) {
 		c.sessionTerminationTimeout = timeout
