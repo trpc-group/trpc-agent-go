@@ -123,7 +123,6 @@ func TestVideoInvalidReplayAndUnsolicitedAccess(t *testing.T) {
 	}{
 		{[]model.Message{call, result}, "no matching client video reference"},
 		{[]model.Message{call, user, result}, "no matching client video reference"},
-		{[]model.Message{user, call}, "has no video_read_call_output"},
 		{[]model.Message{user, result}, "no matching preceding"},
 		{[]model.Message{user, call, mismatch}, "no matching preceding"},
 		{[]model.Message{user, call, foreign}, "belongs to model"},
@@ -146,13 +145,35 @@ func TestVideoInvalidReplayAndUnsolicitedAccess(t *testing.T) {
 	require.ErrorContains(t, err, "no matching client video reference")
 }
 
+func TestMixedVideoHistoryStillRequiresToolSearchResult(t *testing.T) {
+	req := videoRequest()
+	req.Messages = append(req.Messages, videoResponse(metadataCall, searchForVideo, intervalCall).Choices[0].Message)
+	srv, hits := rejectingServer(t)
+	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), WithClientVideoRead(&testVideoReader{}))
+	_, err := m.GenerateContent(t.Context(), req)
+	require.ErrorContains(t, err, `client tool_search_call "search" has no tool_search_output`)
+	require.Zero(t, hits.Load())
+
+	const output = `{"type":"tool_search_output","execution":"client","call_id":"search","status":"completed","tools":[]}`
+	search := model.NewToolMessage("search", ToolSearchToolName, "")
+	search.ProviderData = &model.ProviderData{Protocol: responseProvider, Model: "gpt-5", Payload: json.RawMessage("[" + output + "]")}
+	req.Messages = append(req.Messages, search, model.NewUserMessage("continue"))
+	input := captureRequest(t, req, WithClientVideoRead(&testVideoReader{})).body["input"].([]any)
+	require.Len(t, input, 6)
+	requireJSONField(t, metadataCall, input[1])
+	requireJSONField(t, searchForVideo, input[2])
+	requireJSONField(t, intervalCall, input[3])
+	requireJSONField(t, output, input[4])
+}
+
 func TestClientVideoFinalizationReplaysMetadataWithoutAuthorizingReads(t *testing.T) {
 	ctx := modelrequest.WithToolsDisabled(t.Context())
 	m := New("gpt-5")
 	req := videoRequest()
 	req.Messages = append(req.Messages, videoResponse(metadataCall).Choices[0].Message)
-	_, _, err := m.buildParams(ctx, req)
-	require.ErrorContains(t, err, "has no video_metadata_call_output")
+	unanswered := captureRequestWithContext(ctx, t, req).body
+	require.NotContains(t, unanswered, "tools")
+	requireJSONField(t, metadataCall, unanswered["input"].([]any)[1])
 
 	// A duration question can be answered from metadata alone.
 	result := model.NewToolMessage("meta", VideoReadToolName, "")
@@ -174,8 +195,11 @@ func TestClientVideoFinalizationReplaysMetadataWithoutAuthorizingReads(t *testin
 	_, _, err = m.buildParams(ctx, req)
 	require.NoError(t, err)
 	req.Messages[len(req.Messages)-1].AddVideoAssetID("new-clip")
-	_, _, err = m.buildParams(ctx, req)
-	require.ErrorContains(t, err, "client video requested while tools are disabled")
+	final := captureRequestWithContext(ctx, t, req).body
+	require.NotContains(t, final, "tools")
+	input := final["input"].([]any)
+	requireJSONField(t, `{"type":"message","role":"user","content":[
+		{"type":"input_video_reference","execution":"client","video_id":"new-clip"}]}`, input[len(input)-1])
 }
 
 func TestVideoProjectionAndAfterModelEdits(t *testing.T) {
@@ -241,19 +265,16 @@ func TestHostedVideoReadReplay(t *testing.T) {
 			req := &model.Request{Messages: []model.Message{user, msg, model.NewUserMessage("continue")}}
 			input := captureRequest(t, req).body["input"].([]any)
 			require.JSONEq(t, original, string(msg.ProviderData.Payload))
-			ctx := modelrequest.WithToolsDisabled(t.Context())
+			final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req).body
+			require.NotContains(t, final, "tools")
+			require.Equal(t, input, final["input"])
 			if !tc.replay {
 				require.Len(t, input, 2)
-				_, _, err := New("gpt-5").buildParams(ctx, req)
-				require.ErrorContains(t, err, "server video requested while tools are disabled")
 				return
 			}
 			require.Len(t, input, 4)
 			requireJSONField(t, strings.Replace(tc.call, `"file_id":`, `"execution":"server","file_id":`, 1), input[1])
 			requireJSONField(t, output, input[2])
-			final := captureRequestWithContext(ctx, t, req).body
-			require.NotContains(t, final, "tools")
-			require.Equal(t, input, final["input"])
 		})
 	}
 }
@@ -306,12 +327,16 @@ func TestVideoPermissionErrorPreserved(t *testing.T) {
 	}))
 	defer srv.Close()
 	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), WithClientVideoRead(&testVideoReader{}))
-	ch, err := m.GenerateContent(t.Context(), videoRequest())
-	require.NoError(t, err)
-	got := collect(t, ch)
-	require.Len(t, got, 1)
-	require.NotNil(t, got[0].Error)
-	require.Equal(t, reason, got[0].Error.Message)
-	require.Equal(t, "invalid_value", *got[0].Error.Code)
-	require.Equal(t, "input", *got[0].Error.Param)
+	interrupted := videoRequest()
+	interrupted.Messages = append(interrupted.Messages, videoResponse(intervalCall).Choices[0].Message, model.NewUserMessage("continue"))
+	for _, req := range []*model.Request{videoRequest(), interrupted} {
+		ch, err := m.GenerateContent(t.Context(), req)
+		require.NoError(t, err)
+		got := collect(t, ch)
+		require.Len(t, got, 1)
+		require.NotNil(t, got[0].Error)
+		require.Equal(t, reason, got[0].Error.Message)
+		require.Equal(t, "invalid_value", *got[0].Error.Code)
+		require.Equal(t, "input", *got[0].Error.Param)
+	}
 }

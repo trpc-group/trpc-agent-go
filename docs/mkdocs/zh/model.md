@@ -2379,10 +2379,15 @@ msg.AddVideoAssetID("render-v1")
 如果托管读取缺少结果，或只返回了时间戳，会话仍会保留模型答案和原始响应。
 下次请求只略过无法回放的这次读取及其结果。模型仍可通过文件引用重新读取视频。
 
-设置 `llmagent.WithMaxLLMCalls` 并启用 `llmagent.WithLLMCallLimitFinalization` 后，
-框架会在最后一次允许的模型调用中禁用工具。此时可以回放已有结果，不能发起新的读取。
-每个视频引用都需要至少一条可回放的元数据或片段读取结果。
-如果工具会生成新视频，请为模型预留在收尾前读取新视频的调用次数。
+如果 Reader 返回错误，本轮运行会停止。需要重试时，在发送新消息前用
+`model.Message{}` 和 `agent.WithResume(true)` 恢复会话。如果直接发送新消息，
+适配器会保留历史中缺少结果的客户端视频调用，不会自动重试或补造结果。
+服务端可能拒绝这段历史。客户端 Tool Search 仍须有匹配的结果。
+
+使用 `llmagent.WithLLMCallLimitFinalization` 或 `llmagent.WithToolIterationLimitFinalization`
+时，框架会在达到相应上限后的收尾请求中禁用工具。适配器保留视频引用和已有结果，
+包括尚未读取的视频引用。收尾时无法发起新读取。如果需要模型检查新成片，
+请在收尾前为模型预留一次可调用工具的请求。
 
 如果生成工具刚产出成片，确认可读并鉴权后，工具可以直接返回带版本的素材引用。
 

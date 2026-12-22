@@ -186,6 +186,37 @@ func TestRunnerUserVideoFailureAndResume(t *testing.T) {
 	require.Equal(t, []string{"message:user", "video_read_call", "video_read_call_output"}, inputTypes(inputItems(t, requests[1]["input"])))
 }
 
+func TestRunnerVideoFailureThenNewUserMessage(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, videoRead, messageOutput("next", "new topic"))
+			reader := &renderReader{fail: true}
+			a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
+			r := runner.NewRunner("watch", a)
+			defer r.Close()
+			user := model.NewUserMessage("analyze")
+			user.AddVideoAssetID("v1")
+			_, failures := runSearch(t, r, user)
+			require.Contains(t, fmt.Sprint(failures), "reader unavailable")
+			require.Len(t, server.requests(), 1)
+
+			events, failures := runSearch(t, r, model.NewUserMessage("change topic"))
+			require.Empty(t, failures)
+			require.Equal(t, "new topic", finalText(events))
+			require.Equal(t, []string{"read:v1"}, reader.calls)
+			requests := server.requests()
+			require.Len(t, requests, 2)
+			input := conversationItems(t, requests[1]["input"])
+			require.NotContains(t, inputTypes(input), "video_read_call_output")
+			require.Contains(t, string(input[0].Content), "input_video_reference")
+			require.Equal(t, "video_read_call", input[1].Type)
+			require.Equal(t, "read", input[1].CallID)
+			require.Contains(t, string(input[len(input)-1].Content), "change topic")
+		})
+	}
+}
+
 func TestRunnerVideoReferencesStayInTheirSession(t *testing.T) {
 	server, srv := newSearchServer(t, videoRead, messageOutput("m", "done"), videoRead, videoRead)
 	reader := &renderReader{}
@@ -245,6 +276,7 @@ func TestRunnerVideoCallLimitFinalization(t *testing.T) {
 			defer r.Close()
 			user := model.NewUserMessage("when does the shot change?")
 			user.AddVideoAssetID("v1")
+			user.AddVideoAssetID("v2")
 			events, failures := runSearch(t, r, user)
 			require.Empty(t, failures)
 			require.Equal(t, "cut at 2s", finalText(events))
@@ -261,11 +293,38 @@ func TestRunnerVideoCallLimitFinalization(t *testing.T) {
 			require.Equal(t, []string{"message:user", "reasoning", "video_metadata_call",
 				"video_metadata_call_output", "video_read_call", "video_read_call_output", "message:user"}, inputTypes(input))
 			require.Contains(t, string(input[0].Content), "input_video_reference")
+			require.Contains(t, string(input[0].Content), "v2")
 			require.Equal(t, "read", input[5].CallID)
 			require.Contains(t, string(input[5].Output), "data:image/png;base64,YQ==")
 			require.Contains(t, string(input[5].Output), "data:audio/wav;base64,Yw==")
 		})
 	}
+}
+
+func TestRunnerVideoAtToolIterationLimit(t *testing.T) {
+	server, srv := newSearchServer(t, renderFirst, messageOutput("m", "rendered but not inspected"))
+	reader := &renderReader{}
+	render := function.NewFunctionTool(func(context.Context, struct {
+		Prompt string `json:"prompt"`
+	}) (model.ToolResultContent, error) {
+		return model.ToolResultContent{{Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "v1"}}}, nil
+	}, function.WithName("render"), function.WithDescription("Render a video."))
+	a := llmagent.New("editor", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+		llmagent.WithTools([]tool.Tool{render}), llmagent.WithMaxToolIterations(1), llmagent.WithToolIterationLimitFinalization(""))
+	r := runner.NewRunner("editor", a)
+	defer r.Close()
+	events, failures := runSearch(t, r, model.NewUserMessage("render a video"))
+	require.Empty(t, failures)
+	require.Equal(t, "rendered but not inspected", finalText(events))
+	require.Empty(t, reader.calls)
+	requests := server.requests()
+	require.Len(t, requests, 2)
+	require.NotContains(t, requests[1], "tools")
+	input := conversationItems(t, requests[1]["input"])
+	require.Equal(t, []string{"message:user", "function_call", "function_call_output", "message:user", "message:user"}, inputTypes(input))
+	require.Equal(t, "render1", input[2].CallID)
+	require.Contains(t, string(input[2].Output), "v1")
+	require.JSONEq(t, `[{"type":"input_video_reference","execution":"client","video_id":"v1"}]`, string(input[3].Content))
 }
 
 func TestRunnerAudioUserAndStructuredToolResult(t *testing.T) {

@@ -2447,11 +2447,17 @@ If a hosted read omits its result or returns timestamps without media,
 the session keeps the answer and the original response. Follow-up requests
 skip only the affected read and its result. The model can read the file again.
 
-When you set `llmagent.WithMaxLLMCalls` and enable
-`llmagent.WithLLMCallLimitFinalization`, the last allowed model call can
-replay saved results but cannot request new reads. Each video reference
-needs at least one replayable metadata or read result. Allow enough model
-calls to inspect new renders before that final call.
+If the reader returns an error, the run stops. To retry, resume the session
+with `model.Message{}` and `agent.WithResume(true)` before sending a new
+message. If you send a new message instead, the adapter forwards unanswered
+client video calls without retrying them or adding results. The provider
+may reject this history. Client tool search still requires a matching result.
+
+With `llmagent.WithLLMCallLimitFinalization` or
+`llmagent.WithToolIterationLimitFinalization`, the finalization request
+keeps video references and available results, even for videos the model
+never read. Tools are disabled for this request. Allow a model call with
+tools enabled to inspect new renders before finalization.
 
 A render tool can return a versioned reference when the asset is ready
 and authorized.

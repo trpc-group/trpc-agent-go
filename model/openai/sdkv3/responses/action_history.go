@@ -11,7 +11,6 @@ package responses
 
 import (
 	"fmt"
-	"maps"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -22,7 +21,6 @@ type trackedAction struct {
 	kind       string
 	execution  string
 	producer   string
-	videoRef   string
 	closed     bool
 	omitReplay bool
 }
@@ -50,7 +48,6 @@ func (t *callTracker) trackAction(item nativeItem, role model.Role, producer str
 		if err := t.sources.check(item); err != nil {
 			return err
 		}
-		call.videoRef = firstNonEmpty(item.VideoID, item.FileID)
 	}
 	if item.Type == responseshistory.VideoReadCall {
 		// Hosted responses may omit parameters required for replay.
@@ -96,9 +93,9 @@ func (t *callTracker) trackResult(item nativeItem, role model.Role, producer str
 	return nil
 }
 
-// Hosted reads end with the response even if the provider omitted a result.
-// Client results arrive as separate tool messages and are required for replay.
-func (t *callTracker) checkActionResults(requireClient bool) error {
+// Replay unanswered client video calls as recorded. The provider decides
+// whether to accept them. Client tool search still requires a result.
+func (t *callTracker) checkActionResults(requireClientSearch bool) error {
 	for _, id := range t.actionOrder {
 		call := t.actions[id]
 		if call.closed {
@@ -109,23 +106,11 @@ func (t *callTracker) checkActionResults(requireClient bool) error {
 			call.omitReplay = true
 			continue
 		}
-		if requireClient || call.execution == executionServer {
+		if call.execution == executionServer || (requireClientSearch && call.kind == outputTypeToolSearchCall) {
 			return fmt.Errorf("%s %s %q has no %s", call.execution, call.kind, id, actionOutputType(call.kind))
 		}
 	}
 	return nil
-}
-
-// Finalization can use saved metadata or intervals. A result for one video
-// cannot cover a different reference introduced by a later tool or user.
-func (t *callTracker) canReplayVideos() bool {
-	pending := maps.Clone(t.sources.ids)
-	for _, call := range t.actions {
-		if call.videoRef != "" && call.closed && !call.omitReplay {
-			delete(pending, call.videoRef)
-		}
-	}
-	return len(pending) == 0
 }
 
 func (s *videoSources) check(item nativeItem) error {

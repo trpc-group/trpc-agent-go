@@ -113,7 +113,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	if err := m.planVideo(ctx, plan, calls); err != nil {
+	if err := m.planVideo(ctx, plan, calls.sources); err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
 	params, err := m.buildRequestParams(ctx, request, items, plan)

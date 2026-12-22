@@ -136,8 +136,8 @@ size and model access against the
 
 ## Video input
 
-Choose one execution mode per conversation. The adapter adds one
-`video_read` declaration for the references present in the request.
+Choose one execution mode per conversation. When tools are enabled, the
+adapter adds one `video_read` declaration for the references in the request.
 A plain text request without video history gets no video tool. Use the
 [media example](../../../../examples/openairesponses#audio-and-video)
 to try both paths.
@@ -233,9 +233,15 @@ with `ToolName=responses.VideoReadToolName`, and continue. Direct callers
 of `GenerateContent` own that loop. Each call makes one model request.
 Client mode requires `store=false`. Keep the original reference, encrypted
 reasoning, call order, matching results and `compression` in history.
-The same wrapper, Graph and resume constraints as
-[client search](#tool-search-boundaries) apply. A saved result is replayed
-without invoking the reader again.
+The same wrapper and Graph constraints as [client search](#tool-search-boundaries)
+apply. A saved result is replayed without invoking the reader again.
+
+If the reader returns an error, the run stops. To retry the pending calls,
+resume the session with `model.Message{}` and `agent.WithResume(true)` before
+sending a new user message. If you send a new message instead, the adapter
+forwards unanswered client video calls in history without retrying them or
+inventing results. The provider may reject that history. A client tool search
+still requires a matching result, even in the same response as a video call.
 
 A hosted read can omit its result or return timestamps without media.
 The assistant's answer and the full response output remain in the session.
@@ -244,11 +250,11 @@ and its matching result if the interval, sampling parameters or media needed
 for replay are missing. It keeps the file reference, complete reads and
 diagnostic strings. The model can request another read of the file.
 
-When `LLMAgent` disables tools for a final answer at the call limit, the
-adapter replays saved video results without declaring `video_read` or
-calling the reader. Each referenced video must have at least one replayable
-metadata or read result. If a tool just returned a new version, allow a
-model call with tools enabled to inspect it before finalization.
+When `LLMAgent` disables tools for a final answer at the model or tool
+iteration limit, the adapter keeps video references and available results
+in the input, even for videos the model never read. It omits `video_read`
+and rejects new reads. To inspect a new render, allow a model call with
+tools enabled before finalization.
 
 During recovery, `ProjectProviderDataWithRequest` can identify interrupted
 functions before the full history is available. The adapter checks video

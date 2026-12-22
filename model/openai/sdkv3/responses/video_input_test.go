@@ -82,7 +82,7 @@ func TestServerVideoWithWebSearch(t *testing.T) {
 	web := responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch)
 	plan := &toolPlan{}
 	plan.addTool(web, executionServer)
-	require.NoError(t, m.planVideo(t.Context(), plan, calls))
+	require.NoError(t, m.planVideo(t.Context(), plan, calls.sources))
 	requireJSONField(t, `[{"type":"web_search"},{"type":"video_read","execution":"server"}]`, plan.params)
 
 	// A hosted tool added later must not clear an earlier client handoff.
@@ -90,7 +90,7 @@ func TestServerVideoWithWebSearch(t *testing.T) {
 	mixed, err := m.planTools(t.Context(), req)
 	require.NoError(t, err)
 	mixed.addTool(web, executionServer)
-	require.ErrorContains(t, m.planVideo(t.Context(), mixed, calls), "client handoff")
+	require.ErrorContains(t, m.planVideo(t.Context(), mixed, calls.sources), "client handoff")
 }
 
 func TestServerVideoOnlyChecksExposedTools(t *testing.T) {
@@ -225,6 +225,29 @@ func TestParallelToolVideoIDsStayWithTheirCalls(t *testing.T) {
 	}
 }
 
+func TestVideoReferencesWithoutReadsWhenToolsDisabled(t *testing.T) {
+	ctx := modelrequest.WithToolsDisabled(t.Context())
+	hosted := model.NewUserMessage("inspect")
+	hosted.AddVideoFileID("file-demo")
+	for _, tc := range []struct {
+		user model.Message
+		call string
+	}{
+		{videoRequest().Messages[0], metadataCall},
+		{hosted, hostedMetadataCall},
+	} {
+		req := &model.Request{Messages: []model.Message{tc.user}}
+		regular := captureRequest(t, req, WithClientVideoRead(&testVideoReader{})).body
+		final := captureRequestWithContext(ctx, t, req).body
+		require.Equal(t, regular["input"], final["input"])
+		require.NotContains(t, final, "tools")
+		_, plan, err := New("gpt-5").buildParams(ctx, req)
+		require.NoError(t, err)
+		_, err = projectRequestResponse(decodeResponse(t, `{"status":"completed","output":[`+tc.call+`]}`), "gpt-5", plan)
+		require.ErrorContains(t, err, "no matching")
+	}
+}
+
 func TestVideoRejectsInvalidRequestsBeforeHTTP(t *testing.T) {
 	srv, hits := rejectingServer(t)
 	enabled := WithClientVideoRead(&testVideoReader{})
@@ -235,31 +258,24 @@ func TestVideoRejectsInvalidRequestsBeforeHTTP(t *testing.T) {
 	result := model.NewToolMessage("call_image", "read_image", "ok")
 	result.AddVideoFileID("file-123")
 	for _, tc := range []struct {
-		msgs     []model.Message
-		opts     []Option
-		tool     bool
-		disabled bool
-		want     string
+		msgs []model.Message
+		opts []Option
+		tool bool
+		want string
 	}{
-		{[]model.Message{user}, nil, false, false, "WithClientVideoRead"},
-		{[]model.Message{user}, []Option{WithClientVideoRead((*testVideoReader)(nil))}, false, false, "non-nil reader"},
-		{[]model.Message{user}, []Option{enabled, WithStore(true)}, false, false, "store=false"},
-		{[]model.Message{user, hosted}, []Option{enabled}, false, false, "cannot mix"},
-		{[]model.Message{hosted}, nil, true, false, "client handoff"},
-		{[]model.Message{imageToolCall(), result}, nil, false, false, "client AssetID"},
-		{[]model.Message{user}, []Option{enabled}, false, true, "tools are disabled"},
-		{[]model.Message{hosted}, nil, false, true, "tools are disabled"},
+		{[]model.Message{user}, nil, false, "WithClientVideoRead"},
+		{[]model.Message{user}, []Option{WithClientVideoRead((*testVideoReader)(nil))}, false, "non-nil reader"},
+		{[]model.Message{user}, []Option{enabled, WithStore(true)}, false, "store=false"},
+		{[]model.Message{user, hosted}, []Option{enabled}, false, "cannot mix"},
+		{[]model.Message{hosted}, nil, true, "client handoff"},
+		{[]model.Message{imageToolCall(), result}, nil, false, "client AssetID"},
 	} {
 		m := New("model", append([]Option{WithAPIKey("test"), WithBaseURL(srv.URL)}, tc.opts...)...)
 		req := &model.Request{Messages: tc.msgs}
 		if tc.tool {
 			req.Tools = map[string]tool.Tool{"render": stubTool{name: "render"}}
 		}
-		ctx := context.Background()
-		if tc.disabled {
-			ctx = modelrequest.WithToolsDisabled(ctx)
-		}
-		_, err := m.GenerateContent(ctx, req)
+		_, err := m.GenerateContent(t.Context(), req)
 		require.ErrorContains(t, err, tc.want)
 	}
 	for _, v := range []*model.Video{

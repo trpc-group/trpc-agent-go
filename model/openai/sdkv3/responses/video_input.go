@@ -177,10 +177,9 @@ func (m *Model) checkClientVideoStore() error {
 	return nil
 }
 
-func (m *Model) planVideo(ctx context.Context, plan *toolPlan, calls *callTracker) error {
-	sources := calls.sources
-	if sources.execution != "" && modelrequest.ToolsDisabled(ctx) && calls.canReplayVideos() {
-		// Keep the replayed input but authorize no new reads. A nil source
+func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSources) error {
+	if modelrequest.ToolsDisabled(ctx) {
+		// Keep all references in input but authorize no new reads. A nil source
 		// set would skip reference checks during response projection.
 		plan.videos = &videoSources{}
 		if sources.execution == executionClient {
@@ -197,9 +196,6 @@ func (m *Model) planVideo(ctx context.Context, plan *toolPlan, calls *callTracke
 			return err
 		}
 	case executionServer:
-		if modelrequest.ToolsDisabled(ctx) {
-			return errors.New("openai/responses: server video requested while tools are disabled")
-		}
 		if plan.requiresClientHandoff {
 			return errors.New("openai/responses: server video cannot be combined with tools requiring a client handoff")
 		}
