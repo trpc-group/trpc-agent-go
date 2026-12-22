@@ -19,6 +19,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -119,6 +120,22 @@ func TestCancelToolCalls_OrdinaryHistoryOnNewUserTurn(t *testing.T) {
 }
 
 func TestResumeToolCallWithReusedID(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		resumeLatest bool
+		first        string
+	}{
+		{"resume earlier call", false, "resume"},
+		{"resume latest call finishes first", true, "resume"},
+		{"original latest call finishes first", true, "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testResumeToolCallWithReusedID(t, tc.resumeLatest, tc.first)
+		})
+	}
+}
+
+func testResumeToolCallWithReusedID(t *testing.T, resumeLatest bool, firstResult string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	svc := inmemory.NewSessionService()
@@ -194,12 +211,18 @@ func TestResumeToolCallWithReusedID(t *testing.T) {
 	first := start("initial")
 	require.True(t, r.(ManagedRunner).Cancel("initial"))
 	<-drainChannel(first)
+	// Start the newer call on either side of resume to control which call
+	// it executes. Gate both attempts independently of wall-clock deadlines.
+	var newer <-chan *event.Event
+	if resumeLatest {
+		newer = start("new")
+	}
 	resumed := run("resume", model.Message{}, agent.WithResume(true))
 	wait("resume")
-	newer := start("new")
-	close(release["resume"])
-	<-drainChannel(resumed)
-	check := func(id, want string) {
+	if !resumeLatest {
+		newer = start("new")
+	}
+	check := func(id, wantInitial, wantNew string) {
 		t.Helper()
 		<-drainChannel(run(id, model.NewUserMessage("status")))
 		require.NoError(t, ctx.Err())
@@ -211,11 +234,53 @@ func TestResumeToolCallWithReusedID(t *testing.T) {
 			}
 		}
 		require.Len(t, values, 2)
-		require.Contains(t, values[0], "resume value")
-		require.Contains(t, values[1], want)
+		require.Contains(t, values[0], wantInitial)
+		require.Contains(t, values[1], wantNew)
 	}
-	check("early", "outcome is unknown")
-	close(release["new"])
-	<-drainChannel(newer)
-	check("final", "new value")
+	finish := func(id string) {
+		close(release[id])
+		if id == "resume" {
+			<-drainChannel(resumed)
+		} else {
+			<-drainChannel(newer)
+		}
+	}
+	finish(firstResult)
+	if resumeLatest {
+		check("early", "outcome is unknown", firstResult+" value")
+	} else {
+		check("early", "resume value", "outcome is unknown")
+	}
+	if firstResult == "resume" {
+		finish("new")
+	} else {
+		finish("resume")
+	}
+	if resumeLatest {
+		check("final", "outcome is unknown", firstResult+" value")
+	} else {
+		check("final", "resume value", "new value")
+	}
+
+	// The plugin replaced both events. Their original call sources must
+	// still be available to future readers of the persisted session.
+	sess, err := svc.GetSession(ctx, session.Key{AppName: "app", UserID: "u", SessionID: "s"})
+	require.NoError(t, err)
+	calls, results := make(map[string]string), make(map[string]string)
+	for _, e := range sess.GetEvents() {
+		if e.IsToolCallResponse() {
+			calls[e.RequestID] = toolresultround.CallSource(&e)
+		} else if e.IsToolResultResponse() {
+			source, ok := toolresultround.Source(&e)
+			require.True(t, ok)
+			results[e.RequestID] = source
+		}
+	}
+	require.Len(t, calls, 2)
+	require.NotEqual(t, calls["initial"], calls["new"])
+	wantResume := calls["initial"]
+	if resumeLatest {
+		wantResume = calls["new"]
+	}
+	require.Equal(t, map[string]string{"resume": wantResume, "new": calls["new"]}, results)
 }

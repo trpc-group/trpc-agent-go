@@ -14,7 +14,10 @@ This example uses a self-contained stub `model.Model` (no external API keys requ
 For example, if a user resumes a lookup for order A and then starts a lookup for
 order C with the same tool call ID, a late result from the resumed lookup stays
 with A. The [Runner regression test](../../runner/interrupted_tool_calls_test.go)
-checks the history both before and after C finishes.
+checks the history both before and after C finishes. It also covers the case
+where C and its retry both return. The model sees the first saved result for C,
+and the outcome of A remains unknown. Use an idempotency key before retrying a
+tool that can change external state.
 
 ## Run it
 

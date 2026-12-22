@@ -12,6 +12,7 @@ package processor
 import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 // An AgentTool can run more than once in parallel, including calls to the
@@ -28,7 +29,7 @@ type toolExecutionWindow struct {
 // Hide nested work only for the immediate model request after a tool
 // returns. Later turns keep their configured branch history.
 func latestToolChildren(
-	events []event.Event, matches map[int][]matchedToolResponseEvent,
+	events []event.Event, matches toolMatches,
 ) map[string]bool {
 	tail := latestToolBoundary(events)
 	if tail < 0 {
@@ -73,33 +74,69 @@ func latestToolChildren(
 	return hidden
 }
 
-// Pre-merging normally removes nested work. It skips marked results, and
-// it cannot see child events that reached storage before the call.
+// Legacy transcripts can lack parent metadata on a nested call. Preserve
+// suppression of intermediate assistant messages in that request only when
+// the final result is actually bound to a call in the current user turn.
+func legacyToolTail(events []event.Event, matches toolMatches) int {
+	last := len(events) - 1
+	if last < 2 || !events[last].IsToolResultResponse() {
+		return -1
+	}
+	if _, marked := toolresultround.Source(&events[last]); marked {
+		return -1
+	}
+	for i := last - 1; i >= 0; i-- {
+		e := &events[i]
+		if isUserTurnEvent(e) {
+			break
+		}
+		group := matches[i]
+		if len(group) > 0 && group[len(group)-1].eventIndex == last {
+			if e.ParentInvocationID == "" && !eventHasProviderData(*e) && sameLegacyToolScope(e, &events[last]) {
+				return i
+			}
+			break
+		}
+	}
+	return -1
+}
+
+func isLegacyToolIntermediate(evt, call event.Event) bool {
+	if evt.ParentInvocationID != "" || evt.IsToolResultResponse() || eventHasProviderData(evt) ||
+		len(evt.Choices) == 0 || evt.Choices[0].Message.Role != model.RoleAssistant {
+		return false
+	}
+	return sameLegacyToolScope(&evt, &call)
+}
+
+func sameLegacyToolScope(a, b *event.Event) bool {
+	if a.InvocationID == "" && b.InvocationID == "" {
+		return a.RequestID == b.RequestID
+	}
+	return a.InvocationID == b.InvocationID || a.RequestID != "" && a.RequestID == b.RequestID
+}
+
+// Only the immediate continuation of an ordinary tool round may hide
+// completed branches. A new top-level input bounds the search.
 func latestToolBoundary(events []event.Event) int {
 	last := len(events) - 1
 	if last < 2 || !events[last].IsToolResultResponse() {
 		return -1
 	}
-	marked := false
 	for i := last; i >= 0; i-- {
 		e := &events[i]
 		if isUserTurnEvent(e) || (e.ParentInvocationID == "" && e.IsToolCallResponse()) {
-			earlyChild := i > 0 && events[i-1].ParentInvocationID != ""
-			if (marked || earlyChild) && !eventHasProviderData(*e) {
+			if !eventHasProviderData(*e) {
 				return i
 			}
 			break
-		}
-		if !marked && e.IsToolResultResponse() {
-			source, ok := toolresultround.Source(e)
-			marked = ok && source != ""
 		}
 	}
 	return -1
 }
 
 func completedToolBranches(
-	events []event.Event, matches map[int][]matchedToolResponseEvent, tail int,
+	events []event.Event, matches toolMatches, tail int,
 ) (map[agentToolBranch]toolExecutionWindow, int) {
 	branches := make(map[agentToolBranch]toolExecutionWindow)
 	// A child can start before Runner persists the parent call. Never
@@ -121,12 +158,11 @@ func completedToolBranches(
 			// A late resumed result may cross a newer user turn. An ordinary
 			// result in the same tail can also complete the current call.
 			w := toolExecutionWindow{callIndex + 1, match.eventIndex}
-			if _, marked := toolresultround.Source(result); !marked {
-				if callIndex != tail || !sameToolResultRound(call, result) {
-					continue
-				}
-				// Only an explicit trigger can identify a child before the call.
+			if callIndex == tail && sameToolResultRound(call, result) {
+				// Direct executions can start a child before persisting the call.
 				w.start = early
+			} else if _, marked := toolresultround.Source(result); !marked && callIndex != tail {
+				continue
 			}
 			first = min(first, w.start)
 			for _, choice := range match.choiceIndices {

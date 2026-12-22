@@ -1286,7 +1286,7 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
-	llmResponseEvent, sourceID := p.emitLLMResponse(
+	llmResponseEvent, source := p.emitLLMResponse(
 		eventInvocation,
 		response,
 		traceDetails,
@@ -1300,7 +1300,10 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
-	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
+	postprocessCtx := processor.WithProviderActionSource(p.ctx, source.providerAction)
+	if source.toolCall != "" && eventInvocation != nil {
+		postprocessCtx = processor.WithToolCallSource(postprocessCtx, eventInvocation.InvocationID, source.toolCall)
+	}
 	p.flow.postprocessWithLatencySpans(
 		postprocessCtx,
 		eventInvocation,
@@ -1475,25 +1478,34 @@ func responseMayContainTextToolCall(response *model.Response) bool {
 	return false
 }
 
+// Capture the source before publishing the event. Native actions and
+// ordinary tools have separate result formats and persistence markers.
+type responseSource struct {
+	providerAction string
+	toolCall       string
+}
+
 func (p *streamingResponseProcessor) emitLLMResponse(
 	eventInvocation *agent.Invocation,
 	response *model.Response,
 	traceDetails bool,
-) (*event.Event, string) {
+) (*event.Event, responseSource) {
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,
 		p.currentInvocation,
 		response,
 		p.llmRequest,
 	)
-	var sourceID string
+	var source responseSource
 	if providerdata.ResponseRequestsActions(response) {
 		processor.MarkProviderActionSource(llmResponseEvent)
 		// Event consumers may edit extensions as soon as the event is published.
-		sourceID = processor.ProviderActionSource(llmResponseEvent)
+		source.providerAction = processor.ProviderActionSource(llmResponseEvent)
 	} else if response.IsToolCallResponse() && !response.IsPartial && !providerdata.ResponseHasData(response) {
-		// Event.Clone assigns a new ID. Keep the original for a later resume.
-		toolresultround.SetSource(llmResponseEvent, llmResponseEvent.ID)
+		// Capture the same source for direct execution and any later
+		// resume before subscribers can replace the published event.
+		source.toolCall = llmResponseEvent.ID
+		toolresultround.SetSource(llmResponseEvent, source.toolCall)
 	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span
@@ -1508,7 +1520,7 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	}
 	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
 	finishLatencySpan(emitSpan, emitStarted, nil)
-	return llmResponseEvent, sourceID
+	return llmResponseEvent, source
 }
 
 func (p *streamingResponseProcessor) traceChat(

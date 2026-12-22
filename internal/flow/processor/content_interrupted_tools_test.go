@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 func TestInterruptedOrdinaryResults(t *testing.T) {
@@ -237,4 +238,100 @@ func TestInterruptedLegacyResumeReusesToolID(t *testing.T) {
 		require.Equal(t, "C", req.Messages[5].Content)
 		require.Equal(t, "D", req.Messages[6].Content)
 	}
+}
+
+func TestInterruptedToolHistoryProjection(t *testing.T) {
+	call := func(id string, ids ...string) event.Event {
+		return toolTranscriptTestEvent(id, id, testCallMessage(t, false, "", ids...), "")
+	}
+	res := func(run, id, text string) event.Event {
+		return toolTranscriptTestEvent(run, run, model.NewToolMessage(id, "lookup", text), model.ObjectTypeToolResponse)
+	}
+	user := func(run string) event.Event {
+		u := toolTranscriptTestEvent(run, run, model.NewUserMessage(run), "")
+		u.Author = "user"
+		return u
+	}
+	read := func(t *testing.T, evs []event.Event, cut int, invID string, opts ...ContentOption) []string {
+		t.Helper()
+		evs = timedTestEvents(time.Unix(1700000000, 0), evs...)
+		inv := testInvocation(persistTestEvents(t, evs), invID, invID, model.NewUserMessage(invID))
+		if cut >= 0 {
+			inv.Session.Summaries = map[string]*session.Summary{"": {
+				Summary:   "summarized first turn",
+				UpdatedAt: evs[cut].Timestamp,
+				Boundary: &session.SummaryBoundary{
+					LastEventID: evs[cut].ID, CutoffAt: evs[cut].Timestamp,
+				},
+			}}
+		}
+		req := &model.Request{}
+		opts = append(opts, WithAddSessionSummary(cut >= 0))
+		NewContentRequestProcessor(opts...).ProcessRequest(context.Background(), inv, req, nil)
+		var values []string
+		for _, m := range req.Messages {
+			if m.Role == model.RoleTool {
+				values = append(values, m.Content)
+			}
+		}
+		return values
+	}
+	t.Run("unmarked results in reverse order", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x", "y"), res("external-y", "y", "Y"), user("C"),
+			res("external-x", "x", "X"), user("status"),
+		}
+		evs[2].Author, evs[4].Author = "user", "user"
+		partial := read(t, evs[:4], -1, "C")
+		final := read(t, evs, -1, "status")
+		require.Len(t, partial, 2)
+		require.Contains(t, partial[0], "outcome is unknown")
+		require.Equal(t, "Y", partial[1])
+		require.Equal(t, []string{"X", "Y"}, final)
+	})
+	t.Run("summary cannot disambiguate a reused ID", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x"), user("C"), call("C", "x"),
+			res("legacy-resume", "x", "A-only"), user("status"),
+		}
+		full := read(t, evs, -1, "status")
+		cut := read(t, evs, 1, "status")
+		require.Len(t, full, 2)
+		require.Contains(t, full[0], "outcome is unknown")
+		require.Contains(t, full[1], "outcome is unknown")
+		require.Len(t, cut, 1)
+		require.Contains(t, cut[0], "outcome is unknown")
+	})
+	t.Run("a filtered branch cannot claim a result or move the cutoff", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x"), user("C"), call("C", "x"),
+			res("external", "x", "C-only"), user("status"),
+		}
+		evs[1].FilterKey = "other"
+		got := read(t, evs, 1, "status", WithBranchFilterMode(BranchFilterModeExact))
+		require.Equal(t, []string{"C-only"}, got)
+	})
+	t.Run("late independent completion", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x", "y"), user("C"), call("C", "z"),
+			res("A", "y", "A-only"), res("C", "z", "C-only"),
+		}
+		current := read(t, evs, -1, "C")
+		followup := read(t, evs, -1, "status")
+		require.Contains(t, followup, "A-only")
+		require.Contains(t, current, "A-only")
+		require.Equal(t, followup, current)
+	})
+	t.Run("omit one choice in a shared result event", func(t *testing.T) {
+		both := res("external", "x", "X")
+		both.Choices = append(both.Choices, res("external", "y", "Y").Choices[0])
+		evs := []event.Event{
+			user("A"), call("A", "x"), user("C"), call("C", "y", "z"),
+			both, user("status"),
+		}
+		got := read(t, evs, -1, "status", WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted))
+		require.Len(t, got, 2)
+		require.Equal(t, "Y", got[0])
+		require.Contains(t, got[1], "outcome is unknown")
+	})
 }

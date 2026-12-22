@@ -270,9 +270,9 @@ func TestContentRequestProcessor_ToolTranscriptModeRebasesCompletedNativeRound(t
 		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req2"}),
 	)
 
-	got := NewContentRequestProcessor(
+	got, _ := NewContentRequestProcessor(
 		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
-	).applyToolTranscriptMode(events, inv)
+	).omitCompletedToolRounds(events, inv, toolResponseMatchesByCallEvent(events))
 
 	require.Len(t, got, 3)
 	rebased := got[0].Response.Choices[0].Message
@@ -389,6 +389,35 @@ func TestContentRequestProcessor_SummaryCutoffRestoresOriginalNativeRecord(t *te
 		native := project(true, 3500*time.Millisecond)
 		requireNativeRoundIntact(t, native)
 	})
+}
+
+// A restored native batch and the latest covered round can own different
+// choices of the same stored event. Neither selection may overwrite the other.
+func TestSummaryRestoresSharedNativeAndOrdinaryResults(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	user := model.NewUserMessage("run lookups")
+	result := func(id string) event.Event {
+		return toolTranscriptTestEvent("req", "inv",
+			model.NewToolMessage(id, "lookup", id), model.ObjectTypeToolResponse)
+	}
+	shared := result("ordinary")
+	shared.Choices = append(shared.Choices, result("native-one").Choices[0])
+	events := timedTestEvents(base,
+		toolTranscriptTestEvent("req", "inv", user, ""),
+		toolTranscriptTestEvent("req", "inv", testCallMessage(t, true, "", "native-one", "native-two"), ""),
+		toolTranscriptTestEvent("req", "inv", testCallMessage(t, false, "", "ordinary"), ""),
+		shared, result("native-two"),
+	)
+	inv := testInvocation(persistTestEvents(t, events), "inv", "req", user)
+	cutoff := summaryHistoryCutoffFromTime(events[4].Timestamp)
+	msgs := NewContentRequestProcessor().getIncrementMessagesAfterCutoff(inv, nil, cutoff)
+	var results []string
+	for _, msg := range msgs {
+		if msg.Role == model.RoleTool {
+			results = append(results, msg.Content)
+		}
+	}
+	require.Equal(t, []string{"ordinary", "native-one", "native-two"}, results)
 }
 
 // requireNativeRoundIntact checks that the original two-call native record is

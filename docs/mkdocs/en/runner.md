@@ -751,10 +751,12 @@ is running and the run stops before the combined result is saved, both appear
 as unknown. With `agent.WithToolResultEventPerCallEnabled(true)`, a result
 already saved for A reaches the model and only B appears as unknown.
 
-When `agent.WithResume(true)` executes pending ordinary calls, their results
-refer back to the original assistant event. If a newer round reuses a call ID,
-a late result still belongs to the original call. If that call is no longer
-visible, LLMAgent leaves the newer call unanswered until its own result arrives.
+For ordinary tools, both the original execution and an explicit retry with
+`agent.WithResume(true)` save the source assistant event ID on their results.
+If both attempts finish, Session retains both events. LLMAgent shows the first
+saved result for that call. A second result cannot answer another call that
+reuses the same ID. This protects replay only. Retrying a tool can still repeat
+its side effects.
 
 LLMAgent first matches results by their saved source or, for results
 without a source, by a unique invocation and request match for that call ID.
@@ -762,7 +764,11 @@ It then matches remaining results by call ID only when the earlier call
 and its result are unambiguous. This also applies to old session records
 and external tool results. When two pending calls reuse an ID, an ambiguous
 result can remain unknown until another result identifies its own call.
-Reading the history does not change the stored events.
+LLMAgent resolves these matches before applying the summary cutoff or omitting
+completed rounds. Hiding one of two possible calls cannot make an ambiguous
+result belong to the other. Results in an interrupted batch follow the call
+order, even when the last missing result arrives. Reading the history leaves
+stored events unchanged.
 
 Hidden synthetic errors do not count as assistant replies when identifying
 the interrupted round.

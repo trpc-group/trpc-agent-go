@@ -290,7 +290,7 @@ func TestProviderActionSourceCapturedBeforeEventPublication(t *testing.T) {
 	result := make(chan string, 1)
 	go func() {
 		_, source := p.emitLLMResponse(nil, response, false)
-		result <- source
+		result <- source.providerAction
 	}()
 	evt := <-events
 	// The subscriber owns the event after delivery and may replace its extensions.

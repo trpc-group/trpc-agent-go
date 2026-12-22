@@ -111,7 +111,10 @@ func (p *ContentRequestProcessor) bindToolRounds(
 // within that batch because IDs can be reused in later turns. Leave an
 // ambiguous batch or a projector's unmatched output to the usual sanitizer.
 func ordinaryResultIndexes(msg *model.Message, results []model.Message) map[string]int {
-	if msg.Role != model.RoleAssistant || msg.ProviderData != nil || len(results) >= len(msg.ToolCalls) {
+	// The final late result must fill its position without changing the
+	// order that was already visible to position-based consumers.
+	if msg.Role != model.RoleAssistant || msg.ProviderData != nil ||
+		len(msg.ToolCalls) == 0 || len(results) > len(msg.ToolCalls) {
 		return nil
 	}
 	indexes := make(map[string]int, len(msg.ToolCalls))

@@ -155,8 +155,8 @@ func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
 	// Re-running latest rearrangement on the same snapshot must stay idempotent
 	// without mutating respX or duplicating choices from prior passes.
 	snapshot := []event.Event{call, respX, respY}
-	firstLatest := p.rearrangeLatestFuncResp(snapshot)
-	secondLatest := p.rearrangeLatestFuncResp(snapshot)
+	firstLatest := p.rearrangeAsyncFuncRespHist(snapshot)
+	secondLatest := p.rearrangeAsyncFuncRespHist(snapshot)
 	require.Len(t, firstLatest, 2)
 	require.Len(t, secondLatest, 2)
 	assert.NotSame(t, respX.Response, firstLatest[1].Response)
@@ -164,8 +164,7 @@ func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
 	assert.Equal(t, []string{"call_x", "call_y"}, secondLatest[1].GetToolResultIDs())
 	require.Len(t, respX.Response.Choices, 1)
 
-	// Running async rearrangement after latest rearrangement (and directly on
-	// the original snapshot) must also keep original events untouched.
+	// Replaying a projected round must also keep the original events untouched.
 	firstAsync := p.rearrangeAsyncFuncRespHist(firstLatest)
 	secondAsync := p.rearrangeAsyncFuncRespHist(snapshot)
 	require.Len(t, firstAsync, 2)
@@ -208,7 +207,7 @@ func Test_mergeFunctionResponseEvents_HandlesNilResponse(t *testing.T) {
 	assert.Nil(t, allNilMerged.Response)
 }
 
-func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_MergesBetweenCallAndLatest(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	toolCall := event.Event{
@@ -262,7 +261,7 @@ func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
 	}
 
 	events := []event.Event{toolCall, unrelated1, respA, unrelated2, respB}
-	out := p.rearrangeLatestFuncResp(events)
+	out := p.rearrangeAsyncFuncRespHist(events)
 
 	// Expect: [toolCall, merged(tool results for a,b)], unrelated events removed in between for latest rearrangement
 	assert.Len(t, out, 2)
@@ -272,7 +271,7 @@ func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
 	assert.Len(t, out[1].Response.Choices, 2, "merged choices should contain all matched results from the tool-call round")
 }
 
-func Test_rearrangeLatestFuncResp_NoMatchingCall_ReturnsOriginal(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_NoMatchingCall_KeepsOtherMessages(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	// Latest is a tool result, but there is no preceding matching tool call for that ID
@@ -292,13 +291,11 @@ func Test_rearrangeLatestFuncResp_NoMatchingCall_ReturnsOriginal(t *testing.T) {
 			},
 		},
 	}
-	out := p.rearrangeLatestFuncResp([]event.Event{plain, respX})
-	assert.Equal(t, 2, len(out))
-	assert.Equal(t, "msg", out[0].Choices[0].Message.Content)
-	assert.Equal(t, "x", out[1].GetToolResultIDs()[0])
+	out := p.rearrangeAsyncFuncRespHist([]event.Event{plain, respX})
+	require.Equal(t, []event.Event{plain}, out)
 }
 
-func Test_rearrangeLatestFuncResp_LatestNotToolResult_ReturnsOriginal(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_LatestNotToolResult_ReturnsOriginal(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	plain1 := event.Event{
@@ -313,7 +310,7 @@ func Test_rearrangeLatestFuncResp_LatestNotToolResult_ReturnsOriginal(t *testing
 			Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: "m2"}}},
 		},
 	}
-	out := p.rearrangeLatestFuncResp([]event.Event{plain1, plain2})
+	out := p.rearrangeAsyncFuncRespHist([]event.Event{plain1, plain2})
 	assert.Equal(t, 2, len(out))
 	assert.Equal(t, "m1", out[0].Choices[0].Message.Content)
 	assert.Equal(t, "m2", out[1].Choices[0].Message.Content)
@@ -745,7 +742,7 @@ func Test_rearrangeAsyncFuncRespHist_FiltersMixedResponseEventAcrossRounds(t *te
 
 func TestLatestToolResultWithNestedWork(t *testing.T) {
 	for _, native := range []bool{false, true} {
-		for _, resultRun := range []string{"call-run", "resume-run", "marked-resume"} {
+		for _, resultRun := range []string{"call-run", "marked-call", "resume-run", "marked-resume"} {
 			call := toolTranscriptTestEvent("call-run", "parent", testCallMessage(t, native, "", "member"), "")
 			task := toolTranscriptTestEvent(resultRun, "child", model.NewUserMessage("private member task"), "")
 			task.Author = "user"
@@ -753,17 +750,19 @@ func TestLatestToolResultWithNestedWork(t *testing.T) {
 			reply := toolTranscriptTestEvent(resultRun, "child", model.NewAssistantMessage("private intermediate reply"), "")
 			reply.ParentInvocationID = "parent"
 			result := toolTranscriptTestEvent(resultRun, "parent", model.NewToolMessage("member", "lookup", "final member result"), model.ObjectTypeToolResponse)
-			if resultRun != "call-run" {
+			if resultRun == "resume-run" || resultRun == "marked-resume" {
 				task.ParentInvocationID, reply.ParentInvocationID, result.InvocationID = "resume-parent", "resume-parent", "resume-parent"
-				if !native && resultRun == "marked-resume" {
-					call.ID = "original-call"
-					toolresultround.SetSource(&call, call.ID)
-					toolresultround.SetSource(&result, call.ID)
-				}
+			} else {
+				call.RequestID = resultRun
+			}
+			if !native && (resultRun == "marked-resume" || resultRun == "marked-call") {
+				call.ID = "original-call"
+				toolresultround.SetSource(&call, call.ID)
+				toolresultround.SetSource(&result, call.ID)
 			}
 			events := []event.Event{call, task, reply, result}
 			p := NewContentRequestProcessor()
-			got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(events))
+			got := p.rearrangeAsyncFuncRespHist(events)
 			if native {
 				require.Equal(t, events, got, "native=%t resultRun=%s", native, resultRun)
 				continue
@@ -795,7 +794,7 @@ func TestToolResultPrefersInvocationForReusedID(t *testing.T) {
 		{"mixed tail", []event.Event{old, call("c", "x", "y"), result("c", "y", "Y"), a, c}, []string{"Y", "C"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(tc.events))
+			got := p.rearrangeAsyncFuncRespHist(tc.events)
 			require.Len(t, got, 4)
 			require.Equal(t, "A", got[1].Choices[0].Message.Content)
 			var values []string
@@ -865,7 +864,7 @@ func TestToolResultSourceSurvivesReplay(t *testing.T) {
 		// Even results with identical execution metadata can have different origins.
 		events := persistTestEvents(t, []event.Event{old, newer, resumed, current})
 		p := NewContentRequestProcessor()
-		got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(events))
+		got := p.rearrangeAsyncFuncRespHist(events)
 		require.Len(t, got, 4)
 		require.Equal(t, "first", got[1].Choices[0].Message.Content)
 		require.Equal(t, "second", got[3].Choices[0].Message.Content)
@@ -880,6 +879,16 @@ func TestToolResultSourceSurvivesReplay(t *testing.T) {
 		got := toolResponseMatchesByCallEvent([]event.Event{old, newer, resumed, resumed, current})
 		require.Len(t, got[0], 1)
 		require.Equal(t, 4, got[1][0].eventIndex)
+	})
+	t.Run("legacy direct result after resume of the same call", func(t *testing.T) {
+		retry := result("resumed")
+		toolresultround.SetSource(&retry, newer.ID)
+		direct := result("late")
+		direct.InvocationID, direct.RequestID = newer.InvocationID, newer.RequestID
+		got := toolResponseMatchesByCallEvent([]event.Event{old, newer, retry, direct})
+		require.Len(t, got, 1)
+		require.Len(t, got[1], 1)
+		require.Equal(t, 2, got[1][0].eventIndex)
 	})
 	t.Run("source must precede the result", func(t *testing.T) {
 		require.Empty(t, toolResponseMatchesByCallEvent([]event.Event{newer, resumed, old}))
@@ -917,10 +926,8 @@ func TestResumedAgentToolBranches(t *testing.T) {
 		e.ParentMetadata = &event.ParentInvocationMetadata{TriggerType: event.TriggerTypeToolCall, TriggerID: trigger}
 		return e
 	}
-	p := NewContentRequestProcessor()
 	project := func(events []event.Event, sources choiceSourceEventIDs) []event.Event {
-		latest := p.rearrangeLatestFuncRespWithSources(events, sources)
-		return p.rearrangeAsyncFuncRespHistWithSources(latest, sources, nil)
+		return projectToolResponses(events, toolResponseMatchesByCallEvent(events), sources, nil)
 	}
 	parent := call("parent", "a", "b")
 	a, b := child("first", "resume", "a"), child("second", "resume", "b")
