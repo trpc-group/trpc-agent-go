@@ -167,13 +167,10 @@ func (m *Model) buildRequestParams(
 	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
 		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
-	// Choose one source for the entire choice. Dotted paths are applied
-	// later by requestOptions and must not inherit a different tool's name.
-	choiceFields := m.extraFields
-	if hasToolChoice(request.ExtraFields) {
-		choiceFields = request.ExtraFields
+	if err := applyToolChoice(&params, m.extraFields); err != nil {
+		return responses.ResponseNewParams{}, err
 	}
-	if err := applyToolChoice(&params, choiceFields); err != nil {
+	if err := applyToolChoice(&params, request.ExtraFields); err != nil {
 		return responses.ResponseNewParams{}, err
 	}
 	return params, nil
@@ -199,6 +196,10 @@ func validateExtraFields(fields map[string]any) error {
 			root = root[:i]
 		}
 		switch root {
+		case extraFieldToolChoice:
+			if _, ok := fields[extraFieldToolChoice]; ok && key != extraFieldToolChoice {
+				return fmt.Errorf("openai/responses: cannot combine tool_choice with %q in the same extra fields", key)
+			}
 		case "model", "input", "stream", "store", "include", "tools",
 			"previous_response_id", "conversation", "background":
 			return fmt.Errorf("openai/responses: extra field %q cannot override managed request state", key)
@@ -278,20 +279,6 @@ func parseIncludeNames(raw any) ([]string, error) {
 	return names, nil
 }
 
-func isToolChoiceField(key string) bool {
-	root, _, _ := strings.Cut(key, ".")
-	return root == extraFieldToolChoice
-}
-
-func hasToolChoice(fields map[string]any) bool {
-	for key := range fields {
-		if isToolChoiceField(key) {
-			return true
-		}
-	}
-	return false
-}
-
 func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any) error {
 	if params == nil || fields == nil {
 		return nil
@@ -317,8 +304,16 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 			}
 			return nil
 		}
+		if typ == "allowed_tools" {
+			allowed, err := allowedToolsParam(value)
+			if err != nil {
+				return err
+			}
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfAllowedTools: allowed}
+			return nil
+		}
 		name, _ := value["name"].(string)
-		if (typ == "" || typ == "function") && strings.TrimSpace(name) != "" {
+		if (typ == "" || typ == functionToolType) && strings.TrimSpace(name) != "" {
 			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 				OfFunctionTool: &responses.ToolChoiceFunctionParam{Name: name},
 			}
@@ -329,6 +324,45 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		return fmt.Errorf("openai/responses: unsupported tool_choice value %T", raw)
 	}
 	return nil
+}
+
+// allowedToolsParam accepts both Go object slices and the []any form produced
+// by JSON request clones. References select tools without changing declarations.
+func allowedToolsParam(choice map[string]any) (*responses.ToolChoiceAllowedParam, error) {
+	rawMode, _ := choice["mode"].(string)
+	mode := responses.ToolChoiceAllowedMode(rawMode)
+	if mode != responses.ToolChoiceAllowedModeAuto && mode != responses.ToolChoiceAllowedModeRequired {
+		return nil, fmt.Errorf("openai/responses: tool_choice.mode must be auto or required for allowed_tools")
+	}
+	var refs []map[string]any
+	switch tools := choice["tools"].(type) {
+	case []map[string]any:
+		refs = tools
+	case []any:
+		refs = make([]map[string]any, len(tools))
+		for i, item := range tools {
+			refs[i], _ = item.(map[string]any)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("openai/responses: tool_choice.tools must be a nonempty array of objects")
+	}
+	for i, ref := range refs {
+		if ref == nil {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d] must be an object", i)
+		}
+		typ, _ := ref["type"].(string)
+		if strings.TrimSpace(typ) == "" {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].type must be a nonempty string", i)
+		}
+		if typ == functionToolType {
+			name, _ := ref["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].name must be a nonempty string for function tools", i)
+			}
+		}
+	}
+	return &responses.ToolChoiceAllowedParam{Mode: mode, Tools: refs}, nil
 }
 
 func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInputParam, error) {

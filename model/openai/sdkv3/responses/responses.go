@@ -211,16 +211,17 @@ func (m *Model) handleNonStreaming(
 func (m *Model) requestOptions(ctx context.Context, request *model.Request) []option.RequestOption {
 	var opts []option.RequestOption
 	disabled := modelrequest.ToolsDisabled(ctx)
-	// Do not let a model-level JSON path overwrite the request's typed choice.
-	requestChoice := request != nil && hasToolChoice(request.ExtraFields)
+	// A complete request choice is already in the typed parameters. Do not
+	// allow model-level JSON paths to patch it after serialization.
+	_, replaceChoice := request.ExtraFields[extraFieldToolChoice]
 	for key, value := range m.extraFields {
-		if skipJSONExtraField(key, disabled) || (requestChoice && isToolChoiceField(key)) {
+		if skipJSONExtraField(key, disabled) || (replaceChoice && strings.HasPrefix(key, extraFieldToolChoice+".")) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
 	}
-	if request == nil {
-		return opts
+	if !disabled && changesToolChoiceType(m.extraFields, request.ExtraFields) {
+		opts = append(opts, option.WithJSONDel(extraFieldToolChoice))
 	}
 	for key, value := range request.ExtraFields {
 		if skipJSONExtraField(key, disabled) {
@@ -231,21 +232,45 @@ func (m *Model) requestOptions(ctx context.Context, request *model.Request) []op
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
+	// SDK options can reintroduce tool controls after serialization.
+	// During finalization, clear the Responses fields for tool declarations,
+	// tool choice, and parallel calls. The shared ExtraFields filter also
+	// recognizes keys from other APIs.
+	if disabled {
+		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
+			option.WithJSONDel("parallel_tool_calls"))
+	}
 	return opts
 }
 
-// skipJSONExtraField reports keys consumed while building typed parameters.
-// Applying them again with sjson would replace those typed values. In
-// particular, a raw include value would discard the merged include list.
+// Skip disabled tool controls before encoding and avoid applying typed
+// fields twice. A raw include value would discard the merged include list.
 func skipJSONExtraField(key string, disabled bool) bool {
 	if disabled {
-		// A path such as tool_choice.type must not re-enable a forced tool.
 		root, _, _ := strings.Cut(key, ".")
 		if modelrequest.IsToolControlField(root) {
 			return true
 		}
 	}
 	return key == extraFieldToolChoice || key == extraFieldInclude
+}
+
+// Dotted paths normally patch a choice. A change of type must not inherit
+// fields from the previous type, such as a forced function's name.
+func changesToolChoiceType(defaults, fields map[string]any) bool {
+	const typePath = extraFieldToolChoice + ".type"
+	next, ok := fields[typePath].(string)
+	if !ok {
+		return false
+	}
+	prev, _ := defaults[typePath].(string)
+	if choice, ok := defaults[extraFieldToolChoice].(map[string]any); ok {
+		prev, _ = choice["type"].(string)
+		if prev == "" {
+			prev = functionToolType
+		}
+	}
+	return prev != "" && prev != next
 }
 
 func apiErrorResponse(err error) *model.Response {

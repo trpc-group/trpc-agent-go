@@ -2224,6 +2224,14 @@ assistant `content` 的 `<think>...</think>` 中，框架会在工具调用历�
 - 这种行为适合只关心助手文本的普通聊天界面，避免在流中出现半截
   JSON 片段。
 
+流式和非流式 Chat Completions 都会保留提供方返回的非空工具调用 ID。
+如果 ID 缺失或为空，适配器会在调用完整后生成以 `auto_call_` 开头的 ID。
+适配器使用不带填充的 Base32 对 UUID 编码，生成的 ID 含前缀共 36 个字符。
+如果使用自定义网关，请确认它能接受历史消息中的这些 ID。插件可能在工具执行前改写 ID。
+
+旧版使用调用在响应中的位置作为后缀，跨轮时可能重复。请直接使用最终调用的 ID
+回填工具结果，避免从 ID 解析位置。
+
 对于更高级的场景（例如：模型将文档正文写入工具入参的 JSON 字段，
 前端希望“边生成边预览”正文），可以通过 `WithShowToolCallDelta`
 打开原始工具调用增量：
@@ -2245,7 +2253,7 @@ llm := openai.New(
     - `Type` 来自底层的 `type` 字段（例如 `"function"`）；
     - `Function.Name`、`Function.Arguments` 与原始工具名和
       JSON 字符串参数保持一致；
-    - `ID`、`Index` 保留工具调用的唯一标识，方便调用方按 ID 合并分片；
+    - 分片中的 `ID` 可能为空。适配器补充的 ID 仅出现在最终的完整调用中。
 - 最终汇总响应仍然会把合并后的工具调用放在
   `Response.Choices[0].Message.ToolCalls` 中，原有工具执行链路
   （例如 `FunctionCallResponseProcessor`）可以无缝复用。
@@ -2254,7 +2262,7 @@ llm := openai.New(
 
 1. 在每个部分响应中读取
    `Response.Choices[0].Delta.ToolCalls[*].Function.Arguments`；
-2. 按工具调用 `ID` 分组并追加 `Arguments` 字符串分片；
+2. 同一响应内优先按 `Index` 分组，缺少索引时可用提供方返回的 ID，依次追加 `Arguments` 分片。
 3. 当累积字符串构成合法 JSON 后，将其反序列化为业务结构体
    （例如 `{ "content": "..." }`），用于前端渐进式展示。
 
@@ -2294,14 +2302,14 @@ func main() {
     sessionID := "demo-session"
 
     llm := responses.New("gpt-5")
-    agent := llmagent.New(
+    assistant := llmagent.New(
         "responses-chat",
         llmagent.WithModel(llm),
         llmagent.WithDescription("A concise chat assistant."),
         llmagent.WithInstruction("Answer the user's questions clearly and concisely."),
         llmagent.WithGenerationConfig(model.GenerationConfig{Stream: false}),
     )
-    r := runner.NewRunner("responses-chat-example", agent)
+    r := runner.NewRunner("responses-chat-example", assistant)
     defer r.Close()
 
     events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("Hello"))
@@ -2406,6 +2414,29 @@ llm := responses.New("gpt-5.4",
 演示了开启 `-web-search` 后如何读取这些信息。网页搜索不会进入本地的 `Message.ToolCalls`。
 如果某个用户无权使用网页搜索，请为这次运行选择未开启该能力的模型。
 处理新消息和回放历史消息都需要根模块支持 `web_search_call`。
+
+### 按次运行限制可调用的工具
+
+假设 Agent 已注册查询发票（`lookup_invoice`）和提交报销（`submit_expense`）两个工具。
+在支持 `allowed_tools` 的端点上，可以只允许模型查询发票，同时保留两份工具定义，
+提高复用提示词前缀缓存的机会。示例中的 `agent` 是 `trpc.group/trpc-go/trpc-agent-go/agent` 包。
+
+```go
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{
+        "tool_choice": map[string]any{
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": []map[string]any{{"type": "function", "name": "lookup_invoice"}},
+        },
+    }),
+)
+```
+
+`auto` 允许模型直接回答。`required` 要求每次带有该配置的模型请求都调用工具。
+如果只想调整某一步，在 `BeforeModel` 回调中整体替换本次请求的 `tool_choice`。
+需要模型直接回答时，设为 `"none"`。工具定义仍会发送给服务商，本地执行仍需鉴权。
+覆盖规则详见[适配器工具选择说明](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#choosing-a-subset-of-tools)。
 
 ### 工具搜索
 
