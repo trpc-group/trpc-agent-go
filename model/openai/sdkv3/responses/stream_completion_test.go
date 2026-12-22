@@ -150,6 +150,15 @@ func TestStreamIgnoresTerminalOutput(t *testing.T) {
 	}
 }
 
+func TestStreamSkipsFunctionCallWithoutStringCallID(t *testing.T) {
+	for _, field := range []string{``, `,"call_id":null`, `,"call_id":42`, `,"call_id":false`} {
+		item := `{"type":"function_call","id":"fc","name":"f","arguments":"{}"` + field + `}`
+		got := collectStream(t, `{"type":"response.output_item.done","item":`+item+`}`, emptyCompletedEvent)
+		require.Len(t, got, 1)
+		checkEmptyStreamCompletion(t, got[0])
+	}
+}
+
 func TestStreamOnlyCommitsDoneItems(t *testing.T) {
 	call := func(id, args string) string {
 		return fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"f","arguments":%q}`, id, args)
@@ -159,7 +168,6 @@ func TestStreamOnlyCommitsDoneItems(t *testing.T) {
 	const msg = `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"retained"}]}`
 	const reason = `{"type":"reasoning","id":"r","summary":[]}`
 	const unresolved = `{"type":"function_call","call_id":"a","namespace":"not_in_request","name":"f","arguments":"{}"}`
-	const malformed = `{"type":"function_call","name":"f","arguments":"{}"}`
 	for _, tt := range []struct {
 		name    string
 		done    []string
@@ -174,7 +182,7 @@ func TestStreamOnlyCommitsDoneItems(t *testing.T) {
 		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, false},
 		{"terminal-only text is ignored", []string{a, b}, []string{changed, msg, c}, false},
 		{"duplicate done IDs fail validation", []string{a, a, b}, []string{b}, true},
-		{"invalid done cannot be replaced", []string{a, malformed, c}, []string{c}, true},
+		{"empty call ID fails validation", []string{a, call("", "{}"), c}, []string{c}, true},
 		{"unknown namespace retains the done batch", []string{unresolved, b}, []string{changed, c}, false},
 		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, false},
 	} {
@@ -252,6 +260,7 @@ func TestStreamDoneItemsIgnoreUnfinishedPreviewsAndIndexGaps(t *testing.T) {
 		{"added sibling", `{"type":"response.output_item.added","output_index":2,"item":` + b + `}`, a},
 		{"content part", `{"type":"response.content_part.added","output_index":0,"part":{"type":"output_text","text":""}}`, a},
 		{"argument delta", `{"type":"response.function_call_arguments.delta","item_id":"fc2","delta":"{"}`, a},
+		{"missing call ID", `{"type":"response.output_item.done","item":{"type":"function_call","id":"fc2","name":"calculator","arguments":"{}"}}`, a},
 		{"text preview", `{"type":"response.output_text.delta","delta":"partial"}`, a},
 		{"sparse index", `{"type":"response.output_item.done","output_index":2147483647,"item":` + b + `}`, a + "," + b},
 		{"same index with distinct call IDs", `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`, a + "," + b},
@@ -380,7 +389,7 @@ func TestStreamInvalidDoneItemsStillFail(t *testing.T) {
 		{"message status explicitly null", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":null,"content":[]}}`},
 		{"message text part has no text", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text"}]}}`},
 		{"message lacks content and status", `{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","role":"assistant"}}`},
-		{"call lacks required call ID", `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc2","name":"calculator","arguments":"{}"}}`},
+		{"blank call ID", `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc2","call_id":" ","name":"calculator","arguments":"{}"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireTerminalError(t, collectStream(t, done, tc.event, emptyCompletedEvent))

@@ -70,8 +70,10 @@ recovery contract.
   `response.completed` releases the result. Only then can Runner execute tools.
 - A missing item does not block a completed call. If A has a done event and
   B has only an argument delta, only A runs, even when the terminal output
-  lists both, is empty, or is omitted. Output indices can have gaps. Each
-  selected item must still be valid, and duplicate call IDs are errors.
+  lists both, is empty, or is omitted. Output indices can have gaps.
+  The adapter skips a streamed `function_call` if its `call_id` is missing,
+  `null`, or a non-string value. Each retained item must pass validation.
+  A blank or duplicate call ID still fails the whole turn.
   An unregistered tool gets a missing-tool result under its original
   `call_id`. A namespace that collides with a literal tool name is ambiguous.
 - The adapter ignores the `output` field of `response.completed`, including

@@ -127,7 +127,7 @@ func handleStreamEvent(
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
 		return event.Delta == "" || emit(projectPartial(modelName, acc, "", event.Delta))
 	case eventResponseOutputItemDone:
-		if outputItemObserved(event.Item) {
+		if keepDoneItem(&event.Item) {
 			acc.done = append(acc.done, event.Item)
 		}
 	case eventResponseCompleted:
@@ -214,7 +214,12 @@ func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
 	return json.Unmarshal(raw, item)
 }
 
-func outputItemObserved(item responses.ResponseOutputItemUnion) bool {
+func keepDoneItem(item *responses.ResponseOutputItemUnion) bool {
+	if item.Type == outputTypeFunctionCall {
+		// The SDK can coerce non-string IDs to strings. Check the wire type
+		// here and leave explicit blank IDs to normal call validation.
+		return strings.HasPrefix(item.JSON.CallID.Raw(), `"`)
+	}
 	return item.Type != "" || item.ID != "" || item.CallID != "" || item.Name != ""
 }
 

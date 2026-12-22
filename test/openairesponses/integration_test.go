@@ -418,6 +418,7 @@ func TestRunnerExecutesOnlyCompletedStreamCalls(t *testing.T) {
 		{"damaged last done", doneA, doneB[:len(doneB)-1], empty, a, "2"},
 		{"damaged done without output", doneA, doneB[:len(doneB)-1], "", a, "2"},
 		{"damaged done with full output", doneA, doneB[:len(doneB)-1], full, a, "2"},
+		{"missing call ID with full output", doneA, strings.Replace(doneB, `"call_id":"call_b",`, "", 1), full, a, "2"},
 		{"partial sibling with empty output", doneA, partialB, empty, a, "2"},
 		{"partial sibling without output", doneA, partialB, "", a, "2"},
 		{"partial sibling with full output", doneA, partialB, full, a, "2"},
