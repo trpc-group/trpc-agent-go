@@ -5912,6 +5912,8 @@ Session，模型会看到 A 和 B 都是未知。开启 <code>agent.WithToolResu
 如果工具之前已产生外部副作用，但结果尚未保存，重试可能重复执行该操作。当前挂起轮次
 仍按原有方式恢复；已被后续用户消息取代的旧函数调用轮次，则按上文所述仅修复发出的请求，
 不会重新执行其中的工具。</p>
+<p>如果挂起的调用是 <code>AgentTool</code>（包括动态 AgentTool），子 Agent 会以该调用的输入启动新任务，
+不会继承父级运行的 <code>agent.WithResume(true)</code>。</p>
 <p><strong>显式恢复的已知限制。</strong> 并行调用 A 和 B 时，如果最后一条事件是 A 的结果，B 的结果尚未保存，
 Runner 会跳过工具恢复，并在发送 Responses 请求前报告缺少 B 的结果。此时可以在同一 Session
 发新消息继续聊。模型会收到 A 的真实结果和 B 的状态未知提示，Runner 不会重新执行这两个工具。
@@ -7698,7 +7700,7 @@ ExecutionTrace，可以在构造该 Runner 时统一开启：</p>
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月3日 02:04:40 UTC">2026-12-03 02:04:40</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月22日 17:42:47 UTC">2026-12-22 17:42:47</span>
   </span>
 
     
