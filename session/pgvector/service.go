@@ -1103,13 +1103,10 @@ func toolIndexText(resp *model.Response) (string, model.Role) {
 func extractEventText(
 	evt *event.Event,
 ) (string, model.Role) {
-	if !shouldPersistEvent(evt) {
+	if !shouldPersistEvent(evt) || len(evt.Choices) == 0 {
 		return "", ""
 	}
 	choices := evt.Choices
-	if len(choices) == 0 {
-		return "", ""
-	}
 	// Preserve the existing first-candidate formatting for ordinary responses.
 	if len(choices) > 1 {
 		for i := range choices {
@@ -1174,6 +1171,15 @@ func (s *Service) buildIndexText(
 	return text, role
 }
 
+const defaultFallbackIndexWriteTimeout = 5 * time.Second
+
+func fallbackIndexWriteTimeout(embedTimeout time.Duration) time.Duration {
+	if embedTimeout > 0 && embedTimeout < defaultFallbackIndexWriteTimeout {
+		return embedTimeout
+	}
+	return defaultFallbackIndexWriteTimeout
+}
+
 // triggerAsyncIndexEvent detaches indexing work from the
 // request context so request cancellation does not skip
 // embedding write-back.
@@ -1187,12 +1193,7 @@ func (s *Service) triggerAsyncIndexEvent(
 	s.indexerWg.Add(1)
 	go func() {
 		defer s.indexerWg.Done()
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			s.opts.embedTimeout,
-		)
-		defer cancel()
-		s.asyncIndexEvent(ctx, sess, evt)
+		s.asyncIndexEvent(context.Background(), sess, evt)
 	}()
 }
 
@@ -1224,12 +1225,7 @@ func (s *Service) indexEventAfterPersist(
 		return
 	}
 	if s.opts.syncIndexing {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			s.opts.embedTimeout,
-		)
-		defer cancel()
-		s.asyncIndexEvent(ctx, sess, evt)
+		s.asyncIndexEvent(context.Background(), sess, evt)
 		return
 	}
 	s.triggerAsyncIndexEvent(sess, evt)
@@ -1250,7 +1246,13 @@ func (s *Service) asyncIndexEvent(
 	if s.opts.embedder == nil {
 		return
 	}
-	emb, err := s.opts.embedder.GetEmbedding(ctx, text)
+	embedCtx := ctx
+	if s.opts.embedTimeout > 0 {
+		var cancel context.CancelFunc
+		embedCtx, cancel = context.WithTimeout(ctx, s.opts.embedTimeout)
+		defer cancel()
+	}
+	emb, err := s.opts.embedder.GetEmbedding(embedCtx, text)
 	if err != nil {
 		log.WarnfContext(ctx,
 			"pgvector session: embedding failed: %v",
@@ -1267,8 +1269,17 @@ func (s *Service) asyncIndexEvent(
 	if len(emb) == 0 && (role != model.RoleTool || len(evt.Choices) < 2) {
 		return
 	}
+	writeCtx := embedCtx
+	if len(emb) == 0 {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(
+			ctx,
+			fallbackIndexWriteTimeout(s.opts.embedTimeout),
+		)
+		defer cancel()
+	}
 	if err := s.updateEventEmbedding(
-		ctx, sess, evt, text, string(role), emb,
+		writeCtx, sess, evt, text, string(role), emb,
 	); err != nil {
 		log.WarnfContext(ctx,
 			"pgvector session: update embedding "+

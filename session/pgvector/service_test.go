@@ -839,6 +839,63 @@ func TestAsyncIndexEvent_ParallelToolResults(t *testing.T) {
 	}
 }
 
+type trackingPostgresClient struct {
+	storage.Client
+	mu                  sync.Mutex
+	execCalls           int
+	lastExecCtxErr      error
+	lastExecHasDeadline bool
+}
+
+func (c *trackingPostgresClient) ExecContext(
+	ctx context.Context, query string, args ...any,
+) (sql.Result, error) {
+	c.mu.Lock()
+	c.execCalls++
+	c.lastExecCtxErr = ctx.Err()
+	_, c.lastExecHasDeadline = ctx.Deadline()
+	c.mu.Unlock()
+	return c.Client.ExecContext(ctx, query, args...)
+}
+
+func (c *trackingPostgresClient) stats() (int, error, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.execCalls, c.lastExecCtxErr, c.lastExecHasDeadline
+}
+
+type blockingTimeoutEmbedder struct {
+	mu        sync.Mutex
+	callCount int
+}
+
+func (e *blockingTimeoutEmbedder) GetEmbedding(
+	ctx context.Context, _ string,
+) ([]float64, error) {
+	e.mu.Lock()
+	e.callCount++
+	e.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (e *blockingTimeoutEmbedder) GetEmbeddingWithUsage(
+	ctx context.Context, text string,
+) ([]float64, map[string]any, error) {
+	emb, err := e.GetEmbedding(ctx, text)
+	return emb, nil, err
+}
+
+func (e *blockingTimeoutEmbedder) GetDimensions() int {
+	return 3
+}
+
+func (e *blockingTimeoutEmbedder) calls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.callCount
+}
+
 func TestAsyncIndexEvent_SingleToolEmbeddingFailure(t *testing.T) {
 	evt := &event.Event{
 		ID: "single-tool",
@@ -860,16 +917,84 @@ func TestAsyncIndexEvent_SingleToolEmbeddingFailure(t *testing.T) {
 			emb := &mockEmbedder{embedding: tc.embedding, err: tc.err}
 			s, mock, db := newTestService(t, emb)
 			defer db.Close()
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
 
 			s.asyncIndexEvent(
 				context.Background(),
 				session.NewSession("app", "user", "sess"),
 				evt,
 			)
+			execCalls, _, _ := client.stats()
 			require.Equal(t, 1, emb.callCount)
+			require.Zero(t, execCalls)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestIndexEventAfterPersist_ParallelToolEmbeddingTimeout(t *testing.T) {
+	evt := &event.Event{
+		ID: "tools-timeout",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "first", "alpha")},
+				{Message: model.NewToolMessage("b", "second", "beta")},
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name         string
+		syncIndexing bool
+	}{
+		{"sync indexing", true},
+		{"async indexing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, db := newTestService(t, nil)
+			defer db.Close()
+
+			emb := &blockingTimeoutEmbedder{}
+			s.opts.embedder = emb
+			s.opts.syncIndexing = tc.syncIndexing
+			s.opts.embedTimeout = 50 * time.Millisecond
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
+
+			mock.ExpectExec("UPDATE session_events SET").
+				WithArgs(
+					"first: alpha\nsecond: beta",
+					"tool",
+					nil,
+					"app",
+					"user",
+					"sess",
+					"tools-timeout",
+				).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+
+			s.indexEventAfterPersist(
+				session.NewSession("app", "user", "sess"),
+				evt,
+			)
+			if !tc.syncIndexing {
+				s.indexerWg.Wait()
+			}
+
+			execCalls, execCtxErr, hasDeadline := client.stats()
+			require.Equal(t, 1, emb.calls())
+			require.Equal(t, 1, execCalls)
+			require.NoError(t, execCtxErr)
+			require.True(t, hasDeadline)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestFallbackIndexWriteTimeout(t *testing.T) {
+	assert.Equal(t, defaultFallbackIndexWriteTimeout, fallbackIndexWriteTimeout(0))
+	assert.Equal(t, defaultFallbackIndexWriteTimeout, fallbackIndexWriteTimeout(30*time.Second))
+	assert.Equal(t, 2*time.Second, fallbackIndexWriteTimeout(2*time.Second))
 }
 
 // --- Tests for asyncIndexEvent ---

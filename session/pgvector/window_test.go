@@ -506,3 +506,123 @@ func TestLoadWindowHelpers_EdgeBranches(t *testing.T) {
 	assert.Contains(t, err.Error(), "unmarshal event window row")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestGetEventWindow_ErrorPropagation(t *testing.T) {
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	now := time.Date(2025, 4, 7, 9, 0, 0, 0, time.UTC)
+	validAnchorBytes, err := json.Marshal(event.Event{
+		ID: "evt-anchor",
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.NewUserMessage("anchor"),
+			}},
+		},
+	})
+	require.NoError(t, err)
+
+	cols := []string{"id", "event", "created_at"}
+	anchorRows := func() *sqlmock.Rows {
+		return sqlmock.NewRows(cols).AddRow(int64(10), validAnchorBytes, now)
+	}
+
+	t.Run("anchor scan error", func(t *testing.T) {
+		s, mock, db := newTestService(t, nil)
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
+			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
+			WillReturnRows(sqlmock.NewRows(cols).AddRow("not-int", validAnchorBytes, now))
+
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key:           key,
+			AnchorEventID: "evt-anchor",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "scan event window anchor row")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("before neighbor query error", func(t *testing.T) {
+		s, mock, db := newTestService(t, nil)
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
+			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
+			WillReturnRows(anchorRows())
+		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) < \(\$4, \$5\)`).
+			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
+			WillReturnError(assert.AnError)
+
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key:           key,
+			AnchorEventID: "evt-anchor",
+			Before:        1,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "load event window")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("after neighbor query error", func(t *testing.T) {
+		s, mock, db := newTestService(t, nil)
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
+			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
+			WillReturnRows(anchorRows())
+		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) > \(\$4, \$5\)`).
+			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
+			WillReturnError(assert.AnError)
+
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key:           key,
+			AnchorEventID: "evt-anchor",
+			After:         1,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "load event window")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("neighbor scan error", func(t *testing.T) {
+		s, mock, db := newTestService(t, nil)
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
+			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
+			WillReturnRows(anchorRows())
+		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) < \(\$4, \$5\)`).
+			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
+			WillReturnRows(sqlmock.NewRows(cols).AddRow("not-int", validAnchorBytes, now))
+
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key:           key,
+			AnchorEventID: "evt-anchor",
+			Before:        1,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "scan event window row")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("neighbor malformed json error", func(t *testing.T) {
+		s, mock, db := newTestService(t, nil)
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
+			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
+			WillReturnRows(anchorRows())
+		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) > \(\$4, \$5\)`).
+			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
+			WillReturnRows(sqlmock.NewRows(cols).AddRow(int64(11), []byte("not-json"), now))
+
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key:           key,
+			AnchorEventID: "evt-anchor",
+			After:         1,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unmarshal event window row")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
