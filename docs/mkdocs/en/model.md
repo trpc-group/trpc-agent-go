@@ -2357,14 +2357,14 @@ func main() {
     sessionID := "demo-session"
 
     llm := responses.New("gpt-5")
-    agent := llmagent.New(
+    assistant := llmagent.New(
         "responses-chat",
         llmagent.WithModel(llm),
         llmagent.WithDescription("A concise chat assistant."),
         llmagent.WithInstruction("Answer the user's questions clearly and concisely."),
         llmagent.WithGenerationConfig(model.GenerationConfig{Stream: false}),
     )
-    r := runner.NewRunner("responses-chat-example", agent)
+    r := runner.NewRunner("responses-chat-example", assistant)
     defer r.Close()
 
     events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("Hello"))
@@ -2481,6 +2481,31 @@ must both include support for Responses history projection.
   before the next LLM node selects its model. Once the results are checkpointed,
   resuming the latest checkpoint after a model error reuses those results.
   Explicitly replaying an earlier checkpoint can run the same tool again.
+
+### Restrict tool choice for a run
+
+If the agent has both `lookup_invoice` and `submit_expense`, allow the model
+to call only `lookup_invoice` without changing the top-level tool list.
+This can help reuse a cached prompt prefix on endpoints that support
+`allowed_tools`. Import `trpc.group/trpc-go/trpc-agent-go/agent` for the run option.
+
+```go
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{
+        "tool_choice": map[string]any{
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": []map[string]any{{"type": "function", "name": "lookup_invoice"}},
+        },
+    }),
+)
+```
+
+`auto` allows a direct answer. `required` forces a tool call on each model
+request that carries it. To change one step, replace the entire `tool_choice`
+value in a `BeforeModel` callback. Use `"none"` for a step without tool calls.
+Tool definitions are still sent. Keep local permission checks in place.
+See [tool choice in the adapter guide](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#choosing-a-subset-of-tools).
 
 ### Tool search
 

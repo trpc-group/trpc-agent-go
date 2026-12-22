@@ -113,6 +113,66 @@ background execution, approval interactions, `conversation`,
 `previous_response_id`, and provider compaction are outside this initial
 contract. Unsupported Chat-specific parameters fail validation.
 
+## Choosing a subset of tools
+
+If an agent has both `lookup_invoice` and `submit_expense`, a read-only step
+can limit the model to `lookup_invoice` while sending both definitions.
+Keeping the definitions stable can help with
+[prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
+
+```go
+choice := map[string]any{
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": []map[string]any{
+        {"type": "function", "name": "lookup_invoice"},
+    },
+}
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{"tool_choice": choice}),
+)
+```
+
+`responses.WithExtraFields` sets a model default. The run option above uses
+the `trpc.group/trpc-go/trpc-agent-go/agent` package and applies to each model
+call in the run. To change one call, replace the entire `tool_choice` value
+in a `BeforeModel` callback. Editing a nested map can affect other calls.
+
+For example, register these callbacks with `llmagent.WithModelCallbacks(callbacks)`.
+The application supplies `readyToAnswer` to decide when to stop calling tools.
+
+```go
+callbacks := model.NewCallbacks().RegisterBeforeModel(
+    func(ctx context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+        if readyToAnswer(ctx) {
+            if args.Request.ExtraFields == nil {
+                args.Request.ExtraFields = make(map[string]any)
+            }
+            args.Request.ExtraFields["tool_choice"] = "none"
+        }
+        return nil, nil
+    },
+)
+```
+
+- `"auto"` inside `allowed_tools` lets the model answer directly or call a
+  listed tool. `"required"` requires at least one call from the list on
+  **each** request that carries it. Set `"tool_choice": "none"` to turn off
+  tool use for one request while retaining the declarations.
+- Supply a nonempty `[]map[string]any` or JSON-decoded `[]any` of objects.
+  Each reference needs a nonempty `type`, and functions need a nonempty
+  `name`. The adapter preserves other reference fields. The endpoint decides
+  which references are callable. A reference does not register a tool, add
+  hosted-tool support, hide definitions, or check execution permissions.
+  Use a tool permission policy to enforce local authorization.
+- An exact request `tool_choice` replaces the model choice, including legacy
+  dotted paths. Dotted paths alone still work. Changing `tool_choice.type`
+  starts a new choice without fields from the previous type. Combining the
+  exact key and subpaths at the same level fails before HTTP. Model defaults
+  must be valid even when a request overrides them.
+- During framework-enforced call-limit finalization, the adapter omits
+  tool declarations and tool choice, including model defaults.
+
 ## Tool search
 
 [Tool search](https://developers.openai.com/api/docs/guides/tools-tool-search)
