@@ -9215,6 +9215,12 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
 <li>这种行为适合只关心助手文本的普通聊天界面，避免在流中出现半截
   JSON 片段。</li>
 </ul>
+<p>流式和非流式 Chat Completions 都会保留提供方返回的非空工具调用 ID。
+如果 ID 缺失或为空，适配器会在调用完整后生成以 <code>auto_call_</code> 开头的 ID。
+适配器使用不带填充的 Base32 对 UUID 编码，生成的 ID 含前缀共 36 个字符。
+如果使用自定义网关，请确认它能接受历史消息中的这些 ID。插件可能在工具执行前改写 ID。</p>
+<p>旧版使用调用在响应中的位置作为后缀，跨轮时可能重复。请直接使用最终调用的 ID
+回填工具结果，避免从 ID 解析位置。</p>
 <p>对于更高级的场景（例如：模型将文档正文写入工具入参的 JSON 字段，
 前端希望“边生成边预览”正文），可以通过 <code>WithShowToolCallDelta</code>
 打开原始工具调用增量：</p>
@@ -9236,7 +9242,7 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
 <li><code>Type</code> 来自底层的 <code>type</code> 字段（例如 <code>"function"</code>）；</li>
 <li><code>Function.Name</code>、<code>Function.Arguments</code> 与原始工具名和
   JSON 字符串参数保持一致；</li>
-<li><code>ID</code>、<code>Index</code> 保留工具调用的唯一标识，方便调用方按 ID 合并分片；</li>
+<li>分片中的 <code>ID</code> 可能为空。适配器补充的 ID 仅出现在最终的完整调用中。</li>
 </ul>
 </li>
 </ul>
@@ -9249,7 +9255,7 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
 <ol>
 <li>在每个部分响应中读取
    <code>Response.Choices[0].Delta.ToolCalls[*].Function.Arguments</code>；</li>
-<li>按工具调用 <code>ID</code> 分组并追加 <code>Arguments</code> 字符串分片；</li>
+<li>同一响应内优先按 <code>Index</code> 分组，缺少索引时可用提供方返回的 ID，依次追加 <code>Arguments</code> 分片。</li>
 <li>当累积字符串构成合法 JSON 后，将其反序列化为业务结构体
    （例如 <code>{ "content": "..." }</code>），用于前端渐进式展示。</li>
 </ol>
@@ -10955,7 +10961,7 @@ assistant <code>content</code> 的 <code>&lt;think&gt;...&lt;/think&gt;</code> �
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月22日 06:07:44 UTC">2026-12-22 06:07:44</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月22日 06:26:56 UTC">2026-12-22 06:26:56</span>
   </span>
 
     

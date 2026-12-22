@@ -9244,6 +9244,14 @@ for the provider's multi-turn requirements.</p>
 responses. Tool calls are accumulated internally and only exposed once in the
 final aggregated response via <code>Response.Choices[0].Message.ToolCalls</code>. This
 keeps the stream clean for typical chat UIs that only render assistant text.</p>
+<p>In streaming and non-streaming Chat Completions, the adapter keeps each
+provider-supplied tool call ID. If the ID is missing or empty, the completed
+call gets a fresh ID prefixed with <code>auto_call_</code>. The adapter currently encodes
+a UUID in unpadded Base32 for a total of 36 characters including the prefix.
+If you use a custom gateway, check that it accepts these IDs in the message
+history. Plugins may rewrite IDs before tool execution.</p>
+<p>Earlier versions used the call position, which can repeat across turns.
+Treat the final ID as opaque and return it unchanged with the tool result.</p>
 <p>For advanced use cases (for example, when the model streams document content
 inside tool arguments and you need to display it incrementally), you can turn
 on raw tool call deltas with <code>WithShowToolCallDelta</code>:</p>
@@ -9266,8 +9274,8 @@ on raw tool call deltas with <code>WithShowToolCallDelta</code>:</p>
 <li><code>Type</code> comes from the provider <code>type</code> field (for example, <code>"function"</code>).</li>
 <li><code>Function.Name</code> and <code>Function.Arguments</code> mirror the original tool name
   and JSON-encoded arguments string.</li>
-<li><code>ID</code> and <code>Index</code> preserve the tool call identity so callers can stitch
-  fragments together.</li>
+<li><code>ID</code> can be empty on a delta. A generated ID appears only on the
+  completed call.</li>
 </ul>
 </li>
 </ul>
@@ -9280,8 +9288,8 @@ on raw tool call deltas with <code>WithShowToolCallDelta</code>:</p>
 <ol>
 <li>Read <code>Response.Choices[0].Delta.ToolCalls[*].Function.Arguments</code> on each
    partial response.</li>
-<li>Group chunks by tool call <code>ID</code> and append the <code>Arguments</code> fragments in
-   order.</li>
+<li>Group fragments within the response by call <code>Index</code> when present, or by
+   the provider ID when available. Append the <code>Arguments</code> fragments in order.</li>
 <li>Once the accumulated string forms valid JSON, unmarshal it into your
    business struct (for example, <code>{ "content": "..." }</code>) and use it for
    progressive UI rendering.</li>
@@ -11054,7 +11062,7 @@ for backend configuration and a runnable example.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 22, 2026 06:07:44 UTC">2026-12-22 06:07:44</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 22, 2026 06:26:56 UTC">2026-12-22 06:26:56</span>
   </span>
 
     
