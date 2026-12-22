@@ -23,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -289,7 +290,10 @@ func TestProviderActionSourceCapturedBeforeEventPublication(t *testing.T) {
 	}}}}
 	result := make(chan string, 1)
 	go func() {
-		_, source := p.emitLLMResponse(nil, response, false)
+		_, source, err := p.emitLLMResponse(nil, response, false)
+		if err != nil {
+			t.Errorf("emit LLM response: %v", err)
+		}
 		result <- source
 	}()
 	evt := <-events
@@ -297,4 +301,39 @@ func TestProviderActionSourceCapturedBeforeEventPublication(t *testing.T) {
 	evt.Extensions = nil
 	require.NotEmpty(t, evt.ID)
 	require.Equal(t, evt.ID, <-result)
+}
+
+func TestProviderActionSourceSurvivesToolCallAcknowledgement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inv := agent.NewInvocation()
+	barrier.Enable(inv)
+	barrier.RequireToolCallPersistence(inv, nil)
+	events := make(chan *event.Event, 1)
+	p := streamingResponseProcessor{flow: &Flow{}, ctx: ctx, eventChan: events, currentInvocation: inv, llmRequest: &model.Request{}}
+	msg := model.NewAssistantMessage("")
+	msg.ProviderData = savedActionResult("search").ProviderData
+	msg.ToolCalls = []model.ToolCall{{ID: "call", Function: model.FunctionDefinitionParam{Name: "search"}}}
+	response := &model.Response{Choices: []model.Choice{{Message: msg}}}
+	done := make(chan struct{})
+	var source string
+	var err error
+	go func() {
+		defer close(done)
+		_, source, err = p.emitLLMResponse(inv, response, false)
+	}()
+	select {
+	case evt := <-events:
+		require.True(t, evt.RequiresCompletion)
+		originalID := evt.ID
+		require.Equal(t, originalID, processor.ProviderActionSource(evt))
+		evt.Extensions = nil
+		evt.ID = "replacement"
+		require.NoError(t, inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(originalID)))
+		<-done
+		require.NoError(t, err)
+		require.Equal(t, originalID, source)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }

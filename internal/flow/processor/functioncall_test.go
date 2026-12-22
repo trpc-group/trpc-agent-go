@@ -31,6 +31,7 @@ import (
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
@@ -8132,6 +8133,36 @@ func TestExecuteStreamableTool_HidesInnerAssistantText(t *testing.T) {
 		model.ContentTypeFile,
 		forwarded[0].Choices[0].Message.ContentParts[0].Type,
 	)
+}
+
+func TestExecuteStreamableTool_ForwardsHiddenEvidenceWithoutMergingIt(t *testing.T) {
+	ctx := eventvisibility.WithCapture(context.Background())
+	hidden := event.NewResponseEvent("child", "worker", &model.Response{
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("internal plan")}},
+	})
+	hidden.RequiresCompletion = true
+	require.True(t, eventvisibility.Hide(ctx, hidden.ID))
+	visible := event.NewResponseEvent("child", "worker", &model.Response{
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("answer")}},
+	})
+	st := &innerTextPrefStreamTool{
+		name:      "worker",
+		innerText: tool.InnerTextModeExclude,
+		chunks:    []any{hidden, visible},
+	}
+	call := model.ToolCall{ID: "call", Function: model.FunctionDefinitionParam{Name: st.name}}
+	out := make(chan *event.Event, 2)
+	f := NewFunctionCallResponseProcessor(false, nil)
+	_, result, _, _, err := f.executeStreamableTool(ctx, agent.NewInvocation(), call, st, out)
+	require.NoError(t, err)
+	require.Equal(t, "answer", result)
+	// InnerTextModeExclude must leave the runner's evidence intact.
+	require.Len(t, out, 1)
+	got := <-out
+	require.Equal(t, hidden.ID, got.ID)
+	require.True(t, got.RequiresCompletion)
+	require.Equal(t, "internal plan", got.Choices[0].Message.Content)
+	require.True(t, eventvisibility.TakeHidden(ctx, got.ID))
 }
 
 func TestFilterForwardedInnerTextEvent_DropsTextOnlyContentParts(t *testing.T) {

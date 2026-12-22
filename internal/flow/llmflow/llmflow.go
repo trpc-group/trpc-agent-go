@@ -39,6 +39,7 @@ import (
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
@@ -1280,11 +1281,16 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
-	llmResponseEvent, sourceID := p.emitLLMResponse(
+	llmResponseEvent, sourceID, err := p.emitLLMResponse(
 		eventInvocation,
 		response,
 		traceDetails,
 	)
+	if err != nil {
+		*p.err = err
+		responseErr = err
+		return false
+	}
 	p.lastEvent = llmResponseEvent
 	if p.tracker != nil {
 		p.tracker.SetLastEvent(p.lastEvent)
@@ -1473,13 +1479,24 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	eventInvocation *agent.Invocation,
 	response *model.Response,
 	traceDetails bool,
-) (*event.Event, string) {
+) (*event.Event, string, error) {
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,
 		p.currentInvocation,
 		response,
 		p.llmRequest,
 	)
+	// Agent wrappers forward events asynchronously. BeforeTool reviewers need
+	// this response in the session before callbacks run or parallel tools clone
+	// the session. Wait for this event's acknowledgement, not a channel drain.
+	var completionID string
+	if response.IsToolCallResponse() && !response.IsPartial &&
+		barrier.Enabled(eventInvocation) &&
+		barrier.ToolCallPersistenceRequired(eventInvocation) {
+		llmResponseEvent.RequiresCompletion = true
+		// Event plugins may change the ID after publication.
+		completionID = agent.GetAppendEventNoticeKey(llmResponseEvent.ID)
+	}
 	var sourceID string
 	if providerdata.ResponseRequestsActions(response) {
 		processor.MarkProviderActionSource(llmResponseEvent)
@@ -1497,9 +1514,21 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 			latencyResponseAttrs(response)...,
 		)
 	}
-	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
-	finishLatencySpan(emitSpan, emitStarted, nil)
-	return llmResponseEvent, sourceID
+	err := agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
+	if completionID == "" {
+		// Preserve emission behavior for runs without this synchronization need.
+		finishLatencySpan(emitSpan, emitStarted, nil)
+		return llmResponseEvent, sourceID, nil
+	}
+	if err == nil {
+		err = eventInvocation.AddNoticeChannelAndWait(p.ctx,
+			completionID, flowEventWaitTimeout(p.ctx))
+	}
+	finishLatencySpan(emitSpan, emitStarted, err)
+	if err != nil {
+		return nil, "", fmt.Errorf("wait for tool-call event persistence: %w", err)
+	}
+	return llmResponseEvent, sourceID, nil
 }
 
 func (p *streamingResponseProcessor) traceChat(

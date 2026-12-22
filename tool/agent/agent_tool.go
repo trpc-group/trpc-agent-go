@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/livesession"
@@ -764,7 +765,10 @@ func (at *Tool) wrapWithCallSemantics(
 					}
 				}
 			}
-			out <- evt
+			// Hidden events still participate in session mirroring and completion.
+			if evt == nil || !eventvisibility.IsHidden(ctx, evt.ID) {
+				out <- evt
+			}
 		}
 		if pendingVisibleCompletion != nil {
 			at.appendEvent(ctx, inv, pendingVisibleCompletion)
@@ -1432,12 +1436,18 @@ func (at *Tool) handleForwardedStreamEvent(
 	managePendingVisibleCompletion bool,
 	emitFinalResultChunk bool,
 ) (stop bool) {
-	if ev != nil {
+	// The local mirror fills these fields before forwarding and may still
+	// be reading the event. Only deferred streams bypass that wrapper.
+	if managePendingVisibleCompletion {
 		ensureInvocationEventFields(subInv, ev)
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(subInv, ev) {
 		at.completeSuppressedBarrierStreamEvent(ctx, subInv, ev, state)
 		return false
+	}
+	if ev != nil && eventvisibility.IsHidden(ctx, ev.ID) {
+		// The runner still needs the event, but it cannot supply tool output.
+		return writer.Send(tool.StreamChunk{Content: ev}, nil)
 	}
 	at.updateFinalOnlyStreamResult(ev, state)
 	if agent.IsGraphCompletionEventDisabled(subInv) &&
