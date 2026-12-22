@@ -1529,6 +1529,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		choiceSources = make(choiceSourceEventIDs)
 		compactionCfg.choiceSourceEventIDs = choiceSources
 	}
+	inputCall := matches.inputCall(events, inv)
 	resultEvents := p.projectToolHistory(events, matches, ordinary, choiceSources)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
@@ -1564,18 +1565,12 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	rounds.useNativeCalls(history, projector)
 	history = history.withLateToolResults(rounds)
 
-	// Apply MaxHistoryRuns limit when AddSessionSummary is false.
+	startIdx := 0
 	if !p.AddSessionSummary && p.MaxHistoryRuns > 0 {
-		startIdx := maxHistoryRunsStartIndex(
-			history.messages,
-			p.MaxHistoryRuns,
-		)
+		startIdx = maxHistoryRunsStartIndex(history.messages, p.MaxHistoryRuns)
 		startIdx = pendingNativeToolRoundStart(history.messages, startIdx)
-		if len(history.items) == len(history.messages) {
-			history.items = history.items[startIdx:]
-		}
-		history.messages = history.messages[startIdx:]
 	}
+	history = history.windowWithToolInput(startIdx, inputCall, inv.Message.ToolID)
 	history = history.withInterruptedToolResults(rounds, ordinary)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {

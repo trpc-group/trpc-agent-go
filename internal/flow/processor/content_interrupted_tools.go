@@ -11,6 +11,8 @@ package processor
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -254,6 +256,64 @@ func uniqueToolCallPositions(messages []model.Message) map[string]int {
 		}
 	}
 	return callSites
+}
+
+// A tool result submitted as input has to follow its original call on the
+// wire. If that moves it ahead of later turns, signal its arrival once at
+// the end of the request without duplicating the payload or advancing a summary.
+func (h projectedHistory) windowWithToolInput(start int, source *event.Event, toolID string) projectedHistory {
+	if len(h.items) != len(h.messages) {
+		h.messages = h.messages[start:]
+		return h
+	}
+	call, end := h.inputBatch(source, toolID)
+	if end > 0 {
+		moved := end < len(h.messages)
+		// Keep the active batch even when the history limit excludes it.
+		// Intervening history outside the window stays excluded.
+		if start > end {
+			h.messages = slices.Delete(h.messages, end, start)
+			h.items = slices.Delete(h.items, end, start)
+		}
+		start = min(start, call)
+		if moved {
+			notice := model.NewUserMessage(fmt.Sprintf(
+				"The result for tool call %q has just arrived. It appears alongside the earlier call.", toolID))
+			appendProjectedHistory(&h, event.Event{}, summaryview.Boundary{}, []model.Message{notice}, false)
+		}
+	}
+	h.messages = h.messages[start:]
+	h.items = h.items[start:]
+	return h
+}
+
+// Confirm that projection retained both the call and the real input.
+func (h projectedHistory) inputBatch(source *event.Event, toolID string) (int, int) {
+	if source == nil {
+		return 0, 0
+	}
+	for i, item := range h.items {
+		if item.EffectiveEvent.ID != source.ID || !slices.ContainsFunc(h.messages[i].ToolCalls,
+			func(c model.ToolCall) bool { return c.ID == toolID }) {
+			continue
+		}
+		// Without a stored event ID, require a unique projected call
+		// from the same execution before retaining its batch.
+		if source.ID == "" && (!sameToolResultRound(*source, item.EffectiveEvent) ||
+			uniqueToolCallPositions(h.messages)[toolID] != i) {
+			return 0, 0
+		}
+		end := i + 1
+		found := false
+		for end < len(h.messages) && h.messages[end].Role == model.RoleTool {
+			found = found || h.messages[end].ToolID == toolID
+			end++
+		}
+		if found {
+			return i, end
+		}
+	}
+	return 0, 0
 }
 
 // Add missing outputs only to the selected request history, after windowing and

@@ -17,7 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
+	"trpc.group/trpc-go/trpc-agent-go/internal/toolcall"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -152,5 +154,137 @@ func TestReplayInterruptedCalls(t *testing.T) {
 		for _, m := range h.messages {
 			require.NotEqual(t, model.RoleTool, m.Role)
 		}
+	})
+}
+
+func TestCurrentLateToolResult(t *testing.T) {
+	user := func(run, text string) event.Event {
+		e := toolTranscriptTestEvent(run, run, model.NewUserMessage(text), "")
+		e.Author = "user"
+		return e
+	}
+	call := toolTranscriptTestEvent("i1", "i1", testCallMessage(t, false, "", "a"), "")
+	call.LongRunningToolIDs = map[string]struct{}{"a": {}}
+	input := model.NewToolMessage("a", "lookup", "late value")
+	late := toolTranscriptTestEvent("i3", "i3", input, model.ObjectTypeToolResponse)
+	late.Author = "user"
+	base := timedTestEvents(time.Unix(1700000000, 0),
+		user("i1", "q1"), call, user("i2", "q2"),
+		toolTranscriptTestEvent("i2", "i2", model.NewAssistantMessage("a2"), ""), late)
+	noCallEventID := append([]event.Event(nil), base...)
+	noCallEventID[1].ID = ""
+	withExtraTurn := timedTestEvents(time.Unix(1700000000, 0),
+		base[0], call, user("extra", "older question"),
+		toolTranscriptTestEvent("extra", "extra", model.NewAssistantMessage("older answer"), ""),
+		base[2], base[3], late)
+	for _, tc := range []struct {
+		name   string
+		events []event.Event
+		limit  int
+	}{
+		{"persisted input", base, 0},
+		{"unique call without an event ID", noCallEventID, 0},
+		{"input not yet stored", base[:4], 0},
+		{"only the active batch crosses the window boundary", withExtraTurn, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := persistTestEvents(t, tc.events)
+			inv := testInvocation(events, "i3", "i3", input)
+			p := NewContentRequestProcessor(WithMaxHistoryRuns(tc.limit))
+			req := &model.Request{}
+			p.ProcessRequest(context.Background(), inv, req, nil)
+			msgs := toolcall.SanitizeMessagesWithTools(context.Background(), req.Messages, nil)
+			if tc.limit == 0 {
+				require.Equal(t, "q1", msgs[0].Content)
+				msgs = msgs[1:]
+			}
+			require.Len(t, msgs, 5)
+			require.Equal(t, call.Choices[0].Message, msgs[0])
+			require.Equal(t, input, msgs[1])
+			require.Equal(t, model.NewUserMessage("q2"), msgs[2])
+			require.Equal(t, model.NewAssistantMessage("a2"), msgs[3])
+			require.Equal(t, model.RoleUser, msgs[4].Role)
+			require.Contains(t, msgs[4].Content, "arrived")
+			require.NotContains(t, msgs[4].Content, input.Content)
+			require.Equal(t, persistTestEvents(t, tc.events), inv.Session.Events)
+			summaryview.Finalize(inv, req, 0)
+			view, ok := summaryview.Snapshot(inv)
+			require.True(t, ok)
+			require.True(t, view.Bound)
+			require.Len(t, view.Items, len(req.Messages))
+			tail := view.Items[len(view.Items)-1]
+			require.True(t, tail.Boundary.IsZero())
+			require.Empty(t, tail.EffectiveEvent.ID)
+		})
+	}
+	t.Run("merged result with a sibling saved earlier", func(t *testing.T) {
+		batch := toolTranscriptTestEvent("i1", "i1", testCallMessage(t, false, "", "b", "a"), "")
+		sibling := toolTranscriptTestEvent("i1", "i1", model.NewToolMessage("b", "lookup", "saved"), model.ObjectTypeToolResponse)
+		events := timedTestEvents(time.Unix(1700000000, 0), base[0], batch, sibling, base[2], base[3], late)
+		inv := testInvocation(events, "i3", "i3", input)
+		h := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+		require.Len(t, h.messages, 7)
+		require.Equal(t, sibling.Choices[0].Message, h.messages[2])
+		require.Equal(t, input, h.messages[3])
+		require.Contains(t, h.messages[6].Content, "arrived")
+	})
+	t.Run("later model step has its own input", func(t *testing.T) {
+		next := toolTranscriptTestEvent("i3", "i3", testCallMessage(t, false, "", "b"), "")
+		answer := model.NewToolMessage("b", "lookup", "new value")
+		result := toolTranscriptTestEvent("i3", "i3", answer, model.ObjectTypeToolResponse)
+		inv := testInvocation(append(base, next, result), "i3", "i3", input)
+		h := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+		require.Len(t, h.messages, 7)
+		require.Equal(t, answer, h.messages[6])
+	})
+	t.Run("adjacent result needs no notification", func(t *testing.T) {
+		inv := testInvocation([]event.Event{base[0], base[1], base[4]}, "i3", "i3", input)
+		h := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+		require.Len(t, h.messages, 3)
+		require.Equal(t, input, h.messages[2])
+	})
+	t.Run("later turn does not repeat the notification", func(t *testing.T) {
+		next := model.NewUserMessage("status")
+		inv := testInvocation(base, "i4", "i4", next)
+		h := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+		require.Len(t, h.messages, 6)
+		require.Equal(t, input, h.messages[2])
+		require.Equal(t, next, h.messages[5])
+	})
+}
+
+func TestRepeatedIDInOneExecution(t *testing.T) {
+	first := testCallMessage(t, false, "", "x")
+	first.Content = "first lookup"
+	second := testCallMessage(t, false, "", "x")
+	second.Content = "second lookup"
+	result := model.NewToolMessage("x", "lookup", "second result")
+	events := timedTestEvents(time.Unix(1700000000, 0),
+		toolTranscriptTestEvent("r", "i", first, ""),
+		toolTranscriptTestEvent("r", "i", second, ""),
+		toolTranscriptTestEvent("r", "i", result, model.ObjectTypeToolResponse),
+	)
+	t.Run("latest call gets the direct result", func(t *testing.T) {
+		inv := testInvocation(events, "i", "r", model.Message{})
+		req := &model.Request{}
+		NewContentRequestProcessor().ProcessRequest(context.Background(), inv, req, nil)
+		msgs := toolcall.SanitizeMessagesWithTools(context.Background(), req.Messages, nil)
+		require.GreaterOrEqual(t, len(msgs), 2)
+		require.Equal(t, []model.Message{second, result}, msgs[len(msgs)-2:])
+	})
+	t.Run("another direct result cannot spill into an older call", func(t *testing.T) {
+		bound := toolResponseMatchesByCallEvent(append(events, events[2]))
+		require.NotContains(t, bound, 0)
+		require.Len(t, bound[1], 1)
+		require.Equal(t, 2, bound[1][0].eventIndex)
+	})
+	t.Run("an explicit resume can still answer the earlier call", func(t *testing.T) {
+		retry := toolTranscriptTestEvent("rr", "other", model.NewToolMessage("x", "lookup", "first result"), model.ObjectTypeToolResponse)
+		toolresultround.MarkResume(toolresultround.WithResumeSource(context.Background(), "other", events[0].ID), &retry)
+		bound := toolResponseMatchesByCallEvent(append(events, retry))
+		require.Len(t, bound[0], 1)
+		require.Equal(t, 3, bound[0][0].eventIndex)
+		require.Len(t, bound[1], 1)
+		require.Equal(t, 2, bound[1][0].eventIndex)
 	})
 }

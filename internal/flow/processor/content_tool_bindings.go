@@ -12,6 +12,7 @@ package processor
 import (
 	"slices"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -113,17 +114,16 @@ func (h *callHistory) add(index int, key toolExecution, direct map[toolExecution
 	if key.invocation == "" {
 		return
 	}
-	if prior, ok := direct[key]; ok && (prior == nil || !prior.answered) {
-		direct[key] = nil // Concurrent calls with identical execution metadata.
-		return
-	}
+	// Model steps in one execution are sequential. Reusing an ID starts
+	// a new direct-result slot even if the earlier output was never saved.
+	// Keep the earlier slot in h.calls for explicitly sourced resumes.
 	direct[key] = slot
 }
 
 // An answered slot remains in the execution index. A second attempt for
 // the same call cannot fall through to a different invocation.
 func (s *callSlot) claim() int {
-	if s == nil || s.answered {
+	if s.answered {
 		return -1
 	}
 	s.answered = true
@@ -164,6 +164,37 @@ func (h *callHistory) bindUnidentified(results []toolResultPosition) {
 		results[result].owner = calls[0].index
 		calls = calls[1:]
 	}
+}
+
+// inputCall identifies the batch containing the tool result that started
+// this step. Look it up before merging choices from different executions.
+// A later step in the same invocation has its own continuation.
+func (bound toolBindings) inputCall(events []event.Event, inv *agent.Invocation) *event.Event {
+	if inv.Message.Role != model.RoleTool || inv.Message.ToolID == "" || inv.Message.ProviderData != nil {
+		return nil
+	}
+	input := len(events) - 1
+	for input >= 0 {
+		e := &events[input]
+		if e.InvocationID == inv.InvocationID && e.RequestID == inv.RunOptions.RequestID {
+			break
+		}
+		input--
+	}
+	if input < 0 || !isStrictInvocationMessage(events[input], inv) {
+		return nil
+	}
+	for call, group := range bound {
+		for _, result := range group {
+			if result.eventIndex != input || !slices.Contains(result.choiceIndices, 0) {
+				continue
+			}
+			if !eventHasProviderData(events[call]) {
+				return &events[call]
+			}
+		}
+	}
+	return nil
 }
 
 // Selection changes positions only. The new event positions are one-based,
