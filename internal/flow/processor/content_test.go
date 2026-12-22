@@ -5605,12 +5605,13 @@ func TestContentRequestProcessor_ToolTranscriptModeKeepsUnmatchedResultChoices(t
 		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req2"}),
 	)
 
-	events := NewContentRequestProcessor(
-		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
-	).applyToolTranscriptMode([]event.Event{
+	history := []event.Event{
 		toolTranscriptTestEvent("req1", "inv1", toolTranscriptTestCall("call_1", ""), ""),
 		resultEvent,
-	}, inv)
+	}
+	events, _ := NewContentRequestProcessor(
+		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
+	).applyToolTranscriptMode(history, inv, toolResponseMatchesByCallEvent(history))
 
 	require.Len(t, events, 1)
 	require.Len(t, events[0].Response.Choices, 1)
@@ -5663,8 +5664,6 @@ func TestContentRequestProcessor_ToolTranscriptModeHelperBranches(t *testing.T) 
 	))
 
 	_, keep := stripToolCallsFromEvent(event.Event{})
-	require.False(t, keep)
-	_, keep = omitToolResultChoices(event.Event{}, map[int]struct{}{})
 	require.False(t, keep)
 }
 

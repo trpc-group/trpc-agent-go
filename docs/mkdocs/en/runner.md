@@ -727,11 +727,11 @@ Send a new user message with the same `userID` and `sessionID`.
 eventChan, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("What happened?"))
 ```
 
-When a new top-level user turn continues with the same Responses model that
-issued the ordinary function calls, LLMAgent matches saved results by call ID without
-re-executing those calls. It preserves real results, including empty results
-and late results that can be attributed to a call unambiguously. For each
-missing result, the outgoing request gets a placeholder explaining that the
+On the next top-level user turn, LLMAgent keeps the last interrupted tool
+batch and its saved results, including empty results. This applies to ordinary
+tool calls with distinct, nonempty IDs within a batch and to native function
+calls replayed with the same Responses model. Reading history runs no tools.
+For each missing result, the outgoing request gets a placeholder explaining that the
 previous run may have stopped before the outcome was recorded. The Session
 retains the original events. If a real result is saved later, the next request
 uses it in place of the placeholder. An earlier answer can still say the
@@ -741,13 +741,23 @@ If a new user message still fails with `function call "..." has no tool result`
 when using a custom model wrapper, check that the wrapper forwards
 `model.ProviderDataProjector` to the underlying Responses model so Runner can
 match the native call IDs. For tool namespaces, also forward `model.ProviderDataRequestProjector` to resolve
-registered tool names. Chat, `tool_search`, and other provider actions retain
+registered tool names. `tool_search` and other provider actions retain
 their existing behavior.
 
 By default, Runner saves parallel tool results together. If A returns while B
 is running and the run stops before the combined result is saved, both appear
 as unknown. With `agent.WithToolResultEventPerCallEnabled(true)`, a result
 already saved for A reaches the model and only B appears as unknown.
+
+Two lookups in different turns can share the same tool call ID. For ordinary
+tools, a direct result identifies its execution, and a result saved by
+`agent.WithResume(true)` references the original assistant event. If both
+attempts return, the first saved result fills that call. Both events remain
+in the session. An unmarked result from an older session or external tool
+can fill a call only when its owner is clear before history trimming.
+
+This rule governs what the model sees. An explicit retry can still repeat
+an external action. Use idempotency keys for writes.
 
 #### Resume Interrupted Runs (tools-first resume)
 
