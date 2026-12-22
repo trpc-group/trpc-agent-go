@@ -64,7 +64,7 @@ func TestGetEventWindow_InvalidRequest(t *testing.T) {
 }
 
 func TestGetEventWindow_Success(t *testing.T) {
-	s, mock, db := newTestService(t, nil)
+	s, mock, db := newTestServiceWithSliceSupport(t, nil)
 	defer db.Close()
 
 	makeEventBytes := func(
@@ -99,26 +99,26 @@ func TestGetEventWindow_Success(t *testing.T) {
 		base.Add(2*time.Minute),
 	)
 	beforeRows := sqlmock.NewRows(
-		[]string{"id", "event", "created_at"},
+		[]string{"event", "created_at"},
 	).AddRow(
-		int64(1), makeEventBytes("evt-1", model.RoleUser, "first"),
+		makeEventBytes("evt-1", model.RoleUser, "first"),
 		base,
 	)
 	afterRows := sqlmock.NewRows(
-		[]string{"id", "event", "created_at"},
+		[]string{"event", "created_at"},
 	).AddRow(
-		int64(33), makeEventBytes("evt-3", model.RoleUser, "third"),
+		makeEventBytes("evt-3", model.RoleUser, "third"),
 		base.Add(3*time.Minute),
 	)
 
 	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", "evt-2", timeArg{}).
+		WithArgs("app", "user", "sess", "evt-2", timeArg{}, []string{"user", "assistant"}).
 		WillReturnRows(anchorRows)
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", base.Add(2*time.Minute), int64(22), timeArg{}, 8).
+	mock.ExpectQuery(`SELECT se\.event, se\.created_at`).
+		WithArgs("app", "user", "sess", base.Add(2*time.Minute), int64(22), timeArg{}, []string{"user", "assistant"}).
 		WillReturnRows(beforeRows)
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", base.Add(2*time.Minute), int64(22), timeArg{}, 8).
+	mock.ExpectQuery(`SELECT se\.event, se\.created_at`).
+		WithArgs("app", "user", "sess", base.Add(2*time.Minute), int64(22), timeArg{}, []string{"user", "assistant"}).
 		WillReturnRows(afterRows)
 
 	window, err := s.GetEventWindow(
@@ -149,7 +149,7 @@ func TestGetEventWindow_Success(t *testing.T) {
 }
 
 func TestGetEventWindow_AnchorNotFound(t *testing.T) {
-	s, mock, db := newTestService(t, nil)
+	s, mock, db := newTestServiceWithSliceSupport(t, nil)
 	defer db.Close()
 
 	rows := sqlmock.NewRows(
@@ -157,7 +157,7 @@ func TestGetEventWindow_AnchorNotFound(t *testing.T) {
 	)
 
 	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", "evt-tool", timeArg{}).
+		WithArgs("app", "user", "sess", "evt-tool", timeArg{}, []string{"user", "assistant"}).
 		WillReturnRows(rows)
 
 	_, err := s.GetEventWindow(
@@ -183,7 +183,7 @@ func TestGetEventWindow_AnchorNotFound(t *testing.T) {
 }
 
 func TestGetEventWindow_IncludesToolResultsWhenRequested(t *testing.T) {
-	s, mock, db := newTestService(t, nil)
+	s, mock, db := newTestServiceWithSliceSupport(t, nil)
 	defer db.Close()
 
 	makeEventBytes := func(id string, role model.Role, content string) []byte {
@@ -231,26 +231,26 @@ func TestGetEventWindow_IncludesToolResultsWhenRequested(t *testing.T) {
 		base.Add(time.Minute),
 	)
 	beforeRows := sqlmock.NewRows(
-		[]string{"id", "event", "created_at"},
+		[]string{"event", "created_at"},
 	).AddRow(
-		int64(1), makeEventBytes("evt-1", model.RoleUser, "first"),
+		makeEventBytes("evt-1", model.RoleUser, "first"),
 		base,
 	)
 	afterRows := sqlmock.NewRows(
-		[]string{"id", "event", "created_at"},
+		[]string{"event", "created_at"},
 	).AddRow(
-		int64(22), makeEventBytes("evt-2", model.RoleAssistant, "second"),
+		makeEventBytes("evt-2", model.RoleAssistant, "second"),
 		base.Add(2*time.Minute),
 	)
 
 	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", "evt-tool", timeArg{}).
+		WithArgs("app", "user", "sess", "evt-tool", timeArg{}, []string{"user", "assistant", "tool"}).
 		WillReturnRows(anchorRows)
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", base.Add(time.Minute), int64(11), timeArg{}, 8).
+	mock.ExpectQuery(`SELECT se\.event, se\.created_at`).
+		WithArgs("app", "user", "sess", base.Add(time.Minute), int64(11), timeArg{}, []string{"user", "assistant", "tool"}).
 		WillReturnRows(beforeRows)
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", base.Add(time.Minute), int64(11), timeArg{}, 8).
+	mock.ExpectQuery(`SELECT se\.event, se\.created_at`).
+		WithArgs("app", "user", "sess", base.Add(time.Minute), int64(11), timeArg{}, []string{"user", "assistant", "tool"}).
 		WillReturnRows(afterRows)
 
 	window, err := s.GetEventWindow(
@@ -277,6 +277,88 @@ func TestGetEventWindow_IncludesToolResultsWhenRequested(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	now := time.Now().UTC()
+	raw := func(msgs ...model.Message) []byte {
+		evt := event.Event{ID: "tools", Response: &model.Response{}}
+		for _, msg := range msgs {
+			evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+		}
+		b, err := json.Marshal(evt)
+		require.NoError(t, err)
+		return b
+	}
+	rows := func(events ...[]byte) *sqlmock.Rows {
+		r := sqlmock.NewRows([]string{"id", "event", "created_at"})
+		for i, b := range events {
+			r.AddRow(i+1, b, now)
+		}
+		return r
+	}
+	empty := model.NewToolMessage("a", "first", "")
+	result := raw(empty, model.NewToolMessage("b", "second", "beta"))
+	replacement := raw(empty, model.Message{Role: model.RoleUser, ToolID: "b", Content: "updated"})
+	caption := raw(model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}, empty)
+	ordinary := raw(model.NewAssistantMessage("one"), model.NewAssistantMessage("two"))
+	mixed := raw(model.NewUserMessage("intro"), model.NewToolMessage("b", "second", "beta"))
+	system := raw(model.NewSystemMessage("instructions"))
+	roles := []model.Role{model.RoleUser, model.RoleAssistant, model.RoleTool}
+	const fallback = `se\.app_name = \$1 AND se\.user_id = \$2 AND se\.session_id = \$3 ` +
+		`AND se\.deleted_at IS NULL AND \(se\.expires_at IS NULL OR se\.expires_at > \$5\) ` +
+		`AND se\.event->>'id' = \$4 AND se\.event->'choices'->1 IS NOT NULL ` +
+		`ORDER BY se\.created_at ASC, se\.id ASC$`
+
+	for _, tc := range []struct {
+		name    string
+		roles   []model.Role
+		indexed *sqlmock.Rows
+		stored  *sqlmock.Rows
+		want    []byte
+	}{
+		{"indexed result", roles, rows(result), nil, result},
+		{"legacy user role", []model.Role{model.RoleUser}, rows(mixed), nil, mixed},
+		{"legacy tool by ID", []model.Role{model.RoleTool}, rows(), rows(mixed), mixed},
+		{"indexed system without role filter", nil, rows(system), nil, system},
+		{"pending or legacy result", roles, rows(), rows(result), result},
+		{"skip filtered replay", roles, rows(caption), rows(caption, replacement), replacement},
+		{"caption alone", roles, rows(), rows(caption), nil},
+		{"raw caption owns its ID", nil, rows(), rows(caption), caption},
+		{"ordinary candidates", nil, rows(), rows(ordinary), nil},
+		{"empty results", nil, rows(), rows(raw(empty, empty)), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, db := newTestServiceWithSliceSupport(t, nil)
+			defer db.Close()
+			q := mock.ExpectQuery(`se\.content_text <> ''.*ORDER BY se\.created_at ASC, se\.id ASC LIMIT 1`)
+			if len(tc.roles) == 0 {
+				q.WithArgs("app", "user", "sess", "tools", timeArg{})
+			} else {
+				q.WithArgs("app", "user", "sess", "tools", timeArg{}, compactRoles(tc.roles))
+			}
+			q.WillReturnRows(tc.indexed)
+			if tc.stored != nil {
+				mock.ExpectQuery(fallback).
+					WithArgs("app", "user", "sess", "tools", timeArg{}).
+					WillReturnRows(tc.stored)
+			}
+			w, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+				Key: key, AnchorEventID: "tools", Roles: tc.roles,
+			})
+			require.NoError(t, mock.ExpectationsWereMet())
+			if tc.want == nil {
+				require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, w.Entries, 1)
+			var want event.Event
+			require.NoError(t, json.Unmarshal(tc.want, &want))
+			require.Equal(t, want, w.Entries[0].Event)
+		})
+	}
+}
+
 func TestGetEventWindow_QueryError(t *testing.T) {
 	s, mock, db := newTestService(t, nil)
 	defer db.Close()
@@ -296,168 +378,143 @@ func TestGetEventWindow_QueryError(t *testing.T) {
 			AnchorEventID: "evt-1",
 		},
 	)
-	require.Error(t, err)
+	require.ErrorIs(t, err, assert.AnError)
 	assert.Contains(t, err.Error(), "load event window")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestWindowUsesRawParallelResults(t *testing.T) {
-	s, mock, db := newTestService(t, nil)
-	defer db.Close()
-	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
-	now := time.Now().UTC()
-	rows := func() *sqlmock.Rows {
-		return sqlmock.NewRows([]string{"id", "event", "created_at"})
-	}
-	raw := func(name string, msgs ...model.Message) []byte {
-		evt := event.Event{ID: name, Response: &model.Response{}}
-		for _, msg := range msgs {
-			evt.Choices = append(evt.Choices, model.Choice{Message: msg})
-		}
-		b, err := json.Marshal(evt)
-		require.NoError(t, err)
-		return b
-	}
-	empty := model.NewToolMessage("a", "first", "")
-	valid := model.NewToolMessage("b", "second", "beta")
-	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
-	// All rows have the same timestamp. Skipped rows must still advance
-	// the ID cursor across a full first page without consuming neighbor slots.
-	mock.ExpectQuery(`AND \(se\.expires_at IS NULL OR se\.expires_at > \$5\) AND se\.event->>'id' = \$4`).
-		WithArgs("app", "user", "sess", "target", timeArg{}).
-		WillReturnRows(rows().AddRow(10, raw("target", empty, valid), now))
-	const before = `AND \(se\.created_at, se\.id\) < \(\$4, \$5\) ORDER BY se\.created_at DESC, se\.id DESC LIMIT \$7`
-	firstBeforePage := rows().AddRow(9, raw("previous", empty, valid), now)
-	for id := int64(8); id >= 2; id-- {
-		firstBeforePage.AddRow(id, raw("skip", caption, empty), now)
-	}
-	mock.ExpectQuery(before).
-		WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-		WillReturnRows(firstBeforePage)
-	mock.ExpectQuery(before).
-		WithArgs("app", "user", "sess", now, int64(2), timeArg{}, 64).
-		WillReturnRows(rows().AddRow(1, raw("first", valid), now))
-	mock.ExpectQuery(`AND \(se\.created_at, se\.id\) > \(\$4, \$5\) ORDER BY se\.created_at ASC, se\.id ASC`).
-		WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-		WillReturnRows(rows().AddRow(11, raw("next", valid), now))
-	window, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-		Key: key, AnchorEventID: "target", Before: 2, After: 1, Roles: []model.Role{" tool "},
-	})
-	require.NoError(t, err)
-	require.Len(t, window.Entries, 4)
-	for i, id := range []string{"first", "previous", "target", "next"} {
-		require.Equal(t, id, window.Entries[i].Event.ID)
-	}
-	choices := window.Entries[2].Event.Choices
-	require.Len(t, choices, 2)
-	require.Equal(t, "b", choices[1].Message.ToolID)
-	require.Equal(t, "beta", choices[1].Message.Content)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestGetEventWindow_CaptionOnlyAnchorRoleFiltering(t *testing.T) {
-	s, mock, db := newTestService(t, nil)
-	defer db.Close()
-
-	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
-	now := time.Date(2025, 4, 7, 9, 0, 0, 0, time.UTC)
-	caption := model.Message{
-		Role:    model.RoleUser,
-		ToolID:  "a",
-		Content: "caption",
-	}
-	empty := model.NewToolMessage("a", "image", "")
-	evtBytes, err := json.Marshal(event.Event{
-		ID: "evt-caption-only",
+func TestExtractWindowEventText_UsesContentParts(t *testing.T) {
+	text1 := "first"
+	text2 := "second"
+	text, role, ok := extractWindowEventText(&event.Event{
 		Response: &model.Response{
-			Choices: []model.Choice{
-				{Message: caption},
-				{Message: empty},
-			},
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ContentParts: []model.ContentPart{
+						{Text: &text1},
+						{Text: &text2},
+					},
+				},
+			}},
 		},
 	})
-	require.NoError(t, err)
-
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", "evt-caption-only", timeArg{}).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "event", "created_at"}).
-			AddRow(int64(7), evtBytes, now))
-
-	_, err = s.GetEventWindow(context.Background(), session.EventWindowRequest{
-		Key:           key,
-		AnchorEventID: "evt-caption-only",
-		Before:        1,
-		After:         1,
-		Roles: []model.Role{
-			model.RoleUser,
-			model.RoleAssistant,
-			model.RoleTool,
-		},
-	})
-	require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
-
-	mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-		WithArgs("app", "user", "sess", "evt-caption-only", timeArg{}).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "event", "created_at"}).
-			AddRow(int64(7), evtBytes, now))
-
-	window, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-		Key:           key,
-		AnchorEventID: "evt-caption-only",
-	})
-	require.NoError(t, err)
-	require.NotNil(t, window)
-	require.Len(t, window.Entries, 1)
-	assert.Equal(t, "evt-caption-only", window.Entries[0].Event.ID)
-	require.Len(t, window.Entries[0].Event.Choices, 2)
-	assert.Equal(t, "caption", window.Entries[0].Event.Choices[0].Message.Content)
-	assert.Equal(t, "a", window.Entries[0].Event.Choices[1].Message.ToolID)
-	require.NoError(t, mock.ExpectationsWereMet())
+	require.True(t, ok)
+	assert.Equal(t, model.RoleAssistant, role)
+	assert.Equal(t, "first\nsecond", text)
 }
 
-func TestDecodeWindowEntry(t *testing.T) {
+func TestExtractWindowEventText_RejectsPartialResponses(t *testing.T) {
+	_, _, ok := extractWindowEventText(&event.Event{
+		Response: &model.Response{
+			IsPartial: true,
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleAssistant,
+					Content: "partial",
+				},
+			}},
+		},
+	})
+	assert.False(t, ok)
+}
+
+func TestWindowHelpers(t *testing.T) {
+	filter := makeRoleFilter([]model.Role{"", " user ", model.RoleAssistant})
+	require.Len(t, filter, 2)
+	assert.Nil(t, makeRoleFilter(nil))
+	assert.Nil(t, makeRoleFilter([]model.Role{""}))
+
+	assert.True(t, eventAllowedInWindow(nil, nil))
+	assert.False(t, eventAllowedInWindow(&event.Event{}, filter))
+
+	entries := []session.EventWindowEntry{
+		{Event: event.Event{ID: "evt-1"}},
+		{Event: event.Event{ID: "evt-2"}},
+		{Event: event.Event{ID: "evt-3"}},
+	}
+	reverseWindowEntries(entries)
+	assert.Equal(t, []string{"evt-3", "evt-2", "evt-1"}, []string{
+		entries[0].Event.ID,
+		entries[1].Event.ID,
+		entries[2].Event.ID,
+	})
+}
+
+func TestDecodeWindowEntry_AndExtractWindowEventText_EdgeBranches(t *testing.T) {
 	_, ok, err := decodeWindowEntry([]byte("not-json"), time.Now(), nil)
 	require.Error(t, err)
-	require.False(t, ok)
+	assert.False(t, ok)
 
-	text := "result"
-	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
-	empty := model.NewToolMessage("a", "image", "")
-	tool := model.NewToolMessage("b", "lookup", "")
-	tool.ContentParts = []model.ContentPart{{Text: &text}}
-	for _, tc := range []struct {
-		name    string
-		msgs    []model.Message
-		role    model.Role
-		partial bool
-		want    bool
-	}{
-		{"content parts", []model.Message{empty, tool}, model.RoleTool, false, true},
-		{"wrong role", []model.Message{empty, tool}, model.RoleUser, false, false},
-		{"partial", []model.Message{tool}, model.RoleTool, true, false},
-		{"tool call", []model.Message{{ToolCalls: []model.ToolCall{{ID: "a"}}}}, model.RoleAssistant, false, false},
-		{"default role", []model.Message{{Content: "answer"}}, model.RoleAssistant, false, true},
-		{"system", []model.Message{{Role: model.RoleSystem, Content: "hidden"}}, model.RoleAssistant, false, false},
-		{"empty", []model.Message{empty}, model.RoleTool, false, false},
-		{"raw caption owns its ID", []model.Message{caption, empty}, "", false, true},
-		{"caption cannot be loaded", []model.Message{caption, empty}, model.RoleTool, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			evt := event.Event{ID: "evt", Response: &model.Response{IsPartial: tc.partial}}
-			for _, msg := range tc.msgs {
-				evt.Choices = append(evt.Choices, model.Choice{Message: msg})
-			}
-			raw, err := json.Marshal(evt)
-			require.NoError(t, err)
-			var filter map[model.Role]struct{}
-			if tc.role != "" {
-				filter = map[model.Role]struct{}{tc.role: {}}
-			}
-			_, ok, err := decodeWindowEntry(raw, time.Now(), filter)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, ok)
-		})
+	toolCallEvent := event.Event{
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					ToolCalls: []model.ToolCall{{ID: "call-1", Type: "function"}},
+				},
+			}},
+		},
 	}
+	bytes, err := json.Marshal(toolCallEvent)
+	require.NoError(t, err)
+
+	_, ok, err = decodeWindowEntry(bytes, time.Now(), map[model.Role]struct{}{
+		model.RoleAssistant: {},
+	})
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	text, role, ok := extractWindowEventText(&event.Event{
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Content: "assistant default role",
+				},
+			}},
+		},
+	})
+	require.True(t, ok)
+	assert.Equal(t, model.RoleAssistant, role)
+	assert.Equal(t, "assistant default role", text)
+
+	text, role, ok = extractWindowEventText(&event.Event{
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:     model.RoleTool,
+					ToolID:   "call-1",
+					ToolName: "db_query",
+					Content:  "row_count=42",
+				},
+			}},
+		},
+	})
+	require.True(t, ok)
+	assert.Equal(t, model.RoleTool, role)
+	assert.Equal(t, "db_query: row_count=42", text)
+
+	_, _, ok = extractWindowEventText(&event.Event{
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role:    model.RoleSystem,
+					Content: "system message",
+				},
+			}},
+		},
+	})
+	assert.False(t, ok)
+
+	_, _, ok = extractWindowEventText(&event.Event{
+		Response: &model.Response{
+			Choices: []model.Choice{{
+				Message: model.Message{
+					Role: model.RoleAssistant,
+				},
+			}},
+		},
+	})
+	assert.False(t, ok)
 }
 
 func TestLoadWindowHelpers_EdgeBranches(t *testing.T) {
@@ -474,6 +531,7 @@ func TestLoadWindowHelpers_EdgeBranches(t *testing.T) {
 		time.Now(),
 		12,
 		0,
+		nil,
 		nil,
 		true,
 	)
@@ -501,128 +559,9 @@ func TestLoadWindowHelpers_EdgeBranches(t *testing.T) {
 		},
 		"evt-1",
 		nil,
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unmarshal event window row")
 	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestGetEventWindow_ErrorPropagation(t *testing.T) {
-	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
-	now := time.Date(2025, 4, 7, 9, 0, 0, 0, time.UTC)
-	validAnchorBytes, err := json.Marshal(event.Event{
-		ID: "evt-anchor",
-		Response: &model.Response{
-			Choices: []model.Choice{{
-				Message: model.NewUserMessage("anchor"),
-			}},
-		},
-	})
-	require.NoError(t, err)
-
-	cols := []string{"id", "event", "created_at"}
-	anchorRows := func() *sqlmock.Rows {
-		return sqlmock.NewRows(cols).AddRow(int64(10), validAnchorBytes, now)
-	}
-
-	t.Run("anchor scan error", func(t *testing.T) {
-		s, mock, db := newTestService(t, nil)
-		defer db.Close()
-
-		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
-			WillReturnRows(sqlmock.NewRows(cols).AddRow("not-int", validAnchorBytes, now))
-
-		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-			Key:           key,
-			AnchorEventID: "evt-anchor",
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "scan event window anchor row")
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
-	t.Run("before neighbor query error", func(t *testing.T) {
-		s, mock, db := newTestService(t, nil)
-		defer db.Close()
-
-		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
-			WillReturnRows(anchorRows())
-		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) < \(\$4, \$5\)`).
-			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-			WillReturnError(assert.AnError)
-
-		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-			Key:           key,
-			AnchorEventID: "evt-anchor",
-			Before:        1,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "load event window")
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
-	t.Run("after neighbor query error", func(t *testing.T) {
-		s, mock, db := newTestService(t, nil)
-		defer db.Close()
-
-		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
-			WillReturnRows(anchorRows())
-		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) > \(\$4, \$5\)`).
-			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-			WillReturnError(assert.AnError)
-
-		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-			Key:           key,
-			AnchorEventID: "evt-anchor",
-			After:         1,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "load event window")
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
-	t.Run("neighbor scan error", func(t *testing.T) {
-		s, mock, db := newTestService(t, nil)
-		defer db.Close()
-
-		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
-			WillReturnRows(anchorRows())
-		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) < \(\$4, \$5\)`).
-			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-			WillReturnRows(sqlmock.NewRows(cols).AddRow("not-int", validAnchorBytes, now))
-
-		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-			Key:           key,
-			AnchorEventID: "evt-anchor",
-			Before:        1,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "scan event window row")
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
-	t.Run("neighbor malformed json error", func(t *testing.T) {
-		s, mock, db := newTestService(t, nil)
-		defer db.Close()
-
-		mock.ExpectQuery(`SELECT se\.id, se\.event, se\.created_at`).
-			WithArgs("app", "user", "sess", "evt-anchor", timeArg{}).
-			WillReturnRows(anchorRows())
-		mock.ExpectQuery(`AND \(se\.created_at, se\.id\) > \(\$4, \$5\)`).
-			WithArgs("app", "user", "sess", now, int64(10), timeArg{}, 8).
-			WillReturnRows(sqlmock.NewRows(cols).AddRow(int64(11), []byte("not-json"), now))
-
-		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
-			Key:           key,
-			AnchorEventID: "evt-anchor",
-			After:         1,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "unmarshal event window row")
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
 }

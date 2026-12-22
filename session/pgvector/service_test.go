@@ -30,6 +30,11 @@ import (
 	storage "trpc.group/trpc-go/trpc-agent-go/storage/postgres"
 )
 
+const (
+	testEventRowID     int64 = 1<<32 + 1
+	insertEventPattern       = "INSERT INTO session_events .* RETURNING id"
+)
+
 // mockEmbedder is a mock implementation of embedder.Embedder.
 type mockEmbedder struct {
 	embedding          []float64
@@ -785,6 +790,9 @@ func TestExtractEventText_MultipleChoices(t *testing.T) {
 		{"caption only", []model.Message{caption, empty}, "", ""},
 		{"attachment without original", []model.Message{caption, second}, "blue seaglass\nsecond: beta", model.RoleTool},
 		{"ordinary candidates", []model.Message{answer, model.NewAssistantMessage("alt")}, "answer", model.RoleAssistant},
+		{"independent user", []model.Message{model.NewUserMessage("intro"), second}, "intro", model.RoleUser},
+		{"independent assistant", []model.Message{answer, second}, "answer", model.RoleAssistant},
+		{"empty candidate", []model.Message{{}, second}, "second: beta", model.RoleTool},
 		{"unreadable tool", []model.Message{answer, empty}, "answer", model.RoleAssistant},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -799,41 +807,228 @@ func TestExtractEventText_MultipleChoices(t *testing.T) {
 	}
 }
 
-func TestAsyncIndexEvent_ParallelToolResults(t *testing.T) {
+type toolEmbedder struct {
+	mockEmbedder
+	embed func(context.Context, string) ([]float64, error)
+}
+
+func (e *toolEmbedder) GetEmbedding(ctx context.Context, text string) ([]float64, error) {
+	return e.embed(ctx, text)
+}
+
+func TestIndexEventAfterPersist_ParallelToolResults(t *testing.T) {
+	const first = "first: alpha"
+	const combined = first + "\nsecond: beta"
 	evt := &event.Event{ID: "tools", Response: &model.Response{Choices: []model.Choice{
 		{Message: model.NewToolMessage("a", "first", "alpha")},
 		{Message: model.NewToolMessage("b", "second", "beta")},
 	}}}
 	for _, tc := range []struct {
-		name       string
-		embedding  []float64
-		err        error
-		wantVector driver.Value
+		name   string
+		inputs []string
+		vector string
+		async  bool
 	}{
-		{"success", []float64{1, 2}, nil, "[1,2]"},
-		{"rejected input", nil, assert.AnError, nil},
-		{"empty vector", nil, nil, nil},
+		{"success", []string{combined}, "[1,2]", false},
+		{"rejected input", []string{combined, first}, "[3,4]", false},
+		{"empty vector", []string{combined, first}, "[3,4]", false},
+		{"timeout", []string{combined, first}, "[3,4]", true},
+		{"late success", []string{combined}, "[1,2]", true},
+		{"both fail", []string{combined, first}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			emb := &mockEmbedder{embedding: tc.embedding, err: tc.err}
+			s, mock, db := newTestService(t, nil)
+			defer db.Close()
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
+			s.opts.syncIndexing = !tc.async
+			s.opts.embedTimeout = 100 * time.Millisecond
+			var inputs []string
+			s.opts.embedder = &toolEmbedder{embed: func(ctx context.Context, text string) ([]float64, error) {
+				inputs = append(inputs, text)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if text == first && tc.name != "both fail" {
+					return []float64{3, 4}, nil
+				}
+				switch tc.name {
+				case "success":
+					return []float64{1, 2}, nil
+				case "timeout":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				case "late success":
+					<-ctx.Done()
+					return []float64{1, 2}, nil
+				case "empty vector":
+					return nil, nil
+				default:
+					return nil, assert.AnError
+				}
+			}}
+			if tc.vector != "" {
+				mock.ExpectExec("UPDATE session_events SET").
+					WithArgs(combined, "tool", tc.vector, "app", "user", "sess", testEventRowID).
+					WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			s.indexEventAfterPersist(session.NewSession("app", "user", "sess"), evt, testEventRowID)
+			s.indexerWg.Wait()
+			require.Equal(t, tc.inputs, inputs)
+			calls, err, bounded := client.stats()
+			if tc.vector == "" {
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+				require.NoError(t, err)
+				require.True(t, bounded)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestAsyncIndexEvent_ParallelToolCustomBuilder(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, output               string
+		embedErr                          error
+		wantCalls, wantEmbeds, wantWrites int
+	}{
+		{"first choice only", "alpha", "  redacted  ", nil, 1, 1, 1},
+		{"empty first", "", "unused", nil, 0, 0, 0},
+		{"builder suppresses indexing", "alpha", "  ", nil, 1, 0, 0},
+		{"embedding failure", "alpha", "redacted", assert.AnError, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emb := &mockEmbedder{embedding: []float64{1, 2}, err: tc.embedErr}
 			s, mock, db := newTestService(t, emb)
 			defer db.Close()
-			const base = "first: alpha\nsecond: beta"
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
+			sess := session.NewSession("app", "user", "sess")
+			evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "first", tc.first)},
+				{Message: model.NewToolMessage("b", "second", "beta")},
+			}}}
 			calls := 0
-			s.opts.indexTextBuilder = func(_ *session.Session, _ *event.Event, text string, role model.Role) string {
+			WithIndexTextBuilder(func(got *session.Session, e *event.Event, base string, role model.Role) string {
 				calls++
-				require.Equal(t, base, text)
+				require.Same(t, sess, got)
+				require.Same(t, evt, e)
+				require.Equal(t, "beta", e.Choices[1].Message.Content)
+				require.Equal(t, "first: alpha", base)
 				require.Equal(t, model.RoleTool, role)
-				return "custom " + text
+				return tc.output
+			})(&s.opts)
+			if tc.wantWrites != 0 {
+				mock.ExpectExec("UPDATE session_events SET").
+					WithArgs("redacted", "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+					WillReturnResult(sqlmock.NewResult(0, 1))
 			}
-			const want = "custom " + base
-			mock.ExpectExec("UPDATE session_events SET").
-				WithArgs(want, "tool", tc.wantVector, "app", "user", "sess", "tools").
-				WillReturnResult(sqlmock.NewResult(0, 1))
-			s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt)
-			require.Equal(t, 1, calls)
+			s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantEmbeds, emb.callCount)
+			if tc.wantEmbeds != 0 {
+				require.Equal(t, "redacted", emb.lastText)
+			}
+			writes, _, _ := client.stats()
+			require.Equal(t, tc.wantWrites, writes)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestFirstToolText_TrailingWhitespace(t *testing.T) {
+	s := &Service{}
+	// The transcript trims whitespace, so the first input can be as
+	// long as the combined text or longer, yet contain fewer tokens.
+	for _, first := range []string{"alpha  ", "alpha   "} {
+		evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+			{Message: model.NewToolMessage("a", "", first)},
+			{Message: model.NewToolMessage("b", "", "b")},
+		}}}
+		text, role := extractEventText(evt)
+		require.Equal(t, "alpha\nb", text)
+		require.Equal(t, first, s.firstToolText(evt, text, role))
+	}
+}
+
+func TestAsyncIndexEvent_NoFirstChoiceFallback(t *testing.T) {
+	first := model.NewToolMessage("a", "first", "alpha")
+	empty := model.NewToolMessage("a", "first", "")
+	second := model.NewToolMessage("b", "second", "beta")
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
+	for _, tc := range []struct {
+		name     string
+		messages []model.Message
+		input    string
+	}{
+		{"single error", []model.Message{first}, "first: alpha"},
+		{"single empty vector", []model.Message{first}, "first: alpha"},
+		{"empty first", []model.Message{empty, second}, "second: beta"},
+		{"only one readable", []model.Message{first, model.NewToolMessage("b", "second", "")}, "first: alpha"},
+		{"unrelated caption", []model.Message{caption, empty, second}, "second: beta"},
+		{"ordinary candidates", []model.Message{model.NewAssistantMessage("one"), model.NewAssistantMessage("two")}, "one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emb := &mockEmbedder{err: assert.AnError}
+			if tc.name == "single empty vector" {
+				emb.err = nil
+			}
+			s, mock, db := newTestService(t, emb)
+			defer db.Close()
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
+			evt := &event.Event{Response: &model.Response{}}
+			for _, msg := range tc.messages {
+				evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+			}
+			s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt, testEventRowID)
 			require.Equal(t, 1, emb.callCount)
-			require.Equal(t, want, emb.lastText)
+			require.Equal(t, tc.input, emb.lastText)
+			execCalls, _, _ := client.stats()
+			require.Zero(t, execCalls)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+type indexLimitError struct{ error }
+
+func (indexLimitError) SQLState() string { return "54000" }
+
+func TestAsyncIndexEvent_ParallelIndexWriteError(t *testing.T) {
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewToolMessage("a", "first", "alpha")},
+		{Message: model.NewToolMessage("b", "second", "beta")},
+	}}}
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantWrites int
+	}{
+		{"tsvector limit", indexLimitError{fmt.Errorf("string is too long for tsvector")}, 2},
+		{"other limit", indexLimitError{assert.AnError}, 1},
+		{"other database error", assert.AnError, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emb := &mockEmbedder{embedding: []float64{1, 2}}
+			s, mock, db := newTestService(t, emb)
+			defer db.Close()
+			client := &trackingPostgresClient{Client: s.pgClient}
+			s.pgClient = client
+			mock.ExpectExec("UPDATE session_events SET").
+				WithArgs("first: alpha\nsecond: beta", "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+				WillReturnError(tc.err)
+			if tc.wantWrites == 2 {
+				mock.ExpectExec("UPDATE session_events SET").
+					WithArgs("first: alpha", "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+					WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt, testEventRowID)
+			require.Equal(t, 1, emb.callCount)
+			calls, _, _ := client.stats()
+			require.Equal(t, tc.wantWrites, calls)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
@@ -864,139 +1059,6 @@ func (c *trackingPostgresClient) stats() (int, error, bool) {
 	return c.execCalls, c.lastExecCtxErr, c.lastExecHasDeadline
 }
 
-type blockingTimeoutEmbedder struct {
-	mu        sync.Mutex
-	callCount int
-}
-
-func (e *blockingTimeoutEmbedder) GetEmbedding(
-	ctx context.Context, _ string,
-) ([]float64, error) {
-	e.mu.Lock()
-	e.callCount++
-	e.mu.Unlock()
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (e *blockingTimeoutEmbedder) GetEmbeddingWithUsage(
-	ctx context.Context, text string,
-) ([]float64, map[string]any, error) {
-	emb, err := e.GetEmbedding(ctx, text)
-	return emb, nil, err
-}
-
-func (e *blockingTimeoutEmbedder) GetDimensions() int {
-	return 3
-}
-
-func (e *blockingTimeoutEmbedder) calls() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.callCount
-}
-
-func TestAsyncIndexEvent_SingleToolEmbeddingFailure(t *testing.T) {
-	evt := &event.Event{
-		ID: "single-tool",
-		Response: &model.Response{
-			Choices: []model.Choice{
-				{Message: model.NewToolMessage("a", "first", "alpha")},
-			},
-		},
-	}
-	for _, tc := range []struct {
-		name      string
-		embedding []float64
-		err       error
-	}{
-		{"embedder error", nil, assert.AnError},
-		{"empty embedding", []float64{}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			emb := &mockEmbedder{embedding: tc.embedding, err: tc.err}
-			s, mock, db := newTestService(t, emb)
-			defer db.Close()
-			client := &trackingPostgresClient{Client: s.pgClient}
-			s.pgClient = client
-
-			s.asyncIndexEvent(
-				context.Background(),
-				session.NewSession("app", "user", "sess"),
-				evt,
-			)
-			execCalls, _, _ := client.stats()
-			require.Equal(t, 1, emb.callCount)
-			require.Zero(t, execCalls)
-			require.NoError(t, mock.ExpectationsWereMet())
-		})
-	}
-}
-
-func TestIndexEventAfterPersist_ParallelToolEmbeddingTimeout(t *testing.T) {
-	evt := &event.Event{
-		ID: "tools-timeout",
-		Response: &model.Response{
-			Choices: []model.Choice{
-				{Message: model.NewToolMessage("a", "first", "alpha")},
-				{Message: model.NewToolMessage("b", "second", "beta")},
-			},
-		},
-	}
-	for _, tc := range []struct {
-		name         string
-		syncIndexing bool
-	}{
-		{"sync indexing", true},
-		{"async indexing", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, mock, db := newTestService(t, nil)
-			defer db.Close()
-
-			emb := &blockingTimeoutEmbedder{}
-			s.opts.embedder = emb
-			s.opts.syncIndexing = tc.syncIndexing
-			s.opts.embedTimeout = 50 * time.Millisecond
-			client := &trackingPostgresClient{Client: s.pgClient}
-			s.pgClient = client
-
-			mock.ExpectExec("UPDATE session_events SET").
-				WithArgs(
-					"first: alpha\nsecond: beta",
-					"tool",
-					nil,
-					"app",
-					"user",
-					"sess",
-					"tools-timeout",
-				).
-				WillReturnResult(sqlmock.NewResult(0, 1))
-
-			s.indexEventAfterPersist(
-				session.NewSession("app", "user", "sess"),
-				evt,
-			)
-			if !tc.syncIndexing {
-				s.indexerWg.Wait()
-			}
-
-			execCalls, execCtxErr, hasDeadline := client.stats()
-			require.Equal(t, 1, emb.calls())
-			require.Equal(t, 1, execCalls)
-			require.NoError(t, execCtxErr)
-			require.True(t, hasDeadline)
-			require.NoError(t, mock.ExpectationsWereMet())
-		})
-	}
-}
-
-func TestFallbackIndexWriteTimeout(t *testing.T) {
-	assert.Equal(t, defaultFallbackIndexWriteTimeout, fallbackIndexWriteTimeout(0))
-	assert.Equal(t, defaultFallbackIndexWriteTimeout, fallbackIndexWriteTimeout(30*time.Second))
-	assert.Equal(t, 2*time.Second, fallbackIndexWriteTimeout(2*time.Second))
-}
-
 // --- Tests for asyncIndexEvent ---
 
 func TestAsyncIndexEvent_EmptyText(t *testing.T) {
@@ -1021,7 +1083,7 @@ func TestAsyncIndexEvent_EmptyText(t *testing.T) {
 		ID: "s1", AppName: "a", UserID: "u",
 	}
 	// Should return early without calling embedder.
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 	assert.Equal(t, 0, emb.callCount)
 }
 
@@ -1056,7 +1118,7 @@ func TestAsyncIndexEvent_NilEmbedder(t *testing.T) {
 		ID: "s1", AppName: "a", UserID: "u",
 	}
 	// Should return early when embedder is nil.
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 }
 
 func TestAsyncIndexEvent_EmbedderError(t *testing.T) {
@@ -1080,7 +1142,7 @@ func TestAsyncIndexEvent_EmbedderError(t *testing.T) {
 		ID: "s1", AppName: "a", UserID: "u",
 	}
 	// Should log warning but not panic.
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 	assert.Equal(t, 1, emb.callCount)
 }
 
@@ -1104,7 +1166,7 @@ func TestAsyncIndexEvent_EmptyEmbedding(t *testing.T) {
 	sess := &session.Session{
 		ID: "s1", AppName: "a", UserID: "u",
 	}
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 	assert.Equal(t, 1, emb.callCount)
 }
 
@@ -1169,20 +1231,19 @@ func TestAsyncIndexEvent_Success(t *testing.T) {
 			},
 		},
 	}
-	eventBytes, _ := json.Marshal(evt)
 	mock.ExpectExec("UPDATE session_events SET").
 		WithArgs(
 			"hello world",
 			string(model.RoleAssistant),
 			anyVectorArg{},
 			"app", "user", "sess-1",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	sess := &session.Session{
 		ID: "sess-1", AppName: "app", UserID: "user",
 	}
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 	assert.Equal(t, 1, emb.callCount)
 	assert.Equal(t, "hello world", emb.lastText)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -1221,14 +1282,13 @@ func TestIndexEventAfterPersist_SyncIndexing(t *testing.T) {
 			},
 		},
 	}
-	eventBytes, _ := json.Marshal(evt)
 	mock.ExpectExec("UPDATE session_events SET").
 		WithArgs(
 			"[SessionDate: 2025-01-02] assistant: hello world",
 			string(model.RoleAssistant),
 			anyVectorArg{},
 			"app", "user", "sess-1",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	sess := &session.Session{
@@ -1238,7 +1298,7 @@ func TestIndexEventAfterPersist_SyncIndexing(t *testing.T) {
 		CreatedAt: time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC),
 	}
 
-	s.indexEventAfterPersist(sess, evt)
+	s.indexEventAfterPersist(sess, evt, testEventRowID)
 	assert.Equal(t, 1, emb.callCount)
 	assert.Equal(
 		t,
@@ -1266,22 +1326,22 @@ func TestAsyncIndexEvent_UpdateError(t *testing.T) {
 			},
 		},
 	}
-	eventBytes, _ := json.Marshal(evt)
 	mock.ExpectExec("UPDATE session_events SET").
 		WithArgs(
 			"hello",
 			string(model.RoleUser),
 			anyVectorArg{},
 			"app", "user", "sess-1",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnError(fmt.Errorf("db down"))
 	sess := &session.Session{
 		ID: "sess-1", AppName: "app", UserID: "user",
 	}
 	// Should log warning, not panic.
-	s.asyncIndexEvent(context.Background(), sess, evt)
+	s.asyncIndexEvent(context.Background(), sess, evt, testEventRowID)
 	assert.Equal(t, 1, emb.callCount)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 // --- Tests for Close with pgClient ---
@@ -2305,6 +2365,79 @@ func TestUpdateSessionState_InvalidJSON(t *testing.T) {
 
 // --- Tests for AppendEvent ---
 
+func expectEventInsert(mock sqlmock.Sqlmock) *sqlmock.ExpectedQuery {
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT state, expires_at FROM").
+		WillReturnRows(sqlmock.NewRows([]string{"state", "expires_at"}).AddRow([]byte("{}"), nil))
+	mock.ExpectExec("UPDATE session_states SET state").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	return mock.ExpectQuery(insertEventPattern)
+}
+
+func TestAppendEvent_MissingRowIDRollsBack(t *testing.T) {
+	emb := &mockEmbedder{}
+	s, mock, db := newTestService(t, emb)
+	defer db.Close()
+	expectEventInsert(mock).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectRollback()
+
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewUserMessage("hello")},
+	}}}
+	err := s.AppendEvent(context.Background(), session.NewSession("app", "user", "sess"), evt)
+	s.indexerWg.Wait()
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.Zero(t, emb.callCount)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAppendEvent_DelayedFallbackTargetsOriginalRow(t *testing.T) {
+	s, mock, db := newTestService(t, nil)
+	defer db.Close()
+	client := &trackingPostgresClient{Client: s.pgClient}
+	s.pgClient = client
+
+	// Hold the old index job until a replacement with the same event ID
+	// exists. Leave the replacement unindexed.
+	release := make(chan struct{})
+	s.opts.embedder = &toolEmbedder{embed: func(_ context.Context, text string) ([]float64, error) {
+		if text != "first: alpha" {
+			return nil, assert.AnError
+		}
+		<-release
+		return []float64{1, 2}, nil
+	}}
+	for _, rowID := range []int64{41, 42} {
+		expectEventInsert(mock).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(rowID))
+		mock.ExpectCommit()
+	}
+	// The original row was deleted. A zero-row update must end the job.
+	mock.ExpectExec(`UPDATE session_events SET .* WHERE id = \$7 `+
+		`AND app_name = \$4 AND user_id = \$5 AND session_id = \$6 `+
+		`AND embedding IS NULL AND deleted_at IS NULL`).
+		WithArgs("first: alpha\nsecond: beta", "tool", "[1,2]", "app", "user", "sess", int64(41)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	appendEvent := func(choices ...model.Choice) error {
+		sess := session.NewSession("app", "user", "sess")
+		return s.AppendEvent(context.Background(), sess, &event.Event{
+			ID: "reused", Response: &model.Response{Choices: choices},
+		})
+	}
+	require.NoError(t, appendEvent(
+		model.Choice{Message: model.NewToolMessage("a", "first", "alpha")},
+		model.Choice{Message: model.NewToolMessage("b", "second", "beta")},
+	))
+	err := appendEvent(model.Choice{Message: model.NewUserMessage("replacement")})
+	close(release)
+	s.indexerWg.Wait()
+	require.NoError(t, err)
+	execCalls, _, _ := client.stats()
+	require.Equal(t, 1, execCalls)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestAppendEvent_InvalidKey(t *testing.T) {
 	s, _, db := newTestService(t, nil)
 	defer db.Close()
@@ -2353,14 +2486,18 @@ func TestAppendEvent_SyncMode_Success(t *testing.T) {
 	// Transaction: update state + insert event.
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
+	mock.ExpectExec("UPDATE session_events SET").
+		WithArgs("hello", "user", anyVectorArg{}, "app", "user", "sess", testEventRowID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := s.AppendEvent(
 		context.Background(), sess, evt,
 	)
 	require.NoError(t, err)
+	s.indexerWg.Wait()
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -3803,6 +3940,7 @@ func TestAppendEventInternal_AsyncPersist(
 	select {
 	case pair := <-s.eventPairChans[0]:
 		assert.Equal(t, "sess", pair.key.SessionID)
+		assert.Equal(t, sess.CreatedAt, pair.sessionCreatedAt)
 	default:
 		t.Fatal("expected event in channel")
 	}
@@ -3863,7 +4001,6 @@ func TestAppendEventInternal_SyncWithAsyncIndex(
 			},
 		},
 	}
-	eventBytes, _ := json.Marshal(evt)
 
 	sessState := SessionState{
 		ID:    "sess",
@@ -3878,8 +4015,8 @@ func TestAppendEventInternal_SyncWithAsyncIndex(
 		).AddRow(stateBytes, nil))
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
 
 	// asyncIndexEvent will call embedder + update.
@@ -3889,7 +4026,7 @@ func TestAppendEventInternal_SyncWithAsyncIndex(
 			string(model.RoleAssistant),
 			anyVectorArg{},
 			"app", "user", "sess",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -3903,8 +4040,7 @@ func TestAppendEventInternal_SyncWithAsyncIndex(
 	)
 	require.NoError(t, err)
 
-	// Wait briefly for goroutine to complete.
-	time.Sleep(50 * time.Millisecond)
+	s.indexerWg.Wait()
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -4348,8 +4484,8 @@ func TestAddEvent_ExpiredSession(t *testing.T) {
 		).AddRow(stateBytes, past))
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
 
 	evt := &event.Event{
@@ -4363,7 +4499,7 @@ func TestAddEvent_ExpiredSession(t *testing.T) {
 		},
 	}
 
-	err := s.addEvent(context.Background(), key, evt)
+	_, err := s.addEvent(context.Background(), &sessionEventPair{key: key, event: evt})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -4384,8 +4520,8 @@ func TestAddEvent_InvalidStateJSON(t *testing.T) {
 		).AddRow([]byte(`{bad json`), nil))
 	mock.ExpectRollback()
 
-	err := s.addEvent(
-		context.Background(), key, &event.Event{},
+	_, err := s.addEvent(
+		context.Background(), &sessionEventPair{key: key, event: &event.Event{}},
 	)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(),
@@ -4421,9 +4557,12 @@ func TestStartAsyncPersistWorker_Integration(
 		).AddRow(stateBytes, nil))
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
+	mock.ExpectExec("UPDATE session_events SET").
+		WithArgs("hello", "user", anyVectorArg{}, "app", "user", "sess", testEventRowID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	evt := &event.Event{
 		Response: &model.Response{
@@ -4453,8 +4592,8 @@ func TestStartAsyncPersistWorker_Integration(
 	}
 	s.persistWg.Wait()
 
-	// Give async goroutine time to complete.
-	time.Sleep(50 * time.Millisecond)
+	s.indexerWg.Wait()
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestStartAsyncPersistWorker_TrackEvent(
@@ -4897,8 +5036,8 @@ func TestAddEvent_NilState_Initializes(t *testing.T) {
 		).AddRow(stateBytes, nil))
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
 
 	evt := &event.Event{
@@ -4912,7 +5051,7 @@ func TestAddEvent_NilState_Initializes(t *testing.T) {
 		},
 	}
 
-	err := s.addEvent(context.Background(), key, evt)
+	_, err := s.addEvent(context.Background(), &sessionEventPair{key: key, event: evt})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -398,153 +398,57 @@ func TestSearchEvents_FallbackTextAndRoleFromEvent(t *testing.T) {
 		},
 	}
 	evtBytes, _ := json.Marshal(evt)
-
-	rows := sqlmock.NewRows(
-		[]string{
-			"app_name", "user_id", "session_id",
-			"session_created_at", "event_created_at",
-			"event", "content_text", "role", "similarity",
-		},
-	).AddRow(
-		"app", "user", "sess-2",
-		time.Now(), time.Now(),
-		evtBytes, "", "", 0.81,
-	)
-
-	mock.ExpectQuery(`SELECT se\.app_name`).
-		WithArgs(anyVectorArg{}, "app", "user", timeArg{}).
-		WillReturnRows(rows)
-
-	results, err := s.SearchEvents(
-		context.Background(),
-		session.EventSearchRequest{
-			Query: "fallback",
-			UserKey: session.UserKey{
-				AppName: "app",
-				UserID:  "user",
-			},
-		},
-	)
-	require.NoError(t, err)
-	require.Len(t, results, 1)
-	assert.Equal(t, "Fallback text", results[0].Text)
-	assert.Equal(t, model.RoleUser, results[0].Role)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestSearchEvents_FallbackTextAndRoleFromParallelToolEvent(t *testing.T) {
-	emb := &mockEmbedder{
-		embedding: []float64{0.1, 0.2, 0.3},
-	}
-	s, mock, db := newTestService(t, emb)
-	defer db.Close()
-
-	evt := event.Event{
-		ID:           "evt-parallel-fallback",
-		InvocationID: "inv-1",
-		Response: &model.Response{
-			Choices: []model.Choice{
-				{Message: model.NewToolMessage("call-a", "first", "alpha")},
-				{Message: model.NewToolMessage("call-b", "second", "beta")},
-			},
-		},
-	}
-	evtBytes, err := json.Marshal(evt)
+	tools, err := json.Marshal(event.Event{
+		ID: "tools", Response: &model.Response{Choices: []model.Choice{
+			{Message: model.NewToolMessage("call-a", "first", "alpha")},
+			{Message: model.NewToolMessage("call-b", "second", "beta")},
+		}},
+	})
 	require.NoError(t, err)
 
-	rows := sqlmock.NewRows(
-		[]string{
-			"app_name", "user_id", "session_id",
-			"session_created_at", "event_created_at",
-			"event", "content_text", "role", "similarity",
-		},
-	).AddRow(
-		"app", "user", "sess-2",
-		time.Now(), time.Now(),
-		evtBytes, "", "", 0.85,
-	)
-
-	mock.ExpectQuery(`SELECT se\.app_name`).
-		WithArgs(anyVectorArg{}, "app", "user", timeArg{}).
-		WillReturnRows(rows)
-
-	results, err := s.SearchEvents(
-		context.Background(),
-		session.EventSearchRequest{
-			Query: "beta",
-			UserKey: session.UserKey{
-				AppName: "app",
-				UserID:  "user",
-			},
-		},
-	)
-	require.NoError(t, err)
-	require.Len(t, results, 1)
-	assert.Equal(t, "first: alpha\nsecond: beta", results[0].Text)
-	assert.Equal(t, model.RoleTool, results[0].Role)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestSearchEvents_HybridKeywordHitForNullEmbeddingParallelToolEvent(t *testing.T) {
-	emb := &mockEmbedder{
-		embedding: []float64{0.1, 0.2, 0.3},
-	}
-	s, mock, db := newTestService(t, emb)
-	defer db.Close()
-
-	evt := event.Event{
-		ID:           "evt-parallel-keyword",
-		InvocationID: "inv-2",
-		Response: &model.Response{
-			Choices: []model.Choice{
-				{Message: model.NewToolMessage("call-a", "first", "alpha")},
-				{Message: model.NewToolMessage("call-b", "second", "beta")},
-			},
-		},
-	}
-	evtBytes, err := json.Marshal(evt)
-	require.NoError(t, err)
-
-	cols := []string{
+	columns := []string{
 		"app_name", "user_id", "session_id",
 		"session_created_at", "event_created_at",
 		"event", "content_text", "role", "similarity",
 	}
-	denseRows := sqlmock.NewRows(cols)
-	keywordRows := sqlmock.NewRows(cols).AddRow(
+	rows := sqlmock.NewRows(columns).AddRow(
 		"app", "user", "sess-2",
 		time.Now(), time.Now(),
-		evtBytes, "first: alpha\nsecond: beta", "tool", 0.65,
+		evtBytes, "", "", 0.81,
+	).AddRow(
+		"app", "user", "sess-2",
+		time.Now(), time.Now(),
+		tools, "", "", 0.75,
 	)
 
 	mock.ExpectQuery(`SELECT se\.app_name`).
 		WithArgs(anyVectorArg{}, "app", "user", timeArg{}).
-		WillReturnRows(denseRows)
-	mock.ExpectQuery(`ts_rank\(se\.search_vector`).
-		WithArgs("beta", "app", "user", timeArg{}).
-		WillReturnRows(keywordRows)
+		WillReturnRows(rows)
 
-	results, err := s.SearchEvents(
-		context.Background(),
-		session.EventSearchRequest{
-			Query: "beta",
-			UserKey: session.UserKey{
-				AppName: "app",
-				UserID:  "user",
-			},
-			SearchMode: session.SearchModeHybrid,
-			MaxResults: 5,
-		},
-	)
+	req := session.EventSearchRequest{
+		Query: "fallback", UserKey: session.UserKey{AppName: "app", UserID: "user"},
+	}
+	results, err := s.SearchEvents(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, "Fallback text", results[0].Text)
+	assert.Equal(t, model.RoleUser, results[0].Role)
+	assert.Equal(t, "first: alpha\nsecond: beta", results[1].Text)
+	assert.Equal(t, model.RoleTool, results[1].Role)
+
+	// Reading older rows preserves the builder's first-choice input
+	// without running the write-time callback again.
+	WithIndexTextBuilder(func(*session.Session, *event.Event, string, model.Role) string {
+		t.Fatal("unexpected builder call during search")
+		return ""
+	})(&s.opts)
+	mock.ExpectQuery(`SELECT se\.app_name`).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow("app", "user", "sess-2", time.Now(), time.Now(), tools, "", "", 0.75))
+	results, err = s.SearchEvents(context.Background(), req)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
-	assert.Equal(t, "evt-parallel-keyword", results[0].Event.ID)
+	assert.Equal(t, "first: alpha", results[0].Text)
 	assert.Equal(t, model.RoleTool, results[0].Role)
-	assert.Equal(t, "first: alpha\nsecond: beta", results[0].Text)
-	require.Len(t, results[0].Event.Choices, 2)
-	assert.Zero(t, results[0].DenseScore)
-	assert.Positive(t, results[0].SparseScore)
-	assert.Positive(t, results[0].Score)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -972,8 +876,6 @@ func TestUpdateEventEmbedding_Success(t *testing.T) {
 		AppName: "app",
 		UserID:  "user",
 	}
-	evt := &event.Event{InvocationID: "inv-1"}
-	eventBytes, _ := json.Marshal(evt)
 
 	mock.ExpectExec("UPDATE session_events SET").
 		WithArgs(
@@ -981,12 +883,12 @@ func TestUpdateEventEmbedding_Success(t *testing.T) {
 			"assistant",
 			anyVectorArg{},
 			"app", "user", "sess-1",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := s.updateEventEmbedding(
-		context.Background(), sess, evt,
+		context.Background(), sess, testEventRowID,
 		"test content", "assistant",
 		[]float64{0.1, 0.2, 0.3},
 	)
@@ -1003,8 +905,6 @@ func TestUpdateEventEmbedding_DBError(t *testing.T) {
 		AppName: "app",
 		UserID:  "user",
 	}
-	evt := &event.Event{InvocationID: "inv-1"}
-	eventBytes, _ := json.Marshal(evt)
 
 	mock.ExpectExec("UPDATE session_events SET").
 		WithArgs(
@@ -1012,17 +912,18 @@ func TestUpdateEventEmbedding_DBError(t *testing.T) {
 			"user",
 			anyVectorArg{},
 			"app", "user", "sess-1",
-			string(eventBytes),
+			testEventRowID,
 		).
 		WillReturnError(fmt.Errorf("db error"))
 
 	err := s.updateEventEmbedding(
-		context.Background(), sess, evt,
+		context.Background(), sess, testEventRowID,
 		"content", "user",
 		[]float64{0.1, 0.2, 0.3},
 	)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "update event embedding")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestBuildSearchEventsSQL_FilterHierarchy(t *testing.T) {

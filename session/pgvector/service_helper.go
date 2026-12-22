@@ -323,18 +323,18 @@ func (s *Service) listSessions(
 	return sessions, nil
 }
 
-// addEvent adds an event to a session.
+// addEvent returns the inserted row ID, or zero for a state-only update.
 func (s *Service) addEvent(
 	ctx context.Context,
-	key session.Key,
-	evt *event.Event,
-) error {
+	pair *sessionEventPair,
+) (int64, error) {
+	key, evt := pair.key, pair.event
 	now := time.Now()
 	nowUTC := now.UTC()
 	eventCreatedAt := eventCreatedAtUTC(evt, now)
 	eventBytes, err := json.Marshal(evt)
 	if err != nil {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"marshal event failed: %w", err,
 		)
 	}
@@ -345,6 +345,7 @@ func (s *Service) addEvent(
 		expiresAt = &t
 	}
 
+	var rowID int64
 	err = s.pgClient.Transaction(ctx,
 		func(tx *sql.Tx) error {
 			var (
@@ -352,6 +353,9 @@ func (s *Service) addEvent(
 				currentExpiresAt *time.Time
 				sessState        SessionState
 			)
+			// An async append may still be queued when the session is
+			// recreated. Match the timestamp from the same SQL column.
+			createdAt := sql.NullTime{Time: pair.sessionCreatedAt.UTC(), Valid: !pair.sessionCreatedAt.IsZero()}
 			row := tx.QueryRowContext(
 				ctx,
 				fmt.Sprintf(
@@ -359,10 +363,11 @@ func (s *Service) addEvent(
 					WHERE app_name = $1 AND user_id = $2
 					AND session_id = $3
 					AND deleted_at IS NULL
+					AND ($4::timestamp IS NULL OR created_at <= $4)
 					FOR UPDATE`,
 					s.tableSessionStates,
 				),
-				key.AppName, key.UserID, key.SessionID,
+				key.AppName, key.UserID, key.SessionID, createdAt,
 			)
 			if err := row.Scan(
 				&stateBytes, &currentExpiresAt,
@@ -429,22 +434,22 @@ func (s *Service) addEvent(
 				)
 			}
 
-			if evt.Response != nil && !evt.IsPartial &&
-				evt.IsValidContent() {
-				_, err = tx.ExecContext(ctx,
+			if shouldPersistEvent(evt) {
+				err = tx.QueryRowContext(ctx,
 					fmt.Sprintf(
 						`INSERT INTO %s
 						(app_name, user_id, session_id,
 						 event, created_at, updated_at,
 						 expires_at)
 						VALUES
-						($1, $2, $3, $4, $5, $6, $7)`,
+						($1, $2, $3, $4, $5, $6, $7)
+						RETURNING id`,
 						s.tableSessionEvents,
 					),
 					key.AppName, key.UserID,
 					key.SessionID, eventBytes,
 					eventCreatedAt, nowUTC, expiresAt,
-				)
+				).Scan(&rowID)
 				if err != nil {
 					return fmt.Errorf(
 						"insert event failed: %w", err,
@@ -455,11 +460,11 @@ func (s *Service) addEvent(
 		},
 	)
 	if err != nil {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"store event failed: %w", err,
 		)
 	}
-	return nil
+	return rowID, nil
 }
 
 func eventCreatedAtUTC(evt *event.Event, fallback time.Time) time.Time {
@@ -768,22 +773,20 @@ func (s *Service) startAsyncPersistWorker() {
 					pair.key.UserID,
 					pair.key.SessionID,
 				)
-				if err := s.addEvent(
-					ctx, pair.key, pair.event,
-				); err != nil {
+				if rowID, err := s.addEvent(ctx, pair); err != nil {
 					log.ErrorfContext(ctx,
 						"pgvector session service "+
 							"async persist event "+
 							"failed: %v", err,
 					)
-				} else if shouldPersistEvent(pair.event) {
+				} else if rowID != 0 {
 					sess := &session.Session{
 						ID:      pair.key.SessionID,
 						AppName: pair.key.AppName,
 						UserID:  pair.key.UserID,
 					}
 					s.indexEventAfterPersist(
-						sess, pair.event,
+						sess, pair.event, rowID,
 					)
 				}
 				cancel()

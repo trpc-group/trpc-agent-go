@@ -49,12 +49,14 @@ func (s *Service) GetEventWindow(
 		)
 	}
 
-	roleFilter := sessionwindow.MakeRoleFilter(req.Roles)
+	roleFilter := makeRoleFilter(req.Roles)
+	roleNames := compactRoles(req.Roles)
 
 	anchor, err := s.loadWindowAnchor(
 		ctx,
 		req.Key,
 		anchorEventID,
+		roleNames,
 		roleFilter,
 	)
 	if err != nil {
@@ -74,6 +76,7 @@ func (s *Service) GetEventWindow(
 		anchor.entry.CreatedAt,
 		anchor.rowID,
 		req.Before,
+		roleNames,
 		roleFilter,
 		true,
 	)
@@ -86,6 +89,7 @@ func (s *Service) GetEventWindow(
 		anchor.entry.CreatedAt,
 		anchor.rowID,
 		req.After,
+		roleNames,
 		roleFilter,
 		false,
 	)
@@ -110,30 +114,57 @@ func (s *Service) loadWindowAnchor(
 	ctx context.Context,
 	key session.Key,
 	anchorEventID string,
+	roles []string,
 	roleFilter map[model.Role]struct{},
 ) (*persistedWindowEntry, error) {
-	query := fmt.Sprintf(
+	baseQuery := fmt.Sprintf(
 		`SELECT se.id, se.event, se.created_at
 		FROM %s se
 		WHERE se.app_name = $1 AND se.user_id = $2
 		AND se.session_id = $3
 		AND se.deleted_at IS NULL
 		AND (se.expires_at IS NULL OR se.expires_at > $5)
-		AND se.event->>'id' = $4
-		ORDER BY se.created_at ASC, se.id ASC LIMIT 1`,
+		AND se.event->>'id' = $4`,
 		s.tableSessionEvents,
 	)
+	baseArgs := []any{
+		key.AppName, key.UserID, key.SessionID,
+		anchorEventID, time.Now(),
+	}
+	query, args := baseQuery+` AND se.content_text <> ''`, baseArgs
+	if len(roles) > 0 {
+		query += ` AND se.role = ANY($6::varchar[])`
+		args = append(args, roles)
+	}
+	query += ` ORDER BY se.created_at ASC, se.id ASC LIMIT 1`
+	anchor, err := s.queryWindowAnchor(ctx, query, args, roleFilter, false)
+	if err != nil || anchor != nil {
+		return anchor, err
+	}
 
-	// Indexing can be pending, skipped or incomplete on older rows. Resolve
-	// the exact event first, then apply the requested roles to its payload.
+	// Older parallel results can lack an index when the first result
+	// was empty. Only the requested tool event may fill that gap.
+	if len(roleFilter) > 0 {
+		if _, ok := roleFilter[model.RoleTool]; !ok {
+			return nil, nil
+		}
+		roleFilter = map[model.Role]struct{}{model.RoleTool: {}}
+	}
+	query = baseQuery + ` AND se.event->'choices'->1 IS NOT NULL
+		ORDER BY se.created_at ASC, se.id ASC`
+	return s.queryWindowAnchor(ctx, query, baseArgs, roleFilter, true)
+}
+
+func (s *Service) queryWindowAnchor(
+	ctx context.Context,
+	query string,
+	args []any,
+	roleFilter map[model.Role]struct{},
+	parallelOnly bool,
+) (*persistedWindowEntry, error) {
 	var anchor *persistedWindowEntry
-	err := s.pgClient.Query(
-		ctx,
-		func(rows *sql.Rows) error {
-			if !rows.Next() {
-				return nil
-			}
-
+	err := s.pgClient.Query(ctx, func(rows *sql.Rows) error {
+		for rows.Next() {
 			var (
 				rowID      int64
 				eventBytes []byte
@@ -143,27 +174,28 @@ func (s *Service) loadWindowAnchor(
 				return fmt.Errorf("scan event window anchor row: %w", err)
 			}
 
-			entry, ok, err := decodeWindowEntry(
-				eventBytes,
-				createdAt,
-				roleFilter,
-			)
+			entry, ok, err := decodeWindowEntry(eventBytes, createdAt, roleFilter)
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return nil
+				continue
 			}
-
-			anchor = &persistedWindowEntry{
-				rowID: rowID,
-				entry: entry,
+			if parallelOnly {
+				if !hasParallelToolResults(&entry.Event) {
+					continue
+				}
+				// An unfiltered ownership check may also read a caption
+				// attached to an otherwise empty tool result.
+				if len(roleFilter) == 0 && !sessionwindow.EventAllowed(&entry.Event, nil) {
+					continue
+				}
 			}
-			return nil
-		},
-		query,
-		key.AppName, key.UserID, key.SessionID, anchorEventID, time.Now(),
-	)
+			anchor = &persistedWindowEntry{rowID: rowID, entry: entry}
+			break
+		}
+		return nil
+	}, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +208,7 @@ func (s *Service) loadWindowNeighbors(
 	anchorCreatedAt time.Time,
 	anchorRowID int64,
 	limit int,
+	roles []string,
 	roleFilter map[model.Role]struct{},
 	before bool,
 ) ([]session.EventWindowEntry, error) {
@@ -183,59 +216,73 @@ func (s *Service) loadWindowNeighbors(
 		return nil, nil
 	}
 
-	comparator, order := ">", "ASC"
-	if before {
-		comparator, order = "<", "DESC"
+	comparator := `((se.created_at < $4) OR (se.created_at = $4 AND se.id < $5))`
+	orderBy := `ORDER BY se.created_at DESC, se.id DESC`
+	if !before {
+		comparator = `((se.created_at > $4) OR (se.created_at = $4 AND se.id > $5))`
+		orderBy = `ORDER BY se.created_at ASC, se.id ASC`
 	}
+
 	query := fmt.Sprintf(
-		`SELECT se.id, se.event, se.created_at
+		`SELECT se.event, se.created_at
 		FROM %s se
 		WHERE se.app_name = $1 AND se.user_id = $2
 		AND se.session_id = $3
 		AND se.deleted_at IS NULL
 		AND (se.expires_at IS NULL OR se.expires_at > $6)
-		AND (se.created_at, se.id) %s ($4, $5)
-		ORDER BY se.created_at %s, se.id %s LIMIT $7`,
-		s.tableSessionEvents, comparator, order, order,
+		AND se.content_text <> ''
+		AND %s`,
+		s.tableSessionEvents,
+		comparator,
 	)
 
-	// A filtered row advances the cursor without using up a window slot.
-	// Prefetch a small first page to absorb nearby filtered rows, then scan
-	// ahead in bounded pages.
-	const (
-		minPageSize = 8
-		batchSize   = 64
-	)
-	pageSize := min(max(limit, minPageSize), batchSize)
+	args := []any{
+		key.AppName, key.UserID, key.SessionID,
+		anchorCreatedAt, anchorRowID, time.Now(),
+	}
+	if len(roles) > 0 {
+		query += fmt.Sprintf(
+			` AND se.role = ANY($%d::varchar[])`,
+			len(args)+1,
+		)
+		args = append(args, roles)
+	}
+	query += fmt.Sprintf(" %s LIMIT %d", orderBy, limit)
+
 	entries := make([]session.EventWindowEntry, 0, limit)
-	cursorTime, cursorID := anchorCreatedAt, anchorRowID
-	now := time.Now()
-	for len(entries) < limit {
-		read := 0
-		err := s.pgClient.Query(ctx, func(rows *sql.Rows) error {
-			for len(entries) < limit && rows.Next() {
-				var eventBytes []byte
-				if err := rows.Scan(&cursorID, &eventBytes, &cursorTime); err != nil {
+	err := s.pgClient.Query(
+		ctx,
+		func(rows *sql.Rows) error {
+			for rows.Next() {
+				var (
+					eventBytes []byte
+					createdAt  time.Time
+				)
+				if err := rows.Scan(&eventBytes, &createdAt); err != nil {
 					return fmt.Errorf("scan event window row: %w", err)
 				}
-				read++
-				entry, ok, err := decodeWindowEntry(eventBytes, cursorTime, roleFilter)
+
+				entry, ok, err := decodeWindowEntry(
+					eventBytes,
+					createdAt,
+					roleFilter,
+				)
 				if err != nil {
 					return err
 				}
-				if ok {
-					entries = append(entries, entry)
+				if !ok {
+					continue
 				}
+
+				entries = append(entries, entry)
 			}
 			return nil
-		}, query, key.AppName, key.UserID, key.SessionID, cursorTime, cursorID, now, pageSize)
-		if err != nil {
-			return nil, err
-		}
-		if read < pageSize {
-			break
-		}
-		pageSize = batchSize
+		},
+		query,
+		args...,
+	)
+	if err != nil {
+		return nil, err
 	}
 	return entries, nil
 }
@@ -252,7 +299,7 @@ func decodeWindowEntry(
 			err,
 		)
 	}
-	if !sessionwindow.EventAllowed(&evt, roleFilter) {
+	if !eventAllowedInWindow(&evt, roleFilter) {
 		return session.EventWindowEntry{}, false, nil
 	}
 	return session.EventWindowEntry{
@@ -265,4 +312,55 @@ func reverseWindowEntries(entries []session.EventWindowEntry) {
 	for left, right := 0, len(entries)-1; left < right; left, right = left+1, right-1 {
 		entries[left], entries[right] = entries[right], entries[left]
 	}
+}
+
+func makeRoleFilter(
+	roles []model.Role,
+) map[model.Role]struct{} {
+	if len(roles) == 0 {
+		return nil
+	}
+	filter := make(map[model.Role]struct{}, len(roles))
+	for _, role := range roles {
+		role = model.Role(strings.TrimSpace(string(role)))
+		if role == "" {
+			continue
+		}
+		filter[role] = struct{}{}
+	}
+	if len(filter) == 0 {
+		return nil
+	}
+	return filter
+}
+
+func eventAllowedInWindow(
+	evt *event.Event,
+	roleFilter map[model.Role]struct{},
+) bool {
+	if len(roleFilter) == 0 {
+		return true
+	}
+	if _, tool := roleFilter[model.RoleTool]; tool {
+		return sessionwindow.EventAllowed(evt, roleFilter)
+	}
+	// Mixed events may be indexed under their first user or assistant
+	// message. Preserve that match for non-tool role filters.
+	if hasParallelToolResults(evt) {
+		resp := *evt.Response
+		resp.Choices = resp.Choices[:1]
+		evt = &event.Event{Response: &resp}
+	}
+	_, role, ok := extractWindowEventText(evt)
+	if !ok {
+		return false
+	}
+	_, ok = roleFilter[role]
+	return ok
+}
+
+func extractWindowEventText(
+	evt *event.Event,
+) (string, model.Role, bool) {
+	return sessionwindow.ExtractEventText(evt)
 }

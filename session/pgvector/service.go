@@ -50,8 +50,9 @@ type SessionState struct {
 // sessionEventPair holds a session key and event for
 // async persistence.
 type sessionEventPair struct {
-	key   session.Key
-	event *event.Event
+	key              session.Key
+	event            *event.Event
+	sessionCreatedAt time.Time
 }
 
 // trackEventPair holds a session key and track event
@@ -942,7 +943,7 @@ func (s *Service) appendEventInternal(
 		index := sess.Hash % len(s.eventPairChans)
 		select {
 		case s.eventPairChans[index] <- &sessionEventPair{
-			key: key, event: e,
+			key: key, event: e, sessionCreatedAt: sess.CreatedAt,
 		}:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -950,13 +951,16 @@ func (s *Service) appendEventInternal(
 		return nil
 	}
 
-	if err := s.addEvent(ctx, key, e); err != nil {
+	rowID, err := s.addEvent(ctx, &sessionEventPair{key: key, event: e})
+	if err != nil {
 		return fmt.Errorf(
 			"pgvector session service append event "+
 				"failed: %w", err,
 		)
 	}
-	s.indexEventAfterPersist(sess, e)
+	if rowID != 0 {
+		s.indexEventAfterPersist(sess, e, rowID)
+	}
 	return nil
 }
 
@@ -1076,6 +1080,19 @@ func shouldPersistEvent(evt *event.Event) bool {
 		!evt.IsPartial && evt.IsValidContent()
 }
 
+func hasParallelToolResults(evt *event.Event) bool {
+	if evt == nil || evt.Response == nil || len(evt.Choices) < 2 {
+		return false
+	}
+	for i := range evt.Choices {
+		msg := &evt.Choices[i].Message
+		if msg.Role == model.RoleTool || msg.ToolID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Tool results share an event. A callback caption can help find its
 // readable result, but must never make an empty result searchable.
 func toolIndexText(resp *model.Response) (string, model.Role) {
@@ -1106,17 +1123,16 @@ func extractEventText(
 	if !shouldPersistEvent(evt) || len(evt.Choices) == 0 {
 		return "", ""
 	}
-	choices := evt.Choices
-	// Preserve the existing first-candidate formatting for ordinary responses.
-	if len(choices) > 1 {
-		for i := range choices {
-			msg := &choices[i].Message
-			if msg.Role == model.RoleTool || msg.ToolID != "" {
-				return toolIndexText(evt.Response)
-			}
-		}
+	first := &evt.Choices[0].Message
+	// An independent first message keeps its original role and text.
+	if hasParallelToolResults(evt) &&
+		(first.Role == model.RoleTool || first.ToolID != "" || message.HistoryTextLen(first) == 0) {
+		return toolIndexText(evt.Response)
 	}
-	msg := choices[0].Message
+	return firstChoiceIndexText(*first)
+}
+
+func firstChoiceIndexText(msg model.Message) (string, model.Role) {
 	if len(msg.ToolCalls) > 0 {
 		return "", ""
 	}
@@ -1150,11 +1166,23 @@ func extractEventText(
 	return content, role
 }
 
+// Custom builders expect the first choice as base text and receive the
+// full event separately. Keep that same base when reading older rows.
+func (s *Service) indexBaseText(evt *event.Event) (string, model.Role) {
+	if s.opts.indexTextBuilder == nil {
+		return extractEventText(evt)
+	}
+	if !shouldPersistEvent(evt) || len(evt.Choices) == 0 {
+		return "", ""
+	}
+	return firstChoiceIndexText(evt.Choices[0].Message)
+}
+
 func (s *Service) buildIndexText(
 	sess *session.Session,
 	evt *event.Event,
 ) (string, model.Role) {
-	text, role := extractEventText(evt)
+	text, role := s.indexBaseText(evt)
 	if text == "" {
 		return "", ""
 	}
@@ -1169,32 +1197,6 @@ func (s *Service) buildIndexText(
 		return "", ""
 	}
 	return text, role
-}
-
-const defaultFallbackIndexWriteTimeout = 5 * time.Second
-
-func fallbackIndexWriteTimeout(embedTimeout time.Duration) time.Duration {
-	if embedTimeout > 0 && embedTimeout < defaultFallbackIndexWriteTimeout {
-		return embedTimeout
-	}
-	return defaultFallbackIndexWriteTimeout
-}
-
-// triggerAsyncIndexEvent detaches indexing work from the
-// request context so request cancellation does not skip
-// embedding write-back.
-func (s *Service) triggerAsyncIndexEvent(
-	sess *session.Session,
-	evt *event.Event,
-) {
-	if !shouldPersistEvent(evt) {
-		return
-	}
-	s.indexerWg.Add(1)
-	go func() {
-		defer s.indexerWg.Done()
-		s.asyncIndexEvent(context.Background(), sess, evt)
-	}()
 }
 
 func handleClosedChannelPanic(
@@ -1217,75 +1219,107 @@ func handleClosedChannelPanic(
 	panic(panicValue)
 }
 
+// Indexing outlives request cancellation once the insert has committed.
 func (s *Service) indexEventAfterPersist(
 	sess *session.Session,
 	evt *event.Event,
+	rowID int64,
 ) {
-	if !shouldPersistEvent(evt) {
-		return
-	}
 	if s.opts.syncIndexing {
-		s.asyncIndexEvent(context.Background(), sess, evt)
+		s.asyncIndexEvent(context.Background(), sess, evt, rowID)
 		return
 	}
-	s.triggerAsyncIndexEvent(sess, evt)
+	s.indexerWg.Add(1)
+	go func() {
+		defer s.indexerWg.Done()
+		s.asyncIndexEvent(context.Background(), sess, evt, rowID)
+	}()
 }
 
-// asyncIndexEvent generates embedding and updates the
-// matching persisted event row. Non-blocking: errors are
-// logged but do not affect the main path.
+// Indexing errors are logged without failing the committed append.
 func (s *Service) asyncIndexEvent(
 	ctx context.Context,
 	sess *session.Session,
 	evt *event.Event,
+	rowID int64,
 ) {
+	indexCtx, cancel := context.WithTimeout(ctx, s.opts.embedTimeout)
+	defer cancel()
 	text, role := s.buildIndexText(sess, evt)
-	if text == "" {
+	if text == "" || s.opts.embedder == nil {
 		return
 	}
-	if s.opts.embedder == nil {
-		return
-	}
-	embedCtx := ctx
-	if s.opts.embedTimeout > 0 {
-		var cancel context.CancelFunc
-		embedCtx, cancel = context.WithTimeout(ctx, s.opts.embedTimeout)
-		defer cancel()
-	}
-	emb, err := s.opts.embedder.GetEmbedding(embedCtx, text)
-	if err != nil {
-		log.WarnfContext(ctx,
-			"pgvector session: embedding failed: %v",
-			err,
-		)
-		emb = nil
-	} else if len(emb) == 0 {
-		log.WarnfContext(ctx,
-			"pgvector session: empty embedding returned",
-		)
-	}
-	// Combined results can exceed the embedder's input limit. Keep the
-	// full keyword index even when no vector is available for this event.
-	if len(emb) == 0 && (role != model.RoleTool || len(evt.Choices) < 2) {
-		return
-	}
-	writeCtx := embedCtx
+	emb := s.eventEmbedding(indexCtx, text)
 	if len(emb) == 0 {
-		var cancel context.CancelFunc
-		writeCtx, cancel = context.WithTimeout(
-			ctx,
-			fallbackIndexWriteTimeout(s.opts.embedTimeout),
-		)
+		// A combined result can exceed the embedder's input limit. Preserve
+		// the first result's vector while indexing all keywords in one row.
+		first := s.firstToolText(evt, text, role)
+		if first == "" || ctx.Err() != nil {
+			return
+		}
+		firstCtx, cancel := context.WithTimeout(ctx, s.opts.embedTimeout)
+		defer cancel()
+		emb = s.eventEmbedding(firstCtx, first)
+		if len(emb) == 0 {
+			return
+		}
+	}
+	// Only a combined request can need a fresh write deadline.
+	if s.opts.indexTextBuilder == nil && role == model.RoleTool && len(evt.Choices) > 1 {
+		indexCtx, cancel = context.WithTimeout(ctx, s.opts.embedTimeout)
 		defer cancel()
 	}
-	if err := s.updateEventEmbedding(
-		writeCtx, sess, evt, text, string(role), emb,
-	); err != nil {
+	err := s.updateEventEmbedding(indexCtx, sess, rowID, text, string(role), emb)
+	if err == nil {
+		return
+	}
+	// The generated tsvector can exceed PostgreSQL's size limit even
+	// when the vector provider accepts the input.
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "54000" && strings.Contains(err.Error(), "tsvector") {
+		if first := s.firstToolText(evt, text, role); first != "" {
+			log.WarnfContext(ctx, "pgvector session: combined tsvector too large, indexing first result")
+			err = s.updateEventEmbedding(indexCtx, sess, rowID, first, string(role), emb)
+		}
+	}
+	if err != nil {
 		log.WarnfContext(ctx,
 			"pgvector session: update embedding "+
 				"failed: %v", err,
 		)
 	}
+}
+
+// A custom builder may redact or suppress content. Never send the raw
+// first choice in place of its output.
+func (s *Service) firstToolText(evt *event.Event, text string, role model.Role) string {
+	if s.opts.indexTextBuilder != nil || role != model.RoleTool || len(evt.Choices) < 2 {
+		return ""
+	}
+	msg := &evt.Choices[0].Message
+	if message.HistoryTextLen(msg) == 0 {
+		return ""
+	}
+	if body := message.ToolResultForAttachment(msg, evt.Choices); body != nil && message.HistoryTextLen(body) == 0 {
+		return ""
+	}
+	first, firstRole := firstChoiceIndexText(*msg)
+	if firstRole != model.RoleTool || first == text {
+		return ""
+	}
+	return first
+}
+
+func (s *Service) eventEmbedding(ctx context.Context, text string) []float64 {
+	emb, err := s.opts.embedder.GetEmbedding(ctx, text)
+	if err != nil {
+		log.WarnfContext(ctx, "pgvector session: embedding failed: %v", err)
+		return nil
+	}
+	if len(emb) == 0 {
+		log.WarnfContext(ctx, "pgvector session: empty embedding returned")
+	}
+	return emb
 }
 
 // mergeState merges app and user states into a session.

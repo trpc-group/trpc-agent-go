@@ -240,18 +240,19 @@ Notes:
 PGVector indexes events after they are persisted:
 
 - User and assistant text and readable tool results are indexed. Tool calls, partial events and empty results are skipped.
-- Parallel tool results share one index entry. It includes each readable result in order and any captions attached to those results. Ordinary model responses still use the first candidate.
-- If the embedder rejects the combined input, the service logs a warning and writes the text and role with a null embedding. Hybrid search can still match keywords when the query embedding succeeds.
+- By default, parallel tool results share one index entry. It includes each readable result in order and any captions attached to those results. Ordinary model responses still use the first candidate.
+- By default, if embedding the combined text fails, times out, or returns an empty vector, the service makes one more request using the first tool result if it is readable and differs from the combined text. On success, full-text search still covers all results. Each request has its own `WithEmbedTimeout` deadline.
+- If the generated PostgreSQL `tsvector` exceeds its size limit and the first tool result is readable and differs from the combined text, the service tries to store the existing embedding and index only the first result for full-text search.
 - By default, embeddings are generated asynchronously after the write succeeds
 - If you need a newly appended event to be searchable immediately, use `WithSyncIndexing(true)`
 - Embedding failures do not roll back the session write; they are logged as warnings
-- `WithIndexTextBuilder(...)` lets you enrich or normalize the text before it is embedded and stored in `content_text`
+- With `WithIndexTextBuilder`, the service calls the builder once if the first choice has indexable text. The builder receives that choice's text and role along with the full event, so it can include other choices. Only nonempty text returned by the builder is used for embeddings and full-text search.
 
 This means semantic recall is **eventually consistent** by default.
 
 ### Loading and upgrading
 
-Use `session_load` with both `event_id` and `tool_call_id` to read a specific parallel result. Event windows use the stored events directly, even while indexing is pending or when an older row has an empty index.
+Use `session_load` with both `event_id` and `tool_call_id` to read a specific parallel result. If the indexed anchor lookup misses, the service looks up the stored parallel tool event by ID in the same session. Surrounding events still require indexed text.
 
 Upgrading does not rewrite existing indexes. To search previously omitted results, rebuild `content_text`, `role` and `embedding` from the stored events with the same text builder and embedding model. Include rows that already have a vector for only the first result. PostgreSQL regenerates `search_vector` when `content_text` changes.
 
