@@ -17,8 +17,12 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -2303,10 +2307,36 @@ func TestModel_convertContentPartNil(t *testing.T) {
 	}
 }
 
-// TestModel_convertContentBlock_SyntheticFunctionCallID verifies the Vertex AI
-// compatibility fix: when Gemini omits FunctionCall.ID, convertContentBlock
-// generates a synthetic sequential ID ("gemini_call_N") so the framework's
-// SanitizeMessagesWithTools can match tool results to their calls.
+// A session can outlive the process that issued its first tool call.
+// Compare two fresh processes so earlier tests cannot advance a counter.
+func TestModel_MissingFunctionCallIDAcrossProcesses(t *testing.T) {
+	const outputEnv = "TRPC_GEMINI_TEST_CALL_ID_FILE"
+	if path := os.Getenv(outputEnv); path != "" {
+		m := &Model{}
+		msg, _ := m.convertContentBlock([]*genai.Candidate{{
+			Content: genai.NewContentFromParts([]*genai.Part{
+				{FunctionCall: &genai.FunctionCall{Name: "lookup"}},
+			}, genai.RoleModel),
+		}})
+		require.Len(t, msg.ToolCalls, 1)
+		require.NoError(t, os.WriteFile(path, []byte(msg.ToolCalls[0].ID), 0o600))
+		return
+	}
+
+	firstID := func() string {
+		path := filepath.Join(t.TempDir(), "id")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), outputEnv+"="+path)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		id, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NotEmpty(t, id)
+		return string(id)
+	}
+	require.NotEqual(t, firstID(), firstID())
+}
+
 func TestModel_convertContentBlock_SyntheticFunctionCallID(t *testing.T) {
 	m := &Model{}
 
@@ -2323,8 +2353,33 @@ func TestModel_convertContentBlock_SyntheticFunctionCallID(t *testing.T) {
 	require.Len(t, msg.ToolCalls, 1)
 	tc := msg.ToolCalls[0]
 	require.NotEmpty(t, tc.ID, "ID must be non-empty when Vertex AI omits FunctionCall.ID")
-	require.Contains(t, tc.ID, "gemini_call_", "synthetic ID must follow the gemini_call_N pattern")
+	require.True(t, strings.HasPrefix(tc.ID, "gemini_call_"))
+	require.LessOrEqual(t, len(tc.ID), 40)
 	require.Equal(t, "my_tool", tc.Function.Name)
+}
+
+func TestModel_StreamingFunctionCallIDs(t *testing.T) {
+	m := &Model{}
+	const supplied = "gemini_call_1"
+	rsp := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+		Content: genai.NewContentFromParts([]*genai.Part{
+			{FunctionCall: &genai.FunctionCall{Name: "lookup"}},
+			{FunctionCall: &genai.FunctionCall{Name: "lookup", ID: supplied}},
+			{FunctionCall: &genai.FunctionCall{Name: "lookup"}},
+		}, genai.RoleModel),
+	}}}
+	chunk := m.buildChunkResponse(rsp)
+	calls := chunk.Choices[0].Delta.ToolCalls
+	require.Len(t, calls, 3)
+	require.NotEmpty(t, calls[0].ID)
+	require.Equal(t, supplied, calls[1].ID)
+	require.NotEmpty(t, calls[2].ID)
+	require.NotEqual(t, calls[0].ID, calls[2].ID)
+
+	var acc Accumulator
+	acc.Accumulate(chunk)
+	require.Equal(t, calls, acc.BuildResponse().Choices[0].Message.ToolCalls)
+	require.Empty(t, rsp.Candidates[0].Content.Parts[0].FunctionCall.ID)
 }
 
 // TestModel_convertContentBlock_PreservesExistingFunctionCallID verifies that

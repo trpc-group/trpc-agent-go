@@ -2484,6 +2484,12 @@ wraps the original JSON text in an `output` string. A call argument that would
 lose numeric precision still fails before dispatch. The root and Gemini modules
 must both include support for Responses history projection.
 
+For streaming and non-streaming calls, the Gemini adapter keeps every nonempty
+function call ID supplied by the provider. If the ID is missing or empty, the
+adapter generates a random ID prefixed with `gemini_call_`. Older versions used
+a counter that restarted with each process. When returning an external tool
+result, use the exact ID from the call event, including for older sessions.
+
 - **Runner with an LLMAgent.** With `agent.WithResume(true)`, the agent checks
   the producing protocol and model name before executing a pending native tool
   call. Selecting a different model at this point fails before tool execution.

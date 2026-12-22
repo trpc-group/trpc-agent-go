@@ -12,13 +12,12 @@ package gemini
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/genai"
@@ -30,14 +29,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/internal/modeltailoring"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
-
-// geminiCallSeq is a process-wide counter used to generate synthetic IDs for
-// Gemini FunctionCall objects that do not include an ID in the response.
-// Vertex AI does not always populate FunctionCall.ID (it is optional per the
-// genai API). Without a non-empty ID, the framework's SanitizeMessagesWithTools
-// treats the corresponding tool result as orphaned and downgrades it to a user
-// message, injecting "[orphan_tool_result]" noise into the conversation history.
-var geminiCallSeq uint64
 
 const (
 	geminiThoughtSignatureKey = "thought_signature"
@@ -502,17 +493,11 @@ func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Messag
 					if part.FunctionCall.Args != nil {
 						args, _ = json.Marshal(part.FunctionCall.Args)
 					}
-					// Vertex AI does not always populate FunctionCall.ID.
-					// Without a non-empty ID, SanitizeMessagesWithTools treats the
-					// corresponding tool result as orphaned and downgrades it to a
-					// user message, injecting "[orphan_tool_result]" noise into the
-					// conversation history. Generate a synthetic sequential ID so
-					// the framework can match results to their calls.
-					// Note: generateContent matching is by name and position, not by
-					// ID; the synthetic ID only serves the framework's internal tracking.
+					// Gemini may omit the ID. A persisted session can span multiple
+					// processes, so a local counter could reuse a pending call's ID.
 					id := part.FunctionCall.ID
 					if id == "" {
-						id = fmt.Sprintf("gemini_call_%d", atomic.AddUint64(&geminiCallSeq, 1))
+						id = "gemini_call_" + rand.Text()
 					}
 					toolCall := model.ToolCall{
 						ID: id,
