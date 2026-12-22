@@ -136,7 +136,7 @@ func (s *Service) loadWindowAnchor(
 		query += ` AND se.role = ANY($6::varchar[])`
 		args = append(args, roles)
 	}
-	query += ` ORDER BY se.created_at ASC, se.id ASC LIMIT 1`
+	query += ` ORDER BY se.created_at ASC, se.id ASC`
 	anchor, err := s.queryWindowAnchor(ctx, query, args, roleFilter, false)
 	if err != nil || anchor != nil {
 		return anchor, err
@@ -163,7 +163,8 @@ func (s *Service) queryWindowAnchor(
 	parallelOnly bool,
 ) (*persistedWindowEntry, error) {
 	var anchor *persistedWindowEntry
-	err := s.pgClient.Query(ctx, func(rows *sql.Rows) error {
+	var filtered bool
+	scan := func(rows *sql.Rows) error {
 		for rows.Next() {
 			var (
 				rowID      int64
@@ -179,6 +180,7 @@ func (s *Service) queryWindowAnchor(
 				return err
 			}
 			if !ok {
+				filtered = true
 				continue
 			}
 			if parallelOnly {
@@ -195,8 +197,18 @@ func (s *Service) queryWindowAnchor(
 			break
 		}
 		return nil
-	}, query, args...)
-	if err != nil {
+	}
+
+	// Only a filtered first row can hide a later indexed event with the same ID.
+	if !parallelOnly {
+		if err := s.pgClient.Query(ctx, scan, query+" LIMIT 1", args...); err != nil {
+			return nil, err
+		}
+		if !filtered {
+			return anchor, nil
+		}
+	}
+	if err := s.pgClient.Query(ctx, scan, query, args...); err != nil {
 		return nil, err
 	}
 	return anchor, nil

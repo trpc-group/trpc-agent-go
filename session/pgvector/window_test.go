@@ -297,6 +297,7 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 		return r
 	}
 	empty := model.NewToolMessage("a", "first", "")
+	single := raw(model.NewToolMessage("a", "first", "beta"))
 	result := raw(empty, model.NewToolMessage("b", "second", "beta"))
 	replacement := raw(empty, model.Message{Role: model.RoleUser, ToolID: "b", Content: "updated"})
 	caption := raw(model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}, empty)
@@ -304,6 +305,8 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 	mixed := raw(model.NewUserMessage("intro"), model.NewToolMessage("b", "second", "beta"))
 	system := raw(model.NewSystemMessage("instructions"))
 	roles := []model.Role{model.RoleUser, model.RoleAssistant, model.RoleTool}
+	const recheck = `se\.event->>'id' = \$4 AND se\.content_text <> '' ` +
+		`AND se\.role = ANY\(\$6::varchar\[\]\) ORDER BY se\.created_at ASC, se\.id ASC$`
 	const fallback = `se\.app_name = \$1 AND se\.user_id = \$2 AND se\.session_id = \$3 ` +
 		`AND se\.deleted_at IS NULL AND \(se\.expires_at IS NULL OR se\.expires_at > \$5\) ` +
 		`AND se\.event->>'id' = \$4 AND se\.event->'choices'->1 IS NOT NULL ` +
@@ -313,19 +316,21 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 		name    string
 		roles   []model.Role
 		indexed *sqlmock.Rows
+		recheck *sqlmock.Rows
 		stored  *sqlmock.Rows
 		want    []byte
 	}{
-		{"indexed result", roles, rows(result), nil, result},
-		{"legacy user role", []model.Role{model.RoleUser}, rows(mixed), nil, mixed},
-		{"legacy tool by ID", []model.Role{model.RoleTool}, rows(), rows(mixed), mixed},
-		{"indexed system without role filter", nil, rows(system), nil, system},
-		{"pending or legacy result", roles, rows(), rows(result), result},
-		{"skip filtered replay", roles, rows(caption), rows(caption, replacement), replacement},
-		{"caption alone", roles, rows(), rows(caption), nil},
-		{"raw caption owns its ID", nil, rows(), rows(caption), caption},
-		{"ordinary candidates", nil, rows(), rows(ordinary), nil},
-		{"empty results", nil, rows(), rows(raw(empty, empty)), nil},
+		{"indexed result", roles, rows(result), nil, nil, result},
+		{"legacy user role", []model.Role{model.RoleUser}, rows(mixed), nil, nil, mixed},
+		{"legacy tool by ID", []model.Role{model.RoleTool}, rows(), nil, rows(mixed), mixed},
+		{"indexed system without role filter", nil, rows(system), nil, nil, system},
+		{"pending or legacy result", roles, rows(), nil, rows(result), result},
+		{"first eligible indexed replay", roles, rows(caption), rows(caption, single, result), nil, single},
+		{"skip filtered replay", roles, rows(caption), rows(caption), rows(caption, replacement), replacement},
+		{"caption alone", roles, rows(), nil, rows(caption), nil},
+		{"raw caption owns its ID", nil, rows(), nil, rows(caption), caption},
+		{"ordinary candidates", nil, rows(), nil, rows(ordinary), nil},
+		{"empty results", nil, rows(), nil, rows(raw(empty, empty)), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, mock, db := newTestServiceWithSliceSupport(t, nil)
@@ -337,6 +342,11 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 				q.WithArgs("app", "user", "sess", "tools", timeArg{}, compactRoles(tc.roles))
 			}
 			q.WillReturnRows(tc.indexed)
+			if tc.recheck != nil {
+				mock.ExpectQuery(recheck).
+					WithArgs("app", "user", "sess", "tools", timeArg{}, compactRoles(tc.roles)).
+					WillReturnRows(tc.recheck)
+			}
 			if tc.stored != nil {
 				mock.ExpectQuery(fallback).
 					WithArgs("app", "user", "sess", "tools", timeArg{}).
@@ -357,6 +367,18 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 			require.Equal(t, want, w.Entries[0].Event)
 		})
 	}
+
+	t.Run("indexed replay query error", func(t *testing.T) {
+		s, mock, db := newTestServiceWithSliceSupport(t, nil)
+		defer db.Close()
+		mock.ExpectQuery(`se\.content_text <> ''.* LIMIT 1$`).WillReturnRows(rows(caption))
+		mock.ExpectQuery(recheck).WillReturnError(assert.AnError)
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key: key, AnchorEventID: "tools", Roles: roles,
+		})
+		require.ErrorIs(t, err, assert.AnError)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestGetEventWindow_QueryError(t *testing.T) {
