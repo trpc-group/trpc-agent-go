@@ -112,25 +112,45 @@ func checkEmptyStreamCompletion(t *testing.T, final *model.Response) {
 	require.Equal(t, "stop", *final.Choices[0].FinishReason)
 }
 
-func TestStreamTerminalOnlyTextAndCallsAreNotCommitted(t *testing.T) {
-	const message = `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"final"}]}`
+func TestStreamIgnoresTerminalOutput(t *testing.T) {
 	const call = `{"type":"function_call","call_id":"c","name":"calculator","arguments":"{}"}`
+	const done = `{"type":"response.output_item.done","item":` + call + `}`
+	const message = `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"final"}]}`
 	const search = `{"type":"tool_search_call","execution":"client","call_id":"s","arguments":{}}`
-	for _, output := range []string{message, call, search, message + "," + call} {
-		got := collectStream(t,
-			`{"type":"response.output_text.delta","delta":"preview"}`,
-			`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+output+`],"usage":{"total_tokens":7}}}`,
-		)
-		require.Len(t, got, 2)
-		require.Equal(t, "preview", got[0].Choices[0].Delta.Content)
-		checkEmptyStreamCompletion(t, got[1])
-		require.Equal(t, "r", got[1].ID)
-		require.NotNil(t, got[1].Usage)
-		require.Equal(t, 7, got[1].Usage.TotalTokens)
+	const reasoning = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"terminal-only"}`
+	for _, tc := range []struct {
+		name, output string
+	}{
+		{"null", `null`},
+		{"object", `{}`},
+		{"string", `"[]"`},
+		{"null item", `[null]`},
+		{"unknown item", `[{"type":"unknown"}]`},
+		{"unknown content", `[{"type":"message","content":[{"type":"unknown"}]}]`},
+		{"supported items", `[` + message + `,` + call + `,` + search + `,` + reasoning + `]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":` + tc.output + `,"usage":{"total_tokens":7}}}`
+			got := collectStream(t, `{"type":"response.output_text.delta","delta":"preview"}`, terminal)
+			require.Len(t, got, 2)
+			require.Equal(t, "preview", got[0].Choices[0].Delta.Content)
+			checkEmptyStreamCompletion(t, got[1])
+			require.Equal(t, "r", got[1].ID)
+			require.NotNil(t, got[1].Usage)
+			require.Equal(t, 7, got[1].Usage.TotalTokens)
+
+			got = collectStream(t, done, terminal)
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			msg := got[0].Choices[0].Message
+			require.Len(t, msg.ToolCalls, 1)
+			require.NotNil(t, msg.ProviderData)
+			require.JSONEq(t, "["+call+"]", string(msg.ProviderData.Payload))
+		})
 	}
 }
 
-func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
+func TestStreamOnlyCommitsDoneItems(t *testing.T) {
 	call := func(id, args string) string {
 		return fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"f","arguments":%q}`, id, args)
 	}
@@ -141,22 +161,22 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 	const unresolved = `{"type":"function_call","call_id":"a","namespace":"not_in_request","name":"f","arguments":"{}"}`
 	const malformed = `{"type":"function_call","name":"f","arguments":"{}"}`
 	for _, tt := range []struct {
-		name   string
-		done   []string
-		output []string
-		want   []string // nil means a done item is invalid.
+		name    string
+		done    []string
+		output  []string
+		wantErr bool
 	}{
-		{"only reasoning can come from the terminal", []string{a, b, c}, []string{reason, msg, changed}, []string{reason, a, b, c}},
-		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, []string{msg, a, b}},
-		{"full membership uses done arguments", []string{a, b}, []string{a, changed}, []string{a, b}},
-		{"crossed gaps use only done calls", []string{a, b}, []string{changed, c}, []string{a, b}},
-		{"reordered calls use done order", []string{a, b, c}, []string{c, a}, []string{a, b, c}},
-		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, []string{a, msg, b}},
-		{"terminal-only text is ignored", []string{a, b}, []string{changed, msg, c}, []string{a, b}},
-		{"duplicate done IDs fail validation", []string{a, a, b}, []string{b}, nil},
-		{"invalid done cannot be replaced", []string{a, malformed, c}, []string{c}, nil},
-		{"unknown namespace retains the done batch", []string{unresolved, b}, []string{changed, c}, []string{unresolved, b}},
-		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, []string{a, b}},
+		{"terminal reasoning is ignored", []string{a, b, c}, []string{reason, msg, changed}, false},
+		{"all calls omitted but text repeated", []string{msg, a, b}, []string{msg}, false},
+		{"full membership uses done arguments", []string{a, b}, []string{a, changed}, false},
+		{"crossed gaps use only done calls", []string{a, b}, []string{changed, c}, false},
+		{"reordered calls use done order", []string{a, b, c}, []string{c, a}, false},
+		{"completed mixed chronology uses done order", []string{a, msg, b}, []string{changed, msg, c}, false},
+		{"terminal-only text is ignored", []string{a, b}, []string{changed, msg, c}, false},
+		{"duplicate done IDs fail validation", []string{a, a, b}, []string{b}, true},
+		{"invalid done cannot be replaced", []string{a, malformed, c}, []string{c}, true},
+		{"unknown namespace retains the done batch", []string{unresolved, b}, []string{changed, c}, false},
+		{"bad argument contents do not supersede trustworthy done", []string{a, b}, []string{bad}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var events []string
@@ -165,13 +185,13 @@ func TestStreamPartiallyRepeatedCompletedCalls(t *testing.T) {
 			}
 			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + strings.Join(tt.output, ",") + `]}}`
 			got := collectStream(t, append(events, terminal)...)
-			if tt.want == nil {
+			if tt.wantErr {
 				requireTerminalError(t, got)
 				return
 			}
 			require.Len(t, got, 1)
 			require.Nil(t, got[0].Error)
-			require.JSONEq(t, "["+strings.Join(tt.want, ",")+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
+			require.JSONEq(t, "["+strings.Join(tt.done, ",")+"]", string(got[0].Choices[0].Message.ProviderData.Payload))
 		})
 	}
 }
@@ -272,10 +292,6 @@ func TestStreamCompletedEventRejectsContradictoryOrMalformedEnvelope(t *testing.
 		{"missing status with incomplete details", `{"id":"r","incomplete_details":{"reason":"max_output_tokens"}` + output + `}`, done},
 		{"completed status with terminal-only error", `{"id":"r","status":"completed","error":{"message":"failed"}` + output + `}`, ""},
 		{"completed status with terminal-only incomplete details", `{"id":"r","status":"completed","incomplete_details":{"reason":"max_output_tokens"}` + output + `}`, ""},
-		{"null output", `{"id":"r","output":null}`, done},
-		{"object output", `{"id":"r","output":{}}`, done},
-		{"string output", `{"id":"r","output":"[]"}`, done},
-		{"invalid output item", `{"id":"r","output":[null]}`, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var frames []string
@@ -374,7 +390,7 @@ func TestStreamInvalidDoneItemsStillFail(t *testing.T) {
 		`{"id":"r","status":"failed"}`, `{"id":"r","status":"in_progress"}`, `{"id":"r","status":null}`, `{"id":"r","status":""}`,
 		`{"id":"r","error":{"message":"failed"}}`, `{"id":"r","error":"bad"}`, `{"id":"r","incomplete_details":{"reason":"max_output_tokens"}}`,
 		`{"id":"r","status":"completed","error":{"message":"failed"}}`, `{"id":"r","status":"completed","incomplete_details":{"reason":"max_output_tokens"}}`,
-		`{"id":"r","status":"completed","output":null}`, `{}`,
+		`{}`,
 	} {
 		t.Run(response, func(t *testing.T) {
 			requireTerminalError(t, collectStream(t, done, `{"type":"response.completed","response":`+response+`}`))

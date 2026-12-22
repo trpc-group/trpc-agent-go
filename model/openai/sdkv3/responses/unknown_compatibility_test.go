@@ -195,7 +195,7 @@ func TestStreamDecodeFailureDoesNotMaskTerminalErrors(t *testing.T) {
 	requireTerminalError(t, collectStream(t, "PING", `{"error":{"message":"request denied"}}`, emptyCompletedEvent))
 	for _, tc := range []struct{ name, frame, want string }{
 		{"broken completion", `{"type":"response.completed","response":{`, "stream ended before a terminal response event"},
-		{"invalid completion", `{"type":"response.completed","response":{"id":"r","status":"completed","output":{}}}`, "invalid response.completed output"},
+		{"invalid completion", `{"type":"response.completed","response":{"id":"r","status":"completed","error":{"message":"failed"}}}`, "contains error or incomplete details"},
 		{"typed error", `{"type":"error","message":"request denied"}`, "request denied"},
 		{"missing type", `{"delta":"missing type"}`, "stream event has no type"},
 	} {
@@ -251,8 +251,8 @@ func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.
 					if streaming {
 						writeSSE(w,
 							`{"type":"response.output_text.delta","delta":"preview"}`,
-							`{"type":"response.output_item.added","output_index":0,"item":`+tc.item+`}`,
-							`{"type":"response.completed","response":{"id":"resp_bad","status":"completed","output":`+output+`}}`,
+							`{"type":"response.output_item.done","output_index":0,"item":`+tc.item+`}`,
+							emptyCompletedEvent,
 						)
 						return
 					}

@@ -176,7 +176,8 @@ func (m *legacyIntegrationModel) GenerateContent(context.Context, *model.Request
 	return nil, fmt.Errorf("legacy model must not receive native history")
 }
 
-func TestRunnerUsesDoneArgumentsAndReplaysTerminalReasoning(t *testing.T) {
+func TestRunnerReplaysOnlyDoneReasoningAndArguments(t *testing.T) {
+	const reasoning = `{"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"opaque-done-state"}`
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var requests, toolCalls atomic.Int32
@@ -188,7 +189,8 @@ func TestRunnerUsesDoneArgumentsAndReplaysTerminalReasoning(t *testing.T) {
 		switch requests.Add(1) {
 		case 1:
 			writeSSE(w,
-				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}}`,
+				`{"type":"response.output_item.done","output_index":0,"item":`+reasoning+`}`,
+				`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}}`,
 				`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+output.String()+`}}`,
 			)
 		case 2:
@@ -215,7 +217,7 @@ func TestRunnerUsesDoneArgumentsAndReplaysTerminalReasoning(t *testing.T) {
 	require.Equal(t, []string{"message:user", "reasoning", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
 	var items []json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &items))
-	require.JSONEq(t, `{"type":"reasoning","id":"rs_tool","summary":[],"encrypted_content":"opaque-tool-state"}`, string(items[len(items)-3]))
+	require.JSONEq(t, reasoning, string(items[len(items)-3]))
 	require.JSONEq(t, `{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}`, string(items[len(items)-2]))
 	require.JSONEq(t, `{"type":"function_call_output","call_id":"call_tool","output":"100"}`, string(items[len(items)-1]))
 }

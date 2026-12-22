@@ -614,8 +614,9 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 		{name: "completed with another status", events: []string{
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
-		{name: "completed with unsupported output", events: []string{
-			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed"}]}}`,
+		{name: "unsupported done item", events: []string{
+			`{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws","status":"completed"}}`,
+			emptyCompletedEvent,
 		}, want: `unsupported native item type "web_search_call"`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {

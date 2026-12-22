@@ -71,59 +71,38 @@ func TestStreamProviderDataUsesDoneReasoningCiphertext(t *testing.T) {
 	require.JSONEq(t, doneReasoning, string(input[1]), "the full done reasoning item is replayed without editing or re-encrypting it")
 }
 
-func TestStreamReasoningReplay(t *testing.T) {
+func TestStreamReplaysReasoningInDoneOrder(t *testing.T) {
+	const first = `{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"first"}]}`
+	const second = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"second-state"}`
 	const message = `{"type":"message","id":"final","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer"}]}`
-	const reason = `{"type":"reasoning","id":"rs","summary":[]}`
-	const other = `{"type":"reasoning","id":"other","summary":[],"encrypted_content":"other-state"}`
-	const first = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"state-1"}`
-	const second = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"state-2"}`
-	const changed = `{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"done summary"}],"encrypted_content":"state","extension":{"v":1}}`
-	const largeDone = `{"type":"reasoning","id":"rs","summary":[],"extension":9007199254740993,"encrypted_content":"first"}`
-	const largeFinal = `{"type":"reasoning","id":"rs","summary":[],"extension":9007199254740992,"encrypted_content":"final"}`
-	const pending = `{"type":"reasoning","id":"rs","status":"in_progress","summary":[],"encrypted_content":"unfinished"}`
+	const snapshot = `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"terminal-state"}`
+	const pending = `{"type":"reasoning","id":"rs","status":"in_progress","summary":[]}`
 	done := func(index int, item string) string {
 		return fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, index, item)
 	}
-	completed := func(output string) string {
-		return `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + output + `]}}`
+	completed := func(item string) string {
+		return `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + item + `]}}`
 	}
 	for _, tc := range []struct {
-		name                 string
-		events               []string
-		final, want, summary string
+		name           string
+		items          []string
+		terminal, want string
 	}{
-		{"terminal-only ciphertext", nil, first + "," + message, first + "," + message, ""},
-		{"done-only ciphertext", []string{done(0, first)}, message, first + "," + message, ""},
-		{"terminal repeats only one reasoning item", []string{done(0, first), done(1, other)}, reason + "," + message, first + "," + other + "," + message, ""},
-		{"unique reasoning ID across slots", []string{done(1, changed)}, reason + "," + message, changed + "," + message, "done summary"},
-		{"repeated ID in distinct slots", []string{done(1, second), done(0, first)}, reason + "," + reason + "," + message, first + "," + second + "," + message, ""},
-		{"same ID and slot is ambiguous", []string{done(0, first), done(0, second)}, reason + "," + message, reason + "," + message, ""},
-		{"indexed and unindexed candidates", []string{done(0, first), `{"type":"response.output_item.done","item":` + second + `}`}, reason + "," + message, reason + "," + message, ""},
-		{"negative index before indexed candidate", []string{done(-1, first), done(0, second)}, reason + "," + message, reason + "," + message, ""},
-		{"overlapping but shifted slots", []string{done(1, first), done(2, second)}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
-		{"terminal omits one repeated ID", []string{done(0, first), done(1, second)}, reason + "," + message, reason + "," + message, ""},
-		{"duplicate slot invalidates other slots", []string{done(1, second), done(0, first), done(0, first)}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
-		{"slot matches but summary differs", []string{done(0, changed), done(1, second)}, reason + "," + reason + "," + message, reason + "," + second + "," + message, ""},
-		{"distinct large extension values", []string{done(0, largeDone), done(1, second)}, largeFinal + "," + reason + "," + message, largeFinal + "," + second + "," + message, ""},
-		{"missing index cannot disambiguate", []string{`{"type":"response.output_item.done","item":` + first + `}`}, reason + "," + reason + "," + message, reason + "," + reason + "," + message, ""},
-		{"invalid done reasoning", []string{done(0, pending)}, reason + "," + message, reason + "," + message, ""},
-		{"done reasoning lacks ciphertext", []string{done(0, reason)}, first + "," + message, first + "," + message, ""},
+		{"no ciphertext fallback", []string{done(0, first)}, snapshot, first},
+		{"repeated ID and reversed indices", []string{done(2, first), done(0, second)}, snapshot, first + "," + second},
+		{"invalid terminal reasoning", []string{done(0, first)}, pending, first},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := collectStream(t, append(tc.events, done(3, message), completed(tc.final))...)
+			got := collectStream(t, append(tc.items, done(3, message), completed(tc.terminal))...)
 			require.Len(t, got, 1)
 			require.Nil(t, got[0].Error)
-			require.True(t, got[0].Done)
 			msg := got[0].Choices[0].Message
+			require.Equal(t, "first", msg.ReasoningContent)
 			require.Equal(t, "answer", msg.Content)
-			require.Equal(t, tc.summary, msg.ReasoningContent)
-			require.Empty(t, msg.ToolCalls)
 			require.NotNil(t, msg.ProviderData)
-			require.JSONEq(t, "["+tc.want+"]", string(msg.ProviderData.Payload))
+			require.JSONEq(t, "["+tc.want+","+message+"]", string(msg.ProviderData.Payload))
 		})
 	}
-	t.Run("invalid terminal reasoning cannot be repaired", func(t *testing.T) {
-		got := collectStream(t, done(0, first), completed(pending))
-		require.Contains(t, requireTerminalError(t, got).Message, "in_progress")
-	})
+	got := collectStream(t, done(0, pending), completed(snapshot))
+	require.Contains(t, requireTerminalError(t, got).Message, "in_progress")
 }

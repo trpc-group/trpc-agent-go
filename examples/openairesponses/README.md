@@ -300,10 +300,10 @@ The full contract is in the
   and native ProviderData payloads are not displayed as completed tool activity.
   The Runner executes those committed local calls.
 - Streaming providers must send `response.output_item.done` events for
-  messages and tools. A call that only appears in `response.completed`
-  will not run. If your provider sends only terminal output, use
-  `-streaming=false`. Runner waits for successful completion before executing
-  any of the calls.
+  messages, tools, and reasoning, including any encrypted state for replay.
+  Runner waits for a successful `response.completed` before executing tools.
+  The adapter ignores that event's `output`. If your provider sends items
+  only there, use `-streaming=false`.
 - Assistant messages carry native `ProviderData` for the next request. Its
   opaque payload is stored under `provider_data` in `Message` JSON. `Content`
   and `ReasoningContent` are editable display fields; `ToolCalls` controls

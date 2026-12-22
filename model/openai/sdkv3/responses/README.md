@@ -65,34 +65,32 @@ recovery contract.
 - Local function outputs containing text and images through explicit
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning deltas are previews. The adapter
-  collects messages and tool calls from `response.output_item.done` events
-  in arrival order. A valid `response.completed` event releases the result
-  to the caller. Only then can Runner execute tools.
+  collects messages, tool calls, and reasoning items from
+  `response.output_item.done` events in arrival order. A valid
+  `response.completed` releases the result. Only then can Runner execute tools.
 - A missing item does not block a completed call. If A has a done event and
   B has only an argument delta, only A runs, even when the terminal output
   lists both, is empty, or is omitted. Output indices can have gaps. Each
   selected item must still be valid, and duplicate call IDs are errors.
   An unregistered tool gets a missing-tool result under its original
   `call_id`. A namespace that collides with a literal tool name is ambiguous.
-- Streaming providers must send done events for final text and tool calls.
-  The adapter never fills gaps from deltas or `response.completed.output`
-  and never substitutes terminal arguments. A successful completion without
-  any done events can yield an empty answer and no calls, even after visible
-  text previews. Non-streaming requests continue to use the response output.
+- The adapter ignores the `output` field of `response.completed`, including
+  `null` and unsupported items. Without done events, a successful stream
+  can yield an empty answer and no calls even after visible text previews.
+  Non-streaming requests still use the response output.
 - A `response.completed` event with a nonblank string ID can omit the
   response status. An explicit status other than `completed` (including
-  `null`), an error, or incomplete details prevent completion. If supplied,
-  `output` must be an array of supported items. An otherwise complete
-  assistant message from a done event may omit its status. The adapter
-  records that status as `completed` for native replay.
+  `null`), an error, or incomplete details prevent completion. An otherwise
+  complete assistant message from a done event may omit its status. The
+  adapter records that status as `completed` for native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
   Read failures and EOF before a terminal event are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
 Only `message`, `reasoning`, `function_call`, `tool_search_call`, and
 `tool_search_output` output item types are supported; the tool search items
-are described in [Tool search](#tool-search). Unknown output types fail
-explicitly, including hosted-tool calls. Audio/video input, other hosted tools,
+are described in [Tool search](#tool-search). Unknown item types in done
+events or non-streaming output fail explicitly. Audio/video input, other hosted tools,
 background execution, approval interactions, `conversation`,
 `previous_response_id`, and provider compaction are outside this initial
 contract. Unsupported Chat-specific parameters fail validation.
@@ -586,27 +584,17 @@ These three cases have different contracts:
   lose text or a tool call. Other complete calls can still run. An empty
   success does not trigger failover.
   Decoded failures such as `error` and `response.failed` stop the stream,
-  as do decoded events missing `type` and stream read errors. Only a valid
-  `response.completed` with fully validated supported output commits the
-  response. EOF before a terminal event is an error.
-- An unknown output-item type or nested message content-part type is a schema
-  addition, not an unknown field. The adapter rejects the completion
-  explicitly rather than dropping the item or treating it as executable
-  output. Add adapter support before relying on a new item or content type.
+  as do decoded events missing `type` and stream read errors. EOF before
+  a terminal event is an error.
+- Unknown output item types and message content types in done events or
+  non-streaming output cause an error.
 
 ## Native history and ownership
 
-For streaming reasoning, the adapter preserves the terminal reasoning
-positions when the terminal includes reasoning. Otherwise it keeps the
-reasoning items in done order. A valid `response.output_item.done` may contain
-the encrypted state needed for replay. When its ID identifies one encrypted
-done item and one completed reasoning item, the adapter uses the whole done
-item in that position for both the reasoning summary and native history.
-For repeated IDs, every encrypted done item must have a distinct, nonnegative
-output index, and those positions must exactly match the completed positions
-for that ID. If they do not, the adapter keeps all completed items for that ID.
-When the positions align, each done item is used only if its other fields match
-the completed item at that position, excluding `encrypted_content`.
+For streaming replay, the provider must send encrypted reasoning in
+`response.output_item.done`. The adapter preserves each reasoning item
+as received, even if IDs repeat. It never adds or replaces encrypted
+content from the terminal `output`.
 
 Each completed response stores the selected output items in order, including
 opaque encrypted reasoning, annotations, item IDs, and message phase, in
