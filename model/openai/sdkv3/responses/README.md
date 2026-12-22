@@ -106,8 +106,8 @@ recovery contract.
   the request context closes the stream without committing partial calls.
 
 The adapter projects messages, reasoning and function calls and handles
-[tool search](#tool-search). It also [retains provider records](#replaying-provider-records)
-that require no client action. Audio/video input, background execution,
+[tool search](#tool-search). It also [retains unknown output items](#replaying-provider-records)
+for native replay. Audio/video input, background execution,
 approval interactions, `conversation`, and `previous_response_id` are outside
 this contract. Unsupported Chat-specific parameters fail validation.
 
@@ -592,44 +592,31 @@ These three cases have different contracts:
   provider-owned native payload. They survive `Message` JSON persistence and
   are sent unchanged with that native item on the next request. Treat them as
   opaque provider state; this adapter does not interpret them.
-- Keepalives and unknown SSE event extensions are ignored by model projection
-  and cannot commit content, tool calls, or ProviderData. Only
-  a successful `response.completed` event with fully
-  validated supported output commits a response. EOF after unknown events is an
-  error.
-- Unrecognized output item types fail by default. The exception below applies
-  only to top-level output items. Unknown parts inside a message still fail.
+- Keepalives and unknown SSE event extensions do not commit output. A stream
+  still needs a successful `response.completed` event.
+- Unrecognized top-level output items are preserved automatically. The
+  adapter still validates message content, reasoning, function calls and
+  tool search items. Unknown content parts inside a message still fail.
 
 ### Replaying provider records
 
-A response may contain a file search result followed by an answer. The adapter
-keeps both items in order in `Message.ProviderData` and sends them back on
-the next Responses request. Only the answer contributes to visible text.
-No local tool runs or owes a result for the search.
+If a provider returns a `vendor_lookup_call` followed by an answer, the
+adapter keeps both items in order in `Message.ProviderData`. The next
+Responses request includes both items in `input`. No option or local tool
+registration is needed. Only the answer contributes to visible text.
 
-This works by default for `web_search_call`, `file_search_call`,
-`code_interpreter_call`, `image_generation_call`, and `compaction` with
-nonempty `encrypted_content`. Replay neither declares these tools nor triggers
-compaction. A successful response can include a failed hosted tool. The record
-may omit `status` or report `completed`, `failed`, or `incomplete`. An explicit
-`execution` must be `server`. The enclosing response must still complete.
+This applies even if the SDK has no type for the record. The adapter preserves
+its JSON without interpreting its status, arguments or execution fields.
+An unknown item cannot trigger local execution or produce an approval. A
+response containing only such items can finish with no visible text. If your
+provider expects client action, inspect the native payload before continuing.
 
-For a provider extension, first confirm that the endpoint accepts the item
-unchanged in subsequent input and expects no action or approval from you.
-Configure each Responses model reading the session with the exact type name.
-
-```go
-m := responses.New("my-model",
-    responses.WithReplayOnlyOutputTypes("vendor_lookup_call"),
-)
-```
-
-Options accumulate per model. Types recognized by the OpenAI SDK keep their
-existing handling. In particular, this cannot bypass function validation,
-accept a `custom_tool_call`, or approve an `mcp_approval_request`.
-The full records, including file results and image data, can be stored in
-session history. Older readers and other protocols may reject that history.
-Check retention requirements and the receiving endpoint before sharing it.
+Items still need a nonblank string `type`. A provider cannot supply a local
+function result, approval response or stored item reference in model output.
+If the next endpoint rejects a replayed record, its error is returned to the
+caller. Other protocols keep their own conversion checks. Older readers may
+reject newer history. Consider session retention and the receiving endpoint
+when records contain sensitive data or large results.
 
 ## Native history and ownership
 

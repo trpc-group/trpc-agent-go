@@ -376,7 +376,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 	if err := providerdata.ValidateMessage(msg, info); err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data at message %d: %w", messageIndex, err)
 	}
-	native, err := m.output.read(msg.ProviderData.Payload)
+	native, err := readOutputItems(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
@@ -401,11 +401,9 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 				return nil, fmt.Errorf("openai/responses: encode reasoning item: %w", err)
 			}
 		}
-		var input responses.ResponseInputItemUnion
-		if err := json.Unmarshal(rawItem, &input); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode provider data item: %w", err)
-		}
-		items = append(items, input.ToParam())
+		// Preserve provider fields and numeric precision without requiring the
+		// input union in this SDK version to recognize the output type.
+		items = append(items, param.Override[responses.ResponseInputItemUnionParam](rawItem))
 	}
 	return items, nil
 }
@@ -845,17 +843,21 @@ func convertStructuredOutput(out *model.StructuredOutput) (responses.ResponseFor
 	return responses.ResponseFormatTextConfigUnionParam{OfJSONSchema: format}, true
 }
 
+func projectResponse(resp *responses.Response, modelName string) (*model.Response, error) {
+	return projectRequestResponse(resp, modelName, nil)
+}
+
 // projectRequestResponse projects a completed response to the request that
 // tools describes. A response that delegates client tool searches is not
 // Done: the caller completes them through CompleteProviderActions.
-func (m *Model) projectRequestResponse(resp *responses.Response, tools *toolPlan) (*model.Response, error) {
+func projectRequestResponse(resp *responses.Response, modelName string, tools *toolPlan) (*model.Response, error) {
 	if resp == nil {
 		return nil, fmt.Errorf("openai/responses: response is nil")
 	}
 	if resp.Status != responses.ResponseStatusCompleted {
 		return nil, fmt.Errorf("openai/responses: response status %q is not completed", resp.Status)
 	}
-	projected, payload, err := m.projectOutput(resp.Output, tools)
+	projected, payload, err := projectOutput(resp.Output, tools)
 	if err != nil {
 		return nil, err
 	}
@@ -868,7 +870,7 @@ func (m *Model) projectRequestResponse(resp *responses.Response, tools *toolPlan
 	if len(resp.Output) > 0 {
 		message.ProviderData = &model.ProviderData{
 			Protocol: responseProvider,
-			Model:    m.name,
+			Model:    modelName,
 			Payload:  payload,
 		}
 	}
@@ -877,7 +879,7 @@ func (m *Model) projectRequestResponse(resp *responses.Response, tools *toolPlan
 		ID:        resp.ID,
 		Object:    model.ObjectTypeChatCompletion,
 		Created:   createdUnix(resp),
-		Model:     firstNonEmpty(m.name, string(resp.Model)),
+		Model:     firstNonEmpty(modelName, string(resp.Model)),
 		Timestamp: time.Now(),
 		Done:      done,
 		Choices: []model.Choice{{
@@ -900,7 +902,7 @@ type projectedOutput struct {
 
 // projectOutput projects native output items. tools maps namespaced function
 // calls back to request tools; without it, such calls cannot be projected.
-func (m *Model) projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) (projectedOutput, json.RawMessage, error) {
+func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) (projectedOutput, json.RawMessage, error) {
 	var out projectedOutput
 	items := make([]json.RawMessage, 0, len(output))
 	var text strings.Builder
@@ -916,7 +918,7 @@ func (m *Model) projectOutput(output []responses.ResponseOutputItemUnion, tools 
 			raw = string(encoded)
 		}
 		encoded := json.RawMessage(raw)
-		native, err := m.output.item(encoded)
+		native, err := readOutputItem(encoded)
 		if err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}

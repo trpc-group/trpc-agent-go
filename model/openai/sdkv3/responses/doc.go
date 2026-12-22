@@ -24,8 +24,7 @@
 // supplies a local keyword handler for the request's deferred candidates.
 // Each Run borrows returned tool objects. The application owns their
 // resources and any bindings it needs to recover across Runs.
-// Native replay preserves hosted search, code interpreter, image generation,
-// and compaction records without scheduling local work. WithReplayOnlyOutputTypes
-// extends this behavior to explicitly named provider records. Replaying output
-// does not enable a tool, request compaction, or handle approval requests.
+// Unrecognized top-level output items are kept in ProviderData and replayed
+// on subsequent Responses requests. They never schedule local work or produce
+// approval decisions. Other protocols apply their own conversion rules.
 package responses

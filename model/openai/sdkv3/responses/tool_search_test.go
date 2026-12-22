@@ -288,7 +288,7 @@ func TestClientToolSearchRejectsInvalidWrappedResults(t *testing.T) {
 			}))
 			plan, err := m.planTools(ctx, request)
 			require.NoError(t, err)
-			response, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+			response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 			require.NoError(t, err)
 
 			messages, err := m.CompleteProviderActions(ctx, request, response)
@@ -314,7 +314,7 @@ func TestToolSearchMapsNamespacedCallsToRequestTools(t *testing.T) {
 	  {"type":"function_call","id":"fc_2","status":"completed","call_id":"c2","namespace":"billing","name":"lookup","arguments":"{}"},
 	  {"type":"function_call","id":"fc_3","status":"completed","call_id":"c3","namespace":"shipping_eta","name":"shipping_eta","arguments":"{}"},
 	  {"type":"function_call","id":"fc_4","status":"completed","call_id":"c4","namespace":"crm","name":"missing","arguments":"{}"}]}`
-	projected, err := m.projectRequestResponse(decodeResponse(t, output), plan)
+	projected, err := projectRequestResponse(decodeResponse(t, output), "gpt-5", plan)
 	require.NoError(t, err)
 	require.True(t, projected.Done, "hosted search completes inside the response")
 	calls := projected.Choices[0].Message.ToolCalls
@@ -386,7 +386,7 @@ func TestClientToolSearchWithNoCandidates(t *testing.T) {
 			m := New("gpt-5", WithClientToolSearch(handler))
 			_, plan, err := m.buildParams(context.Background(), request)
 			require.NoError(t, err)
-			response, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+			response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 			require.NoError(t, err)
 			results, err := m.CompleteProviderActions(context.Background(), request, response)
 			require.NoError(t, err)
@@ -439,7 +439,7 @@ func TestToolSearchPreservesDeferralWithDeclarationOverride(t *testing.T) {
 	m := New("gpt-5", WithClientToolSearch(handler))
 	_, plan, err := m.buildParams(ctx, req)
 	require.NoError(t, err)
-	response, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+	response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 	require.NoError(t, err)
 	results, err := m.CompleteProviderActions(ctx, req, response)
 	require.NoError(t, err)
@@ -473,7 +473,7 @@ func TestClientToolSearchCompletesSearchCalls(t *testing.T) {
 	request := &model.Request{Messages: []model.Message{model.NewUserMessage("orders")}, Tools: tools}
 	_, plan, err := m.buildParams(context.Background(), request)
 	require.NoError(t, err)
-	projected, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+	projected, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 	require.NoError(t, err)
 	require.False(t, projected.Done, "a client search must be completed before the next model step")
 	require.Empty(t, projected.Choices[0].Message.ToolCalls, "a search call is not a function call")
@@ -618,7 +618,7 @@ func TestClientToolSearchUsesReturnedEntries(t *testing.T) {
 	}
 	_, plan, err := m.buildParams(context.Background(), request)
 	require.NoError(t, err)
-	response, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+	response, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 	require.NoError(t, err)
 	results, err := m.CompleteProviderActions(context.Background(), request, response)
 	require.NoError(t, err)
@@ -648,7 +648,7 @@ func TestClientToolSearchHandlerOutcomes(t *testing.T) {
 		request := &model.Request{Messages: []model.Message{model.NewUserMessage("eta")}, Tools: tools}
 		_, plan, err := m.buildParams(context.Background(), request)
 		require.NoError(t, err)
-		projected, err := m.projectRequestResponse(decodeResponse(t, clientSearchOutput), plan)
+		projected, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
 		require.NoError(t, err)
 		return request, projected
 	}
@@ -748,7 +748,7 @@ func TestUnavailableClientSearchDoesNotAnswerWhenToolsAreDisabled(t *testing.T) 
 	ctx := imodelrequest.WithToolsDisabled(context.Background())
 	_, plan, err := m.buildParams(ctx, req)
 	require.NoError(t, err)
-	rsp, err := m.projectRequestResponse(decodeResponse(t, mixed), plan)
+	rsp, err := projectRequestResponse(decodeResponse(t, mixed), "gpt-5", plan)
 	require.NoError(t, err)
 	results, err := m.CompleteProviderActions(ctx, req, rsp)
 	require.ErrorContains(t, err, "client tool search is not configured")

@@ -10,6 +10,7 @@
 package openairesponses_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -17,15 +18,16 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/model"
-	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 )
 
-func TestHostedOutputSurvivesSessionReopen(t *testing.T) {
+func TestUnknownOutputSurvivesSessionReopen(t *testing.T) {
 	const output = `[
         {"type":"reasoning","id":"rs","encrypted_content":"opaque","summary":[]},
+        {"type":"vendor_future_call","status":"vendor_only","execution":"client","call_id":"fake",
+         "name":"weather","content":"opaque","arguments":{"id":"SZ"},"extra":{"n":9007199254740993}},
         {"type":"file_search_call","id":"fs","status":"completed","queries":["forecast"],
-         "results":[{"text":"sunny","vendor_id":9007199254740993}]},
+         "results":[{"text":"sunny","vendor_id":203}]},
         {"type":"code_interpreter_call","id":"ci","status":"failed","outputs":[]},
         {"type":"image_generation_call","id":"ig","status":"completed","result":"AQID"},
         {"type":"web_search_call","status":"completed","name":"weather","arguments":"{}","call_id":"fake"},
@@ -56,25 +58,28 @@ func TestHostedOutputSurvivesSessionReopen(t *testing.T) {
 			require.Len(t, requests, 2)
 			var input []json.RawMessage
 			require.NoError(t, json.Unmarshal(requests[1]["input"], &input))
-			require.Equal(t, []string{"message:user", "reasoning", "file_search_call", "code_interpreter_call",
+			require.Equal(t, []string{"message:user", "reasoning", "vendor_future_call", "file_search_call", "code_interpreter_call",
 				"image_generation_call", "web_search_call", "message:assistant", "message:user"}, inputTypes(inputItems(t, requests[1]["input"])))
 			// The runner may prepend its own instructions before the user message.
-			require.GreaterOrEqual(t, len(input), 8)
-			replayed, err := json.Marshal(input[len(input)-7 : len(input)-1])
+			var want []json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(output), &want))
+			require.GreaterOrEqual(t, len(input), len(want)+2)
+			replayed, err := json.Marshal(input[len(input)-1-len(want) : len(input)-1])
 			require.NoError(t, err)
-			require.JSONEq(t, output, string(replayed))
-			require.Contains(t, string(replayed), "9007199254740993")
+			var compact bytes.Buffer
+			require.NoError(t, json.Compact(&compact, []byte(output)))
+			require.Equal(t, compact.String(), string(replayed))
 		})
 	}
 }
 
-func TestReplayOnlyExtensionAlongsideLocalCall(t *testing.T) {
-	const vendor = `{"type":"vendor_lookup_call","status":"completed","call_id":"v","name":"weather","arguments":"{}","result":{"ok":true}}`
+func TestUnknownOutputAlongsideLocalCall(t *testing.T) {
+	const vendor = `{"type":"vendor_lookup_call","status":"awaiting_provider","call_id":"c","name":"weather","arguments":"{}","result":{"ok":true}}`
 	const local = `{"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"}`
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			server, srv := newSearchServer(t, "["+vendor+","+local+"]", messageOutput("answer", "done"))
-			m := newSearchModel(srv, responses.WithReplayOnlyOutputTypes("vendor_lookup_call"))
+			m := newSearchModel(srv)
 			executions := &searchExecutions{}
 			r := runner.NewRunner("mixed", newSearchAgent(m, executions, stream))
 			defer r.Close()
@@ -93,21 +98,22 @@ func TestReplayOnlyExtensionAlongsideLocalCall(t *testing.T) {
 	}
 }
 
-func TestUnsupportedOutputPreventsPartialDispatch(t *testing.T) {
+func TestInvalidFunctionCallPreventsPartialDispatch(t *testing.T) {
 	const mixed = `[
         {"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"},
-        {"type":"vendor_action","name":"confirm","status":"completed"}
+        {"type":"vendor_action","name":"confirm","status":"completed"},
+        {"type":"function_call","name":"weather","arguments":"{}"}
     ]`
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			server, srv := newSearchServer(t, mixed)
-			m := newSearchModel(srv, responses.WithReplayOnlyOutputTypes("vendor_lookup_call"))
+			m := newSearchModel(srv)
 			executions := &searchExecutions{}
 			r := runner.NewRunner("unrecognized", newSearchAgent(m, executions, stream))
 			defer r.Close()
 			_, failures := runSearch(t, r, model.NewUserMessage("Check the forecast"))
 			require.Len(t, failures, 1)
-			require.Contains(t, failures[0], `unsupported native item type "vendor_action"`)
+			require.Contains(t, failures[0], `empty call_id`)
 			require.Empty(t, executions.executed())
 			require.Len(t, server.requests(), 1)
 		})

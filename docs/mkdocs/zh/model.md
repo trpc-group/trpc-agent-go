@@ -2522,8 +2522,8 @@ billing := staticToolSet{
 - 每次请求都发送客户端维护的完整对话。默认 `store=false`。`WithStore(true)` 只改变提供方侧的存储。在普通的 `LLMAgent` 和 `Runner` 用法中，业务代码不需要读取或修改 `Message.ProviderData`。请把该记录视为敏感的对话状态。注册了 Responses 模型但从未选中它，不会改写已有的旧会话。
 - 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
-- 如果服务端在回答前返回了搜索记录，框架会保留记录和回答的原始顺序，在下一轮 Responses 请求中一并回传。默认保留 `web_search_call`、`file_search_call`、`code_interpreter_call`、`image_generation_call` 和带加密内容的 `compaction`。回放记录不会声明工具、触发本地执行或发起压缩。
-- 如果供应商要求原样回传自定义记录，且无需客户端执行或审批，可在每个读取该会话的 Responses 模型上配置 `responses.WithReplayOnlyOutputTypes("vendor_lookup_call")`。未声明的未知类型默认仍会报错。SDK 已定义的动作保留原有校验。切换到其他协议时，目标适配器可能无法转换这些记录。
+- 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
+- 未识别的顶层输出不会触发本地工具调用或自动审批。如果端点要求客户端进一步处理，业务可以读取原始记录。如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
 - 通过 `previous_response_id` 或 `conversation` 做服务端续接、后台执行和审批交互都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
 - 函数调用由框架中的工具执行器处理，不使用 OpenAI 托管工具。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
 - 终帧输出非空时，如果 `output_item.done` 序列包含函数调用、校验通过，且能按顺序对应终帧中除 `function_call` 外的所有条目，就优先用这批 done；否则用合法的终帧输出。要求完整的是每条入选的调用，不是每个预览都要有 done。比如 A 有 done，B 只有参数增量，终帧是 `[A, B]`，只执行 A。done 是 `[A, B]`，终帧是 `[B, C]`，就按 done 的参数执行 A 和 B，不拼两份清单。终帧输出为空时，所有已观察到的位置都要有对应的 done。
