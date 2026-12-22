@@ -61,17 +61,26 @@ type capturedRequest struct {
 // the HTTP request the adapter produced.
 func captureRequest(t *testing.T, req *model.Request, opts ...Option) capturedRequest {
 	t.Helper()
+	return captureRequestWithContext(context.Background(), t, req, opts...)
+}
+
+func captureRequestWithContext(ctx context.Context, t *testing.T, req *model.Request, opts ...Option) capturedRequest {
+	t.Helper()
 	got := make(chan capturedRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		got <- capturedRequest{body: body, header: r.Header.Clone()}
+		if body["stream"] == true {
+			writeSSE(w, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"r","status":"completed","output":[]}`)
 	}))
 	defer srv.Close()
 	m := New("gpt-5", append([]Option{WithAPIKey("test"), WithBaseURL(srv.URL)}, opts...)...)
-	ch, err := m.GenerateContent(context.Background(), req)
+	ch, err := m.GenerateContent(ctx, req)
 	require.NoError(t, err)
 	for resp := range ch {
 		require.Nil(t, resp.Error)
@@ -272,6 +281,8 @@ func TestToolChoiceContract(t *testing.T) {
 		{name: "hosted tool", requestChoice: map[string]any{"type": "file_search"},
 			wantErr: "unsupported tool_choice object"},
 		{name: "number", modelChoice: 1, wantErr: "unsupported tool_choice value int"},
+		{name: "invalid model choice with override", modelChoice: 1, requestChoice: "none",
+			wantErr: "unsupported tool_choice value int"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var opts []Option
