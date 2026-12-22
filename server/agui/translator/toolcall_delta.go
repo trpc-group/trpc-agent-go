@@ -204,8 +204,20 @@ func (t *translator) deltaToolCallForFinalMessage(
 	position int,
 	toolCall model.ToolCall,
 ) *toolCallDeltaState {
+	// Completed calls may be reordered or omit unfinished previews. Their
+	// positions can change, but an explicit call ID still identifies the stream.
+	if toolCall.ID != "" {
+		state := t.openDeltaToolCallByID(toolCall.ID)
+		if state != nil && state.parentMessageID == parentMessageID && state.choiceIndex == choiceIndex {
+			return state
+		}
+	}
 	key := toolCallDeltaKeyFor(parentMessageID, choiceIndex, position, toolCall)
-	return t.toolCallDeltas[key]
+	state := t.toolCallDeltas[key]
+	if state != nil && state.id != "" && toolCall.ID != "" && state.id != toolCall.ID {
+		return nil
+	}
+	return state
 }
 
 func (t *translator) finishDeltaToolCallWithFinalMessage(

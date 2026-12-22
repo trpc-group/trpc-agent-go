@@ -89,6 +89,20 @@ The calculator performs one addition or multiplication per call. The same
 in-memory session retains the first result for the second turn. Restarting
 the process starts a new session. Nothing is written to disk.
 
+To preview arguments in the streaming calculator, pass
+`responses.WithShowToolCallDelta(true)` to `responses.New` in `tools/main.go`.
+Inside the `streaming && evt.IsPartial` branch of `printEvents`, display each
+fragment separately. Avoid logging sensitive arguments in production.
+
+```go
+for _, call := range choice.Delta.ToolCalls {
+    fmt.Fprintf(w, "Preview %s (%s) %q\n", call.Function.Name, call.ID, call.Function.Arguments)
+}
+```
+
+The argument fragments can be incomplete JSON. The Runner executes only the
+completed calls, even when a preview was visible earlier.
+
 ## Expected interaction
 
 The transcript below is illustrative, not a live run. The two `You:` prompts

@@ -36,6 +36,7 @@ type Model struct {
 	store                     bool
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
+	showToolCallDelta         bool
 	extraFields               map[string]any
 	toolSearch                toolSearchConfig
 }
@@ -65,6 +66,7 @@ func New(name string, opts ...Option) *Model {
 		store:                     o.store,
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
+		showToolCallDelta:         o.showToolCallDelta,
 		extraFields:               o.extraFields,
 		toolSearch:                o.toolSearch,
 	}
@@ -123,7 +125,8 @@ func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *mod
 
 // GenerateContent implements model.Model.
 // The caller must keep draining the channel or cancel ctx, and must not mutate
-// request until the channel closes. Only completed responses contain tool calls.
+// request until the channel closes. WithShowToolCallDelta enables argument
+// previews on partial responses. Only completed responses commit tool calls.
 func (m *Model) GenerateContent(
 	ctx context.Context,
 	request *model.Request,

@@ -37,6 +37,8 @@ const (
 	eventResponseCancelled             = "response.cancelled"
 	eventResponseOutputTextDelta       = "response.output_text.delta"
 	eventResponseRefusalDelta          = "response.refusal.delta"
+	eventResponseOutputItemAdded       = "response.output_item.added"
+	eventResponseFunctionArgsDelta     = "response.function_call_arguments.delta"
 	eventResponseOutputItemDone        = "response.output_item.done"
 	eventResponseReasoningSummaryDelta = "response.reasoning_summary_text.delta"
 	eventResponseReasoningTextDelta    = "response.reasoning_text.delta"
@@ -65,6 +67,9 @@ func (m *Model) handleStreaming(
 	defer raw.Body.Close()
 
 	acc := &streamAccumulator{tools: tools}
+	if m.showToolCallDelta {
+		acc.previews = newToolCallPreviews()
+	}
 	decoder := ssestream.NewDecoder(raw)
 	for decoder.Next() {
 		if ctx.Err() != nil {
@@ -101,11 +106,11 @@ func (m *Model) handleStreaming(
 var errNilStreamBody = errors.New("openai/responses: empty stream body")
 
 type streamAccumulator struct {
-	id      string
-	created int64
-	done    []responses.ResponseOutputItemUnion
-	// tools maps namespaced function calls in the completed response back to
-	// request tools.
+	id       string
+	created  int64
+	done     []responses.ResponseOutputItemUnion
+	previews *toolCallPreviews
+	// tools resolves the same names for previews and completed calls.
 	tools *toolPlan
 }
 
@@ -126,7 +131,19 @@ func handleStreamEvent(
 		return event.Delta == "" || emit(projectPartial(modelName, acc, event.Delta, ""))
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
 		return event.Delta == "" || emit(projectPartial(modelName, acc, "", event.Delta))
+	case eventResponseOutputItemAdded:
+		acc.previews.add(event, acc.tools)
+	case eventResponseFunctionArgsDelta:
+		call := acc.previews.lookup(event, event.ItemID)
+		if call != nil && event.Delta != "" && strings.HasPrefix(event.JSON.Delta.Raw(), `"`) {
+			partial := projectPartial(modelName, acc, "", "")
+			partial.Choices[0].Delta.ToolCalls = []model.ToolCall{call.fragment(event.Delta)}
+			return emit(partial)
+		}
 	case eventResponseOutputItemDone:
+		if call := acc.previews.lookup(event, event.Item.ID); call != nil {
+			call.closed = true
+		}
 		if keepDoneItem(&event.Item) {
 			acc.done = append(acc.done, event.Item)
 		}

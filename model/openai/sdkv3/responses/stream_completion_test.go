@@ -439,11 +439,17 @@ func TestStreamFailureAfterOutputStaysTerminal(t *testing.T) {
 
 func collectStream(t *testing.T, events ...string) []*model.Response {
 	t.Helper()
+	return collectStreamWithOptions(t, nil, events...)
+}
+
+func collectStreamWithOptions(t *testing.T, opts []Option, events ...string) []*model.Response {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeSSE(w, events...)
 	}))
 	t.Cleanup(srv.Close)
-	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0)))
+	base := []Option{WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0))}
+	m := New("gpt-5", append(base, opts...)...)
 	ch, err := m.GenerateContent(context.Background(), &model.Request{
 		Messages:         []model.Message{model.NewUserMessage("hi")},
 		GenerationConfig: model.GenerationConfig{Stream: true},
