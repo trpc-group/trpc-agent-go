@@ -168,6 +168,7 @@ type contextCompactionRebuildPlan struct {
 	contentProcessor             *processor.ContentRequestProcessor
 	tailProcessors               []contextCompactionTailProcessor
 	callLimitFinalizationMessage *model.Message
+	preserveFinalizationTools    bool
 }
 
 type summarySnapshot struct {
@@ -976,9 +977,10 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 	if instruction, ok := calllimit.PreviewForLLM(
 		invocation,
 		invocation.MaxLLMCalls,
-	); ok && rebuildPlan != nil {
+	); ok && rebuildPlan != nil && f.enableContextCompaction {
 		message := model.NewUserMessage(instruction)
 		rebuildPlan.callLimitFinalizationMessage = &message
+		rebuildPlan.preserveFinalizationTools = preservesToolsWhenDisabled(callModel)
 	}
 	llmRequest = f.maybeCompactContextBeforeLLM(
 		ctx,
@@ -1977,10 +1979,7 @@ func (f *Flow) maybeCompactContextBeforeLLM(
 		}
 		return req
 	}
-	decisionRequest := requestWithCallLimitFinalizationMessage(
-		req,
-		rebuildPlan.callLimitFinalizationMessage,
-	)
+	decisionRequest := rebuildPlan.decisionRequest(req)
 	decision := syncCompactContextDecision(
 		ctx,
 		invocation,
@@ -2026,10 +2025,7 @@ func (f *Flow) runContextCompaction(
 	decision contextCompactionDecision,
 ) *model.Request {
 	startedAt := time.Now()
-	decisionRequest := requestWithCallLimitFinalizationMessage(
-		req,
-		rebuildPlan.callLimitFinalizationMessage,
-	)
+	decisionRequest := rebuildPlan.decisionRequest(req)
 	filterKey := invocation.GetEventFilterKey()
 	before := snapshotSummary(invocation.Session, filterKey)
 	emitLatencyDiagnosticEvent(
@@ -2173,10 +2169,7 @@ func (f *Flow) runContextCompaction(
 		return req
 	}
 	usedRebuild = true
-	postDecisionRequest := requestWithCallLimitFinalizationMessage(
-		rebuilt,
-		rebuildPlan.callLimitFinalizationMessage,
-	)
+	postDecisionRequest := rebuildPlan.decisionRequest(rebuilt)
 	postDecision := syncCompactContextDecision(
 		rebuildCtx,
 		invocation,
@@ -2285,17 +2278,19 @@ func cloneRequestForContextCompaction(req *model.Request) *model.Request {
 	return &cloned
 }
 
-func requestWithCallLimitFinalizationMessage(
-	req *model.Request,
-	message *model.Message,
-) *model.Request {
-	if req == nil || message == nil {
+// decisionRequest previews the finalization instruction and visible tools
+// without changing the parent request used for cache-safe summarization.
+func (p *contextCompactionRebuildPlan) decisionRequest(req *model.Request) *model.Request {
+	if req == nil || p.callLimitFinalizationMessage == nil {
 		return req
 	}
 	cloned := *req
+	if !p.preserveFinalizationTools {
+		cloned.Tools = nil
+	}
 	cloned.Messages = append(
 		append([]model.Message(nil), req.Messages...),
-		*message,
+		*p.callLimitFinalizationMessage,
 	)
 	return &cloned
 }
@@ -3117,6 +3112,11 @@ type disabledToolPreserver interface {
 	PreservesToolsWhenDisabled() bool
 }
 
+func preservesToolsWhenDisabled(m model.Model) bool {
+	capability, ok := m.(disabledToolPreserver)
+	return ok && capability.PreservesToolsWhenDisabled()
+}
+
 // enforceCallLimitFinalizationToolFree prevents tool use across callback groups
 // and retry callbacks. Models that disable tool choice keep normal request
 // processing; other models omit tool fields. It is idempotent.
@@ -3271,8 +3271,7 @@ func (f *Flow) runBeforeModelCallbacks(
 	llmRequest *model.Request,
 	callModel model.Model,
 ) (context.Context, *model.Response, error) {
-	capability, ok := callModel.(disabledToolPreserver)
-	preserveTools := ok && capability.PreservesToolsWhenDisabled()
+	preserveTools := preservesToolsWhenDisabled(callModel)
 	ctx = enforceCallLimitFinalizationToolFree(
 		ctx,
 		invocation,
