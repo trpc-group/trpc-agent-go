@@ -764,6 +764,114 @@ func TestClose_ClosesClient(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestExtractEventText_MultipleChoices(t *testing.T) {
+	first := model.NewToolMessage("a", "first", "alpha")
+	empty := model.NewToolMessage("a", "first", "  ")
+	second := model.NewToolMessage("b", "second", "beta")
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "blue seaglass"}
+	answer := model.NewAssistantMessage("answer")
+	part := "gamma"
+	parts := model.Message{ToolID: "c", ContentParts: []model.ContentPart{{Text: &part}}}
+	for _, tc := range []struct {
+		name     string
+		messages []model.Message
+		want     string
+		role     model.Role
+	}{
+		{"ordered", []model.Message{first, second, parts}, "first: alpha\nsecond: beta\ngamma", model.RoleTool},
+		{"empty first", []model.Message{empty, second}, "second: beta", model.RoleTool},
+		{"readable caption", []model.Message{caption, first}, "first: alpha\nblue seaglass", model.RoleTool},
+		{"unrelated result", []model.Message{empty, caption, second}, "second: beta", model.RoleTool},
+		{"caption only", []model.Message{caption, empty}, "", ""},
+		{"attachment without original", []model.Message{caption, second}, "blue seaglass\nsecond: beta", model.RoleTool},
+		{"ordinary candidates", []model.Message{answer, model.NewAssistantMessage("alt")}, "answer", model.RoleAssistant},
+		{"unreadable tool", []model.Message{answer, empty}, "answer", model.RoleAssistant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evt := &event.Event{Response: &model.Response{}}
+			for _, msg := range tc.messages {
+				evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+			}
+			text, role := extractEventText(evt)
+			require.Equal(t, tc.want, text)
+			require.Equal(t, tc.role, role)
+		})
+	}
+}
+
+func TestAsyncIndexEvent_ParallelToolResults(t *testing.T) {
+	evt := &event.Event{ID: "tools", Response: &model.Response{Choices: []model.Choice{
+		{Message: model.NewToolMessage("a", "first", "alpha")},
+		{Message: model.NewToolMessage("b", "second", "beta")},
+	}}}
+	for _, tc := range []struct {
+		name       string
+		embedding  []float64
+		err        error
+		wantVector driver.Value
+	}{
+		{"success", []float64{1, 2}, nil, "[1,2]"},
+		{"rejected input", nil, assert.AnError, nil},
+		{"empty vector", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emb := &mockEmbedder{embedding: tc.embedding, err: tc.err}
+			s, mock, db := newTestService(t, emb)
+			defer db.Close()
+			const base = "first: alpha\nsecond: beta"
+			calls := 0
+			s.opts.indexTextBuilder = func(_ *session.Session, _ *event.Event, text string, role model.Role) string {
+				calls++
+				require.Equal(t, base, text)
+				require.Equal(t, model.RoleTool, role)
+				return "custom " + text
+			}
+			const want = "custom " + base
+			mock.ExpectExec("UPDATE session_events SET").
+				WithArgs(want, "tool", tc.wantVector, "app", "user", "sess", "tools").
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt)
+			require.Equal(t, 1, calls)
+			require.Equal(t, 1, emb.callCount)
+			require.Equal(t, want, emb.lastText)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestAsyncIndexEvent_SingleToolEmbeddingFailure(t *testing.T) {
+	evt := &event.Event{
+		ID: "single-tool",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "first", "alpha")},
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name      string
+		embedding []float64
+		err       error
+	}{
+		{"embedder error", nil, assert.AnError},
+		{"empty embedding", []float64{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emb := &mockEmbedder{embedding: tc.embedding, err: tc.err}
+			s, mock, db := newTestService(t, emb)
+			defer db.Close()
+
+			s.asyncIndexEvent(
+				context.Background(),
+				session.NewSession("app", "user", "sess"),
+				evt,
+			)
+			require.Equal(t, 1, emb.callCount)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 // --- Tests for asyncIndexEvent ---
 
 func TestAsyncIndexEvent_EmptyText(t *testing.T) {

@@ -432,6 +432,122 @@ func TestSearchEvents_FallbackTextAndRoleFromEvent(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestSearchEvents_FallbackTextAndRoleFromParallelToolEvent(t *testing.T) {
+	emb := &mockEmbedder{
+		embedding: []float64{0.1, 0.2, 0.3},
+	}
+	s, mock, db := newTestService(t, emb)
+	defer db.Close()
+
+	evt := event.Event{
+		ID:           "evt-parallel-fallback",
+		InvocationID: "inv-1",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("call-a", "first", "alpha")},
+				{Message: model.NewToolMessage("call-b", "second", "beta")},
+			},
+		},
+	}
+	evtBytes, err := json.Marshal(evt)
+	require.NoError(t, err)
+
+	rows := sqlmock.NewRows(
+		[]string{
+			"app_name", "user_id", "session_id",
+			"session_created_at", "event_created_at",
+			"event", "content_text", "role", "similarity",
+		},
+	).AddRow(
+		"app", "user", "sess-2",
+		time.Now(), time.Now(),
+		evtBytes, "", "", 0.85,
+	)
+
+	mock.ExpectQuery(`SELECT se\.app_name`).
+		WithArgs(anyVectorArg{}, "app", "user", timeArg{}).
+		WillReturnRows(rows)
+
+	results, err := s.SearchEvents(
+		context.Background(),
+		session.EventSearchRequest{
+			Query: "beta",
+			UserKey: session.UserKey{
+				AppName: "app",
+				UserID:  "user",
+			},
+		},
+	)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "first: alpha\nsecond: beta", results[0].Text)
+	assert.Equal(t, model.RoleTool, results[0].Role)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSearchEvents_HybridKeywordHitForNullEmbeddingParallelToolEvent(t *testing.T) {
+	emb := &mockEmbedder{
+		embedding: []float64{0.1, 0.2, 0.3},
+	}
+	s, mock, db := newTestService(t, emb)
+	defer db.Close()
+
+	evt := event.Event{
+		ID:           "evt-parallel-keyword",
+		InvocationID: "inv-2",
+		Response: &model.Response{
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("call-a", "first", "alpha")},
+				{Message: model.NewToolMessage("call-b", "second", "beta")},
+			},
+		},
+	}
+	evtBytes, err := json.Marshal(evt)
+	require.NoError(t, err)
+
+	cols := []string{
+		"app_name", "user_id", "session_id",
+		"session_created_at", "event_created_at",
+		"event", "content_text", "role", "similarity",
+	}
+	denseRows := sqlmock.NewRows(cols)
+	keywordRows := sqlmock.NewRows(cols).AddRow(
+		"app", "user", "sess-2",
+		time.Now(), time.Now(),
+		evtBytes, "first: alpha\nsecond: beta", "tool", 0.65,
+	)
+
+	mock.ExpectQuery(`SELECT se\.app_name`).
+		WithArgs(anyVectorArg{}, "app", "user", timeArg{}).
+		WillReturnRows(denseRows)
+	mock.ExpectQuery(`ts_rank\(se\.search_vector`).
+		WithArgs("beta", "app", "user", timeArg{}).
+		WillReturnRows(keywordRows)
+
+	results, err := s.SearchEvents(
+		context.Background(),
+		session.EventSearchRequest{
+			Query: "beta",
+			UserKey: session.UserKey{
+				AppName: "app",
+				UserID:  "user",
+			},
+			SearchMode: session.SearchModeHybrid,
+			MaxResults: 5,
+		},
+	)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "evt-parallel-keyword", results[0].Event.ID)
+	assert.Equal(t, model.RoleTool, results[0].Role)
+	assert.Equal(t, "first: alpha\nsecond: beta", results[0].Text)
+	require.Len(t, results[0].Event.Choices, 2)
+	assert.Zero(t, results[0].DenseScore)
+	assert.Positive(t, results[0].SparseScore)
+	assert.Positive(t, results[0].Score)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSearchEvents_QueryError(t *testing.T) {
 	emb := &mockEmbedder{
 		embedding: []float64{0.1, 0.2, 0.3},

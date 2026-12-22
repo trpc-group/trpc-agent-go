@@ -12,7 +12,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/pgvector/pgvector-go v0.2.3
 	github.com/stretchr/testify v1.11.1
-	trpc.group/trpc-go/trpc-agent-go v1.13.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.1-0.20261217064629-4b50416844a7
 	trpc.group/trpc-go/trpc-agent-go/storage/postgres v1.6.0
 )
 

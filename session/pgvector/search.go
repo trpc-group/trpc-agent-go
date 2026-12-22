@@ -583,10 +583,8 @@ func compactRoles(roles []model.Role) []string {
 	return out
 }
 
-// updateEventEmbedding updates the matching persisted
-// event row with embedding data. Matching by event
-// identity avoids writing an embedding back to the wrong
-// row when multiple events are persisted concurrently.
+// updateEventEmbedding writes the search text and optional vector to the
+// matching event. An empty embedding leaves the vector column NULL.
 func (s *Service) updateEventEmbedding(
 	ctx context.Context,
 	sess *session.Session,
@@ -595,7 +593,10 @@ func (s *Service) updateEventEmbedding(
 	role string,
 	emb []float64,
 ) error {
-	vector := pgvector.NewVector(toFloat32(emb))
+	var vector any
+	if len(emb) > 0 {
+		vector = pgvector.NewVector(toFloat32(emb))
+	}
 
 	matchExpr := `event = $7::jsonb`
 	matchValue := any("")

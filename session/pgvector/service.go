@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/sqldb"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -1075,6 +1076,27 @@ func shouldPersistEvent(evt *event.Event) bool {
 		!evt.IsPartial && evt.IsValidContent()
 }
 
+// Tool results share an event. A callback caption can help find its
+// readable result, but must never make an empty result searchable.
+func toolIndexText(resp *model.Response) (string, model.Role) {
+	text, role, _ := message.HistoryTranscript(resp)
+	if role != model.RoleTool {
+		return text, role
+	}
+	parts := []string{text}
+	for i := range resp.Choices {
+		msg := &resp.Choices[i].Message
+		body := message.ToolResultForAttachment(msg, resp.Choices)
+		if body == nil || message.HistoryTextLen(body) == 0 {
+			continue
+		}
+		if caption := message.HistoryText(msg); caption != "" {
+			parts = append(parts, caption)
+		}
+	}
+	return strings.Join(parts, "\n"), role
+}
+
 // extractEventText extracts indexable text and role from
 // an event. Returns empty string for events that should
 // not be indexed (tool calls, partials, empty content).
@@ -1084,10 +1106,20 @@ func extractEventText(
 	if !shouldPersistEvent(evt) {
 		return "", ""
 	}
-	if len(evt.Response.Choices) == 0 {
+	choices := evt.Choices
+	if len(choices) == 0 {
 		return "", ""
 	}
-	msg := evt.Response.Choices[0].Message
+	// Preserve the existing first-candidate formatting for ordinary responses.
+	if len(choices) > 1 {
+		for i := range choices {
+			msg := &choices[i].Message
+			if msg.Role == model.RoleTool || msg.ToolID != "" {
+				return toolIndexText(evt.Response)
+			}
+		}
+	}
+	msg := choices[0].Message
 	if len(msg.ToolCalls) > 0 {
 		return "", ""
 	}
@@ -1224,12 +1256,15 @@ func (s *Service) asyncIndexEvent(
 			"pgvector session: embedding failed: %v",
 			err,
 		)
-		return
-	}
-	if len(emb) == 0 {
+		emb = nil
+	} else if len(emb) == 0 {
 		log.WarnfContext(ctx,
 			"pgvector session: empty embedding returned",
 		)
+	}
+	// Combined results can exceed the embedder's input limit. Keep the
+	// full keyword index even when no vector is available for this event.
+	if len(emb) == 0 && (role != model.RoleTool || len(evt.Choices) < 2) {
 		return
 	}
 	if err := s.updateEventEmbedding(
