@@ -1163,20 +1163,24 @@ timeout disables termination; it is disabled by default. Only Streamable HTTP
 clients implementing the SDK's `SessionClient` with a nonempty session ID are
 eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
 capability receive local cleanup only. Failed initialization session cleanup
-remains owned by the SDK.
+remains owned by the SDK. When cleanup is enabled, a delayed failure from an
+older client reuses a healthy replacement established by another reconnect
+instead of retiring it again.
 
 Termination uses the client's existing HTTP headers, before-request hook,
 request handler, factory configuration, and path. It does not retry, even if
 RPC retries are configured. Remote errors, unsupported DELETE (405), and timeout
-do not change local close errors or prevent reconnect. Repeated `Close()` does
-not terminate the same retired client again; failed termination may leave the
+do not change local close errors or directly abort the reconnect sequence.
+Repeated `Close()` does not terminate the same retired client again; failed termination may leave the
 remote session alive until the server expires it.
 
 Final `Close()` has no caller context: its HTTP hook receives a background
 context with the termination timeout and no earlier request context values.
 Use static headers or a hook that can authenticate without those values for
 final cleanup. Reconnect cleanup retains the current caller's context values,
-cancellation, and any earlier deadline. No per-call context or credential
+cancellation, and any earlier deadline. Synchronous cleanup consumes the caller's
+total time budget; if that deadline expires during cleanup, subsequent
+initialization or the retried operation can fail. No per-call context or credential
 snapshot is retained for later cleanup. Termination runs synchronously before
 local close; custom hooks and handlers must honor context cancellation for the
 timeout to bound the attempt. The timeout does not bound local close or waiting

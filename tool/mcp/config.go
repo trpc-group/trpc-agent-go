@@ -141,10 +141,14 @@ func WithMCPOptions(options ...mcp.ClientOption) ToolSetOption {
 // implement mcp.SessionClient and have a nonempty session ID are eligible.
 // Termination is attempted once per retiring client, without retries. Its errors
 // are ignored, and local Close still runs with its existing error behavior.
+// Delayed failures reuse a healthy client established by another reconnect
+// instead of retiring that replacement again.
 //
 // Close uses a background context with the configured timeout, so HTTP hooks
 // cannot observe earlier request context values. Reconnect cleanup uses the
 // caller's context, preserving values, cancellation, and any earlier deadline.
+// Cleanup consumes the caller's total time budget; if that deadline expires,
+// subsequent initialization or the retried operation can fail.
 // Configure static headers or hooks that can authenticate without request values
 // for final Close. Custom HTTP hooks and handlers must honor context cancellation
 // for the timeout to bound cleanup; termination runs synchronously before Close.

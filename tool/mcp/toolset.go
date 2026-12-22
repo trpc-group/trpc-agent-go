@@ -216,6 +216,7 @@ type mcpSessionManager struct {
 	sessionReconnectConfig    *SessionReconnectConfig // Session reconnection configuration
 	sessionTerminationTimeout time.Duration
 	client                    mcp.Connector
+	clientGeneration          uint64 // Advanced when a new client is installed, under mu.
 	mu                        sync.RWMutex
 	connected                 bool
 	initialized               bool
@@ -250,6 +251,7 @@ func (m *mcpSessionManager) connect(ctx context.Context) error {
 	}
 
 	m.client = client
+	m.clientGeneration++
 	m.connected = true
 
 	// Initialize the session.
@@ -375,12 +377,13 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 	var result []mcp.Tool
 
 	// Execute with session reconnection support
-	operationErr := m.executeWithSessionReconnect(ctx, func() error {
+	operationErr := m.executeWithSessionReconnect(ctx, func() (uint64, error) {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
+		generation := m.clientGeneration
 
 		if m.client == nil {
-			return fmt.Errorf("transport is closed")
+			return generation, fmt.Errorf("transport is closed")
 		}
 
 		log.DebugContext(ctx, "Listing tools from MCP server")
@@ -390,12 +393,12 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 		listReq := &mcp.ListToolsRequest{}
 		listResp, listErr := m.client.ListTools(listCtx, listReq)
 		if listErr != nil {
-			return fmt.Errorf("failed to list tools: %w", listErr)
+			return generation, fmt.Errorf("failed to list tools: %w", listErr)
 		}
 
 		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
 		result = listResp.Tools
-		return nil
+		return generation, nil
 	})
 
 	return result, operationErr
@@ -407,12 +410,13 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 	var result *mcp.CallToolResult
 
 	// Execute with session reconnection support
-	operationErr := m.executeWithSessionReconnect(ctx, func() error {
+	operationErr := m.executeWithSessionReconnect(ctx, func() (uint64, error) {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
+		generation := m.clientGeneration
 
 		if m.client == nil {
-			return fmt.Errorf("transport is closed")
+			return generation, fmt.Errorf("transport is closed")
 		}
 
 		log.DebugContext(ctx, "Calling tool", "name", name, "arguments", arguments)
@@ -428,7 +432,7 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 			// Enhanced error with parameter information.
 			enhancedErr := fmt.Errorf("failed to call tool %s: %w", name, callErr)
 			log.ErrorfContext(ctx, "Tool call failed (name=%s, error=%v)", name, callErr)
-			return enhancedErr
+			return generation, enhancedErr
 		}
 
 		log.DebugContext(ctx, "Tool call completed", "name", name, "content_count", len(callResp.Content))
@@ -436,7 +440,7 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 		if len(callResp.Content) == 0 && callResp.StructuredContent != nil {
 			structuredBytes, err := json.Marshal(callResp.StructuredContent)
 			if err != nil {
-				return fmt.Errorf("marshal structured content: %w", err)
+				return generation, fmt.Errorf("marshal structured content: %w", err)
 			}
 			// Create a copy with the marshaled content
 			result = &mcp.CallToolResult{
@@ -448,7 +452,7 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 		} else {
 			result = callResp
 		}
-		return nil
+		return generation, nil
 	})
 
 	// Ensure result is nil on error
@@ -512,11 +516,12 @@ func (m *mcpSessionManager) isConnected() bool {
 
 // executeWithSessionReconnect executes an operation with automatic session reconnection support.
 // Uses per-operation retry strategy: each operation gets independent reconnection attempts.
+// The operation reports its client generation while holding the session read lock.
 // If the operation fails with a session-expired error and session reconnection is enabled,
 // it will attempt to recreate the session and retry the operation up to maxAttempts times.
-func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, operation func() error) error {
+func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, operation func() (uint64, error)) error {
 	// Execute the operation first
-	err := operation()
+	failedGeneration, err := operation()
 	if err == nil {
 		return nil
 	}
@@ -543,7 +548,7 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 			attempt, maxAttempts)
 
 		// Attempt session reconnection.
-		if reconnectErr := m.recreateSession(ctx); reconnectErr != nil {
+		if reconnectErr := m.recreateSession(ctx, failedGeneration); reconnectErr != nil {
 			log.ErrorfContext(ctx, "Session reconnection failed (attempt=%d/%d, reconnect_error=%v, "+
 				"original_error=%v)", attempt, maxAttempts, reconnectErr, err)
 
@@ -562,7 +567,7 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 			attempt)
 
 		// Retry the operation after successful reconnection.
-		err = operation()
+		failedGeneration, err = operation()
 		if err == nil {
 			log.DebugfContext(ctx, "Operation succeeded after session reconnection (attempt=%d)",
 				attempt)
@@ -621,20 +626,28 @@ func (m *mcpSessionManager) shouldAttemptSessionReconnect(err error) bool {
 // recreateSession recreates the MCP session by closing the old connection,
 // creating a new client, and re-initializing the session.
 // Uses singleflight to ensure only one reconnection happens at a time across all goroutines.
-func (m *mcpSessionManager) recreateSession(ctx context.Context) error {
+func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneration uint64) error {
 	// Use singleflight to ensure only one reconnection happens at a time
 	// If multiple goroutines call this simultaneously, only one will execute,
 	// and others will wait for the result
 	_, err, _ := m.reconnectGroup.Do("reconnect", func() (any, error) {
-		return nil, m.doRecreateSession(ctx)
+		return nil, m.doRecreateSession(ctx, failedGeneration)
 	})
 	return err
 }
 
 // doRecreateSession performs the actual session recreation logic.
-func (m *mcpSessionManager) doRecreateSession(ctx context.Context) error {
+func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGeneration uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// A delayed failure must not retire a healthy replacement and delete its
+	// remote state. Keep the existing reconnect behavior when cleanup is disabled.
+	if m.sessionTerminationTimeout > 0 &&
+		(m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http") &&
+		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
+		return nil
+	}
 
 	log.DebugContext(ctx, "Recreating MCP session")
 
@@ -663,6 +676,7 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context) error {
 	}
 
 	m.client = client
+	m.clientGeneration++
 	m.connected = true
 
 	// Re-initialize the session.

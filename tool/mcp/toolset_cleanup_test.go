@@ -1,7 +1,7 @@
 //
 // Tencent is pleased to support the open source community by making trpc-agent-go available.
 //
-// Copyright (C) 2025 Tencent.  All rights reserved.
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	tmcp "trpc.group/trpc-go/trpc-mcp-go"
 )
@@ -39,6 +40,7 @@ type cleanupServer struct {
 	status         int
 	block          bool
 	failCall       atomic.Bool
+	failList       atomic.Bool
 	initCount      atomic.Int32
 	failInitialize atomic.Int32
 }
@@ -82,7 +84,8 @@ func newCleanupServer(t *testing.T, stateless bool) *cleanupServer {
 					return
 				}
 			}
-			if req.Method == "tools/call" && s.failCall.CompareAndSwap(true, false) {
+			if (req.Method == "tools/call" && s.failCall.CompareAndSwap(true, false)) ||
+				(req.Method == "tools/list" && s.failList.CompareAndSwap(true, false)) {
 				http.Error(w, "Session not found or expired", http.StatusNotFound)
 				return
 			}
@@ -763,4 +766,133 @@ func TestToolSet_SessionTerminationCloseDuringReconnect(t *testing.T) {
 	require.Equal(t, []string{ids[0], ids[1]}, s.deleted())
 	require.Equal(t, int32(2), s.initCount.Load())
 	require.Nil(t, ts.sessionManager.client)
+}
+
+// cleanupRecoveryContextKey selects a delayed recovery through the existing
+// context logging callback, after the failed operation releases its read lock.
+type cleanupRecoveryContextKey struct{}
+
+func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
+	for _, operation := range []string{"call", "list"} {
+		for _, tc := range []struct {
+			name             string
+			timeout          time.Duration
+			replacementFails bool
+		}{
+			{name: "default"},
+			{name: "zero"},
+			{name: "negative", timeout: -time.Second},
+			{name: "enabled", timeout: time.Second},
+			{name: "replacement also fails", timeout: time.Second, replacementFails: true},
+		} {
+			t.Run(operation+"/"+tc.name, func(t *testing.T) {
+				s := newCleanupServer(t, false)
+				opts := []ToolSetOption{WithSessionReconnect(2)}
+				if tc.name != "default" {
+					opts = append(opts, WithSessionTermination(tc.timeout))
+				}
+				ts := s.toolSet(opts...)
+				t.Cleanup(func() { _ = ts.Close() })
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, ts.Init(ctx))
+				callable := ts.Tools(ctx)[0].(tool.CallableTool)
+				oldID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+				started, release := make(chan struct{}), make(chan struct{})
+				done := make(chan struct{})
+				var once sync.Once
+				original := log.DebugfContext
+				log.DebugfContext = func(ctx context.Context, format string, args ...any) {
+					if ctx.Value(cleanupRecoveryContextKey{}) == true && strings.HasPrefix(format, "Session expired error detected") {
+						once.Do(func() {
+							close(started)
+							select {
+							case <-release:
+							case <-ctx.Done():
+							}
+						})
+					}
+					original(ctx, format, args...)
+				}
+				t.Cleanup(func() {
+					cancel()
+					<-done
+					log.DebugfContext = original
+				})
+				if operation == "call" {
+					s.failCall.Store(true)
+				} else {
+					s.failList.Store(true)
+				}
+				delayed := make(chan error, 1)
+				go func() {
+					defer close(done)
+					delayedCtx := context.WithValue(ctx, cleanupRecoveryContextKey{}, true)
+					if operation == "call" {
+						_, err := callable.Call(delayedCtx, []byte(`{}`))
+						delayed <- err
+					} else {
+						delayed <- ts.Init(delayedCtx)
+					}
+				}()
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Fatal("delayed recovery did not reach the gate")
+				}
+				// This call fails on the same old client, completes its own
+				// reconnect, and uses the replacement before recovery resumes.
+				s.failCall.Store(true)
+				_, err := callable.Call(ctx, []byte(`{}`))
+				require.NoError(t, err)
+				replacementID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+				require.NotEqual(t, oldID, replacementID)
+				require.Equal(t, http.StatusOK, s.listStatus(t, replacementID))
+				if tc.replacementFails {
+					if operation == "call" {
+						s.failCall.Store(true)
+					} else {
+						s.failList.Store(true)
+					}
+				}
+				close(release)
+				select {
+				case err := <-delayed:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatal("delayed recovery did not complete")
+				}
+				currentID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+				if tc.timeout > 0 && !tc.replacementFails {
+					require.Equal(t, replacementID, currentID, "an old failure must reuse the healthy replacement")
+					require.Equal(t, int32(2), s.initCount.Load())
+					require.Equal(t, []string{oldID}, s.deleted())
+					require.Equal(t, http.StatusOK, s.listStatus(t, replacementID))
+				} else {
+					require.NotEqual(t, replacementID, currentID)
+					require.Equal(t, int32(3), s.initCount.Load())
+					if tc.timeout > 0 {
+						require.Equal(t, []string{oldID, replacementID}, s.deleted(), "a failure on the replacement can still retire it")
+					} else {
+						require.Empty(t, s.deleted())
+						require.Equal(t, http.StatusOK, s.listStatus(t, replacementID), "disabled cleanup preserves local-only reconnect behavior")
+					}
+				}
+				_, err = callable.Call(ctx, []byte(`{}`))
+				require.NoError(t, err)
+				require.NoError(t, ts.Close())
+				require.NoError(t, ts.Close())
+				if tc.timeout > 0 {
+					want := []string{oldID, currentID}
+					if tc.replacementFails {
+						want = []string{oldID, replacementID, currentID}
+					}
+					require.Equal(t, want, s.deleted())
+					sessions, err := s.server.GetActiveSessions()
+					require.NoError(t, err)
+					require.Empty(t, sessions)
+				}
+			})
+		}
+	}
 }
