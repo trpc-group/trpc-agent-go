@@ -61,6 +61,11 @@ export OPENAI_API_KEY="your-api-key-here"
 go run main.go
 ```
 
+Each MCP ToolSet is closed if setup fails, including when a later transport
+cannot initialize. After successful setup, the runner is closed before the
+ToolSets on every chat exit path. The Streamable HTTP ToolSet attempts remote
+session termination with a two-second timeout before releasing its local client.
+
 ## Project Structure
 
 ```
