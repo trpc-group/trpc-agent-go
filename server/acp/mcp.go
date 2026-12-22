@@ -19,6 +19,7 @@ import (
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
+	"golang.org/x/net/http/httpguts"
 
 	internaltool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -288,10 +289,17 @@ func validateMCPServer(
 			return mcpServerConfig{}, err
 		}
 		for _, header := range config.http.Headers {
-			if strings.TrimSpace(header.Name) == "" {
+			headerName := strings.TrimSpace(header.Name)
+			if headerName == "" {
 				return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
 					"mcpServer": name,
 					"header":    "HTTP header name is required",
+				})
+			}
+			if !httpguts.ValidHeaderFieldName(headerName) || !httpguts.ValidHeaderFieldValue(header.Value) {
+				return mcpServerConfig{}, acpsdk.NewInvalidParams(map[string]any{
+					"mcpServer": name,
+					"header":    "HTTP header name or value is invalid",
 				})
 			}
 		}

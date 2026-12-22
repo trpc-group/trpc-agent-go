@@ -236,6 +236,8 @@ ACP `type: "http"` uses MCP Streamable HTTP. ACP `type: "sse"` and ACP-based MCP
 
 HTTP MCP URLs must be absolute HTTP or HTTPS URLs with a nonempty hostname. Configurations such as `http://:8080/mcp` are rejected with `Invalid params` before any MCP server is contacted.
 
+HTTP header names are trimmed and must be valid HTTP field names; values must be valid HTTP field values without CR, LF, or other disallowed control characters. Invalid headers return `Invalid params` before any MCP server is contacted. Empty values and repeated header names remain supported.
+
 All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.
 
 HTTP MCP clients enable the shared `tool/mcp.WithSessionReconnect(3)` policy. If the remote server expires a session, the client can initialize a new session and retry the operation within the same ACP session. Each failed operation allows at most three reconnection attempts. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.

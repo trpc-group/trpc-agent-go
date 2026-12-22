@@ -408,6 +408,47 @@ func TestMCPHTTPMissingHostnameRejectedBeforeConnection(t *testing.T) {
 	}
 }
 
+func TestMCPHTTPInvalidHeadersRejectedBeforeConnection(t *testing.T) {
+	var requests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(remote.Close)
+	for _, test := range []struct {
+		name   string
+		header acpsdk.HttpHeader
+	}{
+		{name: "invalid name", header: acpsdk.HttpHeader{Name: "X Bad", Value: "secret"}},
+		{name: "invalid value", header: acpsdk.HttpHeader{Name: "X-Test", Value: "secret\r\nX-Injected: yes"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, err := New(&testRunner{})
+			require.NoError(t, err)
+			protocolAgent := newProtocolAgent(server)
+			t.Cleanup(protocolAgent.shutdown)
+			ctx, cancel := context.WithTimeout(context.Background(), defaultMCPInitTimeout)
+			defer cancel()
+			response, err := protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
+				Cwd: t.TempDir(),
+				McpServers: []acpsdk.McpServer{
+					{Http: &acpsdk.McpServerHttpInline{Name: "valid", Url: remote.URL + "/mcp"}},
+					{Http: &acpsdk.McpServerHttpInline{
+						Name: "invalid", Url: remote.URL + "/mcp", Headers: []acpsdk.HttpHeader{test.header},
+					}},
+				},
+			})
+			var requestError *acpsdk.RequestError
+			require.ErrorAs(t, err, &requestError)
+			assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+			assert.NotContains(t, err.Error(), "secret")
+			assert.Empty(t, response.SessionId)
+			assert.Empty(t, protocolAgent.sessions)
+			assert.Zero(t, requests.Load())
+		})
+	}
+}
+
 func TestMCPHTTPPromptRecoversExpiredSession(t *testing.T) {
 	for _, test := range []struct {
 		name    string

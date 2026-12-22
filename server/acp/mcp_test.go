@@ -229,6 +229,47 @@ func TestValidateMCPServer(t *testing.T) {
 	}
 }
 
+func TestValidateMCPHTTPHeaders(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		headers []acpsdk.HttpHeader
+		wantErr bool
+	}{
+		{name: "no headers"},
+		{name: "trimmed name", headers: []acpsdk.HttpHeader{{Name: " X-API-Key ", Value: "secret"}}},
+		{name: "empty value", headers: []acpsdk.HttpHeader{{Name: "X-Empty"}}},
+		{name: "tab in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "first\tsecond"}}},
+		{name: "repeated name", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "first"}, {Name: "x-test", Value: "second"}}},
+		{name: "space in name", headers: []acpsdk.HttpHeader{{Name: "X Bad", Value: "secret"}}, wantErr: true},
+		{name: "colon in name", headers: []acpsdk.HttpHeader{{Name: "X:Bad", Value: "secret"}}, wantErr: true},
+		{name: "newline in name", headers: []acpsdk.HttpHeader{{Name: "X\nBad", Value: "secret"}}, wantErr: true},
+		{name: "non-ASCII name", headers: []acpsdk.HttpHeader{{Name: "X-测试", Value: "secret"}}, wantErr: true},
+		{name: "CRLF in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "secret\r\nX-Injected: yes"}}, wantErr: true},
+		{name: "CR in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "secret\r"}}, wantErr: true},
+		{name: "LF in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "secret\n"}}, wantErr: true},
+		{name: "NUL in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "secret\x00"}}, wantErr: true},
+		{name: "DEL in value", headers: []acpsdk.HttpHeader{{Name: "X-Test", Value: "secret\x7f"}}, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config, err := validateMCPServer(acpsdk.McpServer{
+				Http: &acpsdk.McpServerHttpInline{
+					Name: "remote", Url: "https://example.com/mcp", Headers: test.headers,
+				},
+			}, make(map[string]struct{}))
+			if !test.wantErr {
+				require.NoError(t, err)
+				assert.Equal(t, test.headers, config.http.Headers)
+				return
+			}
+			var requestError *acpsdk.RequestError
+			require.ErrorAs(t, err, &requestError)
+			assert.Equal(t, jsonRPCInvalidParamsCode, requestError.Code)
+			assert.Contains(t, err.Error(), "HTTP header name or value is invalid")
+			assert.NotContains(t, err.Error(), "secret")
+		})
+	}
+}
+
 func TestValidateMCPHTTPURL(t *testing.T) {
 	for _, test := range []struct {
 		name    string
