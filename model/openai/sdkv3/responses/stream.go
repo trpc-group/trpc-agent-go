@@ -111,9 +111,10 @@ const streamErrorFallback = "responses stream did not complete"
 // work and the amount of provider text exposed in the terminal error.
 func untypedStreamError(data []byte) *model.Response {
 	const maxEnvelopeBytes = 16 << 10
-	var envelope, detail map[string]json.RawMessage
-	if len(data) > maxEnvelopeBytes || json.Unmarshal(data, &envelope) != nil ||
-		json.Unmarshal(envelope["error"], &detail) != nil {
+	var envelope map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber() // Preserve the exact text of numeric error codes.
+	if len(data) > maxEnvelopeBytes || decoder.Decode(&envelope) != nil {
 		return apiErrorResponse(errMissingStreamEventType)
 	}
 	// A present but unusable discriminator is not an untyped error envelope.
@@ -122,15 +123,16 @@ func untypedStreamError(data []byte) *model.Response {
 			return apiErrorResponse(errMissingStreamEventType)
 		}
 	}
-	// Struct decoding matches keys case-insensitively. Only the named wire
-	// fields are provider diagnostics. Never expose unknown fields.
-	read := func(key string, dst *string) bool {
-		raw := detail[key]
-		return raw == nil || json.Unmarshal(raw, dst) == nil
+	// Read exact field names independently so a malformed field cannot hide the others.
+	detail, _ := envelope["error"].(map[string]any)
+	message, _ := detail["message"].(string)
+	kind, _ := detail["type"].(string)
+	param, _ := detail["param"].(string)
+	code, _ := detail["code"].(string)
+	if n, ok := detail["code"].(json.Number); ok {
+		code = n.String()
 	}
-	var message, kind, code, param string
-	if !read("message", &message) || !read("type", &kind) || !read("code", &code) ||
-		!read("param", &param) || (message == "" && kind == "" && code == "") {
+	if message == "" && kind == "" && code == "" {
 		return apiErrorResponse(errMissingStreamEventType)
 	}
 	result := apiErrorResponse(errors.New(firstNonEmpty(message, streamErrorFallback)))

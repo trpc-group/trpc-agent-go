@@ -1013,12 +1013,13 @@ Missing values remain nil; an error without a message uses a fallback message.
 For an HTTP API error without a nonblank provider message, the fallback
 reports the HTTP status without exposing the raw response body.
 
-If a compatible endpoint sends a top-level `{"error":{...}}` data frame
-without an event `type`, the adapter also recognizes the provider message,
-code, and error type. The JSON field names are case-sensitive. At least one
-of these fields must be present. The adapter checks frames of up to 16 KiB
-and exposes only those fields and the optional parameter. Larger or unrecognized
-untyped frames remain protocol errors, never successful completions.
+If a compatible endpoint sends `{"error":{...}}` without a top-level `type`,
+the stream stops with an error. For frames up to 16 KiB, the adapter reads
+`message`, `type`, `code`, and `param` independently from the error object.
+Field names are case-sensitive. Each field accepts a string. A numeric `code`
+also retains its exact text, so `503` becomes `"503"`. Other values are ignored.
+Larger frames and frames without a usable `message`, `type`, or `code` keep
+the missing event type error.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.
