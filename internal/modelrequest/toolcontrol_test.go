@@ -22,6 +22,15 @@ func TestToolsDisabled(t *testing.T) {
 	require.True(t, ToolsDisabled(WithToolsDisabled(context.Background())))
 }
 
+func TestSummaryGenerationDoesNotDisableToolsForOtherAdapters(t *testing.T) {
+	ctx := context.Background()
+	summary := WithSummaryGeneration(ctx)
+	require.False(t, IsSummaryGeneration(ctx))
+	require.True(t, IsSummaryGeneration(summary))
+	require.False(t, ToolsDisabled(summary))
+	require.True(t, ToolsDisabled(WithSummaryGeneration(WithToolsDisabled(ctx))))
+}
+
 func TestDeleteToolControlFields(t *testing.T) {
 	fields := map[string]any{
 		"tool_choice":         "required",

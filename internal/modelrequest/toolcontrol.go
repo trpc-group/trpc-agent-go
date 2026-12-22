@@ -49,6 +49,23 @@ func ToolsDisabled(ctx context.Context) bool {
 	return disabled
 }
 
+type summaryGenerationKey struct{}
+
+// WithSummaryGeneration marks the session summarizer's model call. Adapters
+// can prevent tool use while preserving the parent request's tool definitions.
+func WithSummaryGeneration(ctx context.Context) context.Context {
+	return context.WithValue(ctx, summaryGenerationKey{}, true)
+}
+
+// IsSummaryGeneration reports whether the model is generating a session summary.
+func IsSummaryGeneration(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	summary, _ := ctx.Value(summaryGenerationKey{}).(bool)
+	return summary
+}
+
 // DeleteToolControlFields removes provider-specific fields that can declare or
 // force tool use.
 func DeleteToolControlFields(fields map[string]any) {

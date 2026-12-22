@@ -136,7 +136,11 @@ llm := responses.New("gpt-5.4",
   `WithExtraFields` sets request fields. For example, use
   `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
   to require a web search for that request. A model-level choice applies to
-  every step. A tool-free finalization omits the declaration and choice.
+  each ordinary step. The provider validates values such as `SearchContextSize`.
+- If the built-in session summarizer's request includes tools, the adapter
+  keeps their definitions for prefix caching and sets `tool_choice` to `"none"`.
+  This overrides any forced search from the parent request or the model.
+  Summaries without tools and tool-free finalization omit `tool_choice`.
 - The provider may use search queries derived from the conversation. Local
   function permissions and callbacks do not intercept hosted searches.
   Select a model without web search for runs that must not offer it.

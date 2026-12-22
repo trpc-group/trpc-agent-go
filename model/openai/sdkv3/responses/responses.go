@@ -142,7 +142,7 @@ func (m *Model) GenerateContent(
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := m.requestOptions(ctx, request)
+	reqOpts := m.requestOptions(ctx, request, len(params.Tools) > 0)
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -208,9 +208,10 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(ctx context.Context, request *model.Request) []option.RequestOption {
+func (m *Model) requestOptions(ctx context.Context, request *model.Request, hasTools bool) []option.RequestOption {
 	var opts []option.RequestOption
-	disabled := modelrequest.ToolsDisabled(ctx)
+	summary := modelrequest.IsSummaryGeneration(ctx)
+	disabled := modelrequest.ToolsDisabled(ctx) || (summary && !hasTools)
 	// A complete request choice is already in the typed parameters. Do not
 	// allow model-level JSON paths to patch it after serialization.
 	_, replaceChoice := request.ExtraFields[extraFieldToolChoice]
@@ -232,13 +233,14 @@ func (m *Model) requestOptions(ctx context.Context, request *model.Request) []op
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
-	// SDK options can reintroduce tool controls after serialization.
-	// During finalization, clear the Responses fields for tool declarations,
-	// tool choice, and parallel calls. The shared ExtraFields filter also
-	// recognizes keys from other APIs.
+	// Apply these controls last so SDK options and extra fields cannot
+	// force a tool call during finalization or summary generation.
 	if disabled {
 		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
 			option.WithJSONDel("parallel_tool_calls"))
+	} else if summary {
+		// Keep the tool definitions in the cacheable prefix of a summary fork.
+		opts = append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
 	}
 	return opts
 }

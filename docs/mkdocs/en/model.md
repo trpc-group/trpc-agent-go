@@ -2512,6 +2512,10 @@ shows how to read them with `-web-search`. Web search does not produce local
 `Message.ToolCalls`. Select a model without it when a user must not be offered web access.
 Use a root module that recognizes `web_search_call` for both new and saved messages.
 
+If a request from the built-in session summarizer includes tools, the Responses adapter
+keeps their definitions for prefix caching and sets `tool_choice` to `"none"`.
+This overrides a forced web search from the parent request or the model.
+
 ### Restrict tool choice for a run
 
 If the agent has both `lookup_invoice` and `submit_expense`, allow the model

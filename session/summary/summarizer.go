@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -1672,7 +1673,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 			return result
 		}
 		s.recordReportCall(ctx, request, result.mode)
-		responseChan, err = s.model.GenerateContent(ctx, request)
+		responseChan, err = s.model.GenerateContent(modelrequest.WithSummaryGeneration(ctx), request)
 		if err != nil {
 			result.err = fmt.Errorf(
 				"failed to generate summary: %w",

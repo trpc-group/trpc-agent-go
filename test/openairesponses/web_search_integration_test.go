@@ -10,10 +10,12 @@
 package openairesponses_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
@@ -21,6 +23,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+	"trpc.group/trpc-go/trpc-agent-go/session/summary"
 )
 
 func TestRunnerWebSearchSurvivesSQLiteReopen(t *testing.T) {
@@ -89,6 +93,63 @@ func TestRunnerWebSearchSurvivesSQLiteReopen(t *testing.T) {
 			replayed, err := json.Marshal(items[lastUser-len(original) : lastUser])
 			require.NoError(t, err)
 			require.JSONEq(t, output, string(replayed))
+		})
+	}
+}
+
+func TestRunnerWebSearchSummaryDisablesToolCalls(t *testing.T) {
+	for _, fork := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cacheSafeFork=%v", fork), func(t *testing.T) {
+			server, srv := newSearchServer(t, messageOutput("answer", "Forecast"), messageOutput("summary", "Brief"))
+			force := map[string]any{"tool_choice": map[string]any{"type": "web_search"}}
+			opts := []responses.Option{responses.WithHostedTools(responses.WebSearch{})}
+			var agentOpts []llmagent.Option
+			if fork {
+				// Only the main request forces a search. The fork inherits its extra fields.
+				callbacks := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					args.Request.ExtraFields = force
+					return nil, nil
+				})
+				agentOpts = append(agentOpts, llmagent.WithModelCallbacks(callbacks))
+			} else {
+				// A standalone summary still shares the model's default choice.
+				opts = append(opts, responses.WithExtraFields(force))
+			}
+			m := newSearchModel(srv, opts...)
+			done := make(chan string, 1)
+			summarizer := summary.NewSummarizer(m,
+				summary.WithCacheSafeForking(fork),
+				summary.WithPostSummaryHook(func(in *summary.PostSummaryHookContext) error {
+					done <- in.Summary
+					return nil
+				}))
+			svc := inmemory.NewSessionService(inmemory.WithSummarizer(summarizer),
+				inmemory.WithCascadeFullSessionSummary(false))
+			defer svc.Close()
+			a := newSearchAgent(m, &searchExecutions{}, false, agentOpts...)
+			r := runner.NewRunner("search", a, runner.WithSessionService(svc))
+			defer r.Close()
+			events, failures := runSearch(t, r, model.NewUserMessage("Check the forecast"))
+			require.Empty(t, failures)
+			require.Equal(t, "Forecast", finalText(events))
+			select {
+			case text := <-done:
+				require.Equal(t, "Brief", text)
+			case <-time.After(5 * time.Second):
+				t.Fatal("automatic summary did not complete")
+			}
+
+			requests := server.requests()
+			require.Len(t, requests, 2)
+			require.JSONEq(t, `{"type":"web_search"}`, string(requests[0]["tool_choice"]))
+			require.Contains(t, toolSummary(t, requests[0]["tools"]), "function:weather")
+			require.Contains(t, toolSummary(t, requests[0]["tools"]), "web_search")
+			if fork {
+				require.JSONEq(t, string(requests[0]["tools"]), string(requests[1]["tools"]))
+			} else {
+				require.JSONEq(t, `[{"type":"web_search"}]`, string(requests[1]["tools"]))
+			}
+			require.JSONEq(t, `"none"`, string(requests[1]["tool_choice"]))
 		})
 	}
 }

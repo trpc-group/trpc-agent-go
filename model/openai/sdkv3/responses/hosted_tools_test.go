@@ -29,6 +29,9 @@ func TestWebSearchDeclaration(t *testing.T) {
 	require.NotContains(t, got.body, "tool_choice")
 	require.NotContains(t, captureRequest(t, req, enabled, WithHostedTools()).body, "tools")
 
+	got = captureRequest(t, req, WithHostedTools(WebSearch{SearchContextSize: "provider-specific"}))
+	requireJSONField(t, `[{"type":"web_search","search_context_size":"provider-specific"}]`, got.body["tools"])
+
 	live := false
 	filters := &WebSearchFilters{AllowedDomains: []string{"go.dev"}, BlockedDomains: []string{"example.org"}}
 	location := &WebSearchUserLocation{City: "London", Country: "GB", Region: "England", Timezone: "Europe/London"}

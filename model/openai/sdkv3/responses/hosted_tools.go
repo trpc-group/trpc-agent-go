@@ -32,8 +32,9 @@ type hostedTools struct {
 
 // WithHostedTools snapshots the provider tools to offer alongside local tools.
 // The last WithHostedTools option wins. Passing no tools clears the list.
-// A nil tool or invalid configuration causes GenerateContent to return an
-// error before sending a request.
+// GenerateContent rejects nil tools, reserved keys in tool ExtraFields, and
+// JSON encoding errors before sending a request. The provider validates
+// parameter values such as WebSearch.SearchContextSize.
 func WithHostedTools(tools ...HostedTool) Option {
 	var config hostedTools
 	for i, t := range tools {
