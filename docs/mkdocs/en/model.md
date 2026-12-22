@@ -2416,6 +2416,12 @@ for WAV or MP3. A function can return `model.ToolResultContent` by value
 with a `ContentTypeAudio` part. Both paths send `input_audio`.
 Function audio stays in the original `function_call_output`.
 
+For tools that return audio or video, omit `function.WithResultFormatter`
+to preserve the media in `model.ToolResultContent`. In `LLMAgent`, a formatter
+takes precedence and produces a text-only default message. To keep the
+formatter, use `ToolResultMessages` to return a `model.RoleTool` message with
+the media parts from `in.Result` and `ToolID` set to `in.ToolCallID`.
+
 Choose one video mode per request. The model, project and endpoint need
 access to the video tool.
 

@@ -2352,6 +2352,11 @@ go run ./tools -streaming=false
 普通工具按值返回 `model.ToolResultContent`，将音频放在 `ContentTypeAudio` 对应的 `Audio` 字段。
 两条路径都使用 `input_audio`。工具音频保留在原 `function_call_output` 内。
 
+工具通过 `model.ToolResultContent` 返回音频或视频引用时，建议省去 `function.WithResultFormatter`。
+`LLMAgent` 会优先使用格式化器，默认工具消息里只剩格式化后的文本。
+如果需要保留格式化器，可在 `ToolResultMessages` 回调中从 `in.Result` 取出媒体片段，
+放入 `model.RoleTool` 消息的 `ContentParts`，并将 `ToolID` 设为 `in.ToolCallID`。
+
 视频有两种读取方式，单次请求只能使用一种。模型、项目和网关需要开通对应能力。
 
 | 素材来源 | 业务写法 | 读取方 |

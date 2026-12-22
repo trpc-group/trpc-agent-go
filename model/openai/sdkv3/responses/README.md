@@ -116,7 +116,8 @@ background execution, approval interactions, `conversation`,
 
 Use `msg.AddAudioData(wavBytes, "wav")` or `msg.AddAudioFilePath(path)`
 for a user recording. For a function result, return
-`model.ToolResultContent` by value with an explicit audio part.
+`model.ToolResultContent` by value with an explicit audio part. If the tool
+uses a formatter, see [tool result formatters](#tool-result-formatters).
 
 ```go
 return model.ToolResultContent{
@@ -209,6 +210,18 @@ and `call_id`. No tool text becomes a user instruction.
 Plain IDs in text or JSON never attach media. Reusing a retained version
 in another tool result does not attach it again. Returning a hosted
 `FileID` from a function is unsupported.
+
+### Tool result formatters
+
+In `LLMAgent`, `function.WithResultFormatter` takes precedence over
+`model.ToolResultContent`. The default tool message contains only the
+formatted text, so the model receives no audio or video reference.
+
+Omit the formatter to send the media parts automatically. To keep the
+formatter, use a `ToolResultMessages` callback. Read the original parts from
+`in.Result` and return a `model.RoleTool` message with those `ContentParts`
+and `ToolID` set to `in.ToolCallID`. The callback replaces the default
+message, so include any formatted text you want to keep as a text part.
 
 ### Completion and replay
 
