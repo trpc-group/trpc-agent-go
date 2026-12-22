@@ -228,6 +228,8 @@ ACP 客户端可以在 `session/new` 中传入会话级 MCP server 配置。当�
 
 关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close` 才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能将该响应视为全部 MCP 资源已经释放的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。
 
+HTTP MCP 客户端显式启用远端会话终止，在本地关闭或重连替换之前进行一次尽力而为的尝试，超时为两秒。DELETE 复用已配置的 headers 和同源重定向保护。没有会话 ID 的服务只进行本地清理。远端错误、不支持 DELETE（405）或超时不会让本地成功关闭变成失败；`session/close` 成功确认的是本地 ToolSet 关闭，不保证远端会话已删除。终止失败的远端会话可能保留到服务端将其过期。
+
 Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的 server 前缀暴露。例如，名为 `demo` 的 MCP server 提供 `greet` 工具时，模型看到的工具名称为 `demo_greet`。
 
 所有会话 MCP server 和 ACP 客户端文件工具之间的工具名称也必须唯一。发现重名时会拒绝创建会话，并关闭已经启动的 MCP server。

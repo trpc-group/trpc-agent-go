@@ -228,6 +228,8 @@ For each supported server, the ACP server:
 
 The close wait is bounded. `session/close` returns successfully only after all session MCP toolsets report successful closure. A close failure or timeout returns `session_close_failed`, so the client must not treat that response as confirmation that all MCP resources have been released. Connection shutdown applies the same cleanup without returning a per-session response.
 
+HTTP MCP clients opt into best-effort remote session termination with a two-second timeout before local close or reconnect replacement. They reuse configured headers and the same-origin redirect protection for DELETE. Servers without a session ID receive local cleanup only. Remote errors, unsupported DELETE (405), or timeout do not make an otherwise successful local close fail; successful `session/close` confirms local toolset closure, not remote session deletion. Failed termination can leave the remote session alive until the server expires it.
+
 Server names are normalized and must be unique within a session. Tool names are exposed through the normalized server prefix. For example, an MCP server named `demo` with a `greet` tool exposes `demo_greet` to the model.
 
 Tool names must also be unique across all session MCP servers and ACP client file tools. A collision rejects session creation and closes any MCP servers that were already started.

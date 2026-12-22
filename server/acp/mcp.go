@@ -29,8 +29,9 @@ import (
 )
 
 const (
-	defaultMCPInitTimeout  = 30 * time.Second
-	maxMCPTransportTimeout = 24 * time.Hour
+	defaultMCPInitTimeout               = 30 * time.Second
+	defaultMCPSessionTerminationTimeout = 2 * time.Second
+	maxMCPTransportTimeout              = 24 * time.Hour
 )
 
 type mcpServerConfig struct {
@@ -370,7 +371,10 @@ func (c mcpServerConfig) toolSetOptions() []toolmcp.ToolSetOption {
 	if c.http == nil {
 		return options
 	}
-	options = append(options, toolmcp.WithSessionReconnect(3))
+	options = append(options,
+		toolmcp.WithSessionReconnect(3),
+		toolmcp.WithSessionTermination(defaultMCPSessionTerminationTimeout),
+	)
 	mcpOptions := []tmcp.ClientOption{
 		tmcp.WithClientGetSSEEnabled(false),
 		// Stateful transports add session headers even without static headers.
