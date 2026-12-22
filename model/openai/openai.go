@@ -13,6 +13,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2775,7 +2776,10 @@ func finalToolCallID(id string) string {
 	if id != "" {
 		return id
 	}
-	return "auto_call_" + uuid.NewString()
+	// Encode all 16 bytes without padding so the prefixed ID fits gateways
+	// that accept at most 40 characters when tool calls are replayed.
+	u := uuid.New()
+	return "auto_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(u[:])
 }
 
 // processAccumulatedToolCalls processes accumulated tool calls.

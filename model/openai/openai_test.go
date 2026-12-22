@@ -12,6 +12,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -4228,17 +4229,22 @@ func requireGeneratedToolCallID(t *testing.T, id string) {
 	t.Helper()
 	suffix, ok := strings.CutPrefix(id, "auto_call_")
 	require.True(t, ok, "missing fallback ID prefix in %q", id)
-	parsed, err := uuid.Parse(suffix)
+	require.Len(t, id, 36)
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(suffix)
+	require.NoError(t, err)
+	parsed, err := uuid.FromBytes(raw)
 	require.NoError(t, err)
 	require.Equal(t, uuid.Version(4), parsed.Version())
 }
 
 func TestMissingToolCallIDsAcrossCompletions(t *testing.T) {
 	m := New("test", WithAPIKey("test-key"))
+	const longID = "auto_call_6ec8972c-132b-4a4b-942b-29615ca882c9"
 	fn := openai.ChatCompletionMessageToolCallFunction{Name: "lookup", Arguments: "{}"}
 	completion := openai.ChatCompletion{Choices: []openai.ChatCompletionChoice{{
 		Message: openai.ChatCompletionMessage{ToolCalls: []openai.ChatCompletionMessageToolCall{
-			{Function: fn}, {Function: fn}, {ID: "auto_call_0", Function: fn},
+			{Function: fn}, {Function: fn},
+			{ID: "auto_call_0", Function: fn}, {ID: longID, Function: fn},
 		}},
 	}}}
 	seen := make(map[string]bool)
@@ -4249,7 +4255,8 @@ func TestMissingToolCallIDsAcrossCompletions(t *testing.T) {
 			m.createResponseFromCompletion(&completion).Choices[0].Message.ToolCalls,
 			m.processAccumulatedToolCalls(acc, nil, nil),
 		} {
-			require.Len(t, calls, 3)
+			require.Len(t, calls, 4)
+			require.Equal(t, longID, calls[3].ID, "preserve long provider IDs")
 			require.Equal(t, "auto_call_0", calls[2].ID, "preserve even a fallback-looking provider ID")
 			for _, call := range calls[:2] {
 				requireGeneratedToolCallID(t, call.ID)

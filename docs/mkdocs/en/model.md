@@ -2281,9 +2281,13 @@ keeps the stream clean for typical chat UIs that only render assistant text.
 
 In streaming and non-streaming Chat Completions, the adapter keeps each
 provider-supplied tool call ID. If the ID is missing or empty, the completed
-call gets a fresh `auto_call_<UUID>`. Earlier versions used the position in
-the response, which can repeat across turns. Treat the ID as opaque and
-return it unchanged with the tool result.
+call gets a fresh ID prefixed with `auto_call_`. The adapter currently encodes
+a UUID in unpadded Base32 for a total of 36 characters including the prefix.
+If you use a custom gateway, check that it accepts these IDs in the message
+history. Plugins may rewrite IDs before tool execution.
+
+Earlier versions used the call position, which can repeat across turns.
+Treat the final ID as opaque and return it unchanged with the tool result.
 
 For advanced use cases (for example, when the model streams document content
 inside tool arguments and you need to display it incrementally), you can turn

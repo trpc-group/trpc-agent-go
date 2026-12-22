@@ -12,8 +12,8 @@ This example shows how to attach the official `toolcallid` plugin to one real `l
   - runner event stream tool call and tool result messages
 
 If the Chat Completions provider omits a tool call ID or returns an empty
-string, the OpenAI adapter assigns a fresh `auto_call_<UUID>` when the call
-is complete. Streaming deltas may still have empty IDs.
+string, the OpenAI adapter assigns a fresh ID with the `auto_call_` prefix
+when the call is complete. Streaming deltas may still have empty IDs.
 
 In this example, the `toolcallid` plugin rewrites both provider-supplied and
 adapter-generated IDs in `AfterModel`. The tool execution context, tool call
