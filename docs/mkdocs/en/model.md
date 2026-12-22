@@ -2486,8 +2486,9 @@ must both include support for Responses history projection.
 
 For streaming and non-streaming calls, the Gemini adapter keeps every nonempty
 function call ID supplied by the provider. If the ID is missing or empty, the
-adapter generates a random ID prefixed with `gemini_call_`. Older versions used
-a counter that restarted with each process. When returning an external tool
+adapter encodes 16 random bytes in unpadded Base32. The generated ID is 38
+characters long including the `gemini_call_` prefix. Older versions used a
+counter that restarted with each process. When returning an external tool
 result, use the exact ID from the call event, including for older sessions.
 
 - **Runner with an LLMAgent.** With `agent.WithResume(true)`, the agent checks

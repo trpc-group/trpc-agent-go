@@ -11,6 +11,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2352,10 +2353,20 @@ func TestModel_convertContentBlock_SyntheticFunctionCallID(t *testing.T) {
 
 	require.Len(t, msg.ToolCalls, 1)
 	tc := msg.ToolCalls[0]
-	require.NotEmpty(t, tc.ID, "ID must be non-empty when Vertex AI omits FunctionCall.ID")
-	require.True(t, strings.HasPrefix(tc.ID, "gemini_call_"))
-	require.LessOrEqual(t, len(tc.ID), 40)
+	requireGeneratedFunctionCallID(t, tc.ID)
 	require.Equal(t, "my_tool", tc.Function.Name)
+}
+
+func requireGeneratedFunctionCallID(t *testing.T, id string) {
+	t.Helper()
+	suffix, ok := strings.CutPrefix(id, "gemini_call_")
+	require.True(t, ok)
+	require.Len(t, id, 38)
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	raw, err := enc.DecodeString(suffix)
+	require.NoError(t, err)
+	require.Len(t, raw, 16)
+	require.Equal(t, suffix, enc.EncodeToString(raw))
 }
 
 func TestModel_StreamingFunctionCallIDs(t *testing.T) {
@@ -2371,9 +2382,9 @@ func TestModel_StreamingFunctionCallIDs(t *testing.T) {
 	chunk := m.buildChunkResponse(rsp)
 	calls := chunk.Choices[0].Delta.ToolCalls
 	require.Len(t, calls, 3)
-	require.NotEmpty(t, calls[0].ID)
+	requireGeneratedFunctionCallID(t, calls[0].ID)
 	require.Equal(t, supplied, calls[1].ID)
-	require.NotEmpty(t, calls[2].ID)
+	requireGeneratedFunctionCallID(t, calls[2].ID)
 	require.NotEqual(t, calls[0].ID, calls[2].ID)
 
 	var acc Accumulator
@@ -2388,7 +2399,8 @@ func TestModel_StreamingFunctionCallIDs(t *testing.T) {
 func TestModel_convertContentBlock_PreservesExistingFunctionCallID(t *testing.T) {
 	m := &Model{}
 
-	const wantID = "call-abc-123"
+	// The length limit applies only to generated IDs.
+	const wantID = "call-6ec8972c-132b-4a4b-942b-29615ca882c9"
 	candidates := []*genai.Candidate{
 		{
 			Content: genai.NewContentFromParts([]*genai.Part{

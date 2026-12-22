@@ -13,6 +13,7 @@ package gemini
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -464,6 +465,14 @@ func (m *Model) handleStreamingResponse(
 	sendTerminalResponse(finalResponse)
 }
 
+// A session can span processes, so a counter could reuse a pending call's ID.
+// Encoding 16 random bytes keeps the prefixed ID at 38 characters on replay.
+func newFunctionCallID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return "gemini_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:])
+}
+
 // convertContentBlock builds a single assistant message from Gemini Candidate.
 func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Message, string) {
 	var (
@@ -493,11 +502,9 @@ func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Messag
 					if part.FunctionCall.Args != nil {
 						args, _ = json.Marshal(part.FunctionCall.Args)
 					}
-					// Gemini may omit the ID. A persisted session can span multiple
-					// processes, so a local counter could reuse a pending call's ID.
 					id := part.FunctionCall.ID
 					if id == "" {
-						id = "gemini_call_" + rand.Text()
+						id = newFunctionCallID()
 					}
 					toolCall := model.ToolCall{
 						ID: id,
