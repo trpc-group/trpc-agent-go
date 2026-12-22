@@ -325,9 +325,14 @@ Behavior summary:
 
 - The route is stored in session state as a stable agent path, not by
   mutating message roles.
-- It is consumed once, right before the next user turn starts. If appending
-  the reply fails before any part of it is saved, Runner tries to restore
-  the route for a retry.
+- The route is consumed once, right before the next user turn starts. If
+  appending the reply fails, Runner tries to restore the route unless any
+  part of the reply was stored or accepted for asynchronous persistence by
+  a built-in session service.
+- The in-memory service restores the route only if it is still empty at
+  write time. With services that lack `UpdateSessionStateIfEmpty`, the check
+  and write are separate. Serialize turns for the same session to avoid
+  overwriting a newer route.
 - `agent.WithAgent(...)` and `agent.WithAgentByName(...)` still take
   precedence.
 - If the recorded Agent path no longer exists, Runner clears the stale route

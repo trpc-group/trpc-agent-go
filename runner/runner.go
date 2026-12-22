@@ -742,6 +742,7 @@ func (r *runner) Run(
 		runnerLatencySpanPersistTurn,
 		runnerSessionAttrs(sessionKey, currentTurnSession)...,
 	)
+	persistCtx = trackReplyAppends(persistCtx, consumedRoute)
 	if err := r.persistCurrentTurnMessages(
 		persistCtx,
 		currentTurnSession,

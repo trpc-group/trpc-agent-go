@@ -11,8 +11,33 @@
 package hook
 
 import (
+	"context"
+	"sync"
+
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
+
+type acceptedAppendsKey struct{}
+
+// TrackAcceptedAppends records event IDs accepted by the terminal append,
+// including asynchronous writes that may not yet be visible to readers.
+func TrackAcceptedAppends(ctx context.Context) context.Context {
+	return context.WithValue(ctx, acceptedAppendsKey{}, &sync.Map{})
+}
+
+// HasAcceptedAppend reports whether a tracked event ID matches the predicate.
+func HasAcceptedAppend(ctx context.Context, matches func(string) bool) bool {
+	accepted, _ := ctx.Value(acceptedAppendsKey{}).(*sync.Map)
+	if accepted == nil {
+		return false
+	}
+	var found bool
+	accepted.Range(func(id, _ any) bool {
+		found = matches(id.(string))
+		return !found
+	})
+	return found
+}
 
 // RunAppendEventHooks executes AppendEvent hooks chain.
 // The final hook performs the actual storage operation.
@@ -37,7 +62,14 @@ func RunAppendEventHooks(
 		if idx >= len(allHooks) {
 			return nil
 		}
-		return allHooks[idx](ctx, func() error { return run(idx + 1) })
+		err := allHooks[idx](ctx, func() error { return run(idx + 1) })
+		// An outer hook can still return an error after next succeeds.
+		if idx == len(hooks) && err == nil && ctx != nil && ctx.Context != nil && ctx.Event != nil {
+			if accepted, ok := ctx.Context.Value(acceptedAppendsKey{}).(*sync.Map); ok {
+				accepted.Store(ctx.Event.ID, struct{}{})
+			}
+		}
+		return err
 	}
 	return run(0)
 }

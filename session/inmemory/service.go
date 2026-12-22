@@ -653,6 +653,17 @@ func (s *SessionService) UpdateUserState(ctx context.Context, userKey session.Us
 // Keys with app: or user: prefixes are not allowed (use UpdateAppState/UpdateUserState instead).
 // Keys with temp: prefix are allowed as they represent session-scoped ephemeral state.
 func (s *SessionService) UpdateSessionState(ctx context.Context, key session.Key, state session.StateMap) error {
+	return s.updateSessionState(key, state, false)
+}
+
+// UpdateSessionStateIfEmpty atomically applies the update only if every supplied
+// key is absent or has a zero-length value. A skipped update returns nil.
+// The same key restrictions and errors as UpdateSessionState apply.
+func (s *SessionService) UpdateSessionStateIfEmpty(ctx context.Context, key session.Key, state session.StateMap) error {
+	return s.updateSessionState(key, state, true)
+}
+
+func (s *SessionService) updateSessionState(key session.Key, state session.StateMap, onlyIfEmpty bool) error {
 	if err := key.CheckSessionKey(); err != nil {
 		return err
 	}
@@ -685,6 +696,14 @@ func (s *SessionService) UpdateSessionState(ctx context.Context, key session.Key
 		}
 		if strings.HasPrefix(k, session.StateUserPrefix) {
 			return fmt.Errorf("memory session service update session state failed: %s is not allowed, use UpdateUserState instead", k)
+		}
+	}
+
+	if onlyIfEmpty {
+		for k := range state {
+			if current, _ := sessWithTTL.session.GetState(k); len(current) != 0 {
+				return nil
+			}
 		}
 	}
 

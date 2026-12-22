@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -271,6 +272,59 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
 	}
 }
 
+type queuedReplyService struct {
+	session.Service
+	queued    *event.Event
+	appendErr error
+}
+
+func (s *queuedReplyService) AppendEvent(
+	ctx context.Context, sess *session.Session, evt *event.Event, opts ...session.Option,
+) error {
+	c := &session.AppendEventContext{Context: ctx, Session: sess, Event: evt, Key: keyFromSession(sess)}
+	hooks := []session.AppendEventHook{func(_ *session.AppendEventContext, next func() error) error {
+		if err := next(); err != nil {
+			return err
+		}
+		return s.appendErr
+	}}
+	return hook.RunAppendEventHooks(hooks, c, func(c *session.AppendEventContext, _ func() error) error {
+		c.Session.UpdateUserSession(c.Event, opts...)
+		s.queued = c.Event
+		return nil
+	})
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingQueuedAppend(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	svc := &queuedReplyService{Service: sessioninmemory.NewSessionService(), appendErr: errors.New("after enqueue")}
+	state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
+	require.NoError(t, err)
+	_, err = svc.CreateSession(ctx, key, state)
+	require.NoError(t, err)
+	child := &awaitReplyTrackingAgent{name: "child"}
+	r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("reply"))
+	require.ErrorIs(t, err, svc.appendErr)
+	require.Nil(t, events)
+	require.Zero(t, child.calls)
+	// Complete the queued write only after the recovery decision.
+	sess, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Zero(t, sess.GetEventCount())
+	require.NotNil(t, svc.queued)
+	require.NoError(t, svc.Service.AppendEvent(ctx, sess, svc.queued))
+	sess, err = svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, 1, sess.GetEventCount())
+	_, pending, err := agent.PendingAwaitUserReplyRoute(sess)
+	require.NoError(t, err)
+	require.False(t, pending)
+}
+
 func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 	ctx := context.Background()
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
@@ -280,11 +334,13 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 		name         string
 		partialWrite bool
 		newRoute     bool
+		afterRead    bool
 		failRestore  bool
 		member       bool
 	}{
 		{name: "already appended part of the reply", partialWrite: true},
 		{name: "another turn set a route", newRoute: true},
+		{name: "another turn set a route after the recovery read", afterRead: true},
 		{name: "restore failed", failRestore: true},
 		{name: "member append failed before storing", member: true},
 		{name: "member stored part of the reply", member: true, partialWrite: true},
@@ -319,7 +375,14 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 					if failed && tc.failRestore && c.Key == key {
 						return nil, readErr
 					}
-					return next()
+					snapshot, err := next()
+					if failed && tc.afterRead {
+						failed = false
+						state, err := (agent.AwaitUserReplyRoute{AgentName: "other"}).State()
+						require.NoError(t, err)
+						require.NoError(t, svc.UpdateSessionState(ctx, key, state))
+					}
+					return snapshot, err
 				}),
 			)
 			state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
@@ -355,7 +418,7 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 			pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
 			require.NoError(t, err)
 			switch {
-			case tc.newRoute:
+			case tc.newRoute || tc.afterRead:
 				require.True(t, ok)
 				require.Equal(t, "other", pending.AgentName)
 			case tc.partialWrite:

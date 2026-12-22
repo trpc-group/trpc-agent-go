@@ -15,6 +15,7 @@ import (
 	"fmt"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -89,6 +90,14 @@ func (r *runner) applyAwaitUserReplyRoute(
 	return ro, rootName, route, nil
 }
 
+// Only a consumed route can need recovery after an append error.
+func trackReplyAppends(ctx context.Context, route agent.AwaitUserReplyRoute) context.Context {
+	if route.LookupPath == "" {
+		return ctx
+	}
+	return hook.TrackAcceptedAppends(ctx)
+}
+
 func (r *runner) handleTurnAppendError(
 	ctx context.Context,
 	key session.Key,
@@ -115,10 +124,16 @@ func (r *runner) restoreAwaitUserReplyRoute(
 	inv *agent.Invocation,
 	route agent.AwaitUserReplyRoute,
 ) error {
+	// A hook can fail after the backend queues an asynchronous write.
+	// A fresh read need not include that event yet.
+	if hook.HasAcceptedAppend(ctx, func(id string) bool {
+		return messageorigin.IsCurrentTurn(inv, id)
+	}) {
+		return nil
+	}
 	ctx, cancel := sessionPersistenceContext(ctx)
 	defer cancel()
-	// Hooks can skip a write or fail after storing it. Only events from
-	// this reply in the stored transcript count, not seeded history.
+	// Also check the transcript for services that do not report acceptance.
 	turnKey := keyFromSession(turn)
 	latest, err := r.sessionService.GetSession(ctx, turnKey)
 	if err != nil || latest == nil {
@@ -142,6 +157,12 @@ func (r *runner) restoreAwaitUserReplyRoute(
 	state, err := route.State()
 	if err != nil {
 		return err
+	}
+	// The base session service only supports a best-effort read then write.
+	if svc, ok := r.sessionService.(interface {
+		UpdateSessionStateIfEmpty(context.Context, session.Key, session.StateMap) error
+	}); ok {
+		return svc.UpdateSessionStateIfEmpty(ctx, key, state)
 	}
 	return r.sessionService.UpdateSessionState(ctx, key, state)
 }
