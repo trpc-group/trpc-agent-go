@@ -27,12 +27,6 @@ const (
 	KeyTRPCAgentGoStream = "trpc_agent_go.is_stream" // #nosec G101 - this is a metric key name, not a credential.
 	// KeyMetricName represents the name of the metric.
 	KeyMetricName = "metric.name"
-	// KeyTRPCAgentGoContextWindowCategory represents the category of a context
-	// window segment (for example system_prompt, tools, conversation, skills).
-	KeyTRPCAgentGoContextWindowCategory = "trpc_agent_go.context_window.category"
-	// KeyTRPCAgentGoContextWindowSource represents the source of a context
-	// window segment within its category.
-	KeyTRPCAgentGoContextWindowSource = "trpc_agent_go.context_window.source"
 
 	/////////////// client ////////////////////////
 
@@ -65,12 +59,6 @@ const (
 
 	// MetricTRPCAgentGoClientRequestCnt represents the request count for client.
 	MetricTRPCAgentGoClientRequestCnt = "trpc_agent_go.client.request_cnt"
-	// MetricTRPCAgentGoClientContextWindowUsage represents the estimated token
-	// usage of each context window segment.
-	MetricTRPCAgentGoClientContextWindowUsage = "trpc_agent_go.client.context_window.usage" // #nosec G101 - this is a metric key name, not a credential.
-	// MetricTRPCAgentGoClientContextWindowUsageRatio represents the context
-	// window occupancy ratio (used tokens divided by the window limit).
-	MetricTRPCAgentGoClientContextWindowUsageRatio = "trpc_agent_go.client.context_window.usage_ratio" // #nosec G101 - this is a metric key name, not a credential.
 
 	////////////////////////// server ////////////////////////
 

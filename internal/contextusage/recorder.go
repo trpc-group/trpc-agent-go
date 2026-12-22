@@ -42,27 +42,21 @@ type Recorder struct {
 	checkpointIncomplete bool
 	result               agent.ContextWindowUsage
 	usage                *model.Usage
-	observers            []func(context.Context, agent.ContextWindowUsage)
+	observe              func(context.Context, agent.ContextWindowUsage)
 }
 
 // Start attaches a recorder scoped to req, isolating nested invocations.
-// collect enables collection for framework telemetry even when the invocation
-// has no user observer.
-func Start(ctx context.Context, inv *agent.Invocation, req *model.Request, collect bool) (context.Context, *Recorder) {
+func Start(ctx context.Context, inv *agent.Invocation, req *model.Request) (context.Context, *Recorder) {
 	if inv == nil {
 		return ctx, nil
 	}
 	opts := &inv.RunOptions
-	observe := opts.ContextWindowUsageCallback
-	if observe == nil && !collect {
+	if opts.ContextWindowUsageCallback == nil {
 		return ctx, nil
 	}
 	r := &Recorder{
 		req: req, counts: make(map[key]int),
-		counter: opts.ContextWindowTokenCounter,
-	}
-	if observe != nil {
-		r.observers = append(r.observers, observe)
+		counter: opts.ContextWindowTokenCounter, observe: opts.ContextWindowUsageCallback,
 	}
 	// The flow has already selected this step's model. Resolve once so all
 	// sources and the final request use the same counter, even on rebuild.
@@ -84,15 +78,6 @@ func (r *Recorder) modelCounter(m model.Model) model.TokenCounter {
 		return provider.TokenCounter()
 	}
 	return nil
-}
-
-// AddObserver appends an observer invoked by Finish in registration order.
-// It lets framework telemetry share the snapshot without taking over the
-// user-facing RunOption callback.
-func (r *Recorder) AddObserver(observe func(context.Context, agent.ContextWindowUsage)) {
-	if r != nil && observe != nil {
-		r.observers = append(r.observers, observe)
-	}
 }
 
 // For returns the recorder only during construction of its own request.
@@ -469,12 +454,8 @@ func (r *Recorder) ObserveUsage(u *model.Usage) {
 	}
 }
 
-// Finish publishes one snapshot to every registered observer, even if the
-// provider omitted usage.
+// Finish publishes one snapshot, even if the provider omitted usage.
 func (r *Recorder) Finish(ctx context.Context) {
-	if r == nil {
-		return
-	}
 	if r.usage != nil {
 		r.applyUsage(*r.usage)
 	}
@@ -488,24 +469,12 @@ func (r *Recorder) Finish(ctx context.Context) {
 	if used != nil {
 		r.result.WindowRatio = r.ratio(*used)
 	}
-	for _, observe := range r.observers {
-		r.notify(ctx, observe)
-	}
-}
-
-// notify isolates observer failures so one observer cannot skip the others,
-// including framework telemetry.
-func (r *Recorder) notify(ctx context.Context, observe func(context.Context, agent.ContextWindowUsage)) {
 	defer func() {
 		if recover() != nil {
 			log.WarnContext(ctx, "context window observer panicked")
 		}
 	}()
-	snapshot := r.result
-	if len(r.result.Segments) > 0 {
-		snapshot.Segments = append([]agent.ContextSegment(nil), r.result.Segments...)
-	}
-	observe(ctx, snapshot)
+	r.observe(ctx, r.result)
 }
 
 func (r *Recorder) applyUsage(u model.Usage) {

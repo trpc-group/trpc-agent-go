@@ -967,12 +967,7 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 			invocation.Model = originalModel
 		}()
 	}
-	ctx, windowRecorder := contextusage.Start(
-		ctx,
-		invocation,
-		llmRequest,
-		itelemetry.ContextWindowMetricsEnabled() || contextWindowTracingEnabled(invocation),
-	)
+	ctx, windowRecorder := contextusage.Start(ctx, invocation, llmRequest)
 	// 1. Preprocess (prepare request).
 	rebuildPlan := f.preprocess(ctx, invocation, llmRequest, eventChan)
 	if invocation.EndInvocation {
@@ -1004,18 +999,6 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 	_, span, startedSpan := itrace.StartSpan(ctx, invocation, itelemetry.NewChatSpanName(modelName))
 	if startedSpan {
 		defer span.End()
-	}
-	if windowRecorder != nil && (span.IsRecording() || itelemetry.ContextWindowMetricsEnabled()) {
-		windowRecorder.AddObserver(func(observeCtx context.Context, usage agent.ContextWindowUsage) {
-			itelemetry.RecordContextWindowUsage(
-				observeCtx,
-				span,
-				observabilityInvocation,
-				llmRequest,
-				"",
-				usage,
-			)
-		})
 	}
 	// 2. Call LLM (get response sequence).
 	ctx, responseSeq, modelCalled, err := f.callLLM(ctx, invocation, llmRequest, callModel)
@@ -1705,15 +1688,6 @@ func observabilityInvocationForModel(
 		invocation.Session,
 		callModel,
 	)
-}
-
-// contextWindowTracingEnabled reports whether telemetry tracing can consume a
-// context window snapshot for this invocation.
-func contextWindowTracingEnabled(invocation *agent.Invocation) bool {
-	if invocation != nil && invocation.RunOptions.DisableTracing {
-		return false
-	}
-	return itrace.TracingEnabled()
 }
 
 func observabilityInvocationForCurrent(

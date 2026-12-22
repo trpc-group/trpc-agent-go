@@ -14,43 +14,6 @@ tRPC-Agent-Go provides comprehensive observability features built on the OpenTel
 
 Chat spans treat token-bearing `Usage` values as snapshots. If a later snapshot (including one replaced by an after-model callback) has `TotalTokens == 0`, it clears a previously recorded `gen_ai.usage.total_tokens` to `0`. Nil, empty, and timing-only usage leave the previous total unchanged. A zero total is omitted until a nonzero total has been recorded.
 
-### Context Window Observability
-
-When telemetry is enabled, each LLM flow model call reports its context window
-breakdown through the existing tracing and metrics pipeline. No extra
-`RunOption` is required. Collection is skipped when neither a recording chat
-span nor the context window chat metrics are enabled.
-
-Chat spans carry these extension attributes:
-
-| Attribute | Description |
-|-----------|-------------|
-| `gen_ai.usage.context_window.limit` | Model context window limit in tokens. |
-| `gen_ai.usage.context_window.used_tokens` | Tokens occupying the window: normalized provider input tokens when reported, otherwise the local estimate. |
-| `gen_ai.usage.context_window.estimated_tokens` | Local estimate of messages and visible tool declarations. |
-| `gen_ai.usage.context_window.usage_ratio` | `used_tokens / limit`. |
-| `gen_ai.usage.context_window.input_token_delta` | Provider input tokens minus the local estimate. |
-| `gen_ai.usage.context_window.segments` | JSON array of `{category, source, name, estimated_tokens, window_ratio}`. |
-| `gen_ai.usage.context_window.incomplete` | Present and `true` when attribution or counting is incomplete. |
-| `gen_ai.usage.context_window.tailored` | Present and `true` when the model adapter reported tailoring. |
-
-Segments contain labels and counts only, never prompt text. The
-`gen_ai.usage.context_window.segments` attribute follows `SpanAttributePolicy`,
-so it can be Dropped, Omitted, or Truncated like other JSON payload attributes.
-
-Chat metrics add two histograms:
-
-- `trpc_agent_go.client.context_window.usage` (`{token}`): estimated tokens per
-  segment, labelled with `trpc_agent_go.context_window.category`,
-  `trpc_agent_go.context_window.source`, and the usual chat attributes.
-- `trpc_agent_go.client.context_window.usage_ratio` (`1`): window occupancy
-  ratio per call with the usual chat attributes.
-
-Use `metric.SetHistogramBuckets` to change their default bucket boundaries.
-The breakdown covers model calls executed by the LLM flow, the same scope as
-`agent.WithContextWindowUsage`; custom model execution paths that build requests
-outside the LLM flow do not report segments.
-
 ## Integration with Different Monitoring Platforms
 
 ### Langfuse Integration

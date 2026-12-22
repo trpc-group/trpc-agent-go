@@ -47,12 +47,6 @@ var (
 	// ChatMetricTRPCAgentGoClientOutputTokenPerTime records the distribution of output token per time for client.
 	// 1 / ChatMetricTRPCAgentGoClientTimePerOutputToken.
 	ChatMetricTRPCAgentGoClientOutputTokenPerTime *histogram.DynamicFloat64Histogram
-	// ChatMetricTRPCAgentGoClientContextWindowUsage records the distribution of
-	// estimated tokens per context window segment.
-	ChatMetricTRPCAgentGoClientContextWindowUsage *histogram.DynamicInt64Histogram
-	// ChatMetricTRPCAgentGoClientContextWindowUsageRatio records the distribution
-	// of context window occupancy ratios.
-	ChatMetricTRPCAgentGoClientContextWindowUsageRatio *histogram.DynamicFloat64Histogram
 )
 
 // chatAttributes is the attributes for chat metrics.

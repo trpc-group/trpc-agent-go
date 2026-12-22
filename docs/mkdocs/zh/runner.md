@@ -1442,8 +1442,6 @@ events, err := r.Run(ctx, userID, sessionID, message, option)
   计数失败或用量口径异常。自定义处理器写入可能只体现在整体估算中。
 
 采集不改变预算和压缩逻辑。
-开启 telemetry 时，即使不设置该选项，同一快照也会写入 chat span 属性并上报
-上下文窗口 chat 指标，属性与指标名见 [可观测性](observability.md)。
 
 ## 📊 事件处理
 

@@ -27,14 +27,3 @@ func StartSpan(ctx context.Context, invocation *agent.Invocation, spanName strin
 	ctx, span := telemetrytrace.Tracer.Start(ctx, spanName)
 	return ctx, span, true
 }
-
-// TracingEnabled reports whether the global tracer may produce recording
-// spans. It is used to skip telemetry-only collection when no tracing backend
-// is installed.
-func TracingEnabled() bool {
-	if telemetrytrace.Tracer == nil {
-		return false
-	}
-	_, isNoop := telemetrytrace.Tracer.(noop.Tracer)
-	return !isNoop
-}
