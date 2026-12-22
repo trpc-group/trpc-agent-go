@@ -2523,6 +2523,7 @@ billing := staticToolSet{
 - 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
 - 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
+- 流式接入时，请确认服务端为每条需要回放的记录发送完整的 `response.output_item.done` 事件。适配器按这些事件生成历史时，只出现在 `response.completed.output` 中的记录不会进入下一轮请求。
 - 未识别的顶层输出不会触发本地工具调用或自动审批。如果端点要求客户端进一步处理，业务可以读取原始记录。如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
 - 通过 `previous_response_id` 或 `conversation` 做服务端续接、后台执行和审批交互都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
 - 函数调用由框架中的工具执行器处理，不使用 OpenAI 托管工具。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。

@@ -611,6 +611,11 @@ An unknown item cannot trigger local execution or produce an approval. A
 response containing only such items can finish with no visible text. If your
 provider expects client action, inspect the native payload before continuing.
 
+For reliable streaming replay, check that the provider sends each record in
+a complete `response.output_item.done` event before `response.completed`.
+When the adapter builds history from the done events, records found only in
+`response.completed.output` are absent from the next request.
+
 The adapter also replays an `item_reference` such as
 `{"type":"item_reference","id":"msg_saved"}` in its original position.
 The adapter leaves resolution to the receiving endpoint.

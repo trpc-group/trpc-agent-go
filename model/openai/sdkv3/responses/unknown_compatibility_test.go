@@ -167,9 +167,9 @@ func TestInvalidOutputAndUnknownContentFailForStreamingAndNonStreaming(t *testin
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if streaming {
 						writeSSE(w,
-							`{"type":"response.output_text.delta","delta":"preview"}`,
-							`{"type":"response.output_item.added","output_index":0,"item":`+tc.item+`}`,
-							`{"type":"response.completed","response":{"id":"resp_bad","status":"completed","output":`+output+`}}`,
+							`{"type":"response.output_text.delta","output_index":0,"delta":"preview"}`,
+							`{"type":"response.output_item.done","output_index":0,"item":`+tc.item+`}`,
+							emptyCompletedEvent,
 						)
 						return
 					}

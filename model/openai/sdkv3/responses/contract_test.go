@@ -614,8 +614,9 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 		{name: "completed with another status", events: []string{
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
-		{name: "missing item type in completed output", events: []string{
-			`{"type":"response.completed","response":{"status":"completed","output":[{"id":"ct","status":"completed"}]}}`,
+		{name: "missing type in done item", events: []string{
+			`{"type":"response.output_item.done","output_index":0,"item":{"id":"ct","status":"completed"}}`,
+			emptyCompletedEvent,
 		}, want: `output item has an empty type`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {

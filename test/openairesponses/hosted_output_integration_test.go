@@ -108,7 +108,8 @@ func TestUnknownOutputAlongsideLocalCall(t *testing.T) {
 func TestInvalidFunctionCallPreventsPartialDispatch(t *testing.T) {
 	const valid = `{"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"}`
 	const vendor = `{"type":"vendor_action","name":"confirm","status":"completed"}`
-	const invalid = `{"type":"function_call","name":"weather","arguments":"{}"}`
+	// Use a blank string so the call reaches validation even if the stream skips missing IDs.
+	const invalid = `{"type":"function_call","call_id":"","name":"weather","arguments":"{}"}`
 	const mixed = `[` + valid + `,` + vendor + `,` + invalid + `]`
 	check := func(t *testing.T, srv *httptest.Server, stream bool) {
 		t.Helper()
