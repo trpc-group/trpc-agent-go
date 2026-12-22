@@ -778,16 +778,19 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 			name             string
 			timeout          time.Duration
 			replacementFails bool
+			maxAttempts      int
+			gateAttempt      int
 		}{
-			{name: "default"},
-			{name: "zero"},
-			{name: "negative", timeout: -time.Second},
-			{name: "enabled", timeout: time.Second},
-			{name: "replacement also fails", timeout: time.Second, replacementFails: true},
+			{name: "default", maxAttempts: 1, gateAttempt: 1},
+			{name: "zero", maxAttempts: 1, gateAttempt: 1},
+			{name: "negative", timeout: -time.Second, maxAttempts: 1, gateAttempt: 1},
+			{name: "enabled", timeout: time.Second, maxAttempts: 1, gateAttempt: 1},
+			{name: "replacement also fails", timeout: time.Second, replacementFails: true, maxAttempts: 1, gateAttempt: 1},
+			{name: "last remaining attempt", timeout: time.Second, replacementFails: true, maxAttempts: 2, gateAttempt: 2},
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				s := newCleanupServer(t, false)
-				opts := []ToolSetOption{WithSessionReconnect(2)}
+				opts := []ToolSetOption{WithSessionReconnect(tc.maxAttempts)}
 				if tc.name != "default" {
 					opts = append(opts, WithSessionTermination(tc.timeout))
 				}
@@ -801,9 +804,18 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 				started, release := make(chan struct{}), make(chan struct{})
 				done := make(chan struct{})
 				var once sync.Once
+				var recoveryCalls atomic.Int32
+				var recovered atomic.Int32
 				original := log.DebugfContext
 				log.DebugfContext = func(ctx context.Context, format string, args ...any) {
-					if ctx.Value(cleanupRecoveryContextKey{}) == true && strings.HasPrefix(format, "Session expired error detected") {
+					if ctx.Value(cleanupRecoveryContextKey{}) == true && strings.HasPrefix(format, "Session reconnection successful") && recovered.Add(1) < int32(tc.gateAttempt) {
+						if operation == "call" {
+							s.failCall.Store(true)
+						} else {
+							s.failList.Store(true)
+						}
+					}
+					if ctx.Value(cleanupRecoveryContextKey{}) == true && strings.HasPrefix(format, "Session expired error detected") && recoveryCalls.Add(1) == int32(tc.gateAttempt) {
 						once.Do(func() {
 							close(started)
 							select {
@@ -845,6 +857,7 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 				s.failCall.Store(true)
 				_, err := callable.Call(ctx, []byte(`{}`))
 				require.NoError(t, err)
+				retiredIDs := s.deleted()
 				replacementID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
 				require.NotEqual(t, oldID, replacementID)
 				require.Equal(t, http.StatusOK, s.listStatus(t, replacementID))
@@ -865,14 +878,14 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 				currentID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
 				if tc.timeout > 0 && !tc.replacementFails {
 					require.Equal(t, replacementID, currentID, "an old failure must reuse the healthy replacement")
-					require.Equal(t, int32(2), s.initCount.Load())
+					require.Equal(t, int32(tc.gateAttempt+1), s.initCount.Load())
 					require.Equal(t, []string{oldID}, s.deleted())
 					require.Equal(t, http.StatusOK, s.listStatus(t, replacementID))
 				} else {
 					require.NotEqual(t, replacementID, currentID)
-					require.Equal(t, int32(3), s.initCount.Load())
+					require.Equal(t, int32(tc.gateAttempt+2), s.initCount.Load())
 					if tc.timeout > 0 {
-						require.Equal(t, []string{oldID, replacementID}, s.deleted(), "a failure on the replacement can still retire it")
+						require.Equal(t, append(append([]string(nil), retiredIDs...), replacementID), s.deleted(), "a failure on the replacement can still retire it")
 					} else {
 						require.Empty(t, s.deleted())
 						require.Equal(t, http.StatusOK, s.listStatus(t, replacementID), "disabled cleanup preserves local-only reconnect behavior")
@@ -883,15 +896,83 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 				require.NoError(t, ts.Close())
 				require.NoError(t, ts.Close())
 				if tc.timeout > 0 {
-					want := []string{oldID, currentID}
+					want := append([]string(nil), retiredIDs...)
 					if tc.replacementFails {
-						want = []string{oldID, replacementID, currentID}
+						want = append(want, replacementID)
 					}
+					want = append(want, currentID)
 					require.Equal(t, want, s.deleted())
 					sessions, err := s.server.GetActiveSessions()
 					require.NoError(t, err)
 					require.Empty(t, sessions)
 				}
+			})
+		}
+	}
+}
+
+// Repeated replacements between a failed RPC and recovery must not make the
+// operation retry indefinitely even though reuse preserves reconnect attempts.
+func TestToolSet_SessionTerminationReuseRetryLimit(t *testing.T) {
+	for _, operation := range []string{"call", "list"} {
+		for _, maxAttempts := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/%d", operation, maxAttempts), func(t *testing.T) {
+				s := newCleanupServer(t, false)
+				ts := s.toolSet(WithSessionTermination(time.Second), WithSessionReconnect(maxAttempts))
+				t.Cleanup(func() { _ = ts.Close() })
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, ts.Init(ctx))
+				callable := ts.Tools(ctx)[0].(tool.CallableTool)
+				recoveryCalls, reuseRetries := 0, 0
+				var replacementErr error
+				failOperation := func() {
+					if operation == "call" {
+						s.failCall.Store(true)
+					} else {
+						s.failList.Store(true)
+					}
+				}
+				original := log.DebugfContext
+				log.DebugfContext = func(callCtx context.Context, format string, args ...any) {
+					if callCtx.Value(cleanupRecoveryContextKey{}) == true {
+						if strings.HasPrefix(format, "Session expired error detected") {
+							recoveryCalls++
+							// Another caller replaces the failed client while this
+							// operation has released its read lock before recovery.
+							s.failCall.Store(true)
+							_, replacementErr = callable.Call(ctx, []byte(`{}`))
+						}
+						if strings.HasPrefix(format, "Session reconnection successful") {
+							reuseRetries++
+							failOperation()
+						}
+					}
+					original(callCtx, format, args...)
+				}
+				t.Cleanup(func() { log.DebugfContext = original })
+				failOperation()
+				operationCtx := context.WithValue(ctx, cleanupRecoveryContextKey{}, true)
+				var err error
+				if operation == "call" {
+					_, err = callable.Call(operationCtx, []byte(`{}`))
+				} else {
+					err = ts.Init(operationCtx)
+				}
+				require.ErrorContains(t, err, "404")
+				require.NoError(t, replacementErr)
+				require.NoError(t, ctx.Err(), "the retry limit must stop the operation before its deadline")
+				require.Equal(t, maxAttempts, reuseRetries)
+				require.Equal(t, maxAttempts+1, recoveryCalls)
+				require.Equal(t, int32(maxAttempts+2), s.initCount.Load())
+				require.Len(t, s.deleted(), maxAttempts+1)
+				_, err = callable.Call(ctx, []byte(`{}`))
+				require.NoError(t, err, "the newer replacement remains usable")
+				require.NoError(t, ts.Close())
+				require.Len(t, s.deleted(), maxAttempts+2)
+				sessions, err := s.server.GetActiveSessions()
+				require.NoError(t, err)
+				require.Empty(t, sessions)
 			})
 		}
 	}

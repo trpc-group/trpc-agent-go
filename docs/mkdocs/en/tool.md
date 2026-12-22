@@ -1165,7 +1165,9 @@ eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
 capability receive local cleanup only. Failed initialization session cleanup
 remains owned by the SDK. When cleanup is enabled, a delayed failure from an
 older client reuses a healthy replacement established by another reconnect
-instead of retiring it again.
+instead of retiring it again. Reuse retries do not consume configured reconnect
+attempts; each operation permits at most that same number of additional reuse
+retries.
 
 Termination uses the client's existing HTTP headers, before-request hook,
 request handler, factory configuration, and path. It does not retry, even if

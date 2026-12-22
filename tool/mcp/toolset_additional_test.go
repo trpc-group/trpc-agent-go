@@ -1584,7 +1584,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.doRecreateSession(ctx, 0)
 		if err == nil {
 			t.Error("Expected error when createClient fails")
 		}
@@ -1604,7 +1604,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.doRecreateSession(ctx, 0)
 		// Will fail because we can't create a real client, but exercises the path
 		_ = err
 	})
@@ -1625,7 +1625,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.doRecreateSession(ctx, 0)
 		// Should continue even if close fails
 		_ = err
 	})

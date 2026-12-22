@@ -518,7 +518,8 @@ func (m *mcpSessionManager) isConnected() bool {
 // Uses per-operation retry strategy: each operation gets independent reconnection attempts.
 // The operation reports its client generation while holding the session read lock.
 // If the operation fails with a session-expired error and session reconnection is enabled,
-// it will attempt to recreate the session and retry the operation up to maxAttempts times.
+// it permits up to maxAttempts reconnection attempts and, when reusing newer
+// clients, up to maxAttempts additional operation retries.
 func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, operation func() (uint64, error)) error {
 	// Execute the operation first
 	failedGeneration, err := operation()
@@ -534,8 +535,10 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 	// Get max attempts from config
 	maxAttempts := m.sessionReconnectConfig.MaxReconnectAttempts
 
-	// Per-operation reconnection attempts
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	// Reuse retries have their own bounded budget so concurrent replacements
+	// cannot consume reconnect attempts or cause an unbounded operation loop.
+	reuseRetries := 0
+	for attempt := 1; attempt <= maxAttempts; {
 		// Check if context is already cancelled or timed out.
 		if ctx.Err() != nil {
 			log.DebugfContext(ctx, "Context cancelled or timed out, stopping reconnection attempts "+
@@ -548,7 +551,8 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 			attempt, maxAttempts)
 
 		// Attempt session reconnection.
-		if reconnectErr := m.recreateSession(ctx, failedGeneration); reconnectErr != nil {
+		reused, reconnectErr := m.recreateSession(ctx, failedGeneration)
+		if reconnectErr != nil {
 			log.ErrorfContext(ctx, "Session reconnection failed (attempt=%d/%d, reconnect_error=%v, "+
 				"original_error=%v)", attempt, maxAttempts, reconnectErr, err)
 
@@ -560,7 +564,15 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 			}
 
 			// Continue to next attempt.
+			attempt++
 			continue
+		}
+
+		if reused {
+			if reuseRetries >= maxAttempts {
+				return err
+			}
+			reuseRetries++
 		}
 
 		log.DebugfContext(ctx, "Session reconnection successful, retrying operation (attempt=%d)",
@@ -584,6 +596,9 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 		if attempt < maxAttempts {
 			log.DebugfContext(ctx, "Operation failed after reconnection, will retry (attempt=%d/%d, error=%v)",
 				attempt, maxAttempts, err)
+		}
+		if !reused {
+			attempt++
 		}
 	}
 
@@ -626,18 +641,21 @@ func (m *mcpSessionManager) shouldAttemptSessionReconnect(err error) bool {
 // recreateSession recreates the MCP session by closing the old connection,
 // creating a new client, and re-initializing the session.
 // Uses singleflight to ensure only one reconnection happens at a time across all goroutines.
-func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneration uint64) error {
+// Its result distinguishes reuse from a completed reconnect for retry budgeting.
+func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneration uint64) (bool, error) {
 	// Use singleflight to ensure only one reconnection happens at a time
 	// If multiple goroutines call this simultaneously, only one will execute,
 	// and others will wait for the result
-	_, err, _ := m.reconnectGroup.Do("reconnect", func() (any, error) {
-		return nil, m.doRecreateSession(ctx, failedGeneration)
+	result, err, _ := m.reconnectGroup.Do("reconnect", func() (any, error) {
+		return m.doRecreateSession(ctx, failedGeneration)
 	})
-	return err
+	reused, _ := result.(bool)
+	return reused, err
 }
 
-// doRecreateSession performs the actual session recreation logic.
-func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGeneration uint64) error {
+// doRecreateSession performs session recreation and reports whether it reused
+// a healthy replacement instead of attempting to create a client.
+func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGeneration uint64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -646,7 +664,7 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGenerat
 	if m.sessionTerminationTimeout > 0 &&
 		(m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http") &&
 		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
-		return nil
+		return true, nil
 	}
 
 	log.DebugContext(ctx, "Recreating MCP session")
@@ -672,7 +690,7 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGenerat
 	// Create new client.
 	client, err := m.createClient()
 	if err != nil {
-		return fmt.Errorf("failed to create new MCP client during session recreation: %w", err)
+		return false, fmt.Errorf("failed to create new MCP client during session recreation: %w", err)
 	}
 
 	m.client = client
@@ -688,9 +706,9 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGenerat
 				"close_error", closeErr, "init_error", err)
 		}
 		m.client = nil
-		return fmt.Errorf("failed to re-initialize MCP session: %w", err)
+		return false, fmt.Errorf("failed to re-initialize MCP session: %w", err)
 	}
 
 	log.DebugContext(ctx, "MCP session recreation completed successfully")
-	return nil
+	return false, nil
 }
