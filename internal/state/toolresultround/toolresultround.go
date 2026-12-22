@@ -44,7 +44,7 @@ func IsIncomplete(evt *event.Event) bool {
 }
 
 // SetSource records the original assistant event ID before cloning can
-// change it, or carries that same ID on a result produced by a later run.
+// change it, or carries that same ID on any execution of the call.
 func SetSource(evt *event.Event, id string) {
 	_ = event.SetExtension(evt, sourceKey, id)
 }

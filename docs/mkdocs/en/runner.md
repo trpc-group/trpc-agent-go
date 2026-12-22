@@ -751,10 +751,11 @@ is running and the run stops before the combined result is saved, both appear
 as unknown. With `agent.WithToolResultEventPerCallEnabled(true)`, a result
 already saved for A reaches the model and only B appears as unknown.
 
-When `agent.WithResume(true)` executes pending ordinary calls, their results
-refer back to the original assistant event. If a newer round reuses a call ID,
-a late result still belongs to the original call. If that call is no longer
-visible, LLMAgent leaves the newer call unanswered until its own result arrives.
+Runner records the original assistant event on ordinary tool results, both
+during the first execution and after `agent.WithResume(true)`. If both
+attempts return, the model sees the first saved result for that call.
+The session keeps both events. Reusing the call ID in another round does
+not give that round either result.
 
 LLMAgent first matches results by their saved source or, for results
 without a source, by a unique invocation and request match for that call ID.
@@ -762,7 +763,10 @@ It then matches remaining results by call ID only when the earlier call
 and its result are unambiguous. This also applies to old session records
 and external tool results. When two pending calls reuse an ID, an ambiguous
 result can remain unknown until another result identifies its own call.
-Reading the history does not change the stored events.
+LLMAgent resolves ownership before applying the summary cutoff or omitting
+completed tool rounds. Hiding a competing call cannot resolve an ambiguity.
+When a late result completes an interrupted batch, the model sees the
+results in call order. Reading the history does not change the stored events.
 
 Hidden synthetic errors do not count as assistant replies when identifying
 the interrupted round.

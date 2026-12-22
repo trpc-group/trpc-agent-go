@@ -19,6 +19,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -101,8 +102,16 @@ func TestCancelToolCalls_OrdinaryHistoryOnNewUserTurn(t *testing.T) {
 			sess, err := svc.GetSession(ctx, session.Key{AppName: "app", UserID: "u", SessionID: "s"})
 			require.NoError(t, err)
 			var saved []string
+			var source string
 			for _, e := range sess.GetEvents() {
+				if e.Response != nil && e.IsToolCallResponse() {
+					source = toolresultround.CallSource(&e)
+				}
 				if e.Response != nil && e.IsToolResultResponse() {
+					id, marked := toolresultround.Source(&e)
+					require.True(t, marked)
+					require.NotEmpty(t, source)
+					require.Equal(t, source, id)
 					saved = append(saved, e.GetToolResultIDs()...)
 					require.Equal(t, results[0].Content, e.Choices[0].Message.Content)
 				}
@@ -218,4 +227,164 @@ func TestResumeToolCallWithReusedID(t *testing.T) {
 	close(release["new"])
 	<-drainChannel(newer)
 	check("final", "new value")
+}
+
+// A was canceled without a result. Only C ran twice. Both attempts must stay
+// with C even if the original tool returns after its deadline and the resume.
+func TestResumeAfterDeadlineWithDuplicateResults(t *testing.T) {
+	for _, first := range []string{"original", "resume"} {
+		t.Run(first+" first", func(t *testing.T) {
+			checkResumeAfterDeadline(t, first)
+		})
+	}
+}
+
+func checkResumeAfterDeadline(t *testing.T, first string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	call := func(order string) *model.Response {
+		msg := model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+			ID: "shared", Type: "function",
+			Function: model.FunctionDefinitionParam{
+				Name: "lookup", Arguments: []byte(`{"order":"` + order + `"}`),
+			},
+		}}}
+		return &model.Response{Done: true, Choices: []model.Choice{{Message: msg}}}
+	}
+	answer := func() *model.Response {
+		return &model.Response{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}}
+	}
+	mdl := &sequentialModel{name: "ordinary", responses: []*model.Response{
+		call("A"), call("C"), answer(), answer(), answer(),
+	}}
+	type query struct {
+		Order string `json:"order"`
+	}
+	started := make(chan string, 4)
+	original := make(chan struct{})
+	resume := make(chan struct{})
+	lookup := function.NewFunctionTool(func(tc context.Context, q query) (string, error) {
+		inv, _ := agent.InvocationFromContext(tc)
+		id := inv.RunOptions.RequestID
+		started <- id + "/" + q.Order
+		switch id {
+		case "A":
+			<-tc.Done()
+			return "", tc.Err()
+		case "C":
+			// Model a tool that keeps working after the runner has timed out.
+			select {
+			case <-original:
+				return "late C value", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		default:
+			select {
+			case <-resume:
+				return "resumed C value", nil
+			case <-tc.Done():
+				return "", tc.Err()
+			}
+		}
+	}, function.WithName("lookup"), function.WithDescription("Look up one order."))
+	ag := llmagent.New("ordinary", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{lookup}))
+	r := NewRunner("app", ag, WithSessionService(svc))
+	defer r.Close()
+	defer cancel()
+	run := func(id string, msg model.Message, opts ...agent.RunOption) <-chan *event.Event {
+		t.Helper()
+		ch, err := r.Run(ctx, "u", "s", msg, append(opts, agent.WithRequestID(id))...)
+		require.NoError(t, err)
+		return ch
+	}
+	wait := func(want string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			require.Equal(t, want, got)
+		case <-ctx.Done():
+			t.Fatalf("tool did not start for %s", want)
+		}
+	}
+	start := func(id string, opts ...agent.RunOption) <-chan *event.Event {
+		t.Helper()
+		ch := run(id, model.NewUserMessage(id), opts...)
+		for e := range ch {
+			if e.Response != nil && e.IsToolCallResponse() {
+				wait(id + "/" + id)
+				return ch
+			}
+		}
+		t.Fatalf("missing call for %s", id)
+		return nil
+	}
+	initial := start("A")
+	require.True(t, r.(ManagedRunner).Cancel("A"))
+	<-drainChannel(initial)
+	<-drainChannel(start("C", agent.WithMaxRunDuration(200*time.Millisecond)))
+	require.NoError(t, ctx.Err())
+	resumed := run("resume", model.Message{}, agent.WithResume(true))
+	wait("resume/C")
+	key := session.Key{AppName: "app", UserID: "u", SessionID: "s"}
+	finishOriginal := func() {
+		close(original)
+		require.Eventually(t, func() bool {
+			sess, err := svc.GetSession(ctx, key)
+			if err != nil || sess == nil {
+				return false
+			}
+			for _, e := range sess.GetEvents() {
+				if e.RequestID == "C" && e.IsToolResultResponse() {
+					return true
+				}
+			}
+			return false
+		}, time.Second, 2*time.Millisecond)
+	}
+	if first == "original" {
+		finishOriginal()
+	}
+	close(resume)
+	<-drainChannel(resumed)
+	if first == "resume" {
+		finishOriginal()
+	}
+	sess, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	var stored []string
+	var source string
+	for _, e := range sess.GetEvents() {
+		if e.RequestID == "C" && e.IsToolCallResponse() {
+			source = toolresultround.CallSource(&e)
+		}
+		if e.IsToolResultResponse() {
+			id, marked := toolresultround.Source(&e)
+			require.True(t, marked)
+			require.NotEmpty(t, source)
+			require.Equal(t, source, id)
+			stored = append(stored, e.RequestID)
+		}
+	}
+	require.ElementsMatch(t, []string{"C", "resume"}, stored)
+	<-drainChannel(run("status", model.NewUserMessage("status")))
+	require.NoError(t, ctx.Err())
+	requests := mdl.Requests()
+	require.NotEmpty(t, requests)
+	var values []string
+	for _, msg := range requests[len(requests)-1].messages {
+		if msg.Role == model.RoleTool {
+			values = append(values, msg.Content)
+		}
+	}
+	require.Len(t, values, 2)
+	require.Contains(t, values[0], "outcome is unknown")
+	if first == "original" {
+		require.Equal(t, "C", stored[0])
+		require.Contains(t, values[1], "late C value")
+	} else {
+		require.Equal(t, "resume", stored[0])
+		require.Contains(t, values[1], "resumed C value")
+	}
 }

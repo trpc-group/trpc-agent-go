@@ -1514,82 +1514,14 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		return projectedHistory{}
 	}
 	filter := inv.GetEventFilterKey()
-	var includedInvocationMessage bool
-
-	var events []event.Event
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
 	rounds, ordinary := p.bindToolRounds(inv, filter, sessionEvents, projector)
 	eventCutoff := newEventHistoryCutoff(sessionEvents, cutoff)
-	toolCallIDsToRestoreByEvent := p.toolCallIDsToRestoreByEvent(
-		sessionEvents,
-		inv,
-		filter,
-		eventCutoff,
-	)
-	nativeToolResults := p.nativeToolResultsToRestore(
-		sessionEvents,
-		inv,
-		filter,
-		eventCutoff,
-		toolCallIDsToRestoreByEvent,
-	)
-	resumeTail := p.latestCompleteToolRoundBeforeCutoff(
-		sessionEvents,
-		inv,
-		req,
-		filter,
-		eventCutoff,
-	)
-	for i, evt := range sessionEvents {
-		if restored, ok := nativeToolResults[i]; ok {
-			events = append(events, restored)
-			continue
-		}
-		if resumed, ok := resumeTail[i]; ok {
-			events = append(events, resumed)
-			continue
-		}
-		shouldInclude, isInvocationMessage := p.shouldIncludeEvent(
-			evt,
-			i,
-			inv,
-			filter,
-			eventCutoff,
-		)
-		if !shouldInclude {
-			restoredEvt, ok := p.restorePreCutoffToolCallEvent(
-				evt,
-				i,
-				inv,
-				filter,
-				eventCutoff,
-				toolCallIDsToRestoreByEvent[i],
-			)
-			if !ok {
-				continue
-			}
-			evt = restoredEvt
-		}
-		if isInvocationMessage {
-			includedInvocationMessage = true
-		}
-		// use error fill message content if message content is empty
-		if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Message.Content == "" && evt.Response.Error != nil {
-			rsp := evt.Response.Clone()
-			rsp.Choices[0].Message.Content = fmt.Sprintf("type: %s, message: %s", rsp.Error.Type, rsp.Error.Message)
-			evt.Response = rsp
-		}
-		events = append(events, evt)
-	}
 
-	// insert invocation message
-	if !includedInvocationMessage && model.HasPayload(inv.Message) {
-		events = p.insertInvocationMessage(events, inv)
-	}
-
+	events, matches := p.selectToolHistory(sessionEvents, inv, req, filter, eventCutoff)
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
-	resultEvents := p.applyToolTranscriptMode(events, inv)
+	resultEvents, matches := p.applyToolTranscriptMode(events, inv, matches)
 	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
 	var choiceSources choiceSourceEventIDs
 	if compactionCfg.Enabled {
@@ -1598,8 +1530,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		choiceSources = make(choiceSourceEventIDs)
 		compactionCfg.choiceSourceEventIDs = choiceSources
 	}
-	resultEvents = p.rearrangeLatestFuncRespWithSources(resultEvents, choiceSources)
-	resultEvents = p.rearrangeAsyncFuncRespHistWithSources(resultEvents, choiceSources, ordinary)
+	resultEvents = matches.rearrange(resultEvents, choiceSources, ordinary)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
@@ -1705,22 +1636,81 @@ func cloneEventForContentSnapshot(evt event.Event) event.Event {
 	return cloned
 }
 
+func (p *ContentRequestProcessor) selectToolHistory(
+	all []event.Event, inv *agent.Invocation, req *model.Request,
+	filter string, eventCutoff eventHistoryCutoff,
+) ([]event.Event, toolResultMatches) {
+	// Resolve on the full scoped history. A summary can hide a competing
+	// call, but must never turn an ambiguous result into a confirmed one.
+	var matches toolResultMatches
+	var selection toolHistorySelection
+	if !eventCutoff.IsZero() {
+		// The invocation itself may supply a tool result. Insert it before
+		// matching, keeping the persisted snapshot for summary boundaries.
+		if model.HasPayload(inv.Message) && !slices.ContainsFunc(all, func(e event.Event) bool {
+			return isEventEligibleForInclusion(e) && !messageorigin.IsSeedHistory(inv, e.ID) &&
+				isStrictInvocationMessage(e, inv)
+		}) {
+			all = p.insertInvocationMessage(slices.Clip(all), inv)
+			eventCutoff = newEventHistoryCutoff(all, eventCutoff.summaryHistoryCutoff)
+		}
+		matches = p.resolveToolHistory(all, inv, filter)
+		selection = newToolHistorySelection(len(all))
+	}
+	restoredCalls := p.toolCallIDsToRestoreByEvent(all, inv, filter, eventCutoff, matches)
+	nativeToolResults := p.nativeToolResultsToRestore(all, inv, filter, eventCutoff, restoredCalls, matches)
+	resumeTail := p.resumeTailFromMatches(all, inv, req, filter, eventCutoff, matches, selection.choices)
+	var events []event.Event
+	var includedInvocationMessage bool
+	for i, evt := range all {
+		if choices, ok := nativeToolResults[i]; ok {
+			selection.choices[i] = choices
+			evt = filterToolResponseEvent(all, matchedToolResponseEvent{i, choices}, nil)
+		} else if resumed, ok := resumeTail[i]; ok {
+			evt = resumed
+		} else {
+			shouldInclude, isInvocationMessage := p.shouldIncludeEvent(evt, i, inv, filter, eventCutoff)
+			if !shouldInclude {
+				restoredEvt, ok := p.restorePreCutoffToolCallEvent(
+					evt, i, inv, filter, eventCutoff, restoredCalls[i],
+				)
+				if !ok {
+					continue
+				}
+				evt = restoredEvt
+			}
+			includedInvocationMessage = includedInvocationMessage || isInvocationMessage
+			if len(evt.Response.Choices) > 0 && evt.Response.Choices[0].Message.Content == "" && evt.Response.Error != nil {
+				rsp := evt.Response.Clone()
+				rsp.Choices[0].Message.Content = fmt.Sprintf("type: %s, message: %s", rsp.Error.Type, rsp.Error.Message)
+				evt.Response = rsp
+			}
+		}
+		events = append(events, evt)
+		if selection.positions != nil {
+			selection.positions[i] = len(events)
+		}
+	}
+	if eventCutoff.IsZero() {
+		if !includedInvocationMessage && model.HasPayload(inv.Message) {
+			events = p.insertInvocationMessage(events, inv)
+		}
+		return events, toolResponseMatchesByCallEvent(events)
+	}
+	return events, selection.project(matches)
+}
+
 func (p *ContentRequestProcessor) toolCallIDsToRestoreByEvent(
 	events []event.Event,
 	inv *agent.Invocation,
 	filter string,
 	cutoff eventHistoryCutoff,
+	responseMatchesByCallEvent toolResultMatches,
 ) map[int]map[string]struct{} {
 	if cutoff.IsZero() {
 		return nil
 	}
 
-	responseMatchesByCallEvent := toolResponseMatchesByCallEventFiltered(
-		events,
-		func(_ int, evt event.Event) bool {
-			return p.canMatchToolRound(evt, inv, filter)
-		},
-	)
 	idsByEvent := make(map[int]map[string]struct{})
 	for callEventIndex, responseMatches := range responseMatchesByCallEvent {
 		shouldIncludeCall, _ := p.shouldIncludeEvent(
@@ -1781,24 +1771,12 @@ func (p *ContentRequestProcessor) nativeToolResultsToRestore(
 	filter string,
 	cutoff eventHistoryCutoff,
 	restoredCallEvents map[int]map[string]struct{},
-) map[int]event.Event {
-	nativeCallRestored := false
-	for callEventIndex := range restoredCallEvents {
-		if eventHasProviderData(events[callEventIndex]) {
-			nativeCallRestored = true
-			break
-		}
-	}
-	if !nativeCallRestored {
+	responseMatchesByCallEvent toolResultMatches,
+) map[int][]int {
+	if len(restoredCallEvents) == 0 {
 		return nil
 	}
-	responseMatchesByCallEvent := toolResponseMatchesByCallEventFiltered(
-		events,
-		func(_ int, evt event.Event) bool {
-			return p.canMatchToolRound(evt, inv, filter)
-		},
-	)
-	choicesByResultEvent := make(map[int]map[int]struct{})
+	choicesByResultEvent := make(map[int][]int)
 	for callEventIndex := range restoredCallEvents {
 		if !eventHasProviderData(events[callEventIndex]) {
 			continue
@@ -1814,32 +1792,20 @@ func (p *ContentRequestProcessor) nativeToolResultsToRestore(
 			if included {
 				continue
 			}
-			choices := choicesByResultEvent[match.eventIndex]
-			if choices == nil {
-				choices = make(map[int]struct{})
-				choicesByResultEvent[match.eventIndex] = choices
-			}
-			for _, choiceIndex := range match.choiceIndices {
-				choices[choiceIndex] = struct{}{}
-			}
+			choicesByResultEvent[match.eventIndex] = append(choicesByResultEvent[match.eventIndex], match.choiceIndices...)
 		}
 	}
-	restored := make(map[int]event.Event, len(choicesByResultEvent))
-	for eventIndex, choices := range choicesByResultEvent {
-		choiceIndices := make([]int, 0, len(choices))
-		for choiceIndex := range choices {
-			choiceIndices = append(choiceIndices, choiceIndex)
-		}
-		sort.Ints(choiceIndices)
-		filtered := filterToolResponseEvent(events, matchedToolResponseEvent{
-			eventIndex:    eventIndex,
-			choiceIndices: choiceIndices,
-		}, nil)
-		if filtered.Response != nil && len(filtered.Response.Choices) > 0 {
-			restored[eventIndex] = filtered
-		}
+	for _, choices := range choicesByResultEvent {
+		sort.Ints(choices)
 	}
-	return restored
+	return choicesByResultEvent
+}
+
+func (p *ContentRequestProcessor) resolveToolHistory(events []event.Event, inv *agent.Invocation, filter string) toolResultMatches {
+	return toolResponseMatchesByCallEventFiltered(events, func(i int, evt event.Event) bool {
+		keep, _ := p.shouldIncludeEvent(evt, i, inv, filter, eventHistoryCutoff{})
+		return keep
+	})
 }
 
 func (p *ContentRequestProcessor) canMatchToolRound(
@@ -2252,6 +2218,16 @@ func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 	if cutoff.IsZero() || inv == nil {
 		return nil
 	}
+	return p.resumeTailFromMatches(events, inv, req, filter, cutoff, p.resolveToolHistory(events, inv, filter), nil)
+}
+
+func (p *ContentRequestProcessor) resumeTailFromMatches(
+	events []event.Event, inv *agent.Invocation, req *model.Request, filter string,
+	cutoff eventHistoryCutoff, matchesByCall toolResultMatches, choices map[int][]int,
+) map[int]event.Event {
+	if cutoff.IsZero() {
+		return nil
+	}
 	include := func(index int, evt event.Event) bool {
 		return p.isCoveredCurrentInvocationEvent(
 			index,
@@ -2261,13 +2237,14 @@ func (p *ContentRequestProcessor) latestCompleteToolRoundBeforeCutoff(
 			cutoff,
 		)
 	}
-	matchesByCall := toolResponseMatchesByCallEventFiltered(events, include)
-	bestCall, bestMatches := latestCompleteToolRoundMatch(
-		events,
-		matchesByCall,
-	)
+	bestCall, bestMatches := latestCompleteToolRoundMatch(events, matchesByCall, include)
 	if bestCall < 0 {
 		return nil
+	}
+	if choices != nil {
+		for _, m := range bestMatches {
+			choices[m.eventIndex] = m.choiceIndices
+		}
 	}
 	tail := buildResumeToolRound(events, bestCall, bestMatches)
 	return compactResumeToolRound(
@@ -2295,12 +2272,15 @@ func (p *ContentRequestProcessor) isCoveredCurrentInvocationEvent(
 
 func latestCompleteToolRoundMatch(
 	events []event.Event,
-	matchesByCall map[int][]matchedToolResponseEvent,
+	matchesByCall toolResultMatches,
+	include func(int, event.Event) bool,
 ) (int, []matchedToolResponseEvent) {
 	bestCall, bestEnd := -1, -1
 	var bestMatches []matchedToolResponseEvent
 	for callIndex, matches := range matchesByCall {
-		if callIndex < 0 || callIndex >= len(events) || len(matches) == 0 {
+		if !include(callIndex, events[callIndex]) || slices.ContainsFunc(matches, func(m matchedToolResponseEvent) bool {
+			return !include(m.eventIndex, events[m.eventIndex])
+		}) {
 			continue
 		}
 		if !allToolCallResultsMatched(
@@ -2869,8 +2849,7 @@ func (p *ContentRequestProcessor) getCurrentInvocationHistory(
 	}
 
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
-	resultEvents := p.rearrangeLatestFuncResp(events)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	resultEvents := p.rearrangeAsyncFuncRespHist(events)
 	currentRequestID := inv.RunOptions.RequestID
 	toolCallRequestIDs := requestIDsWithToolCalls(resultEvents)
 	projectedByEvent := make([][]model.Message, len(resultEvents))
@@ -3781,22 +3760,15 @@ func (p *ContentRequestProcessor) convertForeignEvent(evt *event.Event) event.Ev
 func (p *ContentRequestProcessor) applyToolTranscriptMode(
 	events []event.Event,
 	inv *agent.Invocation,
-) []event.Event {
-	if p == nil || p.ToolTranscriptMode != ToolTranscriptModeOmitPreviousCompleted {
-		return events
-	}
-
-	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
-	if len(responseMatchesByCallEvent) == 0 {
-		return events
+	matches toolResultMatches,
+) ([]event.Event, toolResultMatches) {
+	if p == nil || p.ToolTranscriptMode != ToolTranscriptModeOmitPreviousCompleted || len(matches) == 0 {
+		return events, matches
 	}
 
 	dropCallEvents := make(map[int]struct{})
 	dropResultChoices := make(map[int]map[int]struct{})
-	for callEventIndex, responseMatches := range responseMatchesByCallEvent {
-		if callEventIndex < 0 || callEventIndex >= len(events) {
-			continue
-		}
+	for callEventIndex, responseMatches := range matches {
 		if !isPreviousToolTranscriptEvent(events[callEventIndex], inv) {
 			continue
 		}
@@ -3820,9 +3792,10 @@ func (p *ContentRequestProcessor) applyToolTranscriptMode(
 			}
 		}
 	}
-	if len(dropCallEvents) == 0 && len(dropResultChoices) == 0 {
-		return events
+	if len(dropCallEvents) == 0 {
+		return events, matches
 	}
+	selection := newToolHistorySelection(len(events))
 
 	resultEvents := make([]event.Event, 0, len(events))
 	for i, evt := range events {
@@ -3833,14 +3806,22 @@ func (p *ContentRequestProcessor) applyToolTranscriptMode(
 			continue
 		}
 		if choices := dropResultChoices[i]; len(choices) > 0 {
-			if filtered, keep := omitToolResultChoices(evt, choices); keep {
-				resultEvents = append(resultEvents, filtered)
+			kept := make([]int, 0, len(evt.Choices)-len(choices))
+			for j := range evt.Choices {
+				if _, drop := choices[j]; !drop {
+					kept = append(kept, j)
+				}
 			}
-			continue
+			if len(kept) == 0 {
+				continue
+			}
+			selection.choices[i] = kept
+			evt = filterToolResponseEvent(events, matchedToolResponseEvent{i, kept}, nil)
 		}
 		resultEvents = append(resultEvents, evt)
+		selection.positions[i] = len(resultEvents)
 	}
-	return resultEvents
+	return resultEvents, selection.project(matches)
 }
 
 func isPreviousToolTranscriptEvent(evt event.Event, inv *agent.Invocation) bool {
@@ -3974,180 +3955,78 @@ func withoutToolCalls(msg model.Message) model.Message {
 	return msg
 }
 
-func omitToolResultChoices(
-	evt event.Event,
-	dropChoiceIndices map[int]struct{},
-) (event.Event, bool) {
-	if evt.Response == nil {
-		return evt, false
-	}
-	response := *evt.Response
-	response.Choices = make([]model.Choice, 0, len(evt.Response.Choices))
-	for choiceIndex, choice := range evt.Response.Choices {
-		if _, drop := dropChoiceIndices[choiceIndex]; drop {
-			continue
-		}
-		response.Choices = append(response.Choices, choice)
-	}
-	if len(response.Choices) == 0 {
-		return evt, false
-	}
-	evt.Response = &response
-	return evt, true
-}
-
 func hasNonToolPayload(msg model.Message) bool {
 	return msg.Content != "" || len(msg.ContentParts) > 0
 }
 
-// rearrangeEventsForLatestFunctionResponse rearranges the events for the latest function_response.
-func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
-	events []event.Event,
-) []event.Event {
-	return p.rearrangeLatestFuncRespWithSources(events, nil)
+// toolResultMatches maps call positions to the exact result choices that
+// answered them. Positions refer to a single, request-local event slice.
+type toolResultMatches map[int][]matchedToolResponseEvent
+
+// Filtering keeps event order. A zero position means the event was dropped.
+// Only result events that lost choices need an additional index translation.
+type toolHistorySelection struct {
+	positions []int         // Original event index to retained index plus one.
+	choices   map[int][]int // Original event index to retained original choice indexes.
 }
 
-func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
-	events []event.Event,
-	sources choiceSourceEventIDs,
-) []event.Event {
-	if len(events) == 0 {
-		return events
-	}
-
-	// Check if latest event is a function response.
-	lastEvent := events[len(events)-1]
-	if !lastEvent.IsToolResultResponse() {
-		return events
-	}
-
-	functionResponseIDs := lastEvent.GetToolResultIDs()
-	if len(functionResponseIDs) == 0 {
-		return events
-	}
-
-	// Look for corresponding function call event.
-	functionCallEventIdx := -1
-	var functionCallIDs []string
-	for i := len(events) - 2; i >= 0; i-- {
-		evt := &events[i]
-		// Rebuilding the tail from an older call would discard the new
-		// user input. Let the async matcher move only the late result.
-		if isUserTurnEvent(evt) {
-			return events
-		}
-		if evt.IsToolCallResponse() {
-			callIDs := evt.GetToolCallIDs()
-			functionCallIDSet := toMap(callIDs)
-			for _, responseID := range functionResponseIDs {
-				if functionCallIDSet[responseID] {
-					functionCallEventIdx = i
-					functionCallIDs = callIDs
-					break
-				}
-			}
-			if functionCallEventIdx != -1 {
-				break
-			}
-		}
-	}
-
-	if functionCallEventIdx == -1 {
-		return events
-	}
-	// A native response can contain other actions alongside function calls.
-	// Preserve their results and order rather than rebuilding a function-only round.
-	if eventHasProviderData(events[functionCallEventIdx]) {
-		return events
-	}
-
-	// Collect function response events between call and latest response.
-	var functionResponseEvents []event.Event
-	for i := functionCallEventIdx + 1; i < len(events); i++ {
-		evt := &events[i]
-		if evt.IsToolResultResponse() {
-			// Preserve individual sources. The async pass hides nested work
-			// after matching each result to its original call.
-			if _, marked := toolresultround.Source(evt); marked {
-				return events
-			}
-			responseIDs := toMap(evt.GetToolResultIDs())
-			for _, callID := range functionCallIDs {
-				if responseIDs[callID] {
-					functionResponseEvents = append(functionResponseEvents, *evt)
-					break
-				}
-			}
-		}
-	}
-
-	// Build result with rearranged events.
-	resultEvents := make([]event.Event, functionCallEventIdx+1)
-	copy(resultEvents, events[:functionCallEventIdx+1])
-
-	// Merging keeps only the first event's metadata. When an ID is reused,
-	// let the async matcher bind mixed results before merging them.
-	if mixedToolResultOrigins(functionResponseEvents) &&
-		hasEarlierToolCallID(events[:functionCallEventIdx], functionCallIDs) {
-		return append(resultEvents, functionResponseEvents...)
-	}
-	if len(functionResponseEvents) > 0 {
-		mergedEvent := p.mergeFunctionResponseEventsWithSources(functionResponseEvents, sources)
-		resultEvents = append(resultEvents, mergedEvent)
-	}
-
-	return resultEvents
+func newToolHistorySelection(size int) toolHistorySelection {
+	return toolHistorySelection{make([]int, size), make(map[int][]int)}
 }
 
-func mixedToolResultOrigins(results []event.Event) bool {
-	for i := 1; i < len(results); i++ {
-		if results[i].InvocationID != results[0].InvocationID || results[i].RequestID != results[0].RequestID {
-			return true
-		}
+func (s toolHistorySelection) project(matches toolResultMatches) toolResultMatches {
+	if len(matches) == 0 {
+		return matches
 	}
-	return false
-}
-
-func hasEarlierToolCallID(events []event.Event, ids []string) bool {
-	for i := len(events) - 1; i >= 0; i-- {
-		if !events[i].IsToolCallResponse() {
+	projected := make(toolResultMatches, len(matches))
+	for call, group := range matches {
+		dest := s.positions[call] - 1
+		if dest < 0 {
 			continue
 		}
-		for _, id := range events[i].GetToolCallIDs() {
-			if slices.Contains(ids, id) {
-				return true
+		for _, m := range group {
+			result := s.positions[m.eventIndex] - 1
+			if result < 0 {
+				continue
 			}
+			if kept, filtered := s.choices[m.eventIndex]; filtered {
+				for _, index := range m.choiceIndices {
+					if j, ok := slices.BinarySearch(kept, index); ok {
+						projected[dest] = appendToolResponseChoice(projected[dest], result, j)
+					}
+				}
+				continue
+			}
+			m.eventIndex = result
+			projected[dest] = append(projected[dest], m)
 		}
 	}
-	return false
+	return projected
 }
 
-// rearrangeEventsForAsyncFunctionResponsesInHistory rearranges the async function_response events in the history.
-func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
-	events []event.Event,
-) []event.Event {
-	return p.rearrangeAsyncFuncRespHistWithSources(events, nil, nil)
+func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(events []event.Event) []event.Event {
+	return toolResponseMatchesByCallEvent(events).rearrange(events, nil, nil)
 }
 
-func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
+// Merge only after assigning every result. An independent late result can
+// arrive between the latest call and its answer.
+func (matches toolResultMatches) rearrange(
 	events []event.Event,
 	sources choiceSourceEventIDs,
 	ordinary map[string]bool,
 ) []event.Event {
-	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
-	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent, sources)
-	hidden := latestToolChildren(events, responseMatchesByCallEvent)
+	nativeResults := nativeToolResponseEvents(events, matches, sources)
+	hidden := latestToolChildren(events, matches)
+	tail := matches.legacyToolTail(events)
 
 	var resultEvents []event.Event
 	for i, evt := range events {
 		if evt.ParentInvocationID != "" && hidden[evt.InvocationID] {
 			continue
 		}
-		// Create a local copy to avoid implicit memory aliasing.
-		// This bug is fixed in go 1.22.
-		// See: https://tip.golang.org/doc/go1.22#language
-		evt := evt
-
+		if i > tail && matches.isLegacyToolWork(&events[tail], &events[i], i) {
+			continue
+		}
 		if evt.IsToolResultResponse() {
 			if native, ok := nativeResults[i]; ok {
 				resultEvents = append(resultEvents, native)
@@ -4161,7 +4040,7 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 				resultEvents = append(resultEvents, evt)
 				continue
 			}
-			responseMatches := responseMatchesByCallEvent[i]
+			responseMatches := matches[i]
 			callIDs := evt.GetToolCallIDs()
 			perToolCallResultRound := hasPerToolCallResultRound(
 				events,
@@ -4382,17 +4261,21 @@ type matchedToolResponseEvent struct {
 // Match sources and execution identities before using a bare tool call ID.
 // A late legacy result may otherwise consume a newer call whose own result
 // is still ahead in the history.
-func toolResponseMatchesByCallEvent(events []event.Event) map[int][]matchedToolResponseEvent {
+func toolResponseMatchesByCallEvent(events []event.Event) toolResultMatches {
 	return toolResponseMatchesByCallEventFiltered(events, nil)
 }
 
 func toolResponseMatchesByCallEventFiltered(
 	events []event.Event,
 	includeEvent func(int, event.Event) bool,
-) map[int][]matchedToolResponseEvent {
-	responseMatchesByCallEvent := make(map[int][]matchedToolResponseEvent)
+) toolResultMatches {
+	responseMatchesByCallEvent := make(toolResultMatches)
 	pending := make(map[string][]int)
 	var deferred map[string][]deferredToolResult
+	// Older writers marked resumed results but left the original attempt
+	// unmarked. Its execution identity still points to the answered call.
+	type execution struct{ invocation, request, tool string }
+	answered := make(map[execution]bool)
 	// Only a displaced invocation can have a match before the last call.
 	displaced := make(map[string]bool)
 	nativeSources := make(map[string]int)
@@ -4405,20 +4288,7 @@ func toolResponseMatchesByCallEventFiltered(
 			nativeSources[source] = i
 		}
 		if evt.IsToolCallResponse() {
-			// The singleton is read-only. Appending to it creates a private slice.
-			single := []int{i}
-			for _, id := range evt.GetToolCallIDs() {
-				calls := pending[id]
-				if len(calls) == 0 {
-					pending[id] = single
-					continue
-				}
-				previous := calls[len(calls)-1]
-				if previous != i {
-					displaced[events[previous].InvocationID] = true
-					pending[id] = append(calls, i)
-				}
-			}
+			addPendingToolCalls(events, i, pending, displaced)
 			continue
 		}
 		if !evt.IsToolResultResponse() {
@@ -4445,6 +4315,9 @@ func toolResponseMatchesByCallEventFiltered(
 				} else {
 					pos = toolCallPositionByRound(events, calls, &evt, displaced)
 					if pos < 0 {
+						if answered[execution{evt.InvocationID, evt.RequestID, responseID}] {
+							continue
+						}
 						if deferred == nil {
 							deferred = make(map[string][]deferredToolResult)
 						}
@@ -4458,6 +4331,9 @@ func toolResponseMatchesByCallEventFiltered(
 				} else {
 					pending[responseID] = slices.Delete(calls, pos, pos+1)
 				}
+				if owner := &events[callIndex]; owner.InvocationID != "" {
+					answered[execution{owner.InvocationID, owner.RequestID, responseID}] = true
+				}
 			}
 			if callIndex >= 0 {
 				responseMatchesByCallEvent[callIndex] = appendToolResponseChoice(
@@ -4470,6 +4346,24 @@ func toolResponseMatchesByCallEventFiltered(
 		matchDeferredToolResults(responseMatchesByCallEvent, pending[id], results)
 	}
 	return responseMatchesByCallEvent
+}
+
+func addPendingToolCalls(events []event.Event, i int, pending map[string][]int, displaced map[string]bool) {
+	evt := &events[i]
+	// The singleton is read-only. Appending to it creates a private slice.
+	single := []int{i}
+	for _, id := range evt.GetToolCallIDs() {
+		calls := pending[id]
+		if len(calls) == 0 {
+			pending[id] = single
+			continue
+		}
+		previous := calls[len(calls)-1]
+		if previous != i {
+			displaced[events[previous].InvocationID] = true
+			pending[id] = append(calls, i)
+		}
+	}
 }
 
 type deferredToolResult struct {
@@ -4648,20 +4542,6 @@ func filterToolResponseEvent(
 	return evt
 }
 
-// mergeFunctionResponseEvents merges a list of function_response events into one event.
-func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
-	functionResponseEvents []event.Event,
-) event.Event {
-	return p.mergeFunctionResponseEventsWithSources(functionResponseEvents, nil)
-}
-
-func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
-	functionResponseEvents []event.Event,
-	sources choiceSourceEventIDs,
-) event.Event {
-	return mergeMatchedToolResults(functionResponseEvents, sources, false)
-}
-
 // Once the async matcher has bound an old result to its call, even an
 // empty tool response answers that call. Dropping it would fabricate an
 // unknown outcome. Preserve legacy filtering on other merge paths.
@@ -4717,14 +4597,6 @@ func mergeMatchedToolResults(
 	}
 
 	return mergedEvent
-}
-
-func toMap(ids []string) map[string]bool {
-	m := make(map[string]bool)
-	for _, id := range ids {
-		m[id] = true
-	}
-	return m
 }
 
 // getPreloadMemoryMessage returns preloaded memories as a system message if available.

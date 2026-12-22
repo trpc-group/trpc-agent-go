@@ -1300,7 +1300,14 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
-	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
+	postprocessCtx := p.ctx
+	if sourceID != "" {
+		if providerdata.ResponseRequestsActions(response) {
+			postprocessCtx = processor.WithProviderActionSource(p.ctx, sourceID)
+		} else if eventInvocation != nil {
+			postprocessCtx = processor.WithToolCallSource(p.ctx, eventInvocation.InvocationID, sourceID)
+		}
+	}
 	p.flow.postprocessWithLatencySpans(
 		postprocessCtx,
 		eventInvocation,
@@ -1492,8 +1499,10 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		// Event consumers may edit extensions as soon as the event is published.
 		sourceID = processor.ProviderActionSource(llmResponseEvent)
 	} else if response.IsToolCallResponse() && !response.IsPartial && !providerdata.ResponseHasData(response) {
-		// Event.Clone assigns a new ID. Keep the original for a later resume.
-		toolresultround.SetSource(llmResponseEvent, llmResponseEvent.ID)
+		// Direct execution and resume must identify the same call even if
+		// a subscriber replaces the event or Event.Clone assigns a new ID.
+		sourceID = llmResponseEvent.ID
+		toolresultround.SetSource(llmResponseEvent, sourceID)
 	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span

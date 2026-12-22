@@ -73,26 +73,19 @@ func latestToolChildren(
 	return hidden
 }
 
-// Pre-merging normally removes nested work. It skips marked results, and
-// it cannot see child events that reached storage before the call.
+// Only nested events around the latest tool results can affect this request.
 func latestToolBoundary(events []event.Event) int {
 	last := len(events) - 1
 	if last < 2 || !events[last].IsToolResultResponse() {
 		return -1
 	}
-	marked := false
-	for i := last; i >= 0; i-- {
+	for i := last - 1; i >= 0; i-- {
 		e := &events[i]
 		if isUserTurnEvent(e) || (e.ParentInvocationID == "" && e.IsToolCallResponse()) {
-			earlyChild := i > 0 && events[i-1].ParentInvocationID != ""
-			if (marked || earlyChild) && !eventHasProviderData(*e) {
-				return i
+			if eventHasProviderData(*e) {
+				return -1
 			}
-			break
-		}
-		if !marked && e.IsToolResultResponse() {
-			source, ok := toolresultround.Source(e)
-			marked = ok && source != ""
+			return i
 		}
 	}
 	return -1
@@ -121,12 +114,11 @@ func completedToolBranches(
 			// A late resumed result may cross a newer user turn. An ordinary
 			// result in the same tail can also complete the current call.
 			w := toolExecutionWindow{callIndex + 1, match.eventIndex}
-			if _, marked := toolresultround.Source(result); !marked {
-				if callIndex != tail || !sameToolResultRound(call, result) {
-					continue
-				}
+			if callIndex == tail && sameToolResultRound(call, result) {
 				// Only an explicit trigger can identify a child before the call.
 				w.start = early
+			} else if _, marked := toolresultround.Source(result); !marked && callIndex != tail {
+				continue
 			}
 			first = min(first, w.start)
 			for _, choice := range match.choiceIndices {
@@ -142,4 +134,40 @@ func completedToolBranches(
 		}
 	}
 	return branches, first
+}
+
+// Legacy histories may have neither parent links nor sources. Hide the
+// waiting messages and nested work inside the latest completed call, but
+// never discard results here. Each result already has its own owner.
+func (matches toolResultMatches) legacyToolTail(events []event.Event) int {
+	last := len(events) - 1
+	if last < 2 || !events[last].IsToolResultResponse() {
+		return len(events)
+	}
+	if _, marked := toolresultround.Source(&events[last]); marked {
+		return len(events)
+	}
+	for i := last - 1; i >= 0; i-- {
+		e := &events[i]
+		if isUserTurnEvent(e) || eventHasProviderData(*e) {
+			break
+		}
+		if e.ParentInvocationID != "" {
+			continue
+		}
+		if group := matches[i]; len(group) > 0 && group[len(group)-1].eventIndex == last {
+			return i
+		}
+	}
+	return len(events)
+}
+
+func (matches toolResultMatches) isLegacyToolWork(call, evt *event.Event, index int) bool {
+	if evt.ParentInvocationID != "" || evt.IsToolResultResponse() {
+		return false
+	}
+	if evt.InvocationID == call.InvocationID {
+		return !evt.IsToolCallResponse()
+	}
+	return evt.RequestID != "" && evt.RequestID == call.RequestID && len(matches[index]) > 0
 }

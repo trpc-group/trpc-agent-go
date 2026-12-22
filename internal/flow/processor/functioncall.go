@@ -622,7 +622,7 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendEventWithReque
 
 type toolCallSourceKey struct{ invocationID string }
 
-// WithToolCallSource scopes the saved assistant event to the resumed
+// WithToolCallSource scopes the saved assistant event to the executing
 // invocation only. Nested tool executions must not inherit its source.
 func WithToolCallSource(ctx context.Context, invocationID, eventID string) context.Context {
 	if invocationID == "" || eventID == "" {

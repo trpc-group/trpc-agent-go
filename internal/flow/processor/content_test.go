@@ -1614,55 +1614,6 @@ func TestContentRequestProcessor_Integration_MaxHistoryRunsAndAddSessionSummary(
 	}
 }
 
-func Test_toMap(t *testing.T) {
-	type args struct {
-		ids []string
-	}
-	tests := []struct {
-		name string
-		args args
-		want map[string]bool
-	}{
-		{
-			name: "empty slice",
-			args: args{ids: []string{}},
-			want: map[string]bool{},
-		},
-		{
-			name: "single element",
-			args: args{ids: []string{"a"}},
-			want: map[string]bool{"a": true},
-		},
-		{
-			name: "multiple unique elements",
-			args: args{ids: []string{"a", "b", "c"}},
-			want: map[string]bool{"a": true, "b": true, "c": true},
-		},
-		{
-			name: "duplicate elements",
-			args: args{ids: []string{"a", "a", "b"}},
-			want: map[string]bool{"a": true, "b": true},
-		},
-		{
-			name: "empty string element",
-			args: args{ids: []string{"", "b"}},
-			want: map[string]bool{"": true, "b": true},
-		},
-		{
-			name: "nil slice",
-			args: args{ids: nil},
-			want: map[string]bool{},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := toMap(tt.args.ids); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("toMap() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestNewContentRequestProcessor(t *testing.T) {
 
 	defaultWant := &ContentRequestProcessor{
@@ -1933,21 +1884,13 @@ func TestContentRequestProcessor_mergeUserMessages_NoPrefix(t *testing.T) {
 }
 
 func TestContentRequestProcessor_mergeFunctionResponseEvents(t *testing.T) {
-	type fields struct {
-		IncludeContentFilterMode string
-		AddContextPrefix         bool
-		AddSessionSummary        bool
-		MaxHistoryRuns           int
-		PreserveSameBranch       bool
-	}
 	type args struct {
 		functionResponseEvents []event.Event
 	}
 	tests := []struct {
-		name   string
-		fields fields
-		args   args
-		want   event.Event
+		name string
+		args args
+		want event.Event
 	}{
 		{
 			name: "empty input",
@@ -2199,14 +2142,7 @@ func TestContentRequestProcessor_mergeFunctionResponseEvents(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := &ContentRequestProcessor{
-				BranchFilterMode:   tt.fields.IncludeContentFilterMode,
-				AddContextPrefix:   tt.fields.AddContextPrefix,
-				AddSessionSummary:  tt.fields.AddSessionSummary,
-				MaxHistoryRuns:     tt.fields.MaxHistoryRuns,
-				PreserveSameBranch: tt.fields.PreserveSameBranch,
-			}
-			if got := p.mergeFunctionResponseEvents(tt.args.functionResponseEvents); !reflect.DeepEqual(got, tt.want) {
+			if got := mergeMatchedToolResults(tt.args.functionResponseEvents, nil, false); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("%q. mergeFunctionResponseEvents() = %v, want %v", tt.name, got, tt.want)
 			}
 		})
@@ -5605,12 +5541,13 @@ func TestContentRequestProcessor_ToolTranscriptModeKeepsUnmatchedResultChoices(t
 		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req2"}),
 	)
 
-	events := NewContentRequestProcessor(
-		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
-	).applyToolTranscriptMode([]event.Event{
+	history := []event.Event{
 		toolTranscriptTestEvent("req1", "inv1", toolTranscriptTestCall("call_1", ""), ""),
 		resultEvent,
-	}, inv)
+	}
+	events, _ := NewContentRequestProcessor(
+		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
+	).applyToolTranscriptMode(history, inv, toolResponseMatchesByCallEvent(history))
 
 	require.Len(t, events, 1)
 	require.Len(t, events[0].Response.Choices, 1)
@@ -5663,8 +5600,6 @@ func TestContentRequestProcessor_ToolTranscriptModeHelperBranches(t *testing.T) 
 	))
 
 	_, keep := stripToolCallsFromEvent(event.Event{})
-	require.False(t, keep)
-	_, keep = omitToolResultChoices(event.Event{}, map[int]struct{}{})
 	require.False(t, keep)
 }
 

@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 func TestInterruptedOrdinaryResults(t *testing.T) {
@@ -237,4 +238,99 @@ func TestInterruptedLegacyResumeReusesToolID(t *testing.T) {
 		require.Equal(t, "C", req.Messages[5].Content)
 		require.Equal(t, "D", req.Messages[6].Content)
 	}
+}
+
+func TestInterruptedToolHistoryProjection(t *testing.T) {
+	call := func(id string, ids ...string) event.Event {
+		return toolTranscriptTestEvent(id, id, testCallMessage(t, false, "", ids...), "")
+	}
+	res := func(run, id, text string) event.Event {
+		return toolTranscriptTestEvent(run, run, model.NewToolMessage(id, "lookup", text), model.ObjectTypeToolResponse)
+	}
+	user := func(run string) event.Event {
+		u := toolTranscriptTestEvent(run, run, model.NewUserMessage(run), "")
+		u.Author = "user"
+		return u
+	}
+	read := func(t *testing.T, evs []event.Event, cut int, invID string, opts ...ContentOption) []string {
+		t.Helper()
+		evs = timedTestEvents(time.Now().Add(-time.Hour), evs...)
+		inv := testInvocation(persistTestEvents(t, evs), invID, invID, model.NewUserMessage(invID))
+		if cut >= 0 {
+			inv.Session.Summaries = map[string]*session.Summary{"": {
+				Summary:   "summarized first turn",
+				UpdatedAt: evs[cut].Timestamp,
+				Boundary: &session.SummaryBoundary{
+					LastEventID: evs[cut].ID, CutoffAt: evs[cut].Timestamp,
+				},
+			}}
+		}
+		req := &model.Request{}
+		opts = append(opts, WithAddSessionSummary(cut >= 0))
+		NewContentRequestProcessor(opts...).ProcessRequest(context.Background(), inv, req, nil)
+		var values []string
+		for _, m := range req.Messages {
+			if m.Role == model.RoleTool {
+				values = append(values, m.Content)
+			}
+		}
+		return values
+	}
+	t.Run("unmarked results in reverse order", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x", "y"), res("external-y", "y", "Y"), user("C"),
+			res("external-x", "x", "X"), user("status"),
+		}
+		evs[2].Author, evs[4].Author = "user", "user"
+		partial := read(t, evs[:4], -1, "C")
+		final := read(t, evs, -1, "status")
+		require.Len(t, partial, 2)
+		require.Contains(t, partial[0], "outcome is unknown")
+		require.Equal(t, "Y", partial[1])
+		require.Equal(t, []string{"X", "Y"}, final)
+	})
+	t.Run("summary removes rival", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x"), user("C"), call("C", "x"),
+			res("legacy-resume", "x", "A-only"), user("status"),
+		}
+		full := read(t, evs, -1, "status")
+		cut := read(t, evs, 1, "status")
+		require.Len(t, full, 2)
+		require.Contains(t, full[0], "outcome is unknown")
+		require.Contains(t, full[1], "outcome is unknown")
+		require.Len(t, cut, 1)
+		require.Contains(t, cut[0], "outcome is unknown")
+	})
+	t.Run("summary keeps only the unambiguous choice in a mixed result", func(t *testing.T) {
+		mixed := res("legacy-resume", "x", "ambiguous")
+		mixed.Choices = append(mixed.Choices, model.Choice{Message: model.NewToolMessage("y", "lookup", "Y")})
+		evs := []event.Event{user("A"), call("A", "x"), user("C"), call("C", "x", "y"), mixed, user("status")}
+		require.Equal(t, []string{interruptedToolMissingResult, "Y"}, read(t, evs, 1, "status"))
+	})
+	t.Run("old writer saves the original result after a marked resume", func(t *testing.T) {
+		c := call("C", "x")
+		resumed := res("resume", "x", "resumed")
+		toolresultround.SetSource(&c, "source-c")
+		toolresultround.SetSource(&resumed, "source-c")
+		evs := []event.Event{user("A"), call("A", "x"), user("C"), c, resumed, res("C", "x", "original"), user("status")}
+		require.Equal(t, []string{interruptedToolMissingResult, "resumed"}, read(t, evs, -1, "status"))
+	})
+	t.Run("transcript removes only the completed call in a shared result", func(t *testing.T) {
+		mixed := res("external", "x", "previous")
+		mixed.Choices = append(mixed.Choices, model.Choice{Message: model.NewToolMessage("y", "lookup", "current")})
+		evs := []event.Event{user("A"), call("A", "x"), user("C"), call("C", "y"), mixed}
+		values := read(t, evs, -1, "C", WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted))
+		require.Equal(t, []string{"current"}, values)
+	})
+	t.Run("late independent completion", func(t *testing.T) {
+		evs := []event.Event{
+			user("A"), call("A", "x", "y"), user("C"), call("C", "z"),
+			res("A", "y", "A-only"), res("C", "z", "C-only"),
+		}
+		current := read(t, evs, -1, "C")
+		followup := read(t, evs, -1, "status")
+		require.Equal(t, []string{interruptedToolMissingResult, "A-only", "C-only"}, current)
+		require.Equal(t, followup, current)
+	})
 }

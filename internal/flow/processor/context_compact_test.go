@@ -938,7 +938,6 @@ func TestCompactIncrementEvents_CurrentResultWithEventIDHasSessionLoadHint(
 }
 
 func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T) {
-	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
 	result := func(id, call string) event.Event {
 		msg := model.NewToolMessage(call, "worker", strings.Repeat("body ", 1000))
 		evt := toolTranscriptTestEvent("req", "inv", msg, model.ObjectTypeToolResponse)
@@ -948,7 +947,7 @@ func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T)
 	stored, pending := result("evt-a", "a"), result("", "b")
 	for _, events := range [][]event.Event{{stored, pending}, {pending, stored}} {
 		sources := make(choiceSourceEventIDs)
-		merged := p.mergeFunctionResponseEventsWithSources(events, sources)
+		merged := mergeMatchedToolResults(events, sources, false)
 		compacted, _ := compactIncrementEvents(context.Background(), []event.Event{merged}, "req", "inv",
 			ContextCompactionConfig{
 				Enabled:                      true,
@@ -972,7 +971,6 @@ func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T)
 }
 
 func TestCompactIncrementEvents_PreservesChoiceSourceIDsAcrossPasses(t *testing.T) {
-	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
 	evtA := toolTranscriptTestEvent(
 		"req-old",
 		"inv-old",
@@ -989,7 +987,7 @@ func TestCompactIncrementEvents_PreservesChoiceSourceIDsAcrossPasses(t *testing.
 	evtB.ID = "evt-b"
 
 	sources := make(choiceSourceEventIDs)
-	merged := p.mergeFunctionResponseEventsWithSources([]event.Event{evtA, evtB}, sources)
+	merged := mergeMatchedToolResults([]event.Event{evtA, evtB}, sources, false)
 	compacted, _ := compactIncrementEvents(
 		context.Background(),
 		[]event.Event{merged},
