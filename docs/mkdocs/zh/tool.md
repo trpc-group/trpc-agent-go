@@ -1079,6 +1079,33 @@ metadata 读取的线程安全性。
 `ToolSet` 接口里显式提供了 `Close()`，这意味着它持有的连接、会话和缓存
 等资源需要由**创建它的一方**负责释放。
 
+MCP `ToolSet.Close()` 默认只释放本地客户端。对于有状态的 Streamable HTTP
+服务，可以显式启用尽力而为的远端会话终止：
+
+```go
+toolSet := mcp.NewMCPToolSet(connectionConfig,
+    mcp.WithSessionTermination(2*time.Second),
+)
+defer toolSet.Close()
+```
+
+正数超时为每次终止尝试设置时间限制，适用于 `Close()` 和重连时替换旧客户端。
+零或负数禁用终止，默认也是禁用。只有实现 SDK `SessionClient` 且会话 ID 非空的
+Streamable HTTP 客户端才会尝试终止；无状态或无会话客户端、STDIO、SSE，以及
+不支持此能力的客户端只进行本地清理。初始化失败产生的会话仍由 SDK 负责清理。
+
+终止请求复用客户端已有的 HTTP headers、请求前钩子、请求处理器、工厂配置和
+路径。即使配置了 RPC 重试，也不会重试终止请求。远端错误、不支持 DELETE
+（405）或超时不会改变本地关闭的错误，也不会阻止重连。重复 `Close()` 不会再次
+终止同一个已释放的客户端；终止失败的远端会话可能一直保留到服务端将其过期。
+
+最终 `Close()` 没有调用方 context：HTTP 钩子收到带终止超时的后台 context，
+无法读取先前请求的 context 值。最终清理应使用静态 headers，或不依赖这些值的
+认证钩子。重连清理保留当前调用方的 context 值、取消信号和更早的截止时间。
+框架不会为后续清理保存每次调用的 context 或凭据快照。终止在本地关闭之前同步
+执行；自定义钩子和处理器必须遵守 context 取消，超时才可以限制该次尝试。
+该超时不限制本地关闭，也不限制等待进行中的操作释放会话锁所需的时间。
+
 几个容易混淆的边界：
 
 - `llmagent.WithToolSets(...)` 只是把 `ToolSet` 挂到 Agent 上使用，

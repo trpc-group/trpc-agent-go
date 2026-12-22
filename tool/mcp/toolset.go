@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -97,6 +98,7 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 
 	// Create session manager
 	sessionManager := newMCPSessionManager(cfg.connectionConfig, cfg.mcpOptions, cfg.sessionReconnectConfig)
+	sessionManager.sessionTerminationTimeout = cfg.sessionTerminationTimeout
 
 	toolSet := &ToolSet{
 		config:         cfg,
@@ -138,7 +140,8 @@ func (ts *ToolSet) Tools(ctx context.Context) []tool.Tool {
 	return result
 }
 
-// Close implements the ToolSet interface.
+// Close releases the local MCP client. WithSessionTermination optionally attempts
+// remote session termination first; remote errors do not change Close's result.
 func (ts *ToolSet) Close() error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -208,14 +211,15 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 
 // mcpSessionManager manages the MCP client connection and session.
 type mcpSessionManager struct {
-	config                 ConnectionConfig
-	mcpOptions             []mcp.ClientOption      // MCP client options
-	sessionReconnectConfig *SessionReconnectConfig // Session reconnection configuration
-	client                 mcp.Connector
-	mu                     sync.RWMutex
-	connected              bool
-	initialized            bool
-	reconnectGroup         singleflight.Group // Ensures only one reconnection happens at a time
+	config                    ConnectionConfig
+	mcpOptions                []mcp.ClientOption      // MCP client options
+	sessionReconnectConfig    *SessionReconnectConfig // Session reconnection configuration
+	sessionTerminationTimeout time.Duration
+	client                    mcp.Connector
+	mu                        sync.RWMutex
+	connected                 bool
+	initialized               bool
+	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
 }
 
 // newMCPSessionManager creates a new MCP session manager.
@@ -256,6 +260,7 @@ func (m *mcpSessionManager) connect(ctx context.Context) error {
 			log.ErrorContext(ctx, "Failed to close client after initialization failure",
 				"client_close_error", closeErr, "error", err)
 		}
+		m.client = nil
 		return fmt.Errorf("failed to initialize MCP session: %w", err)
 	}
 
@@ -453,6 +458,22 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 	return result, nil
 }
 
+// closeClient retires the current client while the caller holds m.mu exclusively.
+// Failed initialization uses SDK cleanup and local Close directly instead.
+func (m *mcpSessionManager) closeClient(ctx context.Context) error {
+	if m.sessionTerminationTimeout > 0 &&
+		(m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http") {
+		if client, ok := m.client.(mcp.SessionClient); ok && client.GetSessionID() != "" {
+			cleanupCtx, cancel := context.WithTimeout(ctx, m.sessionTerminationTimeout)
+			defer cancel()
+			if err := client.TerminateSession(cleanupCtx); err != nil {
+				log.DebugContext(cleanupCtx, "Failed to terminate MCP session during client cleanup", "error", err)
+			}
+		}
+	}
+	return m.client.Close()
+}
+
 // close closes the MCP session and client connection.
 func (m *mcpSessionManager) close() error {
 	m.mu.Lock()
@@ -464,7 +485,7 @@ func (m *mcpSessionManager) close() error {
 
 	log.Debug("Closing MCP session")
 
-	err := m.client.Close()
+	err := m.closeClient(context.Background())
 	m.connected = false
 	m.initialized = false
 	m.client = nil
@@ -619,7 +640,7 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context) error {
 
 	// Close existing client if any.
 	if m.client != nil {
-		if closeErr := m.client.Close(); closeErr != nil &&
+		if closeErr := m.closeClient(ctx); closeErr != nil &&
 			!isBenignMCPClientCloseError(closeErr) {
 			log.WarnContext(
 				ctx,

@@ -98,11 +98,12 @@ type SessionReconnectConfig struct {
 
 // toolSetConfig holds internal configuration for ToolSet.
 type toolSetConfig struct {
-	connectionConfig       ConnectionConfig
-	toolFilterFunc         tool.FilterFunc         // Tool filter function.
-	mcpOptions             []mcp.ClientOption      // MCP client options.
-	sessionReconnectConfig *SessionReconnectConfig // Session reconnection configuration.
-	name                   string                  // ToolSet name for identification and conflict resolution.
+	connectionConfig          ConnectionConfig
+	toolFilterFunc            tool.FilterFunc         // Tool filter function.
+	mcpOptions                []mcp.ClientOption      // MCP client options.
+	sessionReconnectConfig    *SessionReconnectConfig // Session reconnection configuration.
+	sessionTerminationTimeout time.Duration
+	name                      string // ToolSet name for identification and conflict resolution.
 }
 
 // ToolSetOption is a function type for configuring ToolSet.
@@ -130,6 +131,26 @@ func WithToolFilterFunc(filterFunc tool.FilterFunc) ToolSetOption {
 func WithMCPOptions(options ...mcp.ClientOption) ToolSetOption {
 	return func(c *toolSetConfig) {
 		c.mcpOptions = append(c.mcpOptions, options...)
+	}
+}
+
+// WithSessionTermination enables best-effort remote session termination before
+// local client cleanup on Close and session replacement during reconnect.
+// A positive timeout bounds each termination attempt; zero or a negative timeout
+// disables termination, which is the default. Only streamable HTTP clients that
+// implement mcp.SessionClient and have a nonempty session ID are eligible.
+// Termination is attempted once per retiring client, without retries. Its errors
+// are ignored, and local Close still runs with its existing error behavior.
+//
+// Close uses a background context with the configured timeout, so HTTP hooks
+// cannot observe earlier request context values. Reconnect cleanup uses the
+// caller's context, preserving values, cancellation, and any earlier deadline.
+// Configure static headers or hooks that can authenticate without request values
+// for final Close. Custom HTTP hooks and handlers must honor context cancellation
+// for the timeout to bound cleanup; termination runs synchronously before Close.
+func WithSessionTermination(timeout time.Duration) ToolSetOption {
+	return func(c *toolSetConfig) {
+		c.sessionTerminationTimeout = timeout
 	}
 }
 

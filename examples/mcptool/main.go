@@ -117,6 +117,8 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 			Timeout:   10 * time.Second,
 		},
 		mcp.WithToolFilterFunc(tool.NewIncludeToolNamesFilter("get_weather", "get_news")),
+		// Attempt remote session termination before local cleanup, including reconnect.
+		mcp.WithSessionTermination(2*time.Second),
 		mcp.WithMCPOptions(
 			// WithSimpleRetry(3): Uses default settings with 3 retry attempts
 			// - MaxRetries: 3 (range: 0-10)
