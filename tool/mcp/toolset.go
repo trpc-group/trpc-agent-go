@@ -525,7 +525,7 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 		return nil
 	}
 
-	if m.sessionReconnectConfig != nil && m.sessionReconnectConfig.EnableAutoReconnect {
+	if m.reconnectEnabled() {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
 		}
