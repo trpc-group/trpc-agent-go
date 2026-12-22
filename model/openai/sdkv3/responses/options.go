@@ -158,6 +158,14 @@ func WithClientToolSearch(handler ToolSearchHandler) Option {
 // valid. Colon prefixes and backslash escapes are rejected.
 // Managed fields such as input, tools, and previous_response_id are rejected.
 //
+// The exact "tool_choice" key accepts a mode string, a named function, or
+// a map[string]any with type "allowed_tools", mode "auto" or "required",
+// and a nonempty tools array of references. Each reference needs a type,
+// and function references also need a name. The array can be []map[string]any
+// or a JSON-decoded []any. This choice does not change tool declarations or
+// authorize execution. A request choice replaces the model choice. Do not
+// combine the exact key with its subpaths at the same level.
+//
 // The exact key "include" is additive. A nil value or empty list adds no names.
 // Any other value must be an array of nonempty strings: []string, []any
 // containing strings, or another slice or array whose elements are strings.

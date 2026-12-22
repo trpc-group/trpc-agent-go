@@ -254,14 +254,14 @@ func (p *toolPlan) searchExecutionKey(fn wireFunction) (string, error) {
 // and client search is available even when its catalog is entirely external.
 // Hosted search is declared when anything is deferred or history contains it.
 func (m *Model) planTools(ctx context.Context, request *model.Request) (*toolPlan, error) {
-	if m.toolSearch.mode == toolSearchDisabled {
-		return plainToolPlan(request)
-	}
 	if m.toolSearch.mode == toolSearchClient && m.toolSearch.handler == nil {
 		return nil, errors.New("openai/responses: client tool search requires a handler")
 	}
 	if imodelrequest.ToolsDisabled(ctx) {
 		return &toolPlan{}, nil
+	}
+	if m.toolSearch.mode == toolSearchDisabled {
+		return plainToolPlan(request)
 	}
 	history := scanToolSearchHistory(request.Messages)
 	entries, namespaced := toolEntries(ctx, request.Tools)

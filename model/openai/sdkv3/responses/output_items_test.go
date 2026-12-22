@@ -109,7 +109,7 @@ func TestUnknownOutputKeepsClientSearchPending(t *testing.T) {
 	require.Equal(t, "search", results[0].ToolID)
 }
 
-func TestUnknownOutputInStreamDoneFallback(t *testing.T) {
+func TestStreamReplaysUnknownDoneItems(t *testing.T) {
 	const record = `{"type":"vendor_record","status":"not_a_standard_status","id":"fs"}`
 	const state = `{"type":"compaction","id":"cmp","encrypted_content":"opaque"}`
 	done := `{"type":"response.output_item.done","output_index":0,"item":` + record + `}`
@@ -129,4 +129,25 @@ func TestUnknownOutputInStreamDoneFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, "["+record+","+state+"]", string(input))
 	requireTerminalError(t, collectStream(t, done, compact, `{"type":"response.failed","response":{"status":"failed","error":{"message":"failed"}}}`))
+}
+
+func TestStreamSkipsUnknownItemPresentOnlyInTerminalOutput(t *testing.T) {
+	const record = `{"type":"vendor_lookup_call","id":"lookup"}`
+	const answer = `{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Sunny"}]}`
+	got := collectStream(t,
+		`{"type":"response.output_item.done","output_index":1,"item":`+answer+`}`,
+		`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+record+`,`+answer+`]}}`,
+	)
+	require.Len(t, got, 1)
+	require.Nil(t, got[0].Error)
+	require.True(t, got[0].Done)
+	msg := got[0].Choices[0].Message
+	require.NotNil(t, msg.ProviderData)
+	require.JSONEq(t, "["+answer+"]", string(msg.ProviderData.Payload))
+
+	next := captureRequest(t, &model.Request{Messages: []model.Message{msg, model.NewUserMessage("continue")}})
+	input, ok := next.body["input"].([]any)
+	require.True(t, ok)
+	require.Len(t, input, 2)
+	requireJSONField(t, answer, input[0])
 }
