@@ -376,7 +376,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 	if err := providerdata.ValidateMessage(msg, info); err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data at message %d: %w", messageIndex, err)
 	}
-	native, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+	native, err := m.output.read(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
@@ -845,21 +845,17 @@ func convertStructuredOutput(out *model.StructuredOutput) (responses.ResponseFor
 	return responses.ResponseFormatTextConfigUnionParam{OfJSONSchema: format}, true
 }
 
-func projectResponse(resp *responses.Response, modelName string) (*model.Response, error) {
-	return projectRequestResponse(resp, modelName, nil)
-}
-
 // projectRequestResponse projects a completed response to the request that
 // tools describes. A response that delegates client tool searches is not
 // Done: the caller completes them through CompleteProviderActions.
-func projectRequestResponse(resp *responses.Response, modelName string, tools *toolPlan) (*model.Response, error) {
+func (m *Model) projectRequestResponse(resp *responses.Response, tools *toolPlan) (*model.Response, error) {
 	if resp == nil {
 		return nil, fmt.Errorf("openai/responses: response is nil")
 	}
 	if resp.Status != responses.ResponseStatusCompleted {
 		return nil, fmt.Errorf("openai/responses: response status %q is not completed", resp.Status)
 	}
-	projected, payload, err := projectOutput(resp.Output, tools)
+	projected, payload, err := m.projectOutput(resp.Output, tools)
 	if err != nil {
 		return nil, err
 	}
@@ -872,7 +868,7 @@ func projectRequestResponse(resp *responses.Response, modelName string, tools *t
 	if len(resp.Output) > 0 {
 		message.ProviderData = &model.ProviderData{
 			Protocol: responseProvider,
-			Model:    modelName,
+			Model:    m.name,
 			Payload:  payload,
 		}
 	}
@@ -881,7 +877,7 @@ func projectRequestResponse(resp *responses.Response, modelName string, tools *t
 		ID:        resp.ID,
 		Object:    model.ObjectTypeChatCompletion,
 		Created:   createdUnix(resp),
-		Model:     firstNonEmpty(modelName, string(resp.Model)),
+		Model:     firstNonEmpty(m.name, string(resp.Model)),
 		Timestamp: time.Now(),
 		Done:      done,
 		Choices: []model.Choice{{
@@ -904,7 +900,7 @@ type projectedOutput struct {
 
 // projectOutput projects native output items. tools maps namespaced function
 // calls back to request tools; without it, such calls cannot be projected.
-func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) (projectedOutput, json.RawMessage, error) {
+func (m *Model) projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) (projectedOutput, json.RawMessage, error) {
 	var out projectedOutput
 	items := make([]json.RawMessage, 0, len(output))
 	var text strings.Builder
@@ -920,7 +916,7 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 			raw = string(encoded)
 		}
 		encoded := json.RawMessage(raw)
-		native, err := responseshistory.ReadCompletedItem(encoded)
+		native, err := m.output.item(encoded)
 		if err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}

@@ -22,7 +22,6 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
-	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -567,7 +566,7 @@ func scanToolSearchHistory(messages []model.Message) toolSearchHistory {
 		if msg.ProviderData == nil || msg.ProviderData.Protocol != responseProvider {
 			continue
 		}
-		items, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+		items, err := readActionItems(msg.ProviderData.Payload)
 		if err != nil {
 			continue
 		}
@@ -635,7 +634,7 @@ func resolveActionBindings(request *model.Request, message model.Message) ([]pro
 	if request == nil || message.ProviderData == nil || message.ProviderData.Protocol != responseProvider {
 		return nil, nil
 	}
-	items, err := responseshistory.ReadCompletedWithToolSearch(message.ProviderData.Payload)
+	items, err := readActionItems(message.ProviderData.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -711,7 +710,7 @@ func (m *Model) CompleteProviderActions(
 	request *model.Request,
 	response *model.Response,
 ) ([]model.Message, error) {
-	calls, err := pendingToolSearchCalls(response, m.Info())
+	calls, err := m.pendingToolSearchCalls(response)
 	if err != nil || len(calls) == 0 {
 		return nil, err
 	}
@@ -732,7 +731,7 @@ func (m *Model) CompleteProviderActions(
 		results = actions.SavedResults
 		exact = true
 	}
-	answered, err := answeredClientSearchCalls(results, m.Info(), exact)
+	answered, err := m.answeredClientSearchCalls(results, exact)
 	if err != nil {
 		return nil, err
 	}
@@ -815,7 +814,8 @@ func (m *Model) runClientToolSearch(
 	return result, ctx.Err()
 }
 
-func answeredClientSearchCalls(messages []model.Message, info model.Info, exact bool) (map[string]bool, error) {
+func (m *Model) answeredClientSearchCalls(messages []model.Message, exact bool) (map[string]bool, error) {
+	info := m.Info()
 	answered := make(map[string]bool)
 	previous := newCallTracker()
 	for _, msg := range messages {
@@ -838,7 +838,7 @@ func answeredClientSearchCalls(messages []model.Message, info model.Info, exact 
 		if err := providerdata.ValidateMessage(msg, producer); err != nil {
 			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
 		}
-		items, err := responseshistory.ReadCompletedWithToolSearch(data.Payload)
+		items, err := m.output.read(data.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
 		}
@@ -870,7 +870,8 @@ func isClientSearchResult(items []nativeItem, callID string) bool {
 
 // pendingToolSearchCalls returns the client tool search calls recorded in a
 // completed response of this model.
-func pendingToolSearchCalls(response *model.Response, info model.Info) ([]nativeItem, error) {
+func (m *Model) pendingToolSearchCalls(response *model.Response) ([]nativeItem, error) {
+	info := m.Info()
 	if response == nil || response.IsPartial {
 		return nil, nil
 	}
@@ -884,7 +885,7 @@ func pendingToolSearchCalls(response *model.Response, info model.Info) ([]native
 			return nil, fmt.Errorf("openai/responses: provider data belongs to protocol %q and model %q, not %q and %q",
 				data.Protocol, data.Model, info.ProviderDataProtocol, info.Name)
 		}
-		pending, err := clientSearchItems(data)
+		pending, err := m.output.clientSearchItems(data)
 		if err != nil {
 			return nil, err
 		}
@@ -893,8 +894,8 @@ func pendingToolSearchCalls(response *model.Response, info model.Info) ([]native
 	return calls, nil
 }
 
-func clientSearchItems(data *model.ProviderData) ([]nativeItem, error) {
-	items, err := responseshistory.ReadCompletedWithToolSearch(data.Payload)
+func (r outputReader) clientSearchItems(data *model.ProviderData) ([]nativeItem, error) {
+	items, err := r.read(data.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items: %w", err)
 	}
@@ -908,7 +909,7 @@ func clientSearchItems(data *model.ProviderData) ([]nativeItem, error) {
 }
 
 func clientSearchIDs(data *model.ProviderData) ([]string, error) {
-	calls, err := clientSearchItems(data)
+	calls, err := (outputReader{inspectActions: true}).clientSearchItems(data)
 	if err != nil {
 		return nil, err
 	}

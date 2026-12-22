@@ -312,6 +312,11 @@ The full contract is in the
   rewriting ProviderData. Removing ProviderData from an unfinished native tool round does
   not carry a recovery guarantee. Summary replacement, compaction, and
   behavior for other agents are specified in the adapter contract.
+- A provider may return a completed search, code interpreter, or image
+  generation record alongside its answer. Responses preserves that record
+  for the next turn without invoking a local tool. See
+  [Replaying provider records](../../model/openai/sdkv3/responses/README.md#replaying-provider-records)
+  for the opt-in example for provider-specific types.
 - This module does not demonstrate server-managed `previous_response_id` or
   `conversation` continuation, background responses, hosted tools other than
   tool search, or approval flows.

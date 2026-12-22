@@ -105,13 +105,11 @@ recovery contract.
   Malformed streams and EOF without a terminal response are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-Only `message`, `reasoning`, `function_call`, `tool_search_call`, and
-`tool_search_output` output item types are supported; the tool search items
-are described in [Tool search](#tool-search). Unknown output types fail
-explicitly, including hosted-tool calls. Audio/video input, other hosted tools,
-background execution, approval interactions, `conversation`,
-`previous_response_id`, and provider compaction are outside this initial
-contract. Unsupported Chat-specific parameters fail validation.
+The adapter projects messages, reasoning and function calls and handles
+[tool search](#tool-search). It also [retains provider records](#replaying-provider-records)
+that require no client action. Audio/video input, background execution,
+approval interactions, `conversation`, and `previous_response_id` are outside
+this contract. Unsupported Chat-specific parameters fail validation.
 
 ## Tool search
 
@@ -599,10 +597,39 @@ These three cases have different contracts:
   a successful `response.completed` event with fully
   validated supported output commits a response. EOF after unknown events is an
   error.
-- An unknown output-item type or nested message content-part type is a schema
-  addition, not an unknown field. The adapter rejects the completion
-  explicitly rather than dropping the item or treating it as executable
-  output. Add adapter support before relying on a new item or content type.
+- Unrecognized output item types fail by default. The exception below applies
+  only to top-level output items. Unknown parts inside a message still fail.
+
+### Replaying provider records
+
+A response may contain a file search result followed by an answer. The adapter
+keeps both items in order in `Message.ProviderData` and sends them back on
+the next Responses request. Only the answer contributes to visible text.
+No local tool runs or owes a result for the search.
+
+This works by default for `web_search_call`, `file_search_call`,
+`code_interpreter_call`, `image_generation_call`, and `compaction` with
+nonempty `encrypted_content`. Replay neither declares these tools nor triggers
+compaction. A successful response can include a failed hosted tool. The record
+may omit `status` or report `completed`, `failed`, or `incomplete`. An explicit
+`execution` must be `server`. The enclosing response must still complete.
+
+For a provider extension, first confirm that the endpoint accepts the item
+unchanged in subsequent input and expects no action or approval from you.
+Configure each Responses model reading the session with the exact type name.
+
+```go
+m := responses.New("my-model",
+    responses.WithReplayOnlyOutputTypes("vendor_lookup_call"),
+)
+```
+
+Options accumulate per model. Types recognized by the OpenAI SDK keep their
+existing handling. In particular, this cannot bypass function validation,
+accept a `custom_tool_call`, or approve an `mcp_approval_request`.
+The full records, including file results and image data, can be stored in
+session history. Older readers and other protocols may reject that history.
+Check retention requirements and the receiving endpoint before sharing it.
 
 ## Native history and ownership
 

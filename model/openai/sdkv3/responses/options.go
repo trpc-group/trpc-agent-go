@@ -37,6 +37,7 @@ type options struct {
 	apiKey                    string
 	baseURL                   string
 	store                     bool
+	output                    outputReader
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	httpClientOptions         []model.HTTPClientOption

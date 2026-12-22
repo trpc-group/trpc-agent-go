@@ -90,7 +90,7 @@ func (m *Model) handleStreaming(
 			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
 			return
 		}
-		terminal, keepGoing := handleStreamEvent(ctx, m.name, acc, &event, emit)
+		terminal, keepGoing := m.handleStreamEvent(ctx, acc, &event, emit)
 		if !keepGoing || terminal {
 			return
 		}
@@ -117,9 +117,8 @@ type streamAccumulator struct {
 	tools *toolPlan
 }
 
-func handleStreamEvent(
+func (m *Model) handleStreamEvent(
 	ctx context.Context,
-	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
 	emit func(*model.Response) bool,
@@ -136,13 +135,13 @@ func handleStreamEvent(
 			return false, true
 		}
 		acc.staged.observe(event)
-		return false, emit(projectPartial(modelName, acc, event.Delta, ""))
+		return false, emit(projectPartial(m.name, acc, event.Delta, ""))
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
 		if event.Delta == "" {
 			return false, true
 		}
 		acc.staged.observe(event)
-		return false, emit(projectPartial(modelName, acc, "", event.Delta))
+		return false, emit(projectPartial(m.name, acc, "", event.Delta))
 	case eventResponseOutputItemDone:
 		if outputItemObserved(event.Item) {
 			acc.staged.observe(event)
@@ -150,7 +149,7 @@ func handleStreamEvent(
 		acc.recordReasoning(event)
 		return false, true
 	case eventResponseCompleted, eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
-		return handleTerminalStreamEvent(ctx, modelName, acc, event, emit)
+		return m.handleTerminalStreamEvent(ctx, acc, event, emit)
 	case eventResponseOutputItemAdded:
 		// The item stays private until response.completed. Its presence still
 		// shows that native output was produced.
@@ -190,16 +189,15 @@ func handleStreamEvent(
 
 // handleTerminalStreamEvent projects a terminal stream event. A response is
 // committed only for a valid completed snapshot.
-func handleTerminalStreamEvent(
+func (m *Model) handleTerminalStreamEvent(
 	ctx context.Context,
-	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
 	emit func(*model.Response) bool,
 ) (bool, bool) {
 	switch event.Type {
 	case eventResponseCompleted:
-		return true, emit(projectCompletedStreamEvent(ctx, modelName, acc, event.Response))
+		return true, emit(m.projectCompletedStreamEvent(ctx, acc, event.Response))
 	case eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
 		if event.Response.Status != "" {
 			return true, emit(responseStatusError(&event.Response))
@@ -217,7 +215,7 @@ func handleTerminalStreamEvent(
 	}
 }
 
-func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
+func (m *Model) projectCompletedStreamEvent(ctx context.Context, acc *streamAccumulator, resp responses.Response) *model.Response {
 	if resp.Status != responses.ResponseStatusCompleted {
 		// The completed event can establish an omitted status, independently
 		// of which output is usable. An explicit status always takes precedence.
@@ -243,7 +241,7 @@ func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *str
 			return apiErrorResponse(err)
 		}
 	} else {
-		staged := acc.staged.preferredCompletedCalls(output, acc.tools)
+		staged := acc.staged.preferredCompletedCalls(m, output, acc.tools)
 		acc.selectReplayReasoning(output)
 		if staged != nil {
 			output = staged
@@ -256,7 +254,7 @@ func projectCompletedStreamEvent(ctx context.Context, modelName string, acc *str
 		}
 	}
 	resp.Output = output
-	final, err := projectRequestResponse(&resp, modelName, acc.tools)
+	final, err := m.projectRequestResponse(&resp, acc.tools)
 	if err != nil {
 		return apiErrorResponse(err)
 	}
@@ -360,7 +358,7 @@ func (s *stagedOutput) completed() ([]responses.ResponseOutputItemUnion, error) 
 // with terminal calls. Malformed staged items cannot replace valid terminal
 // output. The terminal's non-call items must be accounted for, so a
 // protocol ambiguity never discards visible text or provider replay state.
-func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutputItemUnion, tools *toolPlan) []responses.ResponseOutputItemUnion {
+func (s *stagedOutput) preferredCompletedCalls(m *Model, output []responses.ResponseOutputItemUnion, tools *toolPlan) []responses.ResponseOutputItemUnion {
 	if s.doneCalls == 0 || s.ambiguousPositions() {
 		return nil
 	}
@@ -380,7 +378,7 @@ func (s *stagedOutput) preferredCompletedCalls(output []responses.ResponseOutput
 	}
 	// Projection validates native items and call IDs. An unknown function is
 	// still a call: keep its identity so the tool executor can report it missing.
-	if _, _, err := projectOutput(items, tools); err != nil {
+	if _, _, err := m.projectOutput(items, tools); err != nil {
 		return nil
 	}
 	return items

@@ -34,6 +34,7 @@ type Model struct {
 	client                    openai.Client
 	name                      string
 	store                     bool
+	output                    outputReader
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	extraFields               map[string]any
@@ -63,6 +64,7 @@ func New(name string, opts ...Option) *Model {
 		client:                    openai.NewClient(clientOpts...),
 		name:                      name,
 		store:                     o.store,
+		output:                    o.output,
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
@@ -111,7 +113,7 @@ func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *mod
 	if items == nil {
 		return model.Message{}, errors.New("openai/responses: provider data payload must be an item array")
 	}
-	projected, _, err := projectOutput(items, projectionToolPlan(request))
+	projected, _, err := m.projectOutput(items, projectionToolPlan(request))
 	if err != nil {
 		return model.Message{}, err
 	}
@@ -198,7 +200,7 @@ func (m *Model) handleNonStreaming(
 		emit(responseStatusError(resp))
 		return
 	}
-	projected, err := projectRequestResponse(resp, m.name, tools)
+	projected, err := m.projectRequestResponse(resp, tools)
 	if err != nil {
 		emit(apiErrorResponse(err))
 		return

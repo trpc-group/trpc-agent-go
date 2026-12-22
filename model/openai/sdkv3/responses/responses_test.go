@@ -125,7 +125,7 @@ func TestProviderDataPayloadRemainsAuthoritativeAfterProjectionEdits(t *testing.
 	resp := decodeResponse(t, `{"id":"r","status":"completed","output":[`+
 		`{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","name":"f","arguments":"{}"},`+
 		`{"type":"message","id":"msg_1","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}]}`)
-	projected, err := projectResponse(resp, "gpt-5")
+	projected, err := New("gpt-5").projectRequestResponse(resp, nil)
 	require.NoError(t, err)
 	message := projected.Choices[0].Message
 	message.ToolCalls[0].Function.Arguments = []byte(`{"edited":true}`)
@@ -139,8 +139,8 @@ func TestProviderDataPayloadRemainsAuthoritativeAfterProjectionEdits(t *testing.
 		`{"type":"message","id":"msg_1","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]},`+
 		`{"type":"function_call_output","call_id":"call_1","output":"ok"}]`, string(encoded))
 
-	unsupported := decodeResponse(t, `{"id":"r","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed"}]}`)
-	_, err = projectResponse(unsupported, "gpt-5")
+	unsupported := decodeResponse(t, `{"id":"r","status":"completed","output":[{"type":"custom_tool_call","id":"ct_1","status":"completed"}]}`)
+	_, err = New("gpt-5").projectRequestResponse(unsupported, nil)
 	require.ErrorContains(t, err, "unsupported native item type")
 }
 
@@ -157,7 +157,7 @@ func TestConvertMessagesValidatesProviderData(t *testing.T) {
 	_, err = (&Model{}).convertMessages([]model.Message{msg})
 	require.ErrorContains(t, err, "belongs to protocol")
 	msg.ProviderData.Protocol = responseProvider
-	msg.ProviderData.Payload = json.RawMessage(`[{"type":"web_search_call"}]`)
+	msg.ProviderData.Payload = json.RawMessage(`[{"type":"custom_tool_call"}]`)
 	_, err = (&Model{}).convertMessages([]model.Message{msg})
 	require.ErrorContains(t, err, "unsupported native item type")
 	msg.ProviderData.Payload = json.RawMessage(`[{`)
@@ -167,7 +167,7 @@ func TestConvertMessagesValidatesProviderData(t *testing.T) {
 
 func TestOpaqueReasoningAndRefusalAreRetained(t *testing.T) {
 	resp := decodeResponse(t, `{"id":"r","status":"completed","output":[{"type":"reasoning","id":"rs_opaque","status":"completed","summary":[],"encrypted_content":"secret"},{"type":"message","id":"msg_refusal","status":"completed","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]}`)
-	projected, err := projectResponse(resp, "gpt-5")
+	projected, err := New("gpt-5").projectRequestResponse(resp, nil)
 	require.NoError(t, err)
 	require.Equal(t, "no", projected.Choices[0].Message.Content)
 	require.Empty(t, projected.Choices[0].Message.ReasoningContent)
@@ -529,7 +529,7 @@ func TestCompletedResponseAcceptsOptionalItemFields(t *testing.T) {
 		{"type":"reasoning","id":"rs_optional","summary":[],"encrypted_content":"opaque"},
 		{"type":"function_call","call_id":"call_optional","name":"calculator","arguments":"{}"}
 	]}`)
-	projected, err := projectResponse(response, "gpt-5")
+	projected, err := New("gpt-5").projectRequestResponse(response, nil)
 	require.NoError(t, err)
 	require.NotNil(t, projected.Choices[0].Message.ProviderData)
 	require.NotNil(t, projected.Choices[0].Message.ProviderData)
@@ -635,7 +635,7 @@ func TestLowLevelSDKOptionsAreAnExplicitEscapeHatch(t *testing.T) {
 
 func TestProviderDataModelBindingUsesConfiguredName(t *testing.T) {
 	resp := decodeResponse(t, `{"id":"r","status":"completed","model":"resolved-name","output":[{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
-	projected, err := projectResponse(resp, "configured-name")
+	projected, err := New("configured-name").projectRequestResponse(resp, nil)
 	require.NoError(t, err)
 	message := projected.Choices[0].Message
 	require.NotNil(t, message.ProviderData)
