@@ -16,14 +16,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -49,7 +52,8 @@ const (
 
 	// extraFieldInclude is the only extra-field key consumed as an additive
 	// include list. Nested and indexed paths keep the managed-field rejection.
-	extraFieldInclude = "include"
+	extraFieldInclude    = "include"
+	extraFieldToolChoice = "tool_choice"
 )
 
 var officialReasoningEfforts = map[string]shared.ReasoningEffort{
@@ -108,7 +112,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	params, err := m.buildRequestParams(request, items, plan)
+	params, err := m.buildRequestParams(ctx, request, items, plan)
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -116,6 +120,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 }
 
 func (m *Model) buildRequestParams(
+	ctx context.Context,
 	request *model.Request,
 	items responses.ResponseInputParam,
 	plan *toolPlan,
@@ -154,6 +159,9 @@ func (m *Model) buildRequestParams(
 		}
 		params.Text.Format = format
 	}
+	if modelrequest.ToolsDisabled(ctx) {
+		return params, nil
+	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err
 	}
@@ -183,6 +191,10 @@ func validateExtraFields(fields map[string]any) error {
 			root = root[:i]
 		}
 		switch root {
+		case extraFieldToolChoice:
+			if _, ok := fields[extraFieldToolChoice]; ok && key != extraFieldToolChoice {
+				return fmt.Errorf("openai/responses: cannot combine tool_choice with %q in the same extra fields", key)
+			}
 		case "model", "input", "stream", "store", "include", "tools",
 			"previous_response_id", "conversation", "background":
 			return fmt.Errorf("openai/responses: extra field %q cannot override managed request state", key)
@@ -266,7 +278,7 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 	if params == nil || fields == nil {
 		return nil
 	}
-	raw, ok := fields["tool_choice"]
+	raw, ok := fields[extraFieldToolChoice]
 	if !ok {
 		return nil
 	}
@@ -281,8 +293,16 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		}
 	case map[string]any:
 		typ, _ := value["type"].(string)
+		if typ == "allowed_tools" {
+			allowed, err := allowedToolsParam(value)
+			if err != nil {
+				return err
+			}
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfAllowedTools: allowed}
+			return nil
+		}
 		name, _ := value["name"].(string)
-		if (typ == "" || typ == "function") && strings.TrimSpace(name) != "" {
+		if (typ == "" || typ == functionToolType) && strings.TrimSpace(name) != "" {
 			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 				OfFunctionTool: &responses.ToolChoiceFunctionParam{Name: name},
 			}
@@ -293,6 +313,45 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		return fmt.Errorf("openai/responses: unsupported tool_choice value %T", raw)
 	}
 	return nil
+}
+
+// allowedToolsParam accepts both Go object slices and the []any form produced
+// by JSON request clones. References select tools without changing declarations.
+func allowedToolsParam(choice map[string]any) (*responses.ToolChoiceAllowedParam, error) {
+	rawMode, _ := choice["mode"].(string)
+	mode := responses.ToolChoiceAllowedMode(rawMode)
+	if mode != responses.ToolChoiceAllowedModeAuto && mode != responses.ToolChoiceAllowedModeRequired {
+		return nil, fmt.Errorf("openai/responses: tool_choice.mode must be auto or required for allowed_tools")
+	}
+	var refs []map[string]any
+	switch tools := choice["tools"].(type) {
+	case []map[string]any:
+		refs = tools
+	case []any:
+		refs = make([]map[string]any, len(tools))
+		for i, item := range tools {
+			refs[i], _ = item.(map[string]any)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("openai/responses: tool_choice.tools must be a nonempty array of objects")
+	}
+	for i, ref := range refs {
+		if ref == nil {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d] must be an object", i)
+		}
+		typ, _ := ref["type"].(string)
+		if strings.TrimSpace(typ) == "" {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].type must be a nonempty string", i)
+		}
+		if typ == functionToolType {
+			name, _ := ref["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].name must be a nonempty string for function tools", i)
+			}
+		}
+	}
+	return &responses.ToolChoiceAllowedParam{Mode: mode, Tools: refs}, nil
 }
 
 func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInputParam, error) {
@@ -339,7 +398,7 @@ func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInp
 			}
 			items = append(items, converted...)
 		case model.RoleSystem, model.RoleUser:
-			item, _, err := messageInputItem(msg, roleToEasyInput(msg.Role))
+			item, _, err := messageInputItem(msg)
 			if err != nil {
 				return nil, err
 			}
@@ -412,7 +471,7 @@ func convertAssistantMessage(msg model.Message, calls *callTracker) (responses.R
 	var items responses.ResponseInputParam
 	// Legacy reasoning has no native Responses representation.
 	if len(msg.ContentParts) > 0 || msg.Content != "" {
-		item, hasContent, err := messageInputItem(msg, responses.EasyInputMessageRoleAssistant)
+		item, hasContent, err := messageInputItem(msg)
 		if err != nil {
 			return nil, err
 		}
@@ -548,27 +607,27 @@ func roleToEasyInput(role model.Role) responses.EasyInputMessageRole {
 	}
 }
 
-func messageInputItem(
-	msg model.Message,
-	role responses.EasyInputMessageRole,
-) (responses.ResponseInputItemUnionParam, bool, error) {
-	if len(msg.ContentParts) == 0 {
-		return responses.ResponseInputItemParamOfMessage(msg.Content, role), msg.Content != "", nil
-	}
+func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
 	parts, err := convertContentParts(msg)
 	if err != nil {
 		return responses.ResponseInputItemUnionParam{}, false, err
 	}
-	return responses.ResponseInputItemParamOfMessage(parts, role), len(parts) > 0, nil
+	item := responses.ResponseInputItemParamOfMessage(parts, roleToEasyInput(msg.Role))
+	item.OfMessage.Type = responses.EasyInputMessageTypeMessage
+	return item, len(parts) > 0, nil
 }
 
 func convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
+	// Image and file parts are input-only. Keep their text siblings in the same input schema.
+	outputText := msg.Role == model.RoleAssistant && !slices.ContainsFunc(msg.ContentParts, func(p model.ContentPart) bool {
+		return p.Type == model.ContentTypeImage || p.Type == model.ContentTypeFile
+	})
 	parts := make(responses.ResponseInputMessageContentListParam, 0, len(msg.ContentParts)+1)
-	if msg.Content != "" {
-		parts = append(parts, responses.ResponseInputContentParamOfInputText(msg.Content))
+	if msg.Content != "" || len(msg.ContentParts) == 0 {
+		parts = append(parts, messageTextPart(outputText, msg.Content))
 	}
 	for _, part := range msg.ContentParts {
-		converted, err := convertContentPart(part)
+		converted, err := convertContentPart(outputText, part)
 		if err != nil {
 			return nil, err
 		}
@@ -579,13 +638,25 @@ func convertContentParts(msg model.Message) (responses.ResponseInputMessageConte
 	return parts, nil
 }
 
-func convertContentPart(part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
+func messageTextPart(outputText bool, text string) responses.ResponseInputContentUnionParam {
+	if outputText {
+		// The SDK input-content union has no output_text variant. Replay generic
+		// assistant text without inventing a provider message ID or status.
+		return param.Override[responses.ResponseInputContentUnionParam](responses.ResponseOutputTextParam{
+			Text:        text,
+			Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
+		})
+	}
+	return responses.ResponseInputContentParamOfInputText(text)
+}
+
+func convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
 	switch part.Type {
 	case model.ContentTypeText:
 		if part.Text == nil {
 			return nil, nil
 		}
-		p := responses.ResponseInputContentParamOfInputText(*part.Text)
+		p := messageTextPart(outputText, *part.Text)
 		return &p, nil
 	case model.ContentTypeImage:
 		p, err := convertImagePart(part.Image)

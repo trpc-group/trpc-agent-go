@@ -131,6 +131,106 @@ pgVS, err := vectorpgvector.New(
 | `WithCreatedAtField(field)` | 创建时间字段名 | `"created_at"` |
 | `WithUpdatedAtField(field)` | 更新时间字段名 | `"updated_at"` |
 
+## 如何指定过滤字段
+
+`Search` 的所有搜索模式和 `UpdateByFilter` 都可以用 `FilterCondition` 选择文档。
+例如，找出人力资源部已发布的文档，可以同时按业务列和元数据筛选。
+
+```go
+cond := searchfilter.And(
+    searchfilter.Equal("status", "published"),
+    searchfilter.Equal("metadata.department", "HR"),
+)
+```
+
+假设表中有自定义列 `status`。第一个条件选择这列，第二个条件读取 JSON 对象中名为
+`department` 的键。**列名决定从哪里读取数据，JSON 键和比较值则作为参数传给数据库。**
+因此，普通字段只接受单个列名，元数据键可以包含中文、点号和引号。
+
+### 列名与大小写
+
+过滤器沿用 [PostgreSQL 的列名解析规则](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)。
+对于未加双引号的 UTF-8 列名，过滤器只将 ASCII 大写字母 A–Z 转为小写。例如，`ÉTÉ` 会变成 `ÉtÉ`。
+显式加双引号时，列名保留原有大小写。
+如果表中同时有 `title` 和 `"Title"`，下面两种写法会选中不同的列。
+
+```go
+searchfilter.Equal("Title", "北京")     // 未显式引用，数据库读取 title
+searchfilter.Equal(`"Title"`, "北京")   // 保留双引号，数据库读取 Title
+```
+
+每个存储实例在初始化时读取一次 `pg_catalog.pg_get_keywords()`，按所连接服务器的规则
+处理过滤列和配置的元数据列。例如，PostgreSQL 15 接受未加引号的列名 `system_user`，
+PostgreSQL 16 及以上版本需要写成 `"system_user"`。数据库升级大版本后，请重新创建存储实例。
+如果关键字列表无法读取或为空，初始化会返回错误。
+
+升级前，请把 `docs.title` 这样的表限定名改为对应的单列名。对于计算表达式，请改用能表示相同业务含义的列。
+
+如果某个条件无法解析，整个操作会报错。例如，筛选人力资源部已发布的文档时，若忽略无效的部门条件，就可能更新所有部门已发布的文档。
+请保留原有的字段授权和租户限制，不要删除失败的条件后重试。
+
+### 元数据筛选与更新
+
+在 `FilterCondition` 中，元数据键使用固定前缀 `metadata.`，后面的全部文本表示一个键。`metadata.version.2026` 读取键
+`version.2026`，不会按点号逐层查找。查询按 [`->>` 返回的文本](https://www.postgresql.org/docs/16/functions-json.html) 比较，
+而 `SearchFilter.Metadata` 使用 JSONB 包含匹配，会区分 JSON 类型。
+例如，按文本 `"2026"` 比较时，数字 `2026` 和字符串 `"2026"` 都会命中。
+在元数据映射中指定数字 `2026` 时，只会命中数字。
+
+如果通过 `WithMetadataField("attrs")` 改了存储列名，筛选条件保持不变。
+`UpdateByFilter` 的 `Updates` 指定实际写入目标，因此要使用配置后的列名。
+
+| 用途 | 默认配置 | 存储列为 `attrs` |
+| --- | --- | --- |
+| 按部门筛选 | `metadata.department` | `metadata.department` |
+| 写入审核状态 | `metadata.status` | `attrs.status` |
+
+`metadata.` 可以筛选 JSON 中已有的空字符串键，写入目标的键必须非空。
+
+### 迁移已预转义的过滤字段
+
+旧版生成 SQL 时会把 `%%` 折叠成一个百分号。部分应用还会在元数据键中把单引号写两次，
+以便在 SQL 字符串中表示一个单引号。升级后，元数据键按原文绑定，双引号内的列名也保留每个百分号。
+请按实际存储的键或列名逐条核对已保存的过滤条件。
+
+| 实际键或列名 | 升级后使用的字段 |
+| --- | --- |
+| JSON 键 `rate%` | `metadata.rate%` |
+| JSON 键 `rate%%` | `metadata.rate%%` |
+| JSON 键 `O'Reilly` | `metadata.O'Reilly` |
+| JSON 键 `O''Reilly` | `metadata.O''Reilly` |
+| 普通列 `rate%` | `"rate%"` |
+| 普通列 `rate%%` | `"rate%%"` |
+
+这几组名称都可以成对存在。全局替换可能让同一个批量更新任务选中其他文档，即使影响行数完全相同。
+恢复批处理前，请在测试副本上比对选中的文档 ID、更新后的内容和应保持不变的文档。
+比较值中的 `LIKE` 匹配模式无需调整。
+
+### 元数据过滤与向量召回
+
+不同的键可以共用一条预编译语句。通用执行计划可能无法使用固定键的表达式索引，
+转而先扫描有限的近似向量候选，再按元数据过滤。即使库中有足够多的匹配文档，也可能少返回甚至返回空结果。
+
+当 `FilterCondition` 中包含 `metadata.` 键时，向量搜索和 RRF 的向量分支会在同一事务中执行
+`SET LOCAL plan_cache_mode = force_custom_plan` 和检索语句，让 PostgreSQL 按本次的键和值规划。
+事务结束后设置失效。关闭全文检索后回退到向量搜索的请求也遵循此规则。
+仅使用 ID、普通列或 `SearchFilter.Metadata` 映射时不会增加这次事务。
+纯过滤、关键词搜索、加权混合检索和 RRF 的文本分支也维持原有执行方式。
+
+### 单独升级 pgvector 的影响
+
+可以单独升级 `knowledge/vectorstore/pgvector`，无需同步升级 `storage/postgres`。
+默认客户端支持上述事务。每次受影响的查询会多执行 `BEGIN`、`SET LOCAL` 和 `COMMIT`，
+增加网络往返和连接占用时间。建议在接近生产的负载下检查延迟和连接池等待时间。
+
+自定义 `postgres.Client` 需要在初始化时通过 `Query` 返回关键字列表，并在上述检索中支持
+`Transaction` 和 `SET LOCAL`。事务内通过 `tx.QueryContext` 执行检索，包装在 `Client.Query`
+上的读写路由、监控或超时逻辑不会自动生效。请检查事务路径是否也满足业务要求。
+如果事务或计划设置失败，检索会返回错误。
+
+近似索引仍可能返回不足 K 条的结果。升级时请在复用连接上交替查询常用键和匹配范围较小的键，
+与精确检索比对文档 ID，并检查空结果率、执行计划和延迟。
+
 ## 全文检索
 
 PGVector 支持全文检索（TSVector），可用于 Keyword Search 和 Hybrid Search（混合检索）。
@@ -167,7 +267,7 @@ pgVS, err := vectorpgvector.New(
 | **Vector Search** | ❌ | 仅使用向量索引 |
 | **Keyword Search** | ✅ 必需 | 依赖 PostgreSQL `tsvector` 全文索引 |
 | **Hybrid Search** | ✅ 必需 | 同时使用向量索引和 `tsvector` 索引 |
-| **Filter Search** | ❌ | 仅过滤元数据 |
+| **Filter Search** | ❌ | 按 ID、元数据或字段条件过滤 |
 
 **如果未启用 `WithEnableTSVector(true)`**:
 
@@ -403,13 +503,13 @@ SELECT *,
        0.0 as text_score,
        1.0 as score
 FROM table_name
-WHERE [metadata filters]
+WHERE [filters]
 ORDER BY created_at DESC
 LIMIT 10
 ```
 
 **说明**:
-- 纯元数据过滤，不涉及向量或文本相似度
+- 按条件过滤，不计算向量或文本相似度
 - 所有结果 `score = 1.0`（因为都满足过滤条件）
 - 按创建时间降序排序
 

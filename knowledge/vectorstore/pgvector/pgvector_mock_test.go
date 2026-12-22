@@ -159,10 +159,10 @@ func newTestVectorStore(t *testing.T, opts ...Option) (*VectorStore, *testClient
 	tc.ExpectExec("CREATE INDEX IF NOT EXISTS (.+)_embedding_idx").
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
+	tc.expectFilterKeywords()
 	vs := &VectorStore{
-		client:          tc.client,
-		option:          option,
-		filterConverter: &pgVectorConverter{},
+		client: tc.client,
+		option: option,
 	}
 
 	// Initialize DB (will use our mocked expectations)
@@ -251,10 +251,10 @@ func newTestVectorStoreWithTSVector(t *testing.T, opts ...Option) (*VectorStore,
 	tc.ExpectExec("CREATE INDEX IF NOT EXISTS (.+)_content_fts_idx").
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
+	tc.expectFilterKeywords()
 	vs := &VectorStore{
-		client:          tc.client,
-		option:          option,
-		filterConverter: &pgVectorConverter{},
+		client: tc.client,
+		option: option,
 	}
 
 	// Initialize DB (will use our mocked expectations)
@@ -262,4 +262,9 @@ func newTestVectorStoreWithTSVector(t *testing.T, opts ...Option) (*VectorStore,
 	require.NoError(t, err)
 
 	return vs, tc
+}
+
+func (tc *testClient) expectFilterKeywords() {
+	tc.mock.ExpectQuery("SELECT word FROM pg_catalog.pg_get_keywords").
+		WillReturnRows(sqlmock.NewRows([]string{"word"}).AddRow("select").AddRow("join"))
 }

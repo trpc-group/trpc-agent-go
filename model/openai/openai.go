@@ -13,6 +13,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	openai "github.com/openai/openai-go"
 	openaiopt "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/param"
@@ -1825,7 +1827,12 @@ func (m *Model) handleStreamingResponseWithEmitter(
 	emit responseEmitter,
 	opts ...openaiopt.RequestOption,
 ) {
-	stream := m.client.Chat.Completions.NewStreaming(ctx, chatRequest, opts...)
+	// Run outside caller middleware and only for streaming chat requests.
+	completions := m.client.Chat.Completions
+	completions.Options = append([]openaiopt.RequestOption{
+		openaiopt.WithMiddleware(normalizeSSEContentType),
+	}, completions.Options...)
+	stream := completions.NewStreaming(ctx, chatRequest, opts...)
 	defer stream.Close()
 
 	acc := chatStreamAccumulator{}
@@ -2763,6 +2770,18 @@ func (m *Model) emitStreamingFinalResponse(
 	})
 }
 
+// Call indices restart on each response. Assign an ID only after the
+// complete call is available, so streamed fragments keep their original IDs.
+func finalToolCallID(id string) string {
+	if id != "" {
+		return id
+	}
+	// Encode all 16 bytes without padding so the prefixed ID fits gateways
+	// that accept at most 40 characters when tool calls are replayed.
+	u := uuid.New()
+	return "auto_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(u[:])
+}
+
 // processAccumulatedToolCalls processes accumulated tool calls.
 func (m *Model) processAccumulatedToolCalls(
 	acc openai.ChatCompletionAccumulator,
@@ -2786,13 +2805,6 @@ func (m *Model) processAccumulatedToolCalls(
 			}
 		}
 
-		// Some providers (e.g., gpt-5-nano) may omit the tool_call ID.
-		// Synthesize a stable ID from the index to ensure proper pairing.
-		synthesizedID := toolCall.ID
-		if synthesizedID == "" {
-			synthesizedID = fmt.Sprintf("auto_call_%d", originalIndex)
-		}
-
 		// Look up ExtraFields by ID first, then by index.
 		var extraFields map[string]any
 		if ef, ok := extraFieldsMap[toolCall.ID]; ok {
@@ -2803,7 +2815,7 @@ func (m *Model) processAccumulatedToolCalls(
 
 		accumulatedToolCalls = append(accumulatedToolCalls, model.ToolCall{
 			Index:       func() *int { idx := originalIndex; return &idx }(),
-			ID:          synthesizedID,
+			ID:          finalToolCallID(toolCall.ID),
 			Type:        functionToolType, // OpenAI supports function tools for now.
 			ExtraFields: extraFields,
 			Function: model.FunctionDefinitionParam{
@@ -2980,13 +2992,8 @@ func (m *Model) createResponseFromCompletion(chatCompletion *openai.ChatCompleti
 
 			response.Choices[i].Message.ToolCalls = make([]model.ToolCall, len(choice.Message.ToolCalls))
 			for j, toolCall := range choice.Message.ToolCalls {
-				synthesizedID := toolCall.ID
-				if synthesizedID == "" {
-					// Synthesize ID for providers that omit it (e.g., gpt-5-nano).
-					synthesizedID = fmt.Sprintf("auto_call_%d", j)
-				}
 				response.Choices[i].Message.ToolCalls[j] = model.ToolCall{
-					ID:          synthesizedID,
+					ID:          finalToolCallID(toolCall.ID),
 					Type:        string(toolCall.Type),
 					ExtraFields: convertExtraFields(toolCall.JSON.ExtraFields),
 					Function: model.FunctionDefinitionParam{

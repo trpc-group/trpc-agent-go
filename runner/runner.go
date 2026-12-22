@@ -1945,13 +1945,19 @@ func (r *runner) applyEventPluginsNoSpan(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	e *event.Event,
-) *event.Event {
+) (result *event.Event) {
 	if e == nil {
 		return nil
 	}
 	if invocation == nil || invocation.Plugins == nil {
 		return e
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			result = e
+		}
+	}()
 	updated, err := invocation.Plugins.OnEvent(ctx, invocation, e)
 	if err != nil {
 		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", err)
