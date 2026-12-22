@@ -296,6 +296,77 @@ func mcpJSONRPCResponse(status int, id any, result any) *http.Response {
 	return mcpHTTPResponse(status, string(body))
 }
 
+func TestToolSet_ConcurrentCallsShareStreamableSession(t *testing.T) {
+	const callCount = 4
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var inFlight atomic.Int32
+	allInFlight := make(chan struct{})
+	server := tmcp.NewServer("echo", "1.0",
+		tmcp.WithStatelessMode(false),
+		tmcp.WithPostSSEEnabled(false),
+		tmcp.WithGetSSEEnabled(false),
+	)
+	server.RegisterTool(
+		tmcp.NewTool("echo", tmcp.WithString("text", tmcp.Required())),
+		func(_ context.Context, req *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
+			// Hold every response until all calls have reached the same server.
+			if inFlight.Add(1) == callCount {
+				close(allInFlight)
+			}
+			defer inFlight.Add(-1)
+			select {
+			case <-allInFlight:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			text, _ := req.Params.Arguments["text"].(string)
+			return tmcp.NewTextResult(text), nil
+		},
+	)
+	srv := httptest.NewServer(server.HTTPHandler())
+	defer srv.Close()
+	ts := NewMCPToolSet(
+		ConnectionConfig{Transport: "streamable", ServerURL: srv.URL + server.Path()},
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)),
+	)
+	defer func() { require.NoError(t, ts.Close()) }()
+	require.NoError(t, ts.Init(ctx))
+	tools := ts.Tools(ctx)
+	require.Len(t, tools, 1)
+	callable, ok := tools[0].(tool.CallableTool)
+	require.True(t, ok)
+
+	var results [callCount]struct {
+		value any
+		err   error
+	}
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			args := fmt.Sprintf(`{"text":"call-%d"}`, i)
+			results[i].value, results[i].err = callable.Call(ctx, []byte(args))
+		}(i)
+	}
+	wg.Wait()
+	select {
+	case <-allInFlight:
+	default:
+		t.Fatalf("expected %d concurrent tool calls before the deadline", callCount)
+	}
+	for i, result := range results {
+		require.NoError(t, result.err)
+		data, err := json.Marshal(result.value)
+		require.NoError(t, err)
+		require.JSONEq(t, fmt.Sprintf(`[{"type":"text","text":"call-%d"}]`, i), string(data))
+	}
+	sessions, err := server.GetActiveSessions()
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+}
+
 func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 	var initCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

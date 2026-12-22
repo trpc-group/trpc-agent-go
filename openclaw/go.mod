@@ -34,6 +34,7 @@ replace trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore/pgvector => ../kn
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.46.0
+	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/alicebob/miniredis/v2 v2.35.0
 	github.com/creack/pty v1.1.24
 	github.com/extrame/xls v0.0.1
@@ -76,7 +77,7 @@ require (
 	trpc.group/trpc-go/trpc-agent-go/tool/openapi v1.8.0
 	trpc.group/trpc-go/trpc-agent-go/tool/webfetch/httpfetch v1.12.0
 	trpc.group/trpc-go/trpc-agent-go/tool/wikipedia v1.8.0
-	trpc.group/trpc-go/trpc-mcp-go v0.0.10
+	trpc.group/trpc-go/trpc-mcp-go v0.0.21
 )
 
 require (

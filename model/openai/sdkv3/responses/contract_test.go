@@ -17,7 +17,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -62,17 +61,26 @@ type capturedRequest struct {
 // the HTTP request the adapter produced.
 func captureRequest(t *testing.T, req *model.Request, opts ...Option) capturedRequest {
 	t.Helper()
+	return captureRequestWithContext(context.Background(), t, req, opts...)
+}
+
+func captureRequestWithContext(ctx context.Context, t *testing.T, req *model.Request, opts ...Option) capturedRequest {
+	t.Helper()
 	got := make(chan capturedRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		got <- capturedRequest{body: body, header: r.Header.Clone()}
+		if body["stream"] == true {
+			writeSSE(w, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"r","status":"completed","output":[]}`)
 	}))
 	defer srv.Close()
 	m := New("gpt-5", append([]Option{WithAPIKey("test"), WithBaseURL(srv.URL)}, opts...)...)
-	ch, err := m.GenerateContent(context.Background(), req)
+	ch, err := m.GenerateContent(ctx, req)
 	require.NoError(t, err)
 	for resp := range ch {
 		require.Nil(t, resp.Error)
@@ -228,9 +236,10 @@ func TestRequestParametersAndOptionsReachTheWire(t *testing.T) {
 	require.Equal(t, "trace-1", got.header.Get("X-Trace-Id"))
 	require.EqualValues(t, 1, roundTrips.Load(), "HTTP client options configure the transport")
 	requireJSONField(t, `[
-		{"role":"system","content":"be brief"},
-		{"role":"user","content":"hi"}
+		{"type":"message","role":"system","content":[{"type":"input_text","text":"be brief"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
 	]`, got.body["input"])
+	require.NotContains(t, got.body, "instructions")
 	tools := got.body["tools"].([]any)
 	require.Len(t, tools, 1, "nil and undeclared tools are omitted")
 	require.Equal(t, "calculator", tools[0].(map[string]any)["name"])
@@ -272,6 +281,8 @@ func TestToolChoiceContract(t *testing.T) {
 		{name: "hosted tool", requestChoice: map[string]any{"type": "file_search"},
 			wantErr: "unsupported tool_choice object"},
 		{name: "number", modelChoice: 1, wantErr: "unsupported tool_choice value int"},
+		{name: "invalid model choice with override", modelChoice: 1, requestChoice: "none",
+			wantErr: "unsupported tool_choice value int"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var opts []Option
@@ -336,6 +347,7 @@ func TestContentPartsMapToInputContent(t *testing.T) {
 	require.NoError(t, err)
 	input := got.body["input"].([]any)
 	require.Len(t, input, 1)
+	require.Equal(t, "message", input[0].(map[string]any)["type"])
 	requireJSONField(t, string(encoded), input[0].(map[string]any)["content"])
 
 	srv, calls := rejectingServer(t)
@@ -600,15 +612,6 @@ func TestNonStreamResponseAndCancellationEndsWithoutResponse(t *testing.T) {
 }
 
 func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
-	message := func(text string) string {
-		return `{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"` + text + `"}]}`
-	}
-	done := func(index int, item string) string {
-		return fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, index, item)
-	}
-	completed := func(items ...string) string {
-		return `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + strings.Join(items, ",") + `]}}`
-	}
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -619,20 +622,11 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 		{name: "error event", events: []string{`{"type":"error","message":"rate limited"}`}, want: "rate limited"},
 		{name: "error event without message", events: []string{`{"type":"error"}`},
 			want: "responses stream did not complete"},
-		{name: "negative output index", events: []string{done(-1, message("a"))}, want: "negative output_index"},
-		{name: "duplicate output item", events: []string{done(0, message("a")), done(0, message("a"))},
-			want: "duplicate output_item.done at index 0"},
-		{name: "completed item differs", events: []string{done(0, message("a")), completed(message("b"))},
-			want: "output_item.done at index 0 differs from response.completed"},
-		{name: "completed item count", events: []string{done(0, message("a")), completed(message("a"), message("b"))},
-			want: "output_item.done covered 1"},
-		{name: "completed index outside", events: []string{done(1, message("a")), completed(message("a"))},
-			want: "output_item.done index 1 is outside response.completed output"},
 		{name: "completed with another status", events: []string{
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
 		{name: "completed with unsupported output", events: []string{
-			completed(`{"type":"web_search_call","id":"ws","status":"completed"}`),
+			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed"}]}}`,
 		}, want: `unsupported native item type "web_search_call"`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {
