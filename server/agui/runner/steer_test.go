@@ -125,6 +125,14 @@ func TestRunQueuedUserMessageContentPartsTrackedInMessagesSnapshot(t *testing.T)
 						Type: model.ContentTypeText,
 						Text: &text,
 					},
+					{
+						Type:  model.ContentTypeVideo,
+						Video: &model.Video{AssetID: " render-v1 "},
+					},
+					{
+						Type:  model.ContentTypeVideo,
+						Video: &model.Video{FileID: "file-123", Format: "mp4"},
+					},
 				},
 			},
 		}},
@@ -164,7 +172,9 @@ func TestRunQueuedUserMessageContentPartsTrackedInMessagesSnapshot(t *testing.T)
 		Messages: []types.Message{{Role: types.RoleUser, Content: "Analyze the image"}},
 	})
 	require.NoError(t, err)
-	collectEvents(t, eventsCh)
+	events := collectEvents(t, eventsCh)
+	require.False(t, hasRunErrorEvent(events))
+	require.True(t, hasRunFinishedEvent(events))
 
 	snapshotMessages := loadSnapshotMessages(t, rr)
 	var foundQueuedUser bool
@@ -174,7 +184,7 @@ func TestRunQueuedUserMessageContentPartsTrackedInMessagesSnapshot(t *testing.T)
 		}
 		contents, ok := msg.ContentInputContents()
 		require.True(t, ok)
-		require.Len(t, contents, 3)
+		require.Len(t, contents, 5)
 		assert.Equal(t, types.InputContentTypeBinary, contents[0].Type)
 		assert.Equal(t, "image/jpeg", contents[0].MimeType)
 		assert.Equal(t, "https://example.com/images/1.jpeg", contents[0].URL)
@@ -184,6 +194,12 @@ func TestRunQueuedUserMessageContentPartsTrackedInMessagesSnapshot(t *testing.T)
 		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("report")), contents[1].Data)
 		assert.Equal(t, types.InputContentTypeText, contents[2].Type)
 		assert.Equal(t, text, contents[2].Text)
+		assert.Equal(t, types.InputContent{
+			Type: types.InputContentTypeBinary, MimeType: "video/*", ID: " render-v1 ",
+		}, contents[3])
+		assert.Equal(t, types.InputContent{
+			Type: types.InputContentTypeBinary, MimeType: "video/mp4", ID: "file-123",
+		}, contents[4])
 		foundQueuedUser = true
 		break
 	}
