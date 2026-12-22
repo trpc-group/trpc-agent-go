@@ -13,7 +13,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -103,23 +106,44 @@ func TestUnknownOutputAlongsideLocalCall(t *testing.T) {
 }
 
 func TestInvalidFunctionCallPreventsPartialDispatch(t *testing.T) {
-	const mixed = `[
-        {"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"},
-        {"type":"vendor_action","name":"confirm","status":"completed"},
-        {"type":"function_call","name":"weather","arguments":"{}"}
-    ]`
+	const valid = `{"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"}`
+	const vendor = `{"type":"vendor_action","name":"confirm","status":"completed"}`
+	const invalid = `{"type":"function_call","name":"weather","arguments":"{}"}`
+	const mixed = `[` + valid + `,` + vendor + `,` + invalid + `]`
+	check := func(t *testing.T, srv *httptest.Server, stream bool) {
+		t.Helper()
+		executions := &searchExecutions{}
+		r := runner.NewRunner("unrecognized", newSearchAgent(newSearchModel(srv), executions, stream))
+		defer r.Close()
+		_, failures := runSearch(t, r, model.NewUserMessage("Check the forecast"))
+		require.Empty(t, executions.executed(), "an invalid batch must not execute even its first valid call")
+		require.Len(t, failures, 1)
+		require.Contains(t, failures[0], `empty call_id`)
+	}
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			server, srv := newSearchServer(t, mixed)
-			m := newSearchModel(srv)
-			executions := &searchExecutions{}
-			r := runner.NewRunner("unrecognized", newSearchAgent(m, executions, stream))
-			defer r.Close()
-			_, failures := runSearch(t, r, model.NewUserMessage("Check the forecast"))
-			require.Len(t, failures, 1)
-			require.Contains(t, failures[0], `empty call_id`)
-			require.Empty(t, executions.executed())
+			check(t, srv, stream)
 			require.Len(t, server.requests(), 1)
 		})
 	}
+	t.Run("staged stream", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) != 1 {
+				http.Error(w, "unexpected model request", http.StatusBadRequest)
+				return
+			}
+			// The first done event must not trigger execution before the whole batch is validated.
+			writeSSE(w,
+				`{"type":"response.created","response":{"id":"r","status":"in_progress"}}`,
+				`{"type":"response.output_item.done","output_index":0,"item":`+valid+`}`,
+				`{"type":"response.output_item.done","output_index":1,"item":`+vendor+`}`,
+				`{"type":"response.output_item.done","output_index":2,"item":`+invalid+`}`,
+				`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+mixed+`}}`)
+		}))
+		defer srv.Close()
+		check(t, srv, true)
+		require.EqualValues(t, 1, requests.Load())
+	})
 }
