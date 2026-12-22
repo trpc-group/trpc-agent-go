@@ -1348,6 +1348,9 @@ This intentionally tightens legacy substring-based recovery, including SSE and
 STDIO transport failures. Potentially dispatched tool failures retain SDK error
 causes and report execution uncertainty. Reconcile remote effects before deciding
 to invoke the tool again; session recovery provides no exactly-once guarantee.
+This warning also covers result-decoding failures: the server may have applied
+the tool's effects before returning a result the SDK cannot decode. Ordinary
+JSON-RPC business errors retain their original error messaging.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
 and per-operation HTTP traces. Missing, changed, or duplicate session headers,

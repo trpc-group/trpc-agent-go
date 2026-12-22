@@ -175,6 +175,7 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // EOF, resets, response loss, and business/session keyword errors do not trigger
 // replacement or replay, including on SSE and STDIO. A failed tool may have
 // executed; inspect remote effects before deciding to invoke it again.
+// Result-decoding failures report execution uncertainty and retain SDK causes.
 // Classification depends on SDK v0.0.21 legacy HTTP status error structure and
 // outgoing HTTP traces. Missing evidence fails closed. Custom HTTP handlers must
 // faithfully report responses; handlers, SDK retries, and application/model

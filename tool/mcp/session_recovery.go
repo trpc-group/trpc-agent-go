@@ -33,6 +33,14 @@ func (m *mcpSessionManager) isStreamable() bool {
 	return m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http"
 }
 
+// isToolCallBusinessError recognizes SDK v0.0.21's unwrapped JSON-RPC error
+// wording only to preserve business-error messaging, never to permit recovery.
+// Other failures get an uncertainty warning, including untyped result-decoding
+// errors returned after the server may have committed the tool's effects.
+func isToolCallBusinessError(err error) bool {
+	return errors.Unwrap(err) == nil && strings.HasPrefix(err.Error(), "tool call error: ")
+}
+
 // traceSessionRequest runs under m.mu.RLock. It observes headers after user
 // hooks without replacing handlers, options, or the caller's HTTP trace.
 func (m *mcpSessionManager) traceSessionRequest(ctx context.Context) (context.Context, *sessionHTTPTrace) {

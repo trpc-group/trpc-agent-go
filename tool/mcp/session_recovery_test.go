@@ -42,6 +42,7 @@ type recoveryServer struct {
 	isError     bool
 	mode        string
 	businessErr string
+	callResult  any
 	stateless   bool
 	onInit      func(http.ResponseWriter, *http.Request, int32) bool
 	onList      func(http.ResponseWriter, *http.Request) bool
@@ -92,6 +93,14 @@ func (s *recoveryServer) start(t *testing.T) *httptest.Server {
 			}
 		case "tools/call":
 			n := s.calls.Add(1)
+			if s.callResult != nil {
+				handler.ServeHTTP(httptest.NewRecorder(), r)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": request.ID, "result": s.callResult,
+				})
+				return
+			}
 			if s.mode == "drop before" {
 				connection, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
@@ -133,6 +142,65 @@ func (s *recoveryServer) start(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(remote.Close)
 	return remote
+}
+
+func TestSessionRecovery_ResultDecodingFailureDoesNotReplay(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		result     any
+		business   string
+		message    string
+		disabled   bool
+		typedError bool
+	}{
+		{name: "content missing", result: map[string]any{}, message: "content is missing"},
+		{name: "content not array", result: map[string]any{"content": map[string]any{}}, message: "content is not an array"},
+		{name: "content not object", result: map[string]any{"content": []any{"text"}}, message: "content is not an object"},
+		{name: "unsupported content", result: map[string]any{"content": []any{map[string]any{"type": "unknown"}}}, message: "unsupported content type: unknown"},
+		{name: "result not object", result: []any{}, message: "failed to unmarshal response", typedError: true},
+		{name: "reconnect disabled", result: map[string]any{"content": map[string]any{}}, message: "content is not an array", disabled: true},
+		{name: "business mentions decoding", business: "content is not an array", message: "tool call error: content is not an array (code: -32603)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := &recoveryServer{callResult: test.result, businessErr: test.business}
+			remote := fixture.start(t)
+			options := []ToolSetOption{WithSessionTermination(time.Second), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false))}
+			if !test.disabled {
+				options = append(options, WithSessionReconnect(3))
+			}
+			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"}, options...)
+			t.Cleanup(func() { require.NoError(t, ts.Close()) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, ts.Init(ctx))
+			id := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+			tools := ts.Tools(ctx)
+			require.Len(t, tools, 1)
+			result, err := tools[0].(tool.CallableTool).Call(ctx, []byte(`{}`))
+			require.Nil(t, result)
+			require.ErrorContains(t, err, test.message)
+			if !test.disabled && test.business == "" {
+				require.ErrorContains(t, err, "execution outcome may be uncertain")
+				require.ErrorContains(t, err, "request was not automatically replayed")
+			} else {
+				require.EqualError(t, err, "failed to call tool EOF: "+test.message)
+			}
+			if test.typedError {
+				var cause *json.UnmarshalTypeError
+				require.ErrorAs(t, err, &cause)
+			} else {
+				require.EqualError(t, errors.Unwrap(err), test.message)
+			}
+			require.Equal(t, int32(1), fixture.executions.Load())
+			require.Equal(t, int32(1), fixture.calls.Load())
+			require.Equal(t, int32(1), fixture.initializes.Load())
+			require.Zero(t, fixture.deletes.Load())
+			require.Equal(t, id, ts.sessionManager.client.(tmcp.SessionClient).GetSessionID())
+			require.Equal(t, http.StatusOK, recoveryListStatus(t, remote, id))
+			require.NoError(t, ts.Close())
+			require.Equal(t, int32(1), fixture.deletes.Load())
+		})
+	}
 }
 
 func recoveryListStatus(t *testing.T, remote *httptest.Server, id string) int {

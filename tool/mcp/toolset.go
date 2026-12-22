@@ -15,9 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -415,17 +413,11 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 		toolCtx, evidence := m.traceSessionRequest(toolCtx)
 		callResp, callErr := m.client.CallTool(toolCtx, callReq)
 		if callErr != nil {
-			// The SDK wraps send/receive failures, but returns JSON-RPC business
-			// errors directly. This distinction affects messaging, never retry permission.
-			requestErr := errors.Unwrap(callErr)
-			requestFailed := requestErr != nil && callErr.Error() == "tool call request failed: "+requestErr.Error()
+			businessErr := isToolCallBusinessError(callErr)
 			callErr = m.sessionRequestError(toolCtx, evidence, callErr, "tool call request failed: ")
 			enhancedErr := fmt.Errorf("failed to call tool %s: %w", name, callErr)
-			var networkErr *net.OpError
 			if m.reconnectEnabled() && !m.shouldAttemptSessionReconnect(callErr) &&
-				(!m.isStreamable() || requestFailed || errors.Is(callErr, mcp.ErrHTTPRequestFailed) ||
-					errors.Is(callErr, mcp.ErrResponseParsing) || errors.Is(callErr, io.EOF) ||
-					errors.Is(callErr, io.ErrUnexpectedEOF) || errors.As(callErr, &networkErr)) {
+				(!m.isStreamable() || !businessErr) {
 				enhancedErr = fmt.Errorf("failed to call tool %s (execution outcome may be uncertain; request was not automatically replayed by session recovery): %w", name, callErr)
 			}
 
