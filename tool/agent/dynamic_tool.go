@@ -1123,6 +1123,8 @@ func (at *Tool) sanitizeChildRunOptions(
 	enforceTemplateBoundary bool,
 	modelProfileSelected bool,
 ) {
+	// The child starts a new task. Resume belongs to the parent's pending calls.
+	runOpts.Resume = false
 	runOpts.AdditionalTools = nil
 	runOpts.ExternalTools = nil
 	runOpts.ExternalToolNames = nil
