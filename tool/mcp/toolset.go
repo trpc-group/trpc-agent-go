@@ -471,7 +471,7 @@ func (m *mcpSessionManager) closeClient(ctx context.Context) error {
 			cleanupCtx, cancel := context.WithTimeout(ctx, m.sessionTerminationTimeout)
 			defer cancel()
 			if err := client.TerminateSession(cleanupCtx); err != nil {
-				log.DebugContext(cleanupCtx, "Failed to terminate MCP session during client cleanup", "error", err)
+				log.WarnContext(cleanupCtx, "Failed to terminate MCP session during client cleanup", "error", err)
 			}
 		}
 	}

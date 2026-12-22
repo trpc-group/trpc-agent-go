@@ -1171,8 +1171,9 @@ retries.
 
 Termination uses the client's existing HTTP headers, before-request hook,
 request handler, factory configuration, and path. It does not retry, even if
-RPC retries are configured. Remote errors, unsupported DELETE (405), and timeout
-do not change local close errors or directly abort the reconnect sequence.
+RPC retries are configured. Termination errors are logged at warning level.
+Remote errors, unsupported DELETE (405), and timeout do not change local close
+errors or directly abort the reconnect sequence.
 Repeated `Close()` does not terminate the same retired client again; failed termination may leave the
 remote session alive until the server expires it.
 

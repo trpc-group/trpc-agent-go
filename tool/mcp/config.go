@@ -140,7 +140,8 @@ func WithMCPOptions(options ...mcp.ClientOption) ToolSetOption {
 // disables termination, which is the default. Only streamable HTTP clients that
 // implement mcp.SessionClient and have a nonempty session ID are eligible.
 // Termination is attempted once per retiring client, without retries. Its errors
-// are ignored, and local Close still runs with its existing error behavior.
+// are logged at warning level, and local Close still runs with its existing
+// error behavior.
 // Delayed failures reuse a healthy client established by another reconnect
 // instead of retiring that replacement again. Such reuse retries do not consume
 // configured reconnect attempts and are separately limited to that same count

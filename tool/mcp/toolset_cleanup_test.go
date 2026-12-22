@@ -26,6 +26,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	tmcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -290,6 +293,36 @@ type cleanupSessionClient struct {
 
 func (c *cleanupSessionClient) GetSessionID() string                       { return c.id }
 func (c *cleanupSessionClient) TerminateSession(ctx context.Context) error { return c.terminate(ctx) }
+
+func TestToolSet_SessionTerminationWarning(t *testing.T) {
+	for _, cause := range []error{nil, errors.New("cleanup auth unavailable"), errors.New("HTTP 500"), context.DeadlineExceeded} {
+		t.Run(fmt.Sprint(cause), func(t *testing.T) {
+			core, observed := observer.New(zapcore.InfoLevel)
+			original := log.ContextDefault
+			log.ContextDefault = zap.New(core).Sugar()
+			t.Cleanup(func() { log.ContextDefault = original })
+			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable_http"}, WithSessionTermination(time.Second))
+			closed := 0
+			ts.sessionManager.client = &cleanupSessionClient{
+				stubConnector: &stubConnector{closeFn: func() error { closed++; return nil }},
+				id:            "remote",
+				terminate:     func(context.Context) error { return cause },
+			}
+			ts.sessionManager.connected, ts.sessionManager.initialized = true, true
+			require.NoError(t, ts.Close(), "remote errors must not change the local close result")
+			require.NoError(t, ts.Close())
+			require.Equal(t, 1, closed)
+			entries := observed.FilterMessageSnippet("Failed to terminate MCP session during client cleanup").All()
+			if cause == nil {
+				require.Empty(t, entries)
+			} else {
+				require.Len(t, entries, 1)
+				require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+				require.Contains(t, entries[0].Message, cause.Error())
+			}
+		})
+	}
+}
 
 func TestToolSet_SessionTerminationCapabilitiesAndCloseErrors(t *testing.T) {
 	for _, tc := range []struct {

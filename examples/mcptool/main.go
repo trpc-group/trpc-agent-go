@@ -86,6 +86,9 @@ func (c *multiTurnChat) run() error {
 
 // setup creates the runner with LLM agent and tools.
 func (c *multiTurnChat) setup(ctx context.Context) error {
+	// Each toolset owns its resources until setup transfers them to the chat.
+	setupComplete := false
+
 	// Create OpenAI model.
 	modelInstance := openai.New(c.modelName)
 
@@ -111,6 +114,11 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 		},
 		mcp.WithToolFilterFunc(tool.NewIncludeToolNamesFilter("echo", "add")),
 	)
+	defer func() {
+		if !setupComplete {
+			stdioToolSet.Close()
+		}
+	}()
 	if err := stdioToolSet.Init(ctx); err != nil {
 		return fmt.Errorf("failed to initialize STDIO MCP toolset: %w", err)
 	}
@@ -140,6 +148,11 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 			// }),
 		),
 	)
+	defer func() {
+		if !setupComplete {
+			streamableToolSet.Close()
+		}
+	}()
 	if err := streamableToolSet.Init(ctx); err != nil {
 		return fmt.Errorf("failed to initialize Streamable MCP toolset: %w", err)
 	}
@@ -169,6 +182,11 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 			}),
 		),
 	)
+	defer func() {
+		if !setupComplete {
+			sseToolSet.Close()
+		}
+	}()
 	if err := sseToolSet.Init(ctx); err != nil {
 		return fmt.Errorf("failed to initialize SSE MCP toolset: %w", err)
 	}
@@ -205,6 +223,7 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 
 	// Store toolsets for proper cleanup.
 	c.mcpToolSet = []*mcp.ToolSet{stdioToolSet, streamableToolSet, sseToolSet}
+	setupComplete = true
 
 	fmt.Printf("✅ Chat ready! Session: %s\n\n", c.sessionID)
 
