@@ -154,7 +154,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 	tests := []struct {
 		name           string
 		deltas         []string
-		ids            []string
+		ids            []string // An empty expectation denotes an ID generated at completion.
 		names          []string
 		args           []string
 		finalIndices   []int
@@ -279,7 +279,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":0,"id":"call_a","function":{"arguments":"{\"a\":1}"}}]}`,
 				`{"tool_calls":[{"index":0,"function":{"name":"second","arguments":"{\"b\":2}"}}]}`,
 			},
-			ids: []string{"auto_call_0", "call_a"}, names: []string{"second", "first"}, args: []string{`{"b":2}`, `{"a":1}`},
+			ids: []string{"", "call_a"}, names: []string{"second", "first"}, args: []string{`{"b":2}`, `{"a":1}`},
 			partialIndices: [][]int{{1}, {1}, {0}},
 		},
 		{
@@ -453,7 +453,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":0,"function":{"arguments":"{\"b\":2}"}}]}`,
 				`{"tool_calls":[{"index":1,"function":{"arguments":"{\"c\":3}"}}]}`,
 			},
-			ids: []string{"call_a", "call_b", "auto_call_2"}, names: []string{"first", "second", "third"},
+			ids: []string{"call_a", "call_b", ""}, names: []string{"first", "second", "third"},
 			args: []string{`{"a":1}`, `{"b":2}`, `{"c":3}`}, partialIndices: [][]int{{0}, {1}, {2}, {0}, {1}, {2}},
 		},
 		{
@@ -465,7 +465,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":2,"type":"function","function":{"name":"fourth","arguments":""}}]}`,
 				`{"tool_calls":[{"index":2,"function":{"arguments":"{\"d\":4}"}},{"index":1,"function":{"arguments":"{\"c\":3}"}},{"index":0,"function":{"arguments":"{\"b\":2}"}},{"index":-1,"function":{"arguments":"{\"a\":1}"}}]}`,
 			},
-			ids: []string{"call_a", "call_b", "auto_call_2", "auto_call_3"}, names: []string{"first", "second", "third", "fourth"},
+			ids: []string{"call_a", "call_b", "", ""}, names: []string{"first", "second", "third", "fourth"},
 			args: []string{`{"a":1}`, `{"b":2}`, `{"c":3}`, `{"d":4}`}, partialIndices: [][]int{{0}, {1}, {2}, {3}, {3, 2, 1, 0}},
 		},
 		{
@@ -477,7 +477,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":2,"type":"function","function":{"name":"fourth","arguments":""}}]}`,
 				`{"tool_calls":[{"index":-1,"function":{"arguments":"{\"a\":1}"}},{"index":0,"function":{"arguments":"{\"b\":2}"}},{"index":0,"id":"call_c","function":{"arguments":"{\"c\":3}"}},{"index":2,"function":{"arguments":"{\"d\":4}"}}]}`,
 			},
-			ids: []string{"call_a", "call_b", "call_c", "auto_call_3"}, names: []string{"first", "second", "third", "fourth"},
+			ids: []string{"call_a", "call_b", "call_c", ""}, names: []string{"first", "second", "third", "fourth"},
 			args: []string{`{"a":1}`, `{"b":2}`, `{"c":3}`, `{"d":4}`}, partialIndices: [][]int{{0}, {1}, {2}, {3}, {0, 1, 2, 3}},
 		},
 		{
@@ -498,7 +498,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":-1,"function":{"arguments":"{\"a\":1}"}}]}`,
 				`{"tool_calls":[{"index":0,"function":{"arguments":"{\"b\":2}"}}]}`,
 			},
-			ids: []string{"call_a", "auto_call_1"}, args: []string{`{"a":1}`, `{"b":2}`},
+			ids: []string{"call_a", ""}, args: []string{`{"a":1}`, `{"b":2}`},
 			partialIndices: [][]int{{0}, {1}, {0}, {1}},
 		},
 		{
@@ -573,7 +573,7 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				`{"tool_calls":[{"index":-1,"function":{"arguments":"{\"a\":1}"}}]}`,
 				`{"tool_calls":[{"index":0,"function":{"arguments":"{\"b\":2}"}}]}`,
 			},
-			ids: []string{"auto_call_0", "auto_call_1"}, names: []string{"first", "second"}, args: []string{`{"a":1}`, `{"b":2}`},
+			ids: []string{"", ""}, names: []string{"first", "second"}, args: []string{`{"a":1}`, `{"b":2}`},
 			partialIndices: [][]int{{0}, {1}, {0}, {1}},
 		},
 	}
@@ -631,7 +631,11 @@ func TestModel_StreamingNegativeToolIndices(t *testing.T) {
 				calls := final.Choices[0].Message.ToolCalls
 				require.Len(t, calls, len(tt.ids))
 				for i, call := range calls {
-					assert.Equal(t, tt.ids[i], call.ID)
+					if tt.ids[i] == "" {
+						requireGeneratedToolCallID(t, call.ID)
+					} else {
+						assert.Equal(t, tt.ids[i], call.ID)
+					}
 					require.NotNil(t, call.Index)
 					index := i
 					if tt.finalIndices != nil {

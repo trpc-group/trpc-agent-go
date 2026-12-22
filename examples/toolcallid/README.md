@@ -11,6 +11,14 @@ This example shows how to attach the official `toolcallid` plugin to one real `l
   - tool execution context via `tool.ToolCallIDFromContext`
   - runner event stream tool call and tool result messages
 
+If the Chat Completions provider omits a tool call ID or returns an empty
+string, the OpenAI adapter assigns a fresh ID with the `auto_call_` prefix
+when the call is complete. Streaming deltas may still have empty IDs.
+
+In this example, the `toolcallid` plugin rewrites both provider-supplied and
+adapter-generated IDs in `AfterModel`. The tool execution context, tool call
+event, and tool result event all use the ID assigned by the plugin.
+
 ## Prerequisites
 
 - Go 1.21 or later
@@ -50,9 +58,4 @@ The run should print lines similar to the following:
 [event] tool_result call_id=... result=...
 ```
 
-The key point is that the same tool call ID appears consistently across all stages.
-
-## Notes
-
-- The plugin rewrites the final tool call ID into a framework-managed ID.
-- The example uses one agent, one tool, and one `runner.Run(...)`, so the data flow stays easy to inspect.
+Check that `call_id` matches across all three lines for each calculator call.
