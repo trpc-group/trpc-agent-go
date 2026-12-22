@@ -620,6 +620,17 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendEventWithReque
 	)
 }
 
+type toolCallSourceKey struct{ invocationID string }
+
+// WithToolCallSource scopes the saved assistant event to the executing
+// invocation only. Nested tool executions must not inherit its source.
+func WithToolCallSource(ctx context.Context, invocationID, eventID string) context.Context {
+	if invocationID == "" || eventID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, toolCallSourceKey{invocationID}, eventID)
+}
+
 func emitFunctionResponseEventAndWait(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -628,6 +639,9 @@ func emitFunctionResponseEventAndWait(
 ) (*event.Event, error) {
 	if functionResponseEvent == nil {
 		return nil, nil
+	}
+	if source, ok := ctx.Value(toolCallSourceKey{functionResponseEvent.InvocationID}).(string); ok {
+		toolresultround.SetSource(functionResponseEvent, source)
 	}
 	functionResponseEvent.RequiresCompletion = true
 	emitErr := agent.EmitEvent(
@@ -800,10 +814,7 @@ func persistFunctionResponseAfterDeadline(
 	)
 	defer cancel()
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
-	hasToolResultRoundMarker :=
-		toolresultround.HasMarker(functionResponseEvent)
-	toolResultRoundIncomplete :=
-		toolresultround.IsIncomplete(functionResponseEvent)
+	markers := toolresultround.Snapshot(functionResponseEvent)
 	var parentMetadata *event.ParentInvocationMetadata
 	if functionResponseEvent.ParentMetadata != nil {
 		metadata := *functionResponseEvent.ParentMetadata
@@ -815,13 +826,8 @@ func persistFunctionResponseAfterDeadline(
 		functionResponseEvent,
 	)
 	restoreEventRoutingFields(functionResponseEvent, routeEvent)
+	markers.Restore(functionResponseEvent)
 	functionResponseEvent.ParentMetadata = parentMetadata
-	if hasToolResultRoundMarker {
-		toolresultround.Mark(
-			functionResponseEvent,
-			toolResultRoundIncomplete,
-		)
-	}
 
 	attached, err := appender.Invoke(
 		persistCtx,

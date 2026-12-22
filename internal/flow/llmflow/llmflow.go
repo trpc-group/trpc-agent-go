@@ -43,6 +43,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytoken"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
@@ -612,12 +613,17 @@ func (f *Flow) resumePendingToolCalls(
 		return
 	}
 	resumed = true
-	if providerdata.ResponseRequestsActions(lastResp) && invocation.Session != nil {
+	actions := providerdata.ResponseRequestsActions(lastResp)
+	if invocation.Session != nil && (actions || !providerdata.ResponseHasData(lastResp)) {
 		invocation.Session.EventMu.RLock()
 		for i := len(invocation.Session.Events) - 1; i >= 0; i-- {
 			evt := &invocation.Session.Events[i]
 			if evt.Response == lastResp {
-				ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				if actions {
+					ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				} else {
+					ctx = processor.WithToolCallSource(ctx, invocation.InvocationID, toolresultround.CallSource(evt))
+				}
 				break
 			}
 		}
@@ -1294,7 +1300,14 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
-	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
+	postprocessCtx := p.ctx
+	if sourceID != "" {
+		if providerdata.ResponseRequestsActions(response) {
+			postprocessCtx = processor.WithProviderActionSource(p.ctx, sourceID)
+		} else if eventInvocation != nil {
+			postprocessCtx = processor.WithToolCallSource(p.ctx, eventInvocation.InvocationID, sourceID)
+		}
+	}
 	p.flow.postprocessWithLatencySpans(
 		postprocessCtx,
 		eventInvocation,
@@ -1485,6 +1498,11 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		processor.MarkProviderActionSource(llmResponseEvent)
 		// Event consumers may edit extensions as soon as the event is published.
 		sourceID = processor.ProviderActionSource(llmResponseEvent)
+	} else if response.IsToolCallResponse() && !response.IsPartial && !providerdata.ResponseHasData(response) {
+		// Direct execution and resume must identify the same call even if
+		// a subscriber replaces the event or Event.Clone assigns a new ID.
+		sourceID = llmResponseEvent.ID
+		toolresultround.SetSource(llmResponseEvent, sourceID)
 	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span

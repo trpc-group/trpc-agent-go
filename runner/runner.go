@@ -1613,9 +1613,8 @@ func (r *runner) processSingleAgentEvent(
 		log.Errorf("agentEvent is nil")
 		return nil
 	}
-	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
-	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
-	if toolResultRoundIncomplete {
+	markers := toolresultround.Snapshot(agentEvent)
+	if markers.Incomplete {
 		summaryfork.Invalidate(loop.invocation)
 	}
 	dynamicWorkflowChild := isDynamicWorkflowChildEvent(agentEvent)
@@ -1636,7 +1635,7 @@ func (r *runner) processSingleAgentEvent(
 	if agentEvent == nil {
 		return nil
 	}
-	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
+	markers.Restore(agentEvent)
 	agentEvent = errorEventWithContent(agentEvent)
 	excludeRootCompletion := shouldExcludeRootCompletion(
 		routedEvent,
@@ -1734,13 +1733,6 @@ func (r *runner) processSingleAgentEvent(
 	finishRunnerLatencySpan(emitSpan, emitStarted, nil)
 
 	return nil
-}
-
-func restoreToolResultRoundMarker(evt *event.Event, hasMarker, incomplete bool) {
-	if !hasMarker {
-		return
-	}
-	toolresultround.Mark(evt, incomplete)
 }
 
 func isDynamicWorkflowChildEvent(evt *event.Event) bool {

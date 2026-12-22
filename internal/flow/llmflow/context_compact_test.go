@@ -632,9 +632,17 @@ func TestMaybeCompactContextBeforeLLM_LogsPostCountError(t *testing.T) {
 	require.Contains(t, logged, fmt.Sprintf("binding_reason=%s", binding.Reason))
 }
 
-func TestMaybeCompactContextBeforeLLM_SummarizesSanitizedOrphanToolCall(
-	t *testing.T,
-) {
+func TestMaybeCompactContextBeforeLLM_IncompleteToolCall(t *testing.T) {
+	t.Run("missing ID", func(t *testing.T) {
+		testCompactIncompleteToolCall(t, "")
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		testCompactIncompleteToolCall(t, "call_interrupted")
+	})
+}
+
+func testCompactIncompleteToolCall(t *testing.T, callID string) {
+	t.Helper()
 	summaryModel := &mockModel{responses: []*model.Response{{
 		Done: true,
 		Choices: []model.Choice{{
@@ -677,7 +685,7 @@ func TestMaybeCompactContextBeforeLLM_SummarizesSanitizedOrphanToolCall(
 		Choices: []model.Choice{{Message: model.Message{
 			Role: model.RoleAssistant,
 			ToolCalls: []model.ToolCall{{
-				ID:   "call_orphan",
+				ID:   callID,
 				Type: "function",
 				Function: model.FunctionDefinitionParam{
 					Name:      "shell",
@@ -718,8 +726,15 @@ func TestMaybeCompactContextBeforeLLM_SummarizesSanitizedOrphanToolCall(
 	view, ok := summaryview.Snapshot(inv)
 	require.True(t, ok)
 	require.True(t, view.Bound)
-	require.Len(t, req.Messages, 3)
-	require.Contains(t, req.Messages[1].Content, "orphan_tool_call")
+	if callID == "" {
+		require.Len(t, req.Messages, 3)
+		require.Contains(t, req.Messages[1].Content, "orphan_tool_call")
+	} else {
+		require.Len(t, req.Messages, 4)
+		require.Equal(t, model.RoleTool, req.Messages[2].Role)
+		require.Equal(t, callID, req.Messages[2].ToolID)
+		require.Contains(t, req.Messages[2].Content, "outcome is unknown")
+	}
 
 	rebuilt := f.maybeCompactContextBeforeLLM(
 		ctx,
@@ -735,7 +750,11 @@ func TestMaybeCompactContextBeforeLLM_SummarizesSanitizedOrphanToolCall(
 	require.Equal(t, "current", rebuilt.Messages[1].Content)
 	summaryRequest := summaryModel.LastRequest()
 	require.NotNil(t, summaryRequest)
-	require.Contains(t, summaryRequest.Messages[0].Content, "orphan_tool_call")
+	if callID == "" {
+		require.Contains(t, summaryRequest.Messages[0].Content, "orphan_tool_call")
+	} else {
+		require.NotContains(t, summaryRequest.Messages[0].Content, "orphan_tool_call")
+	}
 	sess.SummariesMu.RLock()
 	storedSummary := sess.Summaries[""]
 	sess.SummariesMu.RUnlock()

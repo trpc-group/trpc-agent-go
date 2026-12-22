@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/chainagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/cycleagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/graphagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -323,4 +324,105 @@ func TestGraphAgent_AgentTool_ShouldSeeParentHistory(t *testing.T) {
 	}
 
 	require.NoError(t, toolErr, "GraphAgent tool call should see parent history and succeed")
+}
+
+// Each parallel member delegates part of its work to a second AgentTool.
+type delegatingMember struct {
+	testHistoryAgent
+	leaf *agenttool.Tool
+}
+
+func (m *delegatingMember) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	if _, err := m.leaf.Call(ctx, []byte(`{"request":"leaf task"}`)); err != nil {
+		return nil, err
+	}
+	reply := m.testHistoryAgent
+	if inv.ParentMetadata != nil {
+		reply.expectSubstring += " " + inv.ParentMetadata.TriggerID
+	}
+	return reply.Run(ctx, inv)
+}
+
+func TestResumeParallelAgentTools(t *testing.T) {
+	for _, perCall := range []bool{false, true} {
+		t.Run(fmt.Sprintf("perCall=%t", perCall), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+			s, err := svc.CreateSession(ctx, key, session.StateMap{})
+			require.NoError(t, err)
+			// Resume the same tool twice from a single pending assistant event.
+			msg := model.NewAssistantMessage("")
+			for _, id := range []string{"left", "right"} {
+				msg.ToolCalls = append(msg.ToolCalls, model.ToolCall{ID: id, Type: "function",
+					Function: model.FunctionDefinitionParam{Name: "member", Arguments: []byte(`{"request":"member task"}`)}})
+			}
+			user := event.NewResponseEvent("original", "user", &model.Response{
+				Choices: []model.Choice{{Message: model.NewUserMessage("run both")}},
+			})
+			user.RequestID = "initial"
+			require.NoError(t, svc.AppendEvent(ctx, s, user))
+			call := event.NewResponseEvent("original", "parent", &model.Response{
+				Done: true, Choices: []model.Choice{{Message: msg}},
+			})
+			call.RequestID = "initial"
+			require.NoError(t, svc.AppendEvent(ctx, s, call))
+			scope := agenttool.WithHistoryScope(agenttool.HistoryScopeParentBranch)
+			member := agenttool.NewTool(&delegatingMember{
+				testHistoryAgent: testHistoryAgent{name: "member", expectSubstring: "member result"},
+				leaf:             agenttool.NewTool(&testHistoryAgent{name: "leaf", expectSubstring: "leaf result"}, scope),
+			}, scope, agenttool.WithResponseMode(agenttool.ResponseModeFinalOnly))
+			mdl := &replayTestModel{info: model.Info{Name: "parent"}, answer: "done"}
+			parent := llmagent.New("parent", llmagent.WithModel(mdl), llmagent.WithEnableParallelTools(true),
+				llmagent.WithTools([]tool.Tool{member}))
+			r := runner.NewRunner(key.AppName, parent, runner.WithSessionService(svc))
+			defer r.Close()
+			out, err := r.Run(ctx, key.UserID, key.SessionID, model.Message{}, agent.WithResume(true),
+				agent.WithToolResultEventPerCallEnabled(perCall))
+			require.NoError(t, err)
+			for e := range out {
+				if e.IsError() {
+					t.Errorf("resume: %v", e.Error)
+				}
+			}
+			require.NoError(t, ctx.Err())
+			requests := mdl.recorded()
+			require.Len(t, requests, 1)
+			var roles []model.Role
+			var ids []string
+			for _, m := range requests[0].Messages {
+				if m.Role == model.RoleSystem {
+					continue
+				}
+				roles = append(roles, m.Role)
+				if m.Role == model.RoleTool {
+					require.Contains(t, m.Content, "member result "+m.ToolID)
+					ids = append(ids, m.ToolID)
+				}
+			}
+			require.Equal(t, []model.Role{model.RoleUser, model.RoleAssistant, model.RoleTool, model.RoleTool}, roles)
+			require.ElementsMatch(t, []string{"left", "right"}, ids)
+			s, err = svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			var leaves []string
+			var results int
+			for _, e := range s.GetEvents() {
+				if e.Author == "parent" && e.IsToolResultResponse() {
+					results++
+				}
+				if e.Author == "leaf" {
+					leaves = append(leaves, e.InvocationID)
+				}
+			}
+			if perCall {
+				require.Equal(t, 2, results)
+			} else {
+				require.Equal(t, 1, results)
+			}
+			require.Len(t, leaves, 2)
+			require.NotEqual(t, leaves[0], leaves[1])
+		})
+	}
 }

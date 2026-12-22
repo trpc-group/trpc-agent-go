@@ -641,6 +641,9 @@ func clearInheritedToolRunOptions(runOptions *agent.RunOptions) {
 	if runOptions == nil {
 		return
 	}
+	// The child starts a new task. It must not resume the parent's pending
+	// call if its own input has not yet reached the shared session.
+	runOptions.Resume = false
 	runOptions.ToolFilter = nil
 	runOptions.AdditionalTools = nil
 	runOptions.ExternalTools = nil

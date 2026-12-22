@@ -11,12 +11,26 @@ When a run is canceled, `runner`'s event loop exits immediately and calls `invoc
 
 This example uses a self-contained stub `model.Model` (no external API keys required) and waits for both in-flight tool callbacks and the underlying agent flow post-processing to finish before exiting. It illustrates the end-to-end cancellation scenario under `go run -race .`; deterministic unit-level race regression coverage lives in `agent/invocation_notice_race_test.go`.
 
+For example, if a user resumes a lookup for order A and then starts a lookup for
+order C with the same tool call ID, a late result from the resumed lookup stays
+with A. The [Runner regression test](../../runner/interrupted_tool_calls_test.go)
+checks the history both before and after C finishes.
+
 ## Run it
 
 ```bash
 cd examples/canceltool
 go run -race .
 ```
+
+## Continue after stopping
+
+Send a new user message on the same session to ask what happened. For ordinary
+multi-tool rounds, pass `agent.WithToolResultEventPerCallEnabled(true)` to the
+**initial** Run to make completed results available before the batch finishes.
+The next model request can then include the saved results and an unknown
+outcome for each missing result. The framework does not save those placeholders
+as tool output. See [Runner](../../docs/mkdocs/en/runner.md#continue-the-conversation-after-stopping-a-tool).
 
 ## See also
 
