@@ -157,18 +157,25 @@ func (r *Recorder) RecordConversation(
 			r.counts[key{"conversation", "current_input", ""}] += r.countRange(ctx, msgs[i:i+1])
 			continue
 		}
-		name := msgs[i].ToolName
-		if name == "" && msgs[i].ToolID != "" {
-			if calls == nil {
-				calls = toolNames(msgs)
-			}
-			name = calls[msgs[i].ToolID]
-		}
+		name := toolResultName(msgs, msgs[i], &calls)
 		r.counts[key{"conversation", "tool_result", name}] += r.count(ctx, msgs[i])
 	}
 	if start < len(msgs) {
 		r.counts[k] += r.countRange(ctx, msgs[start:])
 	}
+}
+
+// toolResultName resolves the bucket a tool result is charged to. Recording
+// and replacement must share it, or a replaced result stays in its bucket.
+// calls caches the ToolCall lookup across messages of the same list.
+func toolResultName(msgs []model.Message, msg model.Message, calls *map[string]string) string {
+	if msg.ToolName != "" || msg.ToolID == "" {
+		return msg.ToolName
+	}
+	if *calls == nil {
+		*calls = toolNames(msgs)
+	}
+	return (*calls)[msg.ToolID]
 }
 
 func toolNames(msgs []model.Message) map[string]string {
@@ -192,7 +199,8 @@ func (r *Recorder) Skill(ctx context.Context, source, name, text string) {
 // SkillResult replaces a previously counted tool result with the loaded skill.
 func SkillResult(ctx context.Context, req *model.Request, name string, old model.Message, text string) {
 	if r := For(ctx, req); r != nil {
-		k := key{"conversation", "tool_result", old.ToolName}
+		var calls map[string]string
+		k := key{"conversation", "tool_result", toolResultName(req.Messages, old, &calls)}
 		if r.counts[k] > 0 {
 			r.counts[k] = max(0, r.counts[k]-r.count(ctx, old))
 		}

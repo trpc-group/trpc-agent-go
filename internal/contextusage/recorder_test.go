@@ -311,3 +311,22 @@ func TestPrepareMarksIncompleteForMissingDeclaration(t *testing.T) {
 		})
 	}
 }
+
+func TestSkillResultResolvesToolNameFromCalls(t *testing.T) {
+	call := model.ToolCall{ID: "call-1", Function: model.FunctionDefinitionParam{Name: "skill_load"}}
+	stub := model.NewToolMessage("call-1", "", "loaded: calc")
+	req := &model.Request{Messages: []model.Message{
+		{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{call}},
+		stub,
+	}}
+	ctx, recorder, _ := startUsageRecorder(t, &usageTestCounter{}, req)
+	Conversation(ctx, req, "history", req.Messages)
+	charged := key{"conversation", "tool_result", "skill_load"}
+	require.Equal(t, len(stub.Content), recorder.counts[charged])
+
+	SkillResult(ctx, req, "calc", stub, "skill body")
+	require.Zero(t, recorder.counts[charged],
+		"the replaced tool result must leave the bucket it was charged to")
+	require.Zero(t, recorder.counts[key{"conversation", "tool_result", ""}])
+	require.Equal(t, len("skill body"), recorder.counts[key{"skills", "skills_loaded", "calc"}])
+}
