@@ -24,8 +24,10 @@ import (
 )
 
 func TestRunnerWebSearchSurvivesSQLiteReopen(t *testing.T) {
+	// A completed response can carry a search status that still says "searching".
 	const output = `[
 		{"type":"reasoning","id":"rs","encrypted_content":"opaque","summary":[]},
+		{"type":"web_search_call","id":"ws_pending","status":"searching"},
 		{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search",
 			"query":"Go releases","sources":[{"type":"url","url":"https://go.dev/doc/devel/release"}]}},
 		{"type":"message","id":"msg","role":"assistant","status":"completed","content":[
@@ -76,10 +78,15 @@ func TestRunnerWebSearchSurvivesSQLiteReopen(t *testing.T) {
 			require.NotContains(t, requests[1], "tools")
 			var items []json.RawMessage
 			require.NoError(t, json.Unmarshal(requests[1]["input"], &items))
-			require.Equal(t, []string{"message:user", "reasoning", "web_search_call", "message:assistant", "message:user"},
-				inputTypes(inputItems(t, requests[1]["input"])))
-			require.GreaterOrEqual(t, len(items), 5)
-			replayed, err := json.Marshal(items[len(items)-4 : len(items)-1])
+			require.Equal(t, []string{
+				"message:user", "reasoning", "web_search_call", "web_search_call", "message:assistant", "message:user",
+			}, inputTypes(inputItems(t, requests[1]["input"])))
+			// The runner may prepend instructions before the first user message.
+			var original []json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(output), &original))
+			require.GreaterOrEqual(t, len(items), len(original)+2)
+			lastUser := len(items) - 1
+			replayed, err := json.Marshal(items[lastUser-len(original) : lastUser])
 			require.NoError(t, err)
 			require.JSONEq(t, output, string(replayed))
 		})

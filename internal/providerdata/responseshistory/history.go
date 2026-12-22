@@ -99,8 +99,8 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 	return items, nil
 }
 
-// ReadCompletedItem decodes and validates one completed output item. Its Raw
-// field refers to encoded, which the caller must treat as read-only.
+// ReadCompletedItem decodes and validates one item from a completed response.
+// Its Raw field refers to encoded, which the caller must treat as read-only.
 func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 	var item Item
 	if err := json.Unmarshal(encoded, &item); err != nil {
@@ -116,7 +116,9 @@ func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 func (item *Item) validate() error {
 	switch item.Type {
 	case WebSearchCall:
-		return item.validateWebSearch()
+		// The provider owns the search lifecycle. Its status does not
+		// determine whether the response is complete.
+		return nil
 	case Message, Reasoning, FunctionCall, ToolSearchCall, ToolSearchOutput:
 	default:
 		return fmt.Errorf("unsupported native item type %q", item.Type)
@@ -154,17 +156,6 @@ func (item *Item) validate() error {
 		return item.validateToolSearch()
 	}
 	return nil
-}
-
-func (item *Item) validateWebSearch() error {
-	// The provider can finish a response even when a search failed.
-	// No local action or matching tool result is needed in either case.
-	switch item.Status {
-	case "", "completed", "failed", "incomplete":
-		return nil
-	default:
-		return fmt.Errorf("web_search_call item %q has nonterminal status %q", item.ID, item.Status)
-	}
 }
 
 func (item *Item) validateToolSearch() error {

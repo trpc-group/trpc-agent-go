@@ -143,7 +143,9 @@ llm := responses.New("gpt-5.4",
 
 Streaming and non-streaming completions retain the ordered `web_search_call`
 items and `url_citation` annotations in `Message.ProviderData.Payload`.
-They are replayed with the original reasoning and answer even when a later
+The adapter preserves the provider's search status, including `searching`
+or `in_progress` in a completed response. It replays the search items and
+citations with the original reasoning and answer even when a later
 request no longer offers web search. Use a root framework version whose
 Responses history reader recognizes `web_search_call` before deploying the adapter.
 

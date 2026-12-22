@@ -84,8 +84,8 @@ go run ./toolsearch -mode semantic
 Type `/exit` to quit. An empty line is ignored.
 
 With `-web-search`, the model decides when to search. The [chat example](chat/main.go)
-reads the completed native output to show each web action and the title, URL,
-and character range of each citation. A user interface should render clickable
+shows each web action with the status reported by the provider, along with the
+title, URL, and character range of each citation. A user interface should render clickable
 inline links in the corresponding text part. See [Web search](../../model/openai/sdkv3/responses/README.md#web-search)
 for domain filters, forcing a search, and retrieving additional sources.
 
