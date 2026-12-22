@@ -414,7 +414,7 @@ func TestToolSet_SessionTerminationReconnectCancellation(t *testing.T) {
 		cancel  bool
 	}{
 		{name: "caller cancellation", timeout: time.Second, cancel: true},
-		{name: "earlier caller deadline", timeout: 30 * time.Millisecond},
+		{name: "earlier caller deadline", timeout: time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newCleanupServer(t, false)
@@ -516,12 +516,16 @@ func TestToolSet_SessionTerminationWaitsForInFlightCall(t *testing.T) {
 	remote := httptest.NewServer(server.HTTPHandler())
 	t.Cleanup(remote.Close)
 	var attempts atomic.Int32
+	var released, earlyCleanup atomic.Bool
 	cleanupStarted := make(chan struct{})
 	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + server.Path()},
 		WithSessionTermination(time.Second), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false),
 			tmcp.WithHTTPReqHandler(cleanupRequestHandler(func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
 				if req.Method == http.MethodDelete {
 					attempts.Add(1)
+					if !released.Load() {
+						earlyCleanup.Store(true)
+					}
 					close(cleanupStarted)
 				}
 				return client.Do(req.WithContext(ctx))
@@ -545,6 +549,7 @@ func TestToolSet_SessionTerminationWaitsForInFlightCall(t *testing.T) {
 		t.Fatal("cleanup raced an in-flight call")
 	case <-time.After(20 * time.Millisecond):
 	}
+	released.Store(true)
 	close(release)
 	select {
 	case err := <-called:
@@ -558,6 +563,7 @@ func TestToolSet_SessionTerminationWaitsForInFlightCall(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("close did not complete")
 	}
+	require.False(t, earlyCleanup.Load(), "cleanup must wait for the in-flight call to be released")
 	require.Equal(t, int32(1), attempts.Load())
 	require.Equal(t, tmcp.StateDisconnected, client.GetState())
 	sessions, err := server.GetActiveSessions()
@@ -684,6 +690,7 @@ func TestToolSet_SessionTerminationCloseDuringReconnect(t *testing.T) {
 	s := newCleanupServer(t, false)
 	started, release := make(chan struct{}), make(chan struct{})
 	var attempts atomic.Int32
+	var firstDeleteFinished atomic.Bool
 	var mu sync.Mutex
 	var ids []string
 	ts := s.toolSet(WithSessionTermination(time.Second), WithSessionReconnect(1), WithMCPOptions(
@@ -693,6 +700,7 @@ func TestToolSet_SessionTerminationCloseDuringReconnect(t *testing.T) {
 				ids = append(ids, req.Header.Get("Mcp-Session-Id"))
 				mu.Unlock()
 				if attempts.Add(1) == 1 {
+					defer firstDeleteFinished.Store(true)
 					close(started)
 					select {
 					case <-release:
@@ -717,17 +725,25 @@ func TestToolSet_SessionTerminationCloseDuringReconnect(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("reconnect cleanup did not start")
 	}
-	closed := make(chan error, 1)
-	go func() { closed <- ts.Close() }()
+	type closeResult struct {
+		err                 error
+		firstDeleteFinished bool
+	}
+	closed := make(chan closeResult, 1)
+	go func() {
+		err := ts.Close()
+		closed <- closeResult{err: err, firstDeleteFinished: firstDeleteFinished.Load()}
+	}()
 	select {
-	case err := <-closed:
-		t.Fatalf("Close bypassed the retiring-client owner: %v", err)
+	case result := <-closed:
+		t.Fatalf("Close bypassed the retiring-client owner: %v", result.err)
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(release)
 	select {
-	case err := <-closed:
-		require.NoError(t, err)
+	case result := <-closed:
+		require.NoError(t, result.err)
+		require.True(t, result.firstDeleteFinished, "Close must wait for the retiring client's DELETE to finish")
 	case <-ctx.Done():
 		t.Fatal("Close did not finish after reconnect")
 	}

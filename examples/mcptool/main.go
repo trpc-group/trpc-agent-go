@@ -70,6 +70,13 @@ func (c *multiTurnChat) run() error {
 		return fmt.Errorf("setup failed: %w", err)
 	}
 
+	// Close toolsets on every exit path, after the runner releases its resources.
+	defer func() {
+		for _, toolSet := range c.mcpToolSet {
+			toolSet.Close()
+		}
+	}()
+
 	// Ensure runner resources are cleaned up (trpc-agent-go >= v0.5.0)
 	defer c.runner.Close()
 
@@ -235,11 +242,6 @@ func (c *multiTurnChat) startChat(ctx context.Context) error {
 
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("input scanner error: %w", err)
-	}
-
-	// Close the toolset when done.
-	for _, toolSet := range c.mcpToolSet {
-		toolSet.Close()
 	}
 
 	return nil
