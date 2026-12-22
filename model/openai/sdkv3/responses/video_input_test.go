@@ -75,13 +75,14 @@ func TestServerVideoWithWebSearch(t *testing.T) {
 	user := model.NewUserMessage("compare")
 	user.AddVideoFileID("file-123")
 	req := &model.Request{Messages: []model.Message{user}}
-	sources, err := collectVideoSources(req.Messages)
-	require.NoError(t, err)
 	m := New("gpt-5")
+	calls := newCallTracker()
+	_, err := m.convertInput(req.Messages, calls)
+	require.NoError(t, err)
 	web := responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch)
 	plan := &toolPlan{}
 	plan.addTool(web, executionServer)
-	require.NoError(t, m.planVideo(t.Context(), plan, sources))
+	require.NoError(t, m.planVideo(t.Context(), plan, calls))
 	requireJSONField(t, `[{"type":"web_search"},{"type":"video_read","execution":"server"}]`, plan.params)
 
 	// A hosted tool added later must not clear an earlier client handoff.
@@ -89,7 +90,7 @@ func TestServerVideoWithWebSearch(t *testing.T) {
 	mixed, err := m.planTools(t.Context(), req)
 	require.NoError(t, err)
 	mixed.addTool(web, executionServer)
-	require.ErrorContains(t, m.planVideo(t.Context(), mixed, sources), "client handoff")
+	require.ErrorContains(t, m.planVideo(t.Context(), mixed, calls), "client handoff")
 }
 
 func TestServerVideoOnlyChecksExposedTools(t *testing.T) {

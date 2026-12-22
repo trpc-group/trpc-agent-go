@@ -146,6 +146,38 @@ func TestVideoInvalidReplayAndUnsolicitedAccess(t *testing.T) {
 	require.ErrorContains(t, err, "no matching client video reference")
 }
 
+func TestClientVideoFinalizationReplaysMetadataWithoutAuthorizingReads(t *testing.T) {
+	ctx := modelrequest.WithToolsDisabled(t.Context())
+	m := New("gpt-5")
+	req := videoRequest()
+	req.Messages = append(req.Messages, videoResponse(metadataCall).Choices[0].Message)
+	_, _, err := m.buildParams(ctx, req)
+	require.ErrorContains(t, err, "has no video_metadata_call_output")
+
+	// A duration question can be answered from metadata alone.
+	result := model.NewToolMessage("meta", VideoReadToolName, "")
+	result.ProviderData = &model.ProviderData{Protocol: responseProvider, Model: "gpt-5", Payload: json.RawMessage(
+		`[{"type":"video_metadata_call_output","call_id":"meta","execution":"client","output":{"width":4,"height":4,"duration_seconds":1,"source_fps":1,"has_audio":false}}]`)}
+	req.Messages = append(req.Messages, result)
+	_, plan, err := m.buildParams(ctx, req)
+	require.NoError(t, err)
+	_, err = projectRequestResponse(decodeResponse(t, `{"status":"completed","output":[`+intervalCall+`]}`), "gpt-5", plan)
+	require.ErrorContains(t, err, "no matching client video reference")
+	_, _, err = New("gpt-5", WithStore(true)).buildParams(ctx, req)
+	require.ErrorContains(t, err, "store=false")
+
+	// A tool may refer to the same version again, or attach a new render.
+	render := videoResponse(`{"type":"function_call","call_id":"r","name":"render","arguments":"{}"}`).Choices[0].Message
+	asset := model.NewToolMessage("r", "render", "")
+	asset.AddVideoAssetID("clip")
+	req.Messages = append(req.Messages, render, asset)
+	_, _, err = m.buildParams(ctx, req)
+	require.NoError(t, err)
+	req.Messages[len(req.Messages)-1].AddVideoAssetID("new-clip")
+	_, _, err = m.buildParams(ctx, req)
+	require.ErrorContains(t, err, "client video requested while tools are disabled")
+}
+
 func TestVideoProjectionAndAfterModelEdits(t *testing.T) {
 	m := New("gpt-5", WithClientVideoRead(&testVideoReader{}))
 	call := videoResponse(intervalCall).Choices[0].Message.ProviderData
@@ -209,13 +241,19 @@ func TestHostedVideoReadReplay(t *testing.T) {
 			req := &model.Request{Messages: []model.Message{user, msg, model.NewUserMessage("continue")}}
 			input := captureRequest(t, req).body["input"].([]any)
 			require.JSONEq(t, original, string(msg.ProviderData.Payload))
+			ctx := modelrequest.WithToolsDisabled(t.Context())
 			if !tc.replay {
 				require.Len(t, input, 2)
+				_, _, err := New("gpt-5").buildParams(ctx, req)
+				require.ErrorContains(t, err, "server video requested while tools are disabled")
 				return
 			}
 			require.Len(t, input, 4)
 			requireJSONField(t, strings.Replace(tc.call, `"file_id":`, `"execution":"server","file_id":`, 1), input[1])
 			requireJSONField(t, output, input[2])
+			final := captureRequestWithContext(ctx, t, req).body
+			require.NotContains(t, final, "tools")
+			require.Equal(t, input, final["input"])
 		})
 	}
 }

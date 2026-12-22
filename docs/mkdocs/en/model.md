@@ -2447,6 +2447,12 @@ If a hosted read omits its result or returns timestamps without media,
 the session keeps the answer and the original response. Follow-up requests
 skip only the affected read and its result. The model can read the file again.
 
+When you set `llmagent.WithMaxLLMCalls` and enable
+`llmagent.WithLLMCallLimitFinalization`, the last allowed model call can
+replay saved results but cannot request new reads. Each video reference
+needs at least one replayable metadata or read result. Allow enough model
+calls to inspect new renders before that final call.
+
 A render tool can return a versioned reference when the asset is ready
 and authorized.
 

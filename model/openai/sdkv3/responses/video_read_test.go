@@ -103,6 +103,10 @@ func TestClientVideoMixedActionsAndRecovery(t *testing.T) {
 	body := captureRequest(t, req, WithClientVideoRead(reader), WithClientToolSearch(handler)).body
 	require.Len(t, body["input"], 9)
 	require.Len(t, body["tools"], 2)
+	final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req,
+		WithClientVideoRead(reader), WithClientToolSearch(handler)).body
+	require.NotContains(t, final, "tools")
+	require.Equal(t, body["input"], final["input"])
 	require.Len(t, calls, 1, "replay must not call the handler")
 }
 

@@ -244,6 +244,12 @@ and its matching result if the interval, sampling parameters or media needed
 for replay are missing. It keeps the file reference, complete reads and
 diagnostic strings. The model can request another read of the file.
 
+When `LLMAgent` disables tools for a final answer at the call limit, the
+adapter replays saved video results without declaring `video_read` or
+calling the reader. Each referenced video must have at least one replayable
+metadata or read result. If a tool just returned a new version, allow a
+model call with tools enabled to inspect it before finalization.
+
 During recovery, `ProjectProviderDataWithRequest` can identify interrupted
 functions before the full history is available. The adapter checks video
 references when reconciling `AfterModel` edits against the original request,

@@ -167,13 +167,27 @@ func (m *Model) checkClientVideo(ctx context.Context) error {
 	if !r.IsValid() || (r.Kind() == reflect.Pointer && r.IsNil()) {
 		return errors.New("openai/responses: client video requires WithClientVideoRead with a non-nil reader")
 	}
+	return m.checkClientVideoStore()
+}
+
+func (m *Model) checkClientVideoStore() error {
 	if m.store {
 		return errors.New("openai/responses: client video requires store=false for inline history replay")
 	}
 	return nil
 }
 
-func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSources) error {
+func (m *Model) planVideo(ctx context.Context, plan *toolPlan, calls *callTracker) error {
+	sources := calls.sources
+	if sources.execution != "" && modelrequest.ToolsDisabled(ctx) && calls.canReplayVideos() {
+		// Keep the replayed input but authorize no new reads. A nil source
+		// set would skip reference checks during response projection.
+		plan.videos = &videoSources{}
+		if sources.execution == executionClient {
+			return m.checkClientVideoStore()
+		}
+		return nil
+	}
 	plan.videos = sources
 	switch sources.execution {
 	case "":

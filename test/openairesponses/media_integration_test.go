@@ -232,6 +232,42 @@ func TestRunnerVideoHonorsModelCallBudget(t *testing.T) {
 	require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
 }
 
+func TestRunnerVideoCallLimitFinalization(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, videoMeta, videoRead, messageOutput("m", "cut at 2s"))
+			reader := &renderReader{}
+			a := llmagent.New("watch",
+				llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+				llmagent.WithMaxLLMCalls(3), llmagent.WithLLMCallLimitFinalization(""))
+			r := runner.NewRunner("review", a)
+			defer r.Close()
+			user := model.NewUserMessage("when does the shot change?")
+			user.AddVideoAssetID("v1")
+			events, failures := runSearch(t, r, user)
+			require.Empty(t, failures)
+			require.Equal(t, "cut at 2s", finalText(events))
+			require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
+
+			requests := server.requests()
+			require.Len(t, requests, 3)
+			require.Equal(t, []string{"video_read:client"}, toolSummary(t, requests[1]["tools"]))
+			last := requests[2]
+			require.NotContains(t, last, "tools")
+			require.NotContains(t, last, "tool_choice")
+			require.NotContains(t, last, "parallel_tool_calls")
+			input := conversationItems(t, last["input"])
+			require.Equal(t, []string{"message:user", "reasoning", "video_metadata_call",
+				"video_metadata_call_output", "video_read_call", "video_read_call_output", "message:user"}, inputTypes(input))
+			require.Contains(t, string(input[0].Content), "input_video_reference")
+			require.Equal(t, "read", input[5].CallID)
+			require.Contains(t, string(input[5].Output), "data:image/png;base64,YQ==")
+			require.Contains(t, string(input[5].Output), "data:audio/wav;base64,Yw==")
+		})
+	}
+}
+
 func TestRunnerAudioUserAndStructuredToolResult(t *testing.T) {
 	server, srv := newSearchServer(t, `[{"type":"function_call","id":"fc","name":"listen","call_id":"c","arguments":"{}"}]`, messageOutput("a", "compared"))
 	listen := function.NewFunctionTool(func(context.Context, struct{}) (model.ToolResultContent, error) {
