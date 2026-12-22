@@ -2909,6 +2909,10 @@ ch, err = r.Run(ctx, userID, sessionID, toolMsg,
 )
 ```
 
+Use the exact `toolCallID` from the completed tool call event. The native Gemini
+adapter sends this ID as `functionResponse.id` when replaying the result, including
+when the adapter generated the call ID.
+
 If the tool is already registered on the Agent with `llmagent.WithTools(...)`
 and only its per-run execution policy should change, continue to use
 `agent.WithToolExecutionFilter(...)`. `WithExternalTools` is better for AG-UI,

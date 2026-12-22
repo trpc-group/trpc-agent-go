@@ -502,14 +502,6 @@ func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Messag
 					if part.FunctionCall.Args != nil {
 						args, _ = json.Marshal(part.FunctionCall.Args)
 					}
-					// Vertex AI does not always populate FunctionCall.ID.
-					// Without a non-empty ID, SanitizeMessagesWithTools treats the
-					// corresponding tool result as orphaned and downgrades it to a
-					// user message, injecting "[orphan_tool_result]" noise into the
-					// conversation history. Generate a synthetic sequential ID so
-					// the framework can match results to their calls.
-					// Note: generateContent matching is by name and position, not by
-					// ID; the synthetic ID only serves the framework's internal tracking.
 					id := part.FunctionCall.ID
 					if id == "" {
 						id = fmt.Sprintf("gemini_call_%d", atomic.AddUint64(&geminiCallSeq, 1))
@@ -825,13 +817,12 @@ func (m *Model) convertMessages(messages []model.Message) []*genai.Content {
 func (m *Model) convertMessageContent(
 	msg model.Message,
 ) []*genai.Content {
-	// Gemini generateContent requires tool results to be sent as FunctionResponse
-	// parts (role=user) rather than plain text. The API matches responses to calls
-	// by name and position in the contents array; no explicit ID is required.
-	// See: https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling
+	// Replay the same ID as the function call, including when the adapter
+	// supplied it. Leave older results without an ID unchanged.
 	if msg.Role == model.RoleTool {
 		part := &genai.Part{
 			FunctionResponse: &genai.FunctionResponse{
+				ID:       msg.ToolID,
 				Name:     msg.ToolName,
 				Response: encodeToolResult(msg.Content),
 			},

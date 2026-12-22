@@ -2356,6 +2356,7 @@ func TestModel_convertMessageContent_ToolRoleProducesFunctionResponse(t *testing
 
 	msg := model.Message{
 		Role:     model.RoleTool,
+		ToolID:   "call-123",
 		ToolName: "my_tool",
 		Content:  `{"status":"ok","value":42}`,
 	}
@@ -2367,6 +2368,7 @@ func TestModel_convertMessageContent_ToolRoleProducesFunctionResponse(t *testing
 	require.Len(t, contents[0].Parts, 1)
 	fr := contents[0].Parts[0].FunctionResponse
 	require.NotNil(t, fr, "part must be a FunctionResponse, not plain text")
+	require.Equal(t, msg.ToolID, fr.ID)
 	require.Equal(t, "my_tool", fr.Name)
 	require.Equal(t, map[string]any{"status": "ok", "value": float64(42)}, fr.Response)
 }
@@ -2388,6 +2390,7 @@ func TestModel_convertMessageContent_ToolRoleNonJSONWrapsInOutput(t *testing.T) 
 	require.Len(t, contents, 1)
 	fr := contents[0].Parts[0].FunctionResponse
 	require.NotNil(t, fr)
+	require.Empty(t, fr.ID)
 	require.Equal(t, map[string]any{"output": "tool execution failed: permission denied"}, fr.Response)
 }
 

@@ -2621,6 +2621,9 @@ ch, err = r.Run(ctx, userID, sessionID, toolMsg,
 )
 ```
 
+请原样使用完整工具调用事件中的 `toolCallID`。原生 Gemini 适配器回放工具结果时，
+会把该 ID 写入 `functionResponse.id`，即使调用 ID 由适配器生成也一样。
+
 如果工具已经通过 `llmagent.WithTools(...)` 注册在 Agent 上，只是想在某次
 运行中改成由调用方执行，可以继续使用 `agent.WithToolExecutionFilter(...)`。
 `WithExternalTools` 更适合 AG-UI、浏览器、移动端或上游服务在每次请求中动态声明
