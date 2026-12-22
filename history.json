@@ -1,6 +1,6 @@
 {
   "repository": "trpc-group/trpc-agent-go",
-  "updated": "2026-12-21",
+  "updated": "2026-12-22",
   "points": [
     {"date":"2025-07-09","stars":1},
     {"date":"2025-07-23","stars":2},
@@ -448,6 +448,7 @@
     {"date":"2026-12-18","stars":1973},
     {"date":"2026-12-19","stars":1973},
     {"date":"2026-12-20","stars":1973},
-    {"date":"2026-12-21","stars":1974}
+    {"date":"2026-12-21","stars":1974},
+    {"date":"2026-12-22","stars":1975}
   ]
 }
