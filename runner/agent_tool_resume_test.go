@@ -118,6 +118,21 @@ func testResumeAgentToolStartsChildTask(t *testing.T, dynamic, streamInner bool)
 		require.JSONEq(t, wantInput, last.Content)
 	}
 
+	// The parent's next request carries the child's output as the single
+	// result for its call. The child's branch stays out of this request.
+	parentRequests := parentModel.recorded()
+	require.Len(t, parentRequests, 1)
+	var answers []model.Message
+	for _, msg := range parentRequests[0].Messages {
+		require.NotContains(t, msg.Content, "orphan_tool_result")
+		if msg.Role == model.RoleTool {
+			answers = append(answers, msg)
+		}
+	}
+	require.Len(t, answers, 1)
+	require.Equal(t, "call-1", answers[0].ToolID)
+	require.Contains(t, answers[0].Content, "child result")
+
 	s, err = svc.GetSession(ctx, key)
 	require.NoError(t, err)
 	var results []string
