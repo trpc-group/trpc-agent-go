@@ -2357,7 +2357,8 @@ go run ./tools -streaming=false
 如果需要保留格式化器，可在 `ToolResultMessages` 回调中从 `in.Result` 取出媒体片段，
 放入 `model.RoleTool` 消息的 `ContentParts`，并将 `ToolID` 设为 `in.ToolCallID`。
 
-视频有两种读取方式，单次请求只能使用一种。模型、项目和网关需要开通对应能力。
+当前消息和保留的历史消息只能使用同一种视频读取方式。模型、项目和网关需要开通对应能力。
+即使模型还没读取视频，视频引用也会限制[模型切换](#switching-models-and-resuming-tools)。
 
 | 素材来源 | 业务写法 | 读取方 |
 | --- | --- | --- |
@@ -2439,10 +2440,22 @@ return model.ToolResultContent{
 需要恢复未完成的工具轮时，保留该轮的 ProviderData。完整示例和模型包装器要求见
 [适配器 README](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#editing-native-output)。
 
+<a id="switching-models-and-resuming-tools"></a>
+
 ### 切换模型与恢复工具调用
 
 在 Responses 模型之间切换时，框架按原顺序发送已完成的原生记录，包括加密推理，由目标服务决定能否复用。
 在目标模型上设置 `responses.WithCrossModelReasoningPolicy(responses.CrossModelReasoningPolicyOmitEncryptedContent)` 后，每次请求都会省略其他配置模型的历史推理项中的 `encrypted_content`，会话仍保留原始记录。目标服务收到的推理项仍包含原有的 ID 和摘要。如果目标服务需要按 ID 查找该项，而生成该项时使用了默认的 `store=false`，请求仍可能返回 HTTP 400。
+
+**视频历史。** 如需保留视频上下文，请继续使用支持相同视频读取方式的 Responses 模型。
+切换到内置的 Chat Completions 或 Gemini 适配器时，只要保留的 Responses 历史中有以下任一内容，适配器就会在发送请求前报错。
+
+- 用户消息中的视频引用（`AssetID` 或 `FileID`），即使模型尚未读取视频。
+- 获取视频元数据（`video_metadata_call`）或读取视频（`video_read_call`）的调用，或任一调用的结果。
+- 普通工具结果中的音频或视频片段，即使同时返回了文本。
+
+原会话保持不变。如果只需在其他适配器上继续文字对话，可以把文字摘要带到新会话中。
+
 切到内置 Chat Completions 适配器时，本次请求携带可见历史，并按 `call_id` 匹配工具调用和结果。
 原生正文与可见正文一致时，URL 引用中尚未出现的链接会作为普通文本附在本次请求中。回调改写正文后，使用改写后的内容；清空纯文本回复时，Chat 也会省略该回复的引用。切回 Responses 后仍可使用会话中保存的原生记录。Chat 跳过已配对的原生工具搜索调用和结果，保留普通函数调用及结果。Chat 会发送当前请求过滤后允许使用的工具，包括注册为延迟加载的工具。只有旧搜索结果里才有的工具不会加入 Chat 工具列表。切回 Responses 时会重放保存的搜索记录；后续调用已过期的临时工具时，需要重新搜索。
 

@@ -136,8 +136,10 @@ size and model access against the
 
 ## Video input
 
-Choose one execution mode per conversation. When tools are enabled, the
-adapter adds one `video_read` declaration for the references in the request.
+Use one execution mode across the current message and retained history.
+Even an unread video reference limits [model switching](#switching-models).
+When tools are enabled, the adapter adds one `video_read` declaration for
+the references in the request.
 A plain text request without video history gets no video tool. Use the
 [media example](../../../../examples/openairesponses#audio-and-video)
 to try both paths.
@@ -999,6 +1001,18 @@ same-name route has changed can edit the detached native payload in a
 `BeforeModel` callback for that request.
 Configure both target adapters when this behavior is needed in both directions.
 The option does not relax pending tool recovery checks.
+
+To keep video context, continue with a Responses model that supports the
+same video mode. When converting Responses history, the built-in Chat
+Completions and Gemini adapters reject these items before sending a request.
+
+- A user video reference (`AssetID` or `FileID`), even if the model never read it.
+- A `video_metadata_call`, a `video_read_call`, or the output of either call.
+- An audio or video part in a function result, even alongside text.
+
+For Chat batches, one such request prevents the entire batch from uploading.
+The original session stays intact. For a text-only follow-up on another
+adapter, you can start a new session with a text summary.
 
 Switching to the built-in OpenAI Chat Completions adapter uses the visible
 messages and paired function calls and results in a request-local projection.

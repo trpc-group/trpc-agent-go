@@ -2422,8 +2422,9 @@ takes precedence and produces a text-only default message. To keep the
 formatter, use `ToolResultMessages` to return a `model.RoleTool` message with
 the media parts from `in.Result` and `ToolID` set to `in.ToolCallID`.
 
-Choose one video mode per request. The model, project and endpoint need
-access to the video tool.
+Use one video mode across the current message and retained history. The
+model, project and endpoint need access to the video tool. Even an unread
+video reference limits [model switching](#switching-models-and-resuming-tools).
 
 | Video source | User message | Reader |
 | --- | --- | --- |
@@ -2528,6 +2529,19 @@ only the encrypted reasoning field from other configured models on each request.
 The session retains the original records. The target still receives the reasoning
 item with its ID and summary. If it looks up that ID, it may return HTTP 400
 when the original response used `store=false` (the adapter default).
+
+**Video history.** To keep video context, continue with a Responses model
+that supports the same video mode. When converting Responses history, the
+built-in Chat Completions and Gemini adapters reject these items before
+sending a request.
+
+- A user video reference (`AssetID` or `FileID`), even if the model never read it.
+- A `video_metadata_call`, a `video_read_call`, or the output of either call.
+- An audio or video part in a function result, even alongside text.
+
+The original session stays intact. For a text-only follow-up on another
+adapter, you can start a new session with a text summary.
+
 Switching to the built-in Chat Completions adapter sends the visible history,
 matching tool results to calls by `call_id`. Conversion happens on the outgoing
 request, so switching back can replay the native items kept in the session.
