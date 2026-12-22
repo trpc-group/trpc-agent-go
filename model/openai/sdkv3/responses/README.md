@@ -1011,8 +1011,10 @@ Completions and Gemini adapters reject these items before sending a request.
 - An audio or video part in a function result, even alongside text.
 
 For Chat batches, one such request prevents the entire batch from uploading.
-The original session stays intact. For a text-only follow-up on another
-adapter, you can start a new session with a text summary.
+The adapter leaves earlier messages intact. `Runner.Run` may have already
+saved the new user message and does not roll it back if conversion fails.
+Check the session before retrying to avoid duplicates. For a text-only
+follow-up on another adapter, you can start a new session with a text summary.
 
 Switching to the built-in OpenAI Chat Completions adapter uses the visible
 messages and paired function calls and results in a request-local projection.

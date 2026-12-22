@@ -2539,8 +2539,10 @@ sending a request.
 - A `video_metadata_call`, a `video_read_call`, or the output of either call.
 - An audio or video part in a function result, even alongside text.
 
-The original session stays intact. For a text-only follow-up on another
-adapter, you can start a new session with a text summary.
+The adapter leaves earlier messages intact. `Runner.Run` may have already
+saved the new user message and does not roll it back if conversion fails.
+Check the session before retrying to avoid duplicates. For a text-only
+follow-up on another adapter, you can start a new session with a text summary.
 
 Switching to the built-in Chat Completions adapter sends the visible history,
 matching tool results to calls by `call_id`. Conversion happens on the outgoing
