@@ -47,6 +47,24 @@ func TestUnknownOutputIsOpaqueDuringProjectionAndReplay(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestItemReferenceSurvivesProjectionAndReplay(t *testing.T) {
+	const payload = `[{"type":"item_reference","id":"msg_saved","vendor":{"revision":2}}]`
+	m := New("gpt-5")
+	data := &model.ProviderData{Protocol: responseProvider, Model: "gpt-5", Payload: json.RawMessage(payload)}
+	msg, err := m.ProjectProviderData(data)
+	require.NoError(t, err)
+	require.Empty(t, msg.Content)
+	require.Empty(t, msg.ToolCalls)
+	require.NotNil(t, msg.ProviderData)
+	require.Equal(t, payload, string(msg.ProviderData.Payload))
+
+	items, err := m.convertMessages([]model.Message{msg})
+	require.NoError(t, err)
+	body, err := json.Marshal(items)
+	require.NoError(t, err)
+	require.Equal(t, payload, string(body))
+}
+
 func TestOutputReplayValidatesKnownItems(t *testing.T) {
 	for _, tc := range []struct{ kind, fields, want string }{
 		{"function_call", `"name":"bad","arguments":"{}"`, "empty call_id"},
@@ -54,7 +72,6 @@ func TestOutputReplayValidatesKnownItems(t *testing.T) {
 		{"tool_search_output", `"execution":"invalid"`, "unsupported execution"},
 		{"message", `"role":"user","id":"m","status":"completed"`, "want assistant"},
 		{"reasoning", `"summary":[]`, "empty id"},
-		{"item_reference", `"id":"ref"`, "unsupported native item"},
 		{"function_call_output", `"call_id":"c","output":"bad"`, "unsupported native item"},
 		{"mcp_approval_response", `"approval_request_id":"ask","approve":true`, "unsupported native item"},
 		{"", `"id":"empty"`, "empty type"},

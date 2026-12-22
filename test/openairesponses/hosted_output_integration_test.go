@@ -24,6 +24,7 @@ import (
 func TestUnknownOutputSurvivesSessionReopen(t *testing.T) {
 	const output = `[
         {"type":"reasoning","id":"rs","encrypted_content":"opaque","summary":[]},
+        {"type":"item_reference","id":"msg_saved","vendor":{"revision":2}},
         {"type":"vendor_future_call","status":"vendor_only","execution":"client","call_id":"fake",
          "name":"weather","content":"opaque","arguments":{"id":"SZ"},"extra":{"n":9007199254740993}},
         {"type":"file_search_call","id":"fs","status":"completed","queries":["forecast"],
@@ -58,8 +59,11 @@ func TestUnknownOutputSurvivesSessionReopen(t *testing.T) {
 			require.Len(t, requests, 2)
 			var input []json.RawMessage
 			require.NoError(t, json.Unmarshal(requests[1]["input"], &input))
-			require.Equal(t, []string{"message:user", "reasoning", "vendor_future_call", "file_search_call", "code_interpreter_call",
-				"image_generation_call", "web_search_call", "message:assistant", "message:user"}, inputTypes(inputItems(t, requests[1]["input"])))
+			require.Equal(t, []string{
+				"message:user", "reasoning", "item_reference", "vendor_future_call",
+				"file_search_call", "code_interpreter_call", "image_generation_call",
+				"web_search_call", "message:assistant", "message:user",
+			}, inputTypes(inputItems(t, requests[1]["input"])))
 			// The runner may prepend its own instructions before the user message.
 			var want []json.RawMessage
 			require.NoError(t, json.Unmarshal([]byte(output), &want))

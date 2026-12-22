@@ -157,9 +157,6 @@ func TestConvertMessagesValidatesProviderData(t *testing.T) {
 	_, err = (&Model{}).convertMessages([]model.Message{msg})
 	require.ErrorContains(t, err, "belongs to protocol")
 	msg.ProviderData.Protocol = responseProvider
-	msg.ProviderData.Payload = json.RawMessage(`[{"type":"item_reference","id":"ref"}]`)
-	_, err = (&Model{}).convertMessages([]model.Message{msg})
-	require.ErrorContains(t, err, "unsupported native item type")
 	msg.ProviderData.Payload = json.RawMessage(`[{`)
 	_, err = (&Model{}).convertMessages([]model.Message{msg})
 	require.ErrorContains(t, err, "provider payload must be a valid JSON object or array")

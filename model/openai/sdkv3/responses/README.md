@@ -611,8 +611,13 @@ An unknown item cannot trigger local execution or produce an approval. A
 response containing only such items can finish with no visible text. If your
 provider expects client action, inspect the native payload before continuing.
 
-Items still need a nonblank string `type`. A provider cannot supply a local
-function result, approval response or stored item reference in model output.
+The adapter also replays an `item_reference` such as
+`{"type":"item_reference","id":"msg_saved"}` in its original position.
+The adapter leaves resolution to the receiving endpoint.
+
+Items still need a nonblank string `type`. The adapter rejects
+`function_call_output` and `mcp_approval_response` in model output because
+the application supplies local function results and approval decisions.
 If the next endpoint rejects a replayed record, its error is returned to the
 caller. Other protocols keep their own conversion checks. Older readers may
 reject newer history. Consider session retention and the receiving endpoint

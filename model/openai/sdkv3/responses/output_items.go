@@ -55,9 +55,8 @@ func readOutputItem(raw json.RawMessage) (nativeItem, error) {
 	case outputTypeMessage, outputTypeReasoning, outputTypeFunctionCall,
 		outputTypeToolSearchCall, outputTypeToolSearchOutput:
 		return responseshistory.ReadCompletedItem(raw)
-	case "function_call_output", "mcp_approval_response", "item_reference":
-		// Model output cannot supply the application's tool result, approval,
-		// or reference to a stored item on its behalf.
+	case "function_call_output", "mcp_approval_response":
+		// Local function results and MCP approval decisions belong to the application.
 		return nativeItem{}, fmt.Errorf("unsupported native item type %q", header.Type)
 	}
 	if strings.TrimSpace(header.Type) == "" {
