@@ -645,6 +645,12 @@ func clearInheritedToolRunOptions(runOptions *agent.RunOptions) {
 	runOptions.AdditionalTools = nil
 	runOptions.ExternalTools = nil
 	runOptions.ExternalToolNames = nil
+	// An AgentTool sub-agent runs inside one parent tool call and must not
+	// resume the parent's unfinished turn. Clearing Resume prevents the child
+	// invocation from replaying the parent's pending tool calls against its
+	// own (much smaller) tool set, which otherwise emits spurious
+	// "tool not found" errors into the shared session.
+	runOptions.Resume = false
 }
 
 func (at *Tool) hasPinnedRunOptions() bool {
