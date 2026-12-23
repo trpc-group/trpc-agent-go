@@ -11,6 +11,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3662,22 +3663,22 @@ func cloneContentParts(parts []model.ContentPart) []model.ContentPart {
 		}
 		if part.Image != nil {
 			image := *part.Image
-			image.Data = append([]byte(nil), part.Image.Data...)
+			image.Data = bytes.Clone(part.Image.Data)
 			cloned[i].Image = &image
 		}
 		if part.Audio != nil {
 			audio := *part.Audio
-			audio.Data = append([]byte(nil), part.Audio.Data...)
+			audio.Data = bytes.Clone(part.Audio.Data)
 			cloned[i].Audio = &audio
 		}
 		if part.Video != nil {
 			video := *part.Video
-			video.Data = append([]byte(nil), part.Video.Data...)
+			video.Data = bytes.Clone(part.Video.Data)
 			cloned[i].Video = &video
 		}
 		if part.File != nil {
 			file := *part.File
-			file.Data = append([]byte(nil), part.File.Data...)
+			file.Data = bytes.Clone(part.File.Data)
 			cloned[i].File = &file
 		}
 		if part.ContentRef != nil {
