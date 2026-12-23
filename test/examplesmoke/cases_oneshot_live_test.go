@@ -203,14 +203,15 @@ func agenticQueriesAnswered(ctx context.Context, store *inmemory.VectorStore, ou
 
 func filteredQueryAnswered(ctx context.Context, store *inmemory.VectorStore, turn, topic string) bool {
 	const toolName = "knowledge_search_with_agentic_filter"
-	calls := regexp.MustCompile(`(?m)^  - ID: (\S+)\n    Function: `+toolName+`\n    Arguments: (.+)$`).FindAllStringSubmatch(turn, -1)
+	calls := regexp.MustCompile(`(?m)^  - ID: (\S+)\n    Function: `+toolName+`\n    Arguments: `).FindAllStringSubmatchIndex(turn, -1)
 	for _, call := range calls {
 		var args struct{ Filter json.RawMessage }
-		if json.Unmarshal([]byte(call[2]), &args) != nil || !filterTargetsTopic(ctx, store, args.Filter, topic) {
+		afterCall, ok := decodePrintedToolArgs(turn[call[1]:], &args)
+		if !ok || !filterTargetsTopic(ctx, store, args.Filter, topic) {
 			continue
 		}
-		_, afterCall, _ := strings.Cut(turn, call[0])
-		_, result, ok := strings.Cut(afterCall, "📦 Tool Response (Tool Call ID: "+call[1]+", Tool: "+toolName+"):\nDocuments:\n")
+		id := turn[call[2]:call[3]]
+		_, result, ok := strings.Cut(afterCall, "📦 Tool Response (Tool Call ID: "+id+", Tool: "+toolName+"):\nDocuments:\n")
 		if !ok {
 			continue
 		}

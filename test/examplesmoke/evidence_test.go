@@ -110,6 +110,10 @@ func TestExampleEvidence(t *testing.T) {
 			strings.Replace(finished, `"status":"completed"`, `"status":"pending"`, 1),
 			strings.Replace(finished, "(no todos)", "- [>] Inspect the Kubernetes pod logs for the recent failure", 1),
 		}},
+		{"todo_enforcer_multiline", prefilledTodosCompleted, strings.Replace(finished, "{", "{\n", 1), []string{
+			strings.Replace(finished, "]}", "]\n", 1),
+			strings.Replace(finished, "]}", "]} invalid", 1),
+		}},
 		{"parallel", parallelAgentsAnswered, parallel, []string{
 			"Agents: Market | Risk\nAgents analyzing different perspectives...",
 			"📊 [market-analysis]: market result\n⚙️ [technical-assessment]: technical result\n",
@@ -140,6 +144,10 @@ func TestExampleEvidence(t *testing.T) {
 			late1 + strings.Replace(late2, "05 user      Answer again", "05 user      stale message", 1),
 		}},
 		{"filter_search", func(out string) bool { return agenticQueriesAnswered(t.Context(), filterStore, out) }, knowledge, []string{programming, strings.Replace(knowledge, "meta: topic=programming", "meta: topic=machine_learning", 1), strings.Replace(knowledge, `"value":"programming"`, `"value":"wrong"`, 1), strings.Replace(knowledge, "Go documentation\n", "", 1), strings.Replace(knowledge, "Found 1", "Found 0", 1)}},
+		{"filter_search_multiline", func(out string) bool { return agenticQueriesAnswered(t.Context(), filterStore, out) }, strings.ReplaceAll(knowledge, "{", "{\n"), []string{
+			strings.Replace(knowledge, "}}", "}\n", 1),
+			strings.Replace(knowledge, "}}", "}} invalid", 1),
+		}},
 		{"chroma", chromaRetrieved, chroma, []string{strings.Replace(chroma, "top 1", "top 0", 1), strings.Replace(chroma, "chroma-demo-doc content", "wrong content", 1), strings.Replace(chroma, "A language model.", "", 1), chroma + "❌ Event error: offline"}},
 		{"checkpoint", checkpointRestored, checkpoint, []string{
 			"Workflow completed with counter: 3\nNo checkpoint found for branching\n✅ Demo completed successfully!",
@@ -272,6 +280,41 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 		}})
 		if !cycleScored(exs, more) {
 			t.Fatal("rejected a continuing cycle with its score result")
+		}
+		critic := recordedExchange{StatusCode: 200, ToolNames: []string{"record_score"}, Messages: []recordedMessage{
+			{Role: "tool", ToolCallID: "score-1", Content: `{"score":82,"needs_improvement":false}`},
+		}}
+		generate := recordedExchange{StatusCode: 200, ToolNames: []string{"solution_store"}}
+		if !cycleScored([]recordedExchange{exs[0], critic}, done) {
+			t.Fatal("rejected a critic follow-up after a passing score")
+		}
+		if cycleScored([]recordedExchange{exs[0], critic, generate}, done) {
+			t.Error("accepted a new generation after a passing score")
+		}
+		for _, result := range []string{
+			`{"score":70,"needs_improvement":true}`,
+			`{"score":81,"needs_improvement":false}`,
+			`{"score":81}`,
+		} {
+			critic.Messages[0].Content = result
+			if cycleScored([]recordedExchange{exs[0], critic}, more) {
+				t.Errorf("accepted a mismatched score result: %s", result)
+			}
+		}
+		second := recordedExchange{StatusCode: 200, ToolCalls: []recordedToolCall{{ID: "score-2", Name: "record_score"}}}
+		twoRounds := append(exs, generate, second)
+		final := strings.Replace(done, "score-1", "score-2", 1)
+		if !cycleScored(twoRounds, more+final) {
+			t.Fatal("rejected a second iteration ending in a passing score")
+		}
+		if cycleScored(twoRounds, more+strings.Replace(final, "82/100", "81/100", 1)) {
+			t.Error("accepted a below-threshold score as terminal in the second iteration")
+		}
+		if cycleScored(twoRounds, more) {
+			t.Error("accepted a second iteration without its printed decision")
+		}
+		if cycleScored(append(exs, generate), more) {
+			t.Error("accepted a new generation without another score")
 		}
 	})
 

@@ -164,28 +164,64 @@ func multiAgentCycle(t *testing.T, f fixture) {
 }
 
 func cycleScored(exs []recordedExchange, out string) bool {
-	call := regexp.MustCompile(`(?m)^   • record_score \(ID: (\S+)\)$`).FindStringSubmatchIndex(out)
-	if call == nil || strings.Contains(out, "❌ Error") {
+	calls := regexp.MustCompile(`(?m)^   • record_score \(ID: (\S+)\)$`).FindAllStringSubmatchIndex(out, -1)
+	if len(calls) == 0 || strings.Contains(out, "❌ Error") {
 		return false
 	}
-	scored := regexp.MustCompile(`(?m)^✅ Quality Score: (\d{1,3})/100\n(⚠️  Needs improvement - continuing iteration|🎉 Quality threshold met - cycle complete)$`).FindStringSubmatch(out[call[1]:])
-	if scored == nil {
-		return false
+	decision := regexp.MustCompile(`(?m)^✅ Quality Score: (\d{1,3})/100\n(⚠️  Needs improvement - continuing iteration|🎉 Quality threshold met - cycle complete)$`)
+	var scored, passed bool
+	for i, ex := range exs {
+		// Only the generator offers solution_store. A critic follow-up is allowed.
+		if slices.Contains(ex.ToolNames, "solution_store") {
+			if passed {
+				return false
+			}
+			scored = false
+		}
+		for _, tc := range ex.ToolCalls {
+			if tc.Name != "record_score" {
+				continue
+			}
+			if passed || len(calls) == 0 || ex.Err != "" || ex.StatusCode < 200 || ex.StatusCode >= 300 {
+				return false
+			}
+			call := calls[0]
+			calls = calls[1:]
+			end := len(out)
+			if len(calls) > 0 {
+				end = calls[0][0]
+			}
+			match := decision.FindStringSubmatch(out[call[1]:end])
+			if tc.ID != out[call[2]:call[3]] || match == nil {
+				return false
+			}
+			score, _ := strconv.Atoi(match[1])
+			continuing := strings.HasPrefix(match[2], "⚠️")
+			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], tc.ID, score, continuing) {
+				return false
+			}
+			scored, passed = true, !continuing
+		}
 	}
-	score, _ := strconv.Atoi(scored[1])
-	continuing := strings.HasPrefix(scored[2], "⚠️")
-	if score > 100 || (score < 82) != continuing {
-		return false
+	return scored && len(calls) == 0
+}
+
+func cycleResultMatches(following []recordedExchange, id string, score int, continuing bool) bool {
+	for _, ex := range following {
+		msg, ok := findExactToolResultMessage(ex.Messages, id)
+		if !ok {
+			continue
+		}
+		var result struct {
+			Score            *int  `json:"score"`
+			NeedsImprovement *bool `json:"needs_improvement"`
+		}
+		return json.Unmarshal([]byte(msg.Content), &result) == nil &&
+			result.Score != nil && *result.Score == score &&
+			result.NeedsImprovement != nil && *result.NeedsImprovement == continuing
 	}
-	id := out[call[2]:call[3]]
-	match := func(tc recordedToolCall) bool { return tc.Name == "record_score" && tc.ID == id }
-	if continuing {
-		_, _, ok := exchangesHaveToolRoundtrip(exs, match)
-		return ok
-	}
-	// A passing score stops the cycle before another model request can carry the result.
-	_, ok := exchangesHaveToolCall(exs, match)
-	return ok
+	// A passing score can end the cycle before the result reaches the model.
+	return !continuing
 }
 
 func teamSwarm(t *testing.T, f fixture) {
@@ -496,11 +532,11 @@ func prefilledTodosCompleted(out string) bool {
 	if last < 0 {
 		return false
 	}
-	raw, result, _ := strings.Cut(before[last+len("  [tool-call] todo_write "):], "\n")
 	var args struct {
 		Todos []struct{ Content, Status string }
 	}
-	if json.Unmarshal([]byte(raw), &args) != nil || len(args.Todos) != 2 {
+	result, ok := decodePrintedToolArgs(before[last+len("  [tool-call] todo_write "):], &args)
+	if !ok || len(args.Todos) != 2 {
 		return false
 	}
 	var completed []string
@@ -512,6 +548,16 @@ func prefilledTodosCompleted(out string) bool {
 	return slices.Contains(completed, "Inspect the Kubernetes pod logs for the recent failure") &&
 		slices.Contains(completed, "Identify the root cause and propose a fix") &&
 		regexp.MustCompile(`(?m)^  \[tool-result\] .*"todos":\[\]`).MatchString(result)
+}
+
+// The examples print raw arguments, so the JSON value can span several lines.
+func decodePrintedToolArgs(text string, args any) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	if dec.Decode(args) != nil {
+		return "", false
+	}
+	tail, rest, ok := strings.Cut(text[dec.InputOffset():], "\n")
+	return rest, ok && strings.TrimSpace(tail) == ""
 }
 
 func memoryAutoExample(t *testing.T, f fixture) {
