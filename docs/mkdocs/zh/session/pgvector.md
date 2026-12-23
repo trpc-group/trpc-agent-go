@@ -256,6 +256,8 @@ PGVector 会在事件落库之后继续建立检索索引：
 
 升级不会自动改写已有索引。要搜到过去遗漏的结果，请使用原来的文本构建逻辑和向量模型，从原始事件重新生成 `content_text`、`role` 和 `embedding`。已为首条结果生成向量的记录也需要处理。更新 `content_text` 后，PostgreSQL 会自动重新生成 `search_vector`。
 
+重建前，请按应用、用户和会话检查重复的 `event_id`。如果同一事件因重放被写入多次，先确认哪条记录应参与检索。给多条副本都建立索引可能导致混合检索重复计分。如果同一窗口中的副本还包含相同的 `tool_call_id`，`session_load` 可能因匹配到多个结果而报错。
+
 ## 数据库初始化
 
 除非显式开启 `WithSkipDBInit(true)`，服务会自动初始化 PostgreSQL：

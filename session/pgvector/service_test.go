@@ -786,6 +786,7 @@ func TestExtractEventText_MultipleChoices(t *testing.T) {
 		{"ordered", []model.Message{first, second, parts}, "first: alpha\nsecond: beta\ngamma", model.RoleTool},
 		{"empty first", []model.Message{empty, second}, "second: beta", model.RoleTool},
 		{"readable caption", []model.Message{caption, first}, "first: alpha\nblue seaglass", model.RoleTool},
+		{"caption after result", []model.Message{first, caption}, "first: alpha\nblue seaglass", model.RoleTool},
 		{"unrelated result", []model.Message{empty, caption, second}, "second: beta", model.RoleTool},
 		{"caption only", []model.Message{caption, empty}, "", ""},
 		{"attachment without original", []model.Message{caption, second}, "blue seaglass\nsecond: beta", model.RoleTool},
@@ -953,10 +954,28 @@ func TestFirstToolText_TrailingWhitespace(t *testing.T) {
 	}
 }
 
+func TestFirstToolText_BlankContentWithParts(t *testing.T) {
+	part := "alpha"
+	first := model.NewToolMessage("a", "first", "  ")
+	first.ContentParts = []model.ContentPart{{Text: &part}}
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: first}, {Message: model.NewToolMessage("b", "second", "beta")},
+	}}}
+	text, role := extractEventText(evt)
+	require.Equal(t, "first: alpha\nsecond: beta", text)
+	require.Equal(t, "first: alpha", (&Service{}).firstToolText(evt, text, role))
+}
+
 func TestAsyncIndexEvent_NoFirstChoiceFallback(t *testing.T) {
 	first := model.NewToolMessage("a", "first", "alpha")
 	empty := model.NewToolMessage("a", "first", "")
 	second := model.NewToolMessage("b", "second", "beta")
+	emptySecond := model.NewToolMessage("b", "second", "")
+	x, y := "ok", "done"
+	parts := model.NewToolMessage("a", "shell", "")
+	parts.ContentParts = []model.ContentPart{{Text: &x}, {Text: &y}}
+	blank := parts
+	blank.Content = "  "
 	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
 	for _, tc := range []struct {
 		name     string
@@ -966,7 +985,10 @@ func TestAsyncIndexEvent_NoFirstChoiceFallback(t *testing.T) {
 		{"single error", []model.Message{first}, "first: alpha"},
 		{"single empty vector", []model.Message{first}, "first: alpha"},
 		{"empty first", []model.Message{empty, second}, "second: beta"},
-		{"only one readable", []model.Message{first, model.NewToolMessage("b", "second", "")}, "first: alpha"},
+		{"only one readable", []model.Message{first, emptySecond}, "first: alpha"},
+		{"trailing newline", []model.Message{model.NewToolMessage("a", "shell", "ok\n"), emptySecond}, "shell: ok\n"},
+		{"content parts", []model.Message{parts, emptySecond}, "shell: ok done"},
+		{"blank content with parts", []model.Message{blank, emptySecond}, "shell: ok\ndone"},
 		{"unrelated caption", []model.Message{caption, empty, second}, "second: beta"},
 		{"ordinary candidates", []model.Message{model.NewAssistantMessage("one"), model.NewAssistantMessage("two")}, "one"},
 	} {
@@ -998,31 +1020,37 @@ type indexLimitError struct{ error }
 func (indexLimitError) SQLState() string { return "54000" }
 
 func TestAsyncIndexEvent_ParallelIndexWriteError(t *testing.T) {
-	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
-		{Message: model.NewToolMessage("a", "first", "alpha")},
-		{Message: model.NewToolMessage("b", "second", "beta")},
-	}}}
+	const first = "first: alpha\n"
+	const combined = "first: alpha\nsecond: beta"
+	limit := indexLimitError{fmt.Errorf("string is too long for tsvector")}
 	for _, tc := range []struct {
 		name       string
+		second     string
+		input      string
 		err        error
 		wantWrites int
 	}{
-		{"tsvector limit", indexLimitError{fmt.Errorf("string is too long for tsvector")}, 2},
-		{"other limit", indexLimitError{assert.AnError}, 1},
-		{"other database error", assert.AnError, 1},
+		{"tsvector limit", "beta", combined, limit, 2},
+		{"tsvector limit with only first readable", "", first, limit, 1},
+		{"other limit", "beta", combined, indexLimitError{assert.AnError}, 1},
+		{"other database error", "beta", combined, assert.AnError, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "first", "alpha\n")},
+				{Message: model.NewToolMessage("b", "second", tc.second)},
+			}}}
 			emb := &mockEmbedder{embedding: []float64{1, 2}}
 			s, mock, db := newTestService(t, emb)
 			defer db.Close()
 			client := &trackingPostgresClient{Client: s.pgClient}
 			s.pgClient = client
 			mock.ExpectExec("UPDATE session_events SET").
-				WithArgs("first: alpha\nsecond: beta", "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+				WithArgs(tc.input, "tool", "[1,2]", "app", "user", "sess", testEventRowID).
 				WillReturnError(tc.err)
 			if tc.wantWrites == 2 {
 				mock.ExpectExec("UPDATE session_events SET").
-					WithArgs("first: alpha", "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+					WithArgs(first, "tool", "[1,2]", "app", "user", "sess", testEventRowID).
 					WillReturnResult(sqlmock.NewResult(0, 1))
 			}
 			s.asyncIndexEvent(context.Background(), session.NewSession("app", "user", "sess"), evt, testEventRowID)

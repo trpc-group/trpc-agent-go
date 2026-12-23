@@ -256,6 +256,8 @@ Use `session_load` with both `event_id` and `tool_call_id` to read a specific pa
 
 Upgrading does not rewrite existing indexes. To search previously omitted results, rebuild `content_text`, `role` and `embedding` from the stored events with the same text builder and embedding model. Include rows that already have a vector for only the first result. PostgreSQL regenerates `search_vector` when `content_text` changes.
 
+Before rebuilding, check for duplicate `event_id` values within each application, user and session. If an event was replayed, decide which copy should be searchable. Indexing multiple copies can inflate hybrid search scores. If copies in the same window also share a `tool_call_id`, `session_load` may report an ambiguous match.
+
 ## Database Initialization
 
 Unless `WithSkipDBInit(true)` is enabled, the service initializes PostgreSQL automatically:

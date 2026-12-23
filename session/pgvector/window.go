@@ -235,6 +235,8 @@ func (s *Service) loadWindowNeighbors(
 		orderBy = `ORDER BY se.created_at ASC, se.id ASC`
 	}
 
+	// A session ID can be reused between reads. Only load neighbors
+	// while the original anchor row is still visible.
 	query := fmt.Sprintf(
 		`SELECT se.event, se.created_at
 		FROM %s se
@@ -243,7 +245,12 @@ func (s *Service) loadWindowNeighbors(
 		AND se.deleted_at IS NULL
 		AND (se.expires_at IS NULL OR se.expires_at > $6)
 		AND se.content_text <> ''
+		AND EXISTS (
+			SELECT 1 FROM %s anchor
+			WHERE anchor.id = $5 AND anchor.deleted_at IS NULL
+		)
 		AND %s`,
+		s.tableSessionEvents,
 		s.tableSessionEvents,
 		comparator,
 	)

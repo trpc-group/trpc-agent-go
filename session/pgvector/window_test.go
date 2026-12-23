@@ -368,6 +368,28 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 		})
 	}
 
+	t.Run("deleted anchor excludes neighbors from a recreated session", func(t *testing.T) {
+		s, mock, db := newTestServiceWithSliceSupport(t, nil)
+		defer db.Close()
+		mock.ExpectQuery(`se\.content_text <> ''.* LIMIT 1$`).WillReturnRows(rows())
+		mock.ExpectQuery(fallback).WillReturnRows(rows(result))
+		const liveAnchor = `AND EXISTS \( SELECT 1 FROM session_events anchor ` +
+			`WHERE anchor\.id = \$5 AND anchor\.deleted_at IS NULL \)`
+		for _, order := range []string{"DESC", "ASC"} {
+			mock.ExpectQuery(liveAnchor+`.*ORDER BY se\.created_at `+order).
+				WithArgs("app", "user", "sess", now, int64(1), timeArg{}, compactRoles(roles)).
+				WillReturnRows(sqlmock.NewRows([]string{"event", "created_at"}))
+		}
+
+		w, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key: key, AnchorEventID: "tools", Roles: roles, Before: 1, After: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, w.Entries, 1)
+		require.Equal(t, "tools", w.Entries[0].Event.ID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("indexed replay query error", func(t *testing.T) {
 		s, mock, db := newTestServiceWithSliceSupport(t, nil)
 		defer db.Close()

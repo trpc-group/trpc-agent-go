@@ -1111,7 +1111,28 @@ func toolIndexText(resp *model.Response) (string, model.Role) {
 			parts = append(parts, caption)
 		}
 	}
+	// Preserve the single-result format so whitespace and ContentParts
+	// separators alone cannot trigger a second embedding or index write.
+	if len(parts) == 1 {
+		first := &resp.Choices[0].Message
+		onlyFirst := false
+		message.VisitHistoryMessages(resp, func(msg *model.Message, _ model.Role) bool {
+			onlyFirst = msg == first
+			return onlyFirst
+		})
+		if onlyFirst {
+			return firstToolChoiceText(*first)
+		}
+	}
 	return strings.Join(parts, "\n"), role
+}
+
+func firstToolChoiceText(msg model.Message) (string, model.Role) {
+	// Whitespace-only Content must not mask readable ContentParts.
+	if msg.Content != "" && strings.TrimSpace(msg.Content) == "" {
+		msg.Content = message.HistoryText(&msg)
+	}
+	return firstChoiceIndexText(msg)
 }
 
 // extractEventText extracts indexable text and role from
@@ -1303,7 +1324,7 @@ func (s *Service) firstToolText(evt *event.Event, text string, role model.Role) 
 	if body := message.ToolResultForAttachment(msg, evt.Choices); body != nil && message.HistoryTextLen(body) == 0 {
 		return ""
 	}
-	first, firstRole := firstChoiceIndexText(*msg)
+	first, firstRole := firstToolChoiceText(*msg)
 	if firstRole != model.RoleTool || first == text {
 		return ""
 	}
