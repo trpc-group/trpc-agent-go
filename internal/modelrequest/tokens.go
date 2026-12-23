@@ -125,5 +125,8 @@ func CountToolDeclarationTokens(
 	if err != nil {
 		return 0, fmt.Errorf("count tool declaration %q: %w", name, err)
 	}
+	if tokens < 0 {
+		return 0, fmt.Errorf("negative token count for tool declaration %q", name)
+	}
 	return tokens, nil
 }

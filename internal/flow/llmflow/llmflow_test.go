@@ -5040,3 +5040,12 @@ func TestProcessStreamingResponses_CallbackClearsTotalTokens(t *testing.T) {
 	require.Equal(t, int64(100), attrs[semconvtrace.KeyGenAIUsageInputTokens].AsInt64())
 	require.Equal(t, int64(11), attrs[semconvtrace.KeyGenAIUsageOutputTokens].AsInt64())
 }
+
+func (f *Flow) callLLM(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	llmRequest *model.Request,
+	callModel model.Model,
+) (context.Context, model.Seq[*model.Response], bool, error) {
+	return f.callLLMWithCompaction(ctx, invocation, llmRequest, callModel, nil, nil)
+}

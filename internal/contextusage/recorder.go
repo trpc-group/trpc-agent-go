@@ -16,6 +16,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -35,14 +36,15 @@ type key struct{ category, source, name string }
 // Recorder belongs to the synchronous request builder. Only the flow that
 // created it can finalize it. It never stores message text in a snapshot.
 type Recorder struct {
-	req                  *model.Request
-	counter              model.TokenCounter
-	counts               map[key]int
-	checkpoint           map[key]int
-	checkpointIncomplete bool
-	result               agent.ContextWindowUsage
-	usage                *model.Usage
-	observe              func(context.Context, agent.ContextWindowUsage)
+	req          *model.Request
+	counter      model.TokenCounter
+	counts       map[key]int
+	checkpoint   map[key]int
+	result       agent.ContextWindowUsage
+	usage        *model.Usage
+	retry        atomic.Pointer[agent.ContextWindowUsage]
+	usageAttempt *agent.ContextWindowUsage
+	observe      func(context.Context, agent.ContextWindowUsage)
 }
 
 // Start attaches a recorder scoped to req, isolating nested invocations.
@@ -106,15 +108,19 @@ func (r *Recorder) Checkpoint() {
 		return
 	}
 	r.checkpoint = maps.Clone(r.counts)
-	r.checkpointIncomplete = r.result.Incomplete
 }
 
 // Rebuild discards the old history when the flow commits to a rebuilt request.
 func (r *Recorder) Rebuild(rebuilt *model.Request) {
 	if r != nil && r.checkpoint != nil {
+		// Hooks and the call-limit notice run once, outside history rebuild.
+		for k, n := range r.counts {
+			if k.category == "plugin" || k.source == "call_limit" {
+				r.checkpoint[k] = n
+			}
+		}
 		r.req = rebuilt
 		r.counts, r.checkpoint = r.checkpoint, nil
-		r.result.Incomplete = r.checkpointIncomplete
 	}
 }
 
@@ -396,6 +402,28 @@ func (r *Recorder) Prepare(ctx context.Context, inv *agent.Invocation, m model.M
 	if ok && window > 0 {
 		r.result.ContextWindow = &window
 	}
+	r.estimate(ctx)
+}
+
+// PrepareRetry measures the wrapper's next request after its before-model
+// hooks. A wrapper can run on another goroutine while the flow drains a stream.
+// Publish an independent estimate without retaining the retry request.
+func (r *Recorder) PrepareRetry(ctx context.Context, req *model.Request) {
+	if r == nil || req == nil {
+		return
+	}
+	attempt := &Recorder{counter: r.counter, req: req, counts: make(map[key]int)}
+	attempt.result.ContextWindow = r.result.ContextWindow
+	// The wrapper can replace any message. Only tool declarations can still
+	// be attributed without replaying the original request processors.
+	attempt.estimate(ctx)
+	result := attempt.result
+	result.Incomplete = true
+	r.retry.Store(&result)
+}
+
+func (r *Recorder) estimate(ctx context.Context) {
+	defer r.recoverEstimate()
 	incomplete := r.result.Incomplete
 	r.result.Incomplete = false
 	total := r.countRange(ctx, r.req.Messages)
@@ -464,12 +492,19 @@ func (r *Recorder) ObserveUsage(u *model.Usage) {
 	}
 	if u.PromptTokens > 0 || d.CacheReadTokens > 0 || d.CachedTokens > 0 || d.CacheCreationTokens > 0 {
 		r.usage = u
+		r.usageAttempt = r.retry.Load()
 	}
 }
 
 // Finish publishes one snapshot, even if the provider omitted usage.
 func (r *Recorder) Finish(ctx context.Context) {
-	if r.usage != nil {
+	attempt := r.retry.Load()
+	if attempt != nil {
+		r.result.EstimatedTotal = attempt.EstimatedTotal
+		r.result.Segments = attempt.Segments
+		r.result.Incomplete = attempt.Incomplete
+	}
+	if r.usage != nil && r.usageAttempt == attempt {
 		r.applyUsage(*r.usage)
 	}
 	used := r.result.InputTokens

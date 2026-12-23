@@ -140,7 +140,7 @@ func TestCallLimitFinalization_RetryCallbackToolChanges(t *testing.T) {
 		args.Request.Tools["added"] = added
 		return &model.BeforeModelResult{Context: context.Background()}, nil
 	})
-	ctx := contextWithModelRetryCallbacks(context.Background(), New(nil, nil, Options{ModelCallbacks: callbacks}), inv, preservingRetryModel{})
+	ctx := contextWithModelRetryCallbacks(context.Background(), New(nil, nil, Options{ModelCallbacks: callbacks}), inv, preservingRetryModel{}, nil)
 	bound := ctx.Value(modelRetryTestCallbacksKey{}).(modelRetryTestCallbacks)
 	ctx, response, err := bound.before(ctx, req)
 	require.NoError(t, err)

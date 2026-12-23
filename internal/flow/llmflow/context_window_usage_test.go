@@ -217,7 +217,12 @@ func TestContextWindowRebuild(t *testing.T) {
 	f := New([]flow.RequestProcessor{
 		processor.NewInstructionRequestProcessor("prefix", ""),
 		processor.NewContentRequestProcessor(processor.WithAddSessionSummary(true)),
-	}, nil, Options{EnableContextCompaction: true, ContextCompactionThresholdRatio: 0.2})
+	}, nil, Options{EnableContextCompaction: true, ContextCompactionThresholdRatio: 0.2,
+		ModelCallbacks: model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+			req.Messages = append(req.Messages, model.NewUserMessage("keep this callback"))
+			return nil, nil
+		}),
+	})
 	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 32))
 	require.NoError(t, err)
 	require.Equal(t, 1, svc.Calls())
@@ -227,6 +232,8 @@ func TestContextWindowRebuild(t *testing.T) {
 	}
 	require.Positive(t, sums["instruction"])
 	require.Positive(t, sums["session_summary"])
+	require.Positive(t, sums["callback"])
+	require.False(t, got.Incomplete)
 	require.Less(t, sums["history"], 100)
 }
 
@@ -297,11 +304,12 @@ func TestContextWindowUsageMessageBudgets(t *testing.T) {
 
 type toolCountErrorCounter struct {
 	model.TokenCounter
-	err error
+	err    error
+	tokens int
 }
 
 func (c toolCountErrorCounter) CountTokens(context.Context, model.Message) (int, error) {
-	return 0, c.err
+	return c.tokens, c.err
 }
 
 func TestContextWindowUsageCompactionCountsTools(t *testing.T) {
@@ -351,9 +359,20 @@ func TestContextWindowUsageCompactionCountsTools(t *testing.T) {
 	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
 		failing.err = err
 		decision = syncCompactContextDecision(ctx, inv, req, 0.5, failing)
-		require.ErrorIs(t, decision.err, err)
-		require.False(t, decision.shouldCompact)
+		require.NoError(t, decision.err)
+		require.True(t, decision.shouldCompact, "the parent context is still live")
 	}
+	failing.err, failing.tokens = nil, -9000
+	decision = syncCompactContextDecision(ctx, inv, req, 0.5, failing)
+	require.NoError(t, decision.err)
+	require.Zero(t, decision.toolTokenCount)
+	require.True(t, decision.shouldCompact)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	decision = syncCompactContextDecision(canceled, inv, req, 0.5, failing)
+	require.ErrorIs(t, decision.err, context.Canceled)
+	require.False(t, decision.shouldCompact)
 }
 
 func TestContextWindowUsagePluginAndToolOrigins(t *testing.T) {
@@ -509,4 +528,45 @@ func TestContextWindowUsageCacheAccounting(t *testing.T) {
 	require.NoError(t, runWindowStep(t, f, m, opt))
 	require.Equal(t, input, *got.InputTokens)
 	require.False(t, got.Incomplete)
+}
+
+type rewrittenRetryModel struct{ modelRetryTestBinder }
+
+func (rewrittenRetryModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	bound := ctx.Value(modelRetryTestCallbacksKey{}).(modelRetryTestCallbacks)
+	req.Messages = []model.Message{model.NewUserMessage(strings.Repeat("u", 80))}
+	if _, _, err := bound.before(ctx, req); err != nil {
+		return nil, err
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- windowResponse(90)
+	close(ch)
+	return ch, nil
+}
+
+func TestContextWindowUsageRetryMeasuresFinalRequest(t *testing.T) {
+	var snapshots []agent.ContextWindowUsage
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	opt := agent.WithContextWindowUsage(counter, func(_ context.Context, u agent.ContextWindowUsage) {
+		snapshots = append(snapshots, u)
+	})
+	calls := 0
+	callbacks := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+		calls++
+		if calls == 2 {
+			req.Messages[0].Content += strings.Repeat("x", 10)
+		}
+		return nil, nil
+	})
+	f := New([]flow.RequestProcessor{processor.NewInstructionRequestProcessor("abcd", "")}, nil,
+		Options{ModelCallbacks: callbacks})
+	require.NoError(t, runWindowStep(t, f, rewrittenRetryModel{}, opt))
+	require.Equal(t, 2, calls)
+	require.Len(t, snapshots, 1)
+	got := snapshots[0]
+	require.Equal(t, 90, *got.EstimatedTotal)
+	require.Equal(t, 90, *got.InputTokens)
+	require.Zero(t, *got.InputTokenDelta)
+	require.True(t, got.Incomplete)
+	require.Empty(t, got.Segments, "the original instruction was discarded")
 }

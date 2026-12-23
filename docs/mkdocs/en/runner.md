@@ -1552,6 +1552,12 @@ Counting errors mark the snapshot `Incomplete` rather than mixing counters.
   rewrites, counting errors or ambiguous usage. Custom processor writes may
   appear only in the aggregate estimate.
 
+A model wrapper that retries through the framework callbacks still produces
+one snapshot per logical call. The estimate uses the last retry request after
+callbacks. Because a retry can replace messages, the snapshot keeps only the
+recounted tool segments and sets `Incomplete`. Retries internal to an adapter
+that bypass these callbacks are invisible to the framework.
+
 Observation leaves budgets and compaction unchanged.
 
 ## 📊 Event Processing

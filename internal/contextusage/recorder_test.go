@@ -367,3 +367,30 @@ func TestSkillResultResolvesToolNameFromCalls(t *testing.T) {
 	require.Zero(t, recorder.counts[key{"conversation", "tool_result", ""}])
 	require.Equal(t, len("skill body"), recorder.counts[key{"skills", "skills_loaded", "calc"}])
 }
+
+func TestPrepareRetryDropsStaleUsageAndEstimates(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		counter := &usageTestCounter{}
+		req := &model.Request{Messages: []model.Message{model.NewUserMessage("old")}}
+		ctx, r, inv := startUsageRecorder(t, counter, req)
+		var got agent.ContextWindowUsage
+		r.observe = func(_ context.Context, u agent.ContextWindowUsage) { got = u }
+		r.Prepare(ctx, inv, inv.Model)
+		r.ObserveUsage(&model.Usage{PromptTokens: 3})
+		counter.rangePanic = fail
+		req.Messages[0].Content = "retried"
+		req.Tools = map[string]tool.Tool{"search": &usageTestTool{declaration: &tool.Declaration{Name: "search"}}}
+		r.PrepareRetry(ctx, req)
+		r.Finish(ctx)
+		require.Nil(t, got.InputTokens)
+		require.Nil(t, got.InputTokenDelta)
+		require.True(t, got.Incomplete)
+		require.Len(t, got.Segments, 1)
+		require.Equal(t, "search", got.Segments[0].Name)
+		if fail {
+			require.Nil(t, got.EstimatedTotal)
+		} else {
+			require.Equal(t, len("retried")+got.Segments[0].EstimatedTokens, *got.EstimatedTotal)
+		}
+	}
+}

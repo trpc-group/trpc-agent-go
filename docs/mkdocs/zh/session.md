@@ -1933,7 +1933,12 @@ LLM 摘要，也不会像 token tailoring 那样直接丢弃完整消息轮次�
 - Pass 1 占位符和 Pass 2 截断标记会提供 `event_id`、`tool_call_id`、`tool_name` 等恢复线索。构造模型请求时，即使框架将分条存储的工具结果合并，每条结果仍保留各自的原始 `event_id`。Pass 0 的策略占位符不提供这些线索。
 - 开启 `WithEnableOnDemandSession(true)` 且后端实现 `session.WindowService` 后，调用 `session_load` 时同时传入提示中的 `event_id` 和 `tool_call_id` 即可选中对应结果。用 `content_offset` 和 `content_limit` 可以分段读取原文。
 - Pass 2 会跳过 `session_load` 自身返回的 tool result，避免“恢复结果再次被压缩”。`session_load` 的返回大小由它自己的窗口参数和 `content_limit` 控制；如果需要读取超大结果，应让模型分片加载，而不是一次拉回全文
-- 如果同时开启了 `WithAddSessionSummary(true)`，并且压完后请求仍接近 context window，会在 LLM 调用前同步执行一次 `CreateSessionSummary(...)` 并重建 request。触发判断的请求估算包含消息和可见工具声明（`req.Tools`）
+- 同时开启 `WithAddSessionSummary(true)` 时，框架在 `BeforeModel` 回调结束后、
+  模型调用前，按最终消息和可见工具声明（`req.Tools`）判断是否需要同步摘要。
+  回调直接返回响应时跳过摘要。工具计数失败且请求仍有效时，仅按消息判断。
+- 达到阈值后，框架最多调用一次 `CreateSessionSummary(...)` 并重建历史，保留回调的
+  工具、请求参数和可识别的消息改动，不重复执行回调。如果回调改写了历史，无法安全地
+  重建，框架会跳过本次同步摘要，避免恢复已删除或脱敏的内容。
 - 模型层的 token tailoring 仍然作为最后兜底。它按消息轮次裁剪，因此恢复片段应保持足够小，避免在最后的模型请求中被整体挤出
 - 调用前同步摘要和自动摘要检查使用的请求 token 数，优先采用 agent 显式设置的
   `WithContextCompactionTokenCounter(...)`；未设置时使用

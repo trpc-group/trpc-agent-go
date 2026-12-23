@@ -163,12 +163,17 @@ type contextCompactionTailProcessor interface {
 }
 
 type contextCompactionRebuildPlan struct {
-	windowRecorder               *contextusage.Recorder
-	beforeContent                *model.Request
-	contentProcessor             *processor.ContentRequestProcessor
-	tailProcessors               []contextCompactionTailProcessor
-	callLimitFinalizationMessage *model.Message
-	preserveFinalizationTools    bool
+	windowRecorder   *contextusage.Recorder
+	beforeContent    *model.Request
+	contentProcessor *processor.ContentRequestProcessor
+	tailProcessors   []contextCompactionTailProcessor
+	selectedModel    model.Model
+	beforeCallbacks  []model.Message
+	prefix, suffix   []model.Message
+	currentInput     *model.Message
+	finalization     *callLimitFinalizationMessage
+	disabledTools    map[string]tool.Tool
+	viewFinalized    bool
 }
 
 type summarySnapshot struct {
@@ -974,24 +979,6 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 	if invocation.EndInvocation {
 		return lastEvent, nil
 	}
-	if instruction, ok := calllimit.PreviewForLLM(
-		invocation,
-		invocation.MaxLLMCalls,
-	); ok && rebuildPlan != nil && f.enableContextCompaction {
-		message := model.NewUserMessage(instruction)
-		rebuildPlan.callLimitFinalizationMessage = &message
-		rebuildPlan.preserveFinalizationTools = preservesToolsWhenDisabled(callModel)
-	}
-	llmRequest = f.maybeCompactContextBeforeLLM(
-		ctx,
-		invocation,
-		eventChan,
-		llmRequest,
-		rebuildPlan,
-	)
-	if invocation.EndInvocation {
-		return lastEvent, nil
-	}
 	observabilityInvocation := observabilityInvocationForModel(invocation, callModel)
 	var span oteltrace.Span
 	var modelName string
@@ -1003,12 +990,17 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 		defer span.End()
 	}
 	// 2. Call LLM (get response sequence).
-	ctx, responseSeq, modelCalled, err := f.callLLM(ctx, invocation, llmRequest, callModel)
+	ctx, responseSeq, modelCalled, err := f.callLLMWithCompaction(
+		ctx, invocation, llmRequest, callModel, eventChan, rebuildPlan,
+	)
 	if modelCalled && windowRecorder != nil && err != nil {
 		windowRecorder.Finish(ctx)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if responseSeq == nil {
+		return lastEvent, nil
 	}
 	var lastCompleteUsage *model.Usage
 	if modelCalled && invocation != nil && (invocation.RunOptions.ExecutionTraceEnabled || windowRecorder != nil) {
@@ -1870,7 +1862,7 @@ func (f *Flow) preprocess(
 	for _, requestProcessor := range f.requestProcessors {
 		if rebuildPlan == nil {
 			contentProcessor, ok := requestProcessor.(*processor.ContentRequestProcessor)
-			if ok &&
+			if ok && f.enableContextCompaction &&
 				contentProcessor.AddSessionSummary &&
 				contentProcessor.TimelineFilterMode == processor.TimelineFilterAll {
 				meter := contextusage.For(ctx, llmRequest)
@@ -1979,23 +1971,24 @@ func (f *Flow) maybeCompactContextBeforeLLM(
 		}
 		return req
 	}
-	decisionRequest := rebuildPlan.decisionRequest(req)
-	decision := syncCompactContextDecision(
+	decision := decideContextCompaction(
 		ctx,
 		invocation,
-		decisionRequest,
+		rebuildPlan.selectedModel,
+		req,
 		f.contextCompactionThresholdRatio,
 		rebuildPlan.contentProcessor.ContextCompactionConfig.TokenCounter,
 	)
 	if decision.err == nil {
+		rebuildPlan.viewFinalized = true
 		summaryview.Finalize(
 			invocation,
-			decisionRequest,
+			req,
 			decision.messageTokenCount,
 		)
 	}
 	if started {
-		span.SetAttributes(contextCompactionAttrs(decision, decisionRequest)...)
+		span.SetAttributes(contextCompactionAttrs(decision, req)...)
 	}
 	if decision.err != nil {
 		if started {
@@ -2004,6 +1997,11 @@ func (f *Flow) maybeCompactContextBeforeLLM(
 		}
 	}
 	if !decision.shouldCompact {
+		return req
+	}
+	if !rebuildPlan.captureCallbackEdits(invocation, req.Messages) {
+		// Replaying history could restore content a callback deliberately removed.
+		log.DebugContext(ctx, "Skipping synchronous summary after a history rewrite")
 		return req
 	}
 	return f.runContextCompaction(
@@ -2025,7 +2023,6 @@ func (f *Flow) runContextCompaction(
 	decision contextCompactionDecision,
 ) *model.Request {
 	startedAt := time.Now()
-	decisionRequest := rebuildPlan.decisionRequest(req)
 	filterKey := invocation.GetEventFilterKey()
 	before := snapshotSummary(invocation.Session, filterKey)
 	emitLatencyDiagnosticEvent(
@@ -2039,8 +2036,8 @@ func (f *Flow) runContextCompaction(
 			TokenCount:    decision.tokenCount,
 			Threshold:     decision.threshold,
 			ContextWindow: decision.contextWindow,
-			MessageCount:  len(decisionRequest.Messages),
-			ToolCount:     len(decisionRequest.Tools),
+			MessageCount:  len(req.Messages),
+			ToolCount:     len(req.Tools),
 			FilterKey:     filterKey,
 		},
 	)
@@ -2048,9 +2045,16 @@ func (f *Flow) runContextCompaction(
 		ctx,
 		invocation,
 		latencySpanContextSummary,
-		contextCompactionAttrs(decision, decisionRequest)...,
+		contextCompactionAttrs(decision, req)...,
 	)
-	summaryCtx = summary.ContextWithCacheSafeForkRequest(summaryCtx, req)
+	parent := requestWithoutCallLimitFinalizationMessage(req, rebuildPlan.finalization)
+	if rebuildPlan.disabledTools != nil {
+		// Disabling tools for the final answer does not change the cache prefix.
+		fork := *parent
+		fork.Tools = rebuildPlan.disabledTools
+		parent = &fork
+	}
+	summaryCtx = summary.ContextWithCacheSafeForkRequest(summaryCtx, parent)
 	view, viewPresent := summaryview.Snapshot(invocation)
 	if viewPresent {
 		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
@@ -2089,7 +2093,7 @@ func (f *Flow) runContextCompaction(
 			decision.tokenCount,
 			decision.threshold,
 			decision.contextWindow,
-			len(decisionRequest.Messages),
+			len(req.Messages),
 			len(result.Messages),
 			postRequestTokens,
 			binding.Present,
@@ -2131,8 +2135,8 @@ func (f *Flow) runContextCompaction(
 			TokenCount:    decision.tokenCount,
 			Threshold:     decision.threshold,
 			ContextWindow: decision.contextWindow,
-			MessageCount:  len(decisionRequest.Messages),
-			ToolCount:     len(decisionRequest.Tools),
+			MessageCount:  len(req.Messages),
+			ToolCount:     len(req.Tools),
 			FilterKey:     filterKey,
 			Updated:       &updated,
 		},
@@ -2142,7 +2146,7 @@ func (f *Flow) runContextCompaction(
 		if err != nil {
 			outcome = contextCompactionOutcomeSummaryError
 		}
-		logResult(outcome, decisionRequest, decision.tokenCount)
+		logResult(outcome, req, decision.tokenCount)
 		return req
 	}
 
@@ -2163,33 +2167,30 @@ func (f *Flow) runContextCompaction(
 	if rebuilt == nil {
 		logResult(
 			contextCompactionOutcomeRebuildUnavailable,
-			decisionRequest,
+			req,
 			decision.tokenCount,
 		)
 		return req
 	}
 	usedRebuild = true
-	postDecisionRequest := rebuildPlan.decisionRequest(rebuilt)
-	postDecision := syncCompactContextDecision(
-		rebuildCtx,
-		invocation,
-		postDecisionRequest,
-		f.contextCompactionThresholdRatio,
-		rebuildPlan.contentProcessor.ContextCompactionConfig.TokenCounter,
+	// Only history changes. Keep the callback's request fields and reuse the
+	// declaration count from this same attempt.
+	messages := rebuildPlan.applyCallbackEdits(rebuilt.Messages)
+	*rebuilt = *req
+	rebuilt.Messages = messages
+	messageTokens, countErr := countCompactionMessages(
+		rebuildCtx, rebuilt.Messages, rebuildPlan.contentProcessor.ContextCompactionConfig.TokenCounter,
 	)
-	postRequestTokens := postDecision.tokenCount
-	if postDecision.err == nil {
-		summaryview.Finalize(
-			invocation,
-			postDecisionRequest,
-			postDecision.messageTokenCount,
-		)
+	postRequestTokens := messageTokens + decision.toolTokenCount
+	rebuildPlan.viewFinalized = countErr == nil
+	if countErr == nil {
+		summaryview.Finalize(invocation, rebuilt, messageTokens)
 	} else {
 		log.DebugfContext(
 			ctx,
 			"Post-compaction request token count failed for agent %s: %v",
 			invocation.AgentName,
-			postDecision.err,
+			countErr,
 		)
 		postRequestTokens = -1
 	}
@@ -2197,17 +2198,17 @@ func (f *Flow) runContextCompaction(
 	if err != nil {
 		logResult(
 			contextCompactionOutcomePersistenceError,
-			postDecisionRequest,
+			rebuilt,
 			postRequestTokens,
 		)
 		return rebuilt
 	}
 
 	outcome := contextCompactionOutcomeSuccess
-	if postDecision.err != nil {
+	if countErr != nil {
 		outcome = contextCompactionOutcomePostCountError
 	}
-	logResult(outcome, postDecisionRequest, postRequestTokens)
+	logResult(outcome, rebuilt, postRequestTokens)
 	return rebuilt
 }
 
@@ -2278,23 +2279,6 @@ func cloneRequestForContextCompaction(req *model.Request) *model.Request {
 	return &cloned
 }
 
-// decisionRequest previews the finalization instruction and visible tools
-// without changing the parent request used for cache-safe summarization.
-func (p *contextCompactionRebuildPlan) decisionRequest(req *model.Request) *model.Request {
-	if req == nil || p.callLimitFinalizationMessage == nil {
-		return req
-	}
-	cloned := *req
-	if !p.preserveFinalizationTools {
-		cloned.Tools = nil
-	}
-	cloned.Messages = append(
-		append([]model.Message(nil), req.Messages...),
-		*p.callLimitFinalizationMessage,
-	)
-	return &cloned
-}
-
 func cloneMessagesForContextCompaction(msgs []model.Message) []model.Message {
 	if msgs == nil {
 		return nil
@@ -2308,6 +2292,9 @@ func cloneMessagesForContextCompaction(msgs []model.Message) []model.Message {
 }
 
 func cloneMessageForContextCompaction(msg model.Message) model.Message {
+	if msg.ProviderData != nil {
+		return providerdata.CloneMessage(msg)
+	}
 	cloned := msg
 	cloned.ContentParts = cloneContentPartsForContextCompaction(
 		msg.ContentParts,
@@ -2492,6 +2479,13 @@ func shouldSyncCompactContext(
 	).shouldCompact
 }
 
+func countCompactionMessages(ctx context.Context, messages []model.Message, counter model.TokenCounter) (int, error) {
+	if counter == nil {
+		counter = summarytoken.Get()
+	}
+	return counter.CountTokensRange(ctx, messages, 0, len(messages))
+}
+
 func syncCompactContextDecision(
 	ctx context.Context,
 	inv *agent.Invocation,
@@ -2499,12 +2493,25 @@ func syncCompactContextDecision(
 	ratio float64,
 	counter model.TokenCounter,
 ) contextCompactionDecision {
+	return decideContextCompaction(ctx, inv, nil, req, ratio, counter)
+}
+
+func decideContextCompaction(
+	ctx context.Context,
+	inv *agent.Invocation,
+	selected model.Model,
+	req *model.Request,
+	ratio float64,
+	counter model.TokenCounter,
+) contextCompactionDecision {
 	decision := contextCompactionDecision{}
-	if inv == nil || inv.Model == nil || req == nil || len(req.Messages) == 0 {
+	if inv == nil || req == nil || len(req.Messages) == 0 {
 		return decision
 	}
-
-	decision.contextWindow = contextCompactionWindow(inv)
+	if selected == nil && inv.Model == nil {
+		return decision
+	}
+	decision.contextWindow = contextCompactionWindow(inv, selected)
 	decision.threshold, decision.thresholdBasis = contextCompactionThresholdForWindow(
 		decision.contextWindow,
 		ratio,
@@ -2512,23 +2519,19 @@ func syncCompactContextDecision(
 	if counter == nil {
 		counter = summarytoken.Get()
 	}
-	messageTokens, err := counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
+	messageTokens, err := countCompactionMessages(ctx, req.Messages, counter)
 	if err != nil {
 		decision.err = err
 		return decision
 	}
 	toolTokens, err := imodelrequest.EstimateToolDeclarationsTokens(ctx, counter, req.Tools)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		decision.err = ctxErr
+		return decision
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			decision.err = ctxErr
-			return decision
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			decision.err = err
-			return decision
-		}
-		// A failed tool estimate must not suppress compaction when the
-		// messages alone reach the threshold.
+		// A counter may time out on its own context. If the request is
+		// still live, preserve the original message-only threshold.
 		log.DebugContext(ctx, "Tool token count failed, using only messages for context compaction")
 		toolTokens = 0
 	}
@@ -2546,28 +2549,26 @@ func syncCompactContextDecision(
 	return decision
 }
 
-func contextCompactionWindow(inv *agent.Invocation) int {
-	contextWindow := contextCompactionFallbackWindow
-	if inv != nil {
-		if window, ok := agent.ModelContextWindowFromRunOptions(
-			&inv.RunOptions,
-		); ok {
-			contextWindow = window
-		} else if inv.Model != nil {
-			if window, ok := modelcontext.ResolveContextWindow(inv.Model); ok {
-				contextWindow = window
-			}
+func contextCompactionWindow(inv *agent.Invocation, selected model.Model) int {
+	if inv == nil {
+		return contextCompactionFallbackWindow
+	}
+	if window, ok := agent.ModelContextWindowFromRunOptions(&inv.RunOptions); ok && window > 0 {
+		return window
+	}
+	if selected == nil {
+		selected = inv.Model
+	}
+	if selected != nil {
+		if window, ok := modelcontext.ResolveContextWindow(selected); ok && window > 0 {
+			return window
 		}
 	}
-
-	if contextWindow <= 0 {
-		contextWindow = contextCompactionFallbackWindow
-	}
-	return contextWindow
+	return contextCompactionFallbackWindow
 }
 
 func contextCompactionThreshold(inv *agent.Invocation, ratio float64) int {
-	contextWindow := contextCompactionWindow(inv)
+	contextWindow := contextCompactionWindow(inv, nil)
 	threshold, _ := contextCompactionThresholdForWindow(contextWindow, ratio)
 	return threshold
 }
@@ -2828,12 +2829,14 @@ func filteredTraceableToolNames(
 	return sortedToolNames(seen)
 }
 
-// callLLM performs the actual LLM call using core/model.
-func (f *Flow) callLLM(
+// callLLMWithCompaction performs the actual LLM call using core/model.
+func (f *Flow) callLLMWithCompaction(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
 	callModel model.Model,
+	eventChan chan<- *event.Event,
+	plan *contextCompactionRebuildPlan,
 ) (context.Context, model.Seq[*model.Response], bool, error) {
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, false, err
@@ -2884,6 +2887,17 @@ func (f *Flow) callLLM(
 		invocation,
 		llmLimitReached,
 	)
+	if invocation.Session == nil || invocation.SessionService == nil {
+		plan = nil
+	}
+	if plan != nil {
+		if invocation.Plugins != nil || (f.modelCallbacks != nil && len(f.modelCallbacks.BeforeModel) > 0) {
+			plan.beforeCallbacks = cloneMessagesForContextCompaction(llmRequest.Messages)
+		}
+		if finalizing && !preservesToolsWhenDisabled(callModel) {
+			plan.disabledTools = llmRequest.Tools
+		}
+	}
 	var finalizationMessage *callLimitFinalizationMessage
 	if finalizing {
 		finalizationMessage = appendCallLimitFinalizationMessage(
@@ -2919,6 +2933,20 @@ func (f *Flow) callLLM(
 		reportSummaryInjection(ctx, invocation, llmRequest)
 		return ctx, nil, false, err
 	}
+	if err = ctx.Err(); err != nil {
+		reportSummaryInjection(ctx, invocation, llmRequest)
+		return ctx, nil, false, err
+	}
+	if plan != nil && !invocation.EndInvocation {
+		// Callbacks may change invocation.Model, but dispatch uses callModel.
+		plan.selectedModel = callModel
+		plan.finalization = finalizationMessage
+		rebuilt := f.maybeCompactContextBeforeLLM(ctx, invocation, eventChan, llmRequest, plan)
+		llmRequest.Messages = rebuilt.Messages
+		if invocation.EndInvocation {
+			return ctx, nil, false, nil
+		}
+	}
 	if invocation != nil && invocation.RunOptions.ExecutionTraceEnabled {
 		traceCtx := agent.NewInvocationContext(ctx, invocation)
 		tracecapture.SetInvocationStepInput(
@@ -2930,13 +2958,10 @@ func (f *Flow) callLLM(
 			executionTraceAppliedSurfaceIDs(invocation),
 		)
 	}
-	ctx = contextWithModelRetryCallbacks(ctx, f, invocation, callModel)
-	finalizeSummaryView(
-		ctx,
-		invocation,
-		llmRequest,
-		f.summaryViewTokenCounter(),
-	)
+	ctx = contextWithModelRetryCallbacks(ctx, f, invocation, callModel, windowRecorder)
+	if plan == nil || !plan.viewFinalized {
+		finalizeSummaryView(ctx, invocation, llmRequest, f.summaryViewTokenCounter())
+	}
 	summaryfork.Attach(
 		invocation,
 		requestWithoutCallLimitFinalizationMessage(
@@ -3158,15 +3183,7 @@ func finalizeSummaryView(
 	if invocation == nil || req == nil || len(req.Messages) == 0 {
 		return
 	}
-	if counter == nil {
-		counter = summarytoken.Get()
-	}
-	tokens, err := counter.CountTokensRange(
-		ctx,
-		req.Messages,
-		0,
-		len(req.Messages),
-	)
+	tokens, err := countCompactionMessages(ctx, req.Messages, counter)
 	if err != nil {
 		log.DebugfContext(ctx, "final model-visible request token count failed: %v", err)
 		return
