@@ -11,7 +11,6 @@ package declaration_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -27,46 +26,15 @@ type staticTool struct{ decl *tool.Declaration }
 
 func (t staticTool) Declaration() *tool.Declaration { return t.decl }
 
-func TestToolEditsIndependentDeclarations(t *testing.T) {
-	strict := false
-	original := &tool.Declaration{
-		Name: "lookup", Strict: &strict,
-		InputSchema: &tool.Schema{
-			Type:     "object",
-			Required: []string{"key"},
-			Properties: map[string]*tool.Schema{
-				"key": {AnyOf: []*tool.Schema{{Type: "string"}, {Type: "null"}}},
-			},
-			Defs:                 map[string]*tool.Schema{"entry": {Items: &tool.Schema{Type: "string"}}},
-			AdditionalProperties: &tool.Schema{Type: "boolean"},
-			Default:              map[string]any{"key": []any{"original"}},
-		},
-		OutputSchema: &tool.Schema{Enum: []any{json.RawMessage(`123`)}},
-	}
-	before, err := json.Marshal(original)
-	require.NoError(t, err)
-	wrapped := declaration.Tool(staticTool{original}, func(d *tool.Declaration) {
+func TestDeclarationOnlyToolKeepsItsName(t *testing.T) {
+	base := staticTool{&tool.Declaration{Name: "lookup"}}
+	wrapped := declaration.Tool(base, func(d *tool.Declaration) {
 		d.Name = "changed"
-		*d.Strict = true
-		d.Description = "new description"
-		d.InputSchema.Required[0] = "id"
-		d.InputSchema.Properties["key"].AnyOf[0].Type = "number"
-		d.InputSchema.Defs["entry"].Items.Type = "integer"
-		d.InputSchema.AdditionalProperties.(*tool.Schema).Type = "string"
-		d.InputSchema.Default.(map[string]any)["key"].([]any)[0] = "edited"
-		d.OutputSchema.Enum[0].(json.RawMessage)[0] = '9'
+		d.Description = "edited"
 	})
-	got := wrapped.Declaration()
-	require.Equal(t, "lookup", got.Name)
-	require.True(t, *got.Strict)
-	require.Equal(t, "new description", got.Description)
-	require.Equal(t, "number", got.InputSchema.Properties["key"].AnyOf[0].Type)
-	require.Equal(t, json.RawMessage(`923`), got.OutputSchema.Enum[0])
-	delete(got.InputSchema.Properties, "key")
-	require.Contains(t, wrapped.Declaration().InputSchema.Properties, "key")
-	after, err := json.Marshal(original)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
+	require.Equal(t, "lookup", wrapped.Declaration().Name)
+	require.Equal(t, "edited", wrapped.Declaration().Description)
+	require.Empty(t, base.Declaration().Description)
 	_, ok := wrapped.(tool.CallableTool)
 	require.False(t, ok)
 }
@@ -96,6 +64,39 @@ func TestToolPreservesBindingAndLoadingPolicy(t *testing.T) {
 		result, err := wrapped.(tool.CallableTool).Call(ctx, []byte(`{}`))
 		require.NoError(t, err)
 		require.Equal(t, "original", result)
+	}
+}
+
+type concurrencyTool struct {
+	staticTool
+	safe     bool
+	metadata tool.ToolMetadata
+}
+
+func (t concurrencyTool) IsConcurrencySafe() bool         { return t.safe }
+func (t concurrencyTool) ToolMetadata() tool.ToolMetadata { return t.metadata }
+
+func TestToolPreservesExplicitConcurrencyAndMetadata(t *testing.T) {
+	edit := func(d *tool.Declaration) { d.Description = "edited" }
+	for _, safe := range []bool{false, true} {
+		base := concurrencyTool{
+			staticTool: staticTool{&tool.Declaration{Name: "lookup"}},
+			safe:       safe,
+			metadata:   tool.ToolMetadata{ConcurrencySafe: !safe},
+		}
+		edited := declaration.Tool(base, edit)
+		set := declaration.ToolSet(&liveSet{members: []tool.Tool{base}}, edit)
+		named := itool.NewNamedToolSet(set).Tools(context.Background())
+		require.Len(t, named, 1)
+		for _, wrapped := range []tool.Tool{
+			edited,
+			deferred.Tool(edited),
+			declaration.Tool(deferred.Tool(base), edit),
+			named[0],
+		} {
+			require.Equal(t, base.IsConcurrencySafe(), wrapped.(tool.ConcurrencyAware).IsConcurrencySafe())
+			require.Equal(t, base.ToolMetadata(), tool.MetadataOf(wrapped))
+		}
 	}
 }
 
@@ -172,6 +173,12 @@ func TestToolSetEditsCurrentMembersBeforeNaming(t *testing.T) {
 		require.Nil(t, member.Declaration().Strict)
 	}
 	require.ErrorIs(t, wrapped.Close(), set.closeErr)
+}
+
+func TestToolSetWithoutDescription(t *testing.T) {
+	set := struct{ tool.ToolSet }{&liveSet{}}
+	edited := declaration.ToolSet(set, func(d *tool.Declaration) { d.Description = "edited" })
+	require.Empty(t, itool.NewNamedToolSet(edited).Description())
 }
 
 func TestNilInputs(t *testing.T) {

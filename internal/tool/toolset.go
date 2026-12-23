@@ -329,9 +329,18 @@ func (t *NamedTool) ToolMetadata() tool.ToolMetadata {
 	return tool.MetadataOf(t.original)
 }
 
+// MetadataOf prefers the full metadata record. A direct concurrency query
+// should preserve the original method's answer when both are available.
+func isConcurrencySafe(t tool.Tool) bool {
+	if aware, ok := t.(tool.ConcurrencyAware); ok {
+		return aware.IsConcurrencySafe()
+	}
+	return tool.MetadataOf(t).ConcurrencySafe
+}
+
 // IsConcurrencySafe delegates to the original tool.
 func (t *NamedTool) IsConcurrencySafe() bool {
-	return tool.MetadataOf(t.original).ConcurrencySafe
+	return isConcurrencySafe(t.original)
 }
 
 // ShouldDefer delegates to the original tool.

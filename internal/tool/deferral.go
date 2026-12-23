@@ -113,7 +113,7 @@ func (t *configuredTool) ToolMetadata() tool.ToolMetadata {
 }
 
 func (t *configuredTool) IsConcurrencySafe() bool {
-	return tool.MetadataOf(t.base).ConcurrencySafe
+	return isConcurrencySafe(t.base)
 }
 
 // CheckPermission preserves tool-owned checks for callers that inspect the
