@@ -368,7 +368,7 @@ func TestToolSet_ConcurrentCallsShareStreamableSession(t *testing.T) {
 }
 
 func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
-	var initCount atomic.Int32
+	var initCount, callCount, executions atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusOK)
@@ -414,10 +414,12 @@ func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 				},
 			})
 		case "tools/call":
+			callCount.Add(1)
 			if r.Header.Get("Mcp-Session-Id") == "sess-1" {
 				http.Error(w, "Session not found or expired", http.StatusNotFound)
 				return
 			}
+			executions.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0",
@@ -452,7 +454,9 @@ func TestToolSet_StreamableHTTP404TriggersSessionReconnect(t *testing.T) {
 	require.True(t, ok)
 
 	res, err := callable.Call(ctx, []byte(`{}`))
-	require.NoError(t, err)
 	require.NotNil(t, res)
+	require.NoError(t, err)
 	require.Equal(t, int32(2), initCount.Load())
+	require.Equal(t, int32(2), callCount.Load())
+	require.Equal(t, int32(1), executions.Load())
 }

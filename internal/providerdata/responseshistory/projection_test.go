@@ -32,6 +32,7 @@ func responsesHistory(payload string) model.Message {
 
 func TestProjectMessageProjectsURLCitations(t *testing.T) {
 	const raw = `[
+		{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"private","sources":[{"type":"url","url":"https://example.com/uncited"}]}},
 		{"type":"message","id":"m1","status":"completed","role":"assistant","content":[
 			{"type":"output_text","text":"See the ","annotations":[{"type":"url_citation","url":"https://example.com/a","title":"First","start_index":0,"end_index":3}]},
 			{"type":"output_text","text":"sources.","annotations":[{"type":"url_citation","url":"https://example.com/a","title":"Duplicate","start_index":8,"end_index":15},{"type":"url_citation","url":"https://example.com/b?q=1","title":"Second","start_index":8,"end_index":15}]}

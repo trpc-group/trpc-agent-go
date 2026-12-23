@@ -25,6 +25,7 @@ const Protocol = "openai.responses"
 const (
 	Message          = "message"
 	FunctionCall     = "function_call"
+	WebSearchCall    = "web_search_call"
 	Reasoning        = "reasoning"
 	ToolSearchCall   = "tool_search_call"
 	ToolSearchOutput = "tool_search_output"
@@ -61,7 +62,7 @@ type Content struct {
 	Annotations json.RawMessage `json:"annotations"`
 }
 
-// ReadCompleted reads message, reasoning, and function call items in order.
+// ReadCompleted reads message, reasoning, function call, and web search items in order.
 // Consumers must opt into tool search so they can handle paired search results.
 func ReadCompleted(payload json.RawMessage) ([]Item, error) {
 	return readCompleted(payload, false)
@@ -98,8 +99,8 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 	return items, nil
 }
 
-// ReadCompletedItem decodes and validates one completed output item. Its Raw
-// field refers to encoded, which the caller must treat as read-only.
+// ReadCompletedItem decodes and validates one item from a completed response.
+// Its Raw field refers to encoded, which the caller must treat as read-only.
 func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 	var item Item
 	if err := json.Unmarshal(encoded, &item); err != nil {
@@ -114,6 +115,10 @@ func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 
 func (item *Item) validate() error {
 	switch item.Type {
+	case WebSearchCall:
+		// The provider owns the search lifecycle. Its status does not
+		// determine whether the response is complete.
+		return nil
 	case Message, Reasoning, FunctionCall, ToolSearchCall, ToolSearchOutput:
 	default:
 		return fmt.Errorf("unsupported native item type %q", item.Type)

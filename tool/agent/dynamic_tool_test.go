@@ -1846,6 +1846,7 @@ func TestChildCodeExecutor_TemplatePassesNonNilInvocation(t *testing.T) {
 
 func fullyPopulatedChildRunOptions() agent.RunOptions {
 	return agent.RunOptions{
+		Resume:            true,
 		AdditionalTools:   stubTools("extra"),
 		ExternalTools:     stubTools("ext"),
 		ExternalToolNames: map[string]bool{"ext": true},
@@ -1912,6 +1913,8 @@ func TestSanitizeChildRunOptions_NoTemplateKeepsBoundaryFields(t *testing.T) {
 	runOpts := fullyPopulatedChildRunOptions()
 	at.sanitizeChildRunOptions(&runOpts, false, false)
 
+	// The child starts a new task; only the parent resumes its pending calls.
+	require.False(t, runOpts.Resume)
 	// Tool surface is always cleared (patch is authoritative; parent filter
 	// already applied while deriving the candidate surface).
 	require.Nil(t, runOpts.AdditionalTools)
