@@ -9,7 +9,7 @@ replace (
 
 require (
 	github.com/DATA-DOG/go-sqlmock v1.5.2
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
 	trpc.group/trpc-go/trpc-agent-go/storage/postgres v1.9.0
 )
 

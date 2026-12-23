@@ -61,6 +61,11 @@ export OPENAI_API_KEY="your-api-key-here"
 go run main.go
 ```
 
+Each MCP ToolSet is closed if setup fails, including when a later transport
+cannot initialize. After successful setup, the runner is closed before the
+ToolSets on every chat exit path. The Streamable HTTP ToolSet attempts remote
+session termination with a two-second timeout before releasing its local client.
+
 ## Project Structure
 
 ```
@@ -264,75 +269,32 @@ import (
 
 ## Session Reconnection for MCP Tools
 
-The trpc-agent-go framework provides automatic session reconnection to handle server restarts and session expiration. When enabled, the session manager automatically recreates the MCP session when detecting connection failures.
+Recovery is opt-in and disabled by default. Enable bounded recovery with
+`mcp.WithSessionReconnect(3)` or `mcp.WithSessionReconnectConfig(...)`; the bound
+is clamped to 1-10 per operation.
 
-**Per-Operation Strategy**: Each tool call gets independent reconnection attempts. If one call exhausts its attempts, the next call starts fresh with full attempts again.
+For Streamable HTTP (including `streamable_http`), a single outgoing request
+carrying the current nonempty session ID and a confirmed HTTP 404 can restore
+an expired session and retry `tools/call` or `tools/list`. Each retry requires
+its own evidence. Local nil or disconnected clients may recover before dispatch.
 
-### Enabling Session Reconnection
+EOF, resets, lost responses, HTTP 500, stateless 404, tool names, and business
+errors containing session keywords do not trigger replacement or replay. Listing
+also follows this rule because replacing a client can terminate a healthy remote
+session. SSE and STDIO ambiguous failures no longer trigger text-based recovery.
+A later listing may restore a confirmed expired session for future calls, but
+cannot establish whether a previous failed tool executed.
 
-For most use cases, simply enable session reconnection with default settings:
+This intentionally tightens earlier automatic replay behavior. Potentially
+sent tool failures preserve SDK causes and report execution uncertainty. Check
+remote effects before deciding to invoke a tool again. There is no exactly-once
+guarantee: explicit SDK, handler, application, and model retries are independent.
 
-```go
-sseToolSet := mcp.NewMCPToolSet(
-    mcp.ConnectionConfig{
-        Transport: "sse",
-        ServerURL: "http://localhost:8080/sse",
-        Timeout:   10 * time.Second,
-    },
-    mcp.WithSessionReconnect(3), // Enable automatic session reconnection (max 3 attempts per operation, recommended)
-    mcp.WithMCPOptions(
-        tmcp.WithRetry(...), // Can be combined with retry
-    ),
-)
-```
-
-### Custom Reconnection Configuration
-
-For scenarios requiring different reconnection behavior:
-
-```go
-sseToolSet := mcp.NewMCPToolSet(
-    mcp.ConnectionConfig{
-        Transport: "sse",
-        ServerURL: "http://localhost:8080/sse",
-        Timeout:   10 * time.Second,
-    },
-    mcp.WithSessionReconnect(5), // Custom max attempts (valid range: 1-10)
-)
-
-// Or use advanced configuration for future extensions
-sseToolSet := mcp.NewMCPToolSet(
-    mcp.ConnectionConfig{...},
-    mcp.WithSessionReconnectConfig(mcp.SessionReconnectConfig{
-        MaxReconnectAttempts: 5,
-        // Future extension fields will be available here
-    }),
-)
-```
-
-### What Errors Trigger Reconnection?
-
-Automatic reconnection handles connection/session failures:
-
-- **Connection failures**: Transport closed, connection refused/reset, broken pipe, EOF
-- **Session expiration**: HTTP 404, session not found, session_expired errors
-
-**Not reconnected**: DNS resolution failures (configuration errors), I/O timeouts (potential performance issues)
-
-### How It Works
-
-```
-User Request → Connection Error Detected → Session Reconnection → Retry Request → Success
-```
-
-**Example Flow (Per-Operation)**:
-1. Server restarts (connection lost)
-2. Tool call 1 detects `transport is closed` error
-3. Automatically attempts reconnection up to 3 times for this call
-4. If all 3 attempts fail, returns error for this call
-5. Tool call 2 gets a fresh set of 3 reconnection attempts
-6. Server is back online, reconnection succeeds
-7. Returns result successfully
+The HTTP classifier relies on SDK v0.0.21 legacy non-SSE status error structure
+and per-operation HTTP traces. Missing/changed/duplicate session headers,
+missing traces, multiple writes, unknown wrappers, and handler-generated
+status-like errors fail closed. Custom handlers must faithfully return responses.
+User hooks, handler/factory options, and cleanup settings remain intact.
 
 ## Running the Example
 

@@ -4,7 +4,7 @@ go 1.24.1
 
 replace trpc.group/trpc-go/trpc-agent-go => ../..
 
-require trpc.group/trpc-go/trpc-agent-go v0.6.0
+require trpc.group/trpc-go/trpc-agent-go v1.13.0
 
 require (
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect

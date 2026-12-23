@@ -65,11 +65,10 @@ func nativeHistoryModel(t *testing.T, arguments string) (*responses.Model, <-cha
 		}
 		contentType := "application/json"
 		if bytes.Equal(bytes.TrimSpace(body["stream"]), []byte("true")) {
-			encoded, err = json.Marshal(map[string]any{"type": "response.completed", "response": json.RawMessage(encoded)})
+			encoded, err = completedStream(encoded)
 			if err != nil {
 				return nil, err
 			}
-			encoded = []byte("data: " + string(encoded) + "\n\n")
 			contentType = "text/event-stream"
 		}
 		return &http.Response{

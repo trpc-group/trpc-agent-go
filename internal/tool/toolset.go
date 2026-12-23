@@ -12,6 +12,7 @@ package tool
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -171,13 +172,21 @@ func ResolveDeclaration(t tool.Tool) tool.Tool {
 }
 
 // ResolveSemantic unwraps framework wrappers for semantic capability checks.
+// A nil framework wrapper resolves to nil.
 func ResolveSemantic(t tool.Tool) tool.Tool {
 	switch current := t.(type) {
 	case nil:
 		return nil
 	case declarationWrapper:
+		value := reflect.ValueOf(current)
+		if value.Kind() == reflect.Pointer && value.IsNil() {
+			return nil
+		}
 		return ResolveSemantic(current.originalTool())
 	case *NamedTool:
+		if current == nil {
+			return nil
+		}
 		return ResolveSemantic(current.Original())
 	default:
 		return t
@@ -294,9 +303,12 @@ func toolName(tl tool.Tool) string {
 }
 
 // Declaration returns the tool declaration with the configured model-facing
-// name.
+// name. It returns nil when the original tool has no declaration.
 func (t *NamedTool) Declaration() *tool.Declaration {
 	decl := t.original.Declaration()
+	if decl == nil {
+		return nil
+	}
 	name := decl.Name
 	if t.name != "" {
 		name = t.name + "_" + name

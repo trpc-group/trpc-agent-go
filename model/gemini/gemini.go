@@ -12,15 +12,15 @@ package gemini
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/genai"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
@@ -30,14 +30,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/internal/modeltailoring"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
-
-// geminiCallSeq is a process-wide counter used to generate synthetic IDs for
-// Gemini FunctionCall objects that do not include an ID in the response.
-// Vertex AI does not always populate FunctionCall.ID (it is optional per the
-// genai API). Without a non-empty ID, the framework's SanitizeMessagesWithTools
-// treats the corresponding tool result as orphaned and downgrades it to a user
-// message, injecting "[orphan_tool_result]" noise into the conversation history.
-var geminiCallSeq uint64
 
 const (
 	geminiThoughtSignatureKey = "thought_signature"
@@ -473,6 +465,13 @@ func (m *Model) handleStreamingResponse(
 	sendTerminalResponse(finalResponse)
 }
 
+// A session can span processes, so a counter could reuse a pending call's ID.
+// Encoding all 16 UUID bytes without padding keeps the prefixed ID at 38 characters.
+func newFunctionCallID() string {
+	u := uuid.New()
+	return "gemini_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(u[:])
+}
+
 // convertContentBlock builds a single assistant message from Gemini Candidate.
 func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Message, string) {
 	var (
@@ -502,17 +501,9 @@ func (m *Model) convertContentBlock(candidates []*genai.Candidate) (model.Messag
 					if part.FunctionCall.Args != nil {
 						args, _ = json.Marshal(part.FunctionCall.Args)
 					}
-					// Vertex AI does not always populate FunctionCall.ID.
-					// Without a non-empty ID, SanitizeMessagesWithTools treats the
-					// corresponding tool result as orphaned and downgrades it to a
-					// user message, injecting "[orphan_tool_result]" noise into the
-					// conversation history. Generate a synthetic sequential ID so
-					// the framework can match results to their calls.
-					// Note: generateContent matching is by name and position, not by
-					// ID; the synthetic ID only serves the framework's internal tracking.
 					id := part.FunctionCall.ID
 					if id == "" {
-						id = fmt.Sprintf("gemini_call_%d", atomic.AddUint64(&geminiCallSeq, 1))
+						id = newFunctionCallID()
 					}
 					toolCall := model.ToolCall{
 						ID: id,

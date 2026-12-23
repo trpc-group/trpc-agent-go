@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -79,6 +80,8 @@ const (
 	cmdExit    = "exit"
 	cmdQuit    = "quit"
 )
+
+var errWorkflowInterrupted = errors.New("workflow interrupted")
 
 var (
 	modelName = flag.String("model", defaultModelName,
@@ -466,9 +469,7 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 			if len(parts) > 1 {
 				lineageID = parts[1]
 			}
-			if err := w.runWorkflow(ctx, lineageID); err != nil {
-				fmt.Printf("❌ Error: %v\n", err)
-			}
+			reportWorkflowResult("Error", w.runWorkflow(ctx, lineageID))
 
 		case cmdList:
 			lineageID := w.currentLineageID
@@ -505,16 +506,14 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 				additionalInput = strings.Join(parts[3:], " ")
 				additionalInput = strings.Trim(additionalInput, "\"'")
 			}
-			if err := w.resumeWorkflow(ctx, lineageID, checkpointID, additionalInput); err != nil {
-				fmt.Printf("❌ Error: %v\n", err)
-			}
+			reportWorkflowResult("Error", w.resumeWorkflow(ctx, lineageID, checkpointID, additionalInput))
 
 		case cmdBranch:
 			if len(parts) < 3 {
 				fmt.Println("❌ Usage: branch <lineage-id> <checkpoint-id>")
 				continue
 			}
-			if err := w.branchCheckpoint(ctx, parts[1], parts[2]); err != nil {
+			if _, err := w.branchCheckpoint(ctx, parts[1], parts[2]); err != nil {
 				fmt.Printf("❌ Error: %v\n", err)
 			}
 
@@ -546,9 +545,7 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 			}
 
 		case cmdDemo:
-			if err := w.runDemo(ctx); err != nil {
-				fmt.Printf("❌ Demo failed: %v\n", err)
-			}
+			reportWorkflowResult("Demo failed", w.runDemo(ctx))
 
 		default:
 			fmt.Printf("❌ Unknown command: %s (type 'help' for commands)\n", command)
@@ -559,6 +556,15 @@ func (w *checkpointWorkflow) startInteractiveMode(ctx context.Context) error {
 		return fmt.Errorf("input scanner error: %w", err)
 	}
 	return nil
+}
+
+func reportWorkflowResult(label string, err error) {
+	switch {
+	case errors.Is(err, errWorkflowInterrupted):
+		fmt.Printf("⚠️  %v\n", err)
+	case err != nil:
+		fmt.Printf("❌ %s: %v\n", label, err)
+	}
 }
 
 // runWorkflow executes the workflow with the given lineage ID.
@@ -616,7 +622,9 @@ func (w *checkpointWorkflow) runWorkflow(ctx context.Context, lineageID string) 
 	// Process streaming response.
 	fmt.Printf("🔧 DEBUG: About to process streaming response, eventChan: %v\n", eventChan != nil)
 	if err := w.processStreamingResponse(eventChan); err != nil {
-		w.logger.Errorf("Failed during workflow processing for lineage %s: %v", lineageID, err)
+		if !errors.Is(err, errWorkflowInterrupted) {
+			w.logger.Errorf("Failed during workflow processing for lineage %s: %v", lineageID, err)
+		}
 		return err
 	}
 	fmt.Printf("🔧 DEBUG: Finished processing streaming response\n")
@@ -737,7 +745,9 @@ func (w *checkpointWorkflow) resumeWorkflow(
 
 	// Process streaming response.
 	if err := w.processStreamingResponse(eventChan); err != nil {
-		w.logger.Errorf("Failed during workflow resume processing for lineage %s: %v", lineageID, err)
+		if !errors.Is(err, errWorkflowInterrupted) {
+			w.logger.Errorf("Failed during workflow resume processing for lineage %s: %v", lineageID, err)
+		}
 		return err
 	}
 
@@ -751,8 +761,9 @@ func (w *checkpointWorkflow) resumeWorkflow(
 	return nil
 }
 
-// branchCheckpoint creates a branch within the same lineage (fork).
-func (w *checkpointWorkflow) branchCheckpoint(ctx context.Context, lineageID, checkpointID string) error {
+// branchCheckpoint creates a branch within the same lineage (fork) and returns
+// the ID of the branched checkpoint.
+func (w *checkpointWorkflow) branchCheckpoint(ctx context.Context, lineageID, checkpointID string) (string, error) {
 	w.logger.Infof("Creating branch: lineage=%s, checkpoint_id=%s", lineageID, checkpointID)
 
 	fmt.Printf("\n🌿 Creating branch in lineage %s from checkpoint %s\n", lineageID, checkpointID)
@@ -761,27 +772,46 @@ func (w *checkpointWorkflow) branchCheckpoint(ctx context.Context, lineageID, ch
 	// Get the executor.
 	executor := w.graphAgent.Executor()
 	if executor == nil {
-		return fmt.Errorf("executor not available")
+		return "", fmt.Errorf("executor not available")
 	}
 
-	// Create config for the source checkpoint.
-	config := graph.NewCheckpointConfig(lineageID).WithCheckpointID(checkpointID)
+	// Create config for the source checkpoint in the workflow namespace.
+	// Without the namespace the fork looks in the default namespace and
+	// reports the checkpoint as missing.
+	config := graph.NewCheckpointConfig(lineageID).
+		WithCheckpointID(checkpointID).
+		WithNamespace(w.currentNamespace)
 
 	// Fork the checkpoint (keeps same lineage_id).
 	branchedConfig, err := executor.Fork(ctx, config.ToMap())
 	if err != nil {
 		w.logger.Errorf("Failed to create branch: %v", err)
-		return fmt.Errorf("failed to create branch: %w", err)
+		return "", fmt.Errorf("failed to create branch: %w", err)
 	}
 
 	// Get the branched checkpoint ID.
 	branchedCheckpointID := graph.GetCheckpointID(branchedConfig)
+	if branchedCheckpointID == "" {
+		return "", fmt.Errorf("fork returned no checkpoint ID")
+	}
 	fmt.Printf("✅ Branch created successfully\n")
 	fmt.Printf("   Branched checkpoint ID: %s\n", branchedCheckpointID)
 	fmt.Printf("   Parent checkpoint ID: %s\n", checkpointID)
 	fmt.Printf("   Lineage ID (unchanged): %s\n", lineageID)
 
-	return nil
+	return branchedCheckpointID, nil
+}
+
+// GetCheckpointTree lists by lineage alone. Scope that read to the workflow's
+// namespace while using the manager's existing tree construction and ordering.
+type treeSaver struct {
+	graph.CheckpointSaver
+	namespace string
+}
+
+func (s treeSaver) List(ctx context.Context, config map[string]any, filter *graph.CheckpointFilter) ([]*graph.CheckpointTuple, error) {
+	scoped := graph.NewCheckpointConfig(graph.GetLineageID(config)).WithNamespace(s.namespace)
+	return s.CheckpointSaver.List(ctx, scoped.ToMap(), filter)
 }
 
 // showTree displays the checkpoint tree for a lineage.
@@ -794,13 +824,10 @@ func (w *checkpointWorkflow) showTree(ctx context.Context, lineageID string) err
 	fmt.Printf("\n🌳 Checkpoint Tree for lineage: %s\n", lineageID)
 	fmt.Println(strings.Repeat("-", 80))
 
-	// Get the checkpoint manager.
-	manager := w.graphAgent.Executor().CheckpointManager()
-	if manager == nil {
-		return fmt.Errorf("checkpoint manager not configured")
+	if w.saver == nil {
+		return fmt.Errorf("checkpoint saver not configured")
 	}
-
-	// Get the checkpoint tree.
+	manager := graph.NewCheckpointManager(treeSaver{CheckpointSaver: w.saver, namespace: w.currentNamespace})
 	tree, err := manager.GetCheckpointTree(ctx, lineageID)
 	if err != nil {
 		return fmt.Errorf("failed to get checkpoint tree: %w", err)
@@ -906,9 +933,9 @@ func (w *checkpointWorkflow) listCheckpoints(ctx context.Context, lineageID stri
 	fmt.Printf("\n📜 Checkpoints for lineage: %s\n", lineageID)
 	fmt.Println(strings.Repeat("-", 80))
 
-	// Create config for the lineage.
-	config := graph.NewCheckpointConfig(lineageID)
-	config.Namespace = "checkpoint-demo"
+	// Query the namespace the workflows actually run in. The default config
+	// namespace is empty, so omitting it hides every saved checkpoint.
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 
 	// List checkpoints with a filter.
 	manager := w.graphAgent.Executor().CheckpointManager()
@@ -928,38 +955,43 @@ func (w *checkpointWorkflow) listCheckpoints(ctx context.Context, lineageID stri
 
 	// Display checkpoints.
 	for i, tuple := range checkpoints {
-		checkpointID := tuple.Checkpoint.ID
-		if checkpointID == "" {
-			checkpointID = "<none>"
-		}
-		namespace := graph.GetNamespace(tuple.Config)
-		if namespace == "" {
-			namespace = "<empty>"
-		}
-		fmt.Printf("%d. ID: %s\n", i+1, checkpointID)
-		fmt.Printf("   Namespace: %s\n", namespace)
-		fmt.Printf("   Created: %s | Source: %s | Step: %d\n",
-			tuple.Checkpoint.Timestamp.Format("15:04:05"),
-			tuple.Metadata.Source,
-			tuple.Metadata.Step)
-
-		// Show state summary.
-		if state := w.extractRootState(tuple.Checkpoint); state != nil {
-			if counter, ok := state[stateKeyCounter]; ok {
-				fmt.Printf("   State: counter=%v", counter)
-			}
-			if stepCount, ok := state[stateKeyStepCount]; ok {
-				fmt.Printf(", steps=%v", stepCount)
-			}
-			if lastAction, ok := state[stateKeyLastAction]; ok {
-				fmt.Printf(", last_action=%v", lastAction)
-			}
-			fmt.Println()
-		}
+		w.printCheckpoint(i+1, tuple)
 	}
 
 	fmt.Println(strings.Repeat("-", 80))
 	return nil
+}
+
+// printCheckpoint prints one checkpoint entry in the list layout.
+func (w *checkpointWorkflow) printCheckpoint(index int, tuple *graph.CheckpointTuple) {
+	checkpointID := tuple.Checkpoint.ID
+	if checkpointID == "" {
+		checkpointID = "<none>"
+	}
+	namespace := graph.GetNamespace(tuple.Config)
+	if namespace == "" {
+		namespace = "<empty>"
+	}
+	fmt.Printf("%d. ID: %s\n", index, checkpointID)
+	fmt.Printf("   Namespace: %s\n", namespace)
+	fmt.Printf("   Created: %s | Source: %s | Step: %d\n",
+		tuple.Checkpoint.Timestamp.Format("15:04:05"),
+		tuple.Metadata.Source,
+		tuple.Metadata.Step)
+
+	// Show state summary.
+	if state := w.extractRootState(tuple.Checkpoint); state != nil {
+		if counter, ok := state[stateKeyCounter]; ok {
+			fmt.Printf("   State: counter=%v", counter)
+		}
+		if stepCount, ok := state[stateKeyStepCount]; ok {
+			fmt.Printf(", steps=%v", stepCount)
+		}
+		if lastAction, ok := state[stateKeyLastAction]; ok {
+			fmt.Printf(", last_action=%v", lastAction)
+		}
+		fmt.Println()
+	}
 }
 
 // showLatestCheckpoint displays the latest checkpoint for a lineage.
@@ -976,7 +1008,7 @@ func (w *checkpointWorkflow) showLatestCheckpoint(ctx context.Context, lineageID
 	if manager == nil {
 		return fmt.Errorf("checkpoint manager not configured")
 	}
-	config := graph.NewCheckpointConfig(lineageID)
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 	tuple, err := manager.GetTuple(ctx, config.ToMap())
 	if err != nil {
 		return fmt.Errorf("failed to get latest checkpoint: %w", err)
@@ -1032,7 +1064,7 @@ func (w *checkpointWorkflow) showHistory(ctx context.Context, lineageID string) 
 	fmt.Println(strings.Repeat("=", 80))
 
 	// List all checkpoints.
-	config := graph.NewCheckpointConfig(lineageID)
+	config := graph.NewCheckpointConfig(lineageID).WithNamespace(w.currentNamespace)
 	checkpoints, err := w.manager.ListCheckpoints(ctx, config.ToMap(), nil)
 	if err != nil {
 		return fmt.Errorf("failed to list checkpoints: %w", err)
@@ -1165,43 +1197,47 @@ func (w *checkpointWorkflow) runDemo(ctx context.Context) error {
 	// Step 6: Create a branch within same lineage.
 	fmt.Println("\n6️⃣ Creating a branch from checkpoint...")
 
-	// Get the latest checkpoint ID for branching.
 	manager := w.graphAgent.Executor().CheckpointManager()
 	if manager == nil {
 		return fmt.Errorf("checkpoint manager not configured")
 	}
-	config := graph.NewCheckpointConfig(demoLineage)
-	tuple, err := manager.GetTuple(ctx, config.ToMap())
+
+	// Query the lineage in the namespace the workflow wrote under. The default
+	// config namespace is empty, so omitting it finds no checkpoint at all.
+	config := graph.NewCheckpointConfig(demoLineage).WithNamespace(w.currentNamespace)
+	checkpoints, err := manager.ListCheckpoints(
+		ctx, config.ToMap(), graph.NewCheckpointFilter().WithLimit(50),
+	)
 	if err != nil {
-		return fmt.Errorf("failed to get checkpoint for branch: %w", err)
+		return fmt.Errorf("failed to list checkpoints for branch: %w", err)
 	}
 
-	if tuple != nil && tuple.Checkpoint != nil {
-		// Use the checkpoint's actual ID.
-		checkpointID := tuple.Checkpoint.ID
-		if checkpointID == "" {
-			checkpointID = "auto"
-		}
+	// Branch from the step 1 checkpoint. The terminal checkpoint has no pending
+	// node, so resuming a fork of it would execute nothing and the demo would
+	// silently skip the branch-and-resume it exists to show.
+	branchIndex, source, err := stepCheckpointForBranch(checkpoints)
+	if err != nil {
+		return fmt.Errorf("lineage %s: %w", demoLineage, err)
+	}
 
-		fmt.Printf("   Using checkpoint: %s\n", checkpointID)
-		if err := w.branchCheckpoint(ctx, demoLineage, checkpointID); err != nil {
-			return err
-		}
+	w.printCheckpoint(branchIndex+1, source)
+	checkpointID := source.Checkpoint.ID
+	if checkpointID == "" {
+		return fmt.Errorf("step 1 checkpoint has no ID")
+	}
 
-		// Resume from the branched checkpoint.
-		fmt.Println("\n7️⃣ Resuming from branched checkpoint...")
-		// Get the latest checkpoint (which should be the branch).
-		branchTuple, err := manager.GetTuple(ctx, config.ToMap())
-		if err != nil {
-			return fmt.Errorf("failed to get branched checkpoint: %w", err)
-		}
-		if branchTuple != nil && branchTuple.Checkpoint != nil {
-			if err := w.resumeWorkflow(ctx, demoLineage, branchTuple.Checkpoint.ID, ""); err != nil {
-				return err
-			}
-		}
-	} else {
-		fmt.Println("   No checkpoint found for branching")
+	fmt.Printf("   Using checkpoint: %s\n", checkpointID)
+	branchedCheckpointID, err := w.branchCheckpoint(ctx, demoLineage, checkpointID)
+	if err != nil {
+		return err
+	}
+
+	// Step 7: Resume from the branched checkpoint. Resume the ID returned by
+	// Fork so the demo continues on the branch it just created instead of
+	// relying on a latest-checkpoint lookup.
+	fmt.Println("\n7️⃣ Resuming from branched checkpoint...")
+	if err := w.resumeWorkflow(ctx, demoLineage, branchedCheckpointID, ""); err != nil {
+		return err
 	}
 
 	fmt.Println("\n✅ Demo completed successfully!")
@@ -1209,10 +1245,27 @@ func (w *checkpointWorkflow) runDemo(ctx context.Context) error {
 	return nil
 }
 
+// stepCheckpointForBranch returns the index and tuple of the step 1 checkpoint
+// that the demo forks from. Returning an error keeps the demo from reporting
+// success when it could not run the branch and resume it exists to show.
+func stepCheckpointForBranch(
+	checkpoints []*graph.CheckpointTuple,
+) (int, *graph.CheckpointTuple, error) {
+	for i, tuple := range checkpoints {
+		if tuple.Metadata != nil && tuple.Metadata.Step == 1 {
+			return i, tuple, nil
+		}
+	}
+	return -1, nil, fmt.Errorf("no step 1 checkpoint to branch from")
+}
+
 // processStreamingResponse handles the streaming workflow response.
 func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Event) error {
 	var lastNodeExecuted string
 	var interrupted bool
+	var savedInterruptCheckpoint bool
+	var completion *event.Event
+	var firstErr error
 	var nodeExecutionCount int
 	var currentState map[string]any
 
@@ -1220,8 +1273,13 @@ func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Ev
 	w.logger.Debug("Starting to process streaming response events")
 
 	for event := range eventChan {
-		// Handle errors.
+		if event == nil || event.Response == nil {
+			continue
+		}
 		if event.Error != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("workflow error from %s: %s", event.Author, event.Error.Message)
+			}
 			w.logger.Errorf("Received error event from %s: %s", event.Author, event.Error.Message)
 			fmt.Printf("❌ Error: %s\n", event.Error.Message)
 			continue
@@ -1306,31 +1364,57 @@ func (w *checkpointWorkflow) processStreamingResponse(eventChan <-chan *event.Ev
 			}
 		}
 
-		// Handle completion.
-		if event.Done {
-			w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d, interrupted=%v",
-				lastNodeExecuted, nodeExecutionCount, interrupted)
-
-			if interrupted {
-				fmt.Println("⚠️  Workflow interrupted - checkpoint saved")
-				fmt.Printf("   Last node: %s\n", lastNodeExecuted)
-			} else if lastNodeExecuted != "" {
-				fmt.Println("✅ Workflow execution finished")
-				fmt.Printf("   Last node: %s\n", lastNodeExecuted)
-				if w.verbose && currentState != nil {
-					if counter, ok := currentState[stateKeyCounter]; ok {
-						fmt.Printf("   Final counter: %v\n", counter)
-					}
-					if stepCount, ok := currentState[stateKeyStepCount]; ok {
-						fmt.Printf("   Total steps: %v\n", stepCount)
-					}
-				}
-			} else {
-				fmt.Println("✅ Workflow execution finished")
-				fmt.Println("   (No nodes executed)")
-			}
-			break
+		if event.IsRunnerCompletion() {
+			completion = event
 		}
+		switch event.Object {
+		case graph.ObjectTypeGraphCheckpointInterrupt:
+			// The executor emits this event only after persisting the interrupt checkpoint.
+			savedInterruptCheckpoint = true
+		case graph.ObjectTypeGraphPregelStep:
+			var step graph.PregelStepMetadata
+			if raw := event.StateDelta[graph.MetadataKeyPregel]; len(raw) > 0 && json.Unmarshal(raw, &step) == nil {
+				interrupted = interrupted || step.InterruptKey != "" || step.InterruptValue != nil
+			}
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if completion != nil && completion.RunOutcome != nil {
+		switch completion.RunOutcome.Status {
+		case event.RunOutcomeStatusCancelled:
+			return context.Canceled
+		case event.RunOutcomeStatusTimedOut:
+			return context.DeadlineExceeded
+		}
+	}
+	if savedInterruptCheckpoint {
+		return fmt.Errorf("%w - checkpoint saved", errWorkflowInterrupted)
+	}
+	if interrupted {
+		return errWorkflowInterrupted
+	}
+	if completion == nil {
+		return errors.New("event stream closed before runner completion")
+	}
+	w.logger.Infof("Workflow execution finished: last_node=%s, nodes_executed=%d",
+		lastNodeExecuted, nodeExecutionCount)
+
+	if lastNodeExecuted != "" {
+		fmt.Println("✅ Workflow execution finished")
+		fmt.Printf("   Last node: %s\n", lastNodeExecuted)
+		if w.verbose && currentState != nil {
+			if counter, ok := currentState[stateKeyCounter]; ok {
+				fmt.Printf("   Final counter: %v\n", counter)
+			}
+			if stepCount, ok := currentState[stateKeyStepCount]; ok {
+				fmt.Printf("   Total steps: %v\n", stepCount)
+			}
+		}
+	} else {
+		fmt.Println("✅ Workflow execution finished")
+		fmt.Println("   (No nodes executed)")
 	}
 	return nil
 }

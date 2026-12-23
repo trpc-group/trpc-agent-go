@@ -197,6 +197,41 @@ func TestMakeRoleFilterAndExtractEventText(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestWindowHistoryChoices(t *testing.T) {
+	tool := model.NewToolMessage("a", "first", "alpha")
+	empty := model.NewToolMessage("a", "first", " ")
+	second := model.NewToolMessage("b", "second", "beta")
+	answer := model.NewAssistantMessage("answer")
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "Image sample"}
+	for _, tc := range []struct {
+		first, second model.Message
+		text          string
+		role          model.Role
+	}{
+		{tool, second, "first: alpha\nsecond: beta", model.RoleTool},
+		{empty, second, "second: beta", model.RoleTool},
+		{answer, second, "second: beta", model.RoleTool},
+		{answer, empty, "answer", model.RoleAssistant},
+		{answer, model.NewAssistantMessage("other"), "answer", model.RoleAssistant},
+		{caption, tool, "first: alpha", model.RoleTool},
+		{caption, second, "Image sample\nsecond: beta", model.RoleTool},
+	} {
+		evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+			{Message: tc.first}, {Message: tc.second},
+		}}}
+		text, role, ok := ExtractEventText(evt)
+		require.True(t, ok)
+		require.Equal(t, tc.text, text)
+		require.Equal(t, tc.role, role)
+		require.True(t, EventAllowed(evt, MakeRoleFilter([]model.Role{tc.role})))
+	}
+	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
+		{Message: empty}, {Message: caption},
+	}}}
+	require.True(t, EventAllowed(evt, nil))
+	require.False(t, EventAllowed(evt, MakeRoleFilter([]model.Role{model.RoleTool, model.RoleUser})))
+}
+
 func testEvent(id string, role model.Role, content string) event.Event {
 	return event.Event{
 		ID:        id,

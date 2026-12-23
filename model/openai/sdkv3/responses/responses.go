@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3"
@@ -36,6 +37,7 @@ type Model struct {
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	extraFields               map[string]any
+	hostedTools               hostedTools
 	toolSearch                toolSearchConfig
 }
 
@@ -65,6 +67,7 @@ func New(name string, opts ...Option) *Model {
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
+		hostedTools:               o.hostedTools,
 		toolSearch:                o.toolSearch,
 	}
 }
@@ -135,11 +138,18 @@ func (m *Model) GenerateContent(
 	if err := validateRequest(request); err != nil {
 		return nil, err
 	}
+	// A hosted-only fork can have an empty request.Tools even when preserving
+	// the parent prefix. Use the summarizer's decision before planning tools.
+	preserveTools, summary := modelrequest.SummaryToolsFromContext(ctx)
+	if summary && !preserveTools {
+		ctx = modelrequest.WithToolsDisabled(ctx)
+	}
 	params, tools, err := m.buildParams(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := m.requestOptions(request)
+	disabled := modelrequest.ToolsDisabled(ctx) || (summary && len(params.Tools) == 0)
+	reqOpts := m.requestOptions(request, disabled, summary)
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -205,19 +215,22 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(request *model.Request) []option.RequestOption {
+func (m *Model) requestOptions(request *model.Request, disabled, summary bool) []option.RequestOption {
 	var opts []option.RequestOption
+	// A complete request choice is already in the typed parameters. Do not
+	// allow model-level JSON paths to patch it after serialization.
+	_, replaceChoice := request.ExtraFields[extraFieldToolChoice]
 	for key, value := range m.extraFields {
-		if skipJSONExtraField(key) {
+		if skipJSONExtraField(key, disabled) || (replaceChoice && strings.HasPrefix(key, extraFieldToolChoice+".")) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
 	}
-	if request == nil {
-		return opts
+	if !disabled && changesToolChoiceType(m.extraFields, request.ExtraFields) {
+		opts = append(opts, option.WithJSONDel(extraFieldToolChoice))
 	}
 	for key, value := range request.ExtraFields {
-		if skipJSONExtraField(key) {
+		if skipJSONExtraField(key, disabled) {
 			continue
 		}
 		opts = append(opts, option.WithJSONSet(key, value))
@@ -225,14 +238,46 @@ func (m *Model) requestOptions(request *model.Request) []option.RequestOption {
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
+	// Apply these controls last so SDK options and extra fields cannot
+	// force a tool call during finalization or summary generation.
+	if disabled {
+		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
+			option.WithJSONDel("parallel_tool_calls"))
+	} else if summary {
+		// Keep the tool definitions in the cacheable prefix of a summary fork.
+		opts = append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
+	}
 	return opts
 }
 
-// skipJSONExtraField reports keys consumed while building typed parameters.
-// Applying them again with sjson would replace those typed values. In
-// particular, a raw include value would discard the merged include list.
-func skipJSONExtraField(key string) bool {
-	return key == "tool_choice" || key == extraFieldInclude
+// Skip disabled tool controls before encoding and avoid applying typed
+// fields twice. A raw include value would discard the merged include list.
+func skipJSONExtraField(key string, disabled bool) bool {
+	if disabled {
+		root, _, _ := strings.Cut(key, ".")
+		if modelrequest.IsToolControlField(root) {
+			return true
+		}
+	}
+	return key == extraFieldToolChoice || key == extraFieldInclude
+}
+
+// Dotted paths normally patch a choice. A change of type must not inherit
+// fields from the previous type, such as a forced function's name.
+func changesToolChoiceType(defaults, fields map[string]any) bool {
+	const typePath = extraFieldToolChoice + ".type"
+	next, ok := fields[typePath].(string)
+	if !ok {
+		return false
+	}
+	prev, _ := defaults[typePath].(string)
+	if choice, ok := defaults[extraFieldToolChoice].(map[string]any); ok {
+		prev, _ = choice["type"].(string)
+		if prev == "" {
+			prev = functionToolType
+		}
+	}
+	return prev != "" && prev != next
 }
 
 func apiErrorResponse(err error) *model.Response {
@@ -243,6 +288,10 @@ func apiErrorResponse(err error) *model.Response {
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
 		respErr.Message = apiErr.Message
+		if strings.TrimSpace(respErr.Message) == "" {
+			// Use the SDK's status summary, not the raw response body.
+			respErr.Message = apiErr.Error()
+		}
 		if apiErr.Type != "" {
 			respErr.Type = apiErr.Type
 		}

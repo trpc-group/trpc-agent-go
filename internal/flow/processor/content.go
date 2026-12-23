@@ -1589,13 +1589,20 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 
 	assistantToolCallPairs := nonTerminalAssistantToolCallPairs(inv, events)
 	resultEvents := p.applyToolTranscriptMode(events, inv)
-	resultEvents = p.rearrangeLatestFuncResp(resultEvents)
-	resultEvents = p.rearrangeAsyncFuncRespHist(resultEvents)
+	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
+	var choiceSources choiceSourceEventIDs
+	if compactionCfg.Enabled {
+		// Track per-choice source event IDs in a request-local side-table
+		// across the rearrange -> compaction pipeline below.
+		choiceSources = make(choiceSourceEventIDs)
+		compactionCfg.choiceSourceEventIDs = choiceSources
+	}
+	resultEvents = p.rearrangeLatestFuncRespWithSources(resultEvents, choiceSources)
+	resultEvents = p.rearrangeAsyncFuncRespHistWithSources(resultEvents, choiceSources)
 	// Apply compaction to the already timeline-filtered projection. Tool-result
 	// policy (force-clean/keep) and historical passes must run for scoped modes
 	// such as request/invocation, not only when TimelineFilterAll is selected.
 	var stats ContextCompactionStats
-	compactionCfg := p.contextCompactionConfigForInvocation(inv, req)
 	resultEvents, stats = compactIncrementEvents(
 		context.Background(),
 		resultEvents,
@@ -1826,7 +1833,7 @@ func (p *ContentRequestProcessor) nativeToolResultsToRestore(
 		filtered := filterToolResponseEvent(events, matchedToolResponseEvent{
 			eventIndex:    eventIndex,
 			choiceIndices: choiceIndices,
-		})
+		}, nil)
 		if filtered.Response != nil && len(filtered.Response.Choices) > 0 {
 			restored[eventIndex] = filtered
 		}
@@ -2309,7 +2316,7 @@ func buildResumeToolRound(
 	}
 	tail := map[int]event.Event{callIndex: callEvent}
 	for _, match := range matches {
-		filtered := filterToolResponseEvent(events, match)
+		filtered := filterToolResponseEvent(events, match, nil)
 		if filtered.Response == nil || len(filtered.Response.Choices) == 0 {
 			continue
 		}
@@ -3975,6 +3982,13 @@ func hasNonToolPayload(msg model.Message) bool {
 func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 	events []event.Event,
 ) []event.Event {
+	return p.rearrangeLatestFuncRespWithSources(events, nil)
+}
+
+func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
+	events []event.Event,
+	sources choiceSourceEventIDs,
+) []event.Event {
 	if len(events) == 0 {
 		return events
 	}
@@ -4040,7 +4054,7 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 	copy(resultEvents, events[:functionCallEventIdx+1])
 
 	if len(functionResponseEvents) > 0 {
-		mergedEvent := p.mergeFunctionResponseEvents(functionResponseEvents)
+		mergedEvent := p.mergeFunctionResponseEventsWithSources(functionResponseEvents, sources)
 		resultEvents = append(resultEvents, mergedEvent)
 	}
 
@@ -4051,8 +4065,15 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 	events []event.Event,
 ) []event.Event {
+	return p.rearrangeAsyncFuncRespHistWithSources(events, nil)
+}
+
+func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
+	events []event.Event,
+	sources choiceSourceEventIDs,
+) []event.Event {
 	responseMatchesByCallEvent := toolResponseMatchesByCallEvent(events)
-	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent)
+	nativeResults := nativeToolResponseEvents(events, responseMatchesByCallEvent, sources)
 
 	var resultEvents []event.Event
 	for i, evt := range events {
@@ -4096,11 +4117,12 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 			if len(responseMatches) == 0 {
 				continue
 			} else if len(responseMatches) == 1 {
-				responseEvent := filterToolResponseEvent(events, responseMatches[0])
+				responseEvent := filterToolResponseEvent(events, responseMatches[0], sources)
 				if perToolCallResultRound {
 					responseEvent = orderToolResultChoicesByCallOrder(
 						responseEvent,
 						callIDs,
+						sources,
 					)
 				}
 				resultEvents = append(resultEvents, responseEvent)
@@ -4108,13 +4130,14 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 				// Merge multiple async function responses.
 				var responseEvents []event.Event
 				for _, match := range responseMatches {
-					responseEvents = append(responseEvents, filterToolResponseEvent(events, match))
+					responseEvents = append(responseEvents, filterToolResponseEvent(events, match, sources))
 				}
-				mergedEvent := p.mergeFunctionResponseEvents(responseEvents)
+				mergedEvent := p.mergeFunctionResponseEventsWithSources(responseEvents, sources)
 				if perToolCallResultRound {
 					mergedEvent = orderToolResultChoicesByCallOrder(
 						mergedEvent,
 						callIDs,
+						sources,
 					)
 				}
 				resultEvents = append(resultEvents, mergedEvent)
@@ -4133,6 +4156,7 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHist(
 func nativeToolResponseEvents(
 	events []event.Event,
 	matchesByCall map[int][]matchedToolResponseEvent,
+	sources choiceSourceEventIDs,
 ) map[int]event.Event {
 	nativeChoices := make(map[int]map[int]bool)
 	for callIndex, matches := range matchesByCall {
@@ -4158,7 +4182,11 @@ func nativeToolResponseEvents(
 			}
 		}
 		if len(keep) > 0 {
-			results[i] = filterToolResponseEvent(events, matchedToolResponseEvent{eventIndex: i, choiceIndices: keep})
+			results[i] = filterToolResponseEvent(
+				events,
+				matchedToolResponseEvent{eventIndex: i, choiceIndices: keep},
+				sources,
+			)
 		}
 	}
 	return results
@@ -4216,6 +4244,7 @@ func sameToolResultRound(callEvent, candidate event.Event) bool {
 func orderToolResultChoicesByCallOrder(
 	evt event.Event,
 	callIDs []string,
+	sources choiceSourceEventIDs,
 ) event.Event {
 	if evt.Response == nil || len(evt.Response.Choices) < 2 || len(callIDs) < 2 {
 		return evt
@@ -4228,21 +4257,53 @@ func orderToolResultChoicesByCallOrder(
 		}
 	}
 
-	response := *evt.Response
-	response.Choices = append([]model.Choice(nil), evt.Response.Choices...)
+	origResp := evt.Response
+	origSources, hasSources := sources[origResp]
+	response := *origResp
+	if hasSources && len(origSources) == len(origResp.Choices) {
+		type sourcedChoice struct {
+			choice   model.Choice
+			sourceID string
+		}
+		paired := make([]sourcedChoice, len(origResp.Choices))
+		for i, choice := range origResp.Choices {
+			paired[i] = sourcedChoice{choice: choice, sourceID: origSources[i]}
+		}
+		sort.SliceStable(paired, func(i, j int) bool {
+			return compareToolResultChoiceOrder(paired[i].choice, paired[j].choice, orderByID)
+		})
+		response.Choices = make([]model.Choice, len(paired))
+		orderedSources := make([]string, len(paired))
+		for i, item := range paired {
+			response.Choices[i] = item.choice
+			orderedSources[i] = item.sourceID
+		}
+		evt.Response = &response
+		sources[evt.Response] = orderedSources
+		return evt
+	}
+
+	response.Choices = append([]model.Choice(nil), origResp.Choices...)
 	sort.SliceStable(response.Choices, func(i, j int) bool {
-		iOrder, iKnown := orderByID[toolResponseIDFromChoice(response.Choices[i])]
-		jOrder, jKnown := orderByID[toolResponseIDFromChoice(response.Choices[j])]
-		if iKnown != jKnown {
-			return iKnown
-		}
-		if !iKnown {
-			return false
-		}
-		return iOrder < jOrder
+		return compareToolResultChoiceOrder(response.Choices[i], response.Choices[j], orderByID)
 	})
 	evt.Response = &response
 	return evt
+}
+
+func compareToolResultChoiceOrder(
+	left, right model.Choice,
+	orderByID map[string]int,
+) bool {
+	leftOrder, leftKnown := orderByID[toolResponseIDFromChoice(left)]
+	rightOrder, rightKnown := orderByID[toolResponseIDFromChoice(right)]
+	if leftKnown != rightKnown {
+		return leftKnown
+	}
+	if !leftKnown {
+		return false
+	}
+	return leftOrder < rightOrder
 }
 
 type pendingToolCallRound struct {
@@ -4387,26 +4448,50 @@ func appendToolResponseChoice(
 
 // filterToolResponseEvent clones a matched response event with only the tool
 // result choices that belong to the current tool-call round.
-func filterToolResponseEvent(events []event.Event, match matchedToolResponseEvent) event.Event {
+func filterToolResponseEvent(
+	events []event.Event,
+	match matchedToolResponseEvent,
+	sources choiceSourceEventIDs,
+) event.Event {
 	evt := events[match.eventIndex]
 	if evt.Response == nil || len(match.choiceIndices) == 0 {
 		return evt
 	}
-	response := *evt.Response
+	origResp := evt.Response
+	origSources, hasSources := sources[origResp]
+	hasSources = hasSources && len(origSources) == len(origResp.Choices)
+	response := *origResp
 	response.Choices = make([]model.Choice, 0, len(match.choiceIndices))
+	var filteredSources []string
+	if hasSources {
+		filteredSources = make([]string, 0, len(match.choiceIndices))
+	}
 	for _, choiceIndex := range match.choiceIndices {
-		if choiceIndex < 0 || choiceIndex >= len(evt.Response.Choices) {
+		if choiceIndex < 0 || choiceIndex >= len(origResp.Choices) {
 			continue
 		}
-		response.Choices = append(response.Choices, evt.Response.Choices[choiceIndex])
+		response.Choices = append(response.Choices, origResp.Choices[choiceIndex])
+		if hasSources {
+			filteredSources = append(filteredSources, origSources[choiceIndex])
+		}
 	}
 	evt.Response = &response
+	if hasSources {
+		sources[evt.Response] = filteredSources
+	}
 	return evt
 }
 
 // mergeFunctionResponseEvents merges a list of function_response events into one event.
 func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	functionResponseEvents []event.Event,
+) event.Event {
+	return p.mergeFunctionResponseEventsWithSources(functionResponseEvents, nil)
+}
+
+func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
+	functionResponseEvents []event.Event,
+	sources choiceSourceEventIDs,
 ) event.Event {
 	if len(functionResponseEvents) == 0 {
 		return event.Event{}
@@ -4417,20 +4502,41 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 
 	// Collect all tool response messages, preserving each individual ToolID.
 	var allChoices []model.Choice
+	var choiceSources []string
+	var baseResponse *model.Response
 	for _, evt := range functionResponseEvents {
-		for _, choice := range evt.Choices {
+		if evt.Response == nil {
+			continue
+		}
+		if baseResponse == nil {
+			baseResponse = evt.Response
+		}
+		for choiceIndex, choice := range evt.Choices {
 			message := choice.Message
 			if message.ToolID == "" {
 				message = choice.Delta
 			}
 			if message.ToolID != "" && model.HasPayload(message) {
 				allChoices = append(allChoices, choice)
+				if sources != nil {
+					choiceSources = append(choiceSources, sources.eventID(evt, choiceIndex))
+				}
 			}
 		}
 	}
 
 	if len(allChoices) > 0 {
-		mergedEvent.Response.Choices = allChoices
+		// Clone only the base Response metadata (with Choices cleared) so
+		// merging does not mutate the original session event's shared Response
+		// pointer or redundantly clone Choices that are immediately replaced.
+		response := *baseResponse
+		response.Choices = nil
+		clonedResponse := response.Clone()
+		clonedResponse.Choices = allChoices
+		mergedEvent.Response = clonedResponse
+		if sources != nil {
+			sources[clonedResponse] = choiceSources
+		}
 	}
 
 	return mergedEvent

@@ -47,5 +47,5 @@ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 trpc.group/trpc-go/trpc-a2a-go v0.2.6-0.20260721084546-18c8244d0acb h1:hW6SMv4qfVqQTD5WMCVp3avQTD9PpkMbmwXugzGKsL8=
 trpc.group/trpc-go/trpc-a2a-go v0.2.6-0.20260721084546-18c8244d0acb/go.mod h1:7nbGA66/9AZ2j8+juvl7IsH0FC9jEdrxgsmBLrdKnLw=
-trpc.group/trpc-go/trpc-agent-go v1.12.0 h1:zQ80GIwrJuugnXDyXVJ3iBKryCmnL3po1wRUpxHBQ8U=
-trpc.group/trpc-go/trpc-agent-go v1.12.0/go.mod h1:EjRAYkzjeQfW/Xhhwd/k96dRNZ//EPOsIMtMWSuQ39A=
+trpc.group/trpc-go/trpc-agent-go v1.13.0 h1:n2boc8ZVLfcefrqtgJFO4IP43ExdnuXMj76N8rHRhRc=
+trpc.group/trpc-go/trpc-agent-go v1.13.0/go.mod h1:EjRAYkzjeQfW/Xhhwd/k96dRNZ//EPOsIMtMWSuQ39A=

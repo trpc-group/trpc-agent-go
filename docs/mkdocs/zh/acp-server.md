@@ -6,15 +6,15 @@
 
 Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如何启动 Agent 进程、创建会话、发送 prompt、接收流式更新以及取消正在执行的任务。
 
-`server/acp` 将已有的 `runner.Runner` 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP 进程和可选的 ACP 客户端文件工具。
+`server/acp` 将已有的 `runner.Runner` 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP server 和可选的 ACP 客户端文件工具。
 
 ## ACP v1 能力对照
 
-下表以 [ACP v1 协议总览](https://agentclientprotocol.com/protocol/v1/overview) 为基准。`✓` 表示当前 `server/acp` 支持，`×` 表示不支持。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 `initialize` 中声明对应 capability。
+下表以 [ACP v1 协议总览](https://agentclientprotocol.com/protocol/v1/overview) 为基准。`✓` 表示当前 `server/acp` 支持，`×` 表示不支持，`规划中` 表示计划支持但尚未实现。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 `initialize` 中声明对应 capability。
 
 ### 核心方法
 
-| ACP v1 方法 | 支持 | 说明 |
+| ACP v1 方法 | 状态 | 说明 |
 | --- | :---: | --- |
 | `initialize` | ✓ | 协商 ACP v1 协议版本并交换能力。 |
 | `authenticate` | × | 不声明认证方法，调用返回 method not found。 |
@@ -23,16 +23,16 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 | `session/cancel` | ✓ | 取消当前会话的活动 prompt。 |
 | `session/close` | ✓ | 停止活动 prompt 并释放会话资源。 |
 | `session/load` | × | 不支持加载已有会话。 |
-| `session/list` | × | 不支持列出会话。 |
-| `session/delete` | × | 不支持删除会话。 |
-| `session/resume` | × | 不支持恢复会话。 |
+| `session/list` | 规划中 | 通过 Runner Session 服务列出会话。 |
+| `session/delete` | 规划中 | 删除持久化会话并关闭活跃会话资源。 |
+| `session/resume` | 规划中 | 在不重放历史的情况下重新附着已有会话。 |
 | `logout` | × | 不支持登出。 |
 | `session/set_mode` | × | 不支持切换会话模式。 |
 | `session/set_config_option` | × | 不支持设置会话配置项。 |
 
 ### 客户端回调
 
-| ACP v1 方法 | 支持 | 说明 |
+| ACP v1 方法 | 状态 | 说明 |
 | --- | :---: | --- |
 | `session/request_permission` | ✓ | 在 ACP 客户端文件写入前请求权限。 |
 | `fs/read_text_file` | ✓ | 可选；需启用 `WithClientFileReadEnabled` 且客户端声明读取能力。 |
@@ -47,13 +47,13 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 
 ### Prompt 内容与会话更新
 
-| ACP v1 能力 | 支持 | 说明 |
+| ACP v1 能力 | 状态 | 说明 |
 | --- | :---: | --- |
 | 文本 prompt | ✓ | 基础文本内容块。 |
 | resource link prompt | ✓ | 将 resource link 转换为 Runner 消息内容。 |
-| image prompt | × | 不接收 image 内容块。 |
-| audio prompt | × | 不接收 audio 内容块。 |
-| embedded resource prompt | × | 不接收 embedded resource 内容块。 |
+| image prompt | 规划中 | 转换 image 内容块并验证模型 provider 兼容性。 |
+| audio prompt | 规划中 | 转换 audio 内容块并验证模型 provider 兼容性。 |
+| embedded resource prompt | 规划中 | 转换 embedded text 和二进制 resource 内容块。 |
 | 附加目录 | × | 会话只使用 `session/new` 提供的 `cwd`。 |
 | `session/update` 通知 | ✓ | 发送 assistant 文本、thought、tool call 和 tool call update。 |
 | agent message chunks | ✓ | 流式发送 assistant 文本。 |
@@ -69,10 +69,10 @@ Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如�
 
 ### MCP Transport
 
-| ACP v1 MCP transport | 支持 | 说明 |
+| ACP v1 MCP transport | 状态 | 说明 |
 | --- | :---: | --- |
 | stdio | ✓ | 在 `session/new` 中支持会话级 stdio MCP server。 |
-| HTTP | × | 不支持 HTTP MCP server。 |
+| HTTP | ✓ | 在 `session/new` 中支持会话级 Streamable HTTP MCP server。 |
 | SSE | × | 不支持 SSE MCP server。 |
 | ACP | × | 不支持 ACP-based MCP server。 |
 
@@ -118,7 +118,7 @@ if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil &&
 完整可运行示例参见：
 
 - [基础 ACP 服务端](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver)
-- [会话级 stdio MCP](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
+- [会话级 stdio 和 HTTP MCP 混合示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp)
 - [ACP 客户端文件工具](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles)
 
 ## 核心概念
@@ -152,7 +152,7 @@ type Session struct {
 
 ACP 客户端在 `session/new` 中提供的 `cwd` 必须是绝对路径。当前不支持附加目录。服务端使用 session ID 保持 Runner 会话连续性，并使用 `cwd` 校验客户端文件路径和生成请求级 Runner 选项。
 
-关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP 进程。这些等待都有上限。`session/close` 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP 进程失败或超过上限，`session/close` 会返回内部错误，`data.reason` 为 `session_close_failed`，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。
+关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP server。这些等待都有上限。`session/close` 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP server 失败或超过上限，`session/close` 会返回内部错误，`data.reason` 为 `session_close_failed`，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。
 
 ### Prompt Lifecycle
 
@@ -216,23 +216,37 @@ ACP 取消是 prompt 生命周期的一部分。客户端取消 prompt 时，服
 
 ## Session MCP Server
 
-ACP 客户端可以在 `session/new` 中传入会话级 MCP server 配置。当前仅支持 stdio MCP server。
+ACP 客户端可以在 `session/new` 中传入会话级 MCP server 配置。当前支持 stdio 和 Streamable HTTP MCP server。
 
 对于每个受支持的 MCP server，ACP 服务端会：
 
-- 为当前会话启动独立 MCP 进程
-- 传递配置的环境变量
+- 为 stdio 启动独立 MCP 进程，或连接 HTTP 配置的 URL
+- 为 stdio 传递配置的环境变量，或为 HTTP 传递配置的 headers
 - 初始化 MCP 客户端并发现工具
 - 将工具注入该会话的每次 prompt
-- 在会话或 ACP 连接关闭时关闭 MCP 进程
+- 在会话或 ACP 连接关闭时关闭 MCP 客户端及 stdio 进程
 
-关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close` 才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能将该响应视为 MCP 进程已经退出的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。
+关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，`session/close` 才会成功返回。关闭失败或超时时会返回 `session_close_failed`，客户端不能将该响应视为全部 MCP 资源已经释放的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。
+
+HTTP MCP 客户端显式启用远端会话终止，在本地关闭或重连替换之前进行一次尽力而为的尝试，超时为两秒。DELETE 复用已配置的 headers 和同源重定向保护。没有会话 ID 的服务只进行本地清理。远端错误、不支持 DELETE（405）或超时不会让本地成功关闭变成失败；`session/close` 成功确认的是本地 ToolSet 关闭，不保证远端会话已删除。终止失败的远端会话可能保留到服务端将其过期。
 
 Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的 server 前缀暴露。例如，名为 `demo` 的 MCP server 提供 `greet` 工具时，模型看到的工具名称为 `demo_greet`。
 
 所有会话 MCP server 和 ACP 客户端文件工具之间的工具名称也必须唯一。发现重名时会拒绝创建会话，并关闭已经启动的 MCP server。
 
-不支持 HTTP、SSE 和 ACP-based MCP transport。
+ACP `type: "http"` 使用 MCP Streamable HTTP。不支持 ACP `type: "sse"` 和 ACP-based MCP transport。MCP server 负责避免在返回的错误和工具结果中包含凭据。Adapter 不对远端响应文本进行通用凭据脱敏；这些文本可能进入日志、ACP updates 和后续模型请求。
+
+HTTP MCP URL 必须是包含非空主机名的绝对 HTTP 或 HTTPS URL。`http://:8080/mcp` 等配置会在连接任何 MCP server 前被拒绝，并返回 `Invalid params`。
+
+HTTP header 名称会去除首尾空白，并校验是否为合法的 HTTP 字段名；值必须是合法的 HTTP 字段值，不能包含 CR、LF 或其他不允许的控制字符。非法 headers 会在连接任何 MCP server 前返回 `Invalid params`。空值和重复 header 名称仍然受支持。
+
+所有 HTTP MCP 客户端都拒绝跨源重定向，包括未配置 headers 的客户端，因为有状态服务端可以分配会话 ID，并由客户端在后续请求中发送。直接请求和同源重定向仍然受支持。
+
+HTTP MCP 客户端启用共享的 `tool/mcp.WithSessionReconnect(3)` 策略。确认单次直连请求携带当前会话 ID 并实际收到 HTTP 404 后，客户端可以重新初始化会话并重试操作，同一 ACP 会话能够继续使用工具。每次失败操作最多尝试重连三次，每次尝试独立判断是否允许恢复。Prompt 期间的重连遵循该 prompt 的取消和超时。配置的 HTTP headers 和同源重定向保护也会应用于新客户端。
+
+如果失败请求经过同源 307 或 308 重定向，例如从 `/mcp` 跳转到 `/mcp/`，当前不支持会话过期后的自动恢复。经过这些重定向的正常调用仍然受支持，但重定向链不满足共享恢复策略的证据要求。会话过期后，后续调用可能持续使用旧会话 ID 并返回 HTTP 404，不会重新初始化。建议直接配置最终 MCP endpoint URL，例如 `/mcp/`，避免重定向，使自动恢复能够生效。
+
+业务错误（包括含有 `not initialized` 或 `session not found` 的消息）不会触发客户端替换、远端会话删除或重发。EOF、连接重置、响应丢失、HTTP 500，以及缺少可靠会话拒绝证据的失败会直接返回，不触发重连。不确定失败发生前，远端工具可能已经执行；再次调用前应核实其副作用。最终关闭 ACP 会话时，仍会尝试终止远端 MCP 会话。独立配置的 HTTP handler、SDK 重试以及应用或模型重试不属于该共享恢复策略的控制范围。
 
 ## 客户端文件工具
 

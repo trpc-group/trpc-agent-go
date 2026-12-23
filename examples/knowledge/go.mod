@@ -28,7 +28,7 @@ replace (
 require (
 	github.com/getkin/kin-openapi v0.131.0
 	github.com/jackc/pgx/v5 v5.7.2
-	trpc.group/trpc-go/trpc-agent-go v1.12.0
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
 	trpc.group/trpc-go/trpc-agent-go/knowledge/document/reader/golang v0.0.0-20260602121024-664ebd0ab56d
 	trpc.group/trpc-go/trpc-agent-go/knowledge/document/reader/pdf v0.5.0
 	trpc.group/trpc-go/trpc-agent-go/knowledge/document/reader/python v1.11.0
@@ -43,7 +43,7 @@ require (
 	trpc.group/trpc-go/trpc-agent-go/knowledge/vectorstore/tcvector v0.2.0
 	trpc.group/trpc-go/trpc-agent-go/storage/chroma v0.0.0-20260918030357-77622b3d26d9 // indirect
 	trpc.group/trpc-go/trpc-agent-go/storage/postgres v1.9.0
-	trpc.group/trpc-go/trpc-mcp-go v0.0.10
+	trpc.group/trpc-go/trpc-mcp-go v0.0.21
 )
 
 require github.com/google/uuid v1.6.0 // indirect
@@ -219,5 +219,5 @@ require (
 	trpc.group/trpc-go/trpc-agent-go/storage/clickhouse v1.1.2-0.20260108033914-7a20241f1ad5 // indirect
 	trpc.group/trpc-go/trpc-agent-go/storage/elasticsearch v0.2.0 // indirect
 	trpc.group/trpc-go/trpc-agent-go/storage/milvus v0.8.0 // indirect
-	trpc.group/trpc-go/trpc-agent-go/storage/tcvector v0.0.4 // indirect
+	trpc.group/trpc-go/trpc-agent-go/storage/tcvector v1.12.0 // indirect
 )

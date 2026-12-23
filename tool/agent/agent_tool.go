@@ -641,6 +641,10 @@ func clearInheritedToolRunOptions(runOptions *agent.RunOptions) {
 	if runOptions == nil {
 		return
 	}
+	// Resume applies to the parent's pending tool calls. The child starts a
+	// new task and must not pick up the parent's call before its own input is
+	// in the shared session.
+	runOptions.Resume = false
 	runOptions.ToolFilter = nil
 	runOptions.AdditionalTools = nil
 	runOptions.ExternalTools = nil
