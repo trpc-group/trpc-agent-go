@@ -138,11 +138,18 @@ func (m *Model) GenerateContent(
 	if err := validateRequest(request); err != nil {
 		return nil, err
 	}
+	// A hosted-only fork can have an empty request.Tools even when preserving
+	// the parent prefix. Use the summarizer's decision before planning tools.
+	preserveTools, summary := modelrequest.SummaryToolsFromContext(ctx)
+	if summary && !preserveTools {
+		ctx = modelrequest.WithToolsDisabled(ctx)
+	}
 	params, tools, err := m.buildParams(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := m.requestOptions(ctx, request, len(params.Tools) > 0)
+	disabled := modelrequest.ToolsDisabled(ctx) || (summary && len(params.Tools) == 0)
+	reqOpts := m.requestOptions(request, disabled, summary)
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -208,10 +215,8 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(ctx context.Context, request *model.Request, hasTools bool) []option.RequestOption {
+func (m *Model) requestOptions(request *model.Request, disabled, summary bool) []option.RequestOption {
 	var opts []option.RequestOption
-	summary := modelrequest.IsSummaryGeneration(ctx)
-	disabled := modelrequest.ToolsDisabled(ctx) || (summary && !hasTools)
 	// A complete request choice is already in the typed parameters. Do not
 	// allow model-level JSON paths to patch it after serialization.
 	_, replaceChoice := request.ExtraFields[extraFieldToolChoice]

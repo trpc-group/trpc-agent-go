@@ -2519,9 +2519,14 @@ shows how to read them with `-web-search`. Web search does not produce local
 `Message.ToolCalls`. Select a model without it when a user must not be offered web access.
 Use a root module that recognizes `web_search_call` for both new and saved messages.
 
-If a request from the built-in session summarizer includes tools, the Responses adapter
-keeps their definitions for prefix caching and sets `tool_choice` to `"none"`.
-This overrides a forced web search from the parent request or the model.
+A cache-safe summary fork keeps tool definitions for prefix caching and sets
+`tool_choice` to `"none"`, overriding any forced search. If the fork drops tools
+to fit the input budget, the adapter also omits hosted tools. Standalone summaries
+and retries after a context overflow omit tools altogether.
+
+The [summary input budget](session/summary.md) excludes hosted tools added by the
+adapter. Retained definitions can consume context even with `tool_choice: "none"`.
+Use `summary.WithRequestInputTokenBudget` to leave headroom based on your model and endpoint.
 
 ### Restrict tool choice for a run
 

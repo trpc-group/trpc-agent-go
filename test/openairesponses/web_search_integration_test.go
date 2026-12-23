@@ -13,7 +13,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +27,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/session/summary"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 func TestRunnerWebSearchSurvivesSQLiteReopen(t *testing.T) {
@@ -146,10 +152,98 @@ func TestRunnerWebSearchSummaryDisablesToolCalls(t *testing.T) {
 			require.Contains(t, toolSummary(t, requests[0]["tools"]), "web_search")
 			if fork {
 				require.JSONEq(t, string(requests[0]["tools"]), string(requests[1]["tools"]))
+				require.JSONEq(t, `"none"`, string(requests[1]["tool_choice"]))
 			} else {
-				require.JSONEq(t, `[{"type":"web_search"}]`, string(requests[1]["tools"]))
+				require.NotContains(t, requests[1], "tools")
+				require.NotContains(t, requests[1], "tool_choice")
 			}
-			require.JSONEq(t, `"none"`, string(requests[1]["tool_choice"]))
+		})
+	}
+}
+
+func TestWebSearchSummaryBudget(t *testing.T) {
+	domains := make([]string, 100)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("site-%03d.responses-testing.example.com", i)
+	}
+	expectedTools, err := json.Marshal([]map[string]any{{
+		"type": "web_search", "filters": map[string]any{"allowed_domains": domains},
+	}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                       string
+		fork, oversizedTool, retry bool
+	}{
+		{name: "hosted-only fork retries without tools", fork: true, retry: true},
+		{name: "standalone omits tools on both attempts", retry: true},
+		{name: "fork sheds tool definitions to fit", fork: true, oversizedTool: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				requests = append(requests, body)
+				attempt := len(requests)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retry && attempt == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprint(w, `{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}`)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"id":"resp","status":"completed","output":%s}`, messageOutput("summary", "Brief"))
+			}))
+			defer srv.Close()
+			m := newSearchModel(srv, responses.WithHostedTools(responses.WebSearch{
+				Filters: &responses.WebSearchFilters{AllowedDomains: domains},
+			}), responses.WithExtraFields(map[string]any{
+				"tool_choice": map[string]any{"type": "web_search"}, "parallel_tool_calls": true,
+			}))
+			s := summary.NewSummarizer(m, summary.WithCacheSafeForking(tc.fork),
+				summary.WithRequestInputTokenBudget(768))
+			parent := &model.Request{Messages: []model.Message{model.NewUserMessage("parent prefix")}}
+			if tc.oversizedTool {
+				parent.Tools = map[string]tool.Tool{
+					"lookup": (&searchExecutions{}).tool("lookup", strings.Repeat("details ", 500), "lookup"),
+				}
+			}
+			ctx := summary.ContextWithCacheSafeForkRequest(context.Background(), parent)
+			sess := &session.Session{ID: "budget", Events: []event.Event{{
+				Author: "user", Timestamp: time.Now(),
+				Response: &model.Response{Choices: []model.Choice{{Message: model.NewUserMessage("session text")}}},
+			}}}
+			text, err := s.Summarize(ctx, sess)
+			require.NoError(t, err)
+			require.Equal(t, "Brief", text)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.retry {
+				require.Len(t, requests, 2)
+				require.Contains(t, string(requests[1]["input"]), "session text")
+			} else {
+				require.Len(t, requests, 1)
+				require.Contains(t, parent.Tools, "lookup")
+			}
+			if tc.fork {
+				require.Contains(t, string(requests[0]["input"]), "parent prefix")
+			}
+			for i, req := range requests {
+				if i == 0 && tc.fork && !tc.oversizedTool {
+					require.JSONEq(t, string(expectedTools), string(req["tools"]))
+					require.JSONEq(t, `"none"`, string(req["tool_choice"]))
+					continue
+				}
+				require.NotContains(t, req, "tools")
+				require.NotContains(t, req, "tool_choice")
+				require.NotContains(t, req, "parallel_tool_calls")
+			}
 		})
 	}
 }

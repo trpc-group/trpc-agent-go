@@ -122,10 +122,15 @@ llm := responses.New("gpt-5.4",
   `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
   to require a web search for that request. A model-level choice applies to
   each ordinary step. The provider validates values such as `SearchContextSize`.
-- If the built-in session summarizer's request includes tools, the adapter
-  keeps their definitions for prefix caching and sets `tool_choice` to `"none"`.
-  This overrides any forced search from the parent request or the model.
-  Summaries without tools and tool-free finalization omit `tool_choice`.
+- A cache-safe summary fork keeps the parent's tool declarations for prefix
+  caching and sets `tool_choice` to `"none"` to override forced searches.
+  If the summarizer drops tools to fit its input budget, the adapter also
+  omits hosted tools. Standalone summaries, including retries after context
+  overflow, and tool-free finalization omit `tools` and `tool_choice`.
+- Disabling calls still leaves the retained declarations in the model input.
+  The summarizer estimates request tools before the adapter adds hosted tools.
+  Their token cost varies by model and endpoint. If needed, lower
+  `summary.WithRequestInputTokenBudget` to leave room for that cost.
 - The provider may use search queries derived from the conversation. Local
   function permissions and callbacks do not intercept hosted searches.
   Select a model without web search for runs that must not offer it.

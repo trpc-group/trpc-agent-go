@@ -113,7 +113,8 @@ func WithMaxSummaryWords(maxWords int) Option {
 }
 
 // WithRequestInputTokenBudget sets the estimated input token budget for each
-// summary model request, including its prompts, conversation, and tool schemas.
+// summary request, including prompts, conversation, and request tool schemas.
+// Allow headroom for model-level tools added by the adapter after estimation.
 // A positive value replaces the default budget of 70% of the model context
 // window. The effective budget is still capped by the model context window
 // (8192 tokens when unknown) and any input budget advertised by the model.

@@ -24,11 +24,18 @@ func TestToolsDisabled(t *testing.T) {
 
 func TestSummaryGenerationDoesNotDisableToolsForOtherAdapters(t *testing.T) {
 	ctx := context.Background()
-	summary := WithSummaryGeneration(ctx)
-	require.False(t, IsSummaryGeneration(ctx))
-	require.True(t, IsSummaryGeneration(summary))
-	require.False(t, ToolsDisabled(summary))
-	require.True(t, ToolsDisabled(WithSummaryGeneration(WithToolsDisabled(ctx))))
+	_, ok := SummaryToolsFromContext(nil)
+	require.False(t, ok)
+	_, ok = SummaryToolsFromContext(ctx)
+	require.False(t, ok)
+	for _, preserve := range []bool{false, true} {
+		summary := WithSummaryGeneration(ctx, preserve)
+		got, ok := SummaryToolsFromContext(summary)
+		require.True(t, ok)
+		require.Equal(t, preserve, got)
+		require.False(t, ToolsDisabled(summary))
+		require.True(t, ToolsDisabled(WithSummaryGeneration(WithToolsDisabled(ctx), preserve)))
+	}
 }
 
 func TestDeleteToolControlFields(t *testing.T) {
