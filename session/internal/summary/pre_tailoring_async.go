@@ -29,6 +29,7 @@ type preTailoringAttemptKey struct{}
 
 type preTailoringAttempt struct {
 	expected *session.Summary
+	follows  func(old, next *session.SummaryBoundary) bool
 	result   PersistResult
 }
 
@@ -75,9 +76,16 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 	// cannot publish through the live primary invocation. The source remains
 	// the frozen approved view, never this session object's raw events.
 	writeSession := job.session.Clone()
+	// Keep the read order private to the worker for timestamp ties. The
+	// summarizer still receives only the authorized projection.
+	events := writeSession.Events
 	writeSession.Events = nil
+	follows := func(old, next *session.SummaryBoundary) bool {
+		return view.FollowsAtSameTime(events, old, next)
+	}
 	// The range is immutable; the loop advances its private copy of View.
 	initial := view.Items
+	var expected *session.Summary
 	progress := view.PreTailoringRun()
 	if progress != nil {
 		progress.Lock()
@@ -85,9 +93,6 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		if matchesSupersededRange(progress, writeSession, job.filterKey, initial) {
 			return nil
 		}
-	}
-	var expected *session.Summary
-	if progress != nil {
 		expected = writeSession.Summaries[job.filterKey].Clone()
 	}
 	ctx = contextWithAsyncSummaryDispatch(agent.NewInvocationContext(ctx, agent.NewInvocation()))
@@ -104,12 +109,22 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		result.Outcome = preTailoringOutcome(result.Reason, result.CommittedSegments)
 		result.Report(ctx)
 	}()
+	// Check the frozen predecessor once. Later segments use the checkpoint
+	// that this job just committed.
+	if !matchesRecoveryStart(view.PreviousBoundary, writeSession.Summaries[job.filterKey]) {
+		result.Reason = "stale_checkpoint"
+		return nil
+	}
 	for batch := 0; batch < limit && budget.Remaining() > 0; batch++ {
 		if err := ctx.Err(); err != nil {
 			result.Reason = "context_error"
 			return err
 		}
-		attempt := &preTailoringAttempt{expected: writeSession.Summaries[job.filterKey].Clone(), result: PersistNotAttempted}
+		attempt := &preTailoringAttempt{
+			expected: writeSession.Summaries[job.filterKey].Clone(),
+			follows:  follows,
+			result:   PersistNotAttempted,
+		}
 		attemptCtx := context.WithValue(summaryview.ContextWithView(ctx, view), preTailoringAttemptKey{}, attempt)
 		availableBefore := budget.Remaining()
 		if err := w.config.CreateSummaryFunc(attemptCtx, writeSession, job.filterKey, true); err != nil {
@@ -144,6 +159,15 @@ func (w *AsyncSummaryWorker) runPreTailoringJob(ctx context.Context, job *summar
 		result.Detail = "segment_limit"
 	}
 	return nil
+}
+
+// A queued job can see a new cutoff even when the summary text is unchanged.
+func matchesRecoveryStart(start summaryview.Boundary, current *session.Summary) bool {
+	b := current.CutoffBoundary()
+	if b == nil {
+		return start.IsZero()
+	}
+	return start.EventID == b.LastEventID && start.Timestamp.Equal(b.CutoffAt)
 }
 
 func reportPreTailoringFailureDetail(result *summarydiag.PreTailoringResult, err error) {
@@ -238,6 +262,7 @@ func advancePreTailoringView(view *summaryview.View, stored *session.Summary) bo
 	if i < 0 {
 		return false
 	}
+	view.PreviousBoundary = view.Items[i].Boundary
 	view.Items = view.Items[i+1:]
 	view.PreviousSummary = stored.Summary
 	return true

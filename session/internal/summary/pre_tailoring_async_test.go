@@ -28,11 +28,21 @@ import (
 
 func asyncApprovedJob(t *testing.T) (*summaryJob, *summaryview.View) {
 	t.Helper()
+	return asyncApprovedJobWithPrior(t, nil)
+}
+
+func asyncApprovedJobWithPrior(t *testing.T, prior *session.Summary) (*summaryJob, *summaryview.View) {
+	t.Helper()
 	live := &session.Session{ID: "scope", AppName: "app", UserID: "user"}
 	inv := agent.NewInvocation()
 	inv.Session, inv.AgentName, inv.Branch = live, "root", "root"
 	summaryview.StartPreTailoringRun(inv)
 	history := &summaryview.View{SessionID: live.ID, FilterKey: "app"}
+	if prior != nil {
+		live.Summaries = map[string]*session.Summary{"app": prior}
+		history.PreviousSummary = prior.Summary
+		history.PreviousBoundary = summaryview.Boundary{EventID: prior.Boundary.LastEventID, Timestamp: prior.Boundary.CutoffAt}
+	}
 	var messages []model.Message
 	for i := 0; i < 7; i++ {
 		message := model.NewUserMessage(fmt.Sprintf("question %d", i/2))
@@ -62,6 +72,29 @@ func asyncApprovedJob(t *testing.T) (*summaryJob, *summaryview.View) {
 	return &summaryJob{ctx: ctx, filterKey: "app", session: live}, view
 }
 
+func TestPreTailoringJobRejectsChangedCutoffWithUnchangedText(t *testing.T) {
+	at := time.Unix(1, 0)
+	prior := &session.Summary{Summary: "unchanged", UpdatedAt: at,
+		Boundary: session.NewSummaryBoundaryWithEventID("app", at, "previous")}
+	job, view := asyncApprovedJobWithPrior(t, prior)
+	calls := 0
+	worker := NewAsyncSummaryWorker(AsyncSummaryConfig{
+		PreTailoringWrites: true,
+		CreateSummaryFunc: func(context.Context, *session.Session, string, bool) error {
+			calls++
+			return nil
+		},
+	})
+	require.NoError(t, worker.runJob(job))
+	require.Equal(t, 1, calls)
+	// A synchronous write consumed the first frozen item while the job was queued.
+	next := prior.Clone()
+	next.Boundary.LastEventID = view.Items[0].Boundary.EventID
+	job.session.Summaries[job.filterKey] = next
+	require.NoError(t, worker.runJob(job))
+	require.Equal(t, 1, calls, "a stale range must not trigger a second model attempt")
+}
+
 func TestAdvancePreTailoringViewConsumesWholeProjectedGroup(t *testing.T) {
 	at := time.Unix(100, 0)
 	first := summaryview.Boundary{EventID: "A", Timestamp: at}
@@ -77,6 +110,7 @@ func TestAdvancePreTailoringViewConsumesWholeProjectedGroup(t *testing.T) {
 	require.Len(t, view.Items, 1)
 	require.Equal(t, second, view.Items[0].Boundary)
 	require.Equal(t, stored.Summary, view.PreviousSummary)
+	require.Equal(t, first, view.PreviousBoundary)
 }
 
 func TestPreTailoringJobContinuesOnlyFromConfirmedCheckpoint(t *testing.T) {

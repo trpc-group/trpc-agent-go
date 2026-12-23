@@ -239,7 +239,8 @@ func SummarizeSession(
 		// Legacy/custom boundary fallback is unsafe for starting another segment.
 		confirmed := readLastIncludedBoundary(input.session, filterKey)
 		view, ok := summaryview.FromContext(ctx)
-		if ok && preTailoringBoundaryIndex(view, confirmed) >= 0 && writePreTailoringSummary(base, filterKey, prev, confirmed, text) {
+		if ok && preTailoringBoundaryIndex(view, confirmed) >= 0 &&
+			writePreTailoringSummary(ctx, base, filterKey, prev, confirmed, text) {
 			return true, nil
 		}
 		recordSummarySkip(ctx, outcomeNoDelta)
@@ -523,12 +524,18 @@ func reportFilterKey(ctx context.Context, filterKey string) string {
 
 // Avoid replacing a different summary if it changed while the async model
 // call was in flight. Backend persistence additionally guards its cutoff.
-func writePreTailoringSummary(base *session.Session, filter string, prev previousSummary, boundary *session.SummaryBoundary, text string) bool {
+func writePreTailoringSummary(
+	ctx context.Context, base *session.Session, filter string,
+	prev previousSummary, boundary *session.SummaryBoundary, text string,
+) bool {
 	if boundary == nil || boundary.LastEventID == "" || boundary.CutoffAt.IsZero() {
 		return false
 	}
-	if prev.boundary != nil && !boundary.CutoffAt.After(prev.boundary.CutoffAt) {
-		return false
+	if old := prev.boundary; old != nil && !boundary.CutoffAt.After(old.CutoffAt) {
+		attempt := preTailoringAttemptFromContext(ctx)
+		if attempt == nil || attempt.follows == nil || !attempt.follows(old, boundary) {
+			return false
+		}
 	}
 	base.SummariesMu.Lock()
 	defer base.SummariesMu.Unlock()

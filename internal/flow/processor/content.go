@@ -843,6 +843,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		messages,
 		messageStart,
 		summaryText,
+		summaryCutoff,
 		p.SessionSummaryInjectionMode == SessionSummaryInjectionUser,
 	)
 	return len(messages) == 0, view
@@ -854,6 +855,7 @@ func modelVisibleHistoryView(
 	appended []model.Message,
 	messageStart int,
 	previousSummary string,
+	cutoff summaryHistoryCutoff,
 	previousSummaryInItems bool,
 ) *summaryview.View {
 	if invocation == nil || invocation.Session == nil || len(history.items) == 0 {
@@ -888,6 +890,7 @@ func modelVisibleHistoryView(
 		Items:                  items,
 		PreviousSummary:        previousSummary,
 		PreviousSummaryInItems: summaryMergedIntoItems,
+		PreviousBoundary:       summaryview.Boundary{EventID: cutoff.lastEventID, Timestamp: cutoff.at},
 	}
 }
 

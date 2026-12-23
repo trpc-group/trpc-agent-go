@@ -99,9 +99,11 @@ type View struct {
 	Items                  []Item
 	PreviousSummary        string
 	PreviousSummaryInItems bool
-	RequestTokens          int
-	ContentRequestLength   int
-	Bound                  bool
+	// PreviousBoundary is the cutoff used to select Items for this request.
+	PreviousBoundary     Boundary
+	RequestTokens        int
+	ContentRequestLength int
+	Bound                bool
 	// BindingReason explains the current value of Bound. It is set at every
 	// stage that decides or invalidates the binding.
 	BindingReason          string
@@ -109,6 +111,7 @@ type View struct {
 	preTailoring           bool
 	normalizationAsyncOnly bool
 	preTailoringRun        *PreTailoringRun
+	loadedHistory          *loadedHistoryState
 }
 
 // AttachProjection stores the content processor's pre-finalization projection.
@@ -482,6 +485,7 @@ func RetainForAsyncRecovery(inv *agent.Invocation) (string, *summarydiag.InputPr
 	var items []Item
 	var reason string
 	if loaded, ok := agent.GetStateValue[*loadedHistoryState](inv, loadedHistoryStateKey); ok {
+		retained.loadedHistory = loaded
 		items, reason = recoverableLoadedHistory(inv, &retained, retained.Items[:lastUser], loaded.history)
 		if reason != "" {
 			return reason, nil

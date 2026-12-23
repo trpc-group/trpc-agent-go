@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
@@ -123,6 +124,21 @@ type summaryCheckpointGuard struct {
 	prior *session.Summary
 }
 
+// Only the recovery worker proves prefix order before submitting a guarded
+// write. After comparing its predecessor, reject replays of the same event.
+func (g *summaryCheckpointGuard) advancesAtSameTime(raw []byte, at time.Time) bool {
+	if g == nil || g.prior == nil {
+		return false
+	}
+	old := g.prior.CutoffBoundary()
+	var next struct {
+		Boundary *session.SummaryBoundary `json:"boundary"`
+	}
+	return old != nil && old.LastEventID != "" && old.CutoffAt.Equal(at) &&
+		json.Unmarshal(raw, &next) == nil && next.Boundary != nil && next.Boundary.CutoffAt.Equal(at) &&
+		next.Boundary.LastEventID != "" && next.Boundary.LastEventID != old.LastEventID
+}
+
 func (s *Service) upsertSessionSummaryWithCheckpoint(
 	ctx context.Context,
 	key session.Key,
@@ -159,11 +175,10 @@ func (s *Service) upsertSessionSummaryWithCheckpoint(
 		if err != nil {
 			return err
 		}
-		// An ordinary branch that has never committed recovery still allows
-		// forced regeneration at the same cutoff. Once recovered, only a
-		// later cutoff may replace it, even on ordinary writes.
+		// Unprotected ordinary regeneration may still replace an equal cutoff.
+		strict := protected || len(expectedGeneration) > 0
 		if exists && (persistedUpdatedAt.After(updatedAt) ||
-			((protected || len(expectedGeneration) > 0) && !updatedAt.After(persistedUpdatedAt))) {
+			(strict && persistedUpdatedAt.Equal(updatedAt) && !checkpoint.advancesAtSameTime(summaryBytes, updatedAt))) {
 			result = isummary.PersistStale
 			return nil
 		}
@@ -341,7 +356,8 @@ func (s *Service) checkSummaryCheckpointForUpdate(
 	if err := json.Unmarshal(raw, &actual); err != nil || actual == nil {
 		return updatedAt, true, false, nil
 	}
-	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) {
+	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) ||
+		!slices.Equal(actual.Topics, expected.Topics) {
 		return updatedAt, true, false, nil
 	}
 	// For a matching guarded predecessor, use its full stored precision

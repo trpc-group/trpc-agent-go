@@ -833,6 +833,7 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 				require.Equal(t, want, got)
 			}
 			first := makeSummary("first", "event-1", cutoff)
+			first.Topics = []string{"one", "two"}
 			second := makeSummary("second", "event-2", cutoff.Add(time.Second))
 			write(second, first, sess.CreatedAt, util.SummaryWriteStale)                // missing expected row
 			write(first, nil, sess.CreatedAt.Add(-time.Second), util.SummaryWriteStale) // missing row, wrong generation
@@ -848,6 +849,15 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			wrongText := first.Clone()
 			wrongText.Summary = "text changed"
 			write(second, wrongText, sess.CreatedAt, util.SummaryWriteStale)
+			wrongTopics := first.Clone()
+			wrongTopics.Topics[1] = "changed"
+			write(second, wrongTopics, sess.CreatedAt, util.SummaryWriteStale)
+			wrongVersion := first.Clone()
+			wrongVersion.Boundary.Version++
+			write(second, wrongVersion, sess.CreatedAt, util.SummaryWriteStale)
+			wrongFilter := first.Clone()
+			wrongFilter.Boundary.FilterKey = "another branch"
+			write(second, wrongFilter, sess.CreatedAt, util.SummaryWriteStale)
 			wrongID := first.Clone()
 			wrongID.Boundary.LastEventID = "different-event"
 			write(second, wrongID, sess.CreatedAt, util.SummaryWriteStale)
@@ -883,6 +893,11 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			fourth := makeSummary("advanced recovery", "event-4", third.UpdatedAt.Add(time.Second))
 			write(fourth, second, sess.CreatedAt, util.SummaryWriteStale)
 			write(fourth, third, sess.CreatedAt, util.SummaryWriteApplied)
+			tied := makeSummary("same timestamp, next event", "event-5", fourth.UpdatedAt)
+			regular(tied, util.SummaryWriteStale)
+			write(tied, fourth, sess.CreatedAt, util.SummaryWriteApplied)
+			write(makeSummary("late worker", "event-6", fourth.UpdatedAt), fourth, sess.CreatedAt, util.SummaryWriteStale)
+			regular(fourth, util.SummaryWriteStale)
 
 			require.NoError(t, svc.DeleteSession(ctx, key))
 			_, err = svc.CreateSession(ctx, key, nil)
@@ -918,7 +933,7 @@ func TestMinimalAsyncSummaryRealRedisLegacyTimestamp(t *testing.T) {
 			if mode == CompatModeTransition {
 				create, read, ordinary = svc.zsetClient.CreateSummaryIfPrior, svc.zsetClient.GetSummary, svc.zsetClient.CreateSummary
 			}
-			for _, stamp := range []string{
+			for i, stamp := range []string{
 				"2032-01-01T07:59:59.999999999+08:00", // Precision and year rollover.
 				"2032-03-01T07:59:59.999999999+08:00", // Leap day rollover.
 				"2032-03-01T00:00:00.100000000+00:00", // UTC offset and insignificant zeros.
@@ -930,6 +945,9 @@ func TestMinimalAsyncSummaryRealRedisLegacyTimestamp(t *testing.T) {
 					at, err := time.Parse(time.RFC3339Nano, stamp)
 					require.NoError(t, err)
 					raw := fmt.Sprintf(`{%q:{"summary":"legacy","updated_at":%q,"boundary":{"last_event_id":"event-1","cutoff_at":%q}}}`, filter, stamp, stamp)
+					if i == 0 {
+						raw = strings.Replace(raw, `"boundary":{`, `"topics":null,"boundary":{"version":null,"filter_key":null,`, 1)
+					}
 					if mode == CompatModeTransition {
 						require.NoError(t, svc.redisClient.HSet(ctx, prefix+":"+zset.GetSessionSummaryKey(key), key.SessionID, raw).Err())
 					} else {
@@ -942,7 +960,7 @@ func TestMinimalAsyncSummaryRealRedisLegacyTimestamp(t *testing.T) {
 					// The Go caller can present an equivalent canonical timestamp
 					// even if the existing Redis entry uses an offset or extra zeros.
 					expected.UpdatedAt = expected.UpdatedAt.UTC()
-					expected.Boundary.CutoffAt = expected.Boundary.CutoffAt.UTC()
+					expected.Boundary = expected.CutoffBoundary()
 					write := func(candidate, prior *session.Summary, generation time.Time, want util.SummaryWriteResult) {
 						t.Helper()
 						got, err := create(ctx, key, filter, candidate, 0, generation, prior)
@@ -994,8 +1012,10 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 		fail     bool
 		compete  bool
 		twoNodes bool
+		tied     bool
 	}{
 		{name: "raw one call"},
+		{name: "same timestamp", long: true, tied: true},
 		{name: "two calls without another input", long: true},
 		{name: "second call failure preserves checkpoint", long: true, fail: true},
 		{name: "concurrent rewrite wins over in-flight continuation", long: true, compete: true},
@@ -1049,9 +1069,16 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			})
 			sess, err := svc.CreateSession(ctx, key, nil)
 			require.NoError(t, err)
+			at := time.Now().UTC()
+			index := 0
 			seed := func(id string) string {
 				appendMsg := func(author string, msg model.Message) string {
 					e := event.New("seed-"+id, author)
+					if tc.tied {
+						// Fix the tie order of the Redis sorted set for this transcript.
+						index++
+						e.ID, e.Timestamp = strconv.Itoa(index), at
+					}
 					e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", "seed-"+id
 					e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
 						Choices: []model.Choice{{Message: msg}}}
@@ -1060,6 +1087,14 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				}
 				appendMsg("user", model.NewUserMessage("old query "+id+": "+strings.Repeat("word ", oldWords)))
 				return appendMsg("agent", model.NewAssistantMessage("old answer "+id))
+			}
+			if tc.tied {
+				id := seed("ZERO")
+				old := &session.Summary{Summary: "prior checkpoint", UpdatedAt: at,
+					Boundary: session.NewSummaryBoundaryWithEventID(key.AppName, at, id)}
+				applied, err := svc.hashidxClient.CreateSummary(ctx, key, key.AppName, old, 0)
+				require.NoError(t, err)
+				require.Equal(t, util.SummaryWriteApplied, applied)
 			}
 			firstEnd := seed("ONE")
 			lastEnd := firstEnd
@@ -1101,7 +1136,7 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				t.Helper()
 				require.Eventually(t, func() bool {
 					got, err := svc.GetSession(ctx, key)
-					if err != nil {
+					if err != nil || got == nil {
 						return false
 					}
 					sum := got.Summaries[key.AppName]
@@ -1119,6 +1154,10 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 				require.False(t, strings.Contains(string(firstWire), "old query ONE"))
 			}
 			firstPrompt := receiveSummary()
+			if tc.tied {
+				require.Contains(t, firstPrompt, "prior checkpoint")
+				require.NotContains(t, firstPrompt, "old query ZERO")
+			}
 			if tc.twoNodes {
 				// A's background call is still blocked. B issues the
 				// next primary turn for the same persisted session, then starts
@@ -1231,6 +1270,12 @@ func TestMinimalAsyncSummaryRealRedisBoundedContinuation(t *testing.T) {
 			svc.asyncWorker.Stop()
 			assertPersisted(wantID, wantText)
 			require.Empty(t, summaryHTTP, "no extra model calls beyond the job budget")
+			if tc.tied {
+				wire, err := json.Marshal(run("next request"))
+				require.NoError(t, err)
+				require.Contains(t, string(wire), "second checkpoint")
+				require.NotContains(t, string(wire), "old query TWO")
+			}
 		})
 	}
 }

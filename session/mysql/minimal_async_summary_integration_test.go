@@ -1004,6 +1004,7 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 		require.Equal(t, desired, got)
 	}
 	first := mk("first", "id-1", time.Microsecond)
+	first.Topics = []string{"one", "two"}
 	second := mk("second", "id-2", 2*time.Microsecond)
 	third := mk("third", "id-3", 3*time.Microsecond)
 	readRaw := func() []byte {
@@ -1029,6 +1030,9 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	wrongText := *first
 	wrongText.Summary = "concurrent replacement"
 	write(&wrongText, second, isummary.PersistStale)
+	wrongTopics := first.Clone()
+	wrongTopics.Topics[1] = "changed"
+	write(wrongTopics, second, isummary.PersistStale)
 	wrongBoundary := *first
 	wrongBoundary.Boundary = first.Boundary.Clone()
 	wrongBoundary.Boundary.LastEventID = "other-id"
@@ -1064,6 +1068,11 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	fifth := mk("advanced recovery", "id-5", 5*time.Microsecond)
 	write(third, fifth, isummary.PersistStale)
 	write(fourth, fifth, isummary.PersistStored)
+	tied := mk("same timestamp, next event", "id-6", 5*time.Microsecond)
+	ordinary(tied, isummary.PersistStale)
+	write(fifth, tied, isummary.PersistStored)
+	write(fifth, mk("late worker", "id-7", 5*time.Microsecond), isummary.PersistStale)
+	ordinary(fifth, isummary.PersistStale)
 
 	// A fresh generation without a recovery write retains the old behavior.
 	require.NoError(t, svc.DeleteSession(ctx, key))
@@ -1081,7 +1090,7 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 }
 
 func TestBoundedAsyncSummaryMySQLSegments(t *testing.T) {
-	for _, mode := range []string{"two checkpoints without another user message", "second model error", "concurrent checkpoint replacement", "two independent workers"} {
+	for _, mode := range []string{"two checkpoints without another user message", "same timestamp", "second model error", "concurrent checkpoint replacement", "two independent workers"} {
 		t.Run(mode, func(t *testing.T) { assertBoundedAsyncMySQLSegments(t, mode) })
 	}
 }
@@ -1159,8 +1168,19 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	t.Cleanup(func() { unblock(); server.Close() })
 
 	prefix := prepareSummaryIntegrationSchema(t, db, dsn)
+	var hooks []session.GetSessionHook
+	if mode == "same timestamp" {
+		// Only the pre-hook snapshot can prove the previous position.
+		hooks = append(hooks, func(_ *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
+			loaded, err := next()
+			if err == nil && loaded != nil && len(loaded.Events) > 0 && loaded.Events[0].ID == "z-previous-user" {
+				loaded.Events = loaded.Events[1:]
+			}
+			return loaded, err
+		})
+	}
 	svc, err := NewService(
-		WithMySQLClientDSN(dsn), WithTablePrefix(prefix),
+		WithMySQLClientDSN(dsn), WithTablePrefix(prefix), WithGetSessionHook(hooks...),
 		WithSummarizer(summary.NewSummarizer(
 			openai.New("gpt-4o", openai.WithAPIKey("mock"), openai.WithBaseURL(server.URL)),
 			summary.WithEventThreshold(eventThreshold), summary.WithRequestInputTokenBudget(summaryBudget),
@@ -1171,13 +1191,27 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "segment-test"}
 	sess, err := svc.CreateSession(ctx, key, nil)
 	require.NoError(t, err)
+	at := time.Now().UTC()
 	appendMsg := func(turn, author string, message model.Message) string {
 		e := event.New(turn, author)
+		if mode == "same timestamp" {
+			e.Timestamp = at
+			e.ID = turn + "-" + author
+		}
 		e.FilterKey, e.Branch, e.RequestID = key.AppName, "agent", turn
 		e.Response = &model.Response{ID: e.ID, Done: true, Object: model.ObjectTypeChatCompletion,
 			Choices: []model.Choice{{Message: message}}}
 		require.NoError(t, svc.AppendEvent(ctx, sess, e))
 		return e.ID
+	}
+	if mode == "same timestamp" {
+		id := appendMsg("z-previous", "user", model.NewUserMessage("previous question"))
+		raw, err := json.Marshal(&session.Summary{Summary: "checkpoint zero", UpdatedAt: at,
+			Boundary: session.NewSummaryBoundaryWithEventID(key.AppName, at, id)})
+		require.NoError(t, err)
+		outcome, err := svc.upsertSessionSummary(ctx, key, key.AppName, raw, at)
+		require.NoError(t, err)
+		require.Equal(t, isummary.PersistStored, outcome)
 	}
 	appendMsg("round-one", "user", model.NewUserMessage("FIRST ROW "+strings.Repeat("word ", 1000)))
 	firstID := appendMsg("round-one", "agent", model.NewAssistantMessage("FIRST END"))
@@ -1280,6 +1314,9 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		require.Empty(t, segmentRequests)
 		return
 	}
+	if mode == "same timestamp" {
+		require.Contains(t, first, "checkpoint zero")
+	}
 	require.Contains(t, first, "FIRST ROW")
 	require.NotContains(t, first, "SECOND ROW")
 	second := nextSegment() // The same worker started this before any new user message.
@@ -1317,6 +1354,15 @@ func assertBoundedAsyncMySQLSegments(t *testing.T, mode string) {
 		svc.asyncWorker.Stop()
 		waitCheckpoint(firstID, "checkpoint 1")
 		require.EqualValues(t, 2, attempts.Load())
+		return
+	}
+	if mode == "same timestamp" {
+		unblock()
+		waitCheckpoint(secondID, "checkpoint 2")
+		wire, err := json.Marshal(run("next request"))
+		require.NoError(t, err)
+		require.Contains(t, string(wire), "checkpoint 2")
+		require.NotContains(t, string(wire), "SECOND ROW")
 		return
 	}
 	follow := run("follow-up while second segment blocked")

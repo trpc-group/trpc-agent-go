@@ -1536,6 +1536,12 @@ OpenAI Chat Completions and asynchronous branch summaries on MySQL or Redis.
   do not undo saved progress. If the queue is full or no worker is available,
   the job is skipped rather than run synchronously. Ordinary summary fallback
   is unchanged.
+- **Events with the same timestamp** can advance the recovery cutoff when
+  both event IDs have unique positions in the loaded history and the new
+  event follows the previous one. Recovery uses the order read from storage
+  before read hooks run. If a later write inserts an event before the saved
+  cutoff, subsequent requests can skip it. In Redis, events with the same
+  score can be returned in a different order from their insertion order.
 - **Hooks:** Edits to the HTTP request alone do not affect the summary input.
   Retries reuse the text edited by `PreSummaryHook`. If it still exceeds the
   budget, the cutoff does not advance for that segment.

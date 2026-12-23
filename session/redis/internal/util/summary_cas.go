@@ -54,8 +54,21 @@ local function summary_same_stamp(a, b)
     return aa ~= nil and aa == bb and an == bn
 end
 
+-- Treat explicit JSON null like an omitted Go field in older entries.
+local function summary_field(value)
+    if value ~= cjson.null then return value end
+    return nil
+end
+
+local function summary_cutoff(entry)
+    local at = summary_field(entry.boundary.cutoff_at)
+    if not at or at == '0001-01-01T00:00:00Z' then return entry.updated_at end
+    return at
+end
+
 -- Recovery protection is sticky for the stored summary, even if a later
--- ordinary writer advances it. Only a genuinely later cutoff can replace it.
+-- ordinary writer advances it. Only recovery checks storage order before
+-- submission and compares the exact predecessor before accepting a tie.
 local function summary_accept_write(old, new, strict, recovery)
     local protected = old and old.pre_tailoring_protected == true
     if protected or recovery then new.pre_tailoring_protected = true end
@@ -63,20 +76,46 @@ local function summary_accept_write(old, new, strict, recovery)
     if strict or protected then
         local a, an = summary_stamp(old.updated_at)
         local b, bn = summary_stamp(new.updated_at)
-        return a ~= nil and b ~= nil and (a < b or (a == b and an < bn))
+        if not a or not b then return false end
+        if a ~= b or an ~= bn then return a < b or (a == b and an < bn) end
+        local prev, next = old.boundary, new.boundary
+        return recovery and type(prev) == 'table' and type(next) == 'table'
+            and (summary_field(prev.last_event_id) or '') ~= '' and (summary_field(next.last_event_id) or '') ~= ''
+            and prev.last_event_id ~= next.last_event_id
+            and summary_same_stamp(summary_cutoff(old), old.updated_at)
+            and summary_same_stamp(next.cutoff_at, new.updated_at)
     end
     return old.updated_at and new.updated_at and old.updated_at <= new.updated_at
+end
+
+local function summary_same_topics(a, b)
+    a, b = summary_field(a) or {}, summary_field(b) or {}
+    if #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i] ~= b[i] then return false end
+    end
+    return true
+end
+
+-- Match Summary.CutoffBoundary for legacy unversioned checkpoints.
+local function summary_version(boundary)
+    local version = summary_field(boundary.version) or 0
+    return version == 0 and 1 or version
 end
 
 local function summary_matches_prior(old, expected)
     if not expected then return true end
     local prior = cjson.decode(expected)
     if prior == cjson.null then return old == nil end
-    if not old or old.summary ~= prior.summary or not summary_same_stamp(old.updated_at, prior.updated_at) then
+    if not old or old.summary ~= prior.summary or not summary_same_stamp(old.updated_at, prior.updated_at)
+        or not summary_same_topics(old.topics, prior.topics) then
         return false
     end
-    local a, b = old.boundary, prior.boundary
+    local a, b = summary_field(old.boundary), summary_field(prior.boundary)
     if not a or not b then return a == b end
-    return (a.last_event_id or '') == (b.last_event_id or '') and summary_same_stamp(a.cutoff_at, b.cutoff_at)
+    return summary_version(a) == summary_version(b)
+        and (summary_field(a.filter_key) or '') == (summary_field(b.filter_key) or '')
+        and (summary_field(a.last_event_id) or '') == (summary_field(b.last_event_id) or '')
+        and summary_same_stamp(summary_cutoff(old), summary_cutoff(prior))
 end
 `

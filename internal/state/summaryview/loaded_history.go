@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const loadedHistoryStateKey = "trpc_agent.summary.loaded_history"
@@ -42,7 +44,7 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 		item.Boundary = Boundary{}
 		items = append(items, item)
 	}
-	order := projectedLoadedOrder(items, loaded.Events)
+	order, startOrdinal := projectedLoadedOrder(items, loaded.Events, view.PreviousBoundary)
 
 	// A restore or projection can reorder events. A prefix must not advance
 	// past a durable event still represented later in the projected history.
@@ -55,13 +57,6 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 		}
 	}
 
-	inv.Session.SummariesMu.RLock()
-	checkpoint := inv.Session.Summaries[view.FilterKey].CutoffBoundary()
-	inv.Session.SummariesMu.RUnlock()
-	var since time.Time
-	if checkpoint != nil {
-		since = checkpoint.CutoffAt
-	}
 	maxOrdinal, anchorOrdinal, lastOrdinal, lastEnd := 0, 0, 0, -1
 	for i := range items {
 		ordinal := order[i]
@@ -75,7 +70,7 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 			continue
 		}
 		e := loaded.Events[anchorOrdinal-1]
-		if !e.Timestamp.After(since) {
+		if !afterLoadedCheckpoint(e.Timestamp, anchorOrdinal, view.PreviousBoundary.Timestamp, startOrdinal) {
 			continue
 		}
 		// The same durable boundary may cover several projected items, such
@@ -94,7 +89,16 @@ func recoverableLoadedHistory(inv *agent.Invocation, view *View, input []Item, l
 	return items, ""
 }
 
-func projectedLoadedOrder(items []Item, loaded []hook.LoadedEvent) []int {
+// The predecessor is normally absent from the projected delta. Only its
+// unique position in the original read can break a timestamp tie.
+func afterLoadedCheckpoint(at time.Time, ordinal int, since time.Time, startOrdinal int) bool {
+	if at.Equal(since) {
+		return startOrdinal > 0 && ordinal > startOrdinal
+	}
+	return at.After(since)
+}
+
+func projectedLoadedOrder(items []Item, loaded []hook.LoadedEvent, start Boundary) ([]int, int) {
 	// The input was already bound to the model request. Loaded events prove
 	// write positions, not what the read hook may include in that request.
 	ordinals := make(map[string]int, len(loaded))
@@ -106,13 +110,55 @@ func projectedLoadedOrder(items []Item, loaded []hook.LoadedEvent) []int {
 		}
 	}
 
+	position := func(b Boundary) int {
+		ordinal := ordinals[b.EventID]
+		if b.EventID == "" || ordinal == 0 || b.Timestamp.IsZero() || !loaded[ordinal-1].Timestamp.Equal(b.Timestamp) {
+			return 0
+		}
+		return ordinal
+	}
 	order := make([]int, len(items))
 	for i, item := range items {
 		e := item.EffectiveEvent
-		if ordinal := ordinals[e.ID]; e.ID != "" && ordinal != 0 &&
-			!e.Timestamp.IsZero() && loaded[ordinal-1].Timestamp.Equal(e.Timestamp) {
-			order[i] = ordinal
+		order[i] = position(Boundary{EventID: e.ID, Timestamp: e.Timestamp})
+	}
+	return order, position(start)
+}
+
+// FollowsAtSameTime checks two exact anchors against the original read order.
+// With read hooks the session may have been reordered, so only the captured
+// pre-hook identities are authoritative. Without hooks use the worker's copy.
+func (v *View) FollowsAtSameTime(events []event.Event, old, next *session.SummaryBoundary) bool {
+	if old == nil || next == nil || !old.CutoffAt.Equal(next.CutoffAt) ||
+		old.LastEventID == "" || next.LastEventID == "" || old.LastEventID == next.LastEventID {
+		return false
+	}
+	n := len(events)
+	at := func(i int) Boundary {
+		return Boundary{EventID: events[i].ID, Timestamp: events[i].Timestamp}
+	}
+	if v.loadedHistory != nil {
+		loaded := v.loadedHistory.history.Events
+		n = len(loaded)
+		at = func(i int) Boundary {
+			return Boundary{EventID: loaded[i].ID, Timestamp: loaded[i].Timestamp}
 		}
 	}
-	return order
+	before, after := -1, -1
+	for i := 0; i < n; i++ {
+		b := at(i)
+		switch b.EventID {
+		case old.LastEventID:
+			if before >= 0 || !b.Timestamp.Equal(old.CutoffAt) {
+				return false
+			}
+			before = i
+		case next.LastEventID:
+			if after >= 0 || !b.Timestamp.Equal(next.CutoffAt) {
+				return false
+			}
+			after = i
+		}
+	}
+	return before >= 0 && after > before
 }
