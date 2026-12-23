@@ -883,6 +883,8 @@ func (s *Service) UpdateSessionState(
 
 // AppendEvent appends an event to a session, then
 // asynchronously generates and stores the embedding.
+// With synchronous persistence, it returns an error if the stored
+// session was created after a nonzero sess.CreatedAt.
 func (s *Service) AppendEvent(
 	ctx context.Context,
 	sess *session.Session,
@@ -951,7 +953,9 @@ func (s *Service) appendEventInternal(
 		return nil
 	}
 
-	rowID, err := s.addEvent(ctx, &sessionEventPair{key: key, event: e})
+	rowID, err := s.addEvent(ctx, &sessionEventPair{
+		key: key, event: e, sessionCreatedAt: sess.CreatedAt,
+	})
 	if err != nil {
 		return fmt.Errorf(
 			"pgvector session service append event "+

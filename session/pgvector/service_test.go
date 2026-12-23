@@ -2529,6 +2529,31 @@ func TestAppendEvent_SyncMode_Success(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestAppendEvent_SyncMode_RecreatedSession(t *testing.T) {
+	emb := &mockEmbedder{}
+	s, mock, db := newTestService(t, emb)
+	defer db.Close()
+
+	createdAt := time.Date(2026, 5, 1, 12, 0, 0, 123456000, time.FixedZone("UTC+8", 8*60*60))
+	sess := session.NewSession("app", "user", "sess", session.WithSessionCreatedAt(createdAt))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT state, expires_at FROM .* AND \(\$4::timestamp IS NULL OR created_at <= \$4\) FOR UPDATE`).
+		WithArgs("app", "user", "sess", exactUTCTimeArg{want: createdAt}).
+		WillReturnRows(sqlmock.NewRows([]string{"state", "expires_at"}))
+	mock.ExpectRollback()
+
+	err := s.AppendEvent(context.Background(), sess, &event.Event{
+		StateDelta: map[string][]byte{"owner": []byte("old")},
+		Response: &model.Response{Choices: []model.Choice{
+			{Message: model.NewToolMessage("call", "tool", "old result")},
+		}},
+	})
+	s.indexerWg.Wait()
+	require.ErrorContains(t, err, "session not found")
+	require.Zero(t, emb.callCount)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestAppendEvent_SyncMode_AddEventError(
 	t *testing.T,
 ) {
