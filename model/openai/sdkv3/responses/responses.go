@@ -241,10 +241,13 @@ func (m *Model) requestOptions(request *model.Request, disabled, summary bool) [
 	// Apply these controls last so SDK options and extra fields cannot
 	// force a tool call during finalization or summary generation.
 	if disabled {
-		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
-			option.WithJSONDel("parallel_tool_calls"))
-	} else if summary {
-		// Keep the tool definitions in the cacheable prefix of a summary fork.
+		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel("parallel_tool_calls"))
+		if !historyDeclaresTools(request.Messages) {
+			return append(opts, option.WithJSONDel(extraFieldToolChoice))
+		}
+	}
+	if disabled || summary {
+		// History and cache-safe forks can still supply tool definitions.
 		opts = append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
 	}
 	return opts

@@ -21,7 +21,7 @@ import (
 )
 
 func TestUnknownOutputIsOpaqueDuringProjectionAndReplay(t *testing.T) {
-	const payload = `[{"type":"vendor_result","content":"opaque","count":9007199254740993},
+	const payload = `[{"type":"vendor_result","content":"opaque","count":9007199254740993,"data":{"type":"nested","Type":"preserved"}},
         {"type":"vendor_trace","execution":{"remote":true},"status":42,"tools":{"name":"hidden"}},
         {"type":"custom_tool_call","name":"weather","call_id":"fake","input":"never execute"},
         {"type":"mcp_approval_request","id":"ask","name":"send"},
@@ -84,6 +84,29 @@ func TestOutputReplayValidatesKnownItems(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 			_, err = m.convertMessages([]model.Message{{Role: model.RoleAssistant, ProviderData: data}})
 			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestOutputItemTypeMustBeUnambiguous(t *testing.T) {
+	m := New("gpt-5")
+	for _, tc := range []struct{ name, raw string }{
+		{"approval", `{"type":"mcp_approval_response","approval_request_id":"a","approve":true,"Type":"vendor"}`},
+		{"result", `{"type":"function_call_output","call_id":"c","output":"ok","TYPE":"vendor"}`},
+		{"reversed", `{"Type":"function_call","type":"vendor"}`},
+		{"missing lowercase", `{"Type":"vendor"}`},
+		{"duplicate", `{"type":"function_call_output","type":"vendor"}`},
+		{"escaped duplicate", `{"type":"vendor","t\u0079pe":"vendor"}`},
+		{"non-string", `{"type":42}`},
+		{"known call", `{"type":"vendor","Type":"function_call","call_id":"c","name":"weather","arguments":"{}"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := &model.ProviderData{Protocol: responseProvider, Model: "gpt-5",
+				Payload: json.RawMessage("[" + tc.raw + "]")}
+			_, err := m.ProjectProviderData(data)
+			require.ErrorContains(t, err, "type")
+			_, err = m.convertMessages([]model.Message{{Role: model.RoleAssistant, ProviderData: data}})
+			require.ErrorContains(t, err, "type")
 		})
 	}
 }

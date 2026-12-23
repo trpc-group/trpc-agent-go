@@ -20,7 +20,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 )
 
@@ -102,6 +104,43 @@ func TestUnknownOutputAlongsideLocalCall(t *testing.T) {
 			require.Equal(t, "c", items[3].CallID)
 			require.Contains(t, string(requests[1]["input"]), vendor)
 		})
+	}
+}
+
+func TestRunnerDisablesReplayedToolsOnFinalCall(t *testing.T) {
+	const tools = `[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]`
+	const call = `{"type":"function_call","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"}`
+	for _, tc := range []struct{ name, item string }{
+		{"additional", `{"type":"additional_tools","role":"developer","tools":` + tools + `}`},
+		{"add", `{"type":"configuration_update","tools":{"add":` + tools + `}}`},
+		{"replace", `{"type":"configuration_update","tools":{"replace":` + tools + `}}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				server, srv := newSearchServer(t, "["+tc.item+","+call+"]", messageOutput("answer", "done"))
+				m := newSearchModel(srv, responses.WithExtraFields(map[string]any{
+					"tool_choice": "required", "parallel_tool_calls": true,
+				}))
+				executions := &searchExecutions{}
+				a := newSearchAgent(m, executions, stream, llmagent.WithMaxLLMCalls(2),
+					llmagent.WithLLMCallLimitFinalization("Finish now"))
+				r := runner.NewRunner("replay", a)
+				defer r.Close()
+				events, failures := runSearch(t, r, model.NewUserMessage("Check the forecast"))
+				require.Empty(t, failures)
+				require.Equal(t, "done", finalText(events))
+				require.Equal(t, []string{"weather"}, executions.executed())
+				requests := server.requests()
+				require.Len(t, requests, 2)
+				require.JSONEq(t, `"required"`, string(requests[0]["tool_choice"]))
+				final := requests[1]
+				require.Contains(t, string(final["input"]), tc.item)
+				require.Contains(t, string(final["input"]), "Finish now")
+				require.NotContains(t, final, "tools")
+				require.NotContains(t, final, "parallel_tool_calls")
+				require.JSONEq(t, `"none"`, string(final["tool_choice"]))
+			})
+		}
 	}
 }
 

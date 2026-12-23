@@ -264,6 +264,16 @@ func TestInvalidOutputAndUnknownContentFailForStreamingAndNonStreaming(t *testin
 			want: `output item has an empty type`,
 		},
 		{
+			name: "conflicting approval type",
+			item: `{"type":"mcp_approval_response","approval_request_id":"a","approve":true,"Type":"vendor"}`,
+			want: "ambiguous output item type",
+		},
+		{
+			name: "duplicate type before filling message status",
+			item: `{"type":"message","type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"hi"}]}`,
+			want: "ambiguous output item type",
+		},
+		{
 			name: "nested content part",
 			item: `{"type":"message","id":"msg_future","status":"completed","role":"assistant","content":[{"type":"future_part","opaque":{"value":1}}]}`,
 			want: `message item "msg_future" has unsupported content type "future_part"`,

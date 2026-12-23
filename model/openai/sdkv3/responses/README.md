@@ -71,8 +71,10 @@ recovery contract.
 - A missing item does not block a completed call. If A has a done event and
   B has only an argument delta, only A runs, even when the terminal output
   lists both, is empty, or is omitted. Output indices can have gaps.
-  The adapter skips a streamed `function_call` if its `call_id` is missing,
-  `null`, or a non-string value. Each retained item must pass validation.
+  The adapter skips done items when `type`, `id`, `call_id`, and `name`
+  are all empty or absent. It also skips a streamed `function_call` if
+  its `call_id` is missing, `null`, or a non-string value.
+  Each retained item must pass validation.
   A blank or duplicate call ID still fails the whole turn.
   An unregistered tool gets a missing-tool result under its original
   `call_id`. A namespace that collides with a literal tool name is ambiguous.
@@ -124,7 +126,8 @@ llm := responses.New("gpt-5.4",
   caching and sets `tool_choice` to `"none"` to override forced searches.
   If the summarizer drops tools to fit its input budget, the adapter also
   omits hosted tools. Standalone summaries, including retries after context
-  overflow, and tool-free finalization omit `tools` and `tool_choice`.
+  overflow, and tool-free finalization omit top-level `tools`. If replayed
+  history still declares tools, the adapter sends `tool_choice: "none"`.
 - Disabling calls still leaves the retained declarations in the model input.
   The summarizer estimates request tools before the adapter adds hosted tools.
   Their token cost varies by model and endpoint. If needed, lower
@@ -207,8 +210,11 @@ callbacks := model.NewCallbacks().RegisterBeforeModel(
   starts a new choice without fields from the previous type. Combining the
   exact key and subpaths at the same level fails before HTTP. Model defaults
   must be valid even when a request overrides them.
-- During framework-enforced call-limit finalization, the adapter omits
-  tool declarations and tool choice, including model defaults.
+- During call-limit finalization, the adapter removes top-level tools and
+  overrides any forced choice. It keeps the original history. If
+  `additional_tools`, `tool_search_output`, or a `configuration_update`
+  with `tools.add` or `tools.replace` supplies tools, the adapter sets
+  `tool_choice` to `"none"` for this request. Otherwise it omits that field.
 
 ## Tool search
 
@@ -728,7 +734,9 @@ The adapter also replays an `item_reference` such as
 `{"type":"item_reference","id":"msg_saved"}` in its original position.
 The adapter leaves resolution to the receiving endpoint.
 
-Items still need a nonblank string `type`. The adapter rejects
+Each retained item needs one lowercase `type` key with a nonblank string
+value. Duplicate keys or case variants of that top-level field are rejected
+so projection and replay agree on the item type. The adapter rejects
 `function_call_output` and `mcp_approval_response` in model output because
 the application supplies local function results and approval decisions.
 If the next endpoint rejects a replayed record, its error is returned to the
