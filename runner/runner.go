@@ -1627,6 +1627,17 @@ func (r *runner) processSingleAgentEvent(
 	if shouldPersistInterruptedAssistant(loop) {
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
+	// OnEvent may rewrite a terminal error in place while the flow, agent
+	// callbacks, and telemetry still read the original response.
+	if loop.invocation != nil && loop.invocation.Plugins != nil && agentEvent.IsTerminalError() {
+		out := *agentEvent
+		out.Response = agentEvent.Response.Clone()
+		if agentEvent.Choices == nil {
+			out.Choices = nil // Preserve null choices on the wire.
+		}
+		out.Error = cloneResponseError(agentEvent.Error)
+		agentEvent = &out
+	}
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,

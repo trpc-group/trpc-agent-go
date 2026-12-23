@@ -188,8 +188,8 @@ func TestRunner_SteerQueuedDuringTerminalErrorIsNotConsumed(t *testing.T) {
 	require.Empty(t, m.requests, "model was called again after a terminal error")
 }
 
-// Hold the stream open after yield returns so the hook can rewrite the event
-// before the flow decides whether to consume the queued follow-up.
+// When the channels are set, hold the stream open until the hook rewrites
+// the event so the flow makes its follow-up decision after the rewrite.
 type steerErrorStream struct {
 	sequentialModel
 	runner    Runner
@@ -209,7 +209,7 @@ func (m *steerErrorStream) GenerateContentIter(
 		return nil, err
 	}
 	return func(yield func(*model.Response) bool) {
-		if !yield(<-responses) {
+		if !yield(<-responses) || m.rewritten == nil {
 			return
 		}
 		close(m.yielded)
@@ -221,8 +221,20 @@ func (m *steerErrorStream) GenerateContentIter(
 }
 
 func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
+	t.Run("rewrite before flow decision", func(t *testing.T) {
+		testSteerErrorRewrite(t, true)
+	})
+	// Let agent finalization and OnEvent run concurrently under -race.
+	t.Run("stream returns immediately", func(t *testing.T) {
+		testSteerErrorRewrite(t, false)
+	})
+}
+
+func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	code, param := "429", "input"
 	m := &steerErrorStream{
 		sequentialModel: sequentialModel{
 			name: "steer-error",
@@ -230,15 +242,27 @@ func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
 				ID:     "failed",
 				Object: model.ObjectTypeChatCompletion,
 				Done:   true,
-				Error:  &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "upstream failed"},
+				Error: &model.ResponseError{
+					Type: model.ErrorTypeAPIError, Message: "upstream failed",
+					Code: &code, Param: &param,
+				},
 			}},
 		},
-		yielded:   make(chan struct{}),
-		rewritten: make(chan struct{}),
 	}
+	if waitForRewrite {
+		m.yielded = make(chan struct{})
+		m.rewritten = make(chan struct{})
+	}
+	var after []*agent.AfterAgentArgs
 	display := &testPlugin{
 		name: "display-fallback",
 		reg: func(registry *plugin.Registry) {
+			registry.AfterAgent(func(
+				_ context.Context, args *agent.AfterAgentArgs,
+			) (*agent.AfterAgentResult, error) {
+				after = append(after, args)
+				return nil, nil
+			})
 			registry.OnEvent(func(
 				ctx context.Context,
 				_ *agent.Invocation,
@@ -247,17 +271,24 @@ func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
 				if !e.IsTerminalError() || e.Response.ID != "failed" {
 					return e, nil
 				}
-				select {
-				case <-m.yielded:
-				case <-ctx.Done():
-					return e, ctx.Err()
+				if waitForRewrite {
+					select {
+					case <-m.yielded:
+					case <-ctx.Done():
+						return e, ctx.Err()
+					}
+					defer close(m.rewritten)
 				}
 				if e.Choices != nil {
 					t.Error("expected the original nil choices before the rewrite")
 				}
+				if e.Error.Code == nil || e.Error.Param == nil {
+					t.Error("missing error details before the rewrite")
+					return e, nil
+				}
+				*e.Error.Code, *e.Error.Param = "redacted", "redacted"
 				e.Error = nil
 				e.Choices = []model.Choice{{Message: model.NewAssistantMessage("unavailable")}}
-				close(m.rewritten)
 				return e, nil
 			})
 		},
@@ -269,12 +300,15 @@ func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
 	)
 	require.NoError(t, err)
 	var messages []string
+	var replyID string
 	var completions int
 	for e := range events {
 		if e.IsRunnerCompletion() {
 			completions++
 		} else if e.Response != nil {
 			for _, choice := range e.Choices {
+				require.Nil(t, e.Error)
+				replyID = e.ID
 				messages = append(messages, choice.Message.Content)
 			}
 		}
@@ -283,6 +317,16 @@ func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
 	require.Len(t, m.Requests(), 1)
 	require.Equal(t, []string{"unavailable"}, messages)
 	require.Equal(t, 1, completions)
+	require.Len(t, after, 1)
+	require.ErrorContains(t, after[0].Error, "upstream failed")
+	original := after[0].FullResponseEvent
+	require.True(t, original.IsTerminalError())
+	require.NotEmpty(t, replyID)
+	require.Equal(t, original.ID, replyID)
+	require.NotNil(t, original.Error.Code)
+	require.NotNil(t, original.Error.Param)
+	require.Equal(t, "429", *original.Error.Code)
+	require.Equal(t, "input", *original.Error.Param)
 }
 
 // isFlowStartEvent matches the empty event llmflow emits at the top of each
