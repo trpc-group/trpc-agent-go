@@ -21,12 +21,15 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	tmcp "trpc.group/trpc-go/trpc-mcp-go"
 )
@@ -46,10 +49,15 @@ type recoveryServer struct {
 	stateless   bool
 	onInit      func(http.ResponseWriter, *http.Request, int32) bool
 	onList      func(http.ResponseWriter, *http.Request) bool
+	onCall      func(http.ResponseWriter, *http.Request) bool
+	onExecute   func(*tmcp.CallToolRequest)
 }
 
-func (s *recoveryServer) execute(context.Context, *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
+func (s *recoveryServer) execute(_ context.Context, req *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
 	n := s.executions.Add(1)
+	if s.onExecute != nil {
+		s.onExecute(req)
+	}
 	if s.isError {
 		return tmcp.NewErrorResult("EOF not initialized session not found"), nil
 	}
@@ -93,6 +101,9 @@ func (s *recoveryServer) start(t *testing.T) *httptest.Server {
 			}
 		case "tools/call":
 			n := s.calls.Add(1)
+			if s.onCall != nil && s.onCall(w, r) {
+				return
+			}
 			if s.callResult != nil {
 				handler.ServeHTTP(httptest.NewRecorder(), r)
 				w.Header().Set("Content-Type", "application/json")
@@ -934,6 +945,267 @@ func TestSessionRecovery_RealEOFDoesNotIdentifyExecution(t *testing.T) {
 			require.Equal(t, int32(1), fixture.calls.Load())
 			require.Equal(t, wantEffects, fixture.executions.Load())
 			require.Equal(t, int32(1), fixture.initializes.Load())
+		})
+	}
+}
+
+// Shared initialization uses the leader's context, but a live follower still
+// owns its remaining recovery budget after that shared attempt fails.
+func TestSessionRecovery_SharedCancellationKeepsLiveCallerBudget(t *testing.T) {
+	fixture := &recoveryServer{}
+	fixture.onCall = func(w http.ResponseWriter, _ *http.Request) bool {
+		if fixture.calls.Load() <= 2 {
+			http.Error(w, "expired session", http.StatusNotFound)
+			return true
+		}
+		return false
+	}
+	initializing := make(chan struct{})
+	fixture.onInit = func(_ http.ResponseWriter, r *http.Request, n int32) bool {
+		if n == 2 {
+			close(initializing)
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+	remote := fixture.start(t)
+	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+		WithSessionReconnect(3), WithSessionTermination(time.Second), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, ts.Init(ctx))
+	oldID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+	type callerKey struct{}
+	leaderCtx, cancelLeader := context.WithCancel(context.WithValue(ctx, callerKey{}, "leader"))
+	defer cancelLeader()
+	followerCtx := context.WithValue(ctx, callerKey{}, "follower")
+	leaderReady, followerReady := make(chan struct{}), make(chan struct{})
+	startLeader, startFollower := make(chan struct{}), make(chan struct{})
+	var leaderOnce, followerOnce sync.Once
+	var sharedFailures atomic.Int32
+	originalDebug, originalError := log.DebugfContext, log.ErrorfContext
+	log.DebugfContext = func(ctx context.Context, format string, args ...any) {
+		if strings.HasPrefix(format, "Session expired error detected") {
+			switch ctx.Value(callerKey{}) {
+			case "leader":
+				leaderOnce.Do(func() {
+					close(leaderReady)
+					select {
+					case <-startLeader:
+					case <-ctx.Done():
+					}
+				})
+			case "follower":
+				followerOnce.Do(func() {
+					close(followerReady)
+					select {
+					case <-startFollower:
+					case <-ctx.Done():
+					}
+				})
+			}
+		}
+		originalDebug(ctx, format, args...)
+	}
+	log.ErrorfContext = func(ctx context.Context, format string, args ...any) {
+		if ctx.Value(callerKey{}) == "follower" && strings.HasPrefix(format, "Session reconnection failed") {
+			if err, ok := args[2].(error); ok && errors.Is(err, context.Canceled) {
+				sharedFailures.Add(1)
+			}
+		}
+		originalError(ctx, format, args...)
+	}
+	var calls sync.WaitGroup
+	calls.Add(2)
+	t.Cleanup(func() {
+		cancel()
+		calls.Wait()
+		log.DebugfContext, log.ErrorfContext = originalDebug, originalError
+	})
+	leaderResult, followerResult := make(chan error, 1), make(chan error, 1)
+	for _, caller := range []struct {
+		ctx    context.Context
+		result chan error
+	}{{leaderCtx, leaderResult}, {followerCtx, followerResult}} {
+		go func(ctx context.Context, result chan error) {
+			defer calls.Done()
+			_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+			result <- err
+		}(caller.ctx, caller.result)
+	}
+	for _, ready := range []<-chan struct{}{leaderReady, followerReady} {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("both callers did not reject the old session")
+		}
+	}
+	close(startLeader)
+	select {
+	case <-initializing:
+	case <-ctx.Done():
+		t.Fatal("leader did not start initialization")
+	}
+	close(startFollower)
+	// Allow the follower to join singleflight while initialization is blocked.
+	// The observed shared cancellation below prevents a false pass if it joins late.
+	select {
+	case <-time.After(50 * time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal("caller budget expired before shared cancellation")
+	}
+	cancelLeader()
+	select {
+	case err := <-leaderResult:
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	case <-ctx.Done():
+		t.Fatal("canceled leader did not finish")
+	}
+	select {
+	case err := <-followerResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("live follower did not recover")
+	}
+	calls.Wait()
+	require.NoError(t, followerCtx.Err())
+	require.Equal(t, int32(1), sharedFailures.Load())
+	require.Equal(t, int32(3), fixture.initializes.Load())
+	require.Equal(t, int32(3), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.executions.Load())
+	require.Equal(t, int32(1), fixture.deletes.Load())
+	id := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+	require.NotEqual(t, oldID, id)
+	require.Equal(t, http.StatusOK, recoveryListStatus(t, remote, id))
+	require.NoError(t, ts.Close())
+	require.Equal(t, int32(2), fixture.deletes.Load())
+}
+
+func TestSessionRecovery_InitializationTimeoutUsesCallerBudget(t *testing.T) {
+	for _, operation := range []string{"tools/call", "tools/list"} {
+		for _, exhausted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s exhausted=%t", operation, exhausted), func(t *testing.T) {
+				fixture := &recoveryServer{mode: "expired once"}
+				fixture.onInit = func(_ http.ResponseWriter, r *http.Request, n int32) bool {
+					if n == 2 || exhausted && n > 1 {
+						<-r.Context().Done()
+						return true
+					}
+					return false
+				}
+				var enabled atomic.Bool
+				var lists atomic.Int32
+				fixture.onList = func(w http.ResponseWriter, _ *http.Request) bool {
+					if operation == "tools/list" && enabled.Load() && lists.Add(1) == 1 {
+						http.Error(w, "expired session", http.StatusNotFound)
+						return true
+					}
+					return false
+				}
+				remote := fixture.start(t)
+				ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp", Timeout: 500 * time.Millisecond},
+					WithSessionReconnect(2), WithSessionTermination(time.Second), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+				t.Cleanup(func() { require.NoError(t, ts.Close()) })
+				ctx := context.Background()
+				initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				require.NoError(t, ts.Init(initCtx))
+				enabled.Store(true)
+				var err error
+				if operation == "tools/call" {
+					_, err = ts.sessionManager.callTool(ctx, "EOF", nil)
+				} else {
+					_, err = ts.sessionManager.listTools(ctx)
+				}
+				require.NoError(t, ctx.Err())
+				require.Equal(t, int32(3), fixture.initializes.Load())
+				if exhausted {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+					require.ErrorContains(t, err, "status code 404")
+					require.Zero(t, fixture.executions.Load())
+				} else {
+					require.NoError(t, err)
+					if operation == "tools/call" {
+						require.Equal(t, int32(1), fixture.executions.Load())
+					}
+				}
+			})
+		}
+	}
+}
+
+// A failed invocation stays failed. A later, independently submitted invocation
+// may restore a client only from reliable local state or its own rejected session.
+func TestSessionRecovery_NewCallAfterUncertainOutcome(t *testing.T) {
+	for _, restore := range []string{"usable session", "disconnected client", "expired session"} {
+		t.Run(restore, func(t *testing.T) {
+			fixture := &recoveryServer{mode: "drop first"}
+			var effectMu sync.Mutex
+			effects := map[string]int{}
+			fixture.onExecute = func(req *tmcp.CallToolRequest) {
+				effectMu.Lock()
+				defer effectMu.Unlock()
+				effects[req.Params.Arguments["operation"].(string)]++
+			}
+			remote := fixture.start(t)
+			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+				WithSessionReconnect(3), WithSessionTermination(time.Second), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+			t.Cleanup(func() { require.NoError(t, ts.Close()) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, ts.Init(ctx))
+			old := ts.sessionManager.client
+			oldID := old.(tmcp.SessionClient).GetSessionID()
+			tools := ts.Tools(ctx)
+			require.Len(t, tools, 1)
+			callable := tools[0].(tool.CallableTool)
+			result, firstErr := callable.Call(ctx, []byte(`{"operation":"first"}`))
+			require.Nil(t, result)
+			require.ErrorContains(t, firstErr, "execution outcome may be uncertain")
+			require.ErrorIs(t, firstErr, tmcp.ErrHTTPRequestFailed)
+			require.Equal(t, int32(1), fixture.calls.Load())
+			require.Equal(t, int32(1), fixture.executions.Load())
+			require.Equal(t, int32(1), fixture.initializes.Load())
+			require.Zero(t, fixture.deletes.Load())
+			require.Equal(t, http.StatusOK, recoveryListStatus(t, remote, oldID))
+			wantCalls, wantInitializes, wantDeletes := int32(2), int32(1), int32(0)
+			switch restore {
+			case "disconnected client":
+				require.NoError(t, old.Close())
+				require.Equal(t, tmcp.StateDisconnected, old.GetState())
+				wantInitializes, wantDeletes = 2, 1
+			case "expired session":
+				// Expire remote state without clearing the SDK's retained session ID.
+				req, err := http.NewRequestWithContext(ctx, http.MethodDelete, remote.URL+"/mcp", nil)
+				require.NoError(t, err)
+				req.Header.Set("Mcp-Session-Id", oldID)
+				response, err := remote.Client().Do(req)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, response.StatusCode)
+				require.NoError(t, response.Body.Close())
+				require.Equal(t, http.StatusNotFound, recoveryListStatus(t, remote, oldID))
+				wantCalls, wantInitializes, wantDeletes = 3, 2, 2
+			}
+			result, err := callable.Call(ctx, []byte(`{"operation":"second"}`))
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.ErrorContains(t, firstErr, "execution outcome may be uncertain")
+			require.Equal(t, wantCalls, fixture.calls.Load())
+			require.Equal(t, int32(2), fixture.executions.Load())
+			effectMu.Lock()
+			gotEffects := map[string]int{"first": effects["first"], "second": effects["second"]}
+			effectMu.Unlock()
+			require.Equal(t, map[string]int{"first": 1, "second": 1}, gotEffects)
+			require.Equal(t, wantInitializes, fixture.initializes.Load())
+			require.Equal(t, wantDeletes, fixture.deletes.Load())
+			id := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+			require.Equal(t, http.StatusOK, recoveryListStatus(t, remote, id))
+			require.NoError(t, ts.Close())
+			require.Equal(t, wantDeletes+1, fixture.deletes.Load())
 		})
 	}
 }

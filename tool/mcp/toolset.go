@@ -552,19 +552,17 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 			log.ErrorfContext(ctx, "Session reconnection failed (attempt=%d/%d, reconnect_error=%v, "+
 				"original_error=%v)", attempt, maxAttempts, reconnectErr, err)
 
-			// Cancellation must remain inspectable even on the last reinitialization.
+			// Only this caller's cancellation ends its recovery early. A shared
+			// leader's cancellation or an initialization timeout consumes an attempt.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("reconnection aborted: %w", errors.Join(err, reconnectErr, ctxErr))
 			}
-			if errors.Is(reconnectErr, context.Canceled) || errors.Is(reconnectErr, context.DeadlineExceeded) {
-				return fmt.Errorf("reconnection aborted: %w", errors.Join(err, reconnectErr))
-			}
 
-			// If this was the last attempt, return the original error.
+			// Keep both the operation and final recovery failure inspectable.
 			if attempt >= maxAttempts {
 				log.WarnfContext(ctx, "Max session reconnect attempts reached for this operation, "+
 					"giving up (attempts=%d/%d)", attempt, maxAttempts)
-				return err
+				return fmt.Errorf("session reconnection failed: %w", errors.Join(err, reconnectErr))
 			}
 
 			// Continue to next attempt.

@@ -1335,6 +1335,11 @@ through its known status error structure. The rejected request has not executed;
 a new client initializes without the old ID and retries within the configured
 bound. Every retry is classified separately: a 404 followed by response loss stops
 immediately. Local nil or disconnected clients can also recover before dispatch.
+After an initialization failure, only the current caller's cancellation ends
+recovery early. A shared initialization failure, including another caller's
+cancellation or an initialization-attempt timeout, consumes an attempt; a live
+caller can continue within its remaining configured budget. If attempts are exhausted, the error
+retains both the operation failure and the final initialization failure.
 
 EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
 and business errors mentioning session keywords do not trigger replacement or
@@ -1351,6 +1356,21 @@ to invoke the tool again; session recovery provides no exactly-once guarantee.
 This warning also covers result-decoding failures: the server may have applied
 the tool's effects before returning a result the SDK cannot decode. Ordinary
 JSON-RPC business errors retain their original error messaging.
+
+Connection recovery and invocation replay are separate decisions. After an
+uncertain failure, a later independent call can use the same healthy session,
+restore a client reported as disconnected before dispatch, or recover its own
+confirmed session rejection. This does not complete or retry the failed
+invocation; reconcile its effects before submitting the same business operation
+again. EOF alone does not prove the session is unusable and does not schedule
+client replacement.
+
+SDK v0.0.21 does not synchronize legacy SSE stream closure with `GetState()`.
+Consequently, later calls may continue to fail on a closed SSE transport without
+automatic recovery. Fixing SDK connection-state reporting is deferred; this
+ToolSet does not infer disconnection from error text. Shared recovery still uses
+the leader's context; a live waiter with no remaining attempts can fail with the
+shared initialization error.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
 and per-operation HTTP traces. Missing, changed, or duplicate session headers,

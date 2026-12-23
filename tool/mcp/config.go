@@ -171,11 +171,17 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // streamable_http), tools/call and tools/list may retry after a confirmed HTTP
 // 404 on a single request carrying the current nonempty session ID. Local nil
 // or disconnected clients can be restored before dispatch.
+// A failed shared initialization consumes an attempt; a caller whose context
+// remains live can continue within its remaining recovery budget.
 //
 // EOF, resets, response loss, and business/session keyword errors do not trigger
 // replacement or replay, including on SSE and STDIO. A failed tool may have
 // executed; inspect remote effects before deciding to invoke it again.
 // Result-decoding failures report execution uncertainty and retain SDK causes.
+// A later independent call can restore a locally disconnected client or recover
+// its own confirmed session rejection; it does not retry the failed invocation.
+// SDK v0.0.21 does not synchronize SSE stream closure with GetState, so later
+// SSE calls may remain unable to recover until the SDK provides that evidence.
 // Classification depends on SDK v0.0.21 legacy HTTP status error structure and
 // outgoing HTTP traces. Missing evidence fails closed. Custom HTTP handlers must
 // faithfully report responses; handlers, SDK retries, and application/model
