@@ -5534,7 +5534,7 @@ func TestPersistFunctionResponseAfterDeadline_AppliesEventPlugins(
 	require.True(t, toolresultround.IsIncomplete(persisted))
 }
 
-func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
+func TestPersistFunctionResponseAfterDeadline_PluginFailurePersistsOriginal(
 	t *testing.T,
 ) {
 	ctx, cancel := context.WithDeadline(
@@ -5543,43 +5543,44 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 	)
 	defer cancel()
 
-	wantErr := errors.New("redaction failed")
-	mgr := plugin.MustNewManager(&hookPlugin{
-		name: "failing-redaction",
-		reg: func(r *plugin.Registry) {
-			r.OnEvent(func(
-				context.Context,
-				*agent.Invocation,
-				*event.Event,
-			) (*event.Event, error) {
-				return nil, wantErr
-			})
-		},
-	})
 	service := sessioninmemory.NewSessionService()
 	t.Cleanup(func() {
 		require.NoError(t, service.Close())
 	})
 	recordingService := &recordingSessionService{Service: service}
-	sess, err := service.CreateSession(
-		context.Background(),
-		session.Key{
-			AppName:   "test-app",
-			UserID:    "test-user",
-			SessionID: "test-session",
-		},
-		nil,
-	)
+	key := session.Key{AppName: "test-app", UserID: "test-user", SessionID: "test-session"}
+	sess, err := service.CreateSession(context.Background(), key, nil)
 	require.NoError(t, err)
+	// Session history starts at the first user message.
+	userEvent := event.NewResponseEvent("test-invocation", "user", &model.Response{
+		Choices: []model.Choice{{Message: model.NewUserMessage("question")}},
+	})
+	require.NoError(t, service.AppendEvent(context.Background(), sess, userEvent))
 
 	for _, tc := range []struct {
 		name           string
 		attachAppender bool
+		panicOnEvent   bool
 	}{
-		{name: "attached appender", attachAppender: true},
-		{name: "session service fallback"},
+		{name: "error/attached appender", attachAppender: true},
+		{name: "error/session service fallback"},
+		{name: "panic/attached appender", attachAppender: true, panicOnEvent: true},
+		{name: "panic/session service fallback", panicOnEvent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var pluginCalls int
+			mgr := plugin.MustNewManager(&hookPlugin{
+				name: "failing-redaction",
+				reg: func(r *plugin.Registry) {
+					r.OnEvent(func(context.Context, *agent.Invocation, *event.Event) (*event.Event, error) {
+						pluginCalls++
+						if tc.panicOnEvent {
+							panic("redaction failed")
+						}
+						return nil, errors.New("redaction failed")
+					})
+				},
+			})
 			recordingService.appendCalls.Store(0)
 			inv := agent.NewInvocation(
 				agent.WithInvocationSession(sess),
@@ -5613,6 +5614,7 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 			err := persistFunctionResponseAfterDeadline(ctx, inv, evt)
 
 			require.NoError(t, err)
+			require.Equal(t, 1, pluginCalls)
 			if tc.attachAppender {
 				require.Equal(t, int32(1), appenderCalls.Load())
 				require.Zero(t, recordingService.appendCalls.Load())
@@ -5625,6 +5627,13 @@ func TestPersistFunctionResponseAfterDeadline_PluginErrorPersistsOriginal(
 				int32(1),
 				recordingService.appendCalls.Load(),
 			)
+			persisted, err := service.GetSession(context.Background(), key)
+			require.NoError(t, err)
+			require.NotEmpty(t, persisted.Events)
+			last := persisted.Events[len(persisted.Events)-1]
+			require.Equal(t, evt.ID, last.ID)
+			require.Len(t, last.Choices, 1)
+			require.Equal(t, evt.Choices[0].Message, last.Choices[0].Message)
 		})
 	}
 }

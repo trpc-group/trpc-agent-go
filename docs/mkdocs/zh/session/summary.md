@@ -194,8 +194,9 @@ bounded 请求和 retry 请求）也使用相同结构。
 使用 `WithRequestInputTokenBudget(tokens)` 可以用正数 token 预算替代默认的 70%
 预算。有效预算仍不能超过模型 context window 和 provider-specific input budget。
 如果无法解析 context window，沿用现有的 8192-token fallback window。传入零或负数
-会恢复自动预算；多次配置时最后一次生效。预算统计完整摘要请求的估算输入 token，
-包含提示词、对话和 tool schemas，同时适用于 standalone 和 cache-safe fork 请求，
+会恢复自动预算。多次配置时最后一次生效。预算估算包含提示词、对话和请求中的工具定义，
+不包含适配器随后添加的模型级工具，例如 cache-safe fork 保留的 Responses Web Search。
+请根据所用端点的实际开销预留空间。预算同时适用于 standalone 和 cache-safe fork 请求，
 不改变摘要触发阈值或摘要输出限制。
 
 ```go

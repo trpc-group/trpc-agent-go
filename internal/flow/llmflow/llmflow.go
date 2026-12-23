@@ -242,6 +242,9 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 		}
 
 		firstIteration := true
+		// awaitingFollowUp is set when a final response left a follow-up
+		// queued: this iteration exists only to consume it.
+		awaitingFollowUp := false
 		for {
 			// emit start event and wait for completion notice.
 			if err := f.emitStartEventAndWait(ctx, invocation, eventChan); err != nil {
@@ -255,13 +258,27 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			}
 			firstIteration = false
 
-			if err := f.maybeConsumeQueuedUserMessages(
+			drained, err := f.maybeConsumeQueuedUserMessages(
 				ctx,
 				invocation,
 				eventChan,
-			); err != nil {
+			)
+			if err != nil {
 				runErr = err
 				return
+			}
+			if awaitingFollowUp {
+				if drained == 0 {
+					// The follow-up was withdrawn before this drain, so there
+					// is nothing new for the model. Stop if the queue is
+					// still empty; otherwise a new one raced in, so loop to
+					// drain it.
+					if steer.CloseIfEmpty(invocation) {
+						break
+					}
+					continue
+				}
+				awaitingFollowUp = false
 			}
 
 			// Run one step (one LLM call cycle).
@@ -318,9 +335,20 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			// Exit conditions.
 			// If no events were produced in this step, treat as terminal to avoid busy loop.
 			// Also break when EndInvocation is set or a final response is observed.
-			if lastEvent == nil || invocation.EndInvocation || lastEvent.IsFinalResponse() {
+			// A terminal model error also counts as a final response, but the
+			// run must stop there even if a follow-up is queued.
+			if lastEvent == nil || invocation.EndInvocation || lastEvent.IsTerminalError() {
 				steer.Close(invocation)
 				break
+			}
+			if lastEvent.IsFinalResponse() {
+				// A follow-up accepted while the last model call was running is
+				// still queued. Close only if the queue is empty; otherwise loop
+				// so it is consumed at the top of the next iteration.
+				if steer.CloseIfEmpty(invocation) {
+					break
+				}
+				awaitingFollowUp = true
 			}
 		}
 	}(runCtx)
@@ -399,13 +427,12 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	eventChan chan<- *event.Event,
-) (err error) {
+) (drained int, err error) {
 	ctx, span, started := startLatencySpan(
 		ctx,
 		invocation,
 		latencySpanQueuedMessages,
 	)
-	var drained int
 	defer func() {
 		if started {
 			span.SetAttributes(attribute.Int("llmflow.queued_messages", drained))
@@ -413,13 +440,13 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		finishLatencySpan(span, started, err)
 	}()
 	if !steer.IsAttached(invocation) {
-		return nil
+		return drained, nil
 	}
 
 	messages := steer.Drain(invocation)
 	drained = len(messages)
 	if len(messages) == 0 {
-		return nil
+		return drained, nil
 	}
 
 	for _, message := range messages {
@@ -450,7 +477,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 			eventChan,
 			evt,
 		); err != nil {
-			return err
+			return drained, err
 		}
 
 		completionID := agent.GetAppendEventNoticeKey(evt.ID)
@@ -461,7 +488,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		)
 		if errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return drained, err
 		}
 		if err != nil {
 			log.WarnfContext(
@@ -472,7 +499,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		}
 	}
 
-	return nil
+	return drained, nil
 }
 
 func flowEventWaitTimeout(ctx context.Context) time.Duration {

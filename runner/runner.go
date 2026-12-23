@@ -11,6 +11,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1630,6 +1631,7 @@ func (r *runner) processSingleAgentEvent(
 	if shouldPersistInterruptedAssistant(loop) {
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
+	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,
@@ -1914,6 +1916,24 @@ func (r *runner) recordRunEvent(loop *eventLoopContext) {
 	handle.status.EventCount++
 }
 
+// OnEvent may rewrite a terminal error in place while the flow, agent
+// callbacks, and telemetry still read the original response.
+func cloneTerminalErrorForPlugins(invocation *agent.Invocation, e *event.Event) *event.Event {
+	if invocation == nil || invocation.Plugins == nil || !e.IsTerminalError() {
+		return e
+	}
+	out := *e
+	out.Response = e.Response.Clone()
+	if e.Choices == nil {
+		out.Choices = nil // Preserve null choices on the wire.
+	} else if len(out.Choices) > 0 {
+		// Keep the cloned provider data and isolate nested fields such as FinishReason.
+		out.Choices = cloneChoices(out.Choices)
+	}
+	out.Error = cloneResponseError(e.Error)
+	return &out
+}
+
 func (r *runner) applyEventPlugins(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -1948,13 +1968,19 @@ func (r *runner) applyEventPluginsNoSpan(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	e *event.Event,
-) *event.Event {
+) (result *event.Event) {
 	if e == nil {
 		return nil
 	}
 	if invocation == nil || invocation.Plugins == nil {
 		return e
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			result = e
+		}
+	}()
 	updated, err := invocation.Plugins.OnEvent(ctx, invocation, e)
 	if err != nil {
 		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", err)
@@ -3638,22 +3664,22 @@ func cloneContentParts(parts []model.ContentPart) []model.ContentPart {
 		}
 		if part.Image != nil {
 			image := *part.Image
-			image.Data = append([]byte(nil), part.Image.Data...)
+			image.Data = bytes.Clone(part.Image.Data)
 			cloned[i].Image = &image
 		}
 		if part.Audio != nil {
 			audio := *part.Audio
-			audio.Data = append([]byte(nil), part.Audio.Data...)
+			audio.Data = bytes.Clone(part.Audio.Data)
 			cloned[i].Audio = &audio
 		}
 		if part.Video != nil {
 			video := *part.Video
-			video.Data = append([]byte(nil), part.Video.Data...)
+			video.Data = bytes.Clone(part.Video.Data)
 			cloned[i].Video = &video
 		}
 		if part.File != nil {
 			file := *part.File
-			file.Data = append([]byte(nil), part.File.Data...)
+			file.Data = bytes.Clone(part.File.Data)
 			cloned[i].File = &file
 		}
 		if part.ContentRef != nil {

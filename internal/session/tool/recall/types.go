@@ -14,12 +14,14 @@ package recall
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -54,6 +56,7 @@ const (
 	searchExpandedHits   = 2
 	searchSnippetBefore  = 2
 	searchSnippetAfter   = 2
+	toolPreviewBudget    = 4 * 1024
 )
 
 var (
@@ -105,15 +108,17 @@ type SearchSessionResponse struct {
 // LoadSessionRequest is the input for session_load.
 type LoadSessionRequest struct {
 	SessionID string `json:"session_id,omitempty" jsonschema:"description=Target session ID. Defaults to the current session when omitted."`
-	EventID   string `json:"event_id,omitempty" jsonschema:"description=Anchor event ID to load around. Prefer this when available."`
-	// ToolCallID is a current-session fallback when event_id is unavailable.
-	ToolCallID string `json:"tool_call_id,omitempty" jsonschema:"description=Optional fallback tool call ID when event_id is unavailable."`
-	Before     int    `json:"before,omitempty" jsonschema:"description=How many messages before the anchor to include. Defaults to 1."`
-	After      int    `json:"after,omitempty" jsonschema:"description=How many messages after the anchor to include. Defaults to 1."`
+	EventID   string `json:"event_id,omitempty" jsonschema:"description=Anchor event ID to load around. Pair with tool_call_id when targeting a specific tool result."`
+	// ToolCallID selects a specific tool result within the anchor event when
+	// combined with event_id, or resolves the anchor event as a fallback when
+	// event_id is unavailable.
+	ToolCallID string `json:"tool_call_id,omitempty" jsonschema:"description=Pass with event_id to select a specific tool result. Also serves as a current-session fallback when event_id is unavailable."`
+	Before     int    `json:"before,omitempty" jsonschema:"description=How many events before the anchor to include. Defaults to 1."`
+	After      int    `json:"after,omitempty" jsonschema:"description=How many events after the anchor to include. Defaults to 1."`
 	// ContentOffset and ContentLimit select a byte window for large tool
 	// results. UTF-8 boundaries are preserved in returned content.
 	ContentOffset int `json:"content_offset,omitempty" jsonschema:"description=Byte offset for loading a large tool result in slices."`
-	ContentLimit  int `json:"content_limit,omitempty" jsonschema:"description=Maximum bytes to return for the target tool result. Defaults to a conservative limit."`
+	ContentLimit  int `json:"content_limit,omitempty" jsonschema:"description=Byte limit for the target tool result. Parallel results share this limit when tool_call_id is omitted."`
 }
 
 // LoadedSessionMessage is one historical message returned by session_load.
@@ -445,41 +450,8 @@ func summaryBoundaryForFilter(
 	return nil, false
 }
 
-func extractSessionMessageText(
-	evt event.Event,
-) (string, model.Role, bool) {
-	if evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Choices) == 0 {
-		return "", "", false
-	}
-
-	msg := evt.Choices[0].Message
-	if len(msg.ToolCalls) > 0 {
-		return "", "", false
-	}
-
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
-		return "", "", false
-	}
-
-	text := visibleMessageText(msg)
-	if text == "" {
-		return "", "", false
-	}
-	if role == model.RoleTool {
-		toolName := strings.TrimSpace(msg.ToolName)
-		if toolName != "" {
-			text = toolName + ": " + text
-		}
-	}
-	return text, role, true
+func extractSessionMessageText(evt event.Event) (string, model.Role, bool) {
+	return message.HistoryTranscript(evt.Response)
 }
 
 type loadContentWindow struct {
@@ -492,225 +464,237 @@ type loadContentWindow struct {
 func toolResultMetadata(
 	evt event.Event,
 ) (toolCallID, toolName string, contentBytes int, ok bool) {
-	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
-		return "", "", 0, false
-	}
-	for _, choice := range evt.Choices {
-		msg := choice.Message
-		role := msg.Role
-		if msg.ToolID != "" || role == model.RoleTool {
-			text := visibleMessageText(msg)
-			return strings.TrimSpace(msg.ToolID),
-				strings.TrimSpace(msg.ToolName),
-				len(text),
-				true
+	count := 0
+	message.VisitHistoryMessages(evt.Response, func(msg *model.Message, role model.Role) bool {
+		if role == model.RoleTool {
+			count++
+			contentBytes += message.HistoryTextLen(msg)
+			toolCallID = strings.TrimSpace(msg.ToolID)
+			toolName = strings.TrimSpace(msg.ToolName)
 		}
+		return true
+	})
+	if count != 1 {
+		return "", "", contentBytes, count > 0
 	}
-	return "", "", 0, false
+	return toolCallID, toolName, contentBytes, true
 }
 
-func toolResultEventIDByToolCallID(
-	events []event.Event,
-	toolCallID string,
-) string {
-	toolCallID = strings.TrimSpace(toolCallID)
-	if toolCallID == "" {
-		return ""
+// A call-only lookup uses the latest result. For a stale event ID, only
+// redirect if the available history identifies a single replacement.
+func toolResultEventIDByToolCallID(sess *session.Session, req *LoadSessionRequest) (string, error) {
+	if sess == nil || req == nil {
+		return "", nil
 	}
+	anchor := strings.TrimSpace(req.EventID)
+	callID := strings.TrimSpace(req.ToolCallID)
+	if callID == "" {
+		return "", nil
+	}
+
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+
+	var found string
+	events := sess.Events
 	for i := len(events) - 1; i >= 0; i-- {
-		evt := events[i]
-		if evt.ID == "" || evt.Response == nil || evt.Response.IsPartial {
+		evt := &events[i]
+		if evt.ID == "" || evt.Response == nil || evt.IsPartial {
 			continue
 		}
-		for _, choice := range evt.Choices {
-			msg := choice.Message
-			if msg.ToolID == toolCallID &&
-				(msg.Role == model.RoleTool || msg.ToolID != "") {
-				return evt.ID
+		if evt.ID == anchor {
+			// An empty or filtered event is not a stale ID.
+			return "", session.ErrEventWindowAnchorNotFound
+		}
+		for j := range evt.Choices {
+			if strings.TrimSpace(evt.Choices[j].Message.ToolID) != callID {
+				continue
 			}
+			if anchor == "" {
+				return evt.ID, nil
+			}
+			if found != "" && found != evt.ID {
+				return "", session.ErrEventWindowAnchorNotFound
+			}
+			found = evt.ID
+			break
 		}
 	}
-	return ""
+	return found, nil
+}
+
+type windowMessages struct {
+	messages []LoadedSessionMessage
+	// Only previews that can cross a part boundary need a second pass.
+	remaining map[int][]model.ContentPart
 }
 
 func loadedMessagesFromWindow(
 	window *session.EventWindow,
 	contentWindow loadContentWindow,
 ) []LoadedSessionMessage {
-	if window == nil || len(window.Entries) == 0 {
+	if window == nil {
 		return nil
 	}
-
-	messages := make([]LoadedSessionMessage, 0, len(window.Entries))
+	var batch windowMessages
+	offset, limit := normalizeContentWindow(contentWindow.Offset, contentWindow.Limit)
+	previewLimit := min(limit, toolPreviewBudget)
 	for _, entry := range window.Entries {
-		msg, ok := loadedMessageFromEvent(entry.Event, entry.CreatedAt, contentWindow)
-		if !ok {
+		evt := entry.Event
+		var callID string
+		if evt.ID == contentWindow.AnchorEventID {
+			callID = contentWindow.ToolCallID
+		} else if batch.appendToolPreviews(entry, previewLimit) {
 			continue
 		}
-		messages = append(messages, msg)
+		message.VisitHistoryByToolCallID(evt.Response, callID, func(msg *model.Message, role model.Role, text string) bool {
+			loaded := LoadedSessionMessage{
+				EventID: evt.ID, Role: role, Created: entry.CreatedAt, Content: text,
+			}
+			if role == model.RoleTool {
+				loaded.ToolCallID = strings.TrimSpace(msg.ToolID)
+				loaded.ToolName = strings.TrimSpace(msg.ToolName)
+				loaded.ContentBytes = len(text)
+			}
+			batch.messages = append(batch.messages, loaded)
+			return true
+		})
 	}
-	if len(messages) == 0 {
-		return nil
+
+	messages := batch.messages
+	var targets, previews []int
+	for i := range messages {
+		msg := &messages[i]
+		if msg.Role != model.RoleTool {
+			continue
+		}
+		if contentWindow.AnchorEventID != "" && msg.EventID == contentWindow.AnchorEventID {
+			targets = append(targets, i)
+		} else {
+			previews = append(previews, i)
+		}
+	}
+
+	if len(targets) == 1 {
+		msg := &messages[targets[0]]
+		msg.Content, msg.ContentOffset, msg.ReturnedBytes, msg.ContentTruncated =
+			sliceContentByBytes(msg.Content, offset, limit)
+	} else {
+		batch.shareToolBudget(targets, offset, limit, limit)
+	}
+	// Neighbors and search context are previews and never use the target's budget.
+	batch.shareToolBudget(previews, 0, toolPreviewBudget, limit)
+	for i := range messages {
+		msg := &messages[i]
+		if msg.ToolName != "" && !msg.ContentTruncated {
+			msg.Content = msg.ToolName + ": " + msg.Content
+		}
 	}
 	return messages
 }
 
-func loadedMessageFromEvent(
-	evt event.Event,
-	createdAt time.Time,
-	contentWindow loadContentWindow,
-) (LoadedSessionMessage, bool) {
-	if evt.Response == nil || evt.Response.IsPartial || len(evt.Choices) == 0 {
-		return LoadedSessionMessage{}, false
+// Defer joining tool results until their share of the preview budget is known.
+// An event with no readable tools still goes through ordinary history.
+func (w *windowMessages) appendToolPreviews(entry session.EventWindowEntry, limit int) bool {
+	evt := entry.Event
+	if evt.Response == nil || evt.IsPartial {
+		return false
 	}
-	for _, choice := range evt.Choices {
-		msg := choice.Message
-		if skipsSelectedAnchorToolResult(evt.ID, msg, contentWindow) {
+	before := len(w.messages)
+	for i := range evt.Choices {
+		msg := &evt.Choices[i].Message
+		if (msg.Role != model.RoleTool && msg.ToolID == "") || len(msg.ToolCalls) > 0 ||
+			message.ToolResultForAttachment(msg, evt.Choices) != nil {
 			continue
 		}
-		loaded, ok := loadedMessageFromModelMessage(
-			evt.ID,
-			createdAt,
-			msg,
-			contentWindow,
-		)
-		if ok {
-			return loaded, true
+		first, size, rest := previewToolBody(msg)
+		if size == 0 {
+			continue
 		}
-	}
-	return LoadedSessionMessage{}, false
-}
-
-func skipsSelectedAnchorToolResult(
-	eventID string,
-	msg model.Message,
-	contentWindow loadContentWindow,
-) bool {
-	if contentWindow.AnchorEventID == "" ||
-		eventID != contentWindow.AnchorEventID ||
-		contentWindow.ToolCallID == "" {
-		return false
-	}
-	if msg.ToolID == "" && msg.Role != model.RoleTool {
-		return false
-	}
-	return strings.TrimSpace(msg.ToolID) != contentWindow.ToolCallID
-}
-
-func loadedMessageFromModelMessage(
-	eventID string,
-	createdAt time.Time,
-	msg model.Message,
-	contentWindow loadContentWindow,
-) (LoadedSessionMessage, bool) {
-	if len(msg.ToolCalls) > 0 {
-		return LoadedSessionMessage{}, false
-	}
-
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
-		return LoadedSessionMessage{}, false
-	}
-
-	text := visibleMessageText(msg)
-	if text == "" {
-		return LoadedSessionMessage{}, false
-	}
-
-	loaded := LoadedSessionMessage{
-		EventID: eventID,
-		Role:    role,
-		Created: createdAt,
-		Content: text,
-	}
-	if role != model.RoleTool {
-		return loaded, true
-	}
-
-	loaded.ToolCallID = strings.TrimSpace(msg.ToolID)
-	loaded.ToolName = strings.TrimSpace(msg.ToolName)
-	loaded.ContentBytes = len(text)
-	offset, limit, applyWindow := contentWindowForToolResult(
-		eventID,
-		loaded.ToolCallID,
-		contentWindow,
-	)
-	if applyWindow {
-		sliced, offset, returned, truncated := sliceContentByBytes(
-			text,
-			offset,
-			limit,
-		)
-		if truncated || offset > 0 {
-			loaded.Content = sliced
-		} else if loaded.ToolName != "" {
-			loaded.Content = loaded.ToolName + ": " + text
-		} else {
-			loaded.Content = sliced
+		if len(first) < limit && len(first) < size {
+			if w.remaining == nil {
+				w.remaining = make(map[int][]model.ContentPart)
+			}
+			w.remaining[len(w.messages)] = rest
 		}
-		loaded.ContentOffset = offset
-		loaded.ReturnedBytes = returned
-		loaded.ContentTruncated = truncated
-		return loaded, true
+		w.messages = append(w.messages, LoadedSessionMessage{
+			EventID: evt.ID, Role: model.RoleTool, Created: entry.CreatedAt,
+			ToolCallID: strings.TrimSpace(msg.ToolID), ToolName: strings.TrimSpace(msg.ToolName),
+			Content: first, ContentBytes: size,
+		})
 	}
-	if loaded.ToolName != "" {
-		loaded.Content = loaded.ToolName + ": " + text
-	}
-	return loaded, true
+	return len(w.messages) > before
 }
 
-func visibleMessageText(msg model.Message) string {
-	text := strings.TrimSpace(msg.Content)
-	if text != "" || len(msg.ContentParts) == 0 {
-		return text
+// Count the same trimmed text and separators as message.HistoryText without
+// materializing the full body.
+func previewToolBody(msg *model.Message) (first string, size int, rest []model.ContentPart) {
+	if text := strings.TrimSpace(msg.Content); text != "" {
+		return text, len(text), nil
 	}
-	var parts []string
-	for _, part := range msg.ContentParts {
+	for i, part := range msg.ContentParts {
 		if part.Text == nil {
 			continue
 		}
-		partText := strings.TrimSpace(*part.Text)
-		if partText == "" {
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
 			continue
 		}
-		parts = append(parts, partText)
+		if size == 0 {
+			first, rest = text, msg.ContentParts[i+1:]
+		} else {
+			size++ // Newline between visible parts.
+		}
+		size += len(text)
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n"))
+	return first, size, rest
 }
 
-func contentWindowForToolResult(
-	eventID, toolCallID string,
-	window loadContentWindow,
-) (int, int, bool) {
-	if window.AnchorEventID == "" && window.ToolCallID == "" {
-		return 0, 0, false
+func toolPreviewPrefix(first string, rest []model.ContentPart, limit int) string {
+	var out strings.Builder
+	out.Grow(limit)
+	out.WriteString(first)
+	for _, part := range rest {
+		if part.Text == nil {
+			continue
+		}
+		text := strings.TrimSpace(*part.Text)
+		if text == "" {
+			continue
+		}
+		out.WriteByte('\n')
+		out.WriteString(text[:min(len(text), limit-out.Len())])
+		if out.Len() == limit {
+			break
+		}
 	}
-	if isAnchorToolResult(eventID, toolCallID, window) {
-		return window.Offset, window.Limit, true
-	}
-	if window.AnchorEventID == "" {
-		return 0, 0, false
-	}
-	return 0, window.Limit, true
+	return out.String()
 }
 
-func isAnchorToolResult(
-	eventID, toolCallID string,
-	window loadContentWindow,
-) bool {
-	if window.ToolCallID != "" && toolCallID != window.ToolCallID {
-		return false
+// Spend the shortest results first so unused bytes go to longer results.
+// Sorting indices keeps the messages in their original conversation order.
+func (w *windowMessages) shareToolBudget(results []int, offset, budget, limit int) {
+	if len(results) == 0 {
+		return
 	}
-	if window.AnchorEventID != "" && eventID != window.AnchorEventID {
-		return false
+	sort.SliceStable(results, func(i, j int) bool {
+		return w.messages[results[i]].ContentBytes < w.messages[results[j]].ContentBytes
+	})
+	for i, index := range results {
+		msg := &w.messages[index]
+		share := min(limit, budget/(len(results)-i))
+		if rest := w.remaining[index]; len(rest) > 0 && share > len(msg.Content) {
+			// Keep one byte of lookahead for a split UTF-8 rune.
+			msg.Content = toolPreviewPrefix(msg.Content, rest, min(share+1, msg.ContentBytes))
+		}
+		start := clampUTF8Boundary(msg.Content, offset)
+		end := clampUTF8Boundary(msg.Content, start+share)
+		msg.Content = msg.Content[start:end]
+		msg.ContentOffset = start
+		msg.ReturnedBytes = end - start
+		msg.ContentTruncated = msg.ReturnedBytes < msg.ContentBytes
+		budget -= msg.ReturnedBytes
 	}
-	return true
 }
 
 func sliceContentByBytes(

@@ -62,6 +62,18 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 	}
 }
 
+func TestReadWebSearchInCompletedResponse(t *testing.T) {
+	for _, status := range []string{"", "completed", "failed", "incomplete", "searching", "in_progress", "vendor_status"} {
+		raw := `{"type":"web_search_call","id":"ws","status":"` + status + `","action":{"type":"open_page","url":"https://example.org"}}`
+		items, err := ReadCompleted(json.RawMessage("[" + raw + "]"))
+		require.NoError(t, err, "status %q", status)
+		require.Len(t, items, 1)
+		require.Equal(t, WebSearchCall, items[0].Type)
+		require.Equal(t, status, items[0].Status)
+		require.Equal(t, raw, string(items[0].Raw))
+	}
+}
+
 func TestReadToolSearchRequiresConsumerSupport(t *testing.T) {
 	const call = `{"type":"tool_search_call","execution":"client","call_id":"s","arguments":{"query":"invoice"}}`
 	const result = `{"type":"tool_search_output","execution":"client","call_id":"s","tools":[],"future":9007199254740993}`

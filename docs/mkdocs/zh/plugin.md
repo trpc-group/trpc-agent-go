@@ -363,7 +363,7 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 ### 错误处理
 
 - agent/model/tool 回调返回 error 会让本次运行失败（错误返回给调用方）。
-- `OnEvent` 返回 error 时，Runner 会记录日志并继续使用原始事件。
+- `OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件。
 
 ### 并发（很重要）
 
@@ -403,6 +403,8 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 
 - `OnEvent`：Runner 发出每一个事件时都会调用（包括 runner completion 事件）。你可以
   原地修改事件，或者返回一个新的事件作为替代。
+  在 `OnEvent` 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
+  LLM 流程会结束，不会消费队列中的追问或再次调用模型。
 
 ### Runner 完成 Hook
 

@@ -490,8 +490,7 @@ func withOneShotClient[T any](
 
 // operationContextError keeps the original error text and unwrap chain while
 // restoring cancellation or deadline identity from the active operation
-// context. trpc-mcp-go formats some HTTPReqHandler failures with %v, which
-// otherwise drops errors.Is matches for those sentinels.
+// context when a handler returns an error that does not wrap ctx.Err().
 type operationContextError struct {
 	err      error
 	canceled bool

@@ -202,10 +202,11 @@ a positive token count. The effective budget is still capped by the model
 context window and any provider-specific input budget. If the context window
 cannot be resolved, the existing 8192-token fallback window applies. A value
 of zero or less restores the automatic budget; the last configured value wins.
-The budget covers the estimated input tokens of the complete summary request,
-including prompts, conversation, and tool schemas. It applies to both
-standalone and cache-safe fork requests and does not change the trigger
-threshold or the summary output limit.
+The estimate includes prompts, conversation, and tool schemas on the request.
+It excludes model-level tools added later by an adapter, such as Responses
+Web Search on a cache-safe fork. Allow headroom for their cost on your endpoint.
+The budget applies to both standalone and cache-safe fork requests and does
+not change the trigger threshold or the summary output limit.
 
 ```go
 summarizer := summary.NewSummarizer(

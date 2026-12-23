@@ -7,7 +7,7 @@
 //
 //
 
-// Package main runs a minimal ACP client for the stdio MCP example.
+// Package main runs a minimal ACP client for the mixed stdio and HTTP MCP example.
 package main
 
 import (
@@ -25,10 +25,12 @@ import (
 )
 
 const (
-	defaultPrompt = "Call the MCP tool named demo_greet. " +
-		"Then answer with the exact greeting it returns."
-	mcpServerName = "demo"
-	greeting      = "hello from the ACP stdio MCP example"
+	defaultPrompt = "Call both MCP tools named local_greet and remote_greet. " +
+		"Then answer with the exact greetings they return."
+	stdioMCPServerName = "local"
+	httpMCPServerName  = "remote"
+	stdioGreeting      = "hello from the ACP stdio MCP example"
+	httpGreeting       = "hello from the ACP HTTP MCP example"
 )
 
 type exampleClient struct{}
@@ -51,6 +53,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	mcpServers, cleanupMCP := newExampleMCPServers()
+	defer cleanupMCP()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -83,22 +88,13 @@ func run() error {
 	}
 
 	fmt.Printf(
-		"[client] session/new: creating session with stdio MCP server %q\n",
-		mcpServerName,
+		"[client] session/new: creating session with stdio MCP server %q and HTTP MCP server %q\n",
+		stdioMCPServerName,
+		httpMCPServerName,
 	)
 	session, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{
-		Cwd: dir,
-		McpServers: []acpsdk.McpServer{{
-			Stdio: &acpsdk.McpServerStdio{
-				Name:    mcpServerName,
-				Command: "go",
-				Args:    []string{"run", "./mcpserver"},
-				Env: []acpsdk.EnvVariable{{
-					Name:  "ACP_EXAMPLE_MCP_GREETING",
-					Value: greeting,
-				}},
-			},
-		}},
+		Cwd:        dir,
+		McpServers: mcpServers,
 	})
 	if err != nil {
 		return fmt.Errorf("create ACP session: %w", err)
