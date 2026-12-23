@@ -14,6 +14,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	sdkresponses "github.com/openai/openai-go/v3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -33,10 +35,15 @@ import (
 func main() {
 	modelName := flag.String("model", "gpt-5", "OpenAI model name")
 	streaming := flag.Bool("streaming", true, "Enable streaming responses")
+	webSearch := flag.Bool("web-search", false, "Allow provider web search and show citations")
 	flag.Parse()
 
 	// The SDK reads OPENAI_API_KEY and OPENAI_BASE_URL.
-	chatModel := responses.New(*modelName)
+	var opts []responses.Option
+	if *webSearch {
+		opts = append(opts, responses.WithHostedTools(responses.WebSearch{}))
+	}
+	chatModel := responses.New(*modelName, opts...)
 	chatAgent := llmagent.New(
 		"responses-chat",
 		llmagent.WithModel(chatModel),
@@ -74,14 +81,14 @@ func main() {
 			log.Printf("run: %v", err)
 			continue
 		}
-		printEvents(os.Stdout, ch, *streaming)
+		printEvents(os.Stdout, ch, *streaming, *webSearch)
 	}
 	if err := scanner.Err(); err != nil {
 		log.Printf("read input: %v", err)
 	}
 }
 
-func printEvents(w io.Writer, ch <-chan *event.Event, streaming bool) {
+func printEvents(w io.Writer, ch <-chan *event.Event, streaming, webSearch bool) {
 	fmt.Fprint(w, "Assistant: ")
 	var streamedText strings.Builder
 	for evt := range ch {
@@ -110,6 +117,36 @@ func printEvents(w io.Writer, ch <-chan *event.Event, streaming bool) {
 		}
 		if evt.IsFinalResponse() {
 			fmt.Fprintln(w)
+			if webSearch {
+				printWebSearch(w, choice.Message.ProviderData)
+			}
+		}
+	}
+}
+
+// Read the completed native output without printing private reasoning or
+// treating search actions as local function calls.
+func printWebSearch(w io.Writer, data *model.ProviderData) {
+	if data == nil || data.Protocol != "openai.responses" {
+		return
+	}
+	var items []sdkresponses.ResponseOutputItemUnion
+	if err := json.Unmarshal(data.Payload, &items); err != nil {
+		fmt.Fprintf(w, "Cannot read search details: %v\n", err)
+		return
+	}
+	for _, item := range items {
+		switch v := item.AsAny().(type) {
+		case sdkresponses.ResponseFunctionWebSearch:
+			fmt.Fprintf(w, "Web search: %s (%s)\n", v.Action.Type, v.Status)
+		case sdkresponses.ResponseOutputMessage:
+			for _, part := range v.Content {
+				for _, a := range part.Annotations {
+					if a.Type == "url_citation" {
+						fmt.Fprintf(w, "Citation [%d, %d): %q %s\n", a.StartIndex, a.EndIndex, a.Title, a.URL)
+					}
+				}
+			}
 		}
 	}
 }

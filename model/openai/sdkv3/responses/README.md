@@ -89,11 +89,66 @@ recovery contract.
   Read failures and EOF before a terminal event are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-The adapter projects messages, reasoning and function calls and handles
-[tool search](#tool-search). It also [retains unknown output items](#replaying-provider-records)
-for native replay. Audio/video input, background execution,
-approval interactions, `conversation`, and `previous_response_id` are outside
-this contract. Unsupported Chat-specific parameters fail validation.
+The adapter handles `message`, `reasoning`, `function_call`, [web search](#web-search)
+and [tool search](#tool-search). It also [retains unknown output items](#replaying-provider-records)
+for native replay. Audio/video input, other hosted tool integrations, background execution,
+approval interactions, `conversation`, `previous_response_id`, and provider compaction
+are outside this contract. Unsupported Chat-specific parameters fail validation.
+
+## Web search
+
+Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
+provider search the web. The zero value declares only `{"type":"web_search"}`.
+The provider executes the search. It requires no local tool registration,
+callback, or `function_call_output`. [Tool search](#tool-search) discovers
+local tools and can be enabled independently on the same model.
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+        SearchContextSize: "low",
+    }),
+)
+```
+
+- `Filters` accepts `AllowedDomains` and `BlockedDomains`. Omit the URL scheme.
+  `UserLocation` supplies an approximate location. Leave `ExternalWebAccess`
+  nil for the provider default, or pass a pointer to false for cache-only search.
+- `WebSearch.ExtraFields` supplies additional JSON keys on the tool itself.
+  `WithExtraFields` sets request fields. For example, use
+  `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
+  to require a web search for that request. A model-level choice applies to
+  each ordinary step. The provider validates values such as `SearchContextSize`.
+- A cache-safe summary fork keeps the parent's tool declarations for prefix
+  caching and sets `tool_choice` to `"none"` to override forced searches.
+  If the summarizer drops tools to fit its input budget, the adapter also
+  omits hosted tools. Standalone summaries, including retries after context
+  overflow, and tool-free finalization omit `tools` and `tool_choice`.
+- Disabling calls still leaves the retained declarations in the model input.
+  The summarizer estimates request tools before the adapter adds hosted tools.
+  Their token cost varies by model and endpoint. If needed, lower
+  `summary.WithRequestInputTokenBudget` to leave room for that cost.
+- The provider may use search queries derived from the conversation. Local
+  function permissions and callbacks do not intercept hosted searches.
+  Select a model without web search for runs that must not offer it.
+
+Streaming and non-streaming completions retain the ordered `web_search_call`
+items and `url_citation` annotations in `Message.ProviderData.Payload`.
+The adapter preserves the provider's search status, including `searching`
+or `in_progress` in a completed response. It replays the search items and
+citations with the original reasoning and answer even when a later
+request no longer offers web search. Use a root framework version whose
+Responses history reader recognizes `web_search_call` before deploying the adapter.
+
+The [chat example](../../../../examples/openairesponses/chat/main.go) decodes
+the payload as the SDK's output item array. Display citations as prominent,
+clickable links in the corresponding text. Their offsets refer to the original
+text, so avoid applying them to a rewritten answer. To also request the sources
+consulted during a search, set
+`responses.WithExtraFields(map[string]any{"include": []string{"web_search_call.action.sources"}})`.
+These sources can include pages the answer did not cite.
+See the [OpenAI web search guide](https://developers.openai.com/api/docs/guides/tools-web-search).
 
 ## Choosing a subset of tools
 
@@ -1029,6 +1084,10 @@ reports the HTTP status without exposing the raw response body.
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.
 Colon prefixes and backslash escapes are rejected. Managed model, input, tool,
 storage, and continuation fields stay protected.
+
+For example, setting `"tool_choice": "none"` for one request overrides a
+model default of `"tool_choice.type": "web_search"` without changing the
+declared tools. See [tool choice precedence](#choosing-a-subset-of-tools).
 
 The exact field `include` is additive, unlike other extra fields where a
 request value replaces a model value. A missing value, nil, or an empty list

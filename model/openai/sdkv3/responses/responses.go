@@ -37,6 +37,7 @@ type Model struct {
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
 	extraFields               map[string]any
+	hostedTools               hostedTools
 	toolSearch                toolSearchConfig
 }
 
@@ -66,6 +67,7 @@ func New(name string, opts ...Option) *Model {
 		crossModelReasoningPolicy: o.crossModelReasoningPolicy,
 		channelBufferSize:         o.channelBufferSize,
 		extraFields:               o.extraFields,
+		hostedTools:               o.hostedTools,
 		toolSearch:                o.toolSearch,
 	}
 }
@@ -136,11 +138,18 @@ func (m *Model) GenerateContent(
 	if err := validateRequest(request); err != nil {
 		return nil, err
 	}
+	// A hosted-only fork can have an empty request.Tools even when preserving
+	// the parent prefix. Use the summarizer's decision before planning tools.
+	preserveTools, summary := modelrequest.SummaryToolsFromContext(ctx)
+	if summary && !preserveTools {
+		ctx = modelrequest.WithToolsDisabled(ctx)
+	}
 	params, tools, err := m.buildParams(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	reqOpts := m.requestOptions(ctx, request)
+	disabled := modelrequest.ToolsDisabled(ctx) || (summary && len(params.Tools) == 0)
+	reqOpts := m.requestOptions(request, disabled, summary)
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -206,9 +215,8 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(ctx context.Context, request *model.Request) []option.RequestOption {
+func (m *Model) requestOptions(request *model.Request, disabled, summary bool) []option.RequestOption {
 	var opts []option.RequestOption
-	disabled := modelrequest.ToolsDisabled(ctx)
 	// A complete request choice is already in the typed parameters. Do not
 	// allow model-level JSON paths to patch it after serialization.
 	_, replaceChoice := request.ExtraFields[extraFieldToolChoice]
@@ -230,13 +238,14 @@ func (m *Model) requestOptions(ctx context.Context, request *model.Request) []op
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
-	// SDK options can reintroduce tool controls after serialization.
-	// During finalization, clear the Responses fields for tool declarations,
-	// tool choice, and parallel calls. The shared ExtraFields filter also
-	// recognizes keys from other APIs.
+	// Apply these controls last so SDK options and extra fields cannot
+	// force a tool call during finalization or summary generation.
 	if disabled {
 		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel(extraFieldToolChoice),
 			option.WithJSONDel("parallel_tool_calls"))
+	} else if summary {
+		// Keep the tool definitions in the cacheable prefix of a summary fork.
+		opts = append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
 	}
 	return opts
 }
