@@ -983,6 +983,18 @@ func TestSessionRecovery_SharedCancellationKeepsLiveCallerBudget(t *testing.T) {
 	followerCtx := context.WithValue(ctx, callerKey{}, "follower")
 	leaderReady, followerReady := make(chan struct{}), make(chan struct{})
 	startLeader, startFollower := make(chan struct{}), make(chan struct{})
+	followerJoined := make(chan struct{})
+	var registrations atomic.Int32
+	ts.sessionManager.reconnectDo = func(key string, fn func() (any, error)) (any, error, bool) {
+		// DoChan registers under the group's lock before returning. The leader's
+		// initialization stays blocked until the follower has joined that flight.
+		resultCh := ts.sessionManager.reconnectGroup.DoChan(key, fn)
+		if registrations.Add(1) == 2 {
+			close(followerJoined)
+		}
+		result := <-resultCh
+		return result.Val, result.Err, result.Shared
+	}
 	var leaderOnce, followerOnce sync.Once
 	var sharedFailures atomic.Int32
 	originalDebug, originalError := log.DebugfContext, log.ErrorfContext
@@ -1049,12 +1061,10 @@ func TestSessionRecovery_SharedCancellationKeepsLiveCallerBudget(t *testing.T) {
 		t.Fatal("leader did not start initialization")
 	}
 	close(startFollower)
-	// Allow the follower to join singleflight while initialization is blocked.
-	// The observed shared cancellation below prevents a false pass if it joins late.
 	select {
-	case <-time.After(50 * time.Millisecond):
+	case <-followerJoined:
 	case <-ctx.Done():
-		t.Fatal("caller budget expired before shared cancellation")
+		t.Fatal("follower did not join the shared initialization")
 	}
 	cancelLeader()
 	select {

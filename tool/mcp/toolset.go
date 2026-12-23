@@ -198,6 +198,9 @@ type mcpSessionManager struct {
 	connected                 bool
 	initialized               bool
 	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
+	// Tests may set this before concurrent use to observe shared-flight registration.
+	// A nil override preserves singleflight's synchronous execution and ownership.
+	reconnectDo func(string, func() (any, error)) (any, error, bool)
 }
 
 // newMCPSessionManager creates a new MCP session manager.
@@ -631,7 +634,11 @@ func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneratio
 	// Use singleflight to ensure only one reconnection happens at a time
 	// If multiple goroutines call this simultaneously, only one will execute,
 	// and others will wait for the result
-	result, err, _ := m.reconnectGroup.Do("reconnect", func() (any, error) {
+	do := m.reconnectGroup.Do
+	if m.reconnectDo != nil {
+		do = m.reconnectDo
+	}
+	result, err, _ := do("reconnect", func() (any, error) {
 		return m.doRecreateSession(ctx, failedGeneration)
 	})
 	reused, _ := result.(bool)
