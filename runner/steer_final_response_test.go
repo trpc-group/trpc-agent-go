@@ -19,6 +19,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
+	semconvtrace "trpc.group/trpc-go/trpc-agent-go/telemetry/semconv/trace"
 )
 
 // gatedFinalModel blocks each call until release is closed, then answers with
@@ -222,15 +223,40 @@ func (m *steerErrorStream) GenerateContentIter(
 
 func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
 	t.Run("rewrite before flow decision", func(t *testing.T) {
-		testSteerErrorRewrite(t, true)
+		testSteerErrorRewrite(t, true, nil)
 	})
 	// Let agent finalization and OnEvent run concurrently under -race.
 	t.Run("stream returns immediately", func(t *testing.T) {
-		testSteerErrorRewrite(t, false)
+		testSteerErrorRewrite(t, false, nil)
+	})
+	t.Run("empty choices", func(t *testing.T) {
+		testSteerErrorRewrite(t, false, []model.Choice{})
+	})
+	t.Run("tracing with existing content", func(t *testing.T) {
+		exporter := installGlobalAfterRunTestTracer(t)
+		reason := "content_filter"
+		original := testSteerErrorRewrite(t, false, []model.Choice{{
+			Message:      model.NewAssistantMessage("blocked"),
+			FinishReason: &reason,
+		}})
+		require.Len(t, original.Choices, 1)
+		require.Equal(t, "blocked", original.Choices[0].Message.Content)
+		require.NotNil(t, original.Choices[0].FinishReason)
+		require.Equal(t, "content_filter", *original.Choices[0].FinishReason)
+
+		var reasons []string
+		for _, span := range exporter.GetSpans() {
+			for _, attr := range span.Attributes {
+				if attr.Key == semconvtrace.KeyGenAIResponseFinishReasons {
+					reasons = append(reasons, attr.Value.AsStringSlice()...)
+				}
+			}
+		}
+		require.Contains(t, reasons, "content_filter")
 	})
 }
 
-func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
+func testSteerErrorRewrite(t *testing.T, waitForRewrite bool, choices []model.Choice) *event.Event {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -239,9 +265,10 @@ func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
 		sequentialModel: sequentialModel{
 			name: "steer-error",
 			responses: []*model.Response{{
-				ID:     "failed",
-				Object: model.ObjectTypeChatCompletion,
-				Done:   true,
+				ID:      "failed",
+				Object:  model.ObjectTypeChatCompletion,
+				Done:    true,
+				Choices: choices,
 				Error: &model.ResponseError{
 					Type: model.ErrorTypeAPIError, Message: "upstream failed",
 					Code: &code, Param: &param,
@@ -279,8 +306,9 @@ func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
 					}
 					defer close(m.rewritten)
 				}
-				if e.Choices != nil {
-					t.Error("expected the original nil choices before the rewrite")
+				if len(e.Choices) != len(choices) || (e.Choices == nil) != (choices == nil) {
+					t.Error("choices changed before the rewrite")
+					return e, nil
 				}
 				if e.Error.Code == nil || e.Error.Param == nil {
 					t.Error("missing error details before the rewrite")
@@ -288,7 +316,12 @@ func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
 				}
 				*e.Error.Code, *e.Error.Param = "redacted", "redacted"
 				e.Error = nil
-				e.Choices = []model.Choice{{Message: model.NewAssistantMessage("unavailable")}}
+				if len(e.Choices) == 0 {
+					e.Choices = []model.Choice{{Message: model.NewAssistantMessage("unavailable")}}
+				} else {
+					*e.Choices[0].FinishReason = "stop"
+					e.Choices[0].Message.Content = "unavailable"
+				}
 				return e, nil
 			})
 		},
@@ -327,6 +360,7 @@ func testSteerErrorRewrite(t *testing.T, waitForRewrite bool) {
 	require.NotNil(t, original.Error.Param)
 	require.Equal(t, "429", *original.Error.Code)
 	require.Equal(t, "input", *original.Error.Param)
+	return original
 }
 
 // isFlowStartEvent matches the empty event llmflow emits at the top of each

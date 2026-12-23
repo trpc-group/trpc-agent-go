@@ -403,8 +403,8 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 
 - `OnEvent`：Runner 发出每一个事件时都会调用（包括 runner completion 事件）。你可以
   原地修改事件，或者返回一个新的事件作为替代。
-  如果 `OnEvent` 将模型的终态错误改写为面向用户的普通回复，
-  `AfterAgent` 仍会收到原始错误，LLM 流程会结束，队列中的追问不会被消费。
+  在 `OnEvent` 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
+  LLM 流程会结束，不会消费队列中的追问或再次调用模型。
 
 ### Runner 完成 Hook
 

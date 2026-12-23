@@ -1627,17 +1627,7 @@ func (r *runner) processSingleAgentEvent(
 	if shouldPersistInterruptedAssistant(loop) {
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
-	// OnEvent may rewrite a terminal error in place while the flow, agent
-	// callbacks, and telemetry still read the original response.
-	if loop.invocation != nil && loop.invocation.Plugins != nil && agentEvent.IsTerminalError() {
-		out := *agentEvent
-		out.Response = agentEvent.Response.Clone()
-		if agentEvent.Choices == nil {
-			out.Choices = nil // Preserve null choices on the wire.
-		}
-		out.Error = cloneResponseError(agentEvent.Error)
-		agentEvent = &out
-	}
+	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,
@@ -1920,6 +1910,24 @@ func (r *runner) recordRunEvent(loop *eventLoopContext) {
 	defer handle.mu.Unlock()
 	handle.status.LastEventAt = time.Now()
 	handle.status.EventCount++
+}
+
+// OnEvent may rewrite a terminal error in place while the flow, agent
+// callbacks, and telemetry still read the original response.
+func cloneTerminalErrorForPlugins(invocation *agent.Invocation, e *event.Event) *event.Event {
+	if invocation == nil || invocation.Plugins == nil || !e.IsTerminalError() {
+		return e
+	}
+	out := *e
+	out.Response = e.Response.Clone()
+	if e.Choices == nil {
+		out.Choices = nil // Preserve null choices on the wire.
+	} else if len(out.Choices) > 0 {
+		// Keep the cloned provider data and isolate nested fields such as FinishReason.
+		out.Choices = cloneChoices(out.Choices)
+	}
+	out.Error = cloneResponseError(e.Error)
+	return &out
 }
 
 func (r *runner) applyEventPlugins(

@@ -382,9 +382,9 @@ the appropriate time in the caller.
 
 - `OnEvent`: runs for every event emitted by Runner (including runner completion
   events). You can mutate the event in place or return a replacement event.
-  If `OnEvent` rewrites a terminal model error as a user-facing reply,
-  `AfterAgent` still receives the original error and the LLM flow ends
-  without consuming queued follow-ups.
+  Rewriting a terminal model error as a user-facing reply in `OnEvent`
+  leaves the original error intact. The LLM flow stops without consuming
+  queued follow-ups or calling the model again.
 
 ### Runner completion hooks
 
