@@ -7395,7 +7395,7 @@ those values for the same header name.</p>
 with <code>llmagent.WithRefreshToolSetsOnRun(true)</code> or pre-load tools with
 <code>toolSet.Tools(ctx)</code> and pass them via <code>llmagent.WithTools(...)</code>.</p>
 <h3 id="session-reconnection-support">Session Reconnection Support</h3>
-<p>MCP ToolSet supports automatic session reconnection to recover from server restarts or session expiration.</p>
+<p>MCP ToolSet supports opt-in, bounded session recovery. Recovery is disabled by default.</p>
 <div class="language-go highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-33-1">1</a></span>
 <span class="normal"><a href="#__codelineno-33-2">2</a></span>
 <span class="normal"><a href="#__codelineno-33-3">3</a></span>
@@ -7403,23 +7403,61 @@ with <code>llmagent.WithRefreshToolSetsOnRun(true)</code> or pre-load tools with
 <span class="normal"><a href="#__codelineno-33-5">5</a></span>
 <span class="normal"><a href="#__codelineno-33-6">6</a></span>
 <span class="normal"><a href="#__codelineno-33-7">7</a></span>
-<span class="normal"><a href="#__codelineno-33-8">8</a></span>
-<span class="normal"><a href="#__codelineno-33-9">9</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1"></a><span class="c1">// SSE/Streamable HTTP transports support session reconnection</span>
-</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2"></a><span class="nx">sseToolSet</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">NewMCPToolSet</span><span class="p">(</span>
-</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">ConnectionConfig</span><span class="p">{</span>
-</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4"></a><span class="w">        </span><span class="nx">Transport</span><span class="p">:</span><span class="w"> </span><span class="s">"sse"</span><span class="p">,</span>
-</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5"></a><span class="w">        </span><span class="nx">ServerURL</span><span class="p">:</span><span class="w"> </span><span class="s">"http://localhost:8080/sse"</span><span class="p">,</span>
-</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6"></a><span class="w">        </span><span class="nx">Timeout</span><span class="p">:</span><span class="w">   </span><span class="mi">10</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Second</span><span class="p">,</span>
-</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7"></a><span class="w">    </span><span class="p">},</span>
-</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">WithSessionReconnect</span><span class="p">(</span><span class="mi">3</span><span class="p">),</span><span class="w"> </span><span class="c1">// Enable session reconnection with max 3 attempts</span>
-</span><span id="__span-33-9"><a id="__codelineno-33-9" name="__codelineno-33-9"></a><span class="p">)</span>
+<span class="normal"><a href="#__codelineno-33-8">8</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1"></a><span class="nx">toolSet</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">NewMCPToolSet</span><span class="p">(</span>
+</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">ConnectionConfig</span><span class="p">{</span>
+</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3"></a><span class="w">        </span><span class="nx">Transport</span><span class="p">:</span><span class="w"> </span><span class="s">"streamable"</span><span class="p">,</span>
+</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4"></a><span class="w">        </span><span class="nx">ServerURL</span><span class="p">:</span><span class="w"> </span><span class="s">"http://localhost:8080/mcp"</span><span class="p">,</span>
+</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5"></a><span class="w">        </span><span class="nx">Timeout</span><span class="p">:</span><span class="w">   </span><span class="mi">10</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Second</span><span class="p">,</span>
+</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6"></a><span class="w">    </span><span class="p">},</span>
+</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">WithSessionReconnect</span><span class="p">(</span><span class="mi">3</span><span class="p">),</span>
+</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8"></a><span class="p">)</span>
 </span></code></pre></div></td></tr></table></div>
-<p><strong>Reconnection Features:</strong></p>
-<ul>
-<li>🔄 <strong>Auto Reconnect</strong>: Automatically recreates session when connection loss or expiration is detected</li>
-<li>🎯 <strong>Independent Retries</strong>: Each tool call gets independent reconnection attempts</li>
-<li>🛡️ <strong>Conservative Strategy</strong>: Only triggers reconnection for clear connection/session errors to avoid infinite loops</li>
-</ul>
+<p>For Streamable HTTP (including <code>streamable_http</code>), <code>tools/call</code> and <code>tools/list</code>
+can recover a confirmed expired session: a single outgoing request must carry
+the current nonempty <code>Mcp-Session-Id</code>, and the SDK must report an actual HTTP 404
+through its known status error structure. The rejected request has not executed;
+a new client initializes without the old ID and retries within the configured
+bound. Every retry is classified separately: a 404 followed by response loss stops
+immediately. Local nil or disconnected clients can also recover before dispatch.
+After an initialization failure, only the current caller's cancellation ends
+recovery early. A shared initialization failure, including another caller's
+cancellation or an initialization-attempt timeout, consumes an attempt; a live
+caller can continue within its remaining configured budget. If attempts are exhausted, the error
+retains both the operation failure and the final initialization failure.</p>
+<p>EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
+and business errors mentioning session keywords do not trigger replacement or
+replay. <code>isError</code> tool results remain ordinary results. This restriction applies
+to listing too: replacing a client may DELETE a healthy remote session when
+<code>WithSessionTermination</code> is enabled, even though listing itself is read-only.
+A later listing can restore a confirmed expired session for future operations;
+it does not establish whether a previous failed tool executed.</p>
+<p>This intentionally tightens legacy substring-based recovery, including SSE and
+STDIO transport failures. Potentially dispatched tool failures retain SDK error
+causes and report execution uncertainty. Reconcile remote effects before deciding
+to invoke the tool again; session recovery provides no exactly-once guarantee.
+This warning also covers result-decoding failures: the server may have applied
+the tool's effects before returning a result the SDK cannot decode. Ordinary
+JSON-RPC business errors retain their original error messaging.</p>
+<p>Connection recovery and invocation replay are separate decisions. After an
+uncertain failure, a later independent call can use the same healthy session,
+restore a client reported as disconnected before dispatch, or recover its own
+confirmed session rejection. This does not complete or retry the failed
+invocation; reconcile its effects before submitting the same business operation
+again. EOF alone does not prove the session is unusable and does not schedule
+client replacement.</p>
+<p>SDK v0.0.21 does not synchronize legacy SSE stream closure with <code>GetState()</code>.
+Consequently, later calls may continue to fail on a closed SSE transport without
+automatic recovery. Fixing SDK connection-state reporting is deferred; this
+ToolSet does not infer disconnection from error text. Shared recovery still uses
+the leader's context; a live waiter with no remaining attempts can fail with the
+shared initialization error.</p>
+<p>Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
+and per-operation HTTP traces. Missing, changed, or duplicate session headers,
+missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
+status-like errors fail closed. Custom handlers must faithfully return responses.
+User headers, hooks, handler/factory options, and cleanup settings remain intact.
+Explicit SDK retries, handlers, and application/model retries are independent
+and can still execute a tool more than once.</p>
 <h3 id="dynamic-mcp-tool-discovery-llmagent-option">Dynamic MCP Tool Discovery (LLMAgent Option)</h3>
 <p>For MCP ToolSets, the list of tools on the server side can change over
 time (for example, when a new MCP tool is registered). To let an
@@ -10069,7 +10107,7 @@ explicitly at the right time.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 22, 2026 08:01:57 UTC">2026-12-22 08:01:57</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 23, 2026 03:22:57 UTC">2026-12-23 03:22:57</span>
   </span>
 
     

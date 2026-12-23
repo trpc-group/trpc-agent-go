@@ -7329,7 +7329,7 @@ Streamable HTTP 客户端才会尝试终止；无状态或无会话客户端、S
 <code>llmagent.WithRefreshToolSetsOnRun(true)</code>，或者先手动 <code>toolSet.Tools(ctx)</code>，
 再通过 <code>llmagent.WithTools(...)</code> 注入。</p>
 <h3 id="_29">会话重连支持</h3>
-<p>MCP ToolSet 支持自动会话重连，当服务器重启或会话过期时自动恢复连接。</p>
+<p>MCP ToolSet 支持显式启用、有次数限制的会话恢复，默认关闭。</p>
 <div class="language-go highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-33-1">1</a></span>
 <span class="normal"><a href="#__codelineno-33-2">2</a></span>
 <span class="normal"><a href="#__codelineno-33-3">3</a></span>
@@ -7337,23 +7337,46 @@ Streamable HTTP 客户端才会尝试终止；无状态或无会话客户端、S
 <span class="normal"><a href="#__codelineno-33-5">5</a></span>
 <span class="normal"><a href="#__codelineno-33-6">6</a></span>
 <span class="normal"><a href="#__codelineno-33-7">7</a></span>
-<span class="normal"><a href="#__codelineno-33-8">8</a></span>
-<span class="normal"><a href="#__codelineno-33-9">9</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1"></a><span class="c1">// SSE/Streamable HTTP 传输支持会话重连</span>
-</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2"></a><span class="nx">sseToolSet</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">NewMCPToolSet</span><span class="p">(</span>
-</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">ConnectionConfig</span><span class="p">{</span>
-</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4"></a><span class="w">        </span><span class="nx">Transport</span><span class="p">:</span><span class="w"> </span><span class="s">"sse"</span><span class="p">,</span>
-</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5"></a><span class="w">        </span><span class="nx">ServerURL</span><span class="p">:</span><span class="w"> </span><span class="s">"http://localhost:8080/sse"</span><span class="p">,</span>
-</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6"></a><span class="w">        </span><span class="nx">Timeout</span><span class="p">:</span><span class="w">   </span><span class="mi">10</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Second</span><span class="p">,</span>
-</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7"></a><span class="w">    </span><span class="p">},</span>
-</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">WithSessionReconnect</span><span class="p">(</span><span class="mi">3</span><span class="p">),</span><span class="w"> </span><span class="c1">// 启用会话重连，最多尝试3次</span>
-</span><span id="__span-33-9"><a id="__codelineno-33-9" name="__codelineno-33-9"></a><span class="p">)</span>
+<span class="normal"><a href="#__codelineno-33-8">8</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1"></a><span class="nx">toolSet</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">NewMCPToolSet</span><span class="p">(</span>
+</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">ConnectionConfig</span><span class="p">{</span>
+</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3"></a><span class="w">        </span><span class="nx">Transport</span><span class="p">:</span><span class="w"> </span><span class="s">"streamable"</span><span class="p">,</span>
+</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4"></a><span class="w">        </span><span class="nx">ServerURL</span><span class="p">:</span><span class="w"> </span><span class="s">"http://localhost:8080/mcp"</span><span class="p">,</span>
+</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5"></a><span class="w">        </span><span class="nx">Timeout</span><span class="p">:</span><span class="w">   </span><span class="mi">10</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Second</span><span class="p">,</span>
+</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6"></a><span class="w">    </span><span class="p">},</span>
+</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7"></a><span class="w">    </span><span class="nx">mcp</span><span class="p">.</span><span class="nx">WithSessionReconnect</span><span class="p">(</span><span class="mi">3</span><span class="p">),</span>
+</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8"></a><span class="p">)</span>
 </span></code></pre></div></td></tr></table></div>
-<p><strong>重连特性：</strong></p>
-<ul>
-<li>🔄 <strong>自动重连</strong>：检测到连接断开或会话过期时自动重建会话</li>
-<li>🎯 <strong>独立重试</strong>：每次工具调用独立计数，不会因早期失败影响后续调用</li>
-<li>🛡️ <strong>保守策略</strong>：仅针对明确的连接/会话错误触发重连，避免配置错误导致的无限循环</li>
-</ul>
+<p>Streamable HTTP（包括 <code>streamable_http</code>）上的 <code>tools/call</code> 和 <code>tools/list</code>
+可恢复已确认的过期会话：单次实际发送的请求必须携带当前非空 <code>Mcp-Session-Id</code>，
+且 SDK 通过已知状态错误结构报告真实 HTTP 404。该请求被拒绝而未执行，新的
+客户端不携带旧 ID 初始化，并在配置次数内重试。每次重试独立判断证据；404 后
+若响应丢失，立即停止重试。发送前本地 nil 或已断开的客户端也可恢复。
+初始化失败后，只有当前调用方自身取消才会提前终止恢复。共享初始化失败
+（包括其他调用方取消或单次初始化超时）消耗一次尝试；上下文仍有效的调用方可在剩余配置次数内
+继续恢复。次数耗尽时，错误同时保留原操作失败和最后一次初始化失败的原因。</p>
+<p>EOF、连接重置、broken pipe、响应丢失、HTTP 500、无会话 404、工具名称和业务
+错误中的会话关键词均不触发客户端替换或重放。<code>isError</code> 工具结果仍正常返回。
+列表查询也遵守该限制：启用 <code>WithSessionTermination</code> 时，替换客户端可能 DELETE
+健康远端会话。后续列表查询可以恢复已确认过期的会话，供未来操作使用；它不能
+证明此前失败的工具是否已执行。</p>
+<p>这是对旧字符串匹配恢复语义的有意收紧，也适用于 SSE 和 STDIO 的传输错误。
+可能已经发送的工具失败保留 SDK 错误原因，并提示执行结果可能不确定。再次
+调用前应核实远端副作用；会话恢复不保证恰好执行一次。
+结果解码失败也会提示执行结果可能不确定：服务端可能已产生副作用，随后返回
+SDK 无法解码的结果。正常 JSON-RPC 业务错误保留原有错误提示。</p>
+<p>连接恢复与工具重放分别判断。不确定失败后的独立新调用可以继续使用健康会话，
+在发送前恢复被报告为断开的客户端，或根据自身已确认的会话拒绝恢复。这不会
+完成或重试先前失败的调用；再次提交相同业务操作前应核实其副作用。EOF 本身
+不能证明会话不可用，也不会安排客户端替换。</p>
+<p>SDK v0.0.21 未将旧 SSE 流关闭同步到 <code>GetState()</code>，后续调用可能持续在已关闭
+的 SSE transport 上失败而无法自动恢复。SDK 状态同步修复留待后续处理，
+ToolSet 不根据错误文案推断断开。共享恢复仍使用领头调用方的上下文；若等待方
+已无剩余次数，即使其自身上下文有效，也可能因共享初始化失败而返回错误。</p>
+<p>判断依赖 SDK v0.0.21 旧协议非 SSE HTTP 状态错误结构和每次操作的 HTTP trace。
+缺失、修改或重复的会话头、缺失 trace、多次 HTTP 发送、未知错误包装和 handler
+伪造的状态文案均不允许恢复。自定义 handler 必须如实返回响应。用户请求头、
+钩子、handler/factory 选项和清理设置保持有效。显式 SDK 重试、handler 及
+应用/模型重试独立配置，仍可能导致工具执行多次。</p>
 <h3 id="mcp-llmagent">MCP 工具的动态发现与更新（LLMAgent 配置项）</h3>
 <p>对于 MCP 工具集，服务器端的工具列表是可以变化的（例如在运行
 过程中新增了一个 MCP 工具）。如果希望 LLMAgent 在<strong>每次调用</strong>
@@ -9742,7 +9765,7 @@ Agent 上分别配置：</p>
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月22日 08:01:57 UTC">2026-12-22 08:01:57</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月23日 03:22:57 UTC">2026-12-23 03:22:57</span>
   </span>
 
     
