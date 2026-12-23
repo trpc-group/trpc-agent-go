@@ -12,7 +12,6 @@ package gemini
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
@@ -21,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/genai"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
@@ -466,11 +466,10 @@ func (m *Model) handleStreamingResponse(
 }
 
 // A session can span processes, so a counter could reuse a pending call's ID.
-// Encoding 16 random bytes keeps the prefixed ID at 38 characters on replay.
+// Encoding all 16 UUID bytes without padding keeps the prefixed ID at 38 characters.
 func newFunctionCallID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	return "gemini_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:])
+	u := uuid.New()
+	return "gemini_call_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(u[:])
 }
 
 // convertContentBlock builds a single assistant message from Gemini Candidate.

@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	gomock "go.uber.org/mock/gomock"
@@ -2365,8 +2366,11 @@ func requireGeneratedFunctionCallID(t *testing.T, id string) {
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
 	raw, err := enc.DecodeString(suffix)
 	require.NoError(t, err)
-	require.Len(t, raw, 16)
-	require.Equal(t, suffix, enc.EncodeToString(raw))
+	parsed, err := uuid.FromBytes(raw)
+	require.NoError(t, err)
+	require.Equal(t, uuid.Version(4), parsed.Version())
+	require.Equal(t, uuid.RFC4122, parsed.Variant())
+	require.Equal(t, suffix, enc.EncodeToString(parsed[:]))
 }
 
 func TestModel_StreamingFunctionCallIDs(t *testing.T) {
