@@ -454,9 +454,14 @@ func (r *Recorder) Tailored() {
 }
 
 // ObserveUsage keeps the last complete input count. Some streams finish with
-// an extra timing-only or output-only usage frame.
+// an extra timing-only or output-only usage frame. Negative input counts
+// mark the snapshot incomplete and leave the previous valid count intact.
 func (r *Recorder) ObserveUsage(u *model.Usage) {
 	d := u.PromptTokensDetails
+	if u.PromptTokens < 0 || d.CacheReadTokens < 0 || d.CachedTokens < 0 || d.CacheCreationTokens < 0 {
+		r.result.Incomplete = true
+		return
+	}
 	if u.PromptTokens > 0 || d.CacheReadTokens > 0 || d.CachedTokens > 0 || d.CacheCreationTokens > 0 {
 		r.usage = u
 	}
@@ -490,10 +495,6 @@ func (r *Recorder) applyUsage(u model.Usage) {
 	read := d.CacheReadTokens
 	if read == 0 {
 		read = d.CachedTokens
-	}
-	if u.PromptTokens < 0 || read < 0 || d.CacheCreationTokens < 0 {
-		r.result.Incomplete = true
-		return
 	}
 	if read > 0 || d.CacheCreationTokens > 0 {
 		r.result.CacheReadTokens = &read

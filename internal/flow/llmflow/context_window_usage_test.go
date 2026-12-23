@@ -152,6 +152,27 @@ func TestContextWindowUsageLifecycle(t *testing.T) {
 	require.Len(t, got, observedCalls)
 }
 
+func TestContextWindowUsageCancellationBeforeDispatch(t *testing.T) {
+	callbacks := model.NewCallbacks().RegisterBeforeModel(func(
+		ctx context.Context, _ *model.BeforeModelArgs,
+	) (*model.BeforeModelResult, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return &model.BeforeModelResult{Context: ctx}, nil
+	})
+	f := New([]flow.RequestProcessor{
+		processor.NewInstructionRequestProcessor("system", ""),
+	}, nil, Options{ModelCallbacks: callbacks})
+	m := &mockModel{}
+	snapshots := 0
+	err := runWindowStep(t, f, m, agent.WithContextWindowUsage(nil, func(context.Context, agent.ContextWindowUsage) {
+		snapshots++
+	}))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, m.LastRequest())
+	require.Zero(t, snapshots)
+}
+
 type brokenCounter struct{ model.TokenCounter }
 
 func (brokenCounter) CountTokens(context.Context, model.Message) (int, error) { panic("unavailable") }
@@ -274,14 +295,13 @@ func TestContextWindowUsageMessageBudgets(t *testing.T) {
 	}
 }
 
-type toolCountErrorCounter struct{}
-
-func (toolCountErrorCounter) CountTokens(context.Context, model.Message) (int, error) {
-	return 0, errors.New("tool declaration count failed")
+type toolCountErrorCounter struct {
+	model.TokenCounter
+	err error
 }
 
-func (toolCountErrorCounter) CountTokensRange(context.Context, []model.Message, int, int) (int, error) {
-	return len("hello"), nil
+func (c toolCountErrorCounter) CountTokens(context.Context, model.Message) (int, error) {
+	return 0, c.err
 }
 
 func TestContextWindowUsageCompactionCountsTools(t *testing.T) {
@@ -318,10 +338,22 @@ func TestContextWindowUsageCompactionCountsTools(t *testing.T) {
 	require.False(t, decision.shouldCompact)
 	require.Equal(t, contextCompactionSkipReasonToolDeclarationsExceedWindow, decision.skipReason)
 
-	decision = syncCompactContextDecision(ctx, inv, req, 0.5, toolCountErrorCounter{})
-	require.Error(t, decision.err)
-	require.False(t, decision.shouldCompact)
-	require.Zero(t, decision.tokenCount)
+	failing := toolCountErrorCounter{TokenCounter: counter, err: errors.New("tool declaration count failed")}
+	for _, n := range []int{4999, 5000, 10001} {
+		req.Messages = []model.Message{model.NewUserMessage(strings.Repeat("x", n))}
+		decision = syncCompactContextDecision(ctx, inv, req, 0.5, failing)
+		require.NoError(t, decision.err)
+		require.Equal(t, n, decision.messageTokenCount)
+		require.Zero(t, decision.toolTokenCount)
+		require.Equal(t, n, decision.tokenCount)
+		require.Equal(t, n >= 5000, decision.shouldCompact)
+	}
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		failing.err = err
+		decision = syncCompactContextDecision(ctx, inv, req, 0.5, failing)
+		require.ErrorIs(t, decision.err, err)
+		require.False(t, decision.shouldCompact)
+	}
 }
 
 func TestContextWindowUsagePluginAndToolOrigins(t *testing.T) {

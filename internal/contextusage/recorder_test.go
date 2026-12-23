@@ -312,6 +312,43 @@ func TestPrepareMarksIncompleteForMissingDeclaration(t *testing.T) {
 	}
 }
 
+func TestObserveUsageRejectsNegativeInput(t *testing.T) {
+	ctx, r, inv := startUsageRecorder(t, &usageTestCounter{}, &model.Request{})
+	r.ObserveUsage(&model.Usage{PromptTokens: -1})
+	got := finalUsage(t, r, ctx, inv)
+	require.True(t, got.Incomplete)
+	require.Nil(t, got.PromptTokens)
+	require.Nil(t, got.InputTokens)
+}
+
+func TestObserveUsagePreservesLastValidInput(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		last       model.Usage
+		incomplete bool
+	}{
+		{"negative prompt", model.Usage{PromptTokens: -1}, true},
+		{"negative cache read", model.Usage{PromptTokensDetails: model.PromptTokensDetails{CacheReadTokens: -1}}, true},
+		{"negative cache creation", model.Usage{PromptTokensDetails: model.PromptTokensDetails{CacheCreationTokens: -1}}, true},
+		{"negative cached alias", model.Usage{
+			PromptTokens:          74,
+			PromptTokensDetails:   model.PromptTokensDetails{CacheReadTokens: 5, CachedTokens: -1},
+			PromptCacheAccounting: model.PromptCacheAccountingInclusive,
+		}, true},
+		{"output only", model.Usage{CompletionTokens: 8}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, r, inv := startUsageRecorder(t, &usageTestCounter{}, &model.Request{})
+			r.ObserveUsage(&model.Usage{PromptTokens: 42})
+			r.ObserveUsage(&tt.last)
+			got := finalUsage(t, r, ctx, inv)
+			require.Equal(t, tt.incomplete, got.Incomplete)
+			require.NotNil(t, got.InputTokens)
+			require.Equal(t, 42, *got.InputTokens)
+		})
+	}
+}
+
 func TestSkillResultResolvesToolNameFromCalls(t *testing.T) {
 	call := model.ToolCall{ID: "call-1", Function: model.FunctionDefinitionParam{Name: "skill_load"}}
 	stub := model.NewToolMessage("call-1", "", "loaded: calc")

@@ -2512,18 +2512,31 @@ func syncCompactContextDecision(
 	if counter == nil {
 		counter = summarytoken.Get()
 	}
-	estimate, err := imodelrequest.EstimateRequestInput(ctx, counter, req)
+	messageTokens, err := counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
 	if err != nil {
 		decision.err = err
 		return decision
 	}
-	decision.messageTokenCount = estimate.MessageTokens
-	decision.toolTokenCount = estimate.ToolTokens
-	// Visible tool declarations are sent to the model and consume context
-	// window tokens, so the compaction threshold must include them.
-	decision.tokenCount = estimate.TotalTokens
+	toolTokens, err := imodelrequest.EstimateToolDeclarationsTokens(ctx, counter, req.Tools)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			decision.err = ctxErr
+			return decision
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			decision.err = err
+			return decision
+		}
+		// A failed tool estimate must not suppress compaction when the
+		// messages alone reach the threshold.
+		log.DebugContext(ctx, "Tool token count failed, using only messages for context compaction")
+		toolTokens = 0
+	}
+	decision.messageTokenCount = messageTokens
+	decision.toolTokenCount = toolTokens
+	decision.tokenCount = messageTokens + toolTokens
 	switch {
-	case estimate.ToolTokens >= decision.contextWindow:
+	case toolTokens >= decision.contextWindow:
 		// Even an empty conversation cannot fit this tool surface; refreshing
 		// the summary cannot bring the request within the window.
 		decision.skipReason = contextCompactionSkipReasonToolDeclarationsExceedWindow
@@ -2966,13 +2979,13 @@ func (f *Flow) callLLM(
 		}
 		reportSummaryInjection(ctx, invocation, llmRequest)
 	}
-	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
+	seq, dispatched, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
 		// against the request as observed at that failure; do not also
 		// attach a seq finalizer.
 		reportInjection()
-		return ctx, nil, true, err
+		return ctx, nil, dispatched, err
 	}
 	// Eager GenerateContent has already mutated llmRequest. A lazy
 	// IterModel may tailor or drop the selected summary only while the
@@ -2991,7 +3004,7 @@ func (f *Flow) callLLM(
 	} else {
 		seq = withResponseSeqFinalizer(seq, reportInjection)
 	}
-	return ctx, seq, true, nil
+	return ctx, seq, dispatched, nil
 }
 
 func tokenTailoringCollapsedHistory(
@@ -3418,21 +3431,23 @@ func wrapBeforeModelCallbacksWithInvocation(
 	return &wrapped
 }
 
+// generateContentSeq reports whether it called a generation method, including
+// calls that returned an error before producing a response sequence.
 func (f *Flow) generateContentSeq(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
 	callModel model.Model,
-) (model.Seq[*model.Response], error) {
+) (model.Seq[*model.Response], bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if llmRequest == nil || len(llmRequest.Messages) == 0 {
-		return nil, errors.New(errMsgNoLLMMessages)
+		return nil, false, errors.New(errMsgNoLLMMessages)
 	}
 	if callModel != nil && providerdata.MessagesHaveData(llmRequest.Messages) {
 		if err := providerdata.ValidateHistory(llmRequest.Messages, callModel); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	ctx, span, started := startLatencySpan(
@@ -3451,7 +3466,7 @@ func (f *Flow) generateContentSeq(
 		finishLatencySpan(span, started, err)
 	}()
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if iterModel, ok := callModel.(model.IterModel); ok {
 		seq, genErr := iterModel.GenerateContentIter(ctx, llmRequest)
@@ -3463,12 +3478,12 @@ func (f *Flow) generateContentSeq(
 				invocation.AgentName,
 				err,
 			)
-			return nil, err
+			return nil, true, err
 		}
 		if seq == nil {
-			return nil, errors.New(errMsgNoModelResponse)
+			return nil, true, errors.New(errMsgNoModelResponse)
 		}
-		return normalizeResponseIDs(seq), nil
+		return normalizeResponseIDs(seq), true, nil
 	}
 
 	responseChan, genErr := callModel.GenerateContent(ctx, llmRequest)
@@ -3480,7 +3495,7 @@ func (f *Flow) generateContentSeq(
 			invocation.AgentName,
 			err,
 		)
-		return nil, err
+		return nil, true, err
 	}
 
 	return normalizeResponseIDs(func(yield func(*model.Response) bool) {
@@ -3489,7 +3504,7 @@ func (f *Flow) generateContentSeq(
 				return
 			}
 		}
-	}), nil
+	}), true, nil
 }
 
 func normalizeResponseIDs(seq model.Seq[*model.Response]) model.Seq[*model.Response] {
