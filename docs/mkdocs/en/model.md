@@ -2499,6 +2499,35 @@ result, use the exact ID from the call event, including for older sessions.
   resuming the latest checkpoint after a model error reuses those results.
   Explicitly replaying an earlier checkpoint can run the same tool again.
 
+### Web search
+
+Let the provider search the web with `responses.WithHostedTools(responses.WebSearch{})`.
+The model can choose when to search. The provider executes it and returns the answer
+and citations in the same response. You can also limit results to selected domains.
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+    }),
+)
+```
+
+The completed message retains `web_search_call` and the answer's URL citations in
+`Message.ProviderData.Payload`. The [chat example](https://github.com/trpc-group/trpc-agent-go/blob/main/examples/openairesponses/chat/main.go)
+shows how to read them with `-web-search`. Web search does not produce local
+`Message.ToolCalls`. Select a model without it when a user must not be offered web access.
+Use a root module that recognizes `web_search_call` for both new and saved messages.
+
+A cache-safe summary fork keeps tool definitions for prefix caching and sets
+`tool_choice` to `"none"`, overriding any forced search. If the fork drops tools
+to fit the input budget, the adapter also omits hosted tools. Standalone summaries
+and retries after a context overflow omit tools altogether.
+
+The [summary input budget](session/summary.md) excludes hosted tools added by the
+adapter. Retained definitions can consume context even with `tool_choice: "none"`.
+Use `summary.WithRequestInputTokenBudget` to leave headroom based on your model and endpoint.
+
 ### Restrict tool choice for a run
 
 If the agent has both `lookup_invoice` and `submit_expense`, allow the model
@@ -2680,9 +2709,9 @@ the [adapter README](https://github.com/trpc-group/trpc-agent-go/tree/main/model
 - Every request sends the full client-managed conversation. `store=false` is the default. `WithStore(true)` changes provider-side storage only. In ordinary `LLMAgent` and `Runner` use, application code does not read or edit `Message.ProviderData`. Treat that record as sensitive conversation state. Registering a Responses model that is never selected does not change a legacy session.
 - Downstream modules need a root release that contains `Message.ProviderData` and `Info.ProviderDataProtocol`; tool search also needs `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`, and `tool.ToolSetDescriber`, and the examples use `tool/deferred`. Publish the required root release before the adapter release. Repository-relative `replace` directives are for local development and are not inherited. `model.Message` and `model.Info` gained fields, so positional composite literals for those structs must use keyed fields even in applications that never select Responses.
 - Message JSON stores `Message.ProviderData` under `provider_data`, with `provider`, `model`, and `payload` keys. The payload is opaque to the framework. The `Info` JSON key is `ProviderDataProtocol` and is omitted when empty. The framework validates the record and the receiving adapter’s support for its protocol. Pending native actions require the original producer. Older framework versions may drop the unknown `provider_data` field when they rewrite a session, so do not route native sessions through older writers.
-- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than tool search, background execution, approval interactions, and provider compaction are outside this adapter. Unknown types in streamed done items or non-streaming output, including hosted-tool calls, cause an error. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
-- Function calls run through the framework's tool executor rather than OpenAI-hosted tools. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
-- In streaming mode, the adapter collects messages, tool calls, and reasoning items from `response.output_item.done` events in arrival order. Deltas are previews. If A is complete and B only has an argument delta, only A runs after a successful `response.completed`. The adapter ignores its `output` field. Text, calls, and encrypted reasoning sent only there are lost. For providers that send items only in the terminal event, use non-streaming mode.
+- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than web search and tool search, background execution, approval interactions, and provider compaction are outside this adapter. Unknown types in streamed done items or non-streaming output cause an error. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
+- Local function calls run through the framework's tool executor. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
+- In streaming mode, the adapter collects messages, web search records, tool calls, and reasoning items from `response.output_item.done` events in arrival order. Deltas are previews. If A is complete and B only has an argument delta, only A runs after a successful `response.completed`. The adapter ignores its `output` field. Text, calls, and encrypted reasoning sent only there are lost. For providers that send items only in the terminal event, use non-streaming mode.
 - The adapter skips undecodable SSE payloads. This tolerates non-JSON keepalives but can also lose text or individual calls. A decoded error or a disconnect before completion still prevents execution.
 - An unknown tool gets a not-found result under its original `call_id`, not a substitute from the terminal. A selected client search runs through the configured handler even if the terminal omits it. Without a handler, a streamed search alongside a registered ordinary function gets an empty `tool_search_output` and the function can still run. When tools are disabled, the search fails without invoking the handler.
 - History, callbacks, summaries, compatibility, recovery, module versioning, and release requirements are specified in the [Responses adapter README](https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md).

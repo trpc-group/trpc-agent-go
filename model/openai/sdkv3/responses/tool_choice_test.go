@@ -169,6 +169,33 @@ func TestInvalidAllowedToolsRejectedBeforeHTTP(t *testing.T) {
 	require.Zero(t, calls.Load())
 }
 
+func TestSummaryToolChoiceOverridesExtraFieldsAndSDKOptions(t *testing.T) {
+	ctx := modelrequest.WithSummaryGeneration(context.Background(), true)
+	req := &model.Request{
+		Messages:    []model.Message{model.NewUserMessage("Summarize")},
+		Tools:       map[string]tool.Tool{"lookup": stubTool{name: "lookup"}},
+		ExtraFields: map[string]any{"tool_choice.type": "function", "tool_choice.name": "lookup"},
+	}
+	sdk := WithOpenAIOptions(option.WithJSONSet("tool_choice", "required"))
+	got := captureRequestWithContext(ctx, t, req, sdk)
+	require.Len(t, got.body["tools"], 1)
+	require.Equal(t, "none", got.body["tool_choice"])
+	require.Equal(t, "lookup", req.ExtraFields["tool_choice.name"])
+
+	// A parent can have no tool definitions of its own.
+	req.Tools = nil
+	got = captureRequestWithContext(ctx, t, req, sdk)
+	require.NotContains(t, got.body, "tools")
+	require.NotContains(t, got.body, "tool_choice")
+
+	// A standalone retry must suppress even SDK-supplied declarations.
+	ctx = modelrequest.WithSummaryGeneration(context.Background(), false)
+	got = captureRequestWithContext(ctx, t, req, sdk, WithHostedTools(WebSearch{}),
+		WithOpenAIOptions(option.WithJSONSet("tools", []map[string]any{{"type": "web_search"}})))
+	require.NotContains(t, got.body, "tools")
+	require.NotContains(t, got.body, "tool_choice")
+}
+
 func TestDisabledToolsOverrideChoiceAndSDKOptions(t *testing.T) {
 	ctx := modelrequest.WithToolsDisabled(context.Background())
 	req := &model.Request{

@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -1630,7 +1631,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 	if budgetLimit > 0 && budgetLimit < result.budget {
 		result.budget = budgetLimit
 	}
-	prepared, preparedMode, err := s.prepareSummaryRequest(
+	prepared, preparedMode, preserveTools, err := s.prepareSummaryRequest(
 		ctx,
 		request,
 		mode,
@@ -1659,7 +1660,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 		if budgetLimit > 0 && budgetLimit < result.budget {
 			result.budget = budgetLimit
 		}
-		if fitErr := s.ensureSummaryRequestFits(
+		if _, fitErr := s.ensureSummaryRequestFits(
 			ctx,
 			request,
 			false,
@@ -1672,7 +1673,8 @@ func (s *sessionSummarizer) runSummaryAttempt(
 			return result
 		}
 		s.recordReportCall(ctx, request, result.mode)
-		responseChan, err = s.model.GenerateContent(ctx, request)
+		modelCtx := modelrequest.WithSummaryGeneration(ctx, preserveTools)
+		responseChan, err = s.model.GenerateContent(modelCtx, request)
 		if err != nil {
 			result.err = fmt.Errorf(
 				"failed to generate summary: %w",
@@ -1849,23 +1851,23 @@ func (s *sessionSummarizer) prepareSummaryRequest(
 	mode string,
 	input summaryPromptInput,
 	budget int,
-) (*model.Request, string, error) {
+) (prepared *model.Request, preparedMode string, preserveTools bool, err error) {
 	if mode == callModeStandalone {
 		bounded, err := s.buildBoundedStandaloneSummaryRequest(
 			ctx,
 			input,
 			budget,
 		)
-		return bounded, mode, err
+		return bounded, mode, false, err
 	}
-	fitErr := s.ensureSummaryRequestFits(
+	preserveTools, fitErr := s.ensureSummaryRequestFits(
 		ctx,
 		request,
 		true,
 		budget,
 	)
 	if fitErr == nil {
-		return request, mode, nil
+		return request, mode, preserveTools, nil
 	}
 
 	// Cache-safe forking is an optimization. When the parent prefix cannot be
@@ -1882,9 +1884,9 @@ func (s *sessionSummarizer) prepareSummaryRequest(
 		budget,
 	)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	return bounded, callModeStandalone, nil
+	return bounded, callModeStandalone, false, nil
 }
 
 func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
@@ -1987,31 +1989,38 @@ func summaryRequestFits(
 	return tokens <= budget, nil
 }
 
+// ensureSummaryRequestFits reports whether the local estimate allowed the
+// request to keep its tool prefix.
+// A fork without local tools can still inherit model-level declarations.
 func (s *sessionSummarizer) ensureSummaryRequestFits(
 	ctx context.Context,
 	request *model.Request,
 	compactToolPayloads bool,
 	budget int,
-) error {
+) (preserveTools bool, err error) {
 	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
-		return fmt.Errorf("count summary request tokens: %w", err)
+		return false, fmt.Errorf("count summary request tokens: %w", err)
 	}
 	if tokens <= budget {
-		return nil
+		return true, nil
 	}
 	if !compactToolPayloads {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"summary request input too large: estimated %d tokens exceeds budget %d",
 			tokens,
 			budget,
 		)
 	}
 
+	return false, compactSummaryTools(ctx, request, budget)
+}
+
+func compactSummaryTools(ctx context.Context, request *model.Request, budget int) error {
 	// A summary never calls tools. Once the cache-safe request is already too
 	// large, prefer correctness over preserving the tool schema cache key.
 	request.Tools = nil
-	tokens, err = countSummaryRequestTokens(ctx, request)
+	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
 		return fmt.Errorf("count summary request without tools: %w", err)
 	}
