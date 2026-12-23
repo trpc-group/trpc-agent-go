@@ -4968,7 +4968,9 @@ Runner 统一管理的生命周期点上。</p>
 <h3 id="event-hook">Event Hook 点</h3>
 <ul>
 <li><code>OnEvent</code>：Runner 发出每一个事件时都会调用（包括 runner completion 事件）。你可以
-  原地修改事件，或者返回一个新的事件作为替代。</li>
+  原地修改事件，或者返回一个新的事件作为替代。
+  在 <code>OnEvent</code> 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
+  LLM 流程会结束，不会消费队列中的追问或再次调用模型。</li>
 </ul>
 <h3 id="runner-hook">Runner 完成 Hook</h3>
 <ul>
@@ -6090,7 +6092,7 @@ JSON repair，校验发生在 repair 之后。无效 JSON，以及 <code>require
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月14日 03:55:28 UTC">2026-12-14 03:55:28</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月23日 09:28:28 UTC">2026-12-23 09:28:28</span>
   </span>
 
     
