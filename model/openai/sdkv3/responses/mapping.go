@@ -848,12 +848,18 @@ func functionToolParam(decl *tool.Declaration) (responses.FunctionToolParam, err
 	fn := responses.FunctionToolParam{
 		Name:       decl.Name,
 		Parameters: parameters,
-		Strict:     openai.Bool(false),
+		Strict:     openai.Bool(strictFunction(decl)),
 	}
 	if decl.Description != "" {
 		fn.Description = openai.String(decl.Description)
 	}
 	return fn, nil
+}
+
+// Responses has always sent an explicit false for unconfigured tools.
+// Apply the same default to both initial and search-loaded declarations.
+func strictFunction(decl *tool.Declaration) bool {
+	return decl.Strict != nil && *decl.Strict
 }
 
 // functionParameters returns the JSON schema sent for a function tool.

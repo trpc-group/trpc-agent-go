@@ -26,6 +26,7 @@ import (
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/declaration"
 	"trpc.group/trpc-go/trpc-agent-go/tool/deferred"
 )
 
@@ -163,6 +164,60 @@ func TestHostedToolSearchDeclaresDeferredToolsAndNamespaces(t *testing.T) {
 	   "parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
 	  {"type":"tool_search"}
 	]`, got.body["tools"])
+}
+
+func TestStrictFunctionDeclarationsAcrossToolSearch(t *testing.T) {
+	edit := func(d *tool.Declaration) {
+		if d.Name == "lookup" {
+			return
+		}
+		strict := true
+		d.Strict = &strict
+		d.InputSchema.Required = []string{"id"}
+		d.InputSchema.AdditionalProperties = false
+	}
+	req := &model.Request{
+		Messages: []model.Message{model.NewUserMessage("find orders")},
+		Tools: agentTools(t,
+			[]tool.Tool{declaration.Tool(searchTestTool{name: "status"}, edit)},
+			deferred.ToolSet(declaration.ToolSet(crmToolSet(), edit)),
+		),
+	}
+	plain := captureRequest(t, req)
+	requireJSONField(t, `[
+		{"type":"function","name":"crm_lookup","description":"Look up a customer.","strict":false,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
+		{"type":"function","name":"crm_orders","description":"List open orders.","strict":true,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+		{"type":"function","name":"status","strict":true,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}
+	]`, plain.body["tools"])
+
+	const namespace = `{"type":"namespace","name":"crm","description":"CRM tools for customers and orders.","tools":[
+		{"type":"function","name":"lookup","description":"Look up a customer.","defer_loading":true,"strict":false,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
+		{"type":"function","name":"orders","description":"List open orders.","defer_loading":true,"strict":true,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}]}`
+	hosted := captureRequest(t, req, WithHostedToolSearch())
+	requireJSONField(t, `[`+namespace+`,
+		{"type":"function","name":"status","strict":true,
+		 "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+		{"type":"tool_search"}
+	]`, hosted.body["tools"])
+
+	ctx := context.Background()
+	m := New("gpt-5", WithClientToolSearch(func(_ context.Context, search *ToolSearchRequest) ([]ToolSearchEntry, error) {
+		return search.Candidates, nil
+	}))
+	_, plan, err := m.buildParams(ctx, req)
+	require.NoError(t, err)
+	resp, err := projectRequestResponse(decodeResponse(t, clientSearchOutput), "gpt-5", plan)
+	require.NoError(t, err)
+	results, err := m.CompleteProviderActions(ctx, req, resp)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.JSONEq(t, `[{"type":"tool_search_output","execution":"client","call_id":"search_1","status":"completed",
+		"tools":[`+namespace+`]}]`, string(results[0].ProviderData.Payload))
 }
 
 func TestHostedToolSearchNamespaceDescriptionFallback(t *testing.T) {

@@ -281,13 +281,9 @@ func augmentDeclaration(orig *tool.Declaration, filterField string, allowedOps m
 	if orig == nil {
 		return nil
 	}
-	augmented := &tool.Declaration{
-		Name:        orig.Name,
-		Description: orig.Description,
-		// OutputSchema intentionally NOT copied: once toolpipe is active,
-		// the output may be the original result OR a ToolResult envelope.
-		// Keeping the original OutputSchema would mislead the model.
-	}
+	augmented := *orig
+	// The result may now be the original output or a ToolResult envelope.
+	augmented.OutputSchema = nil
 
 	if orig.InputSchema == nil {
 		augmented.InputSchema = &tool.Schema{
@@ -306,7 +302,7 @@ func augmentDeclaration(orig *tool.Declaration, filterField string, allowedOps m
 			augmented.InputSchema.Properties[filterField] = filterFieldSchema(allowedOps)
 		}
 	}
-	return augmented
+	return &augmented
 }
 
 // filterFieldSchema returns the schema for the filter field.
@@ -348,7 +344,8 @@ func filterFieldSchema(allowedOps map[OpType]bool) *tool.Schema {
 // a property added. Only nil or object-type schemas are safe.
 func canAugmentSchema(t tool.Tool) bool {
 	decl := t.Declaration()
-	if decl == nil {
+	// An optional filter property would change a strict input contract.
+	if decl == nil || (decl.Strict != nil && *decl.Strict) {
 		return false
 	}
 	schema := decl.InputSchema

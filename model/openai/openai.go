@@ -1789,13 +1789,15 @@ func (m *Model) convertTools(tools map[string]tool.Tool) []openai.ChatCompletion
 				parameters["properties"] = map[string]any{}
 			}
 		}
-		result = append(result, openai.ChatCompletionToolParam{
-			Function: openai.FunctionDefinitionParam{
-				Name:        declaration.Name,
-				Description: openai.String(buildToolDescription(declaration)),
-				Parameters:  parameters,
-			},
-		})
+		fn := openai.FunctionDefinitionParam{
+			Name:        declaration.Name,
+			Description: openai.String(buildToolDescription(declaration)),
+			Parameters:  parameters,
+		}
+		if declaration.Strict != nil {
+			fn.Strict = openai.Bool(*declaration.Strict)
+		}
+		result = append(result, openai.ChatCompletionToolParam{Function: fn})
 	}
 	return result
 }

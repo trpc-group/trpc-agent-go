@@ -314,12 +314,9 @@ func (t *NamedTool) Declaration() *tool.Declaration {
 		name = t.name + "_" + name
 	}
 
-	return &tool.Declaration{
-		Name:         name,
-		Description:  decl.Description,
-		InputSchema:  decl.InputSchema,
-		OutputSchema: decl.OutputSchema,
-	}
+	named := *decl
+	named.Name = name
+	return &named
 }
 
 // Original returns the underlying Tool instance wrapped by the NamedTool.

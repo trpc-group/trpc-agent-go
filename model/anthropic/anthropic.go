@@ -1090,29 +1090,43 @@ func convertTools(tools map[string]tool.Tool) []anthropic.ToolUnionParam {
 	var result []anthropic.ToolUnionParam
 	for _, t := range toolorder.SortedTools(tools) {
 		declaration := t.Declaration()
-		effectiveSchemaType := declaration.InputSchema.Type
+		input := declaration.InputSchema
+		if input == nil {
+			input = &tool.Schema{}
+		}
+		effectiveSchemaType := input.Type
 		// The Anthropic SDK marshals an empty type as "object". Use that
 		// effective type when normalizing properties so a typed nil map does
 		// not become JSON null for an implicit object schema.
 		if effectiveSchemaType == "" {
 			effectiveSchemaType = "object"
 		}
-		properties := declaration.InputSchema.Properties
+		properties := input.Properties
 		// Some Anthropic-compatible endpoints reject null properties for object schemas.
 		if effectiveSchemaType == "object" && properties == nil {
 			properties = map[string]*tool.Schema{}
 		}
-		result = append(result, anthropic.ToolUnionParam{
-			OfTool: &anthropic.ToolParam{
-				Name:        declaration.Name,
-				Description: anthropic.String(buildToolDescription(declaration)),
-				InputSchema: anthropic.ToolInputSchemaParam{
-					Type:       constant.Object(declaration.InputSchema.Type),
-					Properties: properties,
-					Required:   declaration.InputSchema.Required,
-				},
+		def := &anthropic.ToolParam{
+			Name:        declaration.Name,
+			Description: anthropic.String(buildToolDescription(declaration)),
+			InputSchema: anthropic.ToolInputSchemaParam{
+				Type:       constant.Object(input.Type),
+				Properties: properties,
+				Required:   input.Required,
 			},
-		})
+		}
+		if declaration.Strict != nil {
+			def.Strict = anthropic.Bool(*declaration.Strict)
+			// Preserve root constraints such as additionalProperties and
+			// $defs that the SDK's three schema fields cannot represent.
+			schema := *input
+			schema.Type = effectiveSchemaType
+			def.InputSchema = param.Override[anthropic.ToolInputSchemaParam](struct {
+				tool.Schema
+				Properties map[string]*tool.Schema `json:"properties"`
+			}{schema, properties})
+		}
+		result = append(result, anthropic.ToolUnionParam{OfTool: def})
 	}
 	return result
 }

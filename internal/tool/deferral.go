@@ -36,20 +36,26 @@ func WithDeferral(t tool.Tool, d *Deferral) tool.Tool {
 	if t == nil || d == nil {
 		return t
 	}
-	wrapped := &deferralTool{base: t, deferral: d}
+	return wrapConfiguredTool(&configuredTool{base: t, deferral: d})
+}
+
+// Share the execution methods of deferred tools and declaration edits without
+// advertising Call or StreamableCall on tools that lack those methods.
+func wrapConfiguredTool(wrapped *configuredTool) tool.Tool {
+	t := wrapped.base
 	callable, hasCallable := t.(tool.CallableTool)
 	streamable, hasStreamable := t.(tool.StreamableTool)
 	switch {
 	case hasCallable && hasStreamable:
-		return &callableStreamableDeferralTool{
-			deferralTool: wrapped,
-			callable:     callable,
-			streamable:   streamable,
+		return &callableStreamableConfiguredTool{
+			configuredTool: wrapped,
+			callable:       callable,
+			streamable:     streamable,
 		}
 	case hasCallable:
-		return &callableDeferralTool{deferralTool: wrapped, callable: callable}
+		return &callableConfiguredTool{configuredTool: wrapped, callable: callable}
 	case hasStreamable:
-		return &streamableDeferralTool{deferralTool: wrapped, streamable: streamable}
+		return &streamableConfiguredTool{configuredTool: wrapped, streamable: streamable}
 	default:
 		return wrapped
 	}
@@ -88,26 +94,31 @@ func toolSetIdentity(t tool.Tool) tool.Tool {
 	return nil
 }
 
-type deferralTool struct {
+type configuredTool struct {
 	base     tool.Tool
 	deferral *Deferral
+	edit     func(*tool.Declaration)
 }
 
-func (t *deferralTool) Declaration() *tool.Declaration {
-	return t.base.Declaration()
+func (t *configuredTool) Declaration() *tool.Declaration {
+	decl := t.base.Declaration()
+	if t.edit == nil || decl == nil {
+		return decl
+	}
+	return editDeclaration(decl, t.edit)
 }
 
-func (t *deferralTool) ToolMetadata() tool.ToolMetadata {
+func (t *configuredTool) ToolMetadata() tool.ToolMetadata {
 	return tool.MetadataOf(t.base)
 }
 
-func (t *deferralTool) IsConcurrencySafe() bool {
+func (t *configuredTool) IsConcurrencySafe() bool {
 	return tool.MetadataOf(t.base).ConcurrencySafe
 }
 
 // CheckPermission preserves tool-owned checks for callers that inspect the
 // wrapper directly instead of using ResolveSemantic.
-func (t *deferralTool) CheckPermission(ctx context.Context, req *tool.PermissionRequest) (tool.PermissionDecision, error) {
+func (t *configuredTool) CheckPermission(ctx context.Context, req *tool.PermissionRequest) (tool.PermissionDecision, error) {
 	if checker, ok := t.base.(tool.PermissionChecker); ok {
 		return checker.CheckPermission(ctx, req)
 	}
@@ -115,7 +126,7 @@ func (t *deferralTool) CheckPermission(ctx context.Context, req *tool.Permission
 }
 
 // SkipSummarization preserves the wrapped tool's completion preference.
-func (t *deferralTool) SkipSummarization() bool {
+func (t *configuredTool) SkipSummarization() bool {
 	if pref, ok := t.base.(interface{ SkipSummarization() bool }); ok {
 		return pref.SkipSummarization()
 	}
@@ -123,59 +134,62 @@ func (t *deferralTool) SkipSummarization() bool {
 }
 
 // StreamInner keeps stream routing separate from the StreamableTool interface.
-func (t *deferralTool) StreamInner() bool {
+func (t *configuredTool) StreamInner() bool {
 	return isReallyStreamable(t.base)
 }
 
-func (t *deferralTool) originalTool() tool.Tool {
+func (t *configuredTool) originalTool() tool.Tool {
 	return t.base
 }
 
 // Original lets extensions inspect the wrapped tool's execution capabilities.
-func (t *deferralTool) Original() tool.Tool {
+func (t *configuredTool) Original() tool.Tool {
 	return t.base
 }
 
 // ShouldDefer applies the configured decision to the wrapped tool.
-func (t *deferralTool) ShouldDefer(ctx context.Context) bool {
+func (t *configuredTool) ShouldDefer(ctx context.Context) bool {
+	if t.deferral == nil {
+		return tool.ShouldDefer(ctx, t.base)
+	}
 	return t.deferral.Defers(ctx, t.base)
 }
 
-type callableDeferralTool struct {
-	*deferralTool
+type callableConfiguredTool struct {
+	*configuredTool
 	callable tool.CallableTool
 }
 
-func (t *callableDeferralTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
+func (t *callableConfiguredTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	return t.callable.Call(ctx, jsonArgs)
 }
 
-type streamableDeferralTool struct {
-	*deferralTool
+type streamableConfiguredTool struct {
+	*configuredTool
 	streamable tool.StreamableTool
 }
 
-func (t *streamableDeferralTool) StreamableCall(
+func (t *streamableConfiguredTool) StreamableCall(
 	ctx context.Context,
 	jsonArgs []byte,
 ) (*tool.StreamReader, error) {
 	return t.streamable.StreamableCall(ctx, jsonArgs)
 }
 
-type callableStreamableDeferralTool struct {
-	*deferralTool
+type callableStreamableConfiguredTool struct {
+	*configuredTool
 	callable   tool.CallableTool
 	streamable tool.StreamableTool
 }
 
-func (t *callableStreamableDeferralTool) Call(
+func (t *callableStreamableConfiguredTool) Call(
 	ctx context.Context,
 	jsonArgs []byte,
 ) (any, error) {
 	return t.callable.Call(ctx, jsonArgs)
 }
 
-func (t *callableStreamableDeferralTool) StreamableCall(
+func (t *callableStreamableConfiguredTool) StreamableCall(
 	ctx context.Context,
 	jsonArgs []byte,
 ) (*tool.StreamReader, error) {

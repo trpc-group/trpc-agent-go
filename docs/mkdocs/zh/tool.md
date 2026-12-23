@@ -221,6 +221,52 @@ Function Tool 的入参 `req` 会自动生成对应的 JSON Schema（用于模�
 - **兼容**：也支持 `description:"..."` 作为字段描述（用于历史代码）；若同时配置 `jsonschema:"description=..."` 与 `description:"..."`，以 `jsonschema` 中的 `description` 为准。
 - **更灵活的 schema**：如果想完全自定义入参 schema（例如需要更复杂的 JSON Schema 结构/约束），可使用 `function.WithInputSchema(customInputSchema)` 跳过自动生成。
 
+### 按工具开启严格参数生成
+
+通过 `tool/declaration`，可以为已有工具或 ToolSet 中的部分成员设置 `Strict`。
+例如，`lookup_invoice` 只接受一个必填的字符串参数，可以在注册时指定对应的入参 Schema。
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/tool"
+    "trpc.group/trpc-go/trpc-agent-go/tool/declaration"
+)
+
+func strictInvoice(d *tool.Declaration) {
+    if d.Name != "lookup_invoice" {
+        return
+    }
+    strict := true
+    d.Strict = &strict
+    d.InputSchema = &tool.Schema{
+        Type: "object",
+        Properties: map[string]*tool.Schema{
+            "invoice_id": {Type: "string"},
+        },
+        Required: []string{"invoice_id"},
+        AdditionalProperties: false,
+    }
+}
+
+func configure(original tool.Tool, billingTools tool.ToolSet) (tool.Tool, tool.ToolSet) {
+    lookup := declaration.Tool(original, strictInvoice)
+    billing := declaration.ToolSet(billingTools, strictInvoice)
+    return lookup, billing
+}
+```
+
+自定义工具也可以直接在 `Declaration()` 返回的声明中设置 `Strict`。
+OpenAI Chat Completions、OpenAI Responses 和 Anthropic 适配器都会发送显式设置的
+`true` 或 `false`。未设置时沿用原有默认行为，Responses 发送 `false`，包括通过
+Tool Search 加载的工具，另外两个适配器省略该字段。具体支持情况取决于模型端点。
+
+请确保 Schema 符合目标端点的要求，且工具能处理相应的入参。框架不会自动改写可选字段，
+也不会在本地强制校验参数。为避免向严格 Schema 添加可选的过滤参数，
+ToolPipe 会跳过显式设置了 `Strict: true` 的工具。
+
+每次读取声明时，编辑函数都会拿到一份副本。请确保它可以并发调用，且对同样的输入返回一致的结果。
+对 `Name` 的修改会被忽略。ToolSet 刷新后，新成员也会在 Agent 添加名称前缀之前应用同一份配置。
+
 ### Output Schema（返回值 schema）
 
 `FunctionTool` 和 `StreamableFunctionTool` 默认会根据输出类型自动生成 `Declaration.OutputSchema`。支持原生工具输出 schema 的模型适配器可以直接使用它；不支持原生字段的适配器可能把序列化后的 schema 追加到工具 description。对于工具数量较多，或输出结构较大且重复的 Agent，这会在每次包含这些工具的模型请求中增加较多输入 Token。

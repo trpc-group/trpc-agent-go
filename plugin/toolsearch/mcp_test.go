@@ -21,6 +21,7 @@ import (
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/declaration"
 	"trpc.group/trpc-go/trpc-agent-go/tool/deferred"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
@@ -154,6 +155,20 @@ func TestMCPToolbox_LaterListingSurfacesNewTools(t *testing.T) {
 	// Second search: the new tool is picked up.
 	res := callSearch(t, ctx, p, toolSearchInput{Namespace: "weather"})
 	assert.Equal(t, []string{"mcp__weather__get_forecast"}, toolNames(res.Tools))
+}
+
+func TestMCPToolboxRenamedToolPreservesStrict(t *testing.T) {
+	original := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, function.WithName("lookup"))
+	edited := declaration.Tool(original, func(d *tool.Declaration) {
+		on := true
+		d.Strict = &on
+	})
+	renamed := newRenamedTool(edited, "tools").Declaration()
+	require.Equal(t, "mcp__tools__lookup", renamed.Name)
+	require.True(t, *renamed.Strict)
+	require.Equal(t, "lookup", edited.Declaration().Name)
 }
 
 func TestMCPToolbox_RenamedToolCallRoutesToOriginal(t *testing.T) {
