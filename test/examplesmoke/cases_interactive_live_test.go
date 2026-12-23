@@ -178,6 +178,9 @@ func cycleScored(exs []recordedExchange, out string) bool {
 			}
 			scored = false
 		}
+		// The demo prints all call IDs in a response before any of their scores.
+		var ids []string
+		var start int
 		for _, tc := range ex.ToolCalls {
 			if tc.Name != "record_score" {
 				continue
@@ -187,20 +190,30 @@ func cycleScored(exs []recordedExchange, out string) bool {
 			}
 			call := calls[0]
 			calls = calls[1:]
-			end := len(out)
-			if len(calls) > 0 {
-				end = calls[0][0]
-			}
-			match := decision.FindStringSubmatch(out[call[1]:end])
-			if tc.ID != out[call[2]:call[3]] || match == nil {
+			if tc.ID != out[call[2]:call[3]] {
 				return false
 			}
+			ids = append(ids, tc.ID)
+			start = call[1]
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		end := len(out)
+		if len(calls) > 0 {
+			end = calls[0][0]
+		}
+		matches := decision.FindAllStringSubmatch(out[start:end], -1)
+		if len(matches) != len(ids) {
+			return false
+		}
+		for j, match := range matches {
 			score, _ := strconv.Atoi(match[1])
 			continuing := strings.HasPrefix(match[2], "⚠️")
-			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], tc.ID, score, continuing) {
+			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], ids[j], score, continuing) {
 				return false
 			}
-			scored, passed = true, !continuing
+			scored, passed = true, passed || !continuing
 		}
 	}
 	return scored && len(calls) == 0

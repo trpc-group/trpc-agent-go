@@ -316,6 +316,30 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 		if cycleScored(append(exs, generate), more) {
 			t.Error("accepted a new generation without another score")
 		}
+		batch := []recordedExchange{
+			{StatusCode: 200, ToolCalls: []recordedToolCall{
+				{ID: "score-1", Name: "record_score"},
+				{ID: "score-b", Name: "record_score"},
+			}},
+			{StatusCode: 200, Messages: []recordedMessage{
+				{Role: "tool", ToolCallID: "score-1", Content: `{"score":81,"needs_improvement":true}`},
+				{Role: "tool", ToolCallID: "score-b", Content: `{"score":73,"needs_improvement":true}`},
+			}},
+			generate, second,
+		}
+		const headers = "   • record_score (ID: score-1)\n   • record_score (ID: score-b)\n🔄 Executing...\n"
+		scores := strings.TrimPrefix(more, call)
+		batched := headers + scores + strings.Replace(scores, "81/100", "73/100", 1) + final
+		if !cycleScored(batch, batched) {
+			t.Fatal("rejected two continuing scores followed by a passing iteration")
+		}
+		if cycleScored(batch, headers+scores+final) {
+			t.Error("accepted a missing score in a batch")
+		}
+		batch[1].Messages[1].ToolCallID = "unrelated"
+		if cycleScored(batch, batched) {
+			t.Error("accepted a batched result with the wrong call ID")
+		}
 	})
 
 	t.Run("guardrail_verified", func(t *testing.T) {
