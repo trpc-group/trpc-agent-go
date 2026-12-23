@@ -5,7 +5,8 @@
 This independent module shows how to use the OpenAI Responses adapter with
 `LLMAgent` and `Runner`. The adapter currently pins OpenAI SDK `v3.74.0`.
 
-- `chat` is a multi-turn conversation without tools.
+- `chat` is a multi-turn conversation. Add `-web-search` to let the provider
+  search the web and print search actions and URL citations on completion.
 - `tools` registers a local calculator and keeps one in-memory session across
   user messages.
 - `imagetool` uses `ToolResultMessages` to return a local image directly to
@@ -43,6 +44,7 @@ The OpenAI SDK reads the API key and base URL from the environment.
 | --- | --- | --- |
 | `-model` | Model name passed to `responses.New`. | `gpt-5`; `gpt-5.4` for `toolsearch` |
 | `-streaming` | Stream assistant text. | `true` |
+| `-web-search` | `chat` only. Allow web search on a supporting endpoint. | `false` |
 | `-mode` | `toolsearch` only. `server` runs hosted search, `client` uses keyword matching, and `semantic` uses embeddings. | `server` |
 
 `go run ./chat -help`, `go run ./tools -help`, and `go run ./toolsearch -help`
@@ -59,6 +61,9 @@ go run ./chat
 
 # Non-streaming chat.
 go run ./chat -streaming=false
+
+# Ask for a source, e.g. "Find the title of RFC 9110 on rfc-editor.org and cite it."
+go run ./chat -model gpt-5.4 -web-search
 
 # Streaming calculator. The default model is gpt-5.
 go run ./tools
@@ -77,6 +82,12 @@ go run ./toolsearch -mode semantic
 ```
 
 Type `/exit` to quit. An empty line is ignored.
+
+With `-web-search`, the model decides when to search. The [chat example](chat/main.go)
+shows each web action with the status reported by the provider, along with the
+title, URL, and character range of each citation. A user interface should render clickable
+inline links in the corresponding text part. See [Web search](../../model/openai/sdkv3/responses/README.md#web-search)
+for domain filters, forcing a search, and retrieving additional sources.
 
 In `tools`, use two separate turns in the same process:
 
@@ -331,7 +342,7 @@ The full contract is in the
   behavior for other agents are specified in the adapter contract.
 - This module does not demonstrate server-managed `previous_response_id` or
   `conversation` continuation, background responses, hosted tools other than
-  tool search, or approval flows.
+  tool search and web search, or approval flows.
 - Between completed turns, selecting another Responses model replays the saved
   native input. Selecting the built-in Chat Completions model sends the visible
   conversation and pairs each tool result with its call by ID. When this

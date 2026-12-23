@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -41,10 +42,27 @@ func TestPrintEventsCompletedText(t *testing.T) {
 			ch <- &event.Event{Response: &model.Response{Done: true, Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: tc.completed}}}}}
 			close(ch)
 			var out bytes.Buffer
-			printEvents(&out, ch, tc.streaming)
+			printEvents(&out, ch, tc.streaming, false)
 			if got := out.String(); got != tc.want {
 				t.Fatalf("printEvents() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPrintWebSearch(t *testing.T) {
+	var out bytes.Buffer
+	printWebSearch(&out, &model.ProviderData{
+		Protocol: "openai.responses",
+		Payload: json.RawMessage(`[
+			{"type":"reasoning","id":"rs","encrypted_content":"private"},
+			{"type":"web_search_call","status":"completed","action":{"type":"search","query":"Go"}},
+			{"type":"message","content":[{"type":"output_text","text":"Go","annotations":[
+				{"type":"url_citation","start_index":0,"end_index":2,"title":"Go","url":"https://go.dev"}]}]}
+		]`),
+	})
+	const want = "Web search: search (completed)\nCitation [0, 2): \"Go\" https://go.dev\n"
+	if got := out.String(); got != want {
+		t.Fatalf("printWebSearch() = %q, want %q", got, want)
 	}
 }

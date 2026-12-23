@@ -380,7 +380,7 @@ func isNilTool(t tool.Tool) bool {
 	return isNilToolValue(t) || isNilToolValue(itool.ResolveSemantic(t))
 }
 
-func isNilToolValue(t tool.Tool) bool {
+func isNilToolValue(t any) bool {
 	value := reflect.ValueOf(t)
 	return !value.IsValid() || (value.Kind() == reflect.Pointer && value.IsNil())
 }

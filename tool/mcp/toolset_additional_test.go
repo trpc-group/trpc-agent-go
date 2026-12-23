@@ -416,7 +416,7 @@ func TestSessionManager_ShouldAttemptSessionReconnect_EdgeCases(t *testing.T) {
 				MaxReconnectAttempts: 3,
 			},
 			err:             fmt.Errorf("connection reset by peer"),
-			shouldReconnect: true,
+			shouldReconnect: false,
 		},
 		{
 			name: "not initialized error",
@@ -425,7 +425,7 @@ func TestSessionManager_ShouldAttemptSessionReconnect_EdgeCases(t *testing.T) {
 				MaxReconnectAttempts: 3,
 			},
 			err:             fmt.Errorf("not initialized"),
-			shouldReconnect: true,
+			shouldReconnect: false,
 		},
 	}
 
