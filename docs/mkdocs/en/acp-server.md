@@ -242,9 +242,9 @@ HTTP header names are trimmed and must be valid HTTP field names; values must be
 
 All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.
 
-HTTP MCP clients enable the shared `tool/mcp.WithSessionReconnect(3)` policy. If the remote server expires a session, the client can initialize a new session and retry the operation within the same ACP session. Each failed operation allows at most three reconnection attempts. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.
+HTTP MCP clients enable the shared `tool/mcp.WithSessionReconnect(3)` policy. A confirmed HTTP 404 on a request carrying the current session ID permits initialization of a new session and a retry within the same ACP session. Each failed operation allows at most three reconnection attempts, and each attempt is classified independently. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.
 
-This shared policy also retries connection failures such as EOF and connection resets. A remote tool may already have executed before such a failure, so tools with side effects should tolerate repeated calls. Errors that do not match the shared reconnect policy, such as HTTP 500, are returned without reconnecting.
+Business errors, including messages containing `not initialized` or `session not found`, do not trigger client replacement, remote session deletion, or replay. EOF, connection resets, response loss, HTTP 500, and failures without sufficient session-rejection evidence are returned without reconnecting. A remote tool may already have executed before an uncertain failure; inspect its effects before deciding to invoke it again. Final ACP session close still attempts remote MCP session termination. Independently configured HTTP handlers, SDK retries, and application or model retries are outside this shared recovery policy.
 
 ## Client File Tools
 

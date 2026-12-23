@@ -9,7 +9,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/net v0.34.0
-	trpc.group/trpc-go/trpc-agent-go v1.13.1-0.20261222080157-304fac2eb25d
+	trpc.group/trpc-go/trpc-agent-go v1.13.1-0.20261223032257-e2976a5251b9
 	trpc.group/trpc-go/trpc-mcp-go v0.0.21
 )
 
