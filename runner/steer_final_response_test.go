@@ -11,6 +11,7 @@ package runner
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -18,6 +19,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
+	semconvtrace "trpc.group/trpc-go/trpc-agent-go/telemetry/semconv/trace"
 )
 
 // gatedFinalModel blocks each call until release is closed, then answers with
@@ -185,6 +187,180 @@ func TestRunner_SteerQueuedDuringTerminalErrorIsNotConsumed(t *testing.T) {
 	require.False(t, consumed, "follow-up was consumed after a terminal error")
 	require.Equal(t, 1, completions)
 	require.Empty(t, m.requests, "model was called again after a terminal error")
+}
+
+// When the channels are set, hold the stream open until the hook rewrites
+// the event so the flow makes its follow-up decision after the rewrite.
+type steerErrorStream struct {
+	sequentialModel
+	runner    Runner
+	yielded   chan struct{}
+	rewritten chan struct{}
+}
+
+func (m *steerErrorStream) GenerateContentIter(
+	ctx context.Context,
+	req *model.Request,
+) (model.Seq[*model.Response], error) {
+	responses, err := m.GenerateContent(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := EnqueueUserMessage(m.runner, "req", model.NewUserMessage("follow-up")); err != nil {
+		return nil, err
+	}
+	return func(yield func(*model.Response) bool) {
+		if !yield(<-responses) || m.rewritten == nil {
+			return
+		}
+		close(m.yielded)
+		select {
+		case <-m.rewritten:
+		case <-ctx.Done():
+		}
+	}, nil
+}
+
+func TestRunner_SteerStopsOnTerminalErrorRewrittenByOnEvent(t *testing.T) {
+	t.Run("rewrite before flow decision", func(t *testing.T) {
+		testSteerErrorRewrite(t, true, nil)
+	})
+	// Let agent finalization and OnEvent run concurrently under -race.
+	t.Run("stream returns immediately", func(t *testing.T) {
+		testSteerErrorRewrite(t, false, nil)
+	})
+	t.Run("empty choices", func(t *testing.T) {
+		testSteerErrorRewrite(t, false, []model.Choice{})
+	})
+	t.Run("tracing with existing content", func(t *testing.T) {
+		exporter := installGlobalAfterRunTestTracer(t)
+		reason := "content_filter"
+		original := testSteerErrorRewrite(t, false, []model.Choice{{
+			Message:      model.NewAssistantMessage("blocked"),
+			FinishReason: &reason,
+		}})
+		require.Len(t, original.Choices, 1)
+		require.Equal(t, "blocked", original.Choices[0].Message.Content)
+		require.NotNil(t, original.Choices[0].FinishReason)
+		require.Equal(t, "content_filter", *original.Choices[0].FinishReason)
+
+		var reasons []string
+		for _, span := range exporter.GetSpans() {
+			for _, attr := range span.Attributes {
+				if attr.Key == semconvtrace.KeyGenAIResponseFinishReasons {
+					reasons = append(reasons, attr.Value.AsStringSlice()...)
+				}
+			}
+		}
+		require.Contains(t, reasons, "content_filter")
+	})
+}
+
+func testSteerErrorRewrite(t *testing.T, waitForRewrite bool, choices []model.Choice) *event.Event {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	code, param := "429", "input"
+	m := &steerErrorStream{
+		sequentialModel: sequentialModel{
+			name: "steer-error",
+			responses: []*model.Response{{
+				ID:      "failed",
+				Object:  model.ObjectTypeChatCompletion,
+				Done:    true,
+				Choices: choices,
+				Error: &model.ResponseError{
+					Type: model.ErrorTypeAPIError, Message: "upstream failed",
+					Code: &code, Param: &param,
+				},
+			}},
+		},
+	}
+	if waitForRewrite {
+		m.yielded = make(chan struct{})
+		m.rewritten = make(chan struct{})
+	}
+	var after []*agent.AfterAgentArgs
+	display := &testPlugin{
+		name: "display-fallback",
+		reg: func(registry *plugin.Registry) {
+			registry.AfterAgent(func(
+				_ context.Context, args *agent.AfterAgentArgs,
+			) (*agent.AfterAgentResult, error) {
+				after = append(after, args)
+				return nil, nil
+			})
+			registry.OnEvent(func(
+				ctx context.Context,
+				_ *agent.Invocation,
+				e *event.Event,
+			) (*event.Event, error) {
+				if !e.IsTerminalError() || e.Response.ID != "failed" {
+					return e, nil
+				}
+				if waitForRewrite {
+					select {
+					case <-m.yielded:
+					case <-ctx.Done():
+						return e, ctx.Err()
+					}
+					defer close(m.rewritten)
+				}
+				if len(e.Choices) != len(choices) || (e.Choices == nil) != (choices == nil) {
+					t.Error("choices changed before the rewrite")
+					return e, nil
+				}
+				if e.Error.Code == nil || e.Error.Param == nil {
+					t.Error("missing error details before the rewrite")
+					return e, nil
+				}
+				*e.Error.Code, *e.Error.Param = "redacted", "redacted"
+				e.Error = nil
+				if len(e.Choices) == 0 {
+					e.Choices = []model.Choice{{Message: model.NewAssistantMessage("unavailable")}}
+				} else {
+					*e.Choices[0].FinishReason = "stop"
+					e.Choices[0].Message.Content = "unavailable"
+				}
+				return e, nil
+			})
+		},
+	}
+	m.runner = NewRunner("app", llmagent.New("agent", llmagent.WithModel(m)), WithPlugins(display))
+	defer m.runner.Close()
+	events, err := m.runner.Run(
+		ctx, "user", "session", model.NewUserMessage("first"), agent.WithRequestID("req"),
+	)
+	require.NoError(t, err)
+	var messages []string
+	var replyID string
+	var completions int
+	for e := range events {
+		if e.IsRunnerCompletion() {
+			completions++
+		} else if e.Response != nil {
+			for _, choice := range e.Choices {
+				require.Nil(t, e.Error)
+				replyID = e.ID
+				messages = append(messages, choice.Message.Content)
+			}
+		}
+	}
+	require.NoError(t, ctx.Err())
+	require.Len(t, m.Requests(), 1)
+	require.Equal(t, []string{"unavailable"}, messages)
+	require.Equal(t, 1, completions)
+	require.Len(t, after, 1)
+	require.ErrorContains(t, after[0].Error, "upstream failed")
+	original := after[0].FullResponseEvent
+	require.True(t, original.IsTerminalError())
+	require.NotEmpty(t, replyID)
+	require.Equal(t, original.ID, replyID)
+	require.NotNil(t, original.Error.Code)
+	require.NotNil(t, original.Error.Param)
+	require.Equal(t, "429", *original.Error.Code)
+	require.Equal(t, "input", *original.Error.Param)
+	return original
 }
 
 // isFlowStartEvent matches the empty event llmflow emits at the top of each
