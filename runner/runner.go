@@ -657,6 +657,7 @@ func (r *runner) Run(
 	}
 	finishRunnerLatencySpan(selectSpan, selectStarted, err)
 	if err != nil {
+		err = r.handleTurnAppendError(execCtx, sessionKey, sess, nil, consumedRoute, err)
 		execCancel()
 		return nil, err
 	}
@@ -683,6 +684,7 @@ func (r *runner) Run(
 	}
 	finishRunnerLatencySpan(resolveSpan, resolveStarted, err)
 	if err != nil {
+		err = r.handleTurnAppendError(execCtx, sessionKey, sess, nil, consumedRoute, err)
 		execCancel()
 		return nil, err
 	}
@@ -704,6 +706,7 @@ func (r *runner) Run(
 		ag,
 	)
 	if err != nil {
+		err = r.handleTurnAppendError(execCtx, sessionKey, sess, invocation, consumedRoute, err)
 		execCancel()
 		return nil, err
 	}

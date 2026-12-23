@@ -63,8 +63,11 @@ func RunAppendEventHooks(
 			return nil
 		}
 		err := allHooks[idx](ctx, func() error { return run(idx + 1) })
-		// An outer hook can still return an error after next succeeds.
-		if idx == len(hooks) && err == nil && ctx != nil && ctx.Context != nil && ctx.Event != nil {
+		// An outer hook can still return an error after next succeeds. Only
+		// record events the terminal append could have stored or queued; partial
+		// and invalid events are filtered out by session backends.
+		if idx == len(hooks) && err == nil && ctx != nil && ctx.Context != nil && ctx.Event != nil &&
+			ctx.Event.Response != nil && !ctx.Event.IsPartial && ctx.Event.IsValidContent() {
 			if accepted, ok := ctx.Context.Value(acceptedAppendsKey{}).(*sync.Map); ok {
 				accepted.Store(ctx.Event.ID, struct{}{})
 			}

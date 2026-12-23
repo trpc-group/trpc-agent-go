@@ -17,7 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	artifactinmemory "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -224,12 +226,18 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
 		name        string
 		opts        []agent.RunOption
 		skipFirst   bool
+		partial     bool
 		wantEvents  int
 		wantPending bool
 	}{
 		{name: "error after saving reply", wantEvents: 1},
 		{name: "error after saving rewritten input", opts: []agent.RunOption{rewrite}, wantEvents: 1},
 		{name: "skip first then fail", opts: []agent.RunOption{rewrite}, skipFirst: true, wantPending: true},
+		{
+			name:        "filtered partial event is not accepted",
+			partial:     true,
+			wantPending: true,
+		},
 		{
 			name:       "error after saving only seed history",
 			opts:       []agent.RunOption{agent.WithMessages([]model.Message{model.NewUserMessage("old")})},
@@ -239,13 +247,16 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(
-				func(_ *session.AppendEventContext, next func() error) error {
+				func(c *session.AppendEventContext, next func() error) error {
 					calls++
 					if tc.skipFirst {
 						if calls == 1 {
 							return nil
 						}
 						return appendErr
+					}
+					if tc.partial {
+						c.Event.IsPartial = true
 					}
 					require.NoError(t, next())
 					return appendErr
@@ -337,10 +348,12 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 		afterRead    bool
 		failRestore  bool
 		member       bool
+		wrapped      bool
 	}{
 		{name: "already appended part of the reply", partialWrite: true},
 		{name: "another turn set a route", newRoute: true},
 		{name: "another turn set a route after the recovery read", afterRead: true},
+		{name: "another turn set a route after the recovery read through externalization", afterRead: true, wrapped: true},
 		{name: "restore failed", failRestore: true},
 		{name: "member append failed before storing", member: true},
 		{name: "member stored part of the reply", member: true, partialWrite: true},
@@ -398,7 +411,15 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, svc.UpdateSessionState(ctx, key, routing))
 			}
-			r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+			var sessionSvc session.Service = svc
+			if tc.wrapped {
+				sessionSvc = externalization.Wrap(
+					svc,
+					artifactinmemory.NewService(),
+					externalization.Config{Enabled: true},
+				)
+			}
+			r := NewRunner(key.AppName, child, WithSessionService(sessionSvc), WithAwaitUserReplyRouting(true))
 			t.Cleanup(func() { require.NoError(t, r.Close()) })
 			rewrite := agent.WithUserMessageRewriter(func(
 				context.Context, *agent.UserMessageRewriteArgs,
