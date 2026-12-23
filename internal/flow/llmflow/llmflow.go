@@ -1524,7 +1524,21 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 			latencyResponseAttrs(response)...,
 		)
 	}
-	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
+	// OnEvent can turn a terminal error into a normal assistant reply in
+	// place. Keep the model error for the flow's follow-up decision and
+	// publish a separate response with the same event ID.
+	published := llmResponseEvent
+	if llmResponseEvent.IsTerminalError() {
+		// EmitEvent injects metadata only into the published copy.
+		agent.InjectIntoEvent(eventInvocation, llmResponseEvent)
+		out := *llmResponseEvent
+		out.Response = response.Clone()
+		if response.Choices == nil {
+			out.Choices = nil // Preserve null choices on the wire.
+		}
+		published = &out
+	}
+	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, published)
 	finishLatencySpan(emitSpan, emitStarted, nil)
 	return llmResponseEvent, sourceID
 }

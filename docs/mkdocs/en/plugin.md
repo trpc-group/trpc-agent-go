@@ -382,6 +382,8 @@ the appropriate time in the caller.
 
 - `OnEvent`: runs for every event emitted by Runner (including runner completion
   events). You can mutate the event in place or return a replacement event.
+  If the model returns a terminal error, rewriting it as a user-facing reply
+  in `OnEvent` still ends the LLM flow without consuming queued follow-ups.
 
 ### Runner completion hooks
 
