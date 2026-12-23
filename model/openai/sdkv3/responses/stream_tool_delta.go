@@ -25,6 +25,7 @@ type toolCallPreviews struct {
 }
 
 type toolCallPreview struct {
+	itemID string
 	callID string
 	name   string
 	index  int
@@ -60,7 +61,7 @@ func (p *toolCallPreviews) add(event *responses.ResponseStreamEventUnion, tools 
 	}
 	// output_index also counts reasoning and messages. ToolCall.Index counts
 	// only functions, in the order in which they were announced.
-	call := &toolCallPreview{callID: item.CallID, name: name, index: p.next}
+	call := &toolCallPreview{itemID: item.ID, callID: item.CallID, name: name, index: p.next}
 	p.next++
 	if item.ID != "" {
 		p.byID[item.ID] = call
@@ -70,22 +71,31 @@ func (p *toolCallPreviews) add(event *responses.ResponseStreamEventUnion, tools 
 	}
 }
 
-// A provider may omit one identifier. Never attach a fragment to a different
-// function when both are present but disagree.
+// A provider may first supply the item ID on a delta or completion. Bind it
+// once to the announced index without changing either existing association.
 func (p *toolCallPreviews) lookup(event *responses.ResponseStreamEventUnion, itemID string) *toolCallPreview {
 	if p == nil {
 		return nil
 	}
-	call := p.byID[itemID]
+	var call *toolCallPreview
 	if event.JSON.OutputIndex.Valid() {
-		indexed := p.byIndex[event.OutputIndex]
-		if itemID != "" && call != indexed {
-			return nil
-		}
-		call = indexed
+		call = p.byIndex[event.OutputIndex]
+	} else {
+		call = p.byID[itemID]
 	}
 	if call == nil || call.closed {
 		return nil
+	}
+	if itemID != "" && call.itemID != itemID {
+		if call.itemID != "" || p.byID[itemID] != nil {
+			return nil
+		}
+		if event.Type == eventResponseOutputItemDone && (event.Item.Type != outputTypeFunctionCall ||
+			(event.Item.CallID != "" && event.Item.CallID != call.callID)) {
+			return nil
+		}
+		call.itemID = itemID
+		p.byID[itemID] = call
 	}
 	return call
 }

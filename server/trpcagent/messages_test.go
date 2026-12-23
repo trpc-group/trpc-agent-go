@@ -259,6 +259,77 @@ func TestMessageCollectorGroupsChunksByResponseIDWhenInvocationMissing(t *testin
 	require.Equal(t, model.NewAssistantMessage("hello"), messages[1])
 }
 
+func TestMessageCollectorUsesCompletedToolCalls(t *testing.T) {
+	input := model.NewUserMessage("input")
+	call := func(id, args string) model.ToolCall {
+		return model.ToolCall{
+			ID: id, Type: "function",
+			Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(args)},
+		}
+	}
+	preview := call("b", `{"id":`)
+	completed := call("b", `{"id":9}`)
+	delta := func(text string, calls ...model.ToolCall) model.Message {
+		return model.Message{Content: text, ToolCalls: calls}
+	}
+	partial := delta("", preview)
+	answer := model.NewAssistantMessage("done")
+	final := model.Message{
+		Role:         model.RoleAssistant,
+		ToolCalls:    []model.ToolCall{completed},
+		ProviderData: &model.ProviderData{Protocol: "test", Payload: []byte(`[{"id":"fb"}]`)},
+	}
+	withText := final
+	withText.Content = "looking up"
+	for _, tc := range []struct {
+		name  string
+		delta model.Message
+		final model.Message
+		want  []model.Message
+	}{
+		{"incomplete arguments", partial, final, []model.Message{final}},
+		{"identical arguments keep provider data", delta("", completed), final, []model.Message{final}},
+		{"only b completed", delta("", call("a", "{}"), preview), final, []model.Message{final}},
+		{"repeated text", delta(withText.Content, preview), withText, []model.Message{withText}},
+		{"distinct text", delta("first", preview), final, []model.Message{model.NewAssistantMessage("first"), final}},
+		{"text only final", partial, answer, []model.Message{answer}},
+		{"empty completion", partial, model.NewAssistantMessage(""), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := newMessageCollector(input)
+			collector.addEvent(event.NewResponseEvent("inv", "writer", &model.Response{
+				ID: "r", Object: model.ObjectTypeChatCompletionChunk, IsPartial: true,
+				Choices: []model.Choice{{Delta: tc.delta}},
+			}))
+			collector.addEvent(event.NewResponseEvent("inv", "writer", &model.Response{
+				ID: "r", Object: model.ObjectTypeChatCompletion, Done: true,
+				Choices: []model.Choice{{Message: tc.final}},
+			}))
+			collector.flushAll()
+			require.Equal(t, append([]model.Message{input}, tc.want...), collector.messagesList())
+		})
+	}
+}
+
+func TestMessageCollectorKeepsDeltaOnlyCallsOnFinish(t *testing.T) {
+	collector := newMessageCollector(model.NewUserMessage("input"))
+	call := model.ToolCall{ID: "a", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte("{}")}}
+	collector.addEvent(event.NewResponseEvent("inv", "writer", &model.Response{
+		Object: model.ObjectTypeChatCompletionChunk, IsPartial: true,
+		Choices: []model.Choice{{Delta: model.Message{ToolCalls: []model.ToolCall{call}}}},
+	}))
+	collector.addEvent(event.NewResponseEvent("inv", "writer", &model.Response{
+		Object: model.ObjectTypeChatCompletionChunk, Done: true,
+		Choices: []model.Choice{{
+			Message:      model.Message{Role: model.RoleAssistant},
+			FinishReason: stringPtr("tool_calls"),
+		}},
+	}))
+	messages := collector.messagesList()
+	require.Len(t, messages, 2)
+	require.Equal(t, []model.ToolCall{call}, messages[1].ToolCalls)
+}
+
 func TestMessageCollectorMergesToolCallDeltasByIndex(t *testing.T) {
 	collector := newMessageCollector(model.NewUserMessage("input"))
 	index := 0

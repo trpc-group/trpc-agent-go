@@ -134,8 +134,10 @@ func handleStreamEvent(
 	case eventResponseOutputItemAdded:
 		acc.previews.add(event, acc.tools)
 	case eventResponseFunctionArgsDelta:
-		call := acc.previews.lookup(event, event.ItemID)
-		if call != nil && event.Delta != "" && strings.HasPrefix(event.JSON.Delta.Raw(), `"`) {
+		if event.Delta == "" || !strings.HasPrefix(event.JSON.Delta.Raw(), `"`) {
+			return true
+		}
+		if call := acc.previews.lookup(event, event.ItemID); call != nil {
 			partial := projectPartial(modelName, acc, "", "")
 			partial.Choices[0].Delta.ToolCalls = []model.ToolCall{call.fragment(event.Delta)}
 			return emit(partial)

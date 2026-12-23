@@ -88,3 +88,5 @@ curl -sS http://127.0.0.1:8080/trpc-agent/v1/apps/calculator/runs \
 ```
 
 `profile` 字段可选。未传入 profile 时，Runner 按 Agent 当前配置执行；传入 profile 时，服务端会将结构化 profile 编译为运行时 option 后再执行。
+
+`/runs` 返回的 `events` 会保留工具参数增量。模型为同一条回复返回完整消息后，`messages` 只收录最终消息中的工具调用，未完成的预览会被丢弃。如果模型只返回增量，服务端仍会将其拼接成工具调用。

@@ -118,8 +118,10 @@ which can be incomplete JSON. A tool preview index counts announced functions.
 Completed calls may arrive in a different order or omit unfinished previews.
 
 The adapter uses `response.output_item.added` to identify the function.
-Unmatched fragments are skipped. Previews never supply arguments for execution
-or history. Use the completed `Message.ToolCalls` for the final arguments.
+If the event omits `item.id`, a later argument fragment or completion can
+supply it for the same `output_index`. The adapter skips unmatched fragments
+and conflicting IDs. Previews never supply arguments for execution or history.
+Use the completed `Message.ToolCalls` for the final arguments.
 For live AG-UI `TOOL_CALL_ARGS` events, also enable
 `agui.WithToolCallDeltaStreamingEnabled(true)` on the server.
 
