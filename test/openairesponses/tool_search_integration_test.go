@@ -41,8 +41,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
-// searchServer is a scripted Responses endpoint. Each request receives the
-// next output array, as JSON or as an SSE stream when the request streams.
+// searchServer serves the next scripted output as JSON or SSE for each
+// POST to /responses.
 type searchServer struct {
 	t       *testing.T
 	mu      sync.Mutex
@@ -64,6 +64,10 @@ func (s *searchServer) script(outputs ...string) {
 }
 
 func (s *searchServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+		http.NotFound(w, r)
+		return
+	}
 	body := mustReadJSONBody(s.t, r)
 	s.mu.Lock()
 	index := len(s.bodies)
@@ -319,6 +323,31 @@ const clientSearchRound = `[
 
 const loadedBillingCall = `[
   {"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","namespace":"billing","name":"lookup","arguments":"{\"id\":\"inv-7\"}"}]`
+
+func TestSearchServerIgnoresUnrelatedRequests(t *testing.T) {
+	output := messageOutput("first", "done")
+	server := &searchServer{t: t, outputs: []string{output}}
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/", nil),
+		httptest.NewRequest(http.MethodHead, "/responses", nil),
+		httptest.NewRequest(http.MethodPost, "/other", strings.NewReader("{}")),
+	} {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "%s %s", req.Method, req.URL.Path)
+	}
+	require.Empty(t, server.requests())
+
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader("{}")))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, server.requests(), 1)
+	var resp struct {
+		Output json.RawMessage `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.JSONEq(t, output, string(resp.Output))
+}
 
 func TestRunnerToolSearchAfterModelEditsNamespacedCall(t *testing.T) {
 	for _, nameMode := range []tool.ToolSetToolNameMode{tool.ToolSetToolNameModeQualified, tool.ToolSetToolNameModeOriginal} {
