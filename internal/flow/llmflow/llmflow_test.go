@@ -472,12 +472,13 @@ func TestMaybeConsumeQueuedUserMessages_NoQueue(t *testing.T) {
 	inv := agent.NewInvocation()
 	ch := make(chan *event.Event, 1)
 
-	err := f.maybeConsumeQueuedUserMessages(
+	drained, err := f.maybeConsumeQueuedUserMessages(
 		context.Background(),
 		inv,
 		ch,
 	)
 	require.NoError(t, err)
+	require.Zero(t, drained)
 	require.Empty(t, ch)
 }
 
@@ -526,12 +527,13 @@ func TestMaybeConsumeQueuedUserMessages_DrainsInOrder(t *testing.T) {
 		}
 	}()
 
-	err := f.maybeConsumeQueuedUserMessages(
+	drained, err := f.maybeConsumeQueuedUserMessages(
 		context.Background(),
 		inv,
 		ch,
 	)
 	require.NoError(t, err)
+	require.Equal(t, 2, drained)
 	<-done
 	require.Equal(t, "second", inv.Message.Content)
 	require.Nil(t, steer.Drain(inv))
@@ -549,7 +551,7 @@ func TestMaybeConsumeQueuedUserMessages_ContextCanceledOnEmit(
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := f.maybeConsumeQueuedUserMessages(
+	_, err := f.maybeConsumeQueuedUserMessages(
 		ctx,
 		inv,
 		make(chan *event.Event),
@@ -611,6 +613,199 @@ func TestRun_ClosesQueuedUserMessagesAfterTerminalStep(t *testing.T) {
 		)
 	}
 
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
+// enqueueOnFirstCallModel queues a follow-up while its first call is running,
+// the way a user steers during the final model call.
+type enqueueOnFirstCallModel struct {
+	*mockModel
+	queue *steer.Queue
+	calls int
+}
+
+func (m *enqueueOnFirstCallModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	m.calls++
+	if m.calls == 1 {
+		m.queue.Enqueue(model.NewUserMessage("follow-up"))
+	}
+	return m.mockModel.GenerateContent(ctx, req)
+}
+
+func newFinalAnswerModel(queue *steer.Queue) *enqueueOnFirstCallModel {
+	return &enqueueOnFirstCallModel{
+		mockModel: &mockModel{
+			responses: []*model.Response{{
+				Done: true,
+				Choices: []model.Choice{
+					{Message: model.NewAssistantMessage("done")},
+				},
+			}},
+		},
+		queue: queue,
+	}
+}
+
+// currentMessageRequestProcessor sends the invocation's current message, which
+// the flow replaces with each follow-up it drains.
+type currentMessageRequestProcessor struct{}
+
+func (*currentMessageRequestProcessor) ProcessRequest(
+	_ context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	_ chan<- *event.Event,
+) {
+	req.Messages = append(req.Messages, invocation.Message)
+}
+
+// runSteerFlow runs the flow to the end, acknowledging every event that waits
+// for completion. onStart runs at each iteration's start event, before it is
+// acknowledged, so the flow has not drained the queue yet.
+func runSteerFlow(
+	t *testing.T,
+	inv *agent.Invocation,
+	onStart func(start int),
+) (starts int) {
+	t.Helper()
+	f := New([]flow.RequestProcessor{&currentMessageRequestProcessor{}}, nil, Options{})
+	eventChan, err := f.Run(context.Background(), inv)
+	require.NoError(t, err)
+	for evt := range eventChan {
+		if evt == nil || !evt.RequiresCompletion {
+			continue
+		}
+		if evt.Response != nil && evt.Object == "" &&
+			len(evt.Choices) == 0 && evt.Error == nil {
+			starts++
+			if onStart != nil {
+				onStart(starts)
+			}
+		}
+		require.NoError(
+			t,
+			inv.NotifyCompletion(
+				context.Background(),
+				agent.GetAppendEventNoticeKey(evt.ID),
+			),
+		)
+	}
+	return starts
+}
+
+func TestRun_ConsumesFollowUpQueuedDuringFinalModelCall(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-final"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, nil)
+
+	require.Equal(t, 2, m.calls, "follow-up was not sent to the model")
+	require.Equal(t, "follow-up", m.LastRequest().Messages[0].Content)
+	require.Equal(t, 2, starts)
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
+func TestRun_EndsWhenFollowUpWithdrawnBeforeDrain(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-withdrawn"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, func(start int) {
+		if start == 2 {
+			require.Len(t, queue.Discard(), 1)
+		}
+	})
+
+	require.Equal(t, 1, m.calls, "model was called again with no new message")
+	require.Equal(t, 2, starts)
+	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
+}
+
+// enqueueAfterDrainProcessor enqueues a replacement follow-up when the queued
+// messages span of the second drain ends empty. The span ends in a defer, so
+// this runs after Drain returns and before the flow retries CloseIfEmpty.
+type enqueueAfterDrainProcessor struct {
+	*tracetest.SpanRecorder
+	queue    *steer.Queue
+	drains   []int
+	accepted bool
+}
+
+func (p *enqueueAfterDrainProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
+	if span.Name() != latencySpanQueuedMessages {
+		return
+	}
+	for _, attr := range span.Attributes() {
+		if attr.Key != "llmflow.queued_messages" {
+			continue
+		}
+		drained := int(attr.Value.AsInt64())
+		p.drains = append(p.drains, drained)
+		if len(p.drains) == 2 && drained == 0 {
+			p.accepted = p.queue.Enqueue(model.NewUserMessage("replacement"))
+		}
+		return
+	}
+}
+
+// Not parallel: useSpanRecorder swaps the global tracer.
+func TestRun_ConsumesFollowUpEnqueuedAfterEmptyDrain(t *testing.T) {
+	queue := steer.NewQueue()
+	m := newFinalAnswerModel(queue)
+
+	useSpanRecorder(t)
+	provider, ok := trace.TracerProvider.(*sdktrace.TracerProvider)
+	require.True(t, ok)
+	processor := &enqueueAfterDrainProcessor{
+		SpanRecorder: tracetest.NewSpanRecorder(),
+		queue:        queue,
+	}
+	provider.RegisterSpanProcessor(processor)
+
+	inv := agent.NewInvocation(
+		agent.WithInvocationID("inv-steer-replacement"),
+		agent.WithInvocationMessage(model.NewUserMessage("first")),
+		agent.WithInvocationAgent(&minimalAgent{}),
+		agent.WithInvocationModel(m),
+		agent.WithInvocationRunOptions(agent.RunOptions{
+			LatencyDiagnosticsEnabled: true,
+		}),
+	)
+	steer.Attach(inv, queue)
+
+	starts := runSteerFlow(t, inv, func(start int) {
+		if start == 2 {
+			discarded := queue.Discard()
+			require.Len(t, discarded, 1)
+			require.Equal(t, "follow-up", discarded[0].Content)
+		}
+	})
+
+	require.True(t, processor.accepted)
+	require.Equal(t, []int{0, 0, 1}, processor.drains)
+	// Three iterations, but only two model calls.
+	require.Equal(t, 3, starts)
+	require.Equal(t, 2, m.calls)
+	req := m.LastRequest()
+	require.Len(t, req.Messages, 1)
+	require.Equal(t, model.RoleUser, req.Messages[0].Role)
+	require.Equal(t, "replacement", req.Messages[0].Content)
 	require.False(t, queue.Enqueue(model.NewUserMessage("late")))
 }
 
