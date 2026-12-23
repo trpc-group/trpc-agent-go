@@ -64,51 +64,36 @@ recovery contract.
   parameters. Tool declarations are sent as non-strict function schemas.
 - Local function outputs containing text and images through explicit
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
-- Streaming text, refusal, and reasoning previews, followed by one
-  authoritative completed response. Tool calls are exposed only in that
-  response. After a successful terminal with non-empty output, the adapter
-  prefers the ordered `response.output_item.done` sequence if it contains a
-  function call, passes validation, and accounts for all terminal items other
-  than `function_call` in order. Otherwise it uses valid terminal output.
-  Each selected call must be complete, but not every preview needs a done
-  event. If A has a done event, B has only an argument delta, and the terminal
-  lists both, only A runs, with its done arguments. If the done calls are
-  `[A, B]` and the terminal lists `[B, C]`, the adapter selects `[A, B]`. It
-  never merges the lists or takes arguments from the other batch.
-  An unregistered function or namespace does not trigger a switch to the
-  terminal. The executor reports the missing tool under the original
-  `call_id`. A namespace that collides with an existing literal execution
-  key is ambiguous.
-  For streamed function calls, debug logs distinguish a terminal selection
-  due to ambiguous positions from a done selection that skips observed
-  indexed slots without a done event.
-  If output is omitted or empty, the adapter can use complete
-  `response.output_item.done` items **after** successful completion. For this
-  empty-output fallback, indexed items must cover every observed slot
-  contiguously from zero, with no duplicate done slot. When all done items
-  omit their index, wire order is used. An unindexed preview must identify
-  its item; an unmatched preview, a missing done, or mixed indexed/unindexed
-  ordering prevents this fallback. Previews are never stitched into executable
-  calls or final text. An empty completion with no observed output remains valid.
-  A `response.completed` event with a nonblank string response ID can omit
-  the response's status. This does not affect output selection or the
-  validation of an empty output. An explicit status other than `completed`
-  (including `null`) or non-null error or incomplete details prevents
-  completion. If supplied, `output` must be an array. For a complete assistant
-  message selected from the done sequence, an omitted item status is filled
-  as `completed` for native replay. This applies to empty-output recovery and
-  to otherwise identical message copies when choosing a staged call batch.
-  In that comparison, the terminal copy may also omit item status. Explicit
-  values are not rewritten, and messages taken from terminal output still
-  require a completed item status.
+- Streaming text, refusal, and reasoning deltas are previews. The adapter
+  collects messages, tool calls, and reasoning items from
+  `response.output_item.done` events in arrival order. A valid
+  `response.completed` releases the result. Only then can Runner execute tools.
+- A missing item does not block a completed call. If A has a done event and
+  B has only an argument delta, only A runs, even when the terminal output
+  lists both, is empty, or is omitted. Output indices can have gaps.
+  The adapter skips a streamed `function_call` if its `call_id` is missing,
+  `null`, or a non-string value. Each retained item must pass validation.
+  A blank or duplicate call ID still fails the whole turn.
+  An unregistered tool gets a missing-tool result under its original
+  `call_id`. A namespace that collides with a literal tool name is ambiguous.
+- The adapter ignores the `output` field of `response.completed`, including
+  `null` and unsupported items. Without done events, a successful stream
+  can yield an empty answer and no calls even after visible text previews.
+  Non-streaming requests still use the response output.
+- A `response.completed` event with a nonblank string ID can omit the
+  response status. An explicit status other than `completed` (including
+  `null`), an error, or incomplete details prevent completion. An otherwise
+  complete assistant message from a done event may omit its status. The
+  adapter records that status as `completed` for native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
-  Malformed streams and EOF without a terminal response are errors. Cancelling
+  Read failures and EOF before a terminal event are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
 Supported output items are `message`, `reasoning`, `function_call`,
 `web_search_call`, `tool_search_call`, and `tool_search_output`.
-Unknown output types fail explicitly. Audio/video input, other hosted tools,
-background execution, approval interactions, `conversation`,
+See [Web search](#web-search) and [Tool search](#tool-search). Unknown item
+types in done events or non-streaming output fail explicitly. Audio/video
+input, other hosted tools, background execution, approval interactions, `conversation`,
 `previous_response_id`, and provider compaction are outside this initial
 contract. Unsupported Chat-specific parameters fail validation.
 
@@ -704,28 +689,26 @@ These three cases have different contracts:
   are sent unchanged with that native item on the next request. Treat them as
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
-  and cannot commit content, tool calls, or ProviderData. Only
-  a successful `response.completed` event with fully
-  validated supported output commits a response. EOF after unknown events is an
-  error.
-- An unknown output-item type or nested message content-part type is a schema
-  addition, not an unknown field. The adapter rejects the completion
-  explicitly rather than dropping the item or treating it as executable
-  output. Add adapter support before relying on a new item or content type.
+  and cannot commit content, tool calls, or ProviderData. The adapter uses
+  the JSON `type` in `data:`, not the SSE `event:` name. If decoding fails
+  (even for plain text under `event: error`), it logs a debug diagnostic
+  without the payload and skips the frame. A damaged frame can therefore
+  lose text or a tool call. Other complete calls can still run. An empty
+  success does not trigger failover.
+  Decoded failures such as `error` and `response.failed` stop the stream,
+  as do decoded events missing `type` and stream read errors. EOF before
+  a terminal event is an error.
+- Unknown output item types and message content types in done events or
+  non-streaming output cause an error.
 
 ## Native history and ownership
 
-For streaming reasoning, a valid `response.output_item.done` item may contain
-the encrypted state needed for replay. When its ID identifies one encrypted
-done item and one completed reasoning item, the adapter uses the whole done
-item in that position for both the reasoning summary and native history.
-For repeated IDs, every encrypted done item must have a distinct, nonnegative
-output index, and those positions must exactly match the completed positions
-for that ID. If they do not, the adapter keeps all completed items for that ID.
-When the positions align, each done item is used only if its other fields match
-the completed item at that position, excluding `encrypted_content`.
+For streaming replay, the provider must send encrypted reasoning in
+`response.output_item.done`. The adapter preserves each reasoning item
+as received, even if IDs repeat. It never adds or replaces encrypted
+content from the terminal `output`.
 
-Each completed response stores its entire ordered output array, including
+Each completed response stores the selected output items in order, including
 opaque encrypted reasoning, annotations, item IDs, and message phase, in
 `Message.ProviderData`. The adapter never synthesizes reasoning IDs, native items,
 or tool calls from streamed deltas or a reasoning summary. It explicitly

@@ -118,23 +118,29 @@ func TestWebSearchWithLocalToolsAndToolChoice(t *testing.T) {
 	require.NotContains(t, string(body), `"tool_choice"`)
 }
 
-func TestWebSearchStreamDoneFallback(t *testing.T) {
-	const search = `{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"Go"}}`
+func TestWebSearchStreamUsesDoneItems(t *testing.T) {
+	const search = `{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"Go","sources":[{"type":"url","url":"https://go.dev"}]}}`
 	const answer = `{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"answer"}]}`
 	const progress = `{"type":"response.web_search_call.searching","output_index":0,"item_id":"ws"}`
 	const done = `{"type":"response.output_item.done","output_index":0,"item":` + search + `}`
 	const message = `{"type":"response.output_item.done","output_index":1,"item":` + answer + `}`
-	got := collectStream(t, progress, done, message, emptyCompletedEvent)
-	require.Len(t, got, 1)
-	require.Nil(t, got[0].Error)
-	require.True(t, got[0].Done)
-	msg := got[0].Choices[0].Message
-	require.Equal(t, "answer", msg.Content)
-	require.Empty(t, msg.ToolCalls)
-	require.NotNil(t, msg.ProviderData)
-	require.JSONEq(t, "["+search+","+answer+"]", string(msg.ProviderData.Payload))
+	const answerOnly = `{"type":"response.completed","response":{"id":"resp","status":"completed","output":[` + answer + `]}}`
+	checkOutput := func(want string, events ...string) {
+		t.Helper()
+		got := collectStream(t, events...)
+		require.Len(t, got, 1)
+		require.Nil(t, got[0].Error)
+		require.True(t, got[0].Done)
+		msg := got[0].Choices[0].Message
+		require.Equal(t, "answer", msg.Content)
+		require.Empty(t, msg.ToolCalls)
+		require.NotNil(t, msg.ProviderData)
+		require.JSONEq(t, want, string(msg.ProviderData.Payload))
+	}
 
-	requireTerminalError(t, collectStream(t, progress, message, emptyCompletedEvent))
+	checkOutput("["+search+","+answer+"]", progress, done, message, emptyCompletedEvent)
+	checkOutput("["+search+","+answer+"]", progress, done, message, answerOnly)
+	checkOutput("["+answer+"]", progress, message, emptyCompletedEvent)
 	requireTerminalError(t, collectStream(t, progress, done, message,
 		`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"failed"}}}`))
 }
