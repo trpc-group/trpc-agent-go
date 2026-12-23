@@ -135,6 +135,7 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 		// Attempt remote session termination before local cleanup, including reconnect.
 		mcp.WithSessionTermination(2*time.Second),
 		mcp.WithMCPOptions(
+			// SDK retries are independent of session recovery and may repeat tool effects.
 			// WithSimpleRetry(3): Uses default settings with 3 retry attempts
 			// - MaxRetries: 3 (range: 0-10)
 			// - InitialBackoff: 500ms (default, range: 1ms-30s)
@@ -169,9 +170,10 @@ func (c *multiTurnChat) setup(ctx context.Context) error {
 			},
 		},
 		mcp.WithToolFilterFunc(tool.NewIncludeToolNamesFilter("sse_recipe", "sse_health_tip")),
-		// Enable session reconnection for automatic recovery when server restarts (max 3 attempts)
+		// Recover locally unavailable clients before dispatch; ambiguous SSE failures are not replayed.
 		mcp.WithSessionReconnect(3),
 		mcp.WithMCPOptions(
+			// SDK retries may repeat tool effects even when session recovery avoids replay.
 			// WithRetry: Custom retry configuration for fine-tuned control.
 			// Retry sequence: 1s -> 1.5s -> 2.25s -> 3.375s -> 5.0625s (capped at 15s)
 			tmcp.WithRetry(tmcp.RetryConfig{
