@@ -3881,15 +3881,15 @@
 <p><code>server/acp</code> 基于 <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1（Agent Client Protocol 协议版本 1）</a> 实现。</p>
 </div>
 <p>Agent Client Protocol（ACP）用于约定编辑器或其他 Agent 客户端如何启动 Agent 进程、创建会话、发送 prompt、接收流式更新以及取消正在执行的任务。</p>
-<p><code>server/acp</code> 将已有的 <code>runner.Runner</code> 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP 进程和可选的 ACP 客户端文件工具。</p>
+<p><code>server/acp</code> 将已有的 <code>runner.Runner</code> 暴露为基于标准输入输出的 ACP v1 Agent，使用逐行 JSON-RPC 传输。服务端负责将 prompt 内容转换为 Runner 消息，将 Runner 事件转换为 ACP session update，并管理会话级 MCP server 和可选的 ACP 客户端文件工具。</p>
 <h2 id="acp-v1">ACP v1 能力对照</h2>
-<p>下表以 <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1 协议总览</a> 为基准。<code>✓</code> 表示当前 <code>server/acp</code> 支持，<code>×</code> 表示不支持。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 <code>initialize</code> 中声明对应 capability。</p>
+<p>下表以 <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1 协议总览</a> 为基准。<code>✓</code> 表示当前 <code>server/acp</code> 支持，<code>×</code> 表示不支持，<code>规划中</code> 表示计划支持但尚未实现。标记为可选的客户端能力还需要应用显式启用，并由 ACP 客户端在 <code>initialize</code> 中声明对应 capability。</p>
 <h3 id="_1">核心方法</h3>
 <table>
 <thead>
 <tr>
 <th>ACP v1 方法</th>
-<th style="text-align: center;">支持</th>
+<th style="text-align: center;">状态</th>
 <th>说明</th>
 </tr>
 </thead>
@@ -3931,18 +3931,18 @@
 </tr>
 <tr>
 <td><code>session/list</code></td>
-<td style="text-align: center;">×</td>
-<td>不支持列出会话。</td>
+<td style="text-align: center;">规划中</td>
+<td>通过 Runner Session 服务列出会话。</td>
 </tr>
 <tr>
 <td><code>session/delete</code></td>
-<td style="text-align: center;">×</td>
-<td>不支持删除会话。</td>
+<td style="text-align: center;">规划中</td>
+<td>删除持久化会话并关闭活跃会话资源。</td>
 </tr>
 <tr>
 <td><code>session/resume</code></td>
-<td style="text-align: center;">×</td>
-<td>不支持恢复会话。</td>
+<td style="text-align: center;">规划中</td>
+<td>在不重放历史的情况下重新附着已有会话。</td>
 </tr>
 <tr>
 <td><code>logout</code></td>
@@ -3966,7 +3966,7 @@
 <thead>
 <tr>
 <th>ACP v1 方法</th>
-<th style="text-align: center;">支持</th>
+<th style="text-align: center;">状态</th>
 <th>说明</th>
 </tr>
 </thead>
@@ -4028,7 +4028,7 @@
 <thead>
 <tr>
 <th>ACP v1 能力</th>
-<th style="text-align: center;">支持</th>
+<th style="text-align: center;">状态</th>
 <th>说明</th>
 </tr>
 </thead>
@@ -4045,18 +4045,18 @@
 </tr>
 <tr>
 <td>image prompt</td>
-<td style="text-align: center;">×</td>
-<td>不接收 image 内容块。</td>
+<td style="text-align: center;">规划中</td>
+<td>转换 image 内容块并验证模型 provider 兼容性。</td>
 </tr>
 <tr>
 <td>audio prompt</td>
-<td style="text-align: center;">×</td>
-<td>不接收 audio 内容块。</td>
+<td style="text-align: center;">规划中</td>
+<td>转换 audio 内容块并验证模型 provider 兼容性。</td>
 </tr>
 <tr>
 <td>embedded resource prompt</td>
-<td style="text-align: center;">×</td>
-<td>不接收 embedded resource 内容块。</td>
+<td style="text-align: center;">规划中</td>
+<td>转换 embedded text 和二进制 resource 内容块。</td>
 </tr>
 <tr>
 <td>附加目录</td>
@@ -4125,7 +4125,7 @@
 <thead>
 <tr>
 <th>ACP v1 MCP transport</th>
-<th style="text-align: center;">支持</th>
+<th style="text-align: center;">状态</th>
 <th>说明</th>
 </tr>
 </thead>
@@ -4137,8 +4137,8 @@
 </tr>
 <tr>
 <td>HTTP</td>
-<td style="text-align: center;">×</td>
-<td>不支持 HTTP MCP server。</td>
+<td style="text-align: center;">✓</td>
+<td>在 <code>session/new</code> 中支持会话级 Streamable HTTP MCP server。</td>
 </tr>
 <tr>
 <td>SSE</td>
@@ -4215,7 +4215,7 @@
 <p>完整可运行示例参见：</p>
 <ul>
 <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver">基础 ACP 服务端</a></li>
-<li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp">会话级 stdio MCP</a></li>
+<li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp">会话级 stdio 和 HTTP MCP 混合示例</a></li>
 <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles">ACP 客户端文件工具</a></li>
 </ul>
 <h2 id="_4">核心概念</h2>
@@ -4279,7 +4279,7 @@
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4"></a><span class="p">}</span>
 </span></code></pre></div></td></tr></table></div>
 <p>ACP 客户端在 <code>session/new</code> 中提供的 <code>cwd</code> 必须是绝对路径。当前不支持附加目录。服务端使用 session ID 保持 Runner 会话连续性，并使用 <code>cwd</code> 校验客户端文件路径和生成请求级 Runner 选项。</p>
-<p>关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP 进程。这些等待都有上限。<code>session/close</code> 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP 进程失败或超过上限，<code>session/close</code> 会返回内部错误，<code>data.reason</code> 为 <code>session_close_failed</code>，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。</p>
+<p>关闭会话会请求停止该会话的活动 prompt，并释放会话持有的资源，包括会话级 MCP server。这些等待都有上限。<code>session/close</code> 成功返回表示 prompt 已停止，并且会话持有的全部 ToolSet 都已成功关闭。如果停止 prompt 或关闭 MCP server 失败或超过上限，<code>session/close</code> 会返回内部错误，<code>data.reason</code> 为 <code>session_close_failed</code>，不会声明资源已经释放。关闭 ACP 连接时，剩余会话使用同样的清理流程，但不返回逐个会话的响应。</p>
 <h3 id="prompt-lifecycle">Prompt Lifecycle</h3>
 <p>每次 ACP prompt 都会转换为一次 Runner run。prompt 支持文本块和 resource link，不支持 image、audio 和 embedded resource。</p>
 <p>运行期间，适配层会发送以下 ACP update：</p>
@@ -4334,19 +4334,26 @@
 <p>只有直接调用 Runner，或取消契约允许父 <code>ctx</code> 取消后继续后台执行的其他集成方式，才应使用 detached cancellation。</p>
 </div>
 <h2 id="session-mcp-server">Session MCP Server</h2>
-<p>ACP 客户端可以在 <code>session/new</code> 中传入会话级 MCP server 配置。当前仅支持 stdio MCP server。</p>
+<p>ACP 客户端可以在 <code>session/new</code> 中传入会话级 MCP server 配置。当前支持 stdio 和 Streamable HTTP MCP server。</p>
 <p>对于每个受支持的 MCP server，ACP 服务端会：</p>
 <ul>
-<li>为当前会话启动独立 MCP 进程</li>
-<li>传递配置的环境变量</li>
+<li>为 stdio 启动独立 MCP 进程，或连接 HTTP 配置的 URL</li>
+<li>为 stdio 传递配置的环境变量，或为 HTTP 传递配置的 headers</li>
 <li>初始化 MCP 客户端并发现工具</li>
 <li>将工具注入该会话的每次 prompt</li>
-<li>在会话或 ACP 连接关闭时关闭 MCP 进程</li>
+<li>在会话或 ACP 连接关闭时关闭 MCP 客户端及 stdio 进程</li>
 </ul>
-<p>关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，<code>session/close</code> 才会成功返回。关闭失败或超时时会返回 <code>session_close_failed</code>，客户端不能将该响应视为 MCP 进程已经退出的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。</p>
+<p>关闭等待有上限。只有全部会话 MCP ToolSet 都成功关闭后，<code>session/close</code> 才会成功返回。关闭失败或超时时会返回 <code>session_close_failed</code>，客户端不能将该响应视为全部 MCP 资源已经释放的确认。连接关闭使用同样的清理流程，但不返回逐个会话的响应。</p>
+<p>HTTP MCP 客户端显式启用远端会话终止，在本地关闭或重连替换之前进行一次尽力而为的尝试，超时为两秒。DELETE 复用已配置的 headers 和同源重定向保护。没有会话 ID 的服务只进行本地清理。远端错误、不支持 DELETE（405）或超时不会让本地成功关闭变成失败；<code>session/close</code> 成功确认的是本地 ToolSet 关闭，不保证远端会话已删除。终止失败的远端会话可能保留到服务端将其过期。</p>
 <p>Server 名称会经过规范化，并且在会话内必须唯一。工具名称使用规范化后的 server 前缀暴露。例如，名为 <code>demo</code> 的 MCP server 提供 <code>greet</code> 工具时，模型看到的工具名称为 <code>demo_greet</code>。</p>
 <p>所有会话 MCP server 和 ACP 客户端文件工具之间的工具名称也必须唯一。发现重名时会拒绝创建会话，并关闭已经启动的 MCP server。</p>
-<p>不支持 HTTP、SSE 和 ACP-based MCP transport。</p>
+<p>ACP <code>type: "http"</code> 使用 MCP Streamable HTTP。不支持 ACP <code>type: "sse"</code> 和 ACP-based MCP transport。MCP server 负责避免在返回的错误和工具结果中包含凭据。Adapter 不对远端响应文本进行通用凭据脱敏；这些文本可能进入日志、ACP updates 和后续模型请求。</p>
+<p>HTTP MCP URL 必须是包含非空主机名的绝对 HTTP 或 HTTPS URL。<code>http://:8080/mcp</code> 等配置会在连接任何 MCP server 前被拒绝，并返回 <code>Invalid params</code>。</p>
+<p>HTTP header 名称会去除首尾空白，并校验是否为合法的 HTTP 字段名；值必须是合法的 HTTP 字段值，不能包含 CR、LF 或其他不允许的控制字符。非法 headers 会在连接任何 MCP server 前返回 <code>Invalid params</code>。空值和重复 header 名称仍然受支持。</p>
+<p>所有 HTTP MCP 客户端都拒绝跨源重定向，包括未配置 headers 的客户端，因为有状态服务端可以分配会话 ID，并由客户端在后续请求中发送。直接请求和同源重定向仍然受支持。</p>
+<p>HTTP MCP 客户端启用共享的 <code>tool/mcp.WithSessionReconnect(3)</code> 策略。确认单次直连请求携带当前会话 ID 并实际收到 HTTP 404 后，客户端可以重新初始化会话并重试操作，同一 ACP 会话能够继续使用工具。每次失败操作最多尝试重连三次，每次尝试独立判断是否允许恢复。Prompt 期间的重连遵循该 prompt 的取消和超时。配置的 HTTP headers 和同源重定向保护也会应用于新客户端。</p>
+<p>如果失败请求经过同源 307 或 308 重定向，例如从 <code>/mcp</code> 跳转到 <code>/mcp/</code>，当前不支持会话过期后的自动恢复。经过这些重定向的正常调用仍然受支持，但重定向链不满足共享恢复策略的证据要求。会话过期后，后续调用可能持续使用旧会话 ID 并返回 HTTP 404，不会重新初始化。建议直接配置最终 MCP endpoint URL，例如 <code>/mcp/</code>，避免重定向，使自动恢复能够生效。</p>
+<p>业务错误（包括含有 <code>not initialized</code> 或 <code>session not found</code> 的消息）不会触发客户端替换、远端会话删除或重发。EOF、连接重置、响应丢失、HTTP 500，以及缺少可靠会话拒绝证据的失败会直接返回，不触发重连。不确定失败发生前，远端工具可能已经执行；再次调用前应核实其副作用。最终关闭 ACP 会话时，仍会尝试终止远端 MCP 会话。独立配置的 HTTP handler、SDK 重试以及应用或模型重试不属于该共享恢复策略的控制范围。</p>
 <h2 id="_5">客户端文件工具</h2>
 <p>ACP 客户端文件工具默认关闭。应用需要显式开启准备暴露的能力：</p>
 <div class="language-go highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-3-1">1</a></span>
@@ -4407,7 +4414,7 @@
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月3日 02:04:40 UTC">2026-12-03 02:04:40</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月23日 08:00:15 UTC">2026-12-23 08:00:15</span>
   </span>
 
     

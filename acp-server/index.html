@@ -3881,15 +3881,15 @@
 <p><code>server/acp</code> is implemented against <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1 (Agent Client Protocol, protocol version 1)</a>.</p>
 </div>
 <p>Agent Client Protocol (ACP) defines how an editor or other agent client starts an agent process, creates sessions, sends prompts, receives streaming updates, and cancels active work.</p>
-<p><code>server/acp</code> exposes an existing <code>runner.Runner</code> as an ACP v1 agent over line-delimited JSON-RPC on standard input and output. The server translates prompt content into a Runner message, converts Runner events into ACP session updates, and manages session-scoped MCP processes and optional client file tools.</p>
+<p><code>server/acp</code> exposes an existing <code>runner.Runner</code> as an ACP v1 agent over line-delimited JSON-RPC on standard input and output. The server translates prompt content into a Runner message, converts Runner events into ACP session updates, and manages session-scoped MCP servers and optional client file tools.</p>
 <h2 id="acp-v1-capability-matrix">ACP v1 Capability Matrix</h2>
-<p>The matrix below uses the <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1 protocol overview</a> as its reference. <code>✓</code> means <code>server/acp</code> supports the capability, while <code>×</code> means it does not. Optional client capabilities also require the application to enable the feature and the ACP client to advertise the corresponding capability during <code>initialize</code>.</p>
+<p>The matrix below uses the <a href="https://agentclientprotocol.com/protocol/v1/overview">ACP v1 protocol overview</a> as its reference. <code>✓</code> means <code>server/acp</code> supports the capability, <code>×</code> means it does not, and <code>Planned</code> means support is planned but not yet implemented. Optional client capabilities also require the application to enable the feature and the ACP client to advertise the corresponding capability during <code>initialize</code>.</p>
 <h3 id="core-methods">Core Methods</h3>
 <table>
 <thead>
 <tr>
 <th>ACP v1 method</th>
-<th style="text-align: center;">Supported</th>
+<th style="text-align: center;">Status</th>
 <th>Description</th>
 </tr>
 </thead>
@@ -3931,18 +3931,18 @@
 </tr>
 <tr>
 <td><code>session/list</code></td>
-<td style="text-align: center;">×</td>
-<td>Listing sessions is not supported.</td>
+<td style="text-align: center;">Planned</td>
+<td>List sessions through the runner session service.</td>
 </tr>
 <tr>
 <td><code>session/delete</code></td>
-<td style="text-align: center;">×</td>
-<td>Deleting sessions is not supported.</td>
+<td style="text-align: center;">Planned</td>
+<td>Delete persisted sessions and close active session resources.</td>
 </tr>
 <tr>
 <td><code>session/resume</code></td>
-<td style="text-align: center;">×</td>
-<td>Resuming sessions is not supported.</td>
+<td style="text-align: center;">Planned</td>
+<td>Reattach an existing session without replaying history.</td>
 </tr>
 <tr>
 <td><code>logout</code></td>
@@ -3966,7 +3966,7 @@
 <thead>
 <tr>
 <th>ACP v1 method</th>
-<th style="text-align: center;">Supported</th>
+<th style="text-align: center;">Status</th>
 <th>Description</th>
 </tr>
 </thead>
@@ -4028,7 +4028,7 @@
 <thead>
 <tr>
 <th>ACP v1 capability</th>
-<th style="text-align: center;">Supported</th>
+<th style="text-align: center;">Status</th>
 <th>Description</th>
 </tr>
 </thead>
@@ -4045,18 +4045,18 @@
 </tr>
 <tr>
 <td>Image prompt content</td>
-<td style="text-align: center;">×</td>
-<td>Image content blocks are rejected.</td>
+<td style="text-align: center;">Planned</td>
+<td>Convert image content blocks and verify provider compatibility.</td>
 </tr>
 <tr>
 <td>Audio prompt content</td>
-<td style="text-align: center;">×</td>
-<td>Audio content blocks are rejected.</td>
+<td style="text-align: center;">Planned</td>
+<td>Convert audio content blocks and verify provider compatibility.</td>
 </tr>
 <tr>
 <td>Embedded resource prompt content</td>
-<td style="text-align: center;">×</td>
-<td>Embedded resource content blocks are rejected.</td>
+<td style="text-align: center;">Planned</td>
+<td>Convert embedded text and binary resource content blocks.</td>
 </tr>
 <tr>
 <td>Additional directories</td>
@@ -4125,7 +4125,7 @@
 <thead>
 <tr>
 <th>ACP v1 MCP transport</th>
-<th style="text-align: center;">Supported</th>
+<th style="text-align: center;">Status</th>
 <th>Description</th>
 </tr>
 </thead>
@@ -4137,8 +4137,8 @@
 </tr>
 <tr>
 <td>HTTP</td>
-<td style="text-align: center;">×</td>
-<td>HTTP MCP servers are not supported.</td>
+<td style="text-align: center;">✓</td>
+<td>Session-scoped Streamable HTTP MCP servers are supported in <code>session/new</code>.</td>
 </tr>
 <tr>
 <td>SSE</td>
@@ -4215,7 +4215,7 @@
 <p>For runnable examples, see:</p>
 <ul>
 <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver">Basic ACP server</a></li>
-<li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp">Session-scoped stdio MCP</a></li>
+<li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/mcp">Session-scoped mixed stdio and HTTP MCP</a></li>
 <li><a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpserver/clientfiles">ACP client file tools</a></li>
 </ul>
 <h2 id="core-concepts">Core Concepts</h2>
@@ -4279,7 +4279,7 @@
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4"></a><span class="p">}</span>
 </span></code></pre></div></td></tr></table></div>
 <p>The <code>cwd</code> supplied by the ACP client in <code>session/new</code> must be an absolute path. Additional directories are not supported. The server uses the session ID for Runner session continuity and uses <code>cwd</code> for client file path validation and request-scoped run options.</p>
-<p>Closing a session asks its active prompt to stop and releases resources owned by that session, including session-scoped MCP processes. Those waits are bounded. A successful <code>session/close</code> response means the prompt was stopped and all session-owned toolsets reported successful closure. If stopping the prompt or closing an MCP process fails or exceeds the limit, <code>session/close</code> returns an internal error with <code>data.reason</code> set to <code>session_close_failed</code>; it does not claim that the resources were released. Closing the ACP connection applies the same cleanup to every remaining session without returning a per-session response.</p>
+<p>Closing a session asks its active prompt to stop and releases resources owned by that session, including session-scoped MCP servers. Those waits are bounded. A successful <code>session/close</code> response means the prompt was stopped and all session-owned toolsets reported successful closure. If stopping the prompt or closing an MCP server fails or exceeds the limit, <code>session/close</code> returns an internal error with <code>data.reason</code> set to <code>session_close_failed</code>; it does not claim that the resources were released. Closing the ACP connection applies the same cleanup to every remaining session without returning a per-session response.</p>
 <h3 id="prompt-lifecycle">Prompt Lifecycle</h3>
 <p>An ACP prompt is converted into a Runner run. Text blocks and resource links are supported. Image, audio, and embedded resource content is rejected.</p>
 <p>During the run, the adapter emits ACP updates for:</p>
@@ -4334,19 +4334,26 @@
 <p>Use detached cancellation only for direct Runner calls or other integrations whose cancellation contract permits background execution.</p>
 </div>
 <h2 id="session-mcp-servers">Session MCP Servers</h2>
-<p>An ACP client can pass session-scoped MCP server definitions in <code>session/new</code>. The adapter supports stdio MCP servers only.</p>
+<p>An ACP client can pass session-scoped MCP server definitions in <code>session/new</code>. The adapter supports stdio and Streamable HTTP MCP servers.</p>
 <p>For each supported server, the ACP server:</p>
 <ul>
-<li>starts a separate MCP process for the session</li>
-<li>forwards configured environment variables</li>
+<li>starts a separate MCP process for stdio, or connects to the configured URL for HTTP</li>
+<li>forwards configured environment variables for stdio or HTTP headers for HTTP</li>
 <li>initializes the MCP client and discovers its tools</li>
 <li>injects the tools into every prompt in that session</li>
-<li>closes the MCP process when the session or ACP connection closes</li>
+<li>closes the MCP client and any stdio process when the session or ACP connection closes</li>
 </ul>
-<p>The close wait is bounded. <code>session/close</code> returns successfully only after all session MCP toolsets report successful closure. A close failure or timeout returns <code>session_close_failed</code>, so the client must not treat that response as confirmation that the MCP processes have exited. Connection shutdown applies the same cleanup without returning a per-session response.</p>
+<p>The close wait is bounded. <code>session/close</code> returns successfully only after all session MCP toolsets report successful closure. A close failure or timeout returns <code>session_close_failed</code>, so the client must not treat that response as confirmation that all MCP resources have been released. Connection shutdown applies the same cleanup without returning a per-session response.</p>
+<p>HTTP MCP clients opt into best-effort remote session termination with a two-second timeout before local close or reconnect replacement. They reuse configured headers and the same-origin redirect protection for DELETE. Servers without a session ID receive local cleanup only. Remote errors, unsupported DELETE (405), or timeout do not make an otherwise successful local close fail; successful <code>session/close</code> confirms local toolset closure, not remote session deletion. Failed termination can leave the remote session alive until the server expires it.</p>
 <p>Server names are normalized and must be unique within a session. Tool names are exposed through the normalized server prefix. For example, an MCP server named <code>demo</code> with a <code>greet</code> tool exposes <code>demo_greet</code> to the model.</p>
 <p>Tool names must also be unique across all session MCP servers and ACP client file tools. A collision rejects session creation and closes any MCP servers that were already started.</p>
-<p>HTTP, SSE, and ACP-based MCP transports are not supported.</p>
+<p>ACP <code>type: "http"</code> uses MCP Streamable HTTP. ACP <code>type: "sse"</code> and ACP-based MCP transports are not supported. MCP servers are responsible for keeping credentials out of returned errors and tool results. The adapter does not apply general credential redaction to remote response text, which can propagate to logs, ACP updates, and subsequent model requests.</p>
+<p>HTTP MCP URLs must be absolute HTTP or HTTPS URLs with a nonempty hostname. Configurations such as <code>http://:8080/mcp</code> are rejected with <code>Invalid params</code> before any MCP server is contacted.</p>
+<p>HTTP header names are trimmed and must be valid HTTP field names; values must be valid HTTP field values without CR, LF, or other disallowed control characters. Invalid headers return <code>Invalid params</code> before any MCP server is contacted. Empty values and repeated header names remain supported.</p>
+<p>All HTTP MCP clients reject cross-origin redirects, including clients without configured headers, because stateful servers can issue a session ID that is sent on subsequent requests. Direct requests and same-origin redirects remain supported.</p>
+<p>HTTP MCP clients enable the shared <code>tool/mcp.WithSessionReconnect(3)</code> policy. A confirmed HTTP 404 on a single direct request carrying the current session ID permits initialization of a new session and a retry within the same ACP session. Each failed operation allows at most three reconnection attempts, and each attempt is classified independently. Reconnection during a prompt observes that prompt's cancellation and deadlines. Configured HTTP headers and the same-origin redirect protection also apply to the new client.</p>
+<p>Automatic recovery after session expiry is currently unavailable when the failing request follows same-origin 307 or 308 redirects, such as <code>/mcp</code> redirecting to <code>/mcp/</code>. Normal calls through these redirects remain supported, but the redirect chain does not meet the shared recovery policy's evidence requirements. After expiry, calls can continue to reuse the stale session ID and return HTTP 404 without reinitializing. Configure the final MCP endpoint URL directly, such as <code>/mcp/</code>, to allow automatic recovery without a redirect.</p>
+<p>Business errors, including messages containing <code>not initialized</code> or <code>session not found</code>, do not trigger client replacement, remote session deletion, or replay. EOF, connection resets, response loss, HTTP 500, and failures without sufficient session-rejection evidence are returned without reconnecting. A remote tool may already have executed before an uncertain failure; inspect its effects before deciding to invoke it again. Final ACP session close still attempts remote MCP session termination. Independently configured HTTP handlers, SDK retries, and application or model retries are outside this shared recovery policy.</p>
 <h2 id="client-file-tools">Client File Tools</h2>
 <p>ACP client file tools are disabled by default. Enable the capabilities that the application is prepared to expose:</p>
 <div class="language-go highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-3-1">1</a></span>
@@ -4407,7 +4414,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 3, 2026 02:04:40 UTC">2026-12-03 02:04:40</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 23, 2026 08:00:15 UTC">2026-12-23 08:00:15</span>
   </span>
 
     
