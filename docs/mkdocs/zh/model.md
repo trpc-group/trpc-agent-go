@@ -2392,6 +2392,12 @@ go run ./tools -streaming=false
 
 原生 Gemini 适配器也能接续已完成的 Responses 历史。可见文本、工具调用和结果转换成 Gemini 的内容格式，并行结果按调用 ID 配对，再按调用顺序发送。切换到 Gemini 时，Responses 历史中的工具结果仅支持文本。与 Chat 一样，Gemini 略去已完成的工具搜索，只暴露当前请求允许的工具。无论从 Gemini 新会话开始还是切换模型，若 SDK 会改变工具结果对象中的数值，适配器将原始 JSON 文本放入 `output` 字符串。工具调用参数若会损失数值精度，请求仍在本地报错。根模块和 Gemini 模块都需要使用支持 Responses 历史转换的版本。
 
+流式和非流式调用中，Gemini 适配器均保留服务端返回的非空函数调用 ID。
+如果 ID 缺失或为空，适配器会用不带填充的 Base32 编码 UUID v4。
+生成的 ID 含 `gemini_call_` 前缀共 38 个字符。
+旧版使用进程内计数器，重启后可能重复生成相同的 ID。
+回传外部工具结果时，请原样使用调用事件中的 ID，旧会话也遵循这一规则。
+
 - **Runner 运行 LLMAgent 时**，`agent.WithResume(true)` 会在执行挂起的原生工具调用前核对产生该调用的协议和模型名。此时换模型会在工具执行前报错。
 - **Graph 从 checkpoint 恢复时**，如果中断点在工具节点前，Graph 会先执行工具，随后由下一个 LLM 节点选择模型。
   工具结果写入 checkpoint 后，即使下游模型报错，从最新 checkpoint 恢复也会复用已保存的结果。显式重放工具执行前的旧 checkpoint，可能再次执行同一个工具调用。
