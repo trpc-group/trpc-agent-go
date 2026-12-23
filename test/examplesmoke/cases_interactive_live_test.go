@@ -169,11 +169,11 @@ func cycleScored(exs []recordedExchange, out string) bool {
 		return false
 	}
 	decision := regexp.MustCompile(`(?m)^✅ Quality Score: (\d{1,3})/100\n(⚠️  Needs improvement - continuing iteration|🎉 Quality threshold met - cycle complete)$`)
-	var scored, passed bool
+	var scored, stopped bool
 	for i, ex := range exs {
 		// Only the generator offers solution_store. A critic follow-up is allowed.
 		if slices.Contains(ex.ToolNames, "solution_store") {
-			if passed {
+			if stopped {
 				return false
 			}
 			scored = false
@@ -185,7 +185,7 @@ func cycleScored(exs []recordedExchange, out string) bool {
 			if tc.Name != "record_score" {
 				continue
 			}
-			if passed || len(calls) == 0 || ex.Err != "" || ex.StatusCode < 200 || ex.StatusCode >= 300 {
+			if stopped || len(calls) == 0 || ex.Err != "" || ex.StatusCode < 200 || ex.StatusCode >= 300 {
 				return false
 			}
 			call := calls[0]
@@ -210,16 +210,20 @@ func cycleScored(exs []recordedExchange, out string) bool {
 		for j, match := range matches {
 			score, _ := strconv.Atoi(match[1])
 			continuing := strings.HasPrefix(match[2], "⚠️")
-			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], ids[j], score, continuing) {
+			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], ids[j], score, continuing, stopped) {
 				return false
 			}
-			scored, passed = true, passed || !continuing
+			// The demo's escalation callback returns on the first score in the batch.
+			if j == 0 {
+				stopped = !continuing
+			}
 		}
+		scored = true
 	}
 	return scored && len(calls) == 0
 }
 
-func cycleResultMatches(following []recordedExchange, id string, score int, continuing bool) bool {
+func cycleResultMatches(following []recordedExchange, id string, score int, continuing, stopped bool) bool {
 	for _, ex := range following {
 		msg, ok := findExactToolResultMessage(ex.Messages, id)
 		if !ok {
@@ -233,8 +237,8 @@ func cycleResultMatches(following []recordedExchange, id string, score int, cont
 			result.Score != nil && *result.Score == score &&
 			result.NeedsImprovement != nil && *result.NeedsImprovement == continuing
 	}
-	// A passing score can end the cycle before the result reaches the model.
-	return !continuing
+	// A stop can end the cycle before any result in the batch reaches the model.
+	return !continuing || stopped
 }
 
 func teamSwarm(t *testing.T, f fixture) {

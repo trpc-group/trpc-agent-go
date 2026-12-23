@@ -736,9 +736,9 @@ func chatSettings(path, override string) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if values["OPENAI_BASE_URL"] == "" {
-			values["OPENAI_BASE_URL"] = "https://api.openai.com/v1"
-		}
+	}
+	if values["OPENAI_BASE_URL"] == "" {
+		values["OPENAI_BASE_URL"] = "https://api.openai.com/v1"
 	}
 	if override != "" {
 		values["MODEL_NAME"] = override
@@ -770,17 +770,19 @@ func embeddingSettings(path string, chat map[string]string) (map[string]string, 
 		}
 	}
 	out := map[string]string{
-		"OPENAI_API_KEY":       chat["OPENAI_API_KEY"],
 		"OPENAI_BASE_URL":      chat["OPENAI_BASE_URL"],
 		"EMBEDDING_MODEL_NAME": "text-embedding-3-small",
-	}
-	if v := strings.TrimSpace(raw["OPENAI_EMBEDDING_API_KEY"]); v != "" {
-		out["OPENAI_API_KEY"] = v
-		out["OPENAI_EMBEDDING_API_KEY"] = v
 	}
 	if v := strings.TrimSpace(raw["OPENAI_EMBEDDING_BASE_URL"]); v != "" {
 		out["OPENAI_BASE_URL"] = v
 		out["OPENAI_EMBEDDING_BASE_URL"] = v
+	}
+	if v := strings.TrimSpace(raw["OPENAI_EMBEDDING_API_KEY"]); v != "" {
+		out["OPENAI_API_KEY"] = v
+		out["OPENAI_EMBEDDING_API_KEY"] = v
+	} else if out["OPENAI_BASE_URL"] == chat["OPENAI_BASE_URL"] {
+		// Only the same gateway may inherit the chat credential.
+		out["OPENAI_API_KEY"] = chat["OPENAI_API_KEY"]
 	}
 	if v := strings.TrimSpace(raw["OPENAI_EMBEDDING_MODEL"]); v != "" {
 		out["EMBEDDING_MODEL_NAME"] = v

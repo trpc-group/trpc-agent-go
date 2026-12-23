@@ -328,17 +328,32 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 			generate, second,
 		}
 		const headers = "   • record_score (ID: score-1)\n   • record_score (ID: score-b)\n🔄 Executing...\n"
-		scores := strings.TrimPrefix(more, call)
-		batched := headers + scores + strings.Replace(scores, "81/100", "73/100", 1) + final
+		low := strings.TrimPrefix(more, call)
+		pass := strings.TrimPrefix(done, call)
+		batched := headers + low + strings.Replace(low, "81/100", "73/100", 1) + final
 		if !cycleScored(batch, batched) {
 			t.Fatal("rejected two continuing scores followed by a passing iteration")
 		}
-		if cycleScored(batch, headers+scores+final) {
+		if cycleScored(batch, headers+low+final) {
 			t.Error("accepted a missing score in a batch")
 		}
 		batch[1].Messages[1].ToolCallID = "unrelated"
 		if cycleScored(batch, batched) {
 			t.Error("accepted a batched result with the wrong call ID")
+		}
+
+		if !cycleScored(batch[:1], headers+pass+low) {
+			t.Error("required a follow-up after the first score stopped the cycle")
+		}
+		if cycleScored([]recordedExchange{batch[0], generate, second}, headers+pass+low+final) {
+			t.Error("accepted another iteration after a passing first score")
+		}
+		if cycleScored(batch[:1], headers+low+pass) {
+			t.Error("accepted a missing result for the first continuing score")
+		}
+		batch[1].Messages[1] = recordedMessage{Role: "tool", ToolCallID: "score-b", Content: `{"score":82,"needs_improvement":false}`}
+		if !cycleScored(batch, headers+low+pass+final) {
+			t.Error("rejected the next iteration after a continuing first score")
 		}
 	})
 
@@ -740,12 +755,18 @@ func TestProxyEnvIsolation(t *testing.T) {
 }
 
 func TestRecordingProxy(t *testing.T) {
-	for _, split := range []bool{false, true} {
-		name := "shared gateway"
-		if split {
-			name = "split gateways"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		split    bool
+		embedKey string
+		wantAuth string
+	}{
+		{"shared gateway", false, "", "Bearer chat-key"},
+		{"split gateways", true, "embed-key", "Bearer embed-key"},
+		{"split gateways without key", true, "", ""},
+		{"split gateways with blank key", true, "  ", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			gateway := func(allowedPath string) *httptest.Server {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var body struct {
@@ -763,11 +784,10 @@ func TestRecordingProxy(t *testing.T) {
 					}
 					switch r.URL.Path {
 					case "/v1/embeddings":
-						expectedKey := "chat-key"
-						if split {
-							expectedKey = "embed-key"
+						if r.Header.Get("Authorization") != tc.wantAuth {
+							t.Error("unexpected embedding authorization")
 						}
-						if body.Model != "custom-embed" || len(body.Input) != 1 || body.Input[0] != "test" || r.Header.Get("Authorization") != "Bearer "+expectedKey {
+						if body.Model != "custom-embed" || len(body.Input) != 1 || body.Input[0] != "test" {
 							t.Errorf("incorrect embedding upstream request: %+v", body)
 						}
 						w.Header().Set("Content-Type", "application/json")
@@ -793,19 +813,23 @@ func TestRecordingProxy(t *testing.T) {
 				return srv
 			}
 			chatPath := ""
-			if split {
+			if tc.split {
 				chatPath = "/v1/chat/completions"
 			}
 			chatURL := gateway(chatPath).URL + "/v1"
-			embedURL, embedKey := chatURL, "chat-key"
-			if split {
-				embedURL, embedKey = gateway("/v1/embeddings").URL+"/v1", "embed-key"
+			embedURL := chatURL
+			if tc.split {
+				embedURL = gateway("/v1/embeddings").URL + "/v1"
 			}
-			proxy := startRecordingProxy(
-				t,
-				map[string]string{"OPENAI_BASE_URL": chatURL, "OPENAI_API_KEY": "chat-key", "MODEL_NAME": "chat"},
-				map[string]string{"OPENAI_BASE_URL": embedURL, "OPENAI_API_KEY": embedKey, "EMBEDDING_MODEL_NAME": "custom-embed"},
-			)
+			t.Setenv("OPENAI_EMBEDDING_BASE_URL", embedURL)
+			t.Setenv("OPENAI_EMBEDDING_API_KEY", tc.embedKey)
+			t.Setenv("OPENAI_EMBEDDING_MODEL", "custom-embed")
+			chat := map[string]string{"OPENAI_BASE_URL": chatURL, "OPENAI_API_KEY": "chat-key", "MODEL_NAME": "chat"}
+			embed, err := embeddingSettings("", chat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := startRecordingProxy(t, chat, embed)
 			for _, req := range []struct{ path, body string }{
 				{"/embeddings", `{"model":"text-embedding-3-small","input":["test"]}`},
 				{"/chat/completions", `{"model":"chat","stream":false,"messages":[{"role":"user","content":"hello"}]}`},
