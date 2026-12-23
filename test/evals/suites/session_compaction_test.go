@@ -166,7 +166,7 @@ func checkCompactionAndRecovery(s *evalkit.TraceSnapshot, sentinel string) []eva
 	results = append(results, removed)
 
 	// Recovery can span multiple pages. The page containing the sentinel
-	// must reach the model under that same session_load call ID.
+	// must reach the model in the result of that specific session_load call.
 	var target sessionLoadArguments
 	var recovered, delivered bool
 	for _, load := range s.ToolCalls {
@@ -185,10 +185,7 @@ func checkCompactionAndRecovery(s *evalkit.TraceSnapshot, sentinel string) []eva
 			continue
 		}
 		recovered = true
-		delivered = slices.ContainsFunc(s.Requests[first+1:], func(next evalkit.RequestRecord) bool {
-			return next.Turn == 2 && next.RunIndex == load.RunIndex && next.Index >= load.CallRequest &&
-				!next.Truncated && requestToolContains(next, load.CallID, sentinel)
-		})
+		delivered = evalkit.RequestsContainToolResult(s.Requests[first:], load, sentinel)
 		if delivered {
 			break
 		}

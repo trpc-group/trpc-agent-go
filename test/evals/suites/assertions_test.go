@@ -68,28 +68,54 @@ func TestLargeLogToolBoundsAndCancellation(t *testing.T) {
 func TestCheckCompactionAndRecoveryPositiveAndNegative(t *testing.T) {
 	skipHelperUnitTest(t)
 	const sentinel = "SENTINEL-X9"
+	call := func(id string) model.Message {
+		return model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{
+			{ID: id, Function: model.FunctionDefinitionParam{Name: "session_load"}},
+		}}
+	}
 	snapshot := func() *evalkit.TraceSnapshot {
 		placeholder := model.NewToolMessage("call-log", "large_log", "[elided] event_id: evt-1 tool_call_id: call-log")
 		return &evalkit.TraceSnapshot{
 			FinalAnswer: sentinel,
 			ToolCalls: []evalkit.ToolCallRecord{
 				{CallID: "call-log", Name: "large_log", TurnIndex: 1, ResultObserved: true, Result: "full log " + sentinel},
-				{CallID: "page-1", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 2,
+				{CallID: "page-1", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 2, CallOccurrence: 1,
 					Arguments: `{"event_id":"evt-1"}`, ResultObserved: true, Result: "first page"},
-				{CallID: "page-2", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 3,
+				{CallID: "page-2", Name: "session_load", TurnIndex: 2, RunIndex: 1, CallRequest: 3, CallOccurrence: 1,
 					Arguments: `{"event_id":"evt-1","tool_call_id":"call-log"}`, ResultObserved: true, Result: sentinel},
 			},
 			Requests: []evalkit.RequestRecord{
 				{Index: 0, Turn: 1, Messages: []model.Message{model.NewToolMessage("call-log", "large_log", sentinel)}},
 				{Index: 1, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder}},
-				{Index: 2, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, model.NewToolMessage("page-1", "session_load", "first page")}},
-				{Index: 3, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, model.NewToolMessage("page-2", "session_load", sentinel)}},
+				{Index: 2, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, call("page-1"), model.NewToolMessage("page-1", "session_load", "first page")}},
+				{Index: 3, Turn: 2, RunIndex: 1, Messages: []model.Message{placeholder, call("page-2"), model.NewToolMessage("page-2", "session_load", sentinel)}},
 			},
 		}
 	}
 	if got := checkCompactionAndRecovery(snapshot(), sentinel); !evalkit.AllPassed(got) {
 		t.Fatalf("recovery on a later page must pass: %+v", got)
 	}
+	t.Run("reused load ID", func(t *testing.T) {
+		s := snapshot()
+		// An earlier load returned the token for a different target.
+		s.ToolCalls[1].Arguments = `{"event_id":"other"}`
+		s.ToolCalls[1].Result = sentinel
+		s.Requests[2].Messages[2].Content = sentinel
+		s.ToolCalls[2].CallID, s.ToolCalls[2].CallOccurrence = "page-1", 2
+		req := &s.Requests[3]
+		req.Messages = append(s.Requests[2].Messages, call("page-1"))
+		if evalkit.AllPassed(checkCompactionAndRecovery(s, sentinel)) {
+			t.Fatal("the earlier result must not prove delivery of the new load")
+		}
+		req.Messages = append(req.Messages, model.NewToolMessage("page-1", "session_load", "[elided]"))
+		if evalkit.AllPassed(checkCompactionAndRecovery(s, sentinel)) {
+			t.Fatal("the token must be present in the new result itself")
+		}
+		req.Messages[len(req.Messages)-1].Content = sentinel
+		if got := checkCompactionAndRecovery(s, sentinel); !evalkit.AllPassed(got) {
+			t.Fatalf("the new load delivered its own token: %+v", got)
+		}
+	})
 	for name, change := range map[string]func(*evalkit.TraceSnapshot){
 		"load in first turn": func(s *evalkit.TraceSnapshot) {
 			s.ToolCalls[2].TurnIndex, s.ToolCalls[2].RunIndex = 1, 0
@@ -117,13 +143,13 @@ func TestCheckCompactionAndRecoveryPositiveAndNegative(t *testing.T) {
 			s.Requests = s.Requests[:3]
 		},
 		"wrong result ID": func(s *evalkit.TraceSnapshot) {
-			s.Requests[3].Messages[1].ToolID = "other"
+			s.Requests[3].Messages[2].ToolID = "other"
 		},
 		"result in another turn": func(s *evalkit.TraceSnapshot) {
 			s.Requests[3].Turn = 3
 		},
 		"recompressed result": func(s *evalkit.TraceSnapshot) {
-			s.Requests[3].Messages[1].Content = "[elided] event_id: evt-2"
+			s.Requests[3].Messages[2].Content = "[elided] event_id: evt-2"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -167,6 +193,10 @@ func TestExactAmount(t *testing.T) {
 		pass           bool
 	}{
 		{"INV-42 USD 741.83", "741.83", true},
+		{"99 741.83", "741.83", true},
+		{"99, $741.83", "741.83", true},
+		{"99 1,741.83", "741.83", false},
+		{"99 -741.83", "741.83", false},
 		{"Total: $741.83. Invoice INV-42", "741.83", true},
 		{"INV-42 USD 1741.83", "741.83", false},
 		{"INV-42 USD 1,741.83", "741.83", false},

@@ -346,10 +346,9 @@ func (c *Collector) beforeModel(
 			c.segment.startedAt = now
 		}
 	}
-	if c.runRequestID == "" {
-		if inv, ok := agent.InvocationFromContext(ctx); ok && inv != nil {
-			c.runRequestID = inv.RunOptions.RequestID
-		}
+	inv, _ := agent.InvocationFromContext(ctx)
+	if c.runRequestID == "" && inv != nil {
+		c.runRequestID = inv.RunOptions.RequestID
 	}
 	if c.streamObserved {
 		if c.streamValue != args.Request.Stream {
@@ -395,6 +394,9 @@ func (c *Collector) beforeModel(
 			Messages:         cloneMessages(args.Request.Messages),
 			ToolDeclarations: cloneToolDeclarations(args.Request.Tools),
 			StructuredOutput: cloneStructuredOutput(args.Request.StructuredOutput),
+		}
+		if inv != nil {
+			record.InvocationID = inv.InvocationID
 		}
 		c.requests = append(c.requests, record)
 	}
@@ -592,7 +594,7 @@ func (c *Collector) recordToolCalls(e *event.Event, root bool, turnIdx int) {
 			if !ok {
 				occurrence := 0
 				if tc.ID != "" {
-					occurrence = c.nextCallOccurrenceLocked(runIndex, tc.ID)
+					occurrence = c.nextCallOccurrenceLocked(runIndex, e.InvocationID, tc.ID)
 				}
 				c.toolSeq++
 				rec = &ToolCallRecord{
@@ -631,13 +633,14 @@ func (c *Collector) recordToolCalls(e *event.Event, root bool, turnIdx int) {
 	}
 }
 
-// nextCallOccurrenceLocked counts earlier calls with the same ID in one run.
+// nextCallOccurrenceLocked counts repeated IDs within one invocation's history.
 // A replayed call is a new occurrence even when the provider reuses its ID.
-func (c *Collector) nextCallOccurrenceLocked(runIndex int, callID string) int {
+func (c *Collector) nextCallOccurrenceLocked(runIndex int, invocationID, callID string) int {
 	occurrence := 1
 	for _, key := range c.toolCallOrder {
 		rec := c.toolCalls[key]
-		if rec != nil && rec.RunIndex == runIndex && rec.CallID == callID && rec.CallOccurrence > 0 {
+		if rec != nil && rec.RunIndex == runIndex && rec.InvocationID == invocationID &&
+			rec.CallID == callID && rec.CallOccurrence > 0 {
 			occurrence++
 		}
 	}
@@ -856,7 +859,7 @@ func (c *Collector) afterRun(_ context.Context, args *plugin.AfterRunArgs) error
 			if rec, ok := c.toolCalls[key]; !ok {
 				occurrence := 0
 				if toolCall.ID != "" {
-					occurrence = c.nextCallOccurrenceLocked(runIndex, toolCall.ID)
+					occurrence = c.nextCallOccurrenceLocked(runIndex, step.InvocationID, toolCall.ID)
 				}
 				c.toolSeq++
 				c.toolCalls[key] = &ToolCallRecord{
@@ -879,6 +882,7 @@ func (c *Collector) afterRun(_ context.Context, args *plugin.AfterRunArgs) error
 					RunIndex:                runIndex,
 					CallRequest:             len(c.requests),
 					CallOccurrence:          occurrence,
+					InvocationID:            step.InvocationID,
 				}
 				c.toolCallOrder = append(c.toolCallOrder, key)
 				c.treeToolCalls++
@@ -1151,7 +1155,7 @@ func (c *Collector) Snapshot() TraceSnapshot {
 	}
 
 	for i := range toolCalls {
-		toolCalls[i].ResultInRequest = requestContainsToolResult(c.requests, toolCalls[i])
+		toolCalls[i].ResultInRequest = RequestsContainToolResult(c.requests, toolCalls[i], "")
 	}
 	allObserved := true
 	for i := range toolCalls {
@@ -1338,17 +1342,16 @@ func summarizeStream(stream *Stream) *CallerSummary {
 	return summary
 }
 
-// requestContainsToolResult reports whether a request after the call closes
-// this call occurrence with a matching tool message. A tool result that
-// appears before the call, or a replayed call/result pair from an earlier
-// occurrence with the same ID, does not prove the current call was fed back.
-func requestContainsToolResult(requests []RequestRecord, record ToolCallRecord) bool {
+// RequestsContainToolResult reports whether the invocation received a result
+// for this call occurrence in a later request. A non-empty substr must appear
+// in that result itself, even if an earlier call reused the same ID.
+func RequestsContainToolResult(requests []RequestRecord, record ToolCallRecord, substr string) bool {
 	if record.CallID == "" || record.CallOccurrence <= 0 {
 		return false
 	}
 	want := record.CallOccurrence
 	for _, req := range requests {
-		if req.RunIndex != record.RunIndex || req.Truncated || req.Index < record.CallRequest-1 {
+		if req.RunIndex != record.RunIndex || req.InvocationID != record.InvocationID || req.Truncated {
 			continue
 		}
 		if record.TurnIndex != 0 && req.Turn != record.TurnIndex {
@@ -1378,7 +1381,8 @@ func requestContainsToolResult(requests []RequestRecord, record ToolCallRecord) 
 			}
 			closed := open[len(open)-1]
 			open = open[:len(open)-1]
-			if closed == want && (record.Name == "" || msg.ToolName == "" || msg.ToolName == record.Name) {
+			if closed == want && (record.Name == "" || msg.ToolName == "" || msg.ToolName == record.Name) &&
+				strings.Contains(msg.Content, substr) {
 				return true
 			}
 		}

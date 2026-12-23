@@ -158,14 +158,19 @@ func floatPtr(v float64) *float64 { return &v }
 // Match the whole amount, excluding numeric fragments of IDs such as INV-19400-1.
 // A trailing comma or period is punctuation only when no digit follows.
 var amountPattern = regexp.MustCompile(`(?i)(?:^|[^\w.,$+-])(?:USD|\$)?` +
-	`(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?` +
-	`(?:USD)?(?:$|[^\w.,-]|[.,](?:\D|$))`)
+	`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:USD)?`)
+
+// Check the suffix without consuming the separator needed by the next amount.
+var amountEnd = regexp.MustCompile(`^(?:$|[^\w.,-]|[.,](?:\D|$))`)
 
 func containsAmount(text, want string) bool {
-	for _, match := range amountPattern.FindAllStringSubmatch(text, -1) {
-		value := strings.ReplaceAll(match[1], ",", "")
-		if fraction := strings.TrimRight(match[2], "0"); fraction != "" {
-			value += "." + fraction
+	for _, match := range amountPattern.FindAllStringSubmatchIndex(text, -1) {
+		if !amountEnd.MatchString(text[match[1]:]) {
+			continue
+		}
+		value := strings.ReplaceAll(text[match[2]:match[3]], ",", "")
+		if strings.Contains(value, ".") {
+			value = strings.TrimSuffix(strings.TrimRight(value, "0"), ".")
 		}
 		if value == want {
 			return true

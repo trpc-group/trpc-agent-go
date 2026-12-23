@@ -293,15 +293,15 @@ type ToolCallRecord struct {
 	// ExecutionTrace step (for example a Team member or AgentTool child running
 	// with StreamInner=false) and never appeared in the outer event stream.
 	TraceOnly bool `json:"traceOnly,omitempty"`
-	// ResultInRequest is true when a later model request carries a role=tool
-	// message with this call ID.
+	// ResultInRequest reports whether a later request in this invocation
+	// carries the tool result for this occurrence of the call.
 	ResultInRequest bool `json:"resultInRequest,omitempty"`
 	// RequestID scopes the call to the runner request that produced it.
 	RequestID string `json:"requestId,omitempty"`
 	// CallRequest is the number of captured requests at call time. Only a
 	// request at or after this ordinal can prove the result was fed back.
 	CallRequest int `json:"callRequest,omitempty"`
-	// CallOccurrence is the 1-based occurrence of this CallID within the run.
+	// CallOccurrence counts this CallID from 1 within a run and invocation.
 	// It lets a result close the correct call when the model reuses the ID.
 	CallOccurrence int `json:"callOccurrence,omitempty"`
 	// RunIndex scopes the call to one runner.Run inside a multi-run case.
@@ -336,6 +336,7 @@ type TurnSnapshot struct {
 // Unlike ProjectedRequests it is never silently truncated: Truncated marks
 // cases whose request evidence cannot be trusted for negative assertions.
 type RequestRecord struct {
+	InvocationID     string                       `json:"invocationId,omitempty"`
 	Run              string                       `json:"run,omitempty"`
 	RunIndex         int                          `json:"runIndex,omitempty"`
 	Turn             int                          `json:"turn"`

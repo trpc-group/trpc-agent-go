@@ -240,7 +240,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Index:    0,
 		Messages: []model.Message{result},
 	}}
-	if requestContainsToolResult(beforeCall, record) {
+	if RequestsContainToolResult(beforeCall, record, "") {
 		t.Fatal("a result captured before the call must not count")
 	}
 
@@ -250,7 +250,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Messages: []model.Message{result, call},
 	}}
 	record.CallRequest = 2
-	if requestContainsToolResult(multiturn, record) {
+	if RequestsContainToolResult(multiturn, record, "") {
 		t.Fatal("an old result before the replayed call must not count")
 	}
 
@@ -260,7 +260,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Messages: []model.Message{call, result},
 	}}
 	record.CallRequest = 1
-	if !requestContainsToolResult(closed, record) {
+	if !RequestsContainToolResult(closed, record, "") {
 		t.Fatal("a result after the call must count")
 	}
 
@@ -270,7 +270,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Index:    1,
 		Messages: []model.Message{call, result},
 	}}
-	if requestContainsToolResult(oldPair, second) {
+	if RequestsContainToolResult(oldPair, second, "") {
 		t.Fatal("the first call/result pair must not prove the second occurrence")
 	}
 	twoCalls := []RequestRecord{{
@@ -278,7 +278,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Index:    1,
 		Messages: []model.Message{call, result, call},
 	}}
-	if requestContainsToolResult(twoCalls, second) {
+	if RequestsContainToolResult(twoCalls, second, "") {
 		t.Fatal("an open second occurrence must not be closed by the first result")
 	}
 	secondClosed := []RequestRecord{{
@@ -286,7 +286,7 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		Index:    1,
 		Messages: []model.Message{call, result, call, result},
 	}}
-	if !requestContainsToolResult(secondClosed, second) {
+	if !RequestsContainToolResult(secondClosed, second, "") {
 		t.Fatal("the second occurrence needs its own later result")
 	}
 
@@ -296,15 +296,15 @@ func TestRequestResultMustFollowCall(t *testing.T) {
 		{RunIndex: 1, Turn: 2, Index: 2, Messages: []model.Message{call, result}},
 		{RunIndex: 1, Turn: 2, Index: 3, Messages: []model.Message{call, result, call}},
 	}
-	if requestContainsToolResult(requests, reused) {
+	if RequestsContainToolResult(requests, reused, "") {
 		t.Fatal("the previous turn's result must not close the new call")
 	}
 	requests[1].Messages = append(requests[1].Messages, result)
-	if !requestContainsToolResult(requests, reused) {
+	if !RequestsContainToolResult(requests, reused, "") {
 		t.Fatal("the new call's own result must count even when its ID is reused")
 	}
 	requests[1].Turn++
-	if requestContainsToolResult(requests, reused) {
+	if RequestsContainToolResult(requests, reused, "") {
 		t.Fatal("a later turn must not prove delivery in the original turn")
 	}
 }
@@ -436,17 +436,40 @@ func TestToolResultIdentityScopesLateResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		collector.CaptureRequests(true)
+		capture := func(id string, messages ...model.Message) {
+			t.Helper()
+			inv := agent.NewInvocation(agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "r1"}))
+			inv.InvocationID = id
+			ctx := agent.NewInvocationContext(t.Context(), inv)
+			if _, err := collector.beforeModel(ctx, &model.BeforeModelArgs{
+				Request: &model.Request{Messages: messages},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		capture("inv-r1", model.NewUserMessage("first"))
+		capture("sibling", model.NewUserMessage("second"))
 		otherCall, otherResult := call("r1"), result("r1")
 		otherCall.InvocationID, otherResult.InvocationID = "sibling", "sibling"
 		otherResult.Choices[0].Message.Content = "other"
 		for _, e := range []*event.Event{call("r1"), otherCall, otherResult, result("r1")} {
 			_, _ = collector.onEvent(t.Context(), nil, e)
 		}
+		// Only the sibling sees its tool result in a follow-up model request.
+		capture("sibling", otherCall.Choices[0].Message, otherResult.Choices[0].Message)
 		closeRun(t, collector, "r1")
 		snap := collector.Snapshot()
 		if !snap.TrajectoryComplete || len(snap.ToolCalls) != 2 ||
 			snap.ToolCalls[0].Result != "ok" || snap.ToolCalls[1].Result != "other" {
 			t.Fatalf("each invocation must get its own result: %+v", snap.ToolCalls)
+		}
+		first, sibling := snap.ToolCalls[0], snap.ToolCalls[1]
+		if first.ResultInRequest || !sibling.ResultInRequest {
+			t.Errorf("feedback was delivered only to the sibling: %+v", snap.ToolCalls)
+		}
+		if first.CallOccurrence != 1 || sibling.CallOccurrence != 1 {
+			t.Errorf("each invocation should start at occurrence 1: %+v", snap.ToolCalls)
 		}
 	})
 
@@ -788,10 +811,10 @@ func TestMergeSnapshotsOffsetsCallRequestAndPreservesTTFT(t *testing.T) {
 	if merged.ToolCalls[1].CallRequest != 3 {
 		t.Fatalf("second tool CallRequest = %d, want 3", merged.ToolCalls[1].CallRequest)
 	}
-	if !requestContainsToolResult(merged.Requests, merged.ToolCalls[1]) {
+	if !RequestsContainToolResult(merged.Requests, merged.ToolCalls[1], "") {
 		t.Fatalf("merged CallRequest=%d must match merged tool result request index 3", merged.ToolCalls[1].CallRequest)
 	}
-	if requestContainsToolResult(merged.Requests[:3], merged.ToolCalls[1]) {
+	if RequestsContainToolResult(merged.Requests[:3], merged.ToolCalls[1], "") {
 		t.Fatalf("pre-call request index 2 must not satisfy CallRequest=%d", merged.ToolCalls[1].CallRequest)
 	}
 	if merged.ToolCalls[2].CallRequest != 0 {
