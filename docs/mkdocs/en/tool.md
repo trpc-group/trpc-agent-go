@@ -1119,9 +1119,9 @@ converted input and output schemas, including nested properties,
 property-level array item schemas, and `$defs`.
 
 Optional and nullable are independent: `required` controls whether a property
-must be present, while a `null` branch permits a JSON `null` value. Tool
-arguments are forwarded without type coercion, and the MCP server is
-responsible for validating them.
+must be present, while a `null` branch permits a JSON `null` value. ToolSet
+preserves the JSON types and numeric precision of forwarded arguments. The MCP
+server validates those arguments.
 
 Schema conversion supports a subset of JSON Schema. Explicit remote `anyOf`
 keywords and root-level `default`, `enum`, `items`, and `additionalProperties`
@@ -1634,6 +1634,9 @@ Remote MCP tool parameters always go into:
 - `mcp_call(..., arguments={...})`
 
 and not into top-level wrapper fields.
+
+The broker preserves the precision of JSON numbers in `arguments` when sending
+them to the remote MCP server.
 
 #### Progressive Discovery Flow
 

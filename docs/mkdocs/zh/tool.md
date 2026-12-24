@@ -1056,7 +1056,7 @@ MCP ToolSet 将 `{"type":["null","integer"]}` 这类 JSON Schema 类型数组映
 输入、输出 Schema，包括嵌套属性、属性中的数组元素 Schema 和 `$defs`。
 
 可选与可空彼此独立：`required` 决定属性是否必须出现，`null` 分支允许属性值为
-JSON `null`。工具参数按原始类型透传，不做类型强制转换，由 MCP 服务端负责校验。
+JSON `null`。工具参数透传时保留原始类型和数字精度，由 MCP 服务端负责校验。
 
 Schema 转换仅支持 JSON Schema 的部分能力，不导入远端显式 `anyOf` 关键字，以及
 根级的 `default`、`enum`、`items` 和 `additionalProperties`。所选模型适配器和
@@ -1532,6 +1532,8 @@ description 的价值越大。
 - `mcp_call(..., arguments={...})`
 
 而不是放在顶层字段里。
+
+Broker 在向远端 MCP 服务发送 `arguments` 时保留其中的 JSON 数字精度。
 
 #### 渐进式发现方式
 
