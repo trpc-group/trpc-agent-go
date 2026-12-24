@@ -98,6 +98,7 @@ func TestModelRetryCallbacks_RunNormalCallbackChain(t *testing.T) {
 		flow,
 		agent.NewInvocation(),
 		modelRetryTestBinder{},
+		nil,
 	)
 	bound, ok := ctx.Value(modelRetryTestCallbacksKey{}).(modelRetryTestCallbacks)
 	require.True(t, ok)
@@ -146,6 +147,7 @@ func TestModelRetryCallbacks_FinalizationRemainsToolFree(t *testing.T) {
 		flow,
 		invocation,
 		modelRetryTestBinder{},
+		nil,
 	)
 	bound, ok := ctx.Value(modelRetryTestCallbacksKey{}).(modelRetryTestCallbacks)
 	require.True(t, ok)
@@ -179,5 +181,6 @@ func TestModelRetryCallbacks_UnsupportedModel(t *testing.T) {
 		New(nil, nil, Options{}),
 		agent.NewInvocation(),
 		&mockModel{},
+		nil,
 	))
 }

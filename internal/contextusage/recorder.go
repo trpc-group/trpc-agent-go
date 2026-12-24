@@ -16,6 +16,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -35,14 +36,15 @@ type key struct{ category, source, name string }
 // Recorder belongs to the synchronous request builder. Only the flow that
 // created it can finalize it. It never stores message text in a snapshot.
 type Recorder struct {
-	req                  *model.Request
-	counter              model.TokenCounter
-	counts               map[key]int
-	checkpoint           map[key]int
-	checkpointIncomplete bool
-	result               agent.ContextWindowUsage
-	usage                *model.Usage
-	observe              func(context.Context, agent.ContextWindowUsage)
+	req          *model.Request
+	counter      model.TokenCounter
+	counts       map[key]int
+	checkpoint   map[key]int
+	result       agent.ContextWindowUsage
+	usage        *model.Usage
+	retry        atomic.Pointer[agent.ContextWindowUsage]
+	usageAttempt *agent.ContextWindowUsage
+	observe      func(context.Context, agent.ContextWindowUsage)
 }
 
 // Start attaches a recorder scoped to req, isolating nested invocations.
@@ -106,15 +108,19 @@ func (r *Recorder) Checkpoint() {
 		return
 	}
 	r.checkpoint = maps.Clone(r.counts)
-	r.checkpointIncomplete = r.result.Incomplete
 }
 
 // Rebuild discards the old history when the flow commits to a rebuilt request.
 func (r *Recorder) Rebuild(rebuilt *model.Request) {
 	if r != nil && r.checkpoint != nil {
+		// Hooks and the call-limit notice run once, outside history rebuild.
+		for k, n := range r.counts {
+			if k.category == "plugin" || k.source == "call_limit" {
+				r.checkpoint[k] = n
+			}
+		}
 		r.req = rebuilt
 		r.counts, r.checkpoint = r.checkpoint, nil
-		r.result.Incomplete = r.checkpointIncomplete
 	}
 }
 
@@ -157,18 +163,25 @@ func (r *Recorder) RecordConversation(
 			r.counts[key{"conversation", "current_input", ""}] += r.countRange(ctx, msgs[i:i+1])
 			continue
 		}
-		name := msgs[i].ToolName
-		if name == "" && msgs[i].ToolID != "" {
-			if calls == nil {
-				calls = toolNames(msgs)
-			}
-			name = calls[msgs[i].ToolID]
-		}
+		name := toolResultName(msgs, msgs[i], &calls)
 		r.counts[key{"conversation", "tool_result", name}] += r.count(ctx, msgs[i])
 	}
 	if start < len(msgs) {
 		r.counts[k] += r.countRange(ctx, msgs[start:])
 	}
+}
+
+// toolResultName resolves the bucket a tool result is charged to. Recording
+// and replacement must share it, or a replaced result stays in its bucket.
+// calls caches the ToolCall lookup across messages of the same list.
+func toolResultName(msgs []model.Message, msg model.Message, calls *map[string]string) string {
+	if msg.ToolName != "" || msg.ToolID == "" {
+		return msg.ToolName
+	}
+	if *calls == nil {
+		*calls = toolNames(msgs)
+	}
+	return (*calls)[msg.ToolID]
 }
 
 func toolNames(msgs []model.Message) map[string]string {
@@ -192,7 +205,8 @@ func (r *Recorder) Skill(ctx context.Context, source, name, text string) {
 // SkillResult replaces a previously counted tool result with the loaded skill.
 func SkillResult(ctx context.Context, req *model.Request, name string, old model.Message, text string) {
 	if r := For(ctx, req); r != nil {
-		k := key{"conversation", "tool_result", old.ToolName}
+		var calls map[string]string
+		k := key{"conversation", "tool_result", toolResultName(req.Messages, old, &calls)}
 		if r.counts[k] > 0 {
 			r.counts[k] = max(0, r.counts[k]-r.count(ctx, old))
 		}
@@ -388,6 +402,28 @@ func (r *Recorder) Prepare(ctx context.Context, inv *agent.Invocation, m model.M
 	if ok && window > 0 {
 		r.result.ContextWindow = &window
 	}
+	r.estimate(ctx)
+}
+
+// PrepareRetry measures the wrapper's next request after its before-model
+// hooks. A wrapper can run on another goroutine while the flow drains a stream.
+// Publish an independent estimate without retaining the retry request.
+func (r *Recorder) PrepareRetry(ctx context.Context, req *model.Request) {
+	if r == nil || req == nil {
+		return
+	}
+	attempt := &Recorder{counter: r.counter, req: req, counts: make(map[key]int)}
+	attempt.result.ContextWindow = r.result.ContextWindow
+	// The wrapper can replace any message. Only tool declarations can still
+	// be attributed without replaying the original request processors.
+	attempt.estimate(ctx)
+	result := attempt.result
+	result.Incomplete = true
+	r.retry.Store(&result)
+}
+
+func (r *Recorder) estimate(ctx context.Context) {
+	defer r.recoverEstimate()
 	incomplete := r.result.Incomplete
 	r.result.Incomplete = false
 	total := r.countRange(ctx, r.req.Messages)
@@ -446,17 +482,29 @@ func (r *Recorder) Tailored() {
 }
 
 // ObserveUsage keeps the last complete input count. Some streams finish with
-// an extra timing-only or output-only usage frame.
+// an extra timing-only or output-only usage frame. Negative input counts
+// mark the snapshot incomplete and leave the previous valid count intact.
 func (r *Recorder) ObserveUsage(u *model.Usage) {
 	d := u.PromptTokensDetails
+	if u.PromptTokens < 0 || d.CacheReadTokens < 0 || d.CachedTokens < 0 || d.CacheCreationTokens < 0 {
+		r.result.Incomplete = true
+		return
+	}
 	if u.PromptTokens > 0 || d.CacheReadTokens > 0 || d.CachedTokens > 0 || d.CacheCreationTokens > 0 {
 		r.usage = u
+		r.usageAttempt = r.retry.Load()
 	}
 }
 
 // Finish publishes one snapshot, even if the provider omitted usage.
 func (r *Recorder) Finish(ctx context.Context) {
-	if r.usage != nil {
+	attempt := r.retry.Load()
+	if attempt != nil {
+		r.result.EstimatedTotal = attempt.EstimatedTotal
+		r.result.Segments = attempt.Segments
+		r.result.Incomplete = attempt.Incomplete
+	}
+	if r.usage != nil && r.usageAttempt == attempt {
 		r.applyUsage(*r.usage)
 	}
 	used := r.result.InputTokens
@@ -482,10 +530,6 @@ func (r *Recorder) applyUsage(u model.Usage) {
 	read := d.CacheReadTokens
 	if read == 0 {
 		read = d.CachedTokens
-	}
-	if u.PromptTokens < 0 || read < 0 || d.CacheCreationTokens < 0 {
-		r.result.Incomplete = true
-		return
 	}
 	if read > 0 || d.CacheCreationTokens > 0 {
 		r.result.CacheReadTokens = &read

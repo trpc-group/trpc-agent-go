@@ -3337,7 +3337,7 @@ func TestFlow_GenerateContentSeq_UsesIterModel(t *testing.T) {
 	}
 	inv := agent.NewInvocation(agent.WithInvocationModel(iterModel))
 
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	require.True(t, iterModel.GenerateContentIterCalled)
 	require.False(t, iterModel.GenerateContentCalled)
@@ -3359,7 +3359,7 @@ func TestFlow_GenerateContentSeq_AssignsGeneratedIDForStreamingResponses(t *test
 			{Object: model.ObjectTypeChatCompletion, Done: true},
 		},
 	}))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	var responses []*model.Response
 	seq(func(resp *model.Response) bool {
@@ -3379,7 +3379,7 @@ func TestFlow_GenerateContentSeq_PreservesActiveResponseIDWhenLaterChunksMissIt(
 			{Object: model.ObjectTypeChatCompletion, Done: true},
 		},
 	}))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	var responses []*model.Response
 	seq(func(resp *model.Response) bool {
@@ -3399,7 +3399,7 @@ func TestFlow_GenerateContentSeq_KeepsGeneratedIDWhenRealIDArrivesLate(t *testin
 			{ID: "real-1", Object: model.ObjectTypeChatCompletion, Done: true},
 		},
 	}))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	var responses []*model.Response
 	seq(func(resp *model.Response) bool {
@@ -3421,7 +3421,7 @@ func TestFlow_GenerateContentSeq_ResetsGeneratedIDAfterFinalResponse(t *testing.
 			{Object: model.ObjectTypeChatCompletion, Done: true},
 		},
 	}))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	var responses []*model.Response
 	seq(func(resp *model.Response) bool {
@@ -3443,7 +3443,7 @@ func TestFlow_GenerateContentSeq_IterModelAssignsGeneratedIDForStreamingResponse
 		},
 	}
 	inv := agent.NewInvocation(agent.WithInvocationModel(iterModel))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	require.True(t, iterModel.GenerateContentIterCalled)
 	var responses []*model.Response
@@ -3491,8 +3491,9 @@ func TestFlow_GenerateContentSeq_IterModelError(t *testing.T) {
 	}
 	inv := agent.NewInvocation(agent.WithInvocationModel(iterModel))
 
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, dispatched, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.Error(t, err)
+	require.True(t, dispatched)
 	require.Nil(t, seq)
 	require.True(t, iterModel.GenerateContentIterCalled)
 }
@@ -3502,8 +3503,9 @@ func TestFlow_GenerateContentSeq_NilIterModel(t *testing.T) {
 	iterModel := &mockIterModel{}
 	inv := agent.NewInvocation(agent.WithInvocationModel(iterModel))
 
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, dispatched, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.ErrorContains(t, err, errMsgNoModelResponse)
+	require.True(t, dispatched)
 	require.Nil(t, seq)
 	require.True(t, iterModel.GenerateContentIterCalled)
 	require.False(t, iterModel.GenerateContentCalled)
@@ -3512,7 +3514,7 @@ func TestFlow_GenerateContentSeq_NilIterModel(t *testing.T) {
 func TestFlow_GenerateContentSeq_NoResponseModel(t *testing.T) {
 	f := New(nil, nil, Options{})
 	inv := agent.NewInvocation(agent.WithInvocationModel(&noResponseModel{}))
-	seq, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
+	seq, _, err := f.generateContentSeq(context.Background(), inv, testLLMRequest(), inv.Model)
 	require.NoError(t, err)
 	require.NotNil(t, seq)
 }
@@ -4439,8 +4441,9 @@ func TestFlow_generateContentSeq_EmptyMessages(t *testing.T) {
 		agent.WithInvocationModel(&mockModel{}),
 	)
 
-	seq, err := f.generateContentSeq(context.Background(), inv, &model.Request{}, inv.Model)
+	seq, dispatched, err := f.generateContentSeq(context.Background(), inv, &model.Request{}, inv.Model)
 	require.Error(t, err)
+	require.False(t, dispatched)
 	require.EqualError(t, err, errMsgNoLLMMessages)
 	require.Nil(t, seq)
 }
