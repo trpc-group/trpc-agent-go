@@ -1329,12 +1329,15 @@ toolSet := mcp.NewMCPToolSet(
 ```
 
 For Streamable HTTP (including `streamable_http`), `tools/call` and `tools/list`
-can recover a confirmed expired session: a single outgoing request must carry
+can recover a confirmed expired session from a direct request or a 307/308
+redirect chain that preserves the host and request headers, such as same-origin
+`/mcp` redirecting to `/mcp/`. Every outgoing request in the operation must carry
 the current nonempty `Mcp-Session-Id`, and the SDK must report an actual HTTP 404
 through its known status error structure. The rejected request has not executed;
 a new client initializes without the old ID and retries within the configured
-bound. Every retry is classified separately: a 404 followed by response loss stops
-immediately. Local nil or disconnected clients can also recover before dispatch.
+bound. Every retry is classified separately: a 404 followed by response loss
+stops immediately. Local nil or disconnected clients can also recover before
+dispatch.
 After an initialization failure, only the current caller's cancellation ends
 recovery early. A shared initialization failure, including another caller's
 cancellation or an initialization-attempt timeout, consumes an attempt; a live
@@ -1374,11 +1377,15 @@ shared initialization error.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
 and per-operation HTTP traces. Missing, changed, or duplicate session headers,
-missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
-status-like errors fail closed. Custom handlers must faithfully return responses.
-User headers, hooks, handler/factory options, and cleanup settings remain intact.
-Explicit SDK retries, handlers, and application/model retries are independent
-and can still execute a tool more than once.
+missing traces, multiple HTTP writes without redirect evidence, unknown wrappers,
+and handler-generated status-like errors fail closed. Redirect evidence requires
+`net/http` to add its automatic `Referer` header while the Host, request body
+framing, and all other headers remain unchanged across a bounded chain. An
+explicit `Referer` on the original request also fails closed. Custom handlers must
+faithfully return responses. User headers, hooks, handler/factory options, and
+cleanup settings remain intact. Explicit SDK retries, handlers, and
+application/model retries are independent and can still execute a tool more than
+once.
 
 ### Dynamic MCP Tool Discovery (LLMAgent Option)
 

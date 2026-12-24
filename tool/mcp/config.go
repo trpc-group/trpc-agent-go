@@ -169,8 +169,10 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // WithSessionReconnect enables bounded session recovery; maxAttempts is clamped
 // to 1-10. Recovery is disabled by default. For Streamable HTTP (including
 // streamable_http), tools/call and tools/list may retry after a confirmed HTTP
-// 404 on a single request carrying the current nonempty session ID. Local nil
-// or disconnected clients can be restored before dispatch.
+// 404 on a direct request or on the final request of a Host-preserving 307/308
+// redirect chain. Every outgoing request in the operation must carry the current
+// nonempty session ID. Local nil or disconnected clients can be restored before
+// dispatch.
 // A failed shared initialization consumes an attempt; a caller whose context
 // remains live can continue within its remaining recovery budget.
 //
@@ -183,9 +185,13 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // SDK v0.0.21 does not synchronize SSE stream closure with GetState, so later
 // SSE calls may remain unable to recover until the SDK provides that evidence.
 // Classification depends on SDK v0.0.21 legacy HTTP status error structure and
-// outgoing HTTP traces. Missing evidence fails closed. Custom HTTP handlers must
-// faithfully report responses; handlers, SDK retries, and application/model
-// retries remain independently configured and can execute a tool more than once.
+// outgoing HTTP traces. A multi-write redirect chain is recognized only when
+// net/http adds its automatic Referer header and Host, request body framing, and
+// all other headers remain unchanged across a bounded chain. An explicit Referer
+// or other multiple-write dispatch fails closed, as does missing evidence.
+// Custom HTTP handlers must faithfully report responses; handlers, SDK retries,
+// and application/model retries remain independently configured and can execute
+// a tool more than once.
 func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Clamp to valid range

@@ -273,10 +273,12 @@ Recovery is opt-in and disabled by default. Enable bounded recovery with
 `mcp.WithSessionReconnect(3)` or `mcp.WithSessionReconnectConfig(...)`; the bound
 is clamped to 1-10 per operation.
 
-For Streamable HTTP (including `streamable_http`), a single outgoing request
-carrying the current nonempty session ID and a confirmed HTTP 404 can restore
-an expired session and retry `tools/call` or `tools/list`. Each retry requires
-its own evidence. Local nil or disconnected clients may recover before dispatch.
+For Streamable HTTP (including `streamable_http`), a confirmed HTTP 404 on a
+direct request or on a 307/308 redirect chain that preserves the host and request
+headers can restore an expired session and retry `tools/call` or `tools/list`.
+Every outgoing request in the operation must carry the current nonempty session
+ID. Each retry requires its own evidence. Local nil or disconnected clients may
+recover before dispatch.
 
 EOF, resets, lost responses, HTTP 500, stateless 404, tool names, and business
 errors containing session keywords do not trigger replacement or replay. Listing
@@ -292,9 +294,12 @@ guarantee: explicit SDK, handler, application, and model retries are independent
 
 The HTTP classifier relies on SDK v0.0.21 legacy non-SSE status error structure
 and per-operation HTTP traces. Missing/changed/duplicate session headers,
-missing traces, multiple writes, unknown wrappers, and handler-generated
-status-like errors fail closed. Custom handlers must faithfully return responses.
-User hooks, handler/factory options, and cleanup settings remain intact.
+missing traces, multiple writes without redirect evidence, unknown wrappers, and
+handler-generated status-like errors fail closed. Redirect evidence requires
+`net/http` to add its automatic `Referer` header while Host, request body framing,
+and all other headers remain unchanged across the chain; an explicit `Referer`
+also fails closed. Custom handlers must faithfully return responses. User hooks,
+handler/factory options, and cleanup settings remain intact.
 
 ## Running the Example
 
