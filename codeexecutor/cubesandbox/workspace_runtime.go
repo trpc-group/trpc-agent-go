@@ -12,7 +12,6 @@ package cubesandbox
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -99,16 +99,19 @@ func (r *workspaceRuntime) sandboxAndFiles() (*csdk.Sandbox, *csdk.Files, error)
 	return sbx, files, nil
 }
 
-func (r *workspaceRuntime) allocateWorkspacePath(execID string) string {
+func (r *workspaceRuntime) allocateWorkspacePath(execID string) (string, error) {
 	id := strings.TrimSpace(execID)
+	if r.workspacePersistence == WorkspacePersistencePerSession {
+		if id == "" {
+			return "", errors.New("cubesandbox: empty execID in per-session persistence mode")
+		}
+		sum := sha256.Sum256([]byte(id))
+		return path.Join(r.runBase, "sess_"+hex.EncodeToString(sum[:8])), nil
+	}
 	if id == "" {
 		id = "exec"
 	}
-	if r.workspacePersistence == WorkspacePersistencePerSession {
-		sum := sha256.Sum256([]byte(id))
-		return path.Join(r.runBase, "sess_"+hex.EncodeToString(sum[:8]))
-	}
-	return path.Join(r.runBase, sanitizePathSegment(id)+"_"+uuid.NewString()[:8])
+	return path.Join(r.runBase, sanitizePathSegment(id)+"_"+uuid.NewString()[:8]), nil
 }
 
 func sanitizePathSegment(s string) string {
@@ -150,7 +153,11 @@ func (r *workspaceRuntime) CreateWorkspace(
 		return codeexecutor.Workspace{}, err
 	}
 
-	wsPath := r.allocateWorkspacePath(execID)
+	wsPath, err := r.allocateWorkspacePath(execID)
+	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return codeexecutor.Workspace{}, err
+	}
 	dirs := []string{
 		wsPath,
 		path.Join(wsPath, codeexecutor.DirSkills),
@@ -197,8 +204,7 @@ func (r *workspaceRuntime) Cleanup(
 		return err
 	}
 	if err := files.Remove(ctx, ws.Path); err != nil {
-		var notFound *csdk.NotFoundError
-		if errors.As(err, &notFound) {
+		if isNotFoundError(err) {
 			return nil
 		}
 		span.SetStatus(codes.Error, err.Error())
@@ -244,7 +250,7 @@ func (r *workspaceRuntime) PutFiles(
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("cubesandbox: write file %q: %w", f.Path, err)
 		}
-		if f.Mode != 0 && (f.Mode&0o111) != 0 {
+		if f.Mode != 0 {
 			chmodPaths = append(chmodPaths, struct {
 				path string
 				mode uint32
@@ -311,19 +317,27 @@ func (r *workspaceRuntime) StageDirectory(
 	if err != nil {
 		return err
 	}
+	resolvedSrc, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return err
+	}
+	srcInfo, err := os.Stat(resolvedSrc)
+	if err != nil {
+		return err
+	}
+	if !srcInfo.IsDir() {
+		return fmt.Errorf("cubesandbox: hostPath %q is not a directory", src)
+	}
 	sbx, files, err := r.sandboxAndFiles()
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
 
-	destRoot := ws.Path
-	if strings.TrimSpace(to) != "" {
-		destRoot, err = resolveWorkspacePath(ws.Path, to)
-		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
-			return err
-		}
+	destRoot, err := resolveWorkspaceDir(ws.Path, to)
+	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return err
 	}
 
 	madeDirs := make(map[string]bool)
@@ -332,15 +346,15 @@ func (r *workspaceRuntime) StageDirectory(
 		return err
 	}
 
-	var execFiles []struct {
+	var modeFiles []struct {
 		path string
 		mode uint32
 	}
-	err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(resolvedSrc, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(abs, p)
+		rel, err := filepath.Rel(resolvedSrc, p)
 		if err != nil {
 			return err
 		}
@@ -370,8 +384,8 @@ func (r *workspaceRuntime) StageDirectory(
 		if uploadErr != nil {
 			return fmt.Errorf("cubesandbox: upload %q: %w", rel, uploadErr)
 		}
-		if mode := uint32(info.Mode().Perm()); (mode & 0o111) != 0 {
-			execFiles = append(execFiles, struct {
+		if mode := uint32(info.Mode().Perm()); mode != 0 && mode != 0o644 {
+			modeFiles = append(modeFiles, struct {
 				path string
 				mode uint32
 			}{path: target, mode: mode})
@@ -383,8 +397,8 @@ func (r *workspaceRuntime) StageDirectory(
 		return err
 	}
 
-	if len(execFiles) > 0 {
-		if err := r.applyModes(ctx, sbx, execFiles); err != nil {
+	if len(modeFiles) > 0 {
+		if err := r.applyModes(ctx, sbx, modeFiles); err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return err
 		}
@@ -456,103 +470,136 @@ func (r *workspaceRuntime) StageInputs(
 		return err
 	}
 
-	md, _ := r.loadMetadata(ctx, files, ws.Path)
-	for _, sp := range specs {
-		to := strings.TrimSpace(sp.To)
-		if to == "" {
-			return errors.New("cubesandbox: input destination is empty")
-		}
-		dest, err := resolveWorkspacePath(ws.Path, to)
+	return codeexecutor.WithWorkspaceMetadataLock(ctx, ws.Path, func(ctx context.Context) error {
+		md, err := r.loadMetadata(ctx, files, ws.Path)
 		if err != nil {
 			return err
 		}
-
-		rec := codeexecutor.InputRecord{
-			From:      sp.From,
-			To:        to,
-			Mode:      sp.Mode,
-			Timestamp: time.Now(),
-		}
-
-		switch {
-		case strings.HasPrefix(sp.From, inputSchemeArtifact):
-			ref := strings.TrimPrefix(sp.From, inputSchemeArtifact)
-			name, ver, err := codeexecutor.ParseArtifactRef(ref)
+		for _, sp := range specs {
+			to := strings.TrimSpace(sp.To)
+			if to == "" {
+				to = path.Join(codeexecutor.DirWork, "inputs", inputBaseName(sp.From))
+			}
+			dest, err := resolveWorkspacePath(ws.Path, to)
 			if err != nil {
 				return err
 			}
-			if sp.Pin && ver == nil {
-				ver = pinnedArtifactVersion(md, name, to)
-			}
-			data, _, actualVer, err := codeexecutor.LoadArtifactHelper(ctx, name, ver)
-			if err != nil {
-				return err
-			}
-			if err := ensureParentDir(ctx, files, path.Dir(dest), nil); err != nil {
-				return err
-			}
-			if err := files.Write(ctx, dest, data); err != nil {
-				return fmt.Errorf("cubesandbox: write artifact %q: %w", name, err)
-			}
-			rec.Resolved = name
-			rec.Version = &actualVer
 
-		case strings.HasPrefix(sp.From, inputSchemeHost):
-			hostPath := strings.TrimPrefix(sp.From, inputSchemeHost)
-			info, err := os.Stat(hostPath)
-			if err != nil {
-				return err
+			mode := strings.ToLower(strings.TrimSpace(sp.Mode))
+			if mode == "" {
+				mode = "copy"
 			}
-			if info.IsDir() {
-				if err := r.StageDirectory(ctx, ws, hostPath, to, codeexecutor.StageOptions{}); err != nil {
-					return err
-				}
-			} else {
-				if err := ensureParentDir(ctx, files, path.Dir(dest), nil); err != nil {
-					return err
-				}
-				f, err := os.Open(hostPath)
+			rec := codeexecutor.InputRecord{
+				From:      sp.From,
+				To:        to,
+				Mode:      mode,
+				Timestamp: time.Now(),
+			}
+
+			switch {
+			case strings.HasPrefix(sp.From, inputSchemeArtifact):
+				ref := strings.TrimPrefix(sp.From, inputSchemeArtifact)
+				name, ver, err := codeexecutor.ParseArtifactRef(ref)
 				if err != nil {
 					return err
 				}
-				uploadErr := files.WriteFrom(ctx, dest, f)
-				_ = f.Close()
-				if uploadErr != nil {
-					return fmt.Errorf("cubesandbox: upload host input %q: %w", hostPath, uploadErr)
+				if sp.Pin && ver == nil {
+					ver = pinnedArtifactVersion(md, name, to)
 				}
-			}
-			rec.Resolved = hostPath
+				data, _, actualVer, err := codeexecutor.LoadArtifactHelper(ctx, name, ver)
+				if err != nil {
+					return err
+				}
+				if err := ensureParentDir(ctx, files, path.Dir(dest), nil); err != nil {
+					return err
+				}
+				if err := files.Write(ctx, dest, data); err != nil {
+					return fmt.Errorf("cubesandbox: write artifact %q: %w", name, err)
+				}
+				rec.Resolved = name
+				rec.Version = &actualVer
 
-		case strings.HasPrefix(sp.From, inputSchemeWorkspace):
-			rel := strings.TrimPrefix(sp.From, inputSchemeWorkspace)
-			src, err := resolveWorkspacePath(ws.Path, rel)
-			if err != nil {
-				return err
-			}
-			if err := r.copyOrLinkInSandbox(ctx, sbx, src, dest, sp.Mode); err != nil {
-				return err
-			}
-			rec.Resolved = src
+			case strings.HasPrefix(sp.From, inputSchemeHost):
+				hostPath := strings.TrimPrefix(sp.From, inputSchemeHost)
+				info, err := os.Stat(hostPath)
+				if err != nil {
+					return err
+				}
+				if info.IsDir() {
+					if err := r.StageDirectory(ctx, ws, hostPath, to, codeexecutor.StageOptions{}); err != nil {
+						return err
+					}
+				} else {
+					if err := ensureParentDir(ctx, files, path.Dir(dest), nil); err != nil {
+						return err
+					}
+					f, err := os.Open(hostPath)
+					if err != nil {
+						return err
+					}
+					uploadErr := files.WriteFrom(ctx, dest, f)
+					_ = f.Close()
+					if uploadErr != nil {
+						return fmt.Errorf("cubesandbox: upload host input %q: %w", hostPath, uploadErr)
+					}
+				}
+				rec.Resolved = hostPath
 
-		case strings.HasPrefix(sp.From, inputSchemeSkill):
-			rel := strings.TrimPrefix(sp.From, inputSchemeSkill)
-			src, err := resolveWorkspacePath(path.Join(ws.Path, codeexecutor.DirSkills), rel)
-			if err != nil {
-				return err
-			}
-			if err := r.copyOrLinkInSandbox(ctx, sbx, src, dest, sp.Mode); err != nil {
-				return err
-			}
-			rec.Resolved = src
+			case strings.HasPrefix(sp.From, inputSchemeWorkspace):
+				rel := strings.TrimPrefix(sp.From, inputSchemeWorkspace)
+				src, err := resolveWorkspacePath(ws.Path, rel)
+				if err != nil {
+					return err
+				}
+				if err := r.copyOrLinkInSandbox(ctx, sbx, src, dest, mode); err != nil {
+					return err
+				}
+				rec.Resolved = src
 
-		default:
-			return fmt.Errorf("cubesandbox: unsupported input scheme: %s", sp.From)
+			case strings.HasPrefix(sp.From, inputSchemeSkill):
+				rel := strings.TrimPrefix(sp.From, inputSchemeSkill)
+				src, err := resolveWorkspacePath(path.Join(ws.Path, codeexecutor.DirSkills), rel)
+				if err != nil {
+					return err
+				}
+				if err := r.copyOrLinkInSandbox(ctx, sbx, src, dest, mode); err != nil {
+					return err
+				}
+				rec.Resolved = src
+
+			default:
+				return fmt.Errorf("cubesandbox: unsupported input scheme: %s", sp.From)
+			}
+
+			md.Inputs = append(md.Inputs, rec)
 		}
 
-		md.Inputs = append(md.Inputs, rec)
-	}
+		return r.saveMetadata(ctx, files, ws.Path, md)
+	})
+}
 
-	return r.saveMetadata(ctx, files, ws.Path, md)
+func inputBaseName(from string) string {
+	rest := from
+	switch {
+	case strings.HasPrefix(from, inputSchemeArtifact):
+		ref := strings.TrimPrefix(from, inputSchemeArtifact)
+		if name, _, err := codeexecutor.ParseArtifactRef(ref); err == nil {
+			rest = name
+		} else {
+			rest = ref
+		}
+	case strings.HasPrefix(from, inputSchemeHost):
+		rest = strings.TrimPrefix(from, inputSchemeHost)
+	case strings.HasPrefix(from, inputSchemeWorkspace):
+		rest = strings.TrimPrefix(from, inputSchemeWorkspace)
+	case strings.HasPrefix(from, inputSchemeSkill):
+		rest = strings.TrimPrefix(from, inputSchemeSkill)
+	}
+	base := path.Base(filepath.ToSlash(strings.TrimRight(rest, "/")))
+	if base == "" || base == "." || base == "/" {
+		return "input"
+	}
+	return base
 }
 
 func (r *workspaceRuntime) copyOrLinkInSandbox(
@@ -566,8 +613,8 @@ func (r *workspaceRuntime) copyOrLinkInSandbox(
 	if strings.EqualFold(strings.TrimSpace(mode), "link") {
 		op = "ln -sfn"
 	}
-	script := fmt.Sprintf("mkdir -p %s && %s %s %s",
-		shellQuote(path.Dir(dest)), op, shellQuote(src), shellQuote(dest))
+	script := fmt.Sprintf("mkdir -p %s && rm -rf %s && %s %s %s",
+		shellQuote(path.Dir(dest)), shellQuote(dest), op, shellQuote(src), shellQuote(dest))
 	res, err := sbx.Commands().Run(ctx, script, csdk.CommandOptions{
 		Timeout: defaultStageTimeout,
 		User:    r.ce.user,
@@ -589,11 +636,17 @@ func (r *workspaceRuntime) loadMetadata(
 ) (codeexecutor.WorkspaceMetadata, error) {
 	raw, err := files.ReadBytes(ctx, path.Join(wsPath, codeexecutor.MetaFileName))
 	if err != nil {
-		return codeexecutor.WorkspaceMetadata{}, err
+		if isNotFoundError(err) {
+			return codeexecutor.WorkspaceMetadata{}, nil
+		}
+		return codeexecutor.WorkspaceMetadata{}, fmt.Errorf("cubesandbox: read workspace metadata: %w", err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return codeexecutor.WorkspaceMetadata{}, nil
 	}
 	var md codeexecutor.WorkspaceMetadata
 	if err := json.Unmarshal(raw, &md); err != nil {
-		return codeexecutor.WorkspaceMetadata{}, err
+		return codeexecutor.WorkspaceMetadata{}, fmt.Errorf("cubesandbox: parse workspace metadata: %w", err)
 	}
 	return md, nil
 }
@@ -748,8 +801,7 @@ func (r *workspaceRuntime) listMatchingFiles(
 	walk = func(dir string) error {
 		entries, err := files.List(ctx, dir)
 		if err != nil {
-			var notFound *csdk.NotFoundError
-			if errors.As(err, &notFound) {
+			if isNotFoundError(err) {
 				return nil
 			}
 			return err
@@ -861,7 +913,7 @@ func (r *workspaceRuntime) RunProgram(
 		}
 	}
 
-	sbx, _, err := r.sandboxAndFiles()
+	sbx, files, err := r.sandboxAndFiles()
 	if err != nil {
 		return codeexecutor.RunResult{}, err
 	}
@@ -874,16 +926,29 @@ func (r *workspaceRuntime) RunProgram(
 		timeout = r.ce.maxProgramTimeout
 	}
 
-	cwd := ws.Path
-	if strings.TrimSpace(spec.Cwd) != "" {
-		cwd, err = resolveWorkspacePath(ws.Path, spec.Cwd)
-		if err != nil {
-			return codeexecutor.RunResult{}, err
-		}
+	cwd, err := resolveWorkspaceDir(ws.Path, spec.Cwd)
+	if err != nil {
+		return codeexecutor.RunResult{}, err
 	}
 
 	baseEnv, runDir, outDir := buildWorkspaceEnv(ws.Path)
-	cmdLine, err := buildProgramCommandLine(runDir, outDir, cwd, baseEnv, spec, true)
+	stdinPath := ""
+	if spec.Stdin != "" {
+		if err := ensureParentDir(ctx, files, runDir, nil); err != nil {
+			return codeexecutor.RunResult{}, err
+		}
+		stdinPath = path.Join(runDir, ".stdin")
+		if err := files.Write(ctx, stdinPath, []byte(spec.Stdin)); err != nil {
+			return codeexecutor.RunResult{}, fmt.Errorf("cubesandbox: write stdin file: %w", err)
+		}
+		defer func() {
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = files.Remove(rmCtx, stdinPath)
+			rmCancel()
+		}()
+	}
+
+	cmdLine, err := buildProgramCommandLine(runDir, outDir, cwd, baseEnv, spec, stdinPath, true)
 	if err != nil {
 		return codeexecutor.RunResult{}, err
 	}
@@ -891,18 +956,38 @@ func (r *workspaceRuntime) RunProgram(
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var (
+		outMu     sync.Mutex
+		stdoutBuf strings.Builder
+		stderrBuf strings.Builder
+	)
 	start := time.Now()
 	cmdRes, runErr := sbx.Commands().Run(runCtx, cmdLine, csdk.CommandOptions{
 		Timeout: timeout,
 		Cwd:     ws.Path,
 		User:    r.ce.user,
+		OnStdout: func(chunk string) {
+			outMu.Lock()
+			stdoutBuf.WriteString(chunk)
+			outMu.Unlock()
+		},
+		OnStderr: func(chunk string) {
+			outMu.Lock()
+			stderrBuf.WriteString(chunk)
+			outMu.Unlock()
+		},
 	})
 	dur := time.Since(start)
 
 	if runErr != nil {
 		// Distinguish per-program timeout from parent context cancellation.
 		if ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			outMu.Lock()
+			so, se := stdoutBuf.String(), stderrBuf.String()
+			outMu.Unlock()
 			return codeexecutor.RunResult{
+				Stdout:   so,
+				Stderr:   se,
 				Duration: dur,
 				TimedOut: true,
 			}, nil
@@ -924,7 +1009,7 @@ func buildWorkspaceEnv(wsPath string) (map[string]string, string, string) {
 	outDir := path.Join(wsPath, codeexecutor.DirOut)
 	runDir := path.Join(
 		wsPath, codeexecutor.DirRuns,
-		"run_"+time.Now().Format("20060102T150405.000"),
+		"run_"+time.Now().Format("20060102T150405.000")+"_"+uuid.NewString()[:8],
 	)
 	baseEnv := map[string]string{
 		codeexecutor.WorkspaceEnvDirKey: wsPath,
@@ -942,6 +1027,7 @@ func buildProgramCommandLine(
 	cwd string,
 	baseEnv map[string]string,
 	spec codeexecutor.RunProgramSpec,
+	stdinPath string,
 	closeStdin bool,
 ) (string, error) {
 	envArgs, err := programEnvArgs(baseEnv, spec.Env, spec.CleanEnv)
@@ -968,19 +1054,13 @@ func buildProgramCommandLine(
 	sb.WriteString(shellQuote(outDir))
 	sb.WriteString(" && cd -- ")
 	sb.WriteString(shellQuote(cwd))
-	sb.WriteString(" && ")
-	if closeStdin && spec.Stdin != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(spec.Stdin))
-		sb.WriteString("printf '%s' ")
-		sb.WriteString(shellQuote(encoded))
-		sb.WriteString(" | base64 -d | ")
-		sb.WriteString(execCmd)
-	} else {
-		sb.WriteString("exec ")
-		sb.WriteString(execCmd)
-		if closeStdin {
-			sb.WriteString(" < /dev/null")
-		}
+	sb.WriteString(" && exec ")
+	sb.WriteString(execCmd)
+	if stdinPath != "" {
+		sb.WriteString(" < ")
+		sb.WriteString(shellQuote(stdinPath))
+	} else if closeStdin {
+		sb.WriteString(" < /dev/null")
 	}
 	return sb.String(), nil
 }
@@ -1024,6 +1104,17 @@ func programEnvArgs(
 	return args, nil
 }
 
+func resolveWorkspaceDir(wsPath, rel string) (string, error) {
+	if wsPath == "" {
+		return "", errors.New("cubesandbox: workspace path is empty")
+	}
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(rel)))
+	if cleaned == "" || cleaned == "." {
+		return wsPath, nil
+	}
+	return resolveWorkspacePath(wsPath, rel)
+}
+
 func resolveWorkspacePath(wsPath, rel string) (string, error) {
 	if wsPath == "" {
 		return "", errors.New("cubesandbox: workspace path is empty")
@@ -1059,6 +1150,21 @@ func ensureParentDir(
 		seen[dir] = true
 	}
 	return nil
+}
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound *csdk.NotFoundError
+	if errors.As(err, &notFound) {
+		return true
+	}
+	var apiErr *csdk.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
 func isDirAlreadyExistsError(err error) bool {

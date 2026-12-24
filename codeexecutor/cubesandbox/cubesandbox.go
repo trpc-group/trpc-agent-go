@@ -284,6 +284,11 @@ func NewWithContext(ctx context.Context, opts ...Option) (*CodeExecutor, error) 
 	}
 	client := csdk.NewClient(cfg, clientOpts...)
 
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = 30 * time.Second
+	}
+
 	var (
 		sbx *csdk.Sandbox
 		err error
@@ -293,7 +298,9 @@ func NewWithContext(ctx context.Context, opts ...Option) (*CodeExecutor, error) 
 		if c.sandboxTimeout != nil {
 			connectOpts.Timeout = csdk.DurationPtr(*c.sandboxTimeout)
 		}
-		sbx, err = client.Connect(ctx, c.sandboxID, connectOpts)
+		connCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		sbx, err = client.Connect(connCtx, c.sandboxID, connectOpts)
+		cancel()
 		c.owned = false
 	} else {
 		createOpts := c.createOpts
@@ -305,7 +312,9 @@ func NewWithContext(ctx context.Context, opts ...Option) (*CodeExecutor, error) 
 		} else if createOpts.Timeout == nil && cfg.Timeout > 0 {
 			createOpts.Timeout = csdk.DurationPtr(cfg.Timeout)
 		}
-		sbx, err = client.Create(ctx, createOpts)
+		createCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		sbx, err = client.Create(createCtx, createOpts)
+		cancel()
 		c.owned = true
 	}
 	if err != nil {
@@ -421,14 +430,20 @@ func newSDKHTTPClient(cfg csdk.Config, tlsCfg *tls.Config) *http.Client {
 
 	var rt http.RoundTripper = clone
 	if cfg.APIKey != "" {
+		apiURL := strings.TrimRight(strings.TrimSpace(cfg.APIURL), "/")
+		if apiURL == "" {
+			apiURL = "http://127.0.0.1:3000"
+		}
 		apiHost := ""
-		if parsed, err := url.Parse(cfg.APIURL); err == nil {
+		if parsed, err := url.Parse(apiURL); err == nil {
 			apiHost = strings.ToLower(parsed.Host)
 		}
-		rt = &controlPlaneAPIKeyTransport{
-			base:    clone,
-			apiHost: apiHost,
-			apiKey:  cfg.APIKey,
+		if apiHost != "" {
+			rt = &controlPlaneAPIKeyTransport{
+				base:    clone,
+				apiHost: apiHost,
+				apiKey:  cfg.APIKey,
+			}
 		}
 	}
 
@@ -445,8 +460,8 @@ type controlPlaneAPIKeyTransport struct {
 }
 
 func (t *controlPlaneAPIKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.apiKey != "" && req.Header.Get("X-API-Key") == "" &&
-		(t.apiHost == "" || strings.EqualFold(req.URL.Host, t.apiHost)) {
+	if t.apiKey != "" && t.apiHost != "" && req.Header.Get("X-API-Key") == "" &&
+		strings.EqualFold(req.URL.Host, t.apiHost) {
 		clone := req.Clone(req.Context())
 		clone.Header.Set("X-API-Key", t.apiKey)
 		return t.base.RoundTrip(clone)
@@ -814,18 +829,27 @@ func (c *CodeExecutor) StartProgram(
 // successful pause, the executor relinquishes ownership so that a subsequent
 // Close does not kill the paused sandbox.
 func (c *CodeExecutor) Pause(ctx context.Context) error {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed || c.sbx == nil {
+		c.mu.Unlock()
 		return errors.New("cubesandbox: sandbox not initialized")
 	}
 	if !c.owned {
+		c.mu.Unlock()
 		return errors.New("cubesandbox: only owner may pause sandbox")
 	}
-	if err := c.sbx.Pause(ctx, csdk.PauseOptions{}); err != nil {
+	sbx := c.sbx
+	c.mu.Unlock()
+
+	if err := sbx.Pause(ctx, csdk.PauseOptions{}); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	c.owned = false
+	c.mu.Unlock()
 	return nil
 }
 

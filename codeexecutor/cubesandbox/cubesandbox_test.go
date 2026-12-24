@@ -812,7 +812,8 @@ func TestRunProgramCleanEnvStdinAndTimeout(t *testing.T) {
 	assert.False(t, res.TimedOut)
 	assert.Contains(t, lastCmd, "'-i'")
 	assert.Contains(t, lastCmd, "'FOO=bar'")
-	assert.Contains(t, lastCmd, "base64 -d |")
+	assert.Contains(t, lastCmd, "< '/tmp/run/w1/runs/")
+	assert.Contains(t, lastCmd, "/.stdin'")
 
 	// Timeout capped by WithMaxProgramTimeout sets TimedOut=true.
 	res, err = ce.RunProgram(context.Background(), ws, codeexecutor.RunProgramSpec{
