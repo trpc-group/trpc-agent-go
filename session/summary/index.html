@@ -1983,6 +1983,15 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#asynchronous-summary-under-budget-pressure" class="md-nav__link">
+    <span class="md-ellipsis">
+      Asynchronous summary under budget pressure
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4517,6 +4526,15 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#asynchronous-summary-under-budget-pressure" class="md-nav__link">
+    <span class="md-ellipsis">
+      Asynchronous summary under budget pressure
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -6824,6 +6842,43 @@ large historical <code>tool result</code> payloads were replaced with placeholde
 <blockquote>
 <p><strong>Tip</strong>: If your agent uses tools like <code>web_fetch</code> that can return extremely large results in a single call, <code>ContextCompactionOversizedToolResultMaxTokens</code> is particularly valuable — it prevents a single tool result from consuming the entire context window, even when that result belongs to the current (protected) request. It is <strong>disabled by default</strong>; opt in by enabling <code>WithEnableContextCompaction(true)</code> and passing a positive threshold (recommended: <code>8192</code>).</p>
 </blockquote>
+<h3 id="asynchronous-summary-under-budget-pressure">Asynchronous summary under budget pressure</h3>
+<p>Even if trimming leaves only the system prompt and the latest question, a
+worker can still summarize the history selected for the request before trimming.
+The primary request does not wait. To include the saved summary in later
+requests, set <code>llmagent.WithAddSessionSummary(true)</code>.</p>
+<p>No extra switch is needed for a root LLMAgent using built-in MiddleOut with
+OpenAI Chat Completions and asynchronous branch summaries on MySQL or Redis.</p>
+<ul>
+<li><strong>Scope:</strong> Only the current branch summary is updated. The latest turn stays
+  intact. Each tool call and its result stay in the same segment. Only the
+  summary copy of a tool result may be shortened. If the first complete group
+  still cannot fit, long tool result bodies may be replaced by omission markers
+  so the summary can advance without changing stored history.</li>
+<li><strong>Progress:</strong> Each job makes at most two summary model calls, including
+  framework retries. Each segment saves its summary and cutoff together. Later failures
+  do not undo saved progress. If the queue is full or no worker is available,
+  the job is skipped rather than run synchronously. Ordinary summary fallback
+  is unchanged.</li>
+<li><strong>Events with the same timestamp</strong> can advance the recovery cutoff when
+  both event IDs have unique positions in the loaded history and the new
+  event follows the previous one. Recovery uses the order read from storage
+  before read hooks run. If a later write inserts an event before the saved
+  cutoff, subsequent requests can skip it. In Redis, events with the same
+  score can be returned in a different order from their insertion order.</li>
+<li><strong>Hooks:</strong> Edits to the HTTP request alone do not affect the summary input.
+  Retries reuse the text edited by <code>PreSummaryHook</code>. If it still exceeds the
+  budget, the cutoff does not advance for that segment.</li>
+<li><strong>Diagnostics:</strong> In <code>Session summary recovery result</code>, <code>bounded_backlog</code>
+  means the job reached a limit with work left. Check <code>committed_segments</code> for
+  the number of segments saved and <code>remaining_events</code> for the remaining backlog.</li>
+</ul>
+<p><strong>Multiple instances:</strong> The caller must serialize primary requests across
+instances for the same app, user, and session. Background jobs may overlap.
+Conditional writes prevent stale jobs from overwriting newer progress.</p>
+<p><strong>Upgrades and rollbacks:</strong> No database migration is needed. Drain the old
+summary workers before switching versions so that old and new workers never
+write summaries for the same session concurrently.</p>
 <h2 id="summary-format-customization">Summary Format Customization</h2>
 <p>By default, session summaries are formatted with context tags and a note about prioritizing current conversation information:</p>
 <p><strong>Default format</strong>:</p>
@@ -7227,8 +7282,8 @@ injection text, and compaction decisions stay on their existing code paths.</p>
 </tr>
 <tr>
 <td><code>not_stored</code></td>
-<td>Warn</td>
-<td>A summary was generated but the backend neither stored nor rejected it</td>
+<td>Info / Warn</td>
+<td>The generated summary was not written. MySQL reports a confirmed missing active session at Info with <code>persist_result=not_stored</code> and <code>persist_reason=active_session_missing</code>; an unclassified lack of a write remains Warn</td>
 </tr>
 <tr>
 <td><code>no_update</code></td>
@@ -7237,6 +7292,10 @@ injection text, and compaction decisions stay on their existing code paths.</p>
 </tr>
 </tbody>
 </table>
+<p><code>active_session_missing</code> means that MySQL's active-session lock found no matching
+row. It does not prove that the session was deleted or expired. In particular,
+<code>updated=true</code> and <code>boundary_advanced=true</code> do not prove storage. This diagnostic
+does not change the returned error, writing, or retries.</p>
 <p><code>model_call_status</code> is a closed three-state field. Do not treat
 <code>unobserved</code> as "the model was not called":</p>
 <table>
@@ -7578,7 +7637,7 @@ normal Info level only the Info and Warn outcomes listed above are visible.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 23, 2026 11:11:10 UTC">2026-12-23 11:11:10</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 24, 2026 06:49:08 UTC">2026-12-24 06:49:08</span>
   </span>
 
     
