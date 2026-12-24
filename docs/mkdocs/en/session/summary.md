@@ -1516,6 +1516,47 @@ If your long sessions frequently contain large tool outputs such as search resul
 
 > **Tip**: If your agent uses tools like `web_fetch` that can return extremely large results in a single call, `ContextCompactionOversizedToolResultMaxTokens` is particularly valuable — it prevents a single tool result from consuming the entire context window, even when that result belongs to the current (protected) request. It is **disabled by default**; opt in by enabling `WithEnableContextCompaction(true)` and passing a positive threshold (recommended: `8192`).
 
+### Asynchronous summary under budget pressure
+
+Even if trimming leaves only the system prompt and the latest question, a
+worker can still summarize the history selected for the request before trimming.
+The primary request does not wait. To include the saved summary in later
+requests, set `llmagent.WithAddSessionSummary(true)`.
+
+No extra switch is needed for a root LLMAgent using built-in MiddleOut with
+OpenAI Chat Completions and asynchronous branch summaries on MySQL or Redis.
+
+- **Scope:** Only the current branch summary is updated. The latest turn stays
+  intact. Each tool call and its result stay in the same segment. Only the
+  summary copy of a tool result may be shortened. If the first complete group
+  still cannot fit, long tool result bodies may be replaced by omission markers
+  so the summary can advance without changing stored history.
+- **Progress:** Each job makes at most two summary model calls, including
+  framework retries. Each segment saves its summary and cutoff together. Later failures
+  do not undo saved progress. If the queue is full or no worker is available,
+  the job is skipped rather than run synchronously. Ordinary summary fallback
+  is unchanged.
+- **Events with the same timestamp** can advance the recovery cutoff when
+  both event IDs have unique positions in the loaded history and the new
+  event follows the previous one. Recovery uses the order read from storage
+  before read hooks run. If a later write inserts an event before the saved
+  cutoff, subsequent requests can skip it. In Redis, events with the same
+  score can be returned in a different order from their insertion order.
+- **Hooks:** Edits to the HTTP request alone do not affect the summary input.
+  Retries reuse the text edited by `PreSummaryHook`. If it still exceeds the
+  budget, the cutoff does not advance for that segment.
+- **Diagnostics:** In `Session summary recovery result`, `bounded_backlog`
+  means the job reached a limit with work left. Check `committed_segments` for
+  the number of segments saved and `remaining_events` for the remaining backlog.
+
+**Multiple instances:** The caller must serialize primary requests across
+instances for the same app, user, and session. Background jobs may overlap.
+Conditional writes prevent stale jobs from overwriting newer progress.
+
+**Upgrades and rollbacks:** No database migration is needed. Drain the old
+summary workers before switching versions so that old and new workers never
+write summaries for the same session concurrently.
+
 ## Summary Format Customization
 
 By default, session summaries are formatted with context tags and a note about prioritizing current conversation information:
@@ -1810,8 +1851,13 @@ injection text, and compaction decisions stay on their existing code paths.
 | `persistence_error` | Warn | The backend write failed |
 | `stale_write` | Debug | The backend skipped the payload write because a newer summary is already persisted. This is a successful set-if-newer skip and can happen under normal concurrency. The Redis zset path may still refresh the summary key TTL; the hashidx path keeps the remaining TTL. TTL refresh is not a stored write |
 | `unknown_write` | Debug | The backend write finished without error, but the result could not be classified as stored or stale. This includes an unrecognized set-if-newer reply and a Mongo nil or zero-count UpdateResult. This is diagnostic uncertainty, not a business failure |
-| `not_stored` | Warn | A summary was generated but the backend neither stored nor rejected it |
+| `not_stored` | Info / Warn | The generated summary was not written. MySQL reports a confirmed missing active session at Info with `persist_result=not_stored` and `persist_reason=active_session_missing`; an unclassified lack of a write remains Warn |
 | `no_update` | Warn | A triggered attempt produced no summary to store |
+
+`active_session_missing` means that MySQL's active-session lock found no matching
+row. It does not prove that the session was deleted or expired. In particular,
+`updated=true` and `boundary_advanced=true` do not prove storage. This diagnostic
+does not change the returned error, writing, or retries.
 
 `model_call_status` is a closed three-state field. Do not treat
 `unobserved` as "the model was not called":

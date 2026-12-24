@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1280,6 +1281,90 @@ func TestCallLLM_TokenTailoringInvalidatesSummarySnapshots(t *testing.T) {
 	require.False(t, view.Bound)
 	_, ok = summaryfork.Request(inv)
 	require.False(t, ok)
+}
+
+func TestCallLLMPreTailoringToolPairDiagnostics(t *testing.T) {
+	call := model.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []model.ToolCall{
+			{ID: "private-call-a", Function: model.FunctionDefinitionParam{Name: "private-tool", Arguments: []byte(`{"tag":"private-args"}`)}},
+			{ID: "private-call-b"},
+		},
+	}
+	reply := model.NewToolMessage("private-call-a", "private-tool", "private-result")
+	replyB := model.NewToolMessage("private-call-b", "private-tool", "second result")
+	orphan := model.NewToolMessage("private-orphan", "private-tool", "private-result")
+	for _, tc := range []struct {
+		name, detail string
+		added        []model.Message
+		location     string
+		pending      int
+	}{
+		{"complete", "", []model.Message{replyB}, "", 0},
+		{"missing before next historical user", "missing_tool_result", []model.Message{model.NewUserMessage("private-next-user")}, "rejected_item_index=3, rejected_item_role=user", 1},
+		{"missing at end", "missing_tool_result", nil, "", 1},
+		{"unmatched result", "unmatched_tool_result", []model.Message{orphan}, "rejected_item_index=3, rejected_item_role=tool", 1},
+		{"invalid call", "invalid_tool_call", []model.Message{{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{}}}}, "rejected_item_index=3, rejected_item_role=assistant", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureInjectionLogs(t)
+			msgs := []model.Message{model.NewUserMessage("private-history"), call, reply}
+			msgs = append(msgs, tc.added...)
+			msgs = append(msgs, model.NewUserMessage("current user"))
+			request := &model.Request{Messages: msgs}
+			callModel := &benchTailoringIterModel{record: &imodelrequest.TokenTailoringRecord{
+				Provider: "test", MaxInputTokens: 100, OverBudgetInputTokens: 200,
+				BeforeMessages: len(msgs), AfterMessages: 3,
+			}}
+			inv := agent.NewInvocation(agent.WithInvocationModel(callModel))
+			inv.Session = session.NewSession("private-app", "private-user-id", "private-session")
+			inv.AgentName, inv.Branch = "root", "root"
+			view := &summaryview.View{SessionID: inv.Session.ID, FilterKey: inv.Session.AppName, ContentRequestLength: len(msgs)}
+			for i, msg := range msgs {
+				e := event.New("fixture", inv.AgentName)
+				e.ID, e.Timestamp = fmt.Sprintf("private-event-%d", i), time.Unix(int64(i+1), 0)
+				e.FilterKey, e.Branch = inv.Session.AppName, inv.Branch
+				e.Response = &model.Response{Choices: []model.Choice{{Message: msg}}}
+				view.Items = append(view.Items, summaryview.Item{
+					Message: msg, EffectiveEvent: *e, RequestIndex: i,
+					Boundary: summaryview.Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+				})
+			}
+			summaryview.AttachProjection(inv, view)
+			f := New(nil, nil, Options{})
+			_, seq, called, err := f.callLLM(context.Background(), inv, request, callModel)
+			require.NoError(t, err)
+			require.True(t, called)
+			drainResponseSeq(t, seq)
+
+			debug, warn := logs.snapshot()
+			var lines []string
+			for _, line := range append(debug, warn...) {
+				if strings.Contains(line, "Session summary recovery result:") {
+					lines = append(lines, line)
+				}
+			}
+			if tc.detail == "" {
+				require.Empty(t, lines)
+				async, ok := summaryview.SnapshotForAsyncSummary(inv)
+				require.True(t, ok)
+				require.True(t, summaryview.IsPreTailoring(summaryview.ContextWithView(context.Background(), async)))
+				return
+			}
+			require.True(t, summaryview.PreTailoringRejected(inv))
+			require.Len(t, lines, 1)
+			require.Contains(t, lines[0], "stage=input_proof, outcome=skipped, reason=incomplete_historical_tool_group")
+			require.Contains(t, lines[0], "detail="+tc.detail)
+			require.Contains(t, lines[0], fmt.Sprintf("pending_tool_calls=%d", tc.pending))
+			if tc.location != "" {
+				require.Contains(t, lines[0], tc.location)
+			} else {
+				require.NotContains(t, lines[0], "rejected_item_")
+			}
+			require.NotContains(t, lines[0], "rejected_item_filter_key_empty")
+			require.NotContains(t, lines[0], "private-")
+		})
+	}
 }
 
 func TestTokenTailoringCollapsedHistory(t *testing.T) {
