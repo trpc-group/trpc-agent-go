@@ -1391,12 +1391,14 @@ session headers, unknown error wrappers, and handler-generated status-like error
 fail closed. The classifier uses write-count and session-header evidence rather
 than redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404
 is never interpreted as proof of a redirect or of non-execution. Validation is
-shared by concurrent later calls, uses the configured timeout and reconnection
-bound, and a live waiter can continue if the shared validation leader is
-canceled. Custom handlers must faithfully return responses. User headers, hooks,
-handler/factory options, and cleanup settings remain intact. Explicit SDK
-retries, handlers, and application/model retries are independent and can still
-execute a tool more than once.
+shared by concurrent later calls and uses the configured timeout and
+reconnection bound. Internal probe or reinitialization timeouts are returned to
+every caller in the shared validation flight. Only cancellation of the shared
+leader's caller context lets a live waiter take over, within the configured
+validation bound. Custom handlers must faithfully return responses. User
+headers, hooks, handler/factory options, and cleanup settings remain intact.
+Explicit SDK retries, handlers, and application/model retries are independent
+and can still execute a tool more than once.
 
 ### Dynamic MCP Tool Discovery (LLMAgent Option)
 

@@ -32,6 +32,14 @@ type sessionValidationRequiredError struct{ error }
 
 func (e *sessionValidationRequiredError) Unwrap() error { return e.error }
 
+// sessionValidationCallerCanceledError records that a shared validation flight
+// ended because its leader caller context was canceled. Live waiters may take
+// over only for this outcome; internal probe or initialization timeouts are
+// returned to every caller without starting another flight.
+type sessionValidationCallerCanceledError struct{ error }
+
+func (e *sessionValidationCallerCanceledError) Unwrap() error { return e.error }
+
 func (m *mcpSessionManager) reconnectEnabled() bool {
 	return m.sessionReconnectConfig != nil && m.sessionReconnectConfig.EnableAutoReconnect
 }

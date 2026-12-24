@@ -651,9 +651,12 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 }
 
 func (m *mcpSessionManager) validateSessionIfNeeded(ctx context.Context) error {
-	// Concurrent later operations share validation. A live waiter retries when
-	// a shared flight ends because another caller's context was canceled.
-	for {
+	maxTakeovers := m.sessionValidationMaxAttempts()
+	var lastErr error
+	// Concurrent later operations share validation. Only a live waiter whose
+	// shared leader caller context was canceled may take over, within the
+	// configured retry budget.
+	for takeovers := 0; ; {
 		if !m.sessionValidationNeeded() {
 			return nil
 		}
@@ -664,7 +667,7 @@ func (m *mcpSessionManager) validateSessionIfNeeded(ctx context.Context) error {
 		if m.validationDo != nil {
 			do = m.validationDo
 		}
-		_, err, shared := do("validate", func() (any, error) {
+		_, err, _ := do("validate", func() (any, error) {
 			epoch, needed := m.sessionValidationSnapshot()
 			if !needed {
 				return nil, nil
@@ -673,25 +676,51 @@ func (m *mcpSessionManager) validateSessionIfNeeded(ctx context.Context) error {
 				return m.probeSession(ctx)
 			})
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if !errors.Is(err, ctxErr) {
+						err = errors.Join(err, ctxErr)
+					}
+					return nil, &sessionValidationCallerCanceledError{err}
+				}
 				return nil, err
 			}
 			m.clearSessionValidation(generation, epoch)
 			return nil, nil
 		})
 		if err == nil {
+			if !m.sessionValidationNeeded() {
+				return nil
+			}
+			if takeovers >= maxTakeovers {
+				return fmt.Errorf("session validation did not stabilize after %d takeovers", maxTakeovers)
+			}
+			takeovers++
 			continue
 		}
+		lastErr = err
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if !errors.Is(err, ctxErr) {
 				return errors.Join(err, ctxErr)
 			}
 			return err
 		}
-		if shared && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		var callerCanceled *sessionValidationCallerCanceledError
+		if errors.As(err, &callerCanceled) {
+			if takeovers >= maxTakeovers {
+				return fmt.Errorf("session validation failed after %d takeovers: %w", maxTakeovers, lastErr)
+			}
+			takeovers++
 			continue
 		}
 		return err
 	}
+}
+
+func (m *mcpSessionManager) sessionValidationMaxAttempts() int {
+	if m.sessionReconnectConfig != nil && m.sessionReconnectConfig.MaxReconnectAttempts > 0 {
+		return m.sessionReconnectConfig.MaxReconnectAttempts
+	}
+	return 1
 }
 
 // probeSession performs a read-only MCP operation to confirm whether the

@@ -1723,6 +1723,176 @@ func TestSessionRecovery_SharedValidationCancellationKeepsLiveCallerBudget(t *te
 	require.Equal(t, int32(1), fixture.executions.Load())
 }
 
+func TestSessionRecovery_SharedValidationInternalProbeTimeoutReturnsBounded(t *testing.T) {
+	const timeout = time.Second
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
+	remote := fixture.start(t)
+	ts := NewMCPToolSet(ConnectionConfig{
+		Transport: "streamable",
+		ServerURL: remote.URL + "/mcp",
+		Timeout:   timeout,
+	}, WithSessionReconnect(2), WithSessionTermination(time.Second),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer setupCancel()
+	require.NoError(t, ts.Init(setupCtx))
+	fixture.replaceHandler()
+	_, err := ts.sessionManager.callTool(setupCtx, "EOF", nil)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.Equal(t, int32(1), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+
+	var listAttempts atomic.Int32
+	probeStarted := make(chan struct{})
+	fixture.onList = func(_ http.ResponseWriter, r *http.Request) bool {
+		if listAttempts.Add(1) == 1 {
+			close(probeStarted)
+		}
+		<-r.Context().Done()
+		return true
+	}
+	followerJoined := make(chan struct{})
+	var registrations atomic.Int32
+	ts.sessionManager.validationDo = func(key string, fn func() (any, error)) (any, error, bool) {
+		resultCh := ts.sessionManager.validationGroup.DoChan(key, fn)
+		if registrations.Add(1) == 2 {
+			close(followerJoined)
+		}
+		result := <-resultCh
+		return result.Val, result.Err, result.Shared
+	}
+	callerCtx, cancelCaller := context.WithCancel(context.Background())
+	defer cancelCaller()
+	results := make(chan error, 2)
+	call := func() {
+		_, callErr := ts.sessionManager.callTool(callerCtx, "EOF", nil)
+		results <- callErr
+	}
+	go call()
+	waitForValidationSignal(t, probeStarted, "probe did not start")
+	go call()
+	waitForValidationSignal(t, followerJoined, "follower did not join validation")
+
+	var errs []error
+	for i := 0; i < 2; i++ {
+		select {
+		case callErr := <-results:
+			errs = append(errs, callErr)
+		case <-time.After(3 * timeout):
+			t.Fatal("callers did not return after internal probe timeout")
+		}
+	}
+	for _, callErr := range errs {
+		require.ErrorIs(t, callErr, context.DeadlineExceeded)
+		require.ErrorIs(t, callErr, tmcp.ErrHTTPRequestFailed)
+	}
+	require.NoError(t, callerCtx.Err())
+	require.Equal(t, int32(1), listAttempts.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+}
+
+func TestSessionRecovery_SharedValidationInternalInitializationTimeoutReturnsBounded(t *testing.T) {
+	const timeout = time.Second
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
+	remote := fixture.start(t)
+	ts := NewMCPToolSet(ConnectionConfig{
+		Transport: "streamable",
+		ServerURL: remote.URL + "/mcp",
+		Timeout:   timeout,
+	}, WithSessionReconnect(2), WithSessionTermination(time.Second),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer setupCancel()
+	require.NoError(t, ts.Init(setupCtx))
+	fixture.replaceHandler()
+	_, err := ts.sessionManager.callTool(setupCtx, "EOF", nil)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.Equal(t, int32(1), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+
+	var listAttempts, initAttempts atomic.Int32
+	probeStarted := make(chan struct{})
+	fixture.onList = func(_ http.ResponseWriter, _ *http.Request) bool {
+		if listAttempts.Add(1) == 1 {
+			close(probeStarted)
+		}
+		return false
+	}
+	fixture.onInit = func(_ http.ResponseWriter, r *http.Request, _ int32) bool {
+		initAttempts.Add(1)
+		<-r.Context().Done()
+		return true
+	}
+	followerJoined := make(chan struct{})
+	var registrations atomic.Int32
+	ts.sessionManager.validationDo = func(key string, fn func() (any, error)) (any, error, bool) {
+		resultCh := ts.sessionManager.validationGroup.DoChan(key, fn)
+		if registrations.Add(1) == 2 {
+			close(followerJoined)
+		}
+		result := <-resultCh
+		return result.Val, result.Err, result.Shared
+	}
+	callerCtx, cancelCaller := context.WithCancel(context.Background())
+	defer cancelCaller()
+	results := make(chan error, 2)
+	call := func() {
+		_, callErr := ts.sessionManager.callTool(callerCtx, "EOF", nil)
+		results <- callErr
+	}
+	go call()
+	waitForValidationSignal(t, probeStarted, "validation probe did not start")
+	go call()
+	waitForValidationSignal(t, followerJoined, "follower did not join validation")
+
+	var errs []error
+	for i := 0; i < 2; i++ {
+		select {
+		case callErr := <-results:
+			errs = append(errs, callErr)
+		case <-time.After(4 * timeout):
+			t.Fatal("callers did not return after internal initialization timeout")
+		}
+	}
+	for _, callErr := range errs {
+		require.ErrorIs(t, callErr, context.DeadlineExceeded)
+		require.ErrorIs(t, callErr, tmcp.ErrHTTPRequestFailed)
+	}
+	require.NoError(t, callerCtx.Err())
+	require.Equal(t, int32(1), listAttempts.Load())
+	require.Equal(t, int32(2), initAttempts.Load())
+	require.Equal(t, int32(3), fixture.initializes.Load())
+}
+
+func TestSessionRecovery_SharedValidationTakeoversRemainBounded(t *testing.T) {
+	manager := newMCPSessionManager(ConnectionConfig{Transport: "streamable"}, nil,
+		&SessionReconnectConfig{EnableAutoReconnect: true, MaxReconnectAttempts: 2})
+	manager.client = &stubConnector{}
+	manager.connected = true
+	manager.initialized = true
+	manager.sessionNeedsValidation = true
+	var attempts atomic.Int32
+	manager.validationDo = func(string, func() (any, error)) (any, error, bool) {
+		attempts.Add(1)
+		return nil, &sessionValidationCallerCanceledError{context.Canceled}, true
+	}
+	err := manager.validateSessionIfNeeded(context.Background())
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "after 2 takeovers")
+	require.Equal(t, int32(3), attempts.Load())
+}
+
+func waitForValidationSignal(t *testing.T, signal <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(2 * time.Second):
+		t.Fatal(message)
+	}
+}
+
 // A failed invocation stays failed. A later, independently submitted invocation
 // may restore a client only from reliable local state or its own rejected session.
 func TestSessionRecovery_NewCallAfterUncertainOutcome(t *testing.T) {

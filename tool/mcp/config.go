@@ -185,8 +185,10 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // validation, and a later independent call first performs a read-only tools/list
 // probe; only a 404 on that probe reinitializes the session before the later call
 // runs. A later call can also restore a locally disconnected client. Validation
-// and each retry cycle use the configured timeout and reconnection bound, and a
-// live caller can continue if a shared validation leader is canceled.
+// and each retry cycle use the configured timeout and reconnection bound.
+// Internal probe or reinitialization timeouts are returned to every caller in
+// the shared validation flight. Only cancellation of the shared leader's caller
+// context lets a live waiter take over, within the configured validation bound.
 // SDK v0.0.21 does not synchronize SSE stream closure with GetState, so later
 // SSE calls may remain unable to recover until the SDK provides that evidence.
 // Classification depends on SDK v0.0.21 legacy HTTP status error structure and
