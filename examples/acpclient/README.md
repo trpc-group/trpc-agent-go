@@ -31,27 +31,90 @@ for the exact command used.
 
 ## Generic entry
 
-The generic entry defaults to `codex-acp`, which must be installed and on
-`PATH`:
+The generic example is contained in `main.go`: create one ACPAgent, share one
+Runner and in-memory SessionService, pass the current UserID and SessionID to
+`Runner.Run`, consume events, and close owned resources on exit.
+It defaults to `dsh --profile acp`, matching the dedicated DSH example.
+
+Install DSH with Node.js 24.9 or newer:
 
 ```bash
-npm install -g @agentclientprotocol/codex-acp
+npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+dsh --version
+```
+
+DSH is a developer preview. Its ACP profile reads model credentials from DSH
+configuration and environment variables; no browser login or ACP authentication
+exchange is needed for the shipped profile.
+
+### Custom OpenAI-compatible gateway
+
+Prepare the ACP profile before starting the example. Run
+`dsh --profile acp --help` once to initialize the shipped profile, then add the
+following entries to `$DSH_HOME/profiles/acp/cordis.patch.yml` (`DSH_HOME` defaults
+to `~/.dsh`). Merge with any existing entries; the file is a top-level YAML array.
+Replace the gateway URL and model ID with your own values:
+
+```yaml
+- id: llm-pi-ai
+  config:
+    providers:
+      my-openai:
+        apiKeyEnv: MY_OPENAI_API_KEY
+        api: openai-completions
+        baseURL: https://gateway.example/v1
+        compat:
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+        models:
+          - id: my-model
+
+- id: acp
+  config:
+    provider: my-openai
+    model: my-model
+```
+
+`baseURL` is the API root before `/chat/completions`. Choose `openai-responses`
+or another supported API if your gateway implements a different protocol.
+The compatibility settings above suit gateways that reject the `developer` role
+or `max_completion_tokens`. See the
+[DSH gateway guide](./dsh/README.md#custom-openai-compatible-model) for other
+options. The ACP profile is separate from DSH's Web profile.
+
+Export the key in the terminal that starts the generic example:
+
+```bash
+export MY_OPENAI_API_KEY='<your-gateway-api-key>'
 cd examples/acpclient
-go run .
+go run main.go -work-dir-prefix /tmp/acp-workspaces -user-id alice -session-id shared
 ```
 
-Use another agent by overriding the command:
+`go run .` also works. Use the same OS user and `DSH_HOME` for configuration and
+launch, and restart the example after changing the profile. The shipped profile
+otherwise defaults to `deepseek-official` / `deepseek-v4-flash`, using
+`DEEPSEEK_API_KEY`. Missing model credentials can let initialization and
+`session/new` succeed but make the first prompt fail.
+
+### Other ACP servers
+
+When `-command` is omitted, repeated `-arg` values are appended to `--profile acp`.
+An explicit `-command` replaces the executable and removes the default arguments;
+only supplied `-arg` values are passed, even for an explicit `-command=dsh`:
 
 ```bash
-go run . -command /path/to/agent -arg=--acp
+go run main.go -command /path/to/agent -arg=--acp
 ```
 
-The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
+The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio. If it
+requires ACP authentication, the example selects the first advertised Agent
+authentication method. Configure that agent's credentials before launch or
+customize `selectAgentAuth` for its requirements.
 
-> **Warning:** The generic `runOnce` installs `allowAllToolPermissions`, which
-> approves every tool permission request without inspecting the tool or its
-> arguments. Run this example only in a controlled workspace. Dedicated
-> examples using `clienthelper.RunOnce` do not enable this policy.
+The generic example approves all tool permission requests. Use it in a
+controlled workspace and replace the inline permission policy in `runPrompt`
+for business use. Dedicated examples using `clienthelper.RunOnce` do not enable
+this policy.
 
 ## Deployment scope
 
@@ -94,10 +157,69 @@ for the current contract and the scope of follow-up service deployment work.
 
 ## Interactive commands
 
+The generic entry supports multiple users and Sessions within one process:
+
+| Command | Behavior |
+| --- | --- |
+| `/user <id>` | Switch user while keeping the selected framework SessionID. The same SessionID belongs to different Sessions for different users. |
+| `/session <id>` | Select a framework SessionID for the current user; a missing Session is created by its first prompt. |
+| `/new` | Select a new random framework SessionID for the current user. The previous Session and files are retained. |
+| `/whoami` | Show the selected user, SessionID, and workspace persisted by the framework. Before the first prompt, the workspace is not bound yet. |
+| `/async <text>` | Send a prompt in the background to the current user and Session, then accept more input immediately. |
+| `/wait` | Wait for all background event streams to end. This confirms event consumption, not the end of Server background tools. |
+| `/help` | Show the generic entry's commands. |
+
+Plain text remains synchronous. Agent-specific slash commands not listed above
+are forwarded as prompts. Every request snapshots its user and SessionID before
+dispatch; switching identities does not reroute an in-flight request. Output
+includes a run number, user, and SessionID so concurrent responses can be matched
+to their requests. Errors include a structured code when available.
+`/exit` and input EOF cancel background requests, close the shared ACPAgent,
+and wait for their event consumers before releasing the Runner and SessionService.
+
+To try different users with the same SessionID, start one generic entry:
+
+```bash
+go run main.go -work-dir-prefix /tmp/acp-workspaces -user-id alice -session-id shared
+```
+
+Then enter:
+
+```text
+/async Remember that my name is Alice. Tell me your current working directory.
+/user bob
+/async Remember that my name is Bob. Tell me your current working directory.
+/wait
+/whoami
+/user alice
+What is my name?
+/session second
+/async Tell me your current working directory.
+/session shared
+/async What is my name?
+/wait
+/new
+/whoami
+```
+
+Alice and Bob use different Scope directories. Alice's `shared` and `second`
+Sessions share her directory and can run concurrently. Actual parallel execution
+also depends on the ACP Server. The shared process's PID is printed when it starts;
+identity switches do not launch another process.
+
+The example uses an in-memory SessionService. Switching back during the same
+execution preserves history, but restarting the CLI does not restore framework
+Sessions, even with the same `-session-id`. Scope directories remain on disk.
+These controls are for local testing; `/user` selects an identity without authenticating it.
+
+The following commands are also available in dedicated examples:
+
 - `/close-session`: implemented by the generic example, Claude, Codex,
   DSH, Gemini, Hermes, and OpenCode. It calls `CloseSession` for the current
   framework Session and requires the agent to advertise `session/close`; when it
   does not, the example prints a `CloseSession failed` error and keeps running.
+  Closing retains the persisted ACP identity, so a later prompt must restore it.
+  In the generic entry, use `/new` to start a fresh framework Session instead.
   CodeBuddy and Pi do not implement this command, so they send it as a normal
   prompt.
 - `/exit`: close the process and exit.
@@ -109,8 +231,8 @@ command and accept extra arguments through `-arg`.
 
 | Flag | Description | Generic default | Dedicated default |
 | --- | --- | --- | --- |
-| `-command` | ACP agent executable | `codex-acp` | not available |
-| `-arg` | Agent argument; may be repeated | empty | empty |
+| `-command` | ACP agent executable; setting it replaces the default launch | `dsh` | not available |
+| `-arg` | Agent argument; may be repeated | `--profile acp` when `-command` is omitted; supplied values are appended | agent-specific; see each README |
 | `-work-dir-prefix` | Parent directory for Scope workspaces | `.` | `.` |
 | `-user-id` | Framework user ID | `demo-user` | `demo-user` |
 | `-session-id` | Framework Session ID | generated UUID | generated UUID |
