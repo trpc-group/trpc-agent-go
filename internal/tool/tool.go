@@ -313,9 +313,23 @@ func generateFieldSchema(t reflect.Type, ctx *schemaContext, isRoot bool) *tool.
 		return handlePointerType(t, ctx, isRoot)
 	case reflect.Struct:
 		return handleStructType(t, ctx, isRoot)
+	case reflect.Interface:
+		return handleInterfaceType(t, isRoot)
 	default:
 		return &tool.Schema{Type: "object"}
 	}
+}
+
+// handleInterfaceType builds schema for interface-typed values. A method-free
+// interface can hold any decoded JSON value, so a nested position must leave the
+// type open instead of claiming an object. Root schemas keep the object type
+// that model APIs require for top-level tool parameters, and interfaces with
+// methods keep the previous behaviour.
+func handleInterfaceType(t reflect.Type, isRoot bool) *tool.Schema {
+	if isRoot || t.NumMethod() > 0 {
+		return &tool.Schema{Type: "object"}
+	}
+	return &tool.Schema{}
 }
 
 // handlePrimitiveType returns a simple schema for primitive kinds.

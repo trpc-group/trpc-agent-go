@@ -36,8 +36,8 @@ const (
 	// to store because a newer summary was already persisted. This is a
 	// successful set-if-newer no-op and can happen under normal concurrency.
 	outcomeStaleWrite = "stale_write"
-	// outcomeNotStored reports a generated summary that the backend neither
-	// stored nor rejected, for example because the session row was missing.
+	// outcomeNotStored reports a generated summary that was not written,
+	// including when the backend confirmed its active session was missing.
 	outcomeNotStored = "not_stored"
 	// outcomeNoUpdate reports a triggered attempt whose summary model call
 	// produced no summary text.
@@ -125,6 +125,9 @@ const (
 	// PersistUnknown means the backend write finished without error, but the
 	// reply could not be classified as stored or stale.
 	PersistUnknown PersistResult = "unknown"
+	// persistNotStored means the backend could not write because the active
+	// session was missing. It does not establish why the session is missing.
+	persistNotStored PersistResult = "not_stored"
 	// PersistError means the backend write failed.
 	PersistError PersistResult = "error"
 )
@@ -204,6 +207,9 @@ func (a *Attempt) Persisted(result PersistResult) {
 		return
 	}
 	a.persist = result
+	if checkpoint := preTailoringAttemptFromContext(a.ctx); checkpoint != nil {
+		checkpoint.result = result
+	}
 }
 
 // RecordWrite records a completed backend write and returns err unchanged so
@@ -213,12 +219,32 @@ func (a *Attempt) RecordWrite(err error) error {
 		return err
 	}
 	if err != nil {
-		a.persist = PersistError
+		a.Persisted(PersistError)
 		a.persistErr = err
 		return err
 	}
-	a.persist = PersistStored
+	a.Persisted(PersistStored)
 	return nil
+}
+
+// RecordMissingActiveSession reports a confirmed missing active write target.
+// The returned error still aborts the call and any cascade. Only its logging
+// classification changes; it does not imply deletion or a retry policy.
+func (a *Attempt) RecordMissingActiveSession(err error) error {
+	if err == nil || isSummaryContextError(err) {
+		return a.RecordWrite(err)
+	}
+	a.Persisted(persistNotStored)
+	return activeSessionMissingError{err}
+}
+
+type activeSessionMissingError struct{ error }
+
+func (e activeSessionMissingError) Unwrap() error { return e.error }
+
+func isActiveSessionMissing(err error) bool {
+	var missing activeSessionMissingError
+	return errors.As(err, &missing)
 }
 
 type summaryAttemptContextKey struct{}
@@ -365,7 +391,7 @@ func ensureSummaryReport(
 
 // Report emits the single diagnostic record for this attempt.
 func (a *Attempt) Report() {
-	if a == nil {
+	if a == nil || preTailoringAttemptFromContext(a.ctx) != nil {
 		return
 	}
 	ctx := a.ctx
@@ -414,6 +440,10 @@ func (a *Attempt) Report() {
 		a.persist,
 		time.Since(a.startedAt).Milliseconds(),
 	}
+	if a.persist == persistNotStored {
+		log.InfofContext(ctx, format+", persist_reason=active_session_missing", args...)
+		return
+	}
 	switch outcome {
 	case outcomeSuccess:
 		log.InfofContext(ctx, format, args...)
@@ -450,7 +480,7 @@ func (a *Attempt) outcome(binding summaryview.Binding) string {
 		return outcomeUnknownWrite
 	case a.persist == PersistNoSummary:
 		return outcomeNoUpdate
-	case a.persist == PersistNotAttempted && a.updated:
+	case a.persist == persistNotStored || (a.persist == PersistNotAttempted && a.updated):
 		return outcomeNotStored
 	case a.copied:
 		return outcomeCopied
@@ -616,7 +646,7 @@ type cascadeAttempt struct {
 	copied             bool
 	dependentStarted   bool
 	fullUpdated        bool
-	failed             bool
+	err                error
 }
 
 func beginCascade(mode, filterKey string, targets int) *cascadeAttempt {
@@ -650,7 +680,10 @@ func (c *cascadeAttempt) invariant() string {
 
 func (c *cascadeAttempt) report(ctx context.Context) {
 	outcome := cascadeOutcomeSuccess
-	if c.failed {
+	switch {
+	case isActiveSessionMissing(c.err):
+		outcome = outcomeNotStored
+	case c.err != nil:
 		outcome = cascadeOutcomeError
 	}
 	invariant := c.invariant()
@@ -671,7 +704,7 @@ func (c *cascadeAttempt) report(ctx context.Context) {
 		invariant,
 		time.Since(c.startedAt).Milliseconds(),
 	}
-	if invariant == cascadeInvariantViolation || c.failed {
+	if invariant == cascadeInvariantViolation || outcome == cascadeOutcomeError {
 		log.WarnfContext(ctx, format, args...)
 		return
 	}

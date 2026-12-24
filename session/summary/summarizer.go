@@ -21,7 +21,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -666,21 +668,60 @@ func (in summaryPromptInput) characterCount() int {
 	return len(in.conversationText) + len(in.previousSummary)
 }
 
+func recoveryInputError(ctx context.Context, detail string, cause error) error {
+	var classified *summarydiag.PreTailoringInputError
+	if !summaryview.IsPreTailoring(ctx) || errors.As(cause, &classified) {
+		return cause
+	}
+	return &summarydiag.PreTailoringInputError{Detail: detail, Cause: cause}
+}
+
 // Summarize generates a summary without modifying the session events.
 func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session) (string, error) {
+	preTailoring := summaryview.IsPreTailoring(ctx)
+	if preTailoring && (s.preHook != nil || s.modelCallbacks != nil) {
+		// Stop in-flight model work when a later callback cancels collection.
+		var release context.CancelFunc
+		ctx, release = context.WithCancel(ctx)
+		scope := &recoveryHookScope{cleanups: []func(){release}}
+		defer scope.close()
+		ctx = context.WithValue(ctx, recoveryHookScopeKey{}, scope)
+	}
 	if s.model == nil {
-		return "", fmt.Errorf("no model configured for summarization for session %s", sess.ID)
+		return "", recoveryInputError(ctx, "summary_model_missing", fmt.Errorf("no model configured for summarization for session %s", sess.ID))
 	}
 	ctx = s.ensureReportContext(ctx)
+	ctx, source, err := s.prepareSummarySource(ctx, sess, preTailoring)
+	if err != nil {
+		return "", err
+	}
+	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate summary for session %s: %w", sess.ID, err)
+	}
+	if preTailoring && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return s.finalizeSummary(ctx, sess, source, summaryText)
+}
+
+func (s *sessionSummarizer) prepareSummarySource(
+	ctx context.Context,
+	sess *session.Session,
+	preTailoring bool,
+) (context.Context, *summarySource, error) {
 	previousSummary, _ := isummarycontext.PreviousSummary(ctx)
 	separatePreviousSummary := promptContainsVar(s.prompt, previousSummaryVar)
 	if len(sess.Events) == 0 && (!separatePreviousSummary || previousSummary == "") {
-		return "", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID)
+		return ctx, nil, recoveryInputError(ctx, "no_events", fmt.Errorf("no events to summarize for session %s (events=0)", sess.ID))
 	}
 
 	// Extract conversation text from events. Use filtered events for summarization
 	// to skip recent events while ensuring proper context.
 	selection := s.selectSummaryEvents(ctx, sess)
+	if preTailoring && (!selection.effective || selection.boundary.IsZero()) {
+		return ctx, nil, recoveryInputError(ctx, "no_persisted_anchor", errors.New("no persisted recovery boundary for selected history"))
+	}
 	eventsToSummarize := selection.events
 	conversationEvents := eventsToSummarize
 	conversationBoundaries := selection.boundaries
@@ -714,33 +755,30 @@ func (s *sessionSummarizer) Summarize(ctx context.Context, sess *session.Session
 		separatePreviousSummary,
 	)
 	if err != nil {
-		return "", err
+		return ctx, nil, err
 	}
 	if input.conversationText == "" && input.previousSummary == "" {
-		return "", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize))
+		return ctx, nil, recoveryInputError(ctx, "no_conversation_text", fmt.Errorf("no conversation text extracted for session %s (events=%d)", sess.ID, len(eventsToSummarize)))
 	}
 	if selection.effective && len(selection.itemIndexes) > 0 {
 		ctx = contextWithModelVisibleItems(ctx, selection.itemIndexes)
 	}
 
-	source := &summarySource{
-		input:            input,
-		boundaryEvents:   eventsToSummarize,
-		boundary:         selection.boundary,
-		hasBoundary:      selection.effective && !selection.boundary.IsZero(),
-		prefixEvents:     conversationEvents,
-		prefixTexts:      conversationEventTexts,
-		prefixBoundaries: conversationBoundaries,
-		// Pre-summary hooks may rewrite the source text independently of the
-		// event slice. Without an explicit mapping, advancing a partial event
-		// boundary would not prove what the model actually summarized.
-		allowPrefix: s.preHook == nil,
-	}
-	ctx, summaryText, err := s.generateSummary(ctx, sess, source)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate summary for session %s: %w", sess.ID, err)
-	}
-	return s.finalizeSummary(ctx, sess, source, summaryText)
+	// Neither prefix selection nor tool projection can reconstruct a
+	// PreSummaryHook's edits from the original events. Model callbacks run
+	// later, on the final request, and do not prevent either operation.
+	canRebuildSource := s.preHook == nil
+	return ctx, &summarySource{
+		input:               input,
+		boundaryEvents:      eventsToSummarize,
+		boundary:            selection.boundary,
+		hasBoundary:         selection.effective && !selection.boundary.IsZero(),
+		prefixEvents:        conversationEvents,
+		prefixTexts:         conversationEventTexts,
+		prefixBoundaries:    conversationBoundaries,
+		allowPrefix:         canRebuildSource,
+		allowToolProjection: preTailoring && canRebuildSource && s.toolResultFormatter == nil && s.toolCallFormatter == nil,
+	}, nil
 }
 
 func (s *sessionSummarizer) finalizeSummary(
@@ -1375,7 +1413,7 @@ func (s *sessionSummarizer) generateSummary(
 
 	request, mode, err := s.buildSummaryRequest(ctx, source.input)
 	if err != nil {
-		err = fmt.Errorf("failed to build summary request: %w", err)
+		err = recoveryInputError(ctx, "render_summary_request", fmt.Errorf("failed to build summary request: %w", err))
 		s.emitReport(ctx, err)
 		return ctx, "", err
 	}
@@ -1485,6 +1523,10 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		)
 	}
 
+	if !isummarycontext.CanAttemptModelCall(result.ctx) {
+		return result.ctx, "", result.response, isummarycontext.ErrModelCallBudgetExhausted
+	}
+
 	retryBudget := max(
 		int(float64(result.budget)*summaryRequestRetryRatio),
 		1,
@@ -1494,17 +1536,28 @@ func (s *sessionSummarizer) runSummaryAttempts(
 		source.input,
 		retryBudget,
 	)
+	if isSummarySourceTooLarge(buildErr) && source.allowToolProjection {
+		if projected, err := s.projectToolResults(result.ctx, source, retryBudget); err != nil {
+			buildErr = err
+		} else if projected != nil {
+			retryRequest, buildErr = projected, nil
+		}
+	}
 	if buildErr != nil && source.allowPrefix &&
 		isSummarySourceTooLarge(buildErr) {
 		originalBuildErr := buildErr
 		var selected bool
-		retryRequest, selected, buildErr = s.buildSafeSummaryPrefixRequest(
+		retryRequest, selected, buildErr = s.buildSummaryProgressRequest(
 			result.ctx,
 			source,
 			retryBudget,
 		)
 		if !selected && buildErr == nil {
 			buildErr = originalBuildErr
+			if diagnostic := source.minimumInputFailure; diagnostic != nil {
+				diagnostic.Cause = buildErr
+				buildErr = diagnostic
+			}
 		}
 	}
 	if buildErr != nil {
@@ -1560,23 +1613,37 @@ func (s *sessionSummarizer) runSummaryAttemptWithPrefixFallback(
 			return result
 		}
 
+		if projected, err := s.projectToolResults(result.ctx, source, result.budget); err != nil {
+			result.err = recoveryInputError(ctx, "project_tool_results", fmt.Errorf("project tool results for summary: %w", err))
+			return result
+		} else if projected != nil {
+			*request = *projected
+			ctx = result.ctx
+			mode = callModeStandalone
+			continue
+		}
+
 		totalEvents := len(source.prefixEvents)
-		bounded, selected, err := s.buildSafeSummaryPrefixRequest(
+		bounded, selected, err := s.buildSummaryProgressRequest(
 			result.ctx,
 			source,
 			result.budget,
 		)
 		if err != nil {
-			result.err = fmt.Errorf("build safe summary prefix request: %w", err)
+			result.err = recoveryInputError(ctx, "build_safe_prefix", fmt.Errorf("build safe summary prefix request: %w", err))
 			return result
 		}
-		if !selected || len(source.prefixEvents) >= totalEvents {
+		if !selected {
+			if diagnostic := source.minimumInputFailure; diagnostic != nil {
+				diagnostic.Cause = result.err
+				result.err = diagnostic
+			}
 			return result
 		}
 
 		log.DebugfContext(
 			result.ctx,
-			"summary source exceeds input budget; retrying a complete prefix: included_events=%d total_events=%d budget=%d",
+			"summary source exceeds input budget; retrying bounded complete history: included_events=%d total_events=%d budget=%d",
 			len(source.prefixEvents),
 			totalEvents,
 			result.budget,
@@ -1630,7 +1697,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 	if budgetLimit > 0 && budgetLimit < result.budget {
 		result.budget = budgetLimit
 	}
-	prepared, preparedMode, err := s.prepareSummaryRequest(
+	prepared, preparedMode, preserveTools, err := s.prepareSummaryRequest(
 		ctx,
 		request,
 		mode,
@@ -1638,7 +1705,7 @@ func (s *sessionSummarizer) runSummaryAttempt(
 		result.budget,
 	)
 	if err != nil {
-		result.err = fmt.Errorf("prepare summary request: %w", err)
+		result.err = recoveryInputError(ctx, "prepare_summary_request", fmt.Errorf("prepare summary request: %w", err))
 		return result
 	}
 	if prepared != request {
@@ -1659,20 +1726,25 @@ func (s *sessionSummarizer) runSummaryAttempt(
 		if budgetLimit > 0 && budgetLimit < result.budget {
 			result.budget = budgetLimit
 		}
-		if fitErr := s.ensureSummaryRequestFits(
+		if _, fitErr := s.ensureSummaryRequestFits(
 			ctx,
 			request,
 			false,
 			result.budget,
 		); fitErr != nil {
-			result.err = fmt.Errorf(
+			result.err = recoveryInputError(ctx, "validate_final_input", fmt.Errorf(
 				"summary request no longer fits after before-model callbacks: %w",
 				fitErr,
-			)
+			))
+			return result
+		}
+		if !isummarycontext.ReserveModelCall(ctx) {
+			result.err = isummarycontext.ErrModelCallBudgetExhausted
 			return result
 		}
 		s.recordReportCall(ctx, request, result.mode)
-		responseChan, err = s.model.GenerateContent(ctx, request)
+		modelCtx := modelrequest.WithSummaryGeneration(ctx, preserveTools)
+		responseChan, err = s.model.GenerateContent(modelCtx, request)
 		if err != nil {
 			result.err = fmt.Errorf(
 				"failed to generate summary: %w",
@@ -1746,7 +1818,9 @@ func (s *sessionSummarizer) buildSummaryRequest(
 	ctx context.Context,
 	input summaryPromptInput,
 ) (*model.Request, string, error) {
-	if s.cacheSafeForking {
+	// A recovery candidate can outlive the step that captured it. Its
+	// event boundaries must never be applied to a later request's messages.
+	if s.cacheSafeForking && !summaryview.IsPreTailoring(ctx) {
 		if parent, ok := CacheSafeForkRequestFromContext(ctx); ok {
 			if itemIndexes, hasItems := modelVisibleItemsFromContext(ctx); hasItems {
 				view, hasView := summaryview.FromContext(ctx)
@@ -1849,23 +1923,23 @@ func (s *sessionSummarizer) prepareSummaryRequest(
 	mode string,
 	input summaryPromptInput,
 	budget int,
-) (*model.Request, string, error) {
+) (prepared *model.Request, preparedMode string, preserveTools bool, err error) {
 	if mode == callModeStandalone {
 		bounded, err := s.buildBoundedStandaloneSummaryRequest(
 			ctx,
 			input,
 			budget,
 		)
-		return bounded, mode, err
+		return bounded, mode, false, err
 	}
-	fitErr := s.ensureSummaryRequestFits(
+	preserveTools, fitErr := s.ensureSummaryRequestFits(
 		ctx,
 		request,
 		true,
 		budget,
 	)
 	if fitErr == nil {
-		return request, mode, nil
+		return request, mode, preserveTools, nil
 	}
 
 	// Cache-safe forking is an optimization. When the parent prefix cannot be
@@ -1882,9 +1956,9 @@ func (s *sessionSummarizer) prepareSummaryRequest(
 		budget,
 	)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	return bounded, callModeStandalone, nil
+	return bounded, callModeStandalone, false, nil
 }
 
 func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
@@ -1896,10 +1970,17 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 	if err != nil {
 		return nil, err
 	}
-	if fits, err := summaryRequestFits(ctx, request, budget); err != nil {
-		return nil, err
-	} else if fits {
+	tokens, err := countSummaryRequestTokens(ctx, request)
+	if err != nil {
+		return nil, recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
+	}
+	if tokens <= budget {
 		return request, nil
+	}
+	// With no separate previous summary the source-only prompt is exactly
+	// the request just counted.
+	if input.previousSummary == "" {
+		return nil, &summarySourceTooLargeError{sourceTokens: tokens, budget: budget}
 	}
 
 	sourceOnlyInput := summaryPromptInput{
@@ -1911,7 +1992,7 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 	}
 	sourceTokens, err := countSummaryRequestTokens(ctx, sourceOnly)
 	if err != nil {
-		return nil, err
+		return nil, recoveryInputError(ctx, "count_summary_tokens", err)
 	}
 	if sourceTokens > budget {
 		return nil, &summarySourceTooLargeError{
@@ -1919,10 +2000,6 @@ func (s *sessionSummarizer) buildBoundedStandaloneSummaryRequest(
 			budget:       budget,
 		}
 	}
-	if input.previousSummary == "" {
-		return sourceOnly, nil
-	}
-
 	previousRunes := []rune(input.previousSummary)
 	best := sourceOnly
 	low, high := 1, len(previousRunes)
@@ -1982,36 +2059,43 @@ func summaryRequestFits(
 ) (bool, error) {
 	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
-		return false, fmt.Errorf("count summary request tokens: %w", err)
+		return false, recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
 	}
 	return tokens <= budget, nil
 }
 
+// ensureSummaryRequestFits reports whether the local estimate allowed the
+// request to keep its tool prefix.
+// A fork without local tools can still inherit model-level declarations.
 func (s *sessionSummarizer) ensureSummaryRequestFits(
 	ctx context.Context,
 	request *model.Request,
 	compactToolPayloads bool,
 	budget int,
-) error {
+) (preserveTools bool, err error) {
 	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
-		return fmt.Errorf("count summary request tokens: %w", err)
+		return false, recoveryInputError(ctx, "count_summary_tokens", fmt.Errorf("count summary request tokens: %w", err))
 	}
 	if tokens <= budget {
-		return nil
+		return true, nil
 	}
 	if !compactToolPayloads {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"summary request input too large: estimated %d tokens exceeds budget %d",
 			tokens,
 			budget,
 		)
 	}
 
+	return false, compactSummaryTools(ctx, request, budget)
+}
+
+func compactSummaryTools(ctx context.Context, request *model.Request, budget int) error {
 	// A summary never calls tools. Once the cache-safe request is already too
 	// large, prefer correctness over preserving the tool schema cache key.
 	request.Tools = nil
-	tokens, err = countSummaryRequestTokens(ctx, request)
+	tokens, err := countSummaryRequestTokens(ctx, request)
 	if err != nil {
 		return fmt.Errorf("count summary request without tools: %w", err)
 	}
@@ -2390,6 +2474,9 @@ func inheritReportContext(next context.Context, current context.Context) context
 	if next == nil {
 		return current
 	}
+	next = inheritRecoveryHookLifetime(next, current)
+	next = summaryview.InheritPreTailoringView(next, current)
+	next = isummarycontext.InheritModelCallBudget(next, current)
 	next = isummarycontext.InheritModelCallRecorder(next, current)
 	next = isummarycontext.InheritTriggerRecorder(next, current)
 	next = isummarycontext.InheritEventSelectionRecorder(next, current)

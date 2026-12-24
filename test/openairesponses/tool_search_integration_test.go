@@ -41,8 +41,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
-// searchServer is a scripted Responses endpoint. Each request receives the
-// next output array, as JSON or as an SSE stream when the request streams.
+// searchServer serves the next scripted output as JSON or SSE for each
+// POST to /responses.
 type searchServer struct {
 	t       *testing.T
 	mu      sync.Mutex
@@ -64,6 +64,10 @@ func (s *searchServer) script(outputs ...string) {
 }
 
 func (s *searchServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+		http.NotFound(w, r)
+		return
+	}
 	body := mustReadJSONBody(s.t, r)
 	s.mu.Lock()
 	index := len(s.bodies)
@@ -84,9 +88,8 @@ func (s *searchServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := fmt.Sprintf(`{"id":"resp_%d","object":"response","status":"completed","model":"gpt-5","output":%s}`, index, compact.String())
 	if string(body["stream"]) == "true" {
-		writeSSE(w,
-			fmt.Sprintf(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_%d","status":"in_progress","output":[]}}`, index),
-			`{"type":"response.completed","sequence_number":1,"response":`+resp+`}`)
+		writeSSE(w, fmt.Sprintf(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_%d","status":"in_progress","output":[]}}`, index))
+		writeCompletedStream(w, resp)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -320,6 +323,31 @@ const clientSearchRound = `[
 
 const loadedBillingCall = `[
   {"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","namespace":"billing","name":"lookup","arguments":"{\"id\":\"inv-7\"}"}]`
+
+func TestSearchServerIgnoresUnrelatedRequests(t *testing.T) {
+	output := messageOutput("first", "done")
+	server := &searchServer{t: t, outputs: []string{output}}
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/", nil),
+		httptest.NewRequest(http.MethodHead, "/responses", nil),
+		httptest.NewRequest(http.MethodPost, "/other", strings.NewReader("{}")),
+	} {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "%s %s", req.Method, req.URL.Path)
+	}
+	require.Empty(t, server.requests())
+
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader("{}")))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, server.requests(), 1)
+	var resp struct {
+		Output json.RawMessage `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.JSONEq(t, output, string(resp.Output))
+}
 
 func TestRunnerToolSearchAfterModelEditsNamespacedCall(t *testing.T) {
 	for _, nameMode := range []tool.ToolSetToolNameMode{tool.ToolSetToolNameModeQualified, tool.ToolSetToolNameModeOriginal} {
@@ -1290,6 +1318,123 @@ func TestRunnerMixedClientSearchAndFunctionCall(t *testing.T) {
 				require.Equal(t, second, third[:len(second)], "the complete mixed round survives later history preparation")
 			})
 		}
+	}
+}
+
+func TestRunnerUnavailableClientSearchDoesNotBlockStreamedFunction(t *testing.T) {
+	const call = `{"type":"function_call","id":"fc_calc","call_id":"calc","name":"calculator","arguments":"{\"a\":1}"}`
+	const changed = `{"type":"function_call","id":"fc_calc","call_id":"calc","name":"calculator","arguments":"{\"a\":99}"}`
+	for _, tt := range []struct {
+		name       string
+		stream     bool
+		staged     bool
+		hasCall    bool
+		hasTool    bool
+		configured bool
+		wantError  bool
+	}{
+		{name: "staged mixed", stream: true, staged: true, hasCall: true, hasTool: true},
+		{name: "mixed with repeated output", stream: true, hasCall: true, hasTool: true},
+		{name: "configured staged", stream: true, staged: true, hasCall: true, hasTool: true, configured: true},
+		{name: "search only", stream: true, hasTool: true, wantError: true},
+		{name: "mixed without a registered function", stream: true, hasCall: true, wantError: true},
+		{name: "nonstreaming mixed", hasCall: true, hasTool: true, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests, calls, searches atomic.Int32
+			var searchedCallID atomic.Value
+			replayed := make(chan json.RawMessage, 2)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := mustReadJSONBody(t, r)
+				switch n := requests.Add(1); n {
+				case 1:
+					if tt.staged {
+						writeSSE(w,
+							`{"type":"response.output_item.done","output_index":0,"item":`+clientSearchItem+`}`,
+							`{"type":"response.output_item.done","output_index":1,"item":`+call+`}`,
+							`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+changed+`]}}`)
+						return
+					}
+					items := clientSearchItem
+					if tt.hasCall {
+						items += "," + call
+					}
+					resp := `{"id":"r1","status":"completed","output":[` + items + `]}`
+					if tt.stream {
+						writeCompletedStream(w, resp)
+					} else {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, resp)
+					}
+				case 2, 3:
+					replayed <- body["input"]
+					writeCompletedStream(w, fmt.Sprintf(`{"id":"r%d","status":"completed","output":%s}`,
+						n, messageOutput(fmt.Sprintf("msg_%d", n), "done")))
+				default:
+					http.Error(w, "unexpected model request", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			var opts []responses.Option
+			if tt.configured {
+				opts = append(opts, responses.WithClientToolSearch(func(_ context.Context, req *responses.ToolSearchRequest) ([]responses.ToolSearchEntry, error) {
+					searches.Add(1)
+					searchedCallID.Store(req.CallID)
+					return []responses.ToolSearchEntry{
+						{Name: "catalog_entry", Tool: (&searchExecutions{}).tool("catalog_entry", "Find a catalog entry.", "catalog")},
+					}, nil
+				}))
+			}
+			var tools []tool.Tool
+			if tt.hasTool {
+				tools = append(tools, integrationCalculator(&calls))
+			}
+			a := llmagent.New("search",
+				llmagent.WithModel(newSearchModel(srv, opts...)),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: tt.stream}),
+				llmagent.WithTools(tools))
+			r := runner.NewRunner("search", a)
+			defer r.Close()
+
+			events, failures := runSearch(t, r, model.NewUserMessage("calculate and look up an invoice"))
+			if tt.wantError {
+				require.Len(t, failures, 1)
+				require.Contains(t, failures[0], "client tool search is not configured")
+				require.EqualValues(t, 1, requests.Load())
+				require.Zero(t, calls.Load())
+				return
+			}
+			require.Empty(t, failures)
+			require.EqualValues(t, 2, requests.Load())
+			require.EqualValues(t, 1, calls.Load())
+			require.Equal(t, "done", finalText(events))
+			second := conversationItems(t, <-replayed)
+			require.Equal(t, []string{"message:user", "tool_search_call", "function_call", "tool_search_output", "function_call_output"},
+				inputTypes(second))
+			require.Equal(t, "search_1", second[1].CallID)
+			require.Equal(t, second[1].CallID, second[3].CallID)
+			require.Equal(t, "client", second[3].Execution)
+			require.Equal(t, "calc", second[2].CallID)
+			require.Equal(t, second[2].CallID, second[4].CallID)
+			require.JSONEq(t, `"2"`, string(second[4].Output), "the original completed function arguments were used")
+			if tt.configured {
+				require.EqualValues(t, 1, searches.Load())
+				require.Equal(t, "search_1", searchedCallID.Load())
+				require.Equal(t, []string{"function:catalog_entry+defer"}, toolSummary(t, second[3].Tools))
+			} else {
+				require.Zero(t, searches.Load())
+				require.JSONEq(t, "[]", string(second[3].Tools))
+			}
+
+			events, failures = runSearch(t, r, model.NewUserMessage("continue"))
+			require.Empty(t, failures)
+			require.Equal(t, "done", finalText(events))
+			require.EqualValues(t, 3, requests.Load())
+			require.EqualValues(t, 1, calls.Load(), "the next user turn must not execute the function again")
+			third := conversationItems(t, <-replayed)
+			require.GreaterOrEqual(t, len(third), len(second))
+			require.Equal(t, second, third[:len(second)])
+		})
 	}
 }
 

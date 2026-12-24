@@ -338,7 +338,7 @@ Some “after” hooks can override:
 
 - If a plugin returns an error from agent/model/tool hooks, the run fails (the
   error is returned to the caller).
-- If a plugin returns an error from `OnEvent`, Runner logs the error and
+- If an `OnEvent` hook returns an error or panics, Runner logs the failure and
   continues with the original event.
 
 ### Concurrency (important)
@@ -382,6 +382,9 @@ the appropriate time in the caller.
 
 - `OnEvent`: runs for every event emitted by Runner (including runner completion
   events). You can mutate the event in place or return a replacement event.
+  Rewriting a terminal model error as a user-facing reply in `OnEvent`
+  leaves the original error intact. The LLM flow stops without consuming
+  queued follow-ups or calling the model again.
 
 ### Runner completion hooks
 

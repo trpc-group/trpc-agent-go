@@ -1147,6 +1147,53 @@ The `ToolSet` interface explicitly includes `Close()`. That means the
 party that creates a ToolSet is also responsible for releasing the
 connections, sessions, caches, and other resources it owns.
 
+MCP `ToolSet.Close()` releases the local client by default. For a stateful
+Streamable HTTP server, opt into best-effort remote session termination:
+
+```go
+toolSet := mcp.NewMCPToolSet(connectionConfig,
+    mcp.WithSessionTermination(2*time.Second),
+)
+defer toolSet.Close()
+```
+
+A positive timeout bounds one termination attempt before local cleanup, both
+on `Close()` and when reconnect replaces an old client. Zero or a negative
+timeout disables termination; it is disabled by default. Only Streamable HTTP
+clients implementing the SDK's `SessionClient` with a nonempty session ID are
+eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
+capability receive local cleanup only. Failed initialization session cleanup
+remains owned by the SDK. When cleanup is enabled, a delayed failure from an
+older client reuses a healthy replacement established by another reconnect
+instead of retiring it again. Reuse retries do not consume configured reconnect
+attempts; each operation permits at most that same number of additional reuse
+retries.
+
+Termination uses the client's existing HTTP headers, before-request hook,
+request handler, factory configuration, and path. It does not retry, even if
+RPC retries are configured. Termination errors are logged at warning level.
+Remote errors, unsupported DELETE (405), and timeout do not change local close
+errors or directly abort the reconnect sequence.
+Repeated `Close()` does not terminate the same retired client again; failed termination may leave the
+remote session alive until the server expires it.
+
+Final `Close()` has no caller context: its HTTP hook receives a background
+context with the termination timeout and no earlier request context values.
+Use static headers or a hook that can authenticate without those values for
+final cleanup. Reconnect cleanup retains the current caller's context values,
+cancellation, and any earlier deadline. Synchronous cleanup consumes the caller's
+total time budget; if that deadline expires during cleanup, subsequent
+initialization or the retried operation can fail. No per-call context or credential
+snapshot is retained for later cleanup. Termination runs synchronously before
+local close; custom hooks and handlers must honor context cancellation for the
+timeout to bound the attempt. The timeout does not bound local close or waiting
+for in-flight operations to release the session lock.
+
+Stop issuing new tool calls and tool refreshes before final `Close()`. This
+option preserves the existing lifecycle: `Close()` releases the current client
+and does not permanently disable the ToolSet. A concurrent or later call can
+establish another connection through initialization or automatic reconnect.
+
 Important ownership boundaries:
 
 - `llmagent.WithToolSets(...)` only attaches a `ToolSet` to an Agent for
@@ -1268,25 +1315,70 @@ with `llmagent.WithRefreshToolSetsOnRun(true)` or pre-load tools with
 
 ### Session Reconnection Support
 
-MCP ToolSet supports automatic session reconnection to recover from server restarts or session expiration.
+MCP ToolSet supports opt-in, bounded session recovery. Recovery is disabled by default.
 
 ```go
-// SSE/Streamable HTTP transports support session reconnection
-sseToolSet := mcp.NewMCPToolSet(
+toolSet := mcp.NewMCPToolSet(
     mcp.ConnectionConfig{
-        Transport: "sse",
-        ServerURL: "http://localhost:8080/sse",
+        Transport: "streamable",
+        ServerURL: "http://localhost:8080/mcp",
         Timeout:   10 * time.Second,
     },
-    mcp.WithSessionReconnect(3), // Enable session reconnection with max 3 attempts
+    mcp.WithSessionReconnect(3),
 )
 ```
 
-**Reconnection Features:**
+For Streamable HTTP (including `streamable_http`), `tools/call` and `tools/list`
+can recover a confirmed expired session: a single outgoing request must carry
+the current nonempty `Mcp-Session-Id`, and the SDK must report an actual HTTP 404
+through its known status error structure. The rejected request has not executed;
+a new client initializes without the old ID and retries within the configured
+bound. Every retry is classified separately: a 404 followed by response loss stops
+immediately. Local nil or disconnected clients can also recover before dispatch.
+After an initialization failure, only the current caller's cancellation ends
+recovery early. A shared initialization failure, including another caller's
+cancellation or an initialization-attempt timeout, consumes an attempt; a live
+caller can continue within its remaining configured budget. If attempts are exhausted, the error
+retains both the operation failure and the final initialization failure.
 
-- 🔄 **Auto Reconnect**: Automatically recreates session when connection loss or expiration is detected
-- 🎯 **Independent Retries**: Each tool call gets independent reconnection attempts
-- 🛡️ **Conservative Strategy**: Only triggers reconnection for clear connection/session errors to avoid infinite loops
+EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
+and business errors mentioning session keywords do not trigger replacement or
+replay. `isError` tool results remain ordinary results. This restriction applies
+to listing too: replacing a client may DELETE a healthy remote session when
+`WithSessionTermination` is enabled, even though listing itself is read-only.
+A later listing can restore a confirmed expired session for future operations;
+it does not establish whether a previous failed tool executed.
+
+This intentionally tightens legacy substring-based recovery, including SSE and
+STDIO transport failures. Potentially dispatched tool failures retain SDK error
+causes and report execution uncertainty. Reconcile remote effects before deciding
+to invoke the tool again; session recovery provides no exactly-once guarantee.
+This warning also covers result-decoding failures: the server may have applied
+the tool's effects before returning a result the SDK cannot decode. Ordinary
+JSON-RPC business errors retain their original error messaging.
+
+Connection recovery and invocation replay are separate decisions. After an
+uncertain failure, a later independent call can use the same healthy session,
+restore a client reported as disconnected before dispatch, or recover its own
+confirmed session rejection. This does not complete or retry the failed
+invocation; reconcile its effects before submitting the same business operation
+again. EOF alone does not prove the session is unusable and does not schedule
+client replacement.
+
+SDK v0.0.21 does not synchronize legacy SSE stream closure with `GetState()`.
+Consequently, later calls may continue to fail on a closed SSE transport without
+automatic recovery. Fixing SDK connection-state reporting is deferred; this
+ToolSet does not infer disconnection from error text. Shared recovery still uses
+the leader's context; a live waiter with no remaining attempts can fail with the
+shared initialization error.
+
+Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
+and per-operation HTTP traces. Missing, changed, or duplicate session headers,
+missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
+status-like errors fail closed. Custom handlers must faithfully return responses.
+User headers, hooks, handler/factory options, and cleanup settings remain intact.
+Explicit SDK retries, handlers, and application/model retries are independent
+and can still execute a tool more than once.
 
 ### Dynamic MCP Tool Discovery (LLMAgent Option)
 

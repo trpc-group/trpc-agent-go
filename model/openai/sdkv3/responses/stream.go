@@ -17,13 +17,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
-	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -36,9 +37,6 @@ const (
 	eventResponseCancelled             = "response.cancelled"
 	eventResponseOutputTextDelta       = "response.output_text.delta"
 	eventResponseRefusalDelta          = "response.refusal.delta"
-	eventResponseFunctionCallArgsDelta = "response.function_call_arguments.delta"
-	eventResponseFunctionCallArgsDone  = "response.function_call_arguments.done"
-	eventResponseOutputItemAdded       = "response.output_item.added"
 	eventResponseOutputItemDone        = "response.output_item.done"
 	eventResponseReasoningSummaryDelta = "response.reasoning_summary_text.delta"
 	eventResponseReasoningTextDelta    = "response.reasoning_text.delta"
@@ -66,10 +64,7 @@ func (m *Model) handleStreaming(
 	}
 	defer raw.Body.Close()
 
-	acc := &streamAccumulator{
-		doneItems: make(map[int64]responses.ResponseOutputItemUnion),
-		tools:     tools,
-	}
+	acc := &streamAccumulator{tools: tools}
 	decoder := ssestream.NewDecoder(raw)
 	for decoder.Next() {
 		if ctx.Err() != nil {
@@ -81,15 +76,15 @@ func (m *Model) handleStreaming(
 		}
 		var event responses.ResponseStreamEventUnion
 		if err := json.Unmarshal(data, &event); err != nil {
-			emit(apiErrorResponse(fmt.Errorf("openai/responses: decode stream event: %w", err)))
-			return
+			// Skip this frame without relaxing terminal validation.
+			log.DebugfContext(ctx, "openai/responses: skipped stream event reason=json_decode_failed payload_bytes=%d", len(data))
+			continue
 		}
 		if event.Type == "" {
 			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
 			return
 		}
-		terminal, keepGoing := handleStreamEvent(m.name, acc, &event, emit)
-		if !keepGoing || terminal {
+		if !handleStreamEvent(m.name, acc, &event, emit) {
 			return
 		}
 	}
@@ -106,120 +101,42 @@ func (m *Model) handleStreaming(
 var errNilStreamBody = errors.New("openai/responses: empty stream body")
 
 type streamAccumulator struct {
-	id        string
-	created   int64
-	doneItems map[int64]responses.ResponseOutputItemUnion
-	// outputObserved means a non-empty preview or native output event was
-	// seen. It is evidence only: it is not a transcript, a native item, or a
-	// tool call.
-	outputObserved bool
+	id      string
+	created int64
+	done    []responses.ResponseOutputItemUnion
 	// tools maps namespaced function calls in the completed response back to
 	// request tools.
 	tools *toolPlan
 }
 
+// handleStreamEvent reports whether the decoder should read another event.
 func handleStreamEvent(
 	modelName string,
 	acc *streamAccumulator,
 	event *responses.ResponseStreamEventUnion,
 	emit func(*model.Response) bool,
-) (bool, bool) {
+) bool {
 	switch event.Type {
 	case eventResponseCreated, eventResponseInProgress:
 		if event.Response.ID != "" {
 			acc.id = event.Response.ID
 			acc.created = createdUnix(&event.Response)
 		}
-		return false, true
 	case eventResponseOutputTextDelta, eventResponseRefusalDelta:
-		if event.Delta == "" {
-			return false, true
-		}
-		acc.outputObserved = true
-		return false, emit(projectPartial(modelName, acc, event.Delta, ""))
+		return event.Delta == "" || emit(projectPartial(modelName, acc, event.Delta, ""))
 	case eventResponseReasoningSummaryDelta, eventResponseReasoningTextDelta:
-		if event.Delta == "" {
-			return false, true
-		}
-		acc.outputObserved = true
-		return false, emit(projectPartial(modelName, acc, "", event.Delta))
+		return event.Delta == "" || emit(projectPartial(modelName, acc, "", event.Delta))
 	case eventResponseOutputItemDone:
-		index := event.OutputIndex
-		if index < 0 {
-			return true, emit(apiErrorResponse(errors.New("openai/responses: output_item.done has a negative output_index")))
+		if keepDoneItem(&event.Item) {
+			acc.done = append(acc.done, event.Item)
 		}
-		if _, exists := acc.doneItems[index]; exists {
-			return true, emit(apiErrorResponse(fmt.Errorf("openai/responses: duplicate output_item.done at index %d", index)))
-		}
-		acc.doneItems[index] = event.Item
-		return false, true
-	case eventResponseCompleted, eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
-		return handleTerminalStreamEvent(modelName, acc, event, emit)
-	case eventResponseOutputItemAdded:
-		// The item stays private until response.completed. Its presence still
-		// shows that native output was produced.
-		if outputItemObserved(event.Item) {
-			acc.outputObserved = true
-		}
-		return false, true
-	case eventResponseFunctionCallArgsDelta:
-		if event.Delta != "" {
-			acc.outputObserved = true
-		}
-		return false, true
-	case eventResponseFunctionCallArgsDone:
-		// Arguments stay private until response.completed supplies the complete
-		// item. A call name, argument payload, or item ID still shows that a
-		// function call was produced.
-		var legacy struct {
-			Name string `json:"name"`
-		}
-		// New SDK versions no longer declare name on this event. Preserve
-		// detection of output from compatible services that still send it.
-		_ = json.Unmarshal([]byte(event.RawJSON()), &legacy)
-		if legacy.Name != "" || event.Arguments != "" || event.ItemID != "" {
-			acc.outputObserved = true
-		}
-		return false, true
-	default:
-		// Non-terminal extension and keepalive events do not affect the projection.
-		return false, true
-	}
-}
-
-// handleTerminalStreamEvent projects a terminal stream event. A response is
-// committed only for a valid completed snapshot.
-func handleTerminalStreamEvent(
-	modelName string,
-	acc *streamAccumulator,
-	event *responses.ResponseStreamEventUnion,
-	emit func(*model.Response) bool,
-) (bool, bool) {
-	switch event.Type {
 	case eventResponseCompleted:
-		resp := event.Response
-		if resp.Status != responses.ResponseStatusCompleted {
-			return true, emit(responseStatusError(&resp))
-		}
-		// Done-item mismatches keep their existing errors. When no done item
-		// was recorded, an empty snapshot cannot override output already seen.
-		// The preview is not promoted into a message, native item, or tool call.
-		if len(acc.doneItems) == 0 && len(resp.Output) == 0 && acc.outputObserved {
-			return true, emit(apiErrorResponse(errors.New("openai/responses: response.completed output is empty after streamed output")))
-		}
-		output, err := completedStreamItems(acc.doneItems, resp.Output)
-		if err != nil {
-			return true, emit(apiErrorResponse(err))
-		}
-		resp.Output = output
-		final, err := projectRequestResponse(&resp, modelName, acc.tools)
-		if err != nil {
-			return true, emit(apiErrorResponse(err))
-		}
-		return true, emit(final)
+		emit(projectCompletedStreamEvent(modelName, acc, event.Response))
+		return false
 	case eventResponseIncomplete, eventResponseFailed, eventResponseCancelled, eventError:
 		if event.Response.Status != "" {
-			return true, emit(responseStatusError(&event.Response))
+			emit(responseStatusError(&event.Response))
+			return false
 		}
 		message := event.Message
 		if message == "" {
@@ -228,54 +145,86 @@ func handleTerminalStreamEvent(
 		result := apiErrorResponse(errors.New(message))
 		result.Error.Code = strPtr(event.Code)
 		result.Error.Param = strPtr(event.Param)
-		return true, emit(result)
-	default:
-		return false, true
+		emit(result)
+		return false
 	}
+	return true
 }
 
-// completedStreamItems validates the terminal snapshot and selects replayable
-// reasoning from output_item.done, as required by the streaming API. Opaque
-// ciphertext can differ in the terminal response; every other field must agree.
-func completedStreamItems(
-	doneItems map[int64]responses.ResponseOutputItemUnion,
-	finalItems []responses.ResponseOutputItemUnion,
-) ([]responses.ResponseOutputItemUnion, error) {
-	if len(doneItems) == 0 {
-		return finalItems, nil
+func projectCompletedStreamEvent(modelName string, acc *streamAccumulator, resp responses.Response) *model.Response {
+	if resp.Status != responses.ResponseStatusCompleted {
+		// The completed event can establish an omitted status, independently
+		// of which output is usable. An explicit status always takes precedence.
+		id := resp.JSON.ID
+		if resp.JSON.Status.Raw() != respjson.Omitted || !id.Valid() ||
+			!strings.HasPrefix(id.Raw(), `"`) || strings.TrimSpace(resp.ID) == "" {
+			return responseStatusError(&resp)
+		}
+		resp.Status = responses.ResponseStatusCompleted
 	}
-	if len(doneItems) != len(finalItems) {
-		return nil, fmt.Errorf("openai/responses: response.completed has %d output items, but output_item.done covered %d", len(finalItems), len(doneItems))
+	if !absentOrNull(resp.JSON.Error) || !absentOrNull(resp.JSON.IncompleteDetails) {
+		return apiErrorResponse(errors.New("openai/responses: response.completed contains error or incomplete details"))
 	}
-	output := append([]responses.ResponseOutputItemUnion(nil), finalItems...)
-	for index, done := range doneItems {
-		if index < 0 || int64(len(finalItems)) <= index {
-			return nil, fmt.Errorf("openai/responses: output_item.done index %d is outside response.completed output", index)
+
+	// Streaming output comes exclusively from item completions in arrival order.
+	for i := range acc.done {
+		if acc.done[i].Type != outputTypeMessage {
+			continue
 		}
-		var doneValue, finalValue any
-		if err := json.Unmarshal([]byte(done.RawJSON()), &doneValue); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode output_item.done at index %d: %w", index, err)
-		}
-		if err := json.Unmarshal([]byte(finalItems[index].RawJSON()), &finalValue); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode response.completed item %d: %w", index, err)
-		}
-		if done.Type == responseshistory.Reasoning && finalItems[index].Type == responseshistory.Reasoning {
-			doneMap, _ := doneValue.(map[string]any)
-			finalMap, _ := finalValue.(map[string]any)
-			if encrypted, ok := doneMap["encrypted_content"].(string); ok && encrypted != "" {
-				delete(doneMap, "encrypted_content")
-				delete(finalMap, "encrypted_content")
-				output[index] = done
-			}
-		}
-		if !reflect.DeepEqual(doneValue, finalValue) {
-			return nil, fmt.Errorf("openai/responses: output_item.done at index %d differs from response.completed", index)
+		if err := completeDoneMessage(&acc.done[i]); err != nil {
+			return apiErrorResponse(fmt.Errorf("openai/responses: output_item.done at position %d: %w", i, err))
 		}
 	}
-	return output, nil
+	resp.Output = acc.done
+	final, err := projectRequestResponse(&resp, modelName, acc.tools)
+	if err != nil {
+		return apiErrorResponse(err)
+	}
+	return final
 }
 
-func outputItemObserved(item responses.ResponseOutputItemUnion) bool {
+func absentOrNull(f respjson.Field) bool {
+	return f.Raw() == respjson.Omitted || f.Raw() == respjson.Null
+}
+
+func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
+	if !item.JSON.Content.Valid() {
+		return errors.New("message has no content array")
+	}
+	for _, part := range item.Content {
+		if (part.Type == contentTypeOutputText && !part.JSON.Text.Valid()) ||
+			(part.Type == contentTypeRefusal && !part.JSON.Refusal.Valid()) {
+			return fmt.Errorf("incomplete message content part %q", part.Type)
+		}
+	}
+	if item.JSON.Status.Raw() != respjson.Omitted {
+		return nil // projectOutput validates explicit values.
+	}
+	// A map would silently merge duplicate type fields before projection.
+	original := json.RawMessage(item.RawJSON())
+	if _, err := outputItemType(original); err != nil {
+		return err
+	}
+	// The two completion events establish status. Persist only that implied
+	// field so native replay can validate this otherwise unchanged message.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(original, &fields); err != nil {
+		return err
+	}
+	fields["status"] = json.RawMessage(`"completed"`)
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, item)
+}
+
+func keepDoneItem(item *responses.ResponseOutputItemUnion) bool {
+	if item.Type == outputTypeFunctionCall {
+		// The SDK can coerce non-string IDs to strings. Check the wire type
+		// here and leave explicit blank IDs to normal call validation.
+		return strings.HasPrefix(item.JSON.CallID.Raw(), `"`)
+	}
 	return item.Type != "" || item.ID != "" || item.CallID != "" || item.Name != ""
 }
 

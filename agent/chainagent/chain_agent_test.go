@@ -287,7 +287,6 @@ func TestChainAgent_Sequential(t *testing.T) {
 
 	// Create invocation.
 	invocation := &agent.Invocation{
-		AgentName:    "test-chain",
 		InvocationID: "test-invocation-001",
 	}
 
@@ -297,6 +296,8 @@ func TestChainAgent_Sequential(t *testing.T) {
 
 	eventChan, err := chainAgent.Run(ctx, invocation)
 	require.NoError(t, err)
+	require.Same(t, chainAgent, invocation.Agent)
+	require.Equal(t, chainAgent.Info().Name, invocation.AgentName)
 
 	// Collect all events.
 	var events []*event.Event

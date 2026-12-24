@@ -2224,6 +2224,14 @@ assistant `content` 的 `<think>...</think>` 中，框架会在工具调用历�
 - 这种行为适合只关心助手文本的普通聊天界面，避免在流中出现半截
   JSON 片段。
 
+流式和非流式 Chat Completions 都会保留提供方返回的非空工具调用 ID。
+如果 ID 缺失或为空，适配器会在调用完整后生成以 `auto_call_` 开头的 ID。
+适配器使用不带填充的 Base32 对 UUID 编码，生成的 ID 含前缀共 36 个字符。
+如果使用自定义网关，请确认它能接受历史消息中的这些 ID。插件可能在工具执行前改写 ID。
+
+旧版使用调用在响应中的位置作为后缀，跨轮时可能重复。请直接使用最终调用的 ID
+回填工具结果，避免从 ID 解析位置。
+
 对于更高级的场景（例如：模型将文档正文写入工具入参的 JSON 字段，
 前端希望“边生成边预览”正文），可以通过 `WithShowToolCallDelta`
 打开原始工具调用增量：
@@ -2245,7 +2253,7 @@ llm := openai.New(
     - `Type` 来自底层的 `type` 字段（例如 `"function"`）；
     - `Function.Name`、`Function.Arguments` 与原始工具名和
       JSON 字符串参数保持一致；
-    - `ID`、`Index` 保留工具调用的唯一标识，方便调用方按 ID 合并分片；
+    - 分片中的 `ID` 可能为空。适配器补充的 ID 仅出现在最终的完整调用中。
 - 最终汇总响应仍然会把合并后的工具调用放在
   `Response.Choices[0].Message.ToolCalls` 中，原有工具执行链路
   （例如 `FunctionCallResponseProcessor`）可以无缝复用。
@@ -2254,7 +2262,7 @@ llm := openai.New(
 
 1. 在每个部分响应中读取
    `Response.Choices[0].Delta.ToolCalls[*].Function.Arguments`；
-2. 按工具调用 `ID` 分组并追加 `Arguments` 字符串分片；
+2. 同一响应内优先按 `Index` 分组，缺少索引时可用提供方返回的 ID，依次追加 `Arguments` 分片。
 3. 当累积字符串构成合法 JSON 后，将其反序列化为业务结构体
    （例如 `{ "content": "..." }`），用于前端渐进式展示。
 
@@ -2294,14 +2302,14 @@ func main() {
     sessionID := "demo-session"
 
     llm := responses.New("gpt-5")
-    agent := llmagent.New(
+    assistant := llmagent.New(
         "responses-chat",
         llmagent.WithModel(llm),
         llmagent.WithDescription("A concise chat assistant."),
         llmagent.WithInstruction("Answer the user's questions clearly and concisely."),
         llmagent.WithGenerationConfig(model.GenerationConfig{Stream: false}),
     )
-    r := runner.NewRunner("responses-chat-example", agent)
+    r := runner.NewRunner("responses-chat-example", assistant)
     defer r.Close()
 
     events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("Hello"))
@@ -2384,9 +2392,67 @@ go run ./tools -streaming=false
 
 原生 Gemini 适配器也能接续已完成的 Responses 历史。可见文本、工具调用和结果转换成 Gemini 的内容格式，并行结果按调用 ID 配对，再按调用顺序发送。切换到 Gemini 时，Responses 历史中的工具结果仅支持文本。与 Chat 一样，Gemini 略去已完成的工具搜索，只暴露当前请求允许的工具。无论从 Gemini 新会话开始还是切换模型，若 SDK 会改变工具结果对象中的数值，适配器将原始 JSON 文本放入 `output` 字符串。工具调用参数若会损失数值精度，请求仍在本地报错。根模块和 Gemini 模块都需要使用支持 Responses 历史转换的版本。
 
+流式和非流式调用中，Gemini 适配器均保留服务端返回的非空函数调用 ID。
+如果 ID 缺失或为空，适配器会用不带填充的 Base32 编码 UUID v4。
+生成的 ID 含 `gemini_call_` 前缀共 38 个字符。
+旧版使用进程内计数器，重启后可能重复生成相同的 ID。
+回传外部工具结果时，请原样使用调用事件中的 ID，旧会话也遵循这一规则。
+
 - **Runner 运行 LLMAgent 时**，`agent.WithResume(true)` 会在执行挂起的原生工具调用前核对产生该调用的协议和模型名。此时换模型会在工具执行前报错。
 - **Graph 从 checkpoint 恢复时**，如果中断点在工具节点前，Graph 会先执行工具，随后由下一个 LLM 节点选择模型。
   工具结果写入 checkpoint 后，即使下游模型报错，从最新 checkpoint 恢复也会复用已保存的结果。显式重放工具执行前的旧 checkpoint，可能再次执行同一个工具调用。
+
+### 网页搜索
+
+在创建模型时加上 `responses.WithHostedTools(responses.WebSearch{})`，模型就可以按需搜索网页。
+搜索由服务端执行，回答和引用在同一次响应中返回。下面的示例将搜索范围限定在 Go 官方域名。
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+    }),
+)
+```
+
+框架会在完成消息的 `Message.ProviderData.Payload` 中保留 `web_search_call` 和回答里的 URL 引用。
+[聊天示例](https://github.com/trpc-group/trpc-agent-go/blob/main/examples/openairesponses/chat/main.go)
+演示了开启 `-web-search` 后如何读取这些信息。网页搜索不会进入本地的 `Message.ToolCalls`。
+如果某个用户无权使用网页搜索，请为这次运行选择未开启该能力的模型。
+处理新消息和回放历史消息都需要根模块支持 `web_search_call`。
+
+内置摘要器复用主请求前缀时，Responses 适配器会保留工具定义，并将 `tool_choice` 设为
+`"none"`，覆盖主请求或模型配置的强制搜索。如果摘要器为满足输入预算移除了工具定义，
+适配器也会移除服务端工具。独立摘要和上下文超限后的重试都会省略顶层 `tools`。
+如果回放的历史中仍有工具声明，这些请求和达到调用上限后的收尾请求都会保留历史，
+并设置 `tool_choice: "none"`，禁止本次调用工具。
+
+即使禁止调用，保留的工具定义仍可能占用上下文。[摘要输入预算](session/summary.md)
+的估算不包含适配器随后添加的服务端工具。可根据所用模型和端点的实际开销，
+通过 `summary.WithRequestInputTokenBudget` 调低摘要输入预算，预留空间。
+
+### 按次运行限制可调用的工具
+
+假设 Agent 已注册查询发票（`lookup_invoice`）和提交报销（`submit_expense`）两个工具。
+在支持 `allowed_tools` 的端点上，可以只允许模型查询发票，同时保留两份工具定义，
+提高复用提示词前缀缓存的机会。示例中的 `agent` 是 `trpc.group/trpc-go/trpc-agent-go/agent` 包。
+
+```go
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{
+        "tool_choice": map[string]any{
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": []map[string]any{{"type": "function", "name": "lookup_invoice"}},
+        },
+    }),
+)
+```
+
+`auto` 允许模型直接回答。`required` 要求每次带有该配置的模型请求都调用工具。
+如果只想调整某一步，在 `BeforeModel` 回调中整体替换本次请求的 `tool_choice`。
+需要模型直接回答时，设为 `"none"`。工具定义仍会发送给服务商，本地执行仍需鉴权。
+覆盖规则详见[适配器工具选择说明](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#choosing-a-subset-of-tools)。
 
 ### 工具搜索
 
@@ -2522,8 +2588,15 @@ billing := staticToolSet{
 - 每次请求都发送客户端维护的完整对话。默认 `store=false`。`WithStore(true)` 只改变提供方侧的存储。在普通的 `LLMAgent` 和 `Runner` 用法中，业务代码不需要读取或修改 `Message.ProviderData`。请把该记录视为敏感的对话状态。注册了 Responses 模型但从未选中它，不会改写已有的旧会话。
 - 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
-- 通过 `previous_response_id` 或 `conversation` 做服务端续接、工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。未知输出类型（包括托管工具调用）会直接失败。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
-- 函数调用由框架中的工具执行器处理，不使用 OpenAI 托管工具。`Runner` 只执行完成的 assistant 消息中的调用。没有合法完成事件的流是错误，其中的部分函数调用不会被执行。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
+- 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
+- 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
+- 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。
+- 如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
+- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 本地函数调用由框架中的工具执行器处理。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
+- 流式响应按 `response.output_item.done` 的到达顺序收集各条输出，包括网页搜索记录和框架未识别的顶层记录。增量只用于预览。假设 A 已完成，B 只有参数片段，收到成功的 `response.completed` 后只执行 A。框架忽略终帧的 `output`。只在终帧出现的正文、工具调用、加密推理内容和未识别的记录都不会进入后续请求。如果网关只在终帧返回这些记录，可以改用非流式模式，适配器会读取完整的 `output` 数组。
+- 无法解码的 SSE 帧会被跳过。这样可以兼容非 JSON 心跳，也可能丢失文本或个别工具调用。遇到已解码的错误或完成前断流，仍然不会执行工具。
+- 遇到未注册的工具，按原 `call_id` 返回找不到工具，不换成终帧里的其他工具。选中的客户端搜索即使没在终帧里重复出现，也会调用已配置的 handler。未配置时，如果同一批流式输出里还有已注册的普通函数，就给搜索返回空的 `tool_search_output`，普通函数仍可执行。禁用工具时，搜索报错，不调 handler。
 - 历史、回调、摘要、兼容性、恢复、模块版本和发布要求见 [Responses 适配器 README](https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md)。
 
 ## 决策模型

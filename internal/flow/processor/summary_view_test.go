@@ -239,3 +239,32 @@ func TestContentRequestProcessorSummaryViewSupportsIsolatedHistory(t *testing.T)
 	require.Equal(t, request.Messages[0], view.Items[0].Message)
 	require.Equal(t, request.Messages[1], view.Items[1].Message)
 }
+
+func TestRecoveryUsesCutoffSelectedWithHistory(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	sess := session.NewSession("app", "user", "session")
+	sess.Summaries = map[string]*session.Summary{"app": {
+		Summary: "unchanged", UpdatedAt: at, Boundary: session.NewSummaryBoundaryWithEventID("app", at, "A"),
+	}}
+	for _, id := range []string{"A", "B", "C", "latest"} {
+		e := event.New(id, "user")
+		e.ID, e.Timestamp, e.Branch, e.FilterKey = id, at, "agent", "app"
+		e.Response = &model.Response{Choices: []model.Choice{{Message: model.NewUserMessage(id)}}}
+		sess.Events = append(sess.Events, *e)
+	}
+	inv := agent.NewInvocation(agent.WithInvocationSession(sess),
+		agent.WithInvocationBranch("agent"), agent.WithInvocationEventFilterKey("app"))
+	inv.AgentName = "agent"
+	req := &model.Request{}
+	NewContentRequestProcessor(WithAddSessionSummary(true)).ProcessRequest(context.Background(), inv, req, nil)
+	// Another writer advances between history selection and budget enforcement.
+	sess.Summaries["app"].Boundary.LastEventID = "B"
+	summaryview.Finalize(inv, req, 100)
+	reason, _ := summaryview.RetainForAsyncRecovery(inv)
+	require.Empty(t, reason)
+	view, ok := summaryview.SnapshotForAsyncSummary(inv)
+	require.True(t, ok)
+	require.True(t, summaryview.IsPreTailoring(summaryview.ContextWithView(context.Background(), view)))
+	require.Equal(t, summaryview.Boundary{EventID: "A", Timestamp: at}, view.PreviousBoundary)
+	require.Equal(t, "B", view.Items[0].Boundary.EventID)
+}
