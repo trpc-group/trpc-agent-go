@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -353,8 +354,12 @@ func (p *streamingResponseProcessor) postprocessResponse(
 	postprocessBaseCtx := p.ctx
 	if p.cycle != nil {
 		// Accepted tool batches and provider actions execute under the Run
-		// lifetime. Keep this bridge local so p.ctx does not grow per chunk.
+		// lifetime. Keep this bridge local so p.ctx does not grow per chunk,
+		// and freeze the retained Runner appender plus active fail-closed
+		// policy before tools start so post-cleanup fallbacks never downgrade
+		// to default mode.
 		postprocessBaseCtx = contextWithRunLifetime(p.cycle.runCtx, p.ctx)
+		postprocessBaseCtx = appender.WithActiveFallback(appender.Retain(postprocessBaseCtx, p.invocation))
 	}
 	postprocessCtx := processor.WithProviderActionSource(postprocessBaseCtx, sourceID)
 	p.flow.postprocessWithLatencySpans(

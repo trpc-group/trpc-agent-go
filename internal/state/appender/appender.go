@@ -90,6 +90,28 @@ type dedupeIdentity struct {
 	originalID string
 }
 
+type activeFallbackKey struct{}
+
+// WithActiveFallback freezes active-steering fail-closed fallback semantics on
+// ctx before an event is emitted so detached deadline persistence retains that
+// policy even after Runner clears invocation state on shutdown.
+func WithActiveFallback(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.WithValue(context.Background(), activeFallbackKey{}, true)
+	}
+	return context.WithValue(ctx, activeFallbackKey{}, true)
+}
+
+// IsActiveFallback reports whether ctx carries frozen active-steering fallback
+// policy.
+func IsActiveFallback(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	active, _ := ctx.Value(activeFallbackKey{}).(bool)
+	return active
+}
+
 // Retain snapshots the currently attached appender onto ctx for operations
 // (such as detached deadline fallback persistence) that may finish after Clear
 // detaches the invocation state. The retained appender only applies to the

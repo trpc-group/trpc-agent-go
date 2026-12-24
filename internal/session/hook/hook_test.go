@@ -12,9 +12,12 @@ package hook
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -277,5 +280,155 @@ func TestRunGetSessionHooks(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.Nil(t, sess)
+	})
+}
+
+func TestAppendAttemptProbe(t *testing.T) {
+	makeCtx := func(sess *session.Session, evt *event.Event, probe *AppendAttemptProbe) *session.AppendEventContext {
+		return &session.AppendEventContext{
+			Context: WithAppendAttemptProbe(context.Background(), probe),
+			Session: sess,
+			Event:   evt,
+			Key:     session.Key{AppName: sess.AppName, UserID: sess.UserID, SessionID: sess.ID},
+		}
+	}
+
+	t.Run("hook aborts without calling next allows single revoke and blocks late next", func(t *testing.T) {
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		var savedNext func() error
+		var finalCalls atomic.Int32
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				savedNext = next
+				return context.DeadlineExceeded
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, probe.Observed())
+		require.False(t, probe.EnteredFinal())
+		require.True(t, probe.TryRevokeAfterAbort())
+		require.False(t, probe.TryRevokeAfterAbort(), "revoke is single-shot")
+
+		// Late next() saved by hook must be blocked from entering final.
+		require.ErrorIs(t, savedNext(), ErrAppendAttemptRevoked)
+		require.Zero(t, finalCalls.Load())
+	})
+
+	t.Run("hook replaces context and session before calling next still records entered final", func(t *testing.T) {
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		var finalCalls atomic.Int32
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				c.Context = context.Background()
+				c.Session = c.Session.Clone()
+				if err := next(); err != nil {
+					return err
+				}
+				return context.DeadlineExceeded
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, probe.Observed())
+		require.True(t, probe.EnteredFinal())
+		require.False(t, probe.TryRevokeAfterAbort())
+		require.EqualValues(t, 1, finalCalls.Load())
+	})
+
+	t.Run("duplicate next call inside hook is rejected", func(t *testing.T) {
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		var finalCalls atomic.Int32
+		var secondErr error
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				require.NoError(t, next())
+				secondErr = next()
+				return nil
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		})
+		require.NoError(t, err)
+		require.ErrorIs(t, secondErr, ErrAppendAttemptRevoked)
+		require.EqualValues(t, 1, finalCalls.Load())
+	})
+
+	t.Run("nested append reusing outer context does not bind or trip outer probe", func(t *testing.T) {
+		outerSess := session.NewSession("app", "user", "outer")
+		outerEvt := event.New("inv", "agent")
+		nestedEvt := event.New("inv", "audit")
+		probe := NewAppendAttemptProbe(outerSess, outerEvt)
+		var nestedFinalCalls, outerFinalCalls atomic.Int32
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				nestedCtx := &session.AppendEventContext{
+					Context: c.Context,
+					Session: outerSess,
+					Event:   nestedEvt,
+					Key:     c.Key,
+				}
+				require.NoError(t, RunAppendEventHooks(nil, nestedCtx, func(*session.AppendEventContext, func() error) error {
+					nestedFinalCalls.Add(1)
+					return nil
+				}))
+				return context.DeadlineExceeded
+			},
+		}, makeCtx(outerSess, outerEvt, probe), func(*session.AppendEventContext, func() error) error {
+			outerFinalCalls.Add(1)
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualValues(t, 1, nestedFinalCalls.Load())
+		require.Zero(t, outerFinalCalls.Load())
+		require.False(t, probe.EnteredFinal())
+		require.True(t, probe.TryRevokeAfterAbort())
+	})
+
+	t.Run("concurrent late next vs revoke allows at most one winner", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			sess := session.NewSession("app", "user", "sess")
+			evt := event.New("inv", "agent")
+			probe := NewAppendAttemptProbe(sess, evt)
+			var savedNext func() error
+			var entered atomic.Int32
+			_ = RunAppendEventHooks([]session.AppendEventHook{
+				func(c *session.AppendEventContext, next func() error) error {
+					savedNext = next
+					return context.DeadlineExceeded
+				},
+			}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+				entered.Add(1)
+				return nil
+			})
+			var revoked atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = savedNext()
+			}()
+			go func() {
+				defer wg.Done()
+				revoked.Store(probe.TryRevokeAfterAbort())
+			}()
+			wg.Wait()
+			winners := int(entered.Load())
+			if revoked.Load() {
+				winners++
+			}
+			require.Equal(t, 1, winners, "exactly one of final entry or fallback revoke must win")
+		}
 	})
 }

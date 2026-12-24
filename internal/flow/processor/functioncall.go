@@ -640,19 +640,34 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
-	if steer.Enabled(invocation) && receipt.IsAttached(invocation) {
-		persistCtx := appender.Retain(ctx, invocation)
+	if (steer.Enabled(invocation) && receipt.IsAttached(invocation)) || appender.IsActiveFallback(ctx) {
+		// Freeze both the retained Runner appender and active-steering
+		// fail-closed policy before handing the event to Runner so detached
+		// deadline persistence retains them even after invocation cleanup.
+		persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation))
 		deadlineEvent := functionResponseEvent.Clone()
 		deadlineEvent.ID = functionResponseEvent.ID
-		if err := receipt.EmitAndWait(
-			ctx,
-			invocation,
-			eventChan,
-			functionResponseEvent,
-			funcRespWaitTimeout(ctx),
-		); err != nil {
+		var err error
+		if receipt.IsAttached(invocation) {
+			err = receipt.EmitAndWait(
+				ctx,
+				invocation,
+				eventChan,
+				functionResponseEvent,
+				funcRespWaitTimeout(ctx),
+			)
+		} else {
+			err = receipt.ErrTrackerClosed
+		}
+		if err != nil {
 			steer.Fail(invocation, err)
-			if errors.Is(err, context.DeadlineExceeded) {
+			// Only trigger Run-deadline fallback when the Run context itself
+			// actually expired (not on plugin or storage-internal timeouts while
+			// the Run context is still live). If Runner already closed the
+			// tracker upon Run expiration before EmitAndWait ran, allow the
+			// single active fail-closed fallback as well.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+				(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, receipt.ErrTrackerClosed)) {
 				if persistErr := persistFunctionResponseAfterDeadline(
 					persistCtx,
 					invocation,
@@ -808,10 +823,14 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendPerCallResultE
 		}
 	}
 	toolresultround.Mark(errorEvent, true)
+	fallbackCtx := ctx
+	if steer.Enabled(invocation) {
+		fallbackCtx = appender.WithActiveFallback(appender.Retain(ctx, invocation))
+	}
 	emitErr := agent.EmitEvent(ctx, invocation, eventChan, errorEvent)
 	if emitErr != nil {
 		if persistErr := persistFunctionResponseAfterDeadline(
-			ctx,
+			fallbackCtx,
 			invocation,
 			errorEvent,
 		); persistErr != nil {
@@ -849,6 +868,35 @@ func persistFunctionResponseAfterDeadline(
 		metadata := *functionResponseEvent.ParentMetadata
 		parentMetadata = &metadata
 	}
+	// In active steering mode, Runner's retained appender coordinates single-
+	// flight OnEvent plugin execution, snapshot reuse, and B2 probe dedup in
+	// one place. Hand it the pre-plugin event directly without re-running
+	// plugins eagerly.
+	if appender.IsActiveFallback(ctx) {
+		activeCtx := appender.WithDedupeKey(persistCtx, originalID, originalID)
+		attached, err := appender.Invoke(activeCtx, invocation, functionResponseEvent)
+		if attached {
+			return err
+		}
+		// Direct SessionService fallback without Runner appender still enforces
+		// active fail-closed plugin semantics (never persisting raw original on
+		// plugin error or panic).
+		var pluginErr error
+		functionResponseEvent, pluginErr = applyEventPluginsStrictAfterDeadline(
+			persistCtx,
+			invocation,
+			functionResponseEvent,
+		)
+		if pluginErr != nil {
+			return pluginErr
+		}
+		restoreEventRoutingFields(functionResponseEvent, routeEvent)
+		functionResponseEvent.ParentMetadata = parentMetadata
+		if hasToolResultRoundMarker {
+			toolresultround.Mark(functionResponseEvent, toolResultRoundIncomplete)
+		}
+		return appendEventDirectlyAfterDeadline(persistCtx, invocation, routeEvent, functionResponseEvent)
+	}
 	functionResponseEvent = applyEventPluginsAfterDeadline(
 		persistCtx,
 		invocation,
@@ -879,6 +927,15 @@ func persistFunctionResponseAfterDeadline(
 	if attached {
 		return nil
 	}
+	return appendEventDirectlyAfterDeadline(persistCtx, invocation, routeEvent, functionResponseEvent)
+}
+
+func appendEventDirectlyAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	routeEvent *event.Event,
+	evt *event.Event,
+) error {
 	if invocation == nil || invocation.SessionService == nil {
 		return errors.New("session service unavailable after deadline")
 	}
@@ -893,10 +950,36 @@ func persistFunctionResponseAfterDeadline(
 		return errors.New("session unavailable after deadline")
 	}
 	return invocation.SessionService.AppendEvent(
-		persistCtx,
+		ctx,
 		persistSession,
-		functionResponseEvent,
+		evt,
 	)
+}
+
+func applyEventPluginsStrictAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	evt *event.Event,
+) (result *event.Event, err error) {
+	if evt == nil || invocation == nil || invocation.Plugins == nil {
+		return evt, nil
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			result = nil
+			err = fmt.Errorf("event plugin panicked: %v", v)
+		}
+	}()
+	updated, pluginErr := invocation.Plugins.OnEvent(ctx, invocation, evt)
+	if pluginErr != nil {
+		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", pluginErr)
+		return nil, fmt.Errorf("event plugin: %w", pluginErr)
+	}
+	if updated == nil {
+		return evt, nil
+	}
+	return updated, nil
 }
 
 func applyEventPluginsAfterDeadline(

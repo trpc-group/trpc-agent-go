@@ -23,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	sessionhook "trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
@@ -859,49 +860,31 @@ func (c interruptDeadlineContext) Err() error {
 	}
 }
 
-type replacedDeadlineSession struct {
-	session.Service
-	results  atomic.Int32
-	appended chan struct{}
-	release  chan struct{}
-}
-
-func (s *replacedDeadlineSession) AppendEvent(
-	ctx context.Context,
-	sess *session.Session,
-	evt *event.Event,
-	opts ...session.Option,
-) error {
-	if err := s.Service.AppendEvent(ctx, sess, evt, opts...); err != nil {
-		return err
-	}
-	if evt.IsToolResultResponse() && s.results.Add(1) == 1 {
-		close(s.appended)
-		select {
-		case <-s.release:
-		case <-time.After(3 * time.Second):
-			return errors.New("fallback was not reached")
-		}
-	}
-	return nil
-}
-
 func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 	for _, clone := range []bool{false, true} {
 		for _, afterCleanup := range []bool{false, true} {
 			clone, afterCleanup := clone, afterCleanup
 			t.Run(fmt.Sprintf("clone=%t/afterCleanup=%t", clone, afterCleanup), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
-				service := &replacedDeadlineSession{
-					Service:  sessioninmemory.NewSessionService(),
-					appended: make(chan struct{}),
-					release:  make(chan struct{}),
-				}
-				fallbackCtx, releaseFallback := context.WithCancel(ctx)
-				defer releaseFallback()
-				fallbackInvocation := make(chan *agent.Invocation, 1)
+				var hookCalls atomic.Int32
+				firstEntered := make(chan struct{})
+				allowFallbackAppend := make(chan struct{})
+				var onceFirst sync.Once
+				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if c.Event.IsToolResultResponse() {
+						if hookCalls.Add(1) == 1 {
+							onceFirst.Do(func() { close(firstEntered) })
+							<-c.Context.Done()
+							return c.Context.Err()
+						}
+						if afterCleanup {
+							<-allowFallbackAppend
+						}
+					}
+					return next()
+				}))
 				agentFinished := make(chan struct{})
 				callbacks := agent.NewCallbacks()
 				callbacks.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
@@ -910,25 +893,17 @@ func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 				})
 				var replacements atomic.Int32
 				ids := make(chan string, 2)
+				var capturedInv *agent.Invocation
 				p := &testPlugin{name: "replace-tool-result", reg: func(reg *plugin.Registry) {
-					reg.OnEvent(func(pluginCtx context.Context, inv *agent.Invocation, evt *event.Event) (*event.Event, error) {
+					reg.OnEvent(func(_ context.Context, inv *agent.Invocation, evt *event.Event) (*event.Event, error) {
 						if evt.IsToolResultResponse() {
+							capturedInv = inv
 							if clone {
 								evt = evt.Clone()
 							}
 							evt.Choices[0].Message.Content = "redacted"
 							ids <- evt.ID
-							if replacements.Add(1) == 2 {
-								fallbackInvocation <- inv
-								close(service.release)
-								if afterCleanup {
-									select {
-									case <-fallbackCtx.Done():
-									case <-pluginCtx.Done():
-										return nil, pluginCtx.Err()
-									}
-								}
-							}
+							replacements.Add(1)
 						}
 						return evt, nil
 					})
@@ -950,45 +925,36 @@ func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 				r := NewRunner(
 					"replacement",
 					llmagent.New("agent", llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(callbacks)),
-					WithSessionService(service),
+					WithSessionService(svc),
 					WithPlugins(p),
 				)
 				defer r.Close()
 				ch, err := r.Run(runCtx, "user", "session", model.NewUserMessage("Q1"))
 				require.NoError(t, err)
 				select {
-				case <-service.appended:
+				case <-firstEntered:
 				case <-ctx.Done():
 					t.Fatal("normal append was not reached")
 				}
 				close(runCtx.done)
 				events := interruptRead(t, ctx, ch, nil)
 				if afterCleanup {
-					select {
-					case inv := <-fallbackInvocation:
-						require.False(t, appender.IsAttached(inv), "Runner must clear the appender before fallback resumes")
-						require.False(t, receipt.IsAttached(inv), "Runner must clear receipts before fallback resumes")
-						require.False(t, steer.IsAttached(inv), "Runner must clear the queue before fallback resumes")
-					case <-ctx.Done():
-						t.Fatal("fallback was not reached")
-					}
-					releaseFallback()
+					require.NotNil(t, capturedInv)
+					require.False(t, appender.IsAttached(capturedInv), "Runner must clear the appender before fallback resumes")
+					require.False(t, receipt.IsAttached(capturedInv), "Runner must clear receipts before fallback resumes")
+					require.False(t, steer.IsAttached(capturedInv), "Runner must clear the queue before fallback resumes")
+					close(allowFallbackAppend)
 				}
 				select {
 				case <-agentFinished:
 				case <-ctx.Done():
 					t.Fatal("detached fallback did not finish")
 				}
-				require.EqualValues(t, 2, replacements.Load(), "normal and deadline paths must both run the plugin")
-				require.EqualValues(t, 1, service.results.Load())
-				firstID, secondID := <-ids, <-ids
-				if clone {
-					require.NotEqual(t, firstID, secondID)
-				} else {
-					require.Equal(t, firstID, secondID)
-				}
+				require.EqualValues(t, 1, replacements.Load(), "fallback must reuse post-plugin snapshot without re-running plugin")
+				require.EqualValues(t, 2, hookCalls.Load(), "aborted first hook attempt plus one fallback write")
+				firstID := <-ids
 				require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
-				sess, err := service.GetSession(ctx, session.Key{AppName: "replacement", UserID: "user", SessionID: "session"})
+				sess, err := svc.GetSession(ctx, session.Key{AppName: "replacement", UserID: "user", SessionID: "session"})
 				require.NoError(t, err)
 				results := 0
 				for _, evt := range sess.Events {
@@ -1002,6 +968,400 @@ func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 			})
 		}
 	}
+}
+
+type customThirdPartySessionService struct {
+	session.Service
+	toolAppends atomic.Int32
+	onTool      func(ctx context.Context, sess *session.Session, evt *event.Event) error
+}
+
+func (s *customThirdPartySessionService) AppendEvent(
+	ctx context.Context,
+	sess *session.Session,
+	evt *event.Event,
+	opts ...session.Option,
+) error {
+	if evt != nil && evt.IsToolResultResponse() {
+		s.toolAppends.Add(1)
+		if s.onTool != nil {
+			return s.onTool(ctx, sess, evt)
+		}
+	}
+	return s.Service.AppendEvent(ctx, sess, evt, opts...)
+}
+
+func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
+	makeAgentAndRun := func(
+		t *testing.T,
+		runCtx context.Context,
+		svc session.Service,
+		p plugin.Plugin,
+	) (<-chan *event.Event, Runner, <-chan struct{}) {
+		t.Helper()
+		agentFinished := make(chan struct{})
+		cb := agent.NewCallbacks()
+		cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+			close(agentFinished)
+			return nil, nil
+		})
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "original-result", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					resp := interruptFinal("batch", "")
+					resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+						ID:       "A",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					yield(resp)
+					return
+				}
+				yield(interruptFinal("done", "ok"))
+			}
+		}}
+		opts := []Option{WithSessionService(svc)}
+		if p != nil {
+			opts = append(opts, WithPlugins(p))
+		}
+		r := NewRunner(
+			"b2-test",
+			llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(cb)),
+			opts...,
+		)
+		ch, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		return ch, r, agentFinished
+	}
+
+	countStoredToolResults := func(t *testing.T, svc session.Service) []event.Event {
+		t.Helper()
+		sess, err := svc.GetSession(context.Background(), session.Key{AppName: "b2-test", UserID: "u", SessionID: "s"})
+		require.NoError(t, err)
+		var out []event.Event
+		for _, evt := range sess.Events {
+			if evt.IsToolResultResponse() {
+				out = append(out, evt)
+			}
+		}
+		return out
+	}
+
+	for _, scenario := range []string{
+		"hook_aborted_retries_once",
+		"written_then_run_deadline_no_duplicate",
+		"written_then_service_timeout_live_run_no_duplicate",
+		"hook_clones_session_writes_then_timeout_no_duplicate",
+		"hook_replaces_context_writes_then_timeout_no_duplicate",
+		"late_next_blocked_after_fallback_takeover",
+	} {
+		scenario := scenario
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+			var hookCalls atomic.Int32
+			var savedNext func() error
+			var savedNextMu sync.Mutex
+			entered := make(chan struct{})
+			var once sync.Once
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if !c.Event.IsToolResultResponse() {
+					return next()
+				}
+				n := hookCalls.Add(1)
+				if n > 1 {
+					return next()
+				}
+				switch scenario {
+				case "hook_aborted_retries_once":
+					once.Do(func() { close(entered) })
+					<-c.Context.Done()
+					return c.Context.Err()
+				case "written_then_run_deadline_no_duplicate":
+					require.NoError(t, next())
+					once.Do(func() { close(entered) })
+					<-c.Context.Done()
+					return c.Context.Err()
+				case "written_then_service_timeout_live_run_no_duplicate":
+					require.NoError(t, next())
+					return context.DeadlineExceeded
+				case "hook_clones_session_writes_then_timeout_no_duplicate":
+					c.Session = c.Session.Clone()
+					require.NoError(t, next())
+					once.Do(func() { close(entered) })
+					<-c.Context.Done()
+					return c.Context.Err()
+				case "hook_replaces_context_writes_then_timeout_no_duplicate":
+					origCtx := c.Context
+					c.Context = context.Background()
+					require.NoError(t, next())
+					once.Do(func() { close(entered) })
+					<-origCtx.Done()
+					return origCtx.Err()
+				case "late_next_blocked_after_fallback_takeover":
+					savedNextMu.Lock()
+					savedNext = next
+					savedNextMu.Unlock()
+					once.Do(func() { close(entered) })
+					<-c.Context.Done()
+					return c.Context.Err()
+				}
+				return next()
+			}))
+
+			var execCtx context.Context = runCtx
+			if scenario == "written_then_service_timeout_live_run_no_duplicate" {
+				execCtx = ctx
+			}
+			ch, r, agentFinished := makeAgentAndRun(t, execCtx, svc, nil)
+			defer r.Close()
+
+			if scenario != "written_then_service_timeout_live_run_no_duplicate" {
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("hook was not entered")
+				}
+				close(runCtx.done)
+			}
+			interruptRead(t, ctx, ch, nil)
+			select {
+			case <-agentFinished:
+			case <-ctx.Done():
+				t.Fatal("agent did not finish")
+			}
+
+			if scenario == "late_next_blocked_after_fallback_takeover" {
+				savedNextMu.Lock()
+				lateFn := savedNext
+				savedNextMu.Unlock()
+				require.NotNil(t, lateFn)
+				require.ErrorIs(t, lateFn(), sessionhook.ErrAppendAttemptRevoked)
+			}
+
+			stored := countStoredToolResults(t, svc)
+			require.Len(t, stored, 1, "exactly one tool result must exist in storage")
+			require.Equal(t, "A", stored[0].Choices[0].Message.ToolID)
+			if scenario == "hook_aborted_retries_once" || scenario == "late_next_blocked_after_fallback_takeover" {
+				require.EqualValues(t, 2, hookCalls.Load())
+			} else {
+				require.EqualValues(t, 1, hookCalls.Load(), "must not retry once final storage entered or run stayed live")
+			}
+		})
+	}
+
+	t.Run("third-party SessionService bypassing RunAppendEventHooks degrades to B1 without blind retry", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+		entered := make(chan struct{})
+		base := sessioninmemory.NewSessionService()
+		svc := &customThirdPartySessionService{
+			Service: base,
+			onTool: func(appendCtx context.Context, sess *session.Session, evt *event.Event) error {
+				close(entered)
+				<-appendCtx.Done()
+				// Bypass RunAppendEventHooks so no B2 probe is observed.
+				return appendCtx.Err()
+			},
+		}
+		ch, r, agentFinished := makeAgentAndRun(t, runCtx, svc, nil)
+		defer r.Close()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("third-party AppendEvent not reached")
+		}
+		close(runCtx.done)
+		interruptRead(t, ctx, ch, nil)
+		<-agentFinished
+		require.EqualValues(t, 1, svc.toolAppends.Load(), "unknown third-party timeout must degrade to B1 and not blindly retry")
+	})
+}
+
+func TestRunner_InterruptActiveFallbackPluginSafety(t *testing.T) {
+	t.Run("in-flight plugin rejection prevents fallback reentry and raw persistence", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+		pluginEntered := make(chan struct{})
+		releasePlugin := make(chan struct{})
+		var pluginCalls atomic.Int32
+		svc := sessioninmemory.NewSessionService()
+		p := &testPlugin{name: "in-flight-reject", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.IsToolResultResponse() {
+					if pluginCalls.Add(1) == 1 {
+						close(pluginEntered)
+						<-releasePlugin
+						return nil, errors.New("redaction rejected")
+					}
+					c := e.Clone()
+					c.Choices[0].Message.Content = "second-mask"
+					return c, nil
+				}
+				return e, nil
+			})
+		}}
+		agentFinished := make(chan struct{})
+		cb := agent.NewCallbacks()
+		cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+			close(agentFinished)
+			return nil, nil
+		})
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "original-result", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					resp := interruptFinal("batch", "")
+					resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+						ID:       "A",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					yield(resp)
+					return
+				}
+				yield(interruptFinal("done", "ok"))
+			}
+		}}
+		r := NewRunner("plugin-inflight", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(cb)), WithPlugins(p), WithSessionService(svc))
+		defer r.Close()
+		ch, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		select {
+		case <-pluginEntered:
+		case <-ctx.Done():
+			t.Fatal("plugin not entered")
+		}
+		close(runCtx.done)
+		time.Sleep(40 * time.Millisecond)
+		close(releasePlugin)
+		interruptRead(t, ctx, ch, nil)
+		<-agentFinished
+		require.EqualValues(t, 1, pluginCalls.Load(), "fallback must wait for in-flight plugin and never re-enter")
+		sess, err := svc.GetSession(ctx, session.Key{AppName: "plugin-inflight", UserID: "u", SessionID: "s"})
+		require.NoError(t, err)
+		for _, evt := range sess.Events {
+			require.False(t, evt.IsToolResultResponse(), "rejected tool result must not be persisted")
+		}
+	})
+
+	t.Run("plugin returning DeadlineExceeded on live run never triggers fallback or raw write", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var pluginCalls atomic.Int32
+		svc := sessioninmemory.NewSessionService()
+		p := &testPlugin{name: "plugin-deadline", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.IsToolResultResponse() {
+					pluginCalls.Add(1)
+					return nil, context.DeadlineExceeded
+				}
+				return e, nil
+			})
+		}}
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "original-result", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					resp := interruptFinal("batch", "")
+					resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+						ID:       "A",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					yield(resp)
+					return
+				}
+				yield(interruptFinal("done", "ok"))
+			}
+		}}
+		r := NewRunner("plugin-deadline", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p), WithSessionService(svc))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		interruptRead(t, ctx, ch, nil)
+		require.EqualValues(t, 1, pluginCalls.Load())
+		sess, err := svc.GetSession(ctx, session.Key{AppName: "plugin-deadline", UserID: "u", SessionID: "s"})
+		require.NoError(t, err)
+		for _, evt := range sess.Events {
+			require.False(t, evt.IsToolResultResponse(), "raw result must never be saved when plugin fails")
+		}
+	})
+
+	t.Run("fallback plugin error or panic when normal path never started fails closed", func(t *testing.T) {
+		for _, doPanic := range []bool{false, true} {
+			doPanic := doPanic
+			t.Run(fmt.Sprintf("panic=%t", doPanic), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+				var pluginCalls atomic.Int32
+				svc := sessioninmemory.NewSessionService()
+				p := &testPlugin{name: "fallback-fail", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.IsToolResultResponse() {
+							pluginCalls.Add(1)
+							if doPanic {
+								panic("fallback plugin boom")
+							}
+							return nil, errors.New("fallback plugin error")
+						}
+						return e, nil
+					})
+				}}
+				agentFinished := make(chan struct{})
+				cb := agent.NewCallbacks()
+				cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+					close(agentFinished)
+					return nil, nil
+				})
+				tl := function.NewFunctionTool(func(toolCtx context.Context, _ struct{}) (string, error) {
+					// Expire runCtx and wait for execCtx to observe DeadlineExceeded
+					// before returning the tool result so fallback owns plugin execution.
+					close(runCtx.done)
+					<-toolCtx.Done()
+					return "original-result", nil
+				}, function.WithName("work"))
+				m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							resp := interruptFinal("batch", "")
+							resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+								ID:       "A",
+								Type:     "function",
+								Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+							}}
+							yield(resp)
+							return
+						}
+						yield(interruptFinal("done", "ok"))
+					}
+				}}
+				r := NewRunner("fallback-fail", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(cb)), WithPlugins(p), WithSessionService(svc))
+				defer r.Close()
+				ch, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"))
+				require.NoError(t, err)
+				interruptRead(t, ctx, ch, nil)
+				<-agentFinished
+				require.EqualValues(t, 1, pluginCalls.Load())
+				sess, err := svc.GetSession(ctx, session.Key{AppName: "fallback-fail", UserID: "u", SessionID: "s"})
+				require.NoError(t, err)
+				for _, evt := range sess.Events {
+					require.False(t, evt.IsToolResultResponse(), "active fallback must fail closed and never store raw original")
+				}
+			})
+		}
+	})
 }
 
 func TestRunner_InterruptToolSnapshotIsolation(t *testing.T) {

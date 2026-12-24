@@ -887,6 +887,9 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		if e == nil {
 			return nil
 		}
+		if appender.IsActiveFallback(ctx) && deduper != nil {
+			return r.persistActiveFallbackEvent(ctx, invocation, defaultSession, e, deduper)
+		}
 		persistSession, ok := sessionroute.RouteEvent(invocation, e)
 		if !ok || persistSession == nil {
 			persistSession = defaultSession
@@ -1425,11 +1428,15 @@ type eventPersistenceDeduper struct {
 	// records tracks in-flight and completed persistence by event ID. A nil
 	// record marks an event that was persisted successfully.
 	records map[string]*eventPersistenceRecord
+	// plugins coordinates single-flight OnEvent plugin execution and snapshot
+	// reuse between Runner's normal event loop and active-steering fallbacks.
+	plugins map[string]*pluginCoordRecord
 }
 
 type eventPersistenceRecord struct {
 	done     chan struct{}
 	panicked bool
+	terminal bool
 	err      error
 }
 
@@ -1467,10 +1474,10 @@ func (d *eventPersistenceDeduper) startStatus(
 			d.mu.Unlock()
 			return nil, false, true, nil
 		}
-		if record.panicked {
-			panicErr := record.err
+		if record.panicked || record.terminal {
+			termErr := record.err
 			d.mu.Unlock()
-			return nil, false, false, panicErr
+			return nil, false, false, termErr
 		}
 		if record.done == nil {
 			record.done = make(chan struct{})
@@ -1771,17 +1778,20 @@ func (r *runner) processSingleAgentEvent(
 	)
 	r.recordPrePluginInterruptedAssistantDelta(loop, agentEvent, persistSession, steerReceipt)
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
-	agentEvent = r.applyEventPluginsWithLatencySpan(
+	var accepted bool
+	agentEvent, accepted = r.applyPluginsForLoopEvent(
 		ctx,
-		loop.invocation,
+		loop,
 		agentEvent,
+		steerReceipt,
+		hasToolResultRoundMarker,
+		toolResultRoundIncomplete,
 		traceDetails,
 	)
-	if !steerReceipt.accept(agentEvent) {
+	if !accepted {
 		return nil
 	}
 	r.recordSteeredInterruptedAssistantDelta(loop, agentEvent, persistSession, steerReceipt)
-	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
 	agentEvent = errorEventWithContent(agentEvent)
 	excludeRootCompletion := shouldExcludeRootCompletion(
 		routedEvent,
@@ -2938,16 +2948,29 @@ func (r *runner) handleEventPersistenceOnceWithStatus(
 		return false, already, startErr
 	}
 	returned := false
+	retryable := false
+	var appendErr error
 	if record != nil {
 		defer func() {
 			if !returned {
 				deduper.finishPanicked(eventID, record, fmt.Errorf("event persistence callback panicked: %s", eventID))
+				deduper.releasePluginSnapshot(eventID)
 				return
 			}
-			deduper.finish(eventID, record, persisted)
+			if persisted {
+				deduper.finish(eventID, record, true)
+				deduper.releasePluginSnapshot(eventID)
+				return
+			}
+			if appendErr != nil && !retryable {
+				deduper.finishTerminal(eventID, record, appendErr)
+				deduper.releasePluginSnapshot(eventID)
+				return
+			}
+			deduper.finish(eventID, record, false)
 		}()
 	}
-	persisted = r.handleEventPersistence(
+	persisted, retryable, appendErr = r.handleEventPersistenceWithOutcome(
 		ctx,
 		invocation,
 		sess,
@@ -2967,13 +2990,30 @@ func (r *runner) handleEventPersistence(
 	persistSession *session.Session,
 	agentEvent *event.Event,
 ) bool {
+	persisted, _, _ := r.handleEventPersistenceWithOutcome(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		agentEvent,
+	)
+	return persisted
+}
+
+func (r *runner) handleEventPersistenceWithOutcome(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+) (bool, bool, error) {
 	// Ensure error events have content so they are valid for persistence.
 	agentEvent = errorEventWithContent(agentEvent)
 	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
 
 	// Append event to session if it's complete (not partial).
 	if !r.shouldPersistEvent(agentEvent) {
-		return false
+		return false, false, nil
 	}
 	if persistSession == nil {
 		persistSession = sess
@@ -2996,15 +3036,17 @@ func (r *runner) handleEventPersistence(
 		runnerLatencySpanPersistEvent,
 		runnerEventAttrs(persistEvent)...,
 	)
-	if err := r.sessionService.AppendEvent(
+	if retryable, err := r.appendEventWithSteerProbe(
+		ctx,
 		appendCtx,
+		invocation,
 		persistSession,
 		persistEvent,
 	); err != nil {
 		finishRunnerLatencySpan(appendSpan, appendStarted, err)
 		log.Errorf("Failed to append event to session: %v", err)
 		steer.Fail(invocation, fmt.Errorf("persist event %s: %w", persistEvent.ID, err))
-		return false
+		return false, retryable, err
 	}
 	finishRunnerLatencySpan(appendSpan, appendStarted, nil)
 	if shouldAppendSummaryForkResponse(agentEvent) {
@@ -3017,7 +3059,7 @@ func (r *runner) handleEventPersistence(
 		agentEvent.IsToolCallResponse() ||
 		agentEvent.IsError() ||
 		!agentEvent.IsValidContent() {
-		return true
+		return true, false, nil
 	}
 
 	// Trigger summary check after tool results to handle long tool call
@@ -3027,10 +3069,10 @@ func (r *runner) handleEventPersistence(
 	// Skip if the event explicitly opts out of summarization.
 	if agentEvent.Actions != nil &&
 		agentEvent.Actions.SkipSummarization {
-		return true
+		return true, false, nil
 	}
 	if toolResultRoundIncomplete {
-		return true
+		return true, false, nil
 	}
 
 	// When sync intra-run summary is active for this
@@ -3042,12 +3084,12 @@ func (r *runner) handleEventPersistence(
 	if syncSummaryIntraRun, ok := agent.GetStateValue[bool](
 		invocation, agent.SyncSummaryIntraRunStateKey,
 	); ok && syncSummaryIntraRun && agentEvent.IsToolResultResponse() {
-		return true
+		return true, false, nil
 	}
 
 	r.enqueueAsyncAfterAppend(ctx, invocation, persistSession, agentEvent)
 	// Full-session cascade and automatic memory extraction remain separate.
-	return true
+	return true, false, nil
 }
 
 func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {

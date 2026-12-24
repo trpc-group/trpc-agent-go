@@ -141,4 +141,8 @@ func TestAppender_RetainAndDedupeKey(t *testing.T) {
 	require.Same(t, base, Retain(base, nil))
 	require.Same(t, base, Retain(base, agent.NewInvocation()))
 	require.Equal(t, "plain", DedupeKey(nil, "plain"))
+	require.False(t, IsActiveFallback(nil))
+	require.False(t, IsActiveFallback(base))
+	require.True(t, IsActiveFallback(WithActiveFallback(base)))
+	require.True(t, IsActiveFallback(WithActiveFallback(nil)))
 }
