@@ -1348,6 +1348,28 @@ agent := llmagent.New(
   （例如每次请求不同的认证头、追踪字段），更稳妥的做法通常是手动
   `toolSet.Tools(ctx)`，再通过 `WithTools(...)` 注入。
 
+### 复用 MCP 工具目录
+
+`ToolSet.Tools(ctx)` 默认会请求当前工具目录。对于声明支持工具列表变更通知的
+Streamable HTTP 服务器，可通过 `WithToolCatalogCache` 复用完整目录。下面的
+示例适用于所有调用都使用同一个服务身份和路由的场景。
+
+```go
+toolSet := mcp.NewMCPToolSet(connectionConfig,
+    mcp.WithToolCatalogCache(15*time.Second, func(context.Context) string {
+        return "service-account"
+    }),
+)
+```
+
+当请求头会影响可见的工具时，应使用调用方的授权范围和路由生成缓存键。
+无法确定范围时返回空键。工具过滤器仍使用当前调用方的上下文。
+
+`notifications/tools/list_changed` 会将快照标记为待刷新。下一次读取使用当前
+调用方的上下文请求所有分页。服务端暂时无法发送通知时，最长复用时间仍然有效。
+遇到临时 HTTP 服务端错误时，可以复用同一会话、同一范围内尚未过期的完整快照。
+关闭或重建会话会丢弃该会话的快照。
+
 ### MCP Broker（按需发现 MCP）
 
 除了直接把远端 MCP 工具展开成一等 Tool 之外，框架还提供了另一种

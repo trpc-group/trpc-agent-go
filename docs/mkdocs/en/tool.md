@@ -1438,6 +1438,31 @@ Common pitfalls:
   pattern is usually to call `toolSet.Tools(ctx)` yourself and inject the
   resulting tools via `WithTools(...)`.
 
+### Reusing an MCP Tool Catalog
+
+By default, `ToolSet.Tools(ctx)` requests the current catalog. To reuse a
+complete catalog on a Streamable HTTP server that advertises tool-list change
+notifications, enable `WithToolCatalogCache`. This example assumes all calls
+use one fixed service identity and route.
+
+```go
+toolSet := mcp.NewMCPToolSet(connectionConfig,
+    mcp.WithToolCatalogCache(15*time.Second, func(context.Context) string {
+        return "service-account"
+    }),
+)
+```
+
+When request headers affect catalog visibility, derive the key from the
+caller's authorization scope and route. Use an empty key when the scope
+cannot be determined. Tool filters still run with the current caller's context.
+
+A `notifications/tools/list_changed` event marks the snapshot stale. The next
+read requests all pages using that caller's context. The maximum age bounds
+reuse even if the server cannot deliver notifications. A temporary HTTP server
+error can reuse a complete snapshot within that age from the same session and
+scope. Closing or renewing a session drops its snapshot.
+
 ### MCP Broker (On-Demand MCP Discovery)
 
 In addition to expanding remote MCP tools into first-class Tools, the
