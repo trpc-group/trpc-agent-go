@@ -326,6 +326,10 @@ The full contract is in the
   rewriting ProviderData. Removing ProviderData from an unfinished native tool round does
   not carry a recovery guarantee. Summary replacement, compaction, and
   behavior for other agents are specified in the adapter contract.
+- If a provider returns an unknown item such as `vendor_lookup_call` before
+  the answer, the same example replays both on the next Responses turn
+  without additional options. Inspect `Message.ProviderData` if you need the
+  record. See [Replaying provider records](../../model/openai/sdkv3/responses/README.md#replaying-provider-records).
 - This module does not demonstrate server-managed `previous_response_id` or
   `conversation` continuation, background responses, hosted tools other than
   tool search and web search, or approval flows.

@@ -11,6 +11,7 @@ package responses
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/openai/openai-go/v3/option"
@@ -194,6 +195,42 @@ func TestSummaryToolChoiceOverridesExtraFieldsAndSDKOptions(t *testing.T) {
 		WithOpenAIOptions(option.WithJSONSet("tools", []map[string]any{{"type": "web_search"}})))
 	require.NotContains(t, got.body, "tools")
 	require.NotContains(t, got.body, "tool_choice")
+}
+
+func TestToolChoiceWithReplayedDeclarations(t *testing.T) {
+	const tool = `{"type":"function","name":"lookup","parameters":{"type":"object"}}`
+	for _, tc := range []struct {
+		name, item string
+		declares   bool
+	}{
+		{"loaded tools", `{"type":"tool_search_output","execution":"server","tools":[` + tool + `]}`, true},
+		{"empty search", `{"type":"tool_search_output","execution":"server","tools":[]}`, false},
+		{"empty additions", `{"type":"additional_tools","role":"developer","tools":[]}`, false},
+		{"add tools", `{"type":"configuration_update","tools":{"add":[` + tool + `]}}`, true},
+		{"replace tools", `{"type":"configuration_update","tools":{"replace":[` + tool + `]}}`, true},
+		{"unrelated update", `{"type":"configuration_update","reasoning":{"effort":"low"}}`, false},
+		{"remove only", `{"type":"configuration_update","tools":{"remove":[{"type":"function","name":"lookup"}]}}`, false},
+		{"opaque tools", `{"type":"vendor_record","tools":[` + tool + `]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := model.NewAssistantMessage("")
+			msg.ProviderData = &model.ProviderData{Protocol: responseProvider, Model: "gpt-5",
+				Payload: json.RawMessage("[" + tc.item + "]")}
+			req := &model.Request{Messages: []model.Message{msg, model.NewUserMessage("finish")}}
+			sdk := WithOpenAIOptions(option.WithJSONSet("tool_choice", "required"))
+			ctx := modelrequest.WithToolsDisabled(context.Background())
+			got := captureRequestWithContext(ctx, t, req, sdk)
+			require.NotContains(t, got.body, "tools")
+			if tc.declares {
+				require.Equal(t, "none", got.body["tool_choice"])
+			} else {
+				require.NotContains(t, got.body, "tool_choice")
+			}
+			ordinary := captureRequest(t, req, sdk)
+			require.Equal(t, "required", ordinary.body["tool_choice"])
+			require.Equal(t, ordinary.body["input"], got.body["input"])
+		})
+	}
 }
 
 func TestDisabledToolsOverrideChoiceAndSDKOptions(t *testing.T) {

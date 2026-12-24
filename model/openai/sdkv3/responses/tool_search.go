@@ -22,7 +22,6 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
-	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -567,7 +566,7 @@ func scanToolSearchHistory(messages []model.Message) toolSearchHistory {
 		if msg.ProviderData == nil || msg.ProviderData.Protocol != responseProvider {
 			continue
 		}
-		items, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+		items, err := readOutputItems(msg.ProviderData.Payload)
 		if err != nil {
 			continue
 		}
@@ -635,7 +634,7 @@ func resolveActionBindings(request *model.Request, message model.Message) ([]pro
 	if request == nil || message.ProviderData == nil || message.ProviderData.Protocol != responseProvider {
 		return nil, nil
 	}
-	items, err := responseshistory.ReadCompletedWithToolSearch(message.ProviderData.Payload)
+	items, err := readOutputItems(message.ProviderData.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -838,7 +837,7 @@ func answeredClientSearchCalls(messages []model.Message, info model.Info, exact 
 		if err := providerdata.ValidateMessage(msg, producer); err != nil {
 			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
 		}
-		items, err := responseshistory.ReadCompletedWithToolSearch(data.Payload)
+		items, err := readOutputItems(data.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
 		}
@@ -894,7 +893,7 @@ func pendingToolSearchCalls(response *model.Response, info model.Info) ([]native
 }
 
 func clientSearchItems(data *model.ProviderData) ([]nativeItem, error) {
-	items, err := responseshistory.ReadCompletedWithToolSearch(data.Payload)
+	items, err := readOutputItems(data.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items: %w", err)
 	}
