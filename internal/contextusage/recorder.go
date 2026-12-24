@@ -60,11 +60,6 @@ func Start(ctx context.Context, inv *agent.Invocation, req *model.Request) (cont
 		req: req, counts: make(map[key]int),
 		counter: opts.ContextWindowTokenCounter, observe: opts.ContextWindowUsageCallback,
 	}
-	// The flow has already selected this step's model. Resolve once so all
-	// sources and the final request use the same counter, even on rebuild.
-	if r.counter == nil {
-		r.counter = r.modelCounter(inv.Model)
-	}
 	if r.counter == nil {
 		r.counter = summarytoken.Get()
 	}
@@ -72,14 +67,6 @@ func Start(ctx context.Context, inv *agent.Invocation, req *model.Request) (cont
 	r.result.CallID = uuid.NewString()
 	r.result.AgentName = inv.AgentName
 	return context.WithValue(ctx, contextKey{}, r), r
-}
-
-func (r *Recorder) modelCounter(m model.Model) model.TokenCounter {
-	defer r.recoverEstimate()
-	if provider, ok := m.(model.TokenCounterProvider); ok {
-		return provider.TokenCounter()
-	}
-	return nil
 }
 
 // For returns the recorder only during construction of its own request.

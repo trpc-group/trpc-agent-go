@@ -1406,18 +1406,15 @@ events, err := r.Run(ctx, userID, sessionID, message, option)
 通知一次，流式分片不累加，模型调用前被回调短路则跳过。并发运行时请使用
 并发安全的计数器和回调。快照只含标识和统计量，回调可以保留快照。
 
-每次选定模型后，按以下优先级为本次统计选择一个计数器：
+每次调用使用以下计数器之一：
 
-1. `agent.WithContextWindowUsage(counter, observe)` 显式传入的非空计数器，只覆盖统计。
-2. 第一个参数为 `nil` 时，复用当前模型通过 `WithTokenCounter` 显式配置的计数器。
-   模型内部用于裁剪的隐式默认值不算显式配置，未开启裁剪也可复用。
-3. 模型不提供计数器或返回 `nil` 时，使用 `summary.SetTokenCounter` 设置的进程默认值，
-   未设置时使用 `model.NewSimpleTokenCounter()`。
+1. `agent.WithContextWindowUsage(counter, observe)` 显式传入的非空计数器，只用于统计。
+2. 第一个参数为 `nil` 时，使用 `summary.SetTokenCounter` 设置的进程默认计数器，
+   未设置时为 `model.NewSimpleTokenCounter()`。
 
 自定义计数器只需实现 `model.TokenCounter` 的 `CountTokens` 和 `CountTokensRange`
 （范围为 `[start, end)`），并将实例作为第一个参数传入。输入消息只读。
-自定义模型可选实现 `model.TokenCounterProvider`，通过 `TokenCounter() model.TokenCounter`
-提供自己的计数器。选定后发生计数错误会标记 `Incomplete`，不会混用其他计数器补算。
+选定后发生计数错误会标记 `Incomplete`，不会混用其他计数器补算。
 
 - `PromptTokens` 保留模型报告的原值。`InputTokens` 根据缓存口径计算包含缓存的输入总量。
   有缓存但口径不明时，保留原值并将归一化总量留空。
@@ -1428,7 +1425,7 @@ events, err := r.Run(ctx, userID, sessionID, message, option)
   正值表示低估，负值表示高估。差额可能来自协议格式、分词器或裁剪，不等同于协议开销。
 - `Segments` 按系统提示、规则、技能、会话、工具、插件等来源记录本地写入估值。
   分项之和可能与整体不同。模型总量不用于反推分项。自定义工具可以实现
-  `ToolOrigin() tool.Origin` 提供来源，也可以用 `tool.WithOrigin` 包装任意工具。
+  `ToolOrigin() tool.Origin` 提供来源。
   内置工具使用 `tool.Origin*` 常量，默认使用 `tool.OriginUnknown`。
 - `tools` 统计工具声明；`conversation/tool_result` 按工具名统计返回内容，不再重复计入
   `history`。`skills/skills_loaded` 按技能名记录正文和所选文档，包括替换工具结果的内容。

@@ -10,7 +10,7 @@ package modelrequest
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -20,12 +20,9 @@ import (
 )
 
 type recordingCounter struct {
-	rangeCalls int
-	rangeEnd   int
-	messages   []model.Message
-	rangeErr   error
-	singleErr  error
-	perCall    int
+	messages  []model.Message
+	singleErr error
+	perCall   int
 }
 
 func (c *recordingCounter) CountTokens(_ context.Context, message model.Message) (int, error) {
@@ -33,111 +30,19 @@ func (c *recordingCounter) CountTokens(_ context.Context, message model.Message)
 		return 0, c.singleErr
 	}
 	c.messages = append(c.messages, message)
-	if c.perCall > 0 {
+	if c.perCall != 0 {
 		return c.perCall, nil
 	}
 	return len(message.Content), nil
 }
 
 func (c *recordingCounter) CountTokensRange(
-	_ context.Context,
-	messages []model.Message,
-	start, end int,
+	context.Context,
+	[]model.Message,
+	int,
+	int,
 ) (int, error) {
-	c.rangeCalls++
-	c.rangeEnd = end
-	if c.rangeErr != nil {
-		return 0, c.rangeErr
-	}
-	total := 0
-	for _, message := range messages[start:end] {
-		total += len(message.Content)
-	}
-	return total, nil
-}
-
-type declarationTool struct {
-	declaration *tool.Declaration
-}
-
-func (t *declarationTool) Declaration() *tool.Declaration { return t.declaration }
-
-func TestEstimateRequestTokensNilRequest(t *testing.T) {
-	counter := &recordingCounter{}
-	tokens, err := EstimateRequestTokens(context.Background(), counter, nil)
-	require.NoError(t, err)
-	require.Zero(t, tokens)
-	require.Zero(t, counter.rangeCalls)
-	require.Empty(t, counter.messages)
-}
-
-func TestEstimateRequestTokensMessagesAndTools(t *testing.T) {
-	counter := &recordingCounter{perCall: 1}
-	req := &model.Request{
-		Messages: []model.Message{
-			model.NewUserMessage("hello"),
-			model.NewSystemMessage("world"),
-		},
-		Tools: map[string]tool.Tool{
-			"zeta":  &declarationTool{declaration: &tool.Declaration{Name: "zeta", Description: "z"}},
-			"alpha": &declarationTool{declaration: &tool.Declaration{Name: "alpha", Description: "a"}},
-		},
-	}
-	tokens, err := EstimateRequestTokens(context.Background(), counter, req)
-	require.NoError(t, err)
-	require.Equal(t, 1, counter.rangeCalls, "messages must be counted in one range call")
-	require.Equal(t, 2, counter.rangeEnd)
-	require.Equal(t, 10+2, tokens, "messages plus one token per tool declaration")
-
-	require.Len(t, counter.messages, 2)
-	require.Contains(t, counter.messages[0].Content, `"name":"alpha"`)
-	require.Contains(t, counter.messages[1].Content, `"name":"zeta"`,
-		"tool declarations are counted in sorted name order")
-}
-
-func TestEstimateRequestTokensFallsBackToToolName(t *testing.T) {
-	counter := &recordingCounter{}
-	req := &model.Request{
-		Tools: map[string]tool.Tool{
-			"nilTool":  nil,
-			"nilDecl":  &declarationTool{},
-			"withDecl": &declarationTool{declaration: &tool.Declaration{Name: "withDecl", Description: "d"}},
-		},
-	}
-	tokens, err := EstimateRequestTokens(context.Background(), counter, req)
-	require.NoError(t, err)
-	require.Len(t, counter.messages, 3)
-	require.Equal(t, `"nilDecl"`, counter.messages[0].Content)
-	require.Equal(t, `"nilTool"`, counter.messages[1].Content)
-	require.Contains(t, counter.messages[2].Content, `"name":"withDecl"`)
-	require.Equal(t, len(`"nilDecl"`)+len(`"nilTool"`)+len(counter.messages[2].Content), tokens)
-}
-
-func TestEstimateRequestTokensErrors(t *testing.T) {
-	rangeErr := errors.New("range failed")
-	_, err := EstimateRequestTokens(context.Background(), &recordingCounter{rangeErr: rangeErr}, &model.Request{
-		Messages: []model.Message{model.NewUserMessage("hello")},
-	})
-	require.ErrorIs(t, err, rangeErr)
-
-	decl := &declarationTool{declaration: &tool.Declaration{
-		Name: "bad",
-		InputSchema: &tool.Schema{
-			Type:                 "object",
-			AdditionalProperties: make(chan int),
-		},
-	}}
-	_, err = EstimateRequestTokens(context.Background(), &recordingCounter{}, &model.Request{
-		Tools: map[string]tool.Tool{"bad": decl},
-	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), `marshal tool declaration "bad"`)
-
-	countErr := errors.New("count failed")
-	validDecl := &tool.Declaration{Name: "x"}
-	_, err = CountToolDeclarationTokens(context.Background(), &recordingCounter{singleErr: countErr}, "x", validDecl)
-	require.ErrorIs(t, err, countErr)
-	require.Contains(t, err.Error(), `count tool declaration "x"`)
+	return 0, nil
 }
 
 func TestCountToolDeclarationTokensUsesJSONSystemMessage(t *testing.T) {
@@ -147,5 +52,38 @@ func TestCountToolDeclarationTokensUsesJSONSystemMessage(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, counter.messages, 1)
 	require.Equal(t, model.RoleSystem, counter.messages[0].Role)
+	require.Contains(t, counter.messages[0].Content, "lookup")
 	require.Equal(t, len(counter.messages[0].Content), tokens)
+}
+
+func TestCountToolDeclarationTokensNilDeclarationUsesName(t *testing.T) {
+	counter := &recordingCounter{}
+	tokens, err := CountToolDeclarationTokens(context.Background(), counter, "search", nil)
+	require.NoError(t, err)
+	require.Len(t, counter.messages, 1)
+	require.Equal(t, `"search"`, counter.messages[0].Content)
+	require.Equal(t, len(counter.messages[0].Content), tokens)
+}
+
+func TestCountToolDeclarationTokensErrors(t *testing.T) {
+	bad := &tool.Declaration{
+		Name: "bad",
+		InputSchema: &tool.Schema{
+			Type:                 "object",
+			AdditionalProperties: make(chan int),
+		},
+	}
+	_, err := CountToolDeclarationTokens(context.Background(), &recordingCounter{}, "bad", bad)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "marshal tool declaration")
+	require.Contains(t, err.Error(), "bad")
+
+	countErr := fmt.Errorf("count failed")
+	_, err = CountToolDeclarationTokens(context.Background(), &recordingCounter{singleErr: countErr}, "x", &tool.Declaration{Name: "x"})
+	require.ErrorIs(t, err, countErr)
+	require.Contains(t, err.Error(), "count tool declaration")
+
+	_, err = CountToolDeclarationTokens(context.Background(), &recordingCounter{perCall: -1}, "x", &tool.Declaration{Name: "x"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "negative token count")
 }

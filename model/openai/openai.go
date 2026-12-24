@@ -420,11 +420,10 @@ type Model struct {
 	batchCompletionWindow      openai.BatchNewParamsCompletionWindow
 	batchMetadata              map[string]string
 	batchBaseURL               string
-	enableTokenTailoring       bool               // Enable automatic token tailoring.
-	maxInputTokens             int                // Max input tokens for token tailoring.
-	contextWindow              int                // Context window for this model instance.
-	tokenCounter               model.TokenCounter // Token counter for token tailoring.
-	tokenCounterConfigured     bool
+	enableTokenTailoring       bool                    // Enable automatic token tailoring.
+	maxInputTokens             int                     // Max input tokens for token tailoring.
+	contextWindow              int                     // Context window for this model instance.
+	tokenCounter               model.TokenCounter      // Token counter for token tailoring.
 	tailoringStrategy          model.TailoringStrategy // Tailoring strategy for token tailoring.
 	// Token tailoring budget parameters (instance-level overrides).
 	protocolOverheadTokens int
@@ -514,7 +513,6 @@ func New(name string, opts ...Option) *Model {
 		enableTokenTailoring:       o.EnableTokenTailoring,
 		contextWindow:              o.ContextWindow,
 		tokenCounter:               o.TokenCounter,
-		tokenCounterConfigured:     o.tokenCounterConfigured,
 		tailoringStrategy:          o.TailoringStrategy,
 		maxInputTokens:             o.MaxInputTokens,
 		protocolOverheadTokens:     o.TokenTailoringConfig.ProtocolOverheadTokens,
@@ -580,14 +578,6 @@ func baseURLMatchesHost(raw string, hosts ...string) bool {
 // configuration and callbacks even if a wrapper does not forward the capability.
 func (m *Model) PreservesToolsWhenDisabled() bool {
 	return m.preserveToolsWhenDisabled
-}
-
-// TokenCounter returns the counter set by WithTokenCounter, or nil if unset.
-func (m *Model) TokenCounter() model.TokenCounter {
-	if !m.tokenCounterConfigured {
-		return nil
-	}
-	return m.tokenCounter
 }
 
 // Info implements the model.Model interface.

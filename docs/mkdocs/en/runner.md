@@ -1505,20 +1505,12 @@ once per logical model call, skipping short circuits. Streaming chunks are not
 summed. Use concurrency-safe counters and observers across runs. Snapshots
 contain identifiers and counts and can be retained by the observer.
 
-After model selection, each call resolves one counter in this order:
+Each call uses one counter:
 
-1. A non-nil `counter` in `agent.WithContextWindowUsage(counter, observe)`
-   overrides the counter for observation only.
-2. Otherwise, use the selected model's explicit `WithTokenCounter` setting,
-   even if tailoring is disabled. An implicit tailoring default does not count.
-3. If the model has no counter or returns nil, use the process default set by
+1. A non-nil `counter` in `agent.WithContextWindowUsage(counter, observe)` is used
+   for observation only.
+2. When the first argument is nil, use the process default set by
    `summary.SetTokenCounter`, initially `model.NewSimpleTokenCounter()`.
-
-To supply your own `model.TokenCounter`, implement `CountTokens` and
-`CountTokensRange` (half-open range `[start, end)`) and pass the instance as
-the first argument. Treat messages as read-only. Custom models may implement
-`model.TokenCounterProvider` with `TokenCounter() model.TokenCounter`.
-Counting errors mark the snapshot `Incomplete` rather than mixing counters.
 
 - `PromptTokens` preserves the reported input. `InputTokens` includes cache
   reads and writes when their accounting is known. Ambiguous cache accounting
@@ -1534,8 +1526,8 @@ Counting errors mark the snapshot `Incomplete` rather than mixing counters.
 - `Segments` estimates system prompts, rules, skills, conversation, tools and
   plugin contributions locally. Their sum can differ from the aggregate.
   Provider usage never rescales segments. Custom tools can implement
-  `ToolOrigin() tool.Origin` to supply an origin, or wrap any tool with
-  `tool.WithOrigin`. Built-in tools use the `tool.Origin*` constants. The
+  `ToolOrigin() tool.Origin` to supply an origin. Built-in tools use the
+  `tool.Origin*` constants. The
   fallback is `tool.OriginUnknown`.
 - `tools` counts declarations. `conversation/tool_result` groups results by
   tool name and excludes them from `history`. `skills/skills_loaded` groups

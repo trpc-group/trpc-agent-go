@@ -151,7 +151,7 @@ func TestContextWindowUsageLifecycle(t *testing.T) {
 	require.Len(t, got, observedCalls)
 }
 
-func TestContextWindowUsageCancellationBeforeDispatch(t *testing.T) {
+func TestContextWindowUsageCanceledBeforeCall(t *testing.T) {
 	callbacks := model.NewCallbacks().RegisterBeforeModel(func(
 		ctx context.Context, _ *model.BeforeModelArgs,
 	) (*model.BeforeModelResult, error) {
@@ -163,13 +163,15 @@ func TestContextWindowUsageCancellationBeforeDispatch(t *testing.T) {
 		processor.NewInstructionRequestProcessor("system", ""),
 	}, nil, Options{ModelCallbacks: callbacks})
 	m := &mockModel{}
-	snapshots := 0
-	err := runWindowStep(t, f, m, agent.WithContextWindowUsage(nil, func(context.Context, agent.ContextWindowUsage) {
-		snapshots++
+	var got []agent.ContextWindowUsage
+	err := runWindowStep(t, f, m, agent.WithContextWindowUsage(nil, func(_ context.Context, u agent.ContextWindowUsage) {
+		got = append(got, u)
 	}))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, m.LastRequest())
-	require.Zero(t, snapshots)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].EstimatedTotal)
+	require.Nil(t, got[0].InputTokens)
 }
 
 type brokenCounter struct{ model.TokenCounter }
@@ -296,6 +298,13 @@ func TestContextWindowUsageMessageBudgets(t *testing.T) {
 	}
 }
 
+type originTool struct {
+	tool.Tool
+	origin tool.Origin
+}
+
+func (t *originTool) ToolOrigin() tool.Origin { return t.origin }
+
 func TestContextWindowUsagePluginAndToolOrigins(t *testing.T) {
 	const injected = "injected by plugin"
 	origins := []tool.Origin{tool.OriginMCP, tool.OriginSubAgent, tool.OriginSkill, tool.OriginPlugin, tool.OriginKnowledge}
@@ -306,7 +315,7 @@ func TestContextWindowUsagePluginAndToolOrigins(t *testing.T) {
 			for _, origin := range origins {
 				fn := function.NewFunctionTool(func(context.Context, struct{}) (int, error) { return 1, nil },
 					function.WithName(string(origin)), function.WithDescription("lookup"))
-				req.Tools[string(origin)] = tool.WithOrigin(fn, origin)
+				req.Tools[string(origin)] = &originTool{Tool: fn, origin: origin}
 			}
 			return nil, nil
 		})
@@ -375,59 +384,32 @@ func TestContextWindowUsagePreservesRecorderAcrossCallbacks(t *testing.T) {
 	require.Equal(t, map[string]int{"instruction/": 5, "plugin/second": 5, "callback/": 4}, counts)
 }
 
-type windowCounterModel struct {
-	*mockModel
-	counter model.TokenCounter
-	lookups int
-}
-
-// TokenCounter records lookups to verify that observation is opt-in.
-func (m *windowCounterModel) TokenCounter() model.TokenCounter {
-	m.lookups++
-	return m.counter
-}
-
 func TestContextWindowUsageCounterPriority(t *testing.T) {
 	old := summarytoken.Get()
 	t.Cleanup(func() { summarytoken.Set(old) })
 	const instruction = "abcdefgh"
 	summarytoken.Set(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))
-	configured := &countingCounter{}
 	override := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(2))
-	base := &mockModel{responses: []*model.Response{windowResponse(1)}}
-	selected := &windowCounterModel{mockModel: base, counter: configured}
 	f := New([]flow.RequestProcessor{processor.NewInstructionRequestProcessor(instruction, "")}, nil, Options{})
-	selectModel := agent.WithModelSelector(func(context.Context, *agent.Invocation) (model.Model, error) {
-		return selected, nil
-	})
 	var got agent.ContextWindowUsage
 	observe := func(_ context.Context, u agent.ContextWindowUsage) { got = u }
-	require.NoError(t, runWindowStep(t, f, base, selectModel))
-	require.Zero(t, selected.lookups)
-	require.NoError(t, runWindowStep(t, f, base, selectModel, agent.WithContextWindowUsage(override, observe)))
+
+	require.NoError(t, runWindowStep(t, f, &mockModel{responses: []*model.Response{windowResponse(1)}},
+		agent.WithContextWindowUsage(override, observe)))
 	require.Equal(t, len(instruction)/2, *got.EstimatedTotal)
 	require.Equal(t, len(instruction)/2, got.Segments[0].EstimatedTokens)
-	require.Zero(t, selected.lookups)
-
-	auto := agent.WithContextWindowUsage(nil, observe)
-	require.NoError(t, runWindowStep(t, f, base, selectModel, auto))
-	require.Equal(t, 1, selected.lookups)
-	require.Positive(t, configured.calls)
 	require.False(t, got.Incomplete)
-	require.Equal(t, 1, *got.EstimatedTotal)
-	require.Equal(t, 1, got.Segments[0].EstimatedTokens)
 
-	selected.counter = brokenCounter{}
-	require.NoError(t, runWindowStep(t, f, base, selectModel, auto))
-	require.True(t, got.Incomplete)
-	require.Nil(t, got.EstimatedTotal)
-
-	selected.counter = nil
-	require.NoError(t, runWindowStep(t, f, base, selectModel, auto))
+	require.NoError(t, runWindowStep(t, f, &mockModel{responses: []*model.Response{windowResponse(1)}},
+		agent.WithContextWindowUsage(nil, observe)))
 	require.Equal(t, len(instruction), *got.EstimatedTotal)
 	require.Equal(t, len(instruction), got.Segments[0].EstimatedTokens)
-	require.NoError(t, runWindowStep(t, f, base, auto))
-	require.Equal(t, len(instruction), *got.EstimatedTotal)
+	require.False(t, got.Incomplete)
+
+	require.NoError(t, runWindowStep(t, f, &mockModel{responses: []*model.Response{windowResponse(1)}},
+		agent.WithContextWindowUsage(brokenCounter{}, observe)))
+	require.True(t, got.Incomplete)
+	require.Nil(t, got.EstimatedTotal)
 }
 
 func TestContextWindowUsageCacheAccounting(t *testing.T) {

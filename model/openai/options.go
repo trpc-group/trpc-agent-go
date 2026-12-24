@@ -102,8 +102,7 @@ type options struct {
 	// EnableTokenTailoring enables automatic token tailoring based on model context window.
 	EnableTokenTailoring bool
 	// TokenCounter count tokens for token tailoring.
-	TokenCounter           model.TokenCounter
-	tokenCounterConfigured bool
+	TokenCounter model.TokenCounter
 	// TailoringStrategy defines the strategy for token tailoring.
 	TailoringStrategy model.TailoringStrategy
 	// MaxInputTokens is the max input tokens for token tailoring.
@@ -517,15 +516,14 @@ func modelUsageToCompletionUsage(usage model.Usage) openai.CompletionUsage {
 	return converted
 }
 
-// WithTokenCounter shares a counter between tailoring and opt-in context usage
-// estimates. Nil is ignored. The implicit SimpleTokenCounter is for tailoring only.
+// WithTokenCounter sets the TokenCounter used for token tailoring.
+// If not provided and token limit is enabled, a SimpleTokenCounter will be used.
 func WithTokenCounter(counter model.TokenCounter) Option {
 	return func(opts *options) {
 		if counter == nil {
 			return
 		}
 		opts.TokenCounter = counter
-		opts.tokenCounterConfigured = true
 	}
 }
 

@@ -26,11 +26,11 @@ func TestCancellationDispatch_DoesNotStartModel(t *testing.T) {
 	f := &Flow{}
 	inv := agent.NewInvocation()
 	channelModel := &mockModel{}
-	_, _, err := f.generateContentSeq(ctx, inv, testLLMRequest(), channelModel)
+	_, err := f.generateContentSeq(ctx, inv, testLLMRequest(), channelModel)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, channelModel.requests)
 	iterModel := &mockIterModel{}
-	_, _, err = f.generateContentSeq(ctx, inv, testLLMRequest(), iterModel)
+	_, err = f.generateContentSeq(ctx, inv, testLLMRequest(), iterModel)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, iterModel.GenerateContentIterCalled)
 	_, err = f.runOneStepWithResume(ctx, inv, nil, nil)
@@ -94,7 +94,7 @@ func TestCancellationDispatch_ModelCallbacks(t *testing.T) {
 						t.Cleanup(func() { require.False(t, iterModel.GenerateContentCalled) })
 					}
 					f := &Flow{modelCallbacks: callbacks}
-					_, seq, dispatched, err := f.callLLM(ctx, inv, testLLMRequest(), m)
+					_, seq, _, err := f.callLLM(ctx, inv, testLLMRequest(), m)
 					if seq != nil {
 						seq(func(*model.Response) bool { return true })
 					}
@@ -107,7 +107,6 @@ func TestCancellationDispatch_ModelCallbacks(t *testing.T) {
 						require.ErrorIs(t, err, context.Canceled)
 					}
 					require.Equal(t, wantCall, called())
-					require.Equal(t, wantCall, dispatched)
 					if name == "pre_cancelled" {
 						require.Zero(t, beforeCalls)
 					} else {
@@ -163,9 +162,8 @@ func TestCancellationDispatch_ModelPreparation(t *testing.T) {
 				Role:         model.RoleAssistant,
 				ProviderData: &model.ProviderData{Protocol: "test.native", Model: "probe", Payload: []byte("{}")},
 			}}}
-			_, dispatched, err := (&Flow{}).generateContentSeq(ctx, agent.NewInvocation(), request, m)
+			_, err := (&Flow{}).generateContentSeq(ctx, agent.NewInvocation(), request, m)
 			require.ErrorIs(t, err, context.Canceled)
-			require.False(t, dispatched)
 			require.Positive(t, channelModel.infoCalls)
 			require.Zero(t, channelModel.channelCalls)
 			require.Zero(t, iterModel.iterCalls)

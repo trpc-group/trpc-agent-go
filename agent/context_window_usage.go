@@ -59,9 +59,9 @@ type ContextSegment struct {
 
 // WithContextWindowUsage enables synchronous, per-call usage snapshots in the
 // LLM flow. A nil observer disables collection. The last option wins.
-// A non-nil counter overrides the selected model's model.TokenCounterProvider
-// for observation only. If neither supplies a counter, the framework uses
-// the current process default (initially model.SimpleTokenCounter).
+// A non-nil counter is used for observation only. When counter is nil, the
+// framework uses the current process default (initially
+// model.SimpleTokenCounter).
 // Counters must treat messages as read-only. The observer owns the snapshot.
 // Both must be safe for concurrent calls across runs and sub-agents.
 // Short-circuited calls are skipped. A failed or interrupted call may have only

@@ -274,7 +274,7 @@ func TestPrepareCountsToolOrigins(t *testing.T) {
 	req := &model.Request{
 		Messages: []model.Message{model.NewUserMessage("hello")},
 		Tools: map[string]tool.Tool{
-			"wrapped": tool.WithOrigin(&usageTestTool{declaration: &tool.Declaration{Name: "wrapped"}}, tool.OriginMCP),
+			"wrapped": &usageTestOriginTool{usageTestTool: &usageTestTool{declaration: &tool.Declaration{Name: "wrapped"}}, origin: tool.OriginMCP},
 			"custom":  &usageTestOriginTool{usageTestTool: &usageTestTool{declaration: &tool.Declaration{Name: "custom"}}, origin: tool.OriginPlugin},
 			"unknown": &usageTestTool{declaration: &tool.Declaration{Name: "unknown"}},
 		},

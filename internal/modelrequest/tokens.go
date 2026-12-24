@@ -13,55 +13,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
-
-// EstimateRequestTokens estimates the input token count of req using counter.
-// Messages are counted in one range call when present. Visible tool
-// declarations are then counted in sorted tool-name order. A nil request
-// estimates zero tokens.
-func EstimateRequestTokens(
-	ctx context.Context,
-	counter model.TokenCounter,
-	req *model.Request,
-) (int, error) {
-	if req == nil {
-		return 0, nil
-	}
-	tokens := 0
-	if len(req.Messages) > 0 {
-		messageTokens, err := counter.CountTokensRange(
-			ctx,
-			req.Messages,
-			0,
-			len(req.Messages),
-		)
-		if err != nil {
-			return 0, err
-		}
-		tokens = messageTokens
-	}
-	names := make([]string, 0, len(req.Tools))
-	for name := range req.Tools {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		var decl *tool.Declaration
-		if t := req.Tools[name]; t != nil {
-			decl = t.Declaration()
-		}
-		toolTokens, err := CountToolDeclarationTokens(ctx, counter, name, decl)
-		if err != nil {
-			return 0, err
-		}
-		tokens += toolTokens
-	}
-	return tokens, nil
-}
 
 // CountToolDeclarationTokens estimates the tokens of one tool declaration as a
 // system message. A nil declaration contributes the tool's name.
@@ -82,6 +37,9 @@ func CountToolDeclarationTokens(
 	tokens, err := counter.CountTokens(ctx, model.NewSystemMessage(string(encoded)))
 	if err != nil {
 		return 0, fmt.Errorf("count tool declaration %q: %w", name, err)
+	}
+	if tokens < 0 {
+		return 0, fmt.Errorf("negative token count for tool declaration %q", name)
 	}
 	return tokens, nil
 }

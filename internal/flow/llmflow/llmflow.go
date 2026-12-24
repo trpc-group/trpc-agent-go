@@ -2806,9 +2806,7 @@ func filteredTraceableToolNames(
 	return sortedToolNames(seen)
 }
 
-// callLLM performs the actual LLM call using core/model. The bool result reports
-// whether a generation method was invoked, including calls that failed after
-// dispatch. Preflight failures before dispatch report false.
+// callLLM performs the actual LLM call using core/model.
 func (f *Flow) callLLM(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -2959,13 +2957,13 @@ func (f *Flow) callLLM(
 		}
 		reportSummaryInjection(ctx, invocation, llmRequest)
 	}
-	seq, dispatched, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
+	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
 		// against the request as observed at that failure; do not also
 		// attach a seq finalizer.
 		reportInjection()
-		return ctx, nil, dispatched, err
+		return ctx, nil, true, err
 	}
 	// Eager GenerateContent has already mutated llmRequest. A lazy
 	// IterModel may tailor or drop the selected summary only while the
@@ -2984,7 +2982,7 @@ func (f *Flow) callLLM(
 	} else {
 		seq = withResponseSeqFinalizer(seq, reportInjection)
 	}
-	return ctx, seq, dispatched, nil
+	return ctx, seq, true, nil
 }
 
 func tokenTailoringCollapsedHistory(
@@ -3412,16 +3410,16 @@ func (f *Flow) generateContentSeq(
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
 	callModel model.Model,
-) (model.Seq[*model.Response], bool, error) {
+) (model.Seq[*model.Response], error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if llmRequest == nil || len(llmRequest.Messages) == 0 {
-		return nil, false, errors.New(errMsgNoLLMMessages)
+		return nil, errors.New(errMsgNoLLMMessages)
 	}
 	if callModel != nil && providerdata.MessagesHaveData(llmRequest.Messages) {
 		if err := providerdata.ValidateHistory(llmRequest.Messages, callModel); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	ctx, span, started := startLatencySpan(
@@ -3440,7 +3438,7 @@ func (f *Flow) generateContentSeq(
 		finishLatencySpan(span, started, err)
 	}()
 	if err = ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if iterModel, ok := callModel.(model.IterModel); ok {
 		seq, genErr := iterModel.GenerateContentIter(ctx, llmRequest)
@@ -3452,12 +3450,12 @@ func (f *Flow) generateContentSeq(
 				invocation.AgentName,
 				err,
 			)
-			return nil, true, err
+			return nil, err
 		}
 		if seq == nil {
-			return nil, true, errors.New(errMsgNoModelResponse)
+			return nil, errors.New(errMsgNoModelResponse)
 		}
-		return normalizeResponseIDs(seq), true, nil
+		return normalizeResponseIDs(seq), nil
 	}
 
 	responseChan, genErr := callModel.GenerateContent(ctx, llmRequest)
@@ -3469,7 +3467,7 @@ func (f *Flow) generateContentSeq(
 			invocation.AgentName,
 			err,
 		)
-		return nil, true, err
+		return nil, err
 	}
 
 	return normalizeResponseIDs(func(yield func(*model.Response) bool) {
@@ -3478,7 +3476,7 @@ func (f *Flow) generateContentSeq(
 				return
 			}
 		}
-	}), true, nil
+	}), nil
 }
 
 func normalizeResponseIDs(seq model.Seq[*model.Response]) model.Seq[*model.Response] {

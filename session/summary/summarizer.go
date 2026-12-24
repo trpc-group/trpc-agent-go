@@ -10,6 +10,7 @@ package summary
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -20,7 +21,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
-	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -2106,7 +2106,50 @@ func countSummaryRequestTokens(
 	ctx context.Context,
 	request *model.Request,
 ) (int, error) {
-	return modelrequest.EstimateRequestTokens(ctx, getTokenCounter(), request)
+	if request == nil {
+		return 0, nil
+	}
+	counter := getTokenCounter()
+	tokens := 0
+	if len(request.Messages) > 0 {
+		var err error
+		tokens, err = counter.CountTokensRange(
+			ctx,
+			request.Messages,
+			0,
+			len(request.Messages),
+		)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	toolNames := make([]string, 0, len(request.Tools))
+	for name := range request.Tools {
+		toolNames = append(toolNames, name)
+	}
+	sort.Strings(toolNames)
+	for _, name := range toolNames {
+		declaration := any(name)
+		if summaryTool := request.Tools[name]; summaryTool != nil {
+			if declared := summaryTool.Declaration(); declared != nil {
+				declaration = declared
+			}
+		}
+		encoded, err := json.Marshal(declaration)
+		if err != nil {
+			return 0, fmt.Errorf("marshal tool declaration %q: %w", name, err)
+		}
+		toolTokens, err := counter.CountTokens(
+			ctx,
+			model.NewSystemMessage(string(encoded)),
+		)
+		if err != nil {
+			return 0, fmt.Errorf("count tool declaration %q: %w", name, err)
+		}
+		tokens += toolTokens
+	}
+	return tokens, nil
 }
 
 func summaryToolPayloadCandidates(
