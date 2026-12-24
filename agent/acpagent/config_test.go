@@ -44,29 +44,29 @@ func TestNewValidatesOptions(t *testing.T) {
 			agentName: " ",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 			},
 			want: "name is required",
 		},
 		{
 			name: "empty command",
 			options: []Option{
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 			},
 			want: "command is required",
 		},
 		{
-			name: "empty work directory",
+			name: "empty work directory prefix",
 			options: []Option{
 				WithCommand("agent"),
 			},
-			want: "work directory is required",
+			want: "work directory prefix is required",
 		},
 		{
 			name: "command with NUL",
 			options: []Option{
 				WithCommand("agent\x00"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 			},
 			want: "command contains a NUL byte",
 		},
@@ -75,31 +75,31 @@ func TestNewValidatesOptions(t *testing.T) {
 			options: []Option{
 				WithCommand("agent"),
 				WithArgs("--safe", "bad\x00arg"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 			},
 			want: "arg 1 contains a NUL byte",
 		},
 		{
-			name: "relative work directory",
+			name: "relative work directory prefix",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(filepath.Join(".", "relative")),
+				WithWorkDirPrefix(filepath.Join(".", "relative")),
 			},
-			want: "work directory must be absolute",
+			want: "work directory prefix must be absolute",
 		},
 		{
-			name: "work directory with NUL",
+			name: "work directory prefix with NUL",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir + "\x00"),
+				WithWorkDirPrefix(workDir + "\x00"),
 			},
-			want: "work directory contains a NUL byte",
+			want: "work directory prefix contains a NUL byte",
 		},
 		{
 			name: "zero initialize timeout",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithInitializeTimeout(0),
 			},
 			want: "initialize timeout must be positive",
@@ -108,7 +108,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "negative initialize timeout",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithInitializeTimeout(-time.Second),
 			},
 			want: "initialize timeout must be positive",
@@ -117,7 +117,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "zero session acquire timeout",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithSessionAcquireTimeout(0),
 			},
 			want: "session acquire timeout must be positive",
@@ -126,7 +126,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "negative session acquire timeout",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithSessionAcquireTimeout(-time.Second),
 			},
 			want: "session acquire timeout must be positive",
@@ -135,7 +135,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "negative prompt inline resource max bytes",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithPromptInlineResourceMaxBytes(-1),
 			},
 			want: "prompt inline resource max bytes must not be negative",
@@ -144,7 +144,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "env without equals",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithEnv("INVALID"),
 			},
 			want: "must use KEY=VALUE",
@@ -153,7 +153,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "env with empty key",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithEnv("=value"),
 			},
 			want: "empty key",
@@ -162,7 +162,7 @@ func TestNewValidatesOptions(t *testing.T) {
 			name: "env with NUL",
 			options: []Option{
 				WithCommand("agent"),
-				WithWorkDir(workDir),
+				WithWorkDirPrefix(workDir),
 				WithEnv("KEY=value\x00"),
 			},
 			want: "NUL byte",
@@ -433,7 +433,7 @@ func validACPOptions(t *testing.T) (string, []Option) {
 	t.Helper()
 	return "acp-test", []Option{
 		WithCommand("agent"),
-		WithWorkDir(t.TempDir()),
+		WithWorkDirPrefix(t.TempDir()),
 	}
 }
 

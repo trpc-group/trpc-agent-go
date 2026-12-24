@@ -114,7 +114,7 @@ commands to list, resume, fork, or delete those sessions.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
+| `-work-dir-prefix` | parent directory for Scope workspaces; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
 | `-arg` | Additional argument passed to `npx -y @google/gemini-cli --acp`; may be repeated | none |

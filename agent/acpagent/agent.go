@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -27,6 +28,7 @@ type ACPAgent struct {
 	authMethodSelector           AuthMethodSelector
 	terminalAuthHandler          TerminalAuthHandler
 	sessions                     *acpSessionStore
+	sessionWorkDirResolver       func(context.Context, session.Key) (SessionWorkspace, error)
 	sessionAcquireTimeout        time.Duration
 	eventChannelBufferSize       int
 	promptInlineResourceMaxBytes int64
@@ -58,7 +60,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		Command:           options.command,
 		Args:              options.args,
 		Env:               options.env,
-		WorkDir:           options.workDir,
+		WorkDirPrefix:     options.workDirPrefix,
 		InitializeTimeout: options.initializeTimeout,
 	}
 	if err := config.validate(); err != nil {
@@ -73,7 +75,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		"acpagent: created agent",
 		"agent", config.Name,
 		"command", config.Command,
-		"work_dir", config.WorkDir,
+		"work_dir_prefix", config.WorkDirPrefix,
 		"arg_count", len(config.Args),
 		"env_count", len(config.Env),
 		"initialize_timeout", config.InitializeTimeout,
@@ -90,6 +92,7 @@ func New(name string, opts ...Option) (*ACPAgent, error) {
 		authMethodSelector:           options.authMethodSelector,
 		terminalAuthHandler:          options.terminalAuthHandler,
 		sessions:                     sessions,
+		sessionWorkDirResolver:       options.sessionWorkDirResolver,
 		sessionAcquireTimeout:        options.sessionAcquireTimeout,
 		eventChannelBufferSize:       options.eventChannelBufferSize,
 		promptInlineResourceMaxBytes: options.promptInlineResourceMaxBytes,

@@ -738,6 +738,10 @@ func (a *ACPAgent) acquirePromptSession(
 		err := session.acquirePrompt(ctx)
 		if err == nil {
 			if a.promptBindingCurrent(session) {
+				if err := a.validatePromptWorkspace(ctx, invocation, session); err != nil {
+					session.releasePrompt()
+					return nil, err
+				}
 				return session, nil
 			}
 			session.releasePrompt()

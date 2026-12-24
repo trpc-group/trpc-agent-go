@@ -54,7 +54,7 @@ codebuddy --acp
 Use a different working directory with:
 
 ```bash
-go run ./codebuddy -work-dir /path/to/project
+go run ./codebuddy -work-dir-prefix /path/to/workspaces
 ```
 
 ## Authentication methods
@@ -192,7 +192,7 @@ authentication-sensitive.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
+| `-work-dir-prefix` | parent directory for Scope workspaces; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
 | `-arg` | Additional argument passed to `codebuddy --acp`; may be repeated | none |

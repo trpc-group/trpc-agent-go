@@ -942,6 +942,7 @@ func TestCancelPromptAndWaitRetiresBlockedCancelWrite(t *testing.T) {
 		time.Time{},
 		nil,
 		sessionConfiguration{},
+		SessionWorkspace{},
 	)
 	store.put(binding)
 	invocation := &agent.Invocation{
@@ -1044,7 +1045,7 @@ func TestAcquirePromptSessionReportsRetiredBindingAndReplacementFailure(t *testi
 	t.Parallel()
 
 	acpAgent := &ACPAgent{
-		config:      processConfig{Name: "test-agent"},
+		config:      processConfig{Name: "test-agent", WorkDirPrefix: t.TempDir()},
 		sessions:    newACPSessionStore(),
 		connections: &connectionManager{closed: true},
 	}

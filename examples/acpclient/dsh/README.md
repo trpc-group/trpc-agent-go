@@ -149,7 +149,7 @@ dsh --profile acp
 Choose another working directory with:
 
 ```bash
-go run ./dsh -work-dir /path/to/project
+go run ./dsh -work-dir-prefix /path/to/workspaces
 ```
 
 See the official
@@ -181,7 +181,7 @@ Use `/model` to print the exact advertised value before changing it.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
+| `-work-dir-prefix` | parent directory for Scope workspaces; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
 | `-arg` | Additional argument passed to `dsh --profile acp`; may be repeated | none |

@@ -42,7 +42,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithStderrWriter(os.Stderr),
 )
 if err != nil {
@@ -68,7 +68,7 @@ for event := range events {
 }
 ```
 
-The name, command, and an absolute working directory are required. ACP
+The name, command, and an absolute workspace prefix directory are required. ACP
 transport failures, unsupported protocol versions, and process startup errors
 are returned by construction or by the first run.
 
@@ -91,8 +91,8 @@ Only the current prompt is sent to the replacement session.
 
 Persisted ACP sessions are invalidated when the effective launch configuration
 changes. The launch fingerprint includes the command, arguments, working
-directory, and the final `KEY=VALUE` environment overrides. Environment values
-are hashed and are not written to session state.
+directory prefix, and the final `KEY=VALUE` environment overrides. Environment
+values are hashed and are not written to session state.
 
 ACP session identity is persisted only through `SessionService.UpdateSessionState`.
 Prompt events do not copy that identity into `StateDelta`, so a delayed event
@@ -114,7 +114,8 @@ timeout. Callers waiting for another startup attempt observe their own context
 cancellation and do not inherit the leader's initialization timeout.
 
 One ACP process can serve multiple framework Sessions. Prompts on the same ACP
-Session are serialized.
+Session are serialized; different Sessions can execute concurrently, including
+Sessions that share a project directory.
 
 Concurrent acquisitions for the same `session.Key` are coalesced. If a caller
 joins an acquisition for a different framework Session instance, such as when
@@ -161,13 +162,79 @@ successful final response is replaced by an explicit delivery-incomplete
 terminal error. The final response or terminal error is attempted separately,
 and a warning is logged when partial or terminal events are dropped.
 
+## Session workspaces
+
+`WithWorkDirPrefix` is the required absolute parent directory for project
+workspaces. The shared ACP process starts in this directory. The default
+resolver hashes a length-framed `(AppName, UserID)` identity with SHA-256 and
+creates or reopens `<prefix>/<scope-id>/` with mode `0700` for new directories.
+It resolves symbolic links in the configured prefix and rejects a Scope child
+that is a symbolic link or a file. Existing project files are preserved.
+Sessions in the same Scope share a directory and can execute concurrently;
+different Scopes use different directories. Neither agent shutdown nor Session
+close removes these directories. The default resolver maps data ownership; the
+application must authenticate callers and authorize Session access.
+
+`WithSessionWorkDirResolver` optionally overrides directory preparation and
+workspace lookup. It receives the caller's context and complete `session.Key`,
+authorizes access, and returns a `SessionWorkspace` containing a stable data
+`ID` and absolute `WorkDir`. Custom resolvers own directory availability,
+permissions, and symbolic link checks, and must support concurrent calls and
+context cancellation. A custom resolver must also ensure that the prefix exists
+before the shared process starts. Passing nil selects the default resolver.
+Binding validation and persistence always apply to both implementations.
+The default ID identifies Scope ownership; use a custom data version ID when
+the same directory may be repopulated with different project data.
+
+For example, an application's existing workspace store can implement the
+resolver; its `AuthorizeAndOpen` method must check the authenticated caller in
+`ctx` and the complete Session key before returning project data:
+
+```go
+acpagent.WithSessionWorkDirResolver(
+	func(ctx context.Context, key session.Key) (acpagent.SessionWorkspace, error) {
+		project, err := workspaceStore.AuthorizeAndOpen(ctx, key)
+		if err != nil {
+			return acpagent.SessionWorkspace{}, err
+		}
+		return acpagent.SessionWorkspace{
+			ID:      project.ID,
+			WorkDir: project.Directory,
+		}, nil
+	},
+)
+```
+
+An application may map `(AppName, UserID)` to the same project for multiple
+Sessions. This creates no project-wide prompt lock. Directory initialization
+can be deduplicated independently of prompt execution.
+
+The resolved directory is cleaned and sent as cwd for `session/new`,
+`session/load`, and `session/resume`. The ID and directory are persisted under
+`agent.acp.<agent-name>.workspace_id` and `.workspace_work_dir`. Every caller
+resolves its own workspace, including callers joining a shared acquisition.
+The resolver runs again after obtaining the Session's prompt gate. Changed IDs,
+changed directories, invalid results, and resolver errors reject the request
+without falling back to the process directory. Conflicts retain the binding.
+Errors from the prompt-gate check arrive through the event channel; initial
+acquisition errors are returned synchronously by `Run`.
+
+Existing ACP bindings without workspace metadata are rejected; there is no
+automatic migration. `WithWorkDir` has been replaced by `WithWorkDirPrefix`:
+Session cwd now defaults to a Scope child rather than the shared prefix. Files
+and project configuration from the former shared cwd are not copied into the
+child. Configure a custom resolver when opening an existing project directory.
+The existing best-effort recovery policy described above is unchanged. Directory
+ownership does not provide file isolation or a runtime adapter.
+
 ## Deployment boundaries
 
 Each `ACPAgent` instance owns one shared local subprocess, started lazily on the
-first run. All sessions on that instance use the configured working directory,
-process environment, and process-scoped authentication. The subprocess inherits
+first run. Sessions use Scope directories below `WithWorkDirPrefix`, or cwd
+returned by a custom workspace resolver. All Sessions share the process
+environment and process-scoped authentication. The subprocess inherits
 the host environment with `WithEnv` overrides. The adapter does not create
-per-session home directories, workspaces, or OS isolation boundaries.
+per-session home directories or OS isolation boundaries.
 
 The complete `session.Key` separates session bindings and event routing, and
 the prompt gate serializes prompts on the same ACP Session. These mechanisms do
@@ -279,7 +346,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithAuthMethodSelectorFunc(
 		func(_ context.Context, challenge acpagent.AuthChallenge) (acpagent.AuthSelection, error) {
 			for _, method := range challenge.Methods {
@@ -421,7 +488,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithExtensionMethodHandlerFunc(
 		func(ctx context.Context, call acpagent.ExtensionMethodCall) (any, error) {
 			return nil, acpagent.ErrExtensionMethodNotHandled
@@ -511,7 +578,8 @@ failed invocations in both traces and metrics.
 | `WithCommand` | Sets the external ACP executable. Required. |
 | `WithArgs` | Appends process arguments without shell expansion. |
 | `WithEnv` | Appends environment entries in `KEY=VALUE` form. |
-| `WithWorkDir` | Sets the required absolute working directory. |
+| `WithWorkDirPrefix` | Sets the required absolute parent directory; the process starts here and default Session cwd is a generated Scope child. |
+| `WithSessionWorkDirResolver` | Overrides workspace lookup and preparation; nil uses the default Scope resolver. Binding checks and persistence always apply. |
 | `WithInitializeTimeout` | Bounds process initialization; defaults to one minute. |
 | `WithSessionAcquireTimeout` | Bounds one shared Session acquisition; defaults to five minutes. |
 | `WithEventChannelBufferSize` | Sets the default public event channel buffer; defaults to 256. |

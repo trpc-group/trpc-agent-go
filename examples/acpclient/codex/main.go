@@ -39,11 +39,11 @@ var agentArgs = []string{
 }
 
 var (
-	workDir     = flag.String("work-dir", ".", "ACP agent working directory")
-	userID      = flag.String("user-id", "demo-user", "Framework user ID")
-	sessionID   = flag.String("session-id", uuid.NewString(), "Framework session ID")
-	gatewayAuth = flag.Bool("gateway-auth", false, "Enable gateway authentication with placeholder metadata; replace values before use")
-	extraArgs   clienthelper.StringListFlag
+	workDirPrefix = flag.String("work-dir-prefix", ".", "parent directory for ACP Scope workspaces")
+	userID        = flag.String("user-id", "demo-user", "Framework user ID")
+	sessionID     = flag.String("session-id", uuid.NewString(), "Framework session ID")
+	gatewayAuth   = flag.Bool("gateway-auth", false, "Enable gateway authentication with placeholder metadata; replace values before use")
+	extraArgs     clienthelper.StringListFlag
 )
 
 func init() {
@@ -52,9 +52,9 @@ func init() {
 
 func main() {
 	flag.Parse()
-	absoluteWorkDir, err := filepath.Abs(*workDir)
+	absoluteWorkDirPrefix, err := filepath.Abs(*workDirPrefix)
 	if err != nil {
-		log.Fatalf("resolve working directory: %v", err)
+		log.Fatalf("resolve working directory prefix: %v", err)
 	}
 	args := append(append([]string(nil), agentArgs...), extraArgs...)
 
@@ -63,7 +63,7 @@ func main() {
 		acpagent.WithDescription("OpenAI Codex through the Codex ACP adapter"),
 		acpagent.WithCommand("npx"),
 		acpagent.WithArgs(args...),
-		acpagent.WithWorkDir(absoluteWorkDir),
+		acpagent.WithWorkDirPrefix(absoluteWorkDirPrefix),
 		acpagent.WithStderrWriter(os.Stderr),
 		acpagent.WithAuthMethodSelectorFunc(newAuthMethodSelector(*gatewayAuth)),
 		acpagent.WithMetaProviderFunc(newGatewayMetaProvider(*gatewayAuth)),

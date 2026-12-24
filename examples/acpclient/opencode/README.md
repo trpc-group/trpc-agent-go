@@ -96,7 +96,7 @@ Then sign in through `/mcps` in the OpenCode TUI.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
+| `-work-dir-prefix` | parent directory for Scope workspaces; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework session ID | generated UUID |
 | `-arg` | Additional argument passed to `opencode acp`; may be repeated | none |

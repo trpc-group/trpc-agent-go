@@ -52,6 +52,7 @@ type acpSession struct {
 	promptGate chan struct{}
 	createdAt  time.Time
 	boundState session.StateMap
+	workspace  SessionWorkspace
 	configMu   sync.RWMutex
 	config     sessionConfiguration
 	retired    atomic.Bool
@@ -87,6 +88,8 @@ type acpSessionStateKeys struct {
 	sessionID         string
 	launchFingerprint string
 	agentVersion      string
+	workspaceID       string
+	workspaceWorkDir  string
 }
 
 func newACPSessionStore() *acpSessionStore {
@@ -105,6 +108,8 @@ func newACPSessionStateKeys(agentName string) acpSessionStateKeys {
 		sessionID:         prefix + "session_id",
 		launchFingerprint: prefix + "launch_fingerprint",
 		agentVersion:      prefix + "agent_version",
+		workspaceID:       prefix + "workspace_id",
+		workspaceWorkDir:  prefix + "workspace_work_dir",
 	}
 }
 
@@ -141,6 +146,13 @@ func (a *ACPAgent) acquireSession(
 		warnContext(ctx, "acpagent: invalid session key", append(sessionLogFields(key), "error", err)...)
 		return nil, err
 	}
+	workspace, err := a.resolveSessionWorkspace(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.validateSessionWorkspace(invocation.Session, a.sessions.lookup(key), workspace); err != nil {
+		return nil, err
+	}
 	process, err := a.connections.connect(ctx)
 	if err != nil {
 		return nil, err
@@ -161,7 +173,7 @@ func (a *ACPAgent) acquireSession(
 			acquireTimeout,
 		)
 		defer cancelShared()
-		binding, err := a.acquireSessionOnce(sharedCtx, invocation, process, key)
+		binding, err := a.acquireSessionOnce(sharedCtx, invocation, process, key, workspace)
 		if ctxErr := sharedCtx.Err(); ctxErr != nil {
 			if binding != nil {
 				a.sessions.remove(key, binding)
@@ -186,6 +198,9 @@ func (a *ACPAgent) acquireSession(
 		binding, err := acquiredSessionFromResult(result.Val, invocation.Session)
 		if err != nil {
 			errorContext(ctx, "acpagent: session acquisition result rejected", append(fields, "error", err)...)
+			return nil, err
+		}
+		if err := a.validateSessionWorkspace(invocation.Session, binding, workspace); err != nil {
 			return nil, err
 		}
 		return binding, nil
@@ -291,10 +306,15 @@ func (a *ACPAgent) acquireSessionOnce(
 	invocation *agent.Invocation,
 	process *processConnection,
 	key session.Key,
+	workspace SessionWorkspace,
 ) (*acpSession, error) {
 	call := metaCallFromInvocation(invocation)
 	createdAt := invocation.Session.CreatedAt
 	existing := a.sessions.lookup(key)
+	// Validate before retiring bindings or mutating persisted identity.
+	if err := a.validateSessionWorkspace(invocation.Session, existing, workspace); err != nil {
+		return nil, err
+	}
 	sessionIDHint := acpsdk.SessionId("")
 	if existing != nil {
 		switch {
@@ -368,7 +388,7 @@ func (a *ACPAgent) acquireSessionOnce(
 				"acp_session_id", string(sessionID),
 			)...,
 		)
-		supported, config, err := a.restoreACPSession(ctx, process, sessionID, call)
+		supported, config, err := a.restoreACPSession(ctx, process, sessionID, call, workspace.WorkDir)
 		if err != nil {
 			if isUnknownSessionRecoveryError(err) {
 				warnContext(
@@ -395,8 +415,9 @@ func (a *ACPAgent) acquireSessionOnce(
 				createdAt,
 				nil,
 				config,
+				workspace,
 			)
-			state := a.sessionState(sessionID, process)
+			state := a.sessionState(sessionID, process, workspace)
 			if err := a.persistAndPublishSessionBinding(
 				ctx,
 				invocation,
@@ -439,7 +460,7 @@ func (a *ACPAgent) acquireSessionOnce(
 			}
 			var callErr error
 			response, callErr = process.connection.NewSession(callCtx, acpsdk.NewSessionRequest{
-				Cwd:        a.config.WorkDir,
+				Cwd:        workspace.WorkDir,
 				McpServers: []acpsdk.McpServer{},
 				Meta:       meta,
 			})
@@ -466,7 +487,7 @@ func (a *ACPAgent) acquireSessionOnce(
 	)
 	stagedSessionIDs[response.SessionId] = struct{}{}
 
-	state := a.sessionState(response.SessionId, process)
+	state := a.sessionState(response.SessionId, process, workspace)
 	binding := a.newSessionBinding(
 		key,
 		response.SessionId,
@@ -474,6 +495,7 @@ func (a *ACPAgent) acquireSessionOnce(
 		createdAt,
 		cloneSessionState(state),
 		newSessionConfiguration(response.ConfigOptions),
+		workspace,
 	)
 	if err := a.persistAndPublishSessionBinding(
 		ctx,
@@ -513,6 +535,7 @@ func (a *ACPAgent) restoreACPSession(
 	process *processConnection,
 	sessionID acpsdk.SessionId,
 	call metaCall,
+	workDir string,
 ) (bool, sessionConfiguration, error) {
 	call.acpSessionID = string(sessionID)
 	if process.agentDescriptor.agentCapabilities.SessionCapabilities.Resume != nil {
@@ -544,7 +567,7 @@ func (a *ACPAgent) restoreACPSession(
 					callCtx,
 					acpsdk.ResumeSessionRequest{
 						SessionId:  sessionID,
-						Cwd:        a.config.WorkDir,
+						Cwd:        workDir,
 						McpServers: []acpsdk.McpServer{},
 						Meta:       meta,
 					},
@@ -606,7 +629,7 @@ func (a *ACPAgent) restoreACPSession(
 					callCtx,
 					acpsdk.LoadSessionRequest{
 						SessionId:  sessionID,
-						Cwd:        a.config.WorkDir,
+						Cwd:        workDir,
 						McpServers: []acpsdk.McpServer{},
 						Meta:       meta,
 					},
@@ -869,6 +892,7 @@ func (a *ACPAgent) newSessionBinding(
 	createdAt time.Time,
 	boundState session.StateMap,
 	config sessionConfiguration,
+	workspace SessionWorkspace,
 ) *acpSession {
 	binding := &acpSession{
 		key:        key,
@@ -878,6 +902,7 @@ func (a *ACPAgent) newSessionBinding(
 		promptGate: make(chan struct{}, 1),
 		createdAt:  createdAt,
 		boundState: boundState,
+		workspace:  workspace,
 		config:     config.clone(),
 	}
 	binding.promptGate <- struct{}{}
@@ -907,6 +932,7 @@ func bindingCreatedAfterSession(binding *acpSession, target *session.Session) bo
 func (a *ACPAgent) sessionState(
 	sessionID acpsdk.SessionId,
 	process *processConnection,
+	workspace SessionWorkspace,
 ) session.StateMap {
 	keys := newACPSessionStateKeys(a.config.Name)
 	agentVersion := ""
@@ -917,6 +943,8 @@ func (a *ACPAgent) sessionState(
 		keys.sessionID:         []byte(sessionID),
 		keys.launchFingerprint: []byte(a.launchFingerprint),
 		keys.agentVersion:      []byte(agentVersion),
+		keys.workspaceID:       []byte(workspace.ID),
+		keys.workspaceWorkDir:  []byte(workspace.WorkDir),
 	}
 }
 
@@ -1380,15 +1408,15 @@ func computeLaunchFingerprint(config processConfig) (string, error) {
 		env = append(env, envEntry{Key: key, Value: envValues[key]})
 	}
 	payload, err := json.Marshal(struct {
-		Command string     `json:"command"`
-		Args    []string   `json:"args"`
-		WorkDir string     `json:"work_dir"`
-		Env     []envEntry `json:"env"`
+		Command       string     `json:"command"`
+		Args          []string   `json:"args"`
+		WorkDirPrefix string     `json:"work_dir_prefix"`
+		Env           []envEntry `json:"env"`
 	}{
-		Command: config.Command,
-		Args:    config.Args,
-		WorkDir: config.WorkDir,
-		Env:     env,
+		Command:       config.Command,
+		Args:          config.Args,
+		WorkDirPrefix: config.WorkDirPrefix,
+		Env:           env,
 	})
 	if err != nil {
 		return "", err

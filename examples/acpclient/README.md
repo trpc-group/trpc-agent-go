@@ -56,9 +56,25 @@ The agent must speak ACP v1 over newline-delimited JSON-RPC on stdio.
 ## Deployment scope
 
 These examples launch a local ACP subprocess. Each `ACPAgent` instance shares
-its working directory, inherited environment, and process authentication across
-its sessions. Framework session IDs separate bindings and event routing; they
+its process startup prefix directory, inherited environment, and process
+authentication across its sessions. The framework creates or reopens one child
+directory below the prefix for each `(AppName, UserID)` Scope and uses it as
+Session cwd. Sessions in the same Scope share the child and may run concurrently.
+Framework session IDs separate bindings and event routing; they
 do not create independent filesystems, credentials, or OS sandboxes.
+
+Applications can configure `WithSessionWorkDirResolver` to authorize and reopen
+a project directory for each complete `session.Key`, returning a stable workspace
+ID and absolute Session cwd while keeping the process startup directory fixed.
+Multiple Sessions can share a project and execute concurrently. The resolver
+owns directory preparation and access checks. Both the default and custom
+resolvers validate and persist workspace metadata; old ACP bindings lacking
+that metadata are rejected. These CLI examples use the default Scope directories.
+`-work-dir` and `WithWorkDir` have been replaced by `-work-dir-prefix` and
+`WithWorkDirPrefix`. Existing files and project configuration in the prefix are
+not copied into the Scope child; populate the child or use a custom resolver to
+open an existing project. See the
+[Session workspace example](../../docs/mkdocs/en/acp-client.md#session-workspaces).
 
 Applications exposing an ACP-backed Runner through a server must own caller
 authentication, session access control, instance sharing, and explicit
@@ -86,7 +102,7 @@ command and accept extra arguments through `-arg`.
 | --- | --- | --- | --- |
 | `-command` | ACP agent executable | `codex-acp` | not available |
 | `-arg` | Agent argument; may be repeated | empty | empty |
-| `-work-dir` | ACP working directory | `.` | `.` |
+| `-work-dir-prefix` | Parent directory for Scope workspaces | `.` | `.` |
 | `-user-id` | Framework user ID | `demo-user` | `demo-user` |
 | `-session-id` | Framework Session ID | generated UUID | generated UUID |
 

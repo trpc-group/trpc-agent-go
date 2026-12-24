@@ -67,8 +67,8 @@ pi mcp add <name> --url <url>
 ```
 
 The configuration is stored in `~/.pi/agent/mcp.json`, or in `<agent-dir>/mcp.json`
-when `PI_CODING_AGENT_DIR` is set. Project-level `.pi/mcp.json` under `-work-dir`
-is read only after project trust is granted. `pi-acp` starts pi with extensions
+when `PI_CODING_AGENT_DIR` is set. Project-level `.pi/mcp.json` in the generated Scope child under
+`-work-dir-prefix` is read only after project trust is granted. `pi-acp` starts pi with extensions
 enabled, so pi connects these servers and their tools are available through the
 ACP session. Pi rejects `sse` entries; use streamable HTTP for remote servers.
 
@@ -76,7 +76,7 @@ ACP session. Pi rejects `sse` entries; use streamable HTTP for remote servers.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-work-dir` | ACP working directory; resolved to an absolute path before launch | `.` |
+| `-work-dir-prefix` | parent directory for Scope workspaces; resolved to an absolute path before launch | `.` |
 | `-user-id` | Framework user ID | `demo-user` |
 | `-session-id` | Framework Session ID | generated UUID |
 | `-arg` | Additional argument passed to `npx -y pi-acp`; may be repeated | none |

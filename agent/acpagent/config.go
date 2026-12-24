@@ -28,8 +28,10 @@ type processConfig struct {
 	Args []string
 	// Env contains additional process environment entries in KEY=VALUE form.
 	Env []string
-	// WorkDir is the absolute working directory used to start the ACP agent.
-	WorkDir string
+	// WorkDirPrefix is the absolute parent of Scope workspace directories.
+	// The shared ACP process starts here; Sessions use a generated child
+	// directory for their (AppName, UserID) Scope.
+	WorkDirPrefix string
 	// InitializeTimeout bounds process initialization.
 	InitializeTimeout time.Duration
 }
@@ -49,14 +51,14 @@ func (c processConfig) validate() error {
 			return fmt.Errorf("acpagent: arg %d contains a NUL byte", i)
 		}
 	}
-	if c.WorkDir == "" {
-		return errors.New("acpagent: work directory is required")
+	if c.WorkDirPrefix == "" {
+		return errors.New("acpagent: work directory prefix is required")
 	}
-	if strings.ContainsRune(c.WorkDir, '\x00') {
-		return errors.New("acpagent: work directory contains a NUL byte")
+	if strings.ContainsRune(c.WorkDirPrefix, '\x00') {
+		return errors.New("acpagent: work directory prefix contains a NUL byte")
 	}
-	if !filepath.IsAbs(c.WorkDir) {
-		return fmt.Errorf("acpagent: work directory must be absolute: %q", c.WorkDir)
+	if !filepath.IsAbs(c.WorkDirPrefix) {
+		return fmt.Errorf("acpagent: work directory prefix must be absolute: %q", c.WorkDirPrefix)
 	}
 	if c.InitializeTimeout <= 0 {
 		return errors.New("acpagent: initialize timeout must be positive")

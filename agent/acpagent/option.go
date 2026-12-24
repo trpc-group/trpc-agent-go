@@ -10,8 +10,11 @@
 package acpagent
 
 import (
+	"context"
 	"io"
 	"time"
+
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 // Option configures an ACPAgent.
@@ -29,7 +32,8 @@ type options struct {
 	command                      string
 	args                         []string
 	env                          []string
-	workDir                      string
+	workDirPrefix                string
+	sessionWorkDirResolver       func(context.Context, session.Key) (SessionWorkspace, error)
 	initializeTimeout            time.Duration
 	sessionAcquireTimeout        time.Duration
 	eventChannelBufferSize       int
@@ -78,10 +82,43 @@ func WithEnv(env ...string) Option {
 	}
 }
 
-// WithWorkDir sets the absolute working directory for the ACP agent process.
-func WithWorkDir(workDir string) Option {
+// WithWorkDirPrefix sets the required absolute parent directory for workspaces.
+// The shared ACP process starts in this directory. By default, the framework
+// creates a stable child directory for each (AppName, UserID) Scope and uses it
+// as cwd for session/new, session/load, and session/resume. Sessions in the same
+// Scope share the child directory and may execute concurrently. Closing the
+// agent or a Session preserves these directories.
+// The prefix is created on demand by the default workspace resolver. A custom
+// resolver must ensure it exists before the shared process starts. Caller
+// authentication and Session authorization remain the application's responsibility.
+func WithWorkDirPrefix(workDirPrefix string) Option {
 	return func(options *options) {
-		options.workDir = workDir
+		options.workDirPrefix = workDirPrefix
+	}
+}
+
+// WithSessionWorkDirResolver sets the resolver for each Session's workspace.
+//
+// The resolver receives the complete framework Session key and the caller's
+// context. It must authorize access and prepare or reopen the workspace,
+// including checking directory availability, permissions, and symbolic links.
+// It can be called concurrently, including for the same key, and must honor
+// context cancellation. It runs for every acquisition caller and again after
+// obtaining the Session's prompt gate, so authorization must not be cached
+// indefinitely. Workspace initialization may be deduplicated by the resolver;
+// prompts are serialized only within a Session.
+//
+// The result must have a nonempty stable ID and an absolute WorkDir. Errors and
+// binding conflicts reject the call without falling back to the prefix directory
+// or the default resolver. Persisted ACP bindings without workspace metadata
+// are rejected. A nil resolver uses the framework's default Scope directories
+// under WithWorkDirPrefix; binding validation and persistence always apply.
+// The process working directory, environment, and authentication remain shared.
+func WithSessionWorkDirResolver(
+	resolver func(context.Context, session.Key) (SessionWorkspace, error),
+) Option {
+	return func(options *options) {
+		options.sessionWorkDirResolver = resolver
 	}
 }
 

@@ -63,7 +63,7 @@ func TestAcquireSessionMapsFullKeyAndPersistsState(t *testing.T) {
 
 	stateKeys := newACPSessionStateKeys("acp-helper")
 	firstState := loadSessionState(t, service, first.Session)
-	require.Len(t, firstState, 3)
+	require.Len(t, firstState, 5)
 	require.Equal(t, string(firstBinding.id), string(firstState[stateKeys.sessionID]))
 	require.Equal(t, acpAgent.launchFingerprint,
 		string(firstState[stateKeys.launchFingerprint]))
@@ -897,9 +897,9 @@ func TestComputeLaunchFingerprintIncludesEffectiveEnvValues(t *testing.T) {
 	t.Parallel()
 
 	base := processConfig{
-		Name:    "acp-test",
-		Command: "agent",
-		WorkDir: t.TempDir(),
+		Name:          "acp-test",
+		Command:       "agent",
+		WorkDirPrefix: t.TempDir(),
 	}
 	base.Args = []string{"--mode", "acp"}
 	base.Env = []string{"TOKEN=secret", "MODE=test"}
@@ -1656,6 +1656,12 @@ func setPersistedSessionState(
 	target.SetState(keys.sessionID, []byte(sessionID))
 	target.SetState(keys.launchFingerprint, []byte(acpAgent.launchFingerprint))
 	target.SetState(keys.agentVersion, []byte("1.2.3"))
+	workspace, err := acpAgent.resolveSessionWorkspace(context.Background(), session.Key{
+		AppName: target.AppName, UserID: target.UserID, SessionID: target.ID,
+	})
+	require.NoError(t, err)
+	target.SetState(keys.workspaceID, []byte(workspace.ID))
+	target.SetState(keys.workspaceWorkDir, []byte(workspace.WorkDir))
 }
 
 func newGatedACPSession() *acpSession {

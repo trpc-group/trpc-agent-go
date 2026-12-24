@@ -317,7 +317,7 @@ func (m *connectionManager) performAgentAuthenticationWithMeta(
 				method.Args...,
 			),
 			Env:     mergeEnvironment(os.Environ(), envOverrides),
-			WorkDir: m.config.WorkDir,
+			WorkDir: m.config.WorkDirPrefix,
 			Meta:    mergeMeta(method.Meta, selection.Meta),
 		}
 		if err := m.terminalAuthHandler.RunTerminalAuth(ctx, request); err != nil {

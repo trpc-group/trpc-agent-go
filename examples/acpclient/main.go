@@ -49,11 +49,11 @@ func (a *repeatedArgs) Set(value string) error {
 }
 
 var (
-	command   = flag.String("command", "codex-acp", "ACP agent executable")
-	workDir   = flag.String("work-dir", ".", "ACP agent working directory")
-	userID    = flag.String("user-id", "demo-user", "Framework user ID")
-	sessionID = flag.String("session-id", uuid.NewString(), "Framework session ID")
-	args      repeatedArgs
+	command       = flag.String("command", "codex-acp", "ACP agent executable")
+	workDirPrefix = flag.String("work-dir-prefix", ".", "parent directory for ACP Scope workspaces")
+	userID        = flag.String("user-id", "demo-user", "Framework user ID")
+	sessionID     = flag.String("session-id", uuid.NewString(), "Framework session ID")
+	args          repeatedArgs
 )
 
 func init() {
@@ -62,9 +62,9 @@ func init() {
 
 func main() {
 	flag.Parse()
-	absoluteWorkDir, err := filepath.Abs(*workDir)
+	absoluteWorkDirPrefix, err := filepath.Abs(*workDirPrefix)
 	if err != nil {
-		log.Fatalf("resolve working directory: %v", err)
+		log.Fatalf("resolve working directory prefix: %v", err)
 	}
 
 	acpAgent, err := acpagent.New(
@@ -72,7 +72,7 @@ func main() {
 		acpagent.WithDescription("ACP client example"),
 		acpagent.WithCommand(*command),
 		acpagent.WithArgs([]string(args)...),
-		acpagent.WithWorkDir(absoluteWorkDir),
+		acpagent.WithWorkDirPrefix(absoluteWorkDirPrefix),
 		acpagent.WithStderrWriter(os.Stderr),
 		acpagent.WithAuthMethodSelectorFunc(selectAgentAuth),
 		acpagent.WithMetaProviderFunc(provideExampleMeta),

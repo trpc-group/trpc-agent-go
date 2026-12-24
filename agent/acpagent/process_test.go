@@ -617,7 +617,7 @@ func newHelperAgentWithConfig(
 			"ACP_HELPER_MODE=" + mode,
 			"ACP_HELPER_EXPECT_TERMINAL_AUTH=" + terminalAuthValue,
 		},
-		WorkDir: t.TempDir(),
+		WorkDirPrefix: t.TempDir(),
 	}
 	if configure != nil {
 		configure(&config)
@@ -627,7 +627,7 @@ func newHelperAgentWithConfig(
 		WithCommand(config.Command),
 		WithArgs(config.Args...),
 		WithEnv(config.Env...),
-		WithWorkDir(config.WorkDir),
+		WithWorkDirPrefix(config.WorkDirPrefix),
 		WithStderrWriter(stderr),
 	}
 	if terminalAuth {

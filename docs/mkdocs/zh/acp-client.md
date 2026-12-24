@@ -39,7 +39,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithStderrWriter(os.Stderr),
 )
 if err != nil {
@@ -65,13 +65,15 @@ for event := range events {
 }
 ```
 
-name、command 和绝对工作目录为必填项。ACP 传输错误、不支持的协议版本和进程启动错误
+name、command 和绝对工作区目录前缀为必填项。ACP 传输错误、不支持的协议版本和进程启动错误
 会在构造阶段或首次运行时返回。
 
 ## 进程与 Session 生命周期
 
 一个完整的 `session.Key` 对应一个 ACP Session。后续 Prompt 通常复用该 ACP Session，
 不会重复加载历史。
+
+同一 Session 内的 Prompt 串行；不同 Session 允许并行，包括共用项目目录的多个 Session。
 
 进程退出后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
 
@@ -84,7 +86,7 @@ ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历�
 Prompt；只有当前 Prompt 会发送到替代 Session。
 
 最终生效的启动配置发生变化时，持久化的 ACP Session 会失效。launch fingerprint
-包含 command、args、work directory 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
+包含 command、args、work directory prefix 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
 环境变量值只进入哈希，不写入 Session 状态。
 
 ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。Prompt
@@ -137,11 +139,61 @@ durable 投递路径，不会因为 partial 事件积压而被丢弃。如果 du
 error。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
 会记录 warning。
 
+## Session 工作区
+
+`WithWorkDirPrefix` 是必填的绝对工作区父目录，共享 ACP 进程在此启动。框架默认
+对长度分隔的 `(AppName, UserID)` 计算 SHA-256，作为稳定 scope-id，在
+`<prefix>/<scope-id>/` 创建或重新打开项目目录，新目录权限为 `0700`。配置的 prefix
+会解析符号链接；Scope 子目录若是符号链接或普通文件则拒绝。已有项目文件保留。
+同一 Scope 的 Session 共用目录且允许并行，不同 Scope 使用不同目录。关闭 Agent 或
+Session 不删除目录。默认解析器负责数据归属，调用方认证与 Session 授权仍由业务负责。
+
+`WithSessionWorkDirResolver` 允许业务覆盖目录准备与工作区查询：接收调用方 context
+和完整 `session.Key`，校验授权并返回 `SessionWorkspace` 的稳定数据 `ID` 与绝对
+`WorkDir`。自定义解析器负责目录可用性、权限与符号链接检查，须支持并发调用与 context
+取消，并保证共享进程启动前 prefix 已存在。传入 nil 使用框架默认 Scope 解析器；两种
+实现都执行绑定校验和持久化。默认 ID 表示 Scope 归属，如需检测同路径的数据替换，
+由自定义解析器返回数据版本 ID。
+
+例如，业务已有的工作区存储可提供解析器；下面的 `AuthorizeAndOpen` 必须根据 `ctx`
+中的认证身份及完整 Session key 校验访问权，再返回项目数据：
+
+```go
+acpagent.WithSessionWorkDirResolver(
+	func(ctx context.Context, key session.Key) (acpagent.SessionWorkspace, error) {
+		project, err := workspaceStore.AuthorizeAndOpen(ctx, key)
+		if err != nil {
+			return acpagent.SessionWorkspace{}, err
+		}
+		return acpagent.SessionWorkspace{
+			ID:      project.ID,
+			WorkDir: project.Directory,
+		}, nil
+	},
+)
+```
+
+业务可将 `(AppName, UserID)` 映射到项目，同一用户的多个 Session 共用目录且允许并行。
+目录初始化可独立去重，不增加 Scope 级 Prompt 锁。
+
+解析后的目录经路径清理后，用于 `session/new`、`session/load`、`session/resume` 的 cwd。
+工作区 ID 与目录分别持久化到 `agent.acp.<agent-name>.workspace_id` 和
+`.workspace_work_dir`。每个会话获取调用方均执行解析，包括加入合并获取的调用方；
+取得 Session prompt gate 后再次解析授权。ID 或目录改变、无效结果及解析错误都会拒绝
+请求，不回退到进程目录；绑定冲突保留原绑定。prompt gate 后的错误通过事件通道返回，
+首次获取阶段的错误由 `Run` 同步返回。
+
+缺少工作区元数据的旧 ACP 绑定会被拒绝，不自动迁移。`WithWorkDir` 已替换为
+`WithWorkDirPrefix`，默认 Session cwd 改为 Scope 子目录；原共享目录下的文件与项目
+配置不会自动复制到子目录。如需打开已有项目目录，可注入自定义解析器。上述现有尽力
+恢复策略保持不变，目录归属不提供文件隔离或运行 adapter。
+
 ## 部署边界
 
 每个 `ACPAgent` 实例持有一个共享的本地子进程，在首次 `Run` 时启动。该实例承载的所有
-Session 使用配置的工作目录、进程环境和进程级认证。子进程继承宿主环境，并应用
-`WithEnv` 覆盖项。适配器不会为每个 Session 创建独立 HOME、workspace 或操作系统隔离域。
+Session 默认使用 `WithWorkDirPrefix` 下的 Scope 子目录，或自定义解析器返回的 cwd；
+所有 Session 共享进程环境和进程级认证。子进程继承宿主环境，并应用
+`WithEnv` 覆盖项。适配器不会为每个 Session 创建独立 HOME 或操作系统隔离域。
 
 完整的 `session.Key` 隔离 Session binding 和事件路由，prompt gate 保证同一个 ACP
 Session 的 Prompt 串行执行。这些机制不会隔离 Session 之间的文件、凭据或资源使用。
@@ -232,7 +284,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithAuthMethodSelectorFunc(
 		func(_ context.Context, challenge acpagent.AuthChallenge) (acpagent.AuthSelection, error) {
 			for _, method := range challenge.Methods {
@@ -350,7 +402,7 @@ ag, err := acpagent.New(
 	"my-acp-agent",
 	acpagent.WithCommand("my-agent"),
 	acpagent.WithArgs("--acp"),
-	acpagent.WithWorkDir("/absolute/path/to/workspace"),
+	acpagent.WithWorkDirPrefix("/absolute/path/to/workspaces"),
 	acpagent.WithExtensionMethodHandlerFunc(
 		func(ctx context.Context, call acpagent.ExtensionMethodCall) (any, error) {
 			return nil, acpagent.ErrExtensionMethodNotHandled
@@ -423,7 +475,8 @@ token 指标。`agent.WithDisableTracing(true)` 只关闭本次 Run 的 span，�
 | `WithCommand` | 设置外部 ACP 可执行文件。必填。 |
 | `WithArgs` | 追加进程参数，不进行 shell 展开。 |
 | `WithEnv` | 追加 `KEY=VALUE` 形式的环境变量。 |
-| `WithWorkDir` | 设置必填的绝对工作目录。 |
+| `WithWorkDirPrefix` | 设置必填的绝对父目录；进程在此启动，默认 Session cwd 为生成的 Scope 子目录。 |
+| `WithSessionWorkDirResolver` | 覆盖工作区查询与准备；nil 使用框架默认 Scope 解析器，两种实现都校验和持久化绑定。 |
 | `WithInitializeTimeout` | 限制进程初始化耗时；默认一分钟。 |
 | `WithSessionAcquireTimeout` | 限制单次共享 Session 获取；默认五分钟。 |
 | `WithEventChannelBufferSize` | 设置对外 event channel 的默认缓冲大小；默认 256。 |

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,9 @@ func TestACPHelperProcess(t *testing.T) {
 	promptCount := 0
 	configUnknownSent := false
 	sessions := make(map[acpsdk.SessionId]struct{})
+	sessionWorkDirs := make(map[acpsdk.SessionId]string)
+	var parallelPrompt *helperRequest
+	var parallelSession acpsdk.SessionId
 	model := "model-1"
 	readOnly := false
 	var pendingCancelID json.RawMessage
@@ -187,6 +191,7 @@ func TestACPHelperProcess(t *testing.T) {
 			sessionCount++
 			sessionID := acpsdk.SessionId(fmt.Sprintf("helper-session-%d", sessionCount))
 			sessions[sessionID] = struct{}{}
+			sessionWorkDirs[sessionID] = params.Cwd
 			if mode == "session_new_config_update" {
 				writeHelperNotification(sessionID, acpsdk.SessionUpdate{
 					ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{
@@ -249,6 +254,35 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			promptCount++
+			if mode == "workspace_parallel" {
+				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("started"))
+				if parallelPrompt == nil {
+					parallelPrompt = &request
+					parallelSession = params.SessionId
+					continue
+				}
+				if parallelSession == params.SessionId {
+					writeHelperError(request.ID, acpsdk.NewInternalError("same session prompts overlapped"))
+					continue
+				}
+				writeHelperResult(parallelPrompt.ID, acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn})
+			}
+			if mode == "workspace" || mode == "load_workspace" || mode == "resume_workspace" {
+				data, err := os.ReadFile(filepath.Join(sessionWorkDirs[params.SessionId], "shared.txt"))
+				if err != nil {
+					writeHelperError(request.ID, acpsdk.NewInternalError(err.Error()))
+					continue
+				}
+				processDir, err := os.Getwd()
+				if err != nil {
+					writeHelperError(request.ID, acpsdk.NewInternalError(err.Error()))
+					continue
+				}
+				encoded, _ := json.Marshal(map[string]string{
+					"cwd": sessionWorkDirs[params.SessionId], "process_cwd": processDir, "content": string(data),
+				})
+				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText(string(encoded)))
+			}
 			if mode == "prompt_media_echo" {
 				encoded, err := json.Marshal(params.Prompt)
 				if err != nil {
@@ -384,6 +418,7 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			sessions[params.SessionId] = struct{}{}
+			sessionWorkDirs[params.SessionId] = params.Cwd
 			writeHelperResult(request.ID, acpsdk.ResumeSessionResponse{
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
@@ -411,6 +446,7 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			sessions[params.SessionId] = struct{}{}
+			sessionWorkDirs[params.SessionId] = params.Cwd
 			if mode == "load_config_update" {
 				writeHelperNotification(params.SessionId, acpsdk.SessionUpdate{
 					ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{

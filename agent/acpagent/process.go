@@ -275,14 +275,14 @@ func (m *connectionManager) startProcess() (*processConnection, error) {
 		"acpagent: starting process",
 		"agent", m.config.Name,
 		"command", m.config.Command,
-		"work_dir", m.config.WorkDir,
+		"work_dir_prefix", m.config.WorkDirPrefix,
 		"arg_count", len(m.config.Args),
 		"env_count", len(m.config.Env),
 	)
 	processCtx, cancel := context.WithCancel(context.Background())
 	//nolint:gosec // The executable is explicit ACP agent configuration.
 	cmd := exec.CommandContext(processCtx, m.config.Command, m.config.Args...)
-	cmd.Dir = m.config.WorkDir
+	cmd.Dir = m.config.WorkDirPrefix
 	cmd.Env = mergeEnvironment(os.Environ(), m.config.Env)
 	cmd.WaitDelay = defaultProcessWaitDelay
 	var stderr *processStderr

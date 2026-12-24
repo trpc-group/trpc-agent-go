@@ -257,10 +257,10 @@ func TestWithSessionAuthenticationTerminalHandlerRetries(t *testing.T) {
 	var terminalRequest TerminalAuthRequest
 	manager := &connectionManager{
 		config: processConfig{
-			Command: "agent",
-			Args:    []string{"--acp"},
-			Env:     []string{"AUTH_MODE=base", "BASE_ONLY=value"},
-			WorkDir: "/tmp/agent-work",
+			Command:       "agent",
+			Args:          []string{"--acp"},
+			Env:           []string{"AUTH_MODE=base", "BASE_ONLY=value"},
+			WorkDirPrefix: "/tmp/agent-work",
 		},
 		authSelector: AuthMethodSelectorFunc(func(
 			context.Context,
