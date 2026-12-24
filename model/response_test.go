@@ -1348,3 +1348,109 @@ func TestResponse_IsUserMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestResponseCloneDeepCopiesToolCallsAndContentParts(t *testing.T) {
+	idx := 0
+	text := "hello"
+	finishReason := "tool_calls"
+	param := "messages"
+	code := "err_code"
+	rsp := &Response{
+		ID: "resp-deep",
+		Choices: []Choice{{
+			Index:        0,
+			FinishReason: &finishReason,
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:    "call-1",
+					Type:  "function",
+					Index: &idx,
+					Function: FunctionDefinitionParam{
+						Name:      "work",
+						Arguments: []byte(`{"target":"original"}`),
+					},
+					ExtraFields: map[string]any{
+						"nested": map[string]any{"k": "v"},
+					},
+				}},
+				ContentParts: []ContentPart{
+					{Type: ContentTypeText, Text: &text},
+					{Type: ContentTypeImage, Image: &Image{Data: []byte("img")}},
+					{Type: ContentTypeAudio, Audio: &Audio{Data: []byte("aud")}},
+					{Type: ContentTypeVideo, Video: &Video{Data: []byte("vid")}},
+					{Type: ContentTypeFile, File: &File{Data: []byte("file")}},
+					{Type: ContentTypeFile, ContentRef: &ContentRef{ArtifactRef: "artifact://a@0"}},
+				},
+			},
+			Delta: Message{
+				ToolCalls: []ToolCall{{
+					ID:   "call-delta",
+					Type: "function",
+					Function: FunctionDefinitionParam{
+						Name:      "work",
+						Arguments: []byte(`{"delta":1}`),
+					},
+				}},
+			},
+		}},
+		Error: &ResponseError{
+			Message: "failed",
+			Type:    ErrorTypeAPIError,
+			Param:   &param,
+			Code:    &code,
+		},
+	}
+
+	cloned := rsp.Clone()
+	require.NotNil(t, cloned)
+	require.NotSame(t, rsp, cloned)
+
+	// Mutate clone across every nested reference field.
+	*cloned.Choices[0].FinishReason = "stop"
+	*cloned.Choices[0].Message.ToolCalls[0].Index = 9
+	cloned.Choices[0].Message.ToolCalls[0].Function.Arguments[0] = 'X'
+	cloned.Choices[0].Message.ToolCalls[0].Function.Arguments = []byte(`{"target":"masked"}`)
+	cloned.Choices[0].Message.ToolCalls[0].ExtraFields["nested"].(map[string]any)["k"] = "mutated"
+	*cloned.Choices[0].Message.ContentParts[0].Text = "changed"
+	cloned.Choices[0].Message.ContentParts[1].Image.Data[0] = 'Z'
+	cloned.Choices[0].Message.ContentParts[2].Audio.Data[0] = 'Z'
+	cloned.Choices[0].Message.ContentParts[3].Video.Data[0] = 'Z'
+	cloned.Choices[0].Message.ContentParts[4].File.Data[0] = 'Z'
+	cloned.Choices[0].Message.ContentParts[5].ContentRef.ArtifactRef = "artifact://b@1"
+	cloned.Choices[0].Delta.ToolCalls[0].Function.Arguments = []byte(`{"delta":2}`)
+	*cloned.Error.Param = "other"
+	*cloned.Error.Code = "other_code"
+
+	// Original must remain untouched.
+	assert.Equal(t, "tool_calls", *rsp.Choices[0].FinishReason)
+	assert.Equal(t, 0, *rsp.Choices[0].Message.ToolCalls[0].Index)
+	assert.Equal(t, `{"target":"original"}`, string(rsp.Choices[0].Message.ToolCalls[0].Function.Arguments))
+	assert.Equal(t, "v", rsp.Choices[0].Message.ToolCalls[0].ExtraFields["nested"].(map[string]any)["k"])
+	assert.Equal(t, "hello", *rsp.Choices[0].Message.ContentParts[0].Text)
+	assert.Equal(t, "img", string(rsp.Choices[0].Message.ContentParts[1].Image.Data))
+	assert.Equal(t, "aud", string(rsp.Choices[0].Message.ContentParts[2].Audio.Data))
+	assert.Equal(t, "vid", string(rsp.Choices[0].Message.ContentParts[3].Video.Data))
+	assert.Equal(t, "file", string(rsp.Choices[0].Message.ContentParts[4].File.Data))
+	assert.Equal(t, "artifact://a@0", rsp.Choices[0].Message.ContentParts[5].ContentRef.ArtifactRef)
+	assert.Equal(t, `{"delta":1}`, string(rsp.Choices[0].Delta.ToolCalls[0].Function.Arguments))
+	assert.Equal(t, "messages", *rsp.Error.Param)
+	assert.Equal(t, "err_code", *rsp.Error.Code)
+
+	// Nil vs empty slice semantics are preserved.
+	empty := &Response{
+		Choices: []Choice{{
+			Message: Message{
+				ToolCalls:    []ToolCall{},
+				ContentParts: []ContentPart{},
+			},
+		}},
+	}
+	emptyClone := empty.Clone()
+	assert.NotNil(t, emptyClone.Choices[0].Message.ToolCalls)
+	assert.Empty(t, emptyClone.Choices[0].Message.ToolCalls)
+	assert.NotNil(t, emptyClone.Choices[0].Message.ContentParts)
+	assert.Empty(t, emptyClone.Choices[0].Message.ContentParts)
+	assert.Nil(t, emptyClone.Choices[0].Delta.ToolCalls)
+	assert.Nil(t, emptyClone.Choices[0].Delta.ContentParts)
+}

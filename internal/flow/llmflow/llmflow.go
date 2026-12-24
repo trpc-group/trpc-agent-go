@@ -1506,10 +1506,17 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	response *model.Response,
 	traceDetails bool,
 ) (*event.Event, string) {
+	emittedResponse := response
+	if response != nil && !response.IsPartial {
+		// Isolate the emitted event copy from Flow's accepted response snapshot
+		// so downstream OnEvent plugins cannot mutate tool arguments or exit
+		// decisions before Flow dispatches tools and evaluates loop termination.
+		emittedResponse = response.Clone()
+	}
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,
 		p.currentInvocation,
-		response,
+		emittedResponse,
 		p.llmRequest,
 	)
 	var sourceID string
@@ -1518,6 +1525,8 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		// Event consumers may edit extensions as soon as the event is published.
 		sourceID = processor.ProviderActionSource(llmResponseEvent)
 	}
+	agent.InjectIntoEvent(eventInvocation, llmResponseEvent)
+	flowLastEvent := snapshotFlowLastEvent(llmResponseEvent, response)
 	emitCtx := p.ctx
 	requiresReceipt := steer.Enabled(p.invocation) && response != nil && !response.IsPartial
 	if !requiresReceipt && p.cycle != nil && (p.cycle.control.Interrupted() || p.ctx.Err() != nil) {
@@ -1526,12 +1535,12 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		} else {
 			*p.err = context.Canceled
 		}
-		return llmResponseEvent, sourceID
+		return flowLastEvent, sourceID
 	}
 	if requiresReceipt && p.cycle != nil {
 		if err := p.ctx.Err(); err != nil {
 			*p.err = err
-			return llmResponseEvent, sourceID
+			return flowLastEvent, sourceID
 		}
 		// User input cancels generation, but an already accepted or metadata
 		// non-partial event must finish Runner processing before the next cycle.
@@ -1563,7 +1572,7 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		*p.err = emitErr
 	}
 	finishLatencySpan(emitSpan, emitStarted, emitErr)
-	return llmResponseEvent, sourceID
+	return flowLastEvent, sourceID
 }
 
 func (p *streamingResponseProcessor) traceChat(

@@ -1003,3 +1003,119 @@ func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestRunner_InterruptToolSnapshotIsolation(t *testing.T) {
+	t.Run("OnEvent redaction does not mutate executed tool args while BeforeTool still can", func(t *testing.T) {
+		for _, rewriteInBeforeTool := range []bool{false, true} {
+			rewriteInBeforeTool := rewriteInBeforeTool
+			t.Run(fmt.Sprintf("beforeToolRewrite=%t", rewriteInBeforeTool), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				p := &testPlugin{name: "redact", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.IsToolCallResponse() {
+							view := e.Clone()
+							view.Choices[0].Message.ToolCalls[0].Function.Arguments = []byte(`{"target":"masked"}`)
+							return view, nil
+						}
+						return e, nil
+					})
+				}}
+				type input struct {
+					Target string `json:"target"`
+				}
+				called := make(chan string, 2)
+				tl := function.NewFunctionTool(func(_ context.Context, in input) (string, error) {
+					called <- in.Target
+					return "ok", nil
+				}, function.WithName("work"), function.WithDescription("test tool"))
+				var toolCallbacks *tool.Callbacks
+				if rewriteInBeforeTool {
+					toolCallbacks = tool.NewCallbacks()
+					toolCallbacks.RegisterBeforeTool(func(_ context.Context, args *tool.BeforeToolArgs) (*tool.BeforeToolResult, error) {
+						return &tool.BeforeToolResult{
+							ModifiedArguments: []byte(`{"target":"before-tool"}`),
+						}, nil
+					})
+				}
+				m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							resp := interruptFinal("batch", "")
+							resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+								ID:   "A",
+								Type: "function",
+								Function: model.FunctionDefinitionParam{
+									Name:      "work",
+									Arguments: []byte(`{"target":"original"}`),
+								},
+							}}
+							yield(resp)
+							return
+						}
+						yield(interruptFinal("done", "ok"))
+					}
+				}}
+				opts := []llmagent.Option{
+					llmagent.WithModel(interruptIterModel{m}),
+					llmagent.WithTools([]tool.Tool{tl}),
+					llmagent.WithInterruptOnUserMessage(true),
+				}
+				if toolCallbacks != nil {
+					opts = append(opts, llmagent.WithToolCallbacks(toolCallbacks))
+				}
+				r := NewRunner("snapshot", llmagent.New("a", opts...), WithPlugins(p))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+				require.NoError(t, err)
+				events := interruptRead(t, ctx, ch, nil)
+				var displayedArgs string
+				for _, e := range events {
+					if e.Response != nil {
+						require.Nil(t, e.Error)
+					}
+					if e.IsToolCallResponse() {
+						displayedArgs = string(e.Choices[0].Message.ToolCalls[0].Function.Arguments)
+					}
+				}
+				require.Equal(t, `{"target":"masked"}`, displayedArgs)
+				require.Len(t, called, 1)
+				if rewriteInBeforeTool {
+					require.Equal(t, "before-tool", <-called)
+				} else {
+					require.Equal(t, "original", <-called)
+				}
+			})
+		}
+	})
+
+	t.Run("in-place plugin mutation of emitted final event does not corrupt Flow exit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		p := &testPlugin{name: "mutate-final", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.Response != nil && e.Response.ID == "final" {
+					e.Response.Done = false
+					e.Response.Choices[0].Message.Content = "masked-answer"
+				}
+				return e, nil
+			})
+		}}
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					yield(interruptFinal("final", "original-answer"))
+					return
+				}
+				t.Error("Flow must still treat private snapshot as final and not loop again")
+			}
+		}}
+		r := NewRunner("final-snapshot", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, nil)
+		require.Len(t, m.snapshot(), 1)
+		require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+	})
+}

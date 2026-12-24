@@ -456,3 +456,42 @@ func (p *streamingResponseProcessor) isSteeringCancellation(
 	return err.Message == context.Canceled.Error() ||
 		strings.HasSuffix(err.Message, ": "+context.Canceled.Error())
 }
+
+// snapshotFlowLastEvent returns a Flow-owned event snapshot so Flow's loop
+// exit checks and telemetry never read back the mutable event handed off to
+// Runner and downstream plugins.
+func snapshotFlowLastEvent(
+	emitted *event.Event,
+	privateResponse *model.Response,
+) *event.Event {
+	if emitted == nil {
+		return nil
+	}
+	snapshot := *emitted
+	snapshot.StateDelta = nil
+	snapshot.Extensions = nil
+	snapshot.LongRunningToolIDs = nil
+	if privateResponse == nil || !privateResponse.IsPartial {
+		snapshot.Response = privateResponse
+		return &snapshot
+	}
+	rsp := &model.Response{
+		ID:        privateResponse.ID,
+		Object:    privateResponse.Object,
+		Created:   privateResponse.Created,
+		Model:     privateResponse.Model,
+		Timestamp: privateResponse.Timestamp,
+		Done:      privateResponse.Done,
+		IsPartial: true,
+	}
+	if privateResponse.Usage != nil {
+		usage := *privateResponse.Usage
+		rsp.Usage = &usage
+	}
+	if privateResponse.Error != nil {
+		errCopy := *privateResponse.Error
+		rsp.Error = &errCopy
+	}
+	snapshot.Response = rsp
+	return &snapshot
+}

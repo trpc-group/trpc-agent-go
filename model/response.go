@@ -9,7 +9,11 @@
 
 package model
 
-import "time"
+import (
+	"time"
+
+	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
+)
 
 // Error type constants for ResponseError.Type field.
 const (
@@ -250,12 +254,11 @@ func (rsp *Response) Clone() *Response {
 		return nil
 	}
 	clone := *rsp
-	clone.Choices = make([]Choice, len(rsp.Choices))
-	for i, choice := range rsp.Choices {
-		clone.Choices[i] = choice
-		clone.Choices[i].Logprobs = cloneLogprobs(choice.Logprobs)
-		clone.Choices[i].Message.ProviderData = choice.Message.ProviderData.clone()
-		clone.Choices[i].Delta.ProviderData = choice.Delta.ProviderData.clone()
+	if rsp.Choices != nil {
+		clone.Choices = make([]Choice, len(rsp.Choices))
+		for i, choice := range rsp.Choices {
+			clone.Choices[i] = cloneChoice(choice)
+		}
 	}
 	if rsp.Usage != nil {
 		// Copy the whole value, including prompt cache accounting, then deep copy pointers.
@@ -275,16 +278,104 @@ func (rsp *Response) Clone() *Response {
 		clone.Error = &ResponseError{
 			Message: rsp.Error.Message,
 			Type:    rsp.Error.Type,
-			Param:   rsp.Error.Param,
-			Code:    rsp.Error.Code,
+			Param:   cloneStringPtr(rsp.Error.Param),
+			Code:    cloneStringPtr(rsp.Error.Code),
 		}
 	}
 	// Deep copy SystemFingerprint if present.
-	if rsp.SystemFingerprint != nil {
-		fp := *rsp.SystemFingerprint
-		clone.SystemFingerprint = &fp
-	}
+	clone.SystemFingerprint = cloneStringPtr(rsp.SystemFingerprint)
 	return &clone
+}
+
+func cloneChoice(choice Choice) Choice {
+	cloned := choice
+	cloned.Message = cloneMessage(choice.Message)
+	cloned.Delta = cloneMessage(choice.Delta)
+	cloned.FinishReason = cloneStringPtr(choice.FinishReason)
+	cloned.Logprobs = cloneLogprobs(choice.Logprobs)
+	return cloned
+}
+
+func cloneMessage(msg Message) Message {
+	cloned := msg
+	cloned.ContentParts = cloneContentParts(msg.ContentParts)
+	cloned.ToolCalls = cloneToolCalls(msg.ToolCalls)
+	cloned.ProviderData = msg.ProviderData.clone()
+	return cloned
+}
+
+func cloneContentParts(parts []ContentPart) []ContentPart {
+	if parts == nil {
+		return nil
+	}
+	cloned := make([]ContentPart, len(parts))
+	for i, part := range parts {
+		cloned[i] = cloneContentPart(part)
+	}
+	return cloned
+}
+
+func cloneContentPart(part ContentPart) ContentPart {
+	cp := part
+	cp.Text = cloneStringPtr(part.Text)
+	if part.Image != nil {
+		img := *part.Image
+		img.Data = cloneBytes(part.Image.Data)
+		cp.Image = &img
+	}
+	if part.Audio != nil {
+		aud := *part.Audio
+		aud.Data = cloneBytes(part.Audio.Data)
+		cp.Audio = &aud
+	}
+	if part.Video != nil {
+		vid := *part.Video
+		vid.Data = cloneBytes(part.Video.Data)
+		cp.Video = &vid
+	}
+	if part.File != nil {
+		file := *part.File
+		file.Data = cloneBytes(part.File.Data)
+		cp.File = &file
+	}
+	if part.ContentRef != nil {
+		ref := *part.ContentRef
+		cp.ContentRef = &ref
+	}
+	return cp
+}
+
+func cloneToolCalls(toolCalls []ToolCall) []ToolCall {
+	if toolCalls == nil {
+		return nil
+	}
+	cloned := make([]ToolCall, len(toolCalls))
+	for i, tc := range toolCalls {
+		tcCopy := tc
+		tcCopy.Function.Arguments = cloneBytes(tc.Function.Arguments)
+		if tc.Index != nil {
+			idx := *tc.Index
+			tcCopy.Index = &idx
+		}
+		tcCopy.ExtraFields = jsonmap.Clone(tc.ExtraFields)
+		cloned[i] = tcCopy
+	}
+	return cloned
+}
+
+func cloneStringPtr(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	return append([]byte{}, b...)
 }
 
 func cloneLogprobs(logprobs *Logprobs) *Logprobs {
