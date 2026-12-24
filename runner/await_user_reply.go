@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -131,7 +132,8 @@ func (r *runner) restoreAwaitUserReplyRoute(
 	}) {
 		return nil
 	}
-	ctx, cancel := sessionPersistenceContext(ctx)
+	// The request can be cancelled between the recovery read and write.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelledSessionPersistenceTimeout)
 	defer cancel()
 	// Also check the transcript for services that do not report acceptance.
 	turnKey := keyFromSession(turn)
@@ -158,12 +160,10 @@ func (r *runner) restoreAwaitUserReplyRoute(
 	if err != nil {
 		return err
 	}
-	// The base session service only supports a best-effort read then write.
-	if svc, ok := r.sessionService.(interface {
-		UpdateSessionStateIfEmpty(context.Context, session.Key, session.StateMap) error
-	}); ok {
-		return svc.UpdateSessionStateIfEmpty(ctx, key, state)
+	if writer := privatestate.ConditionalWriterFor(r.sessionService); writer != nil {
+		return writer.UpdateSessionStateIfEmpty(ctx, key, state)
 	}
+	// The base session service only supports a best-effort read then write.
 	return r.sessionService.UpdateSessionState(ctx, key, state)
 }
 

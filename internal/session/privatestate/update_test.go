@@ -18,6 +18,20 @@ import (
 	sessionmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
 
+type writerProvider struct{ session.Service }
+
+func (p writerProvider) ConditionalStateWriter() ConditionalWriter {
+	return ConditionalWriterFor(p.Service)
+}
+
+func TestConditionalWriterFor(t *testing.T) {
+	base := sessionmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	require.Same(t, base, ConditionalWriterFor(writerProvider{base}))
+	// A decorator exposing only the required API must remain opaque.
+	require.Nil(t, ConditionalWriterFor(writerProvider{struct{ session.Service }{base}}))
+}
+
 func TestUpdateUsesPrivateWriterAndCopiesState(t *testing.T) {
 	ctx := context.Background()
 	base := sessionmemory.NewSessionService()

@@ -31,6 +31,22 @@ type Writer interface {
 	UpdatePrivateSessionState(context.Context, UpdateRequest) error
 }
 
+// ConditionalWriter applies a state update atomically only if all its keys are empty.
+type ConditionalWriter interface {
+	UpdateSessionStateIfEmpty(context.Context, session.Key, session.StateMap) error
+}
+
+// ConditionalWriterFor returns the service's conditional writer, or nil if unsupported.
+func ConditionalWriterFor(service session.Service) ConditionalWriter {
+	if writer, ok := service.(ConditionalWriter); ok {
+		return writer
+	}
+	if provider, ok := service.(interface{ ConditionalStateWriter() ConditionalWriter }); ok {
+		return provider.ConditionalStateWriter()
+	}
+	return nil
+}
+
 // Update applies state through a private writer when the service provides one.
 // Otherwise, it falls back to the service's direct session-state update.
 func Update(

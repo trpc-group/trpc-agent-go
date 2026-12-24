@@ -39,6 +39,29 @@ func HasAcceptedAppend(ctx context.Context, matches func(string) bool) bool {
 	return found
 }
 
+// An outer hook may replace the event and fail after next has queued it.
+// Remember both IDs so the caller can still identify its original append.
+func trackTerminalAppend(c *session.AppendEventContext, final session.AppendEventHook) session.AppendEventHook {
+	if c == nil || c.Context == nil || c.Event == nil {
+		return final
+	}
+	accepted, _ := c.Context.Value(acceptedAppendsKey{}).(*sync.Map)
+	if accepted == nil {
+		return final
+	}
+	originalID := c.Event.ID
+	return func(c *session.AppendEventContext, next func() error) error {
+		err := final(c, next)
+		if e := c.Event; err == nil && e != nil && e.Response != nil && !e.IsPartial && e.IsValidContent() {
+			accepted.Store(originalID, struct{}{})
+			if e.ID != originalID {
+				accepted.Store(e.ID, struct{}{})
+			}
+		}
+		return err
+	}
+}
+
 // RunAppendEventHooks executes AppendEvent hooks chain.
 // The final hook performs the actual storage operation.
 func RunAppendEventHooks(
@@ -50,7 +73,7 @@ func RunAppendEventHooks(
 	allHooks := make([]session.AppendEventHook, 0, len(hooks)+1)
 	allHooks = append(allHooks, hooks...)
 	if final != nil {
-		allHooks = append(allHooks, final)
+		allHooks = append(allHooks, trackTerminalAppend(ctx, final))
 	}
 
 	if len(allHooks) == 0 {
@@ -62,17 +85,7 @@ func RunAppendEventHooks(
 		if idx >= len(allHooks) {
 			return nil
 		}
-		err := allHooks[idx](ctx, func() error { return run(idx + 1) })
-		// An outer hook can still return an error after next succeeds. Only
-		// record events the terminal append could have stored or queued; partial
-		// and invalid events are filtered out by session backends.
-		if idx == len(hooks) && err == nil && ctx != nil && ctx.Context != nil && ctx.Event != nil &&
-			ctx.Event.Response != nil && !ctx.Event.IsPartial && ctx.Event.IsValidContent() {
-			if accepted, ok := ctx.Context.Value(acceptedAppendsKey{}).(*sync.Map); ok {
-				accepted.Store(ctx.Event.ID, struct{}{})
-			}
-		}
-		return err
+		return allHooks[idx](ctx, func() error { return run(idx + 1) })
 	}
 	return run(0)
 }

@@ -28,6 +28,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -69,6 +70,12 @@ type Service struct {
 	session.Service
 	artifactService artifact.Service
 	cfg             Config
+}
+
+// ConditionalStateWriter forwards the backend capability without claiming
+// atomic updates when the wrapped service does not support them.
+func (s *Service) ConditionalStateWriter() privatestate.ConditionalWriter {
+	return privatestate.ConditionalWriterFor(s.Service)
 }
 
 // The following wrapper types intentionally enumerate optional session service
@@ -231,70 +238,6 @@ func (s *windowTrackReaderService) GetEventWindow(
 	return s.Service.getEventWindow(ctx, s.WindowService, req)
 }
 
-type stateUpdateService interface {
-	UpdateSessionStateIfEmpty(context.Context, session.Key, session.StateMap) error
-}
-
-type conditionalStateUpdateService struct {
-	*Service
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableService struct {
-	*searchableService
-	stateUpdateService
-}
-
-type conditionalStateUpdateWindowService struct {
-	*windowService
-	stateUpdateService
-}
-
-type conditionalStateUpdateTrackService struct {
-	*trackService
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableWindowService struct {
-	*searchableWindowService
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableTrackService struct {
-	*searchableTrackService
-	stateUpdateService
-}
-
-type conditionalStateUpdateWindowTrackService struct {
-	*windowTrackService
-	stateUpdateService
-}
-
-type conditionalStateUpdateTrackReaderService struct {
-	*trackReaderService
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableWindowTrackService struct {
-	*searchableWindowTrackService
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableWindowTrackReaderService struct {
-	*searchableWindowTrackReaderService
-	stateUpdateService
-}
-
-type conditionalStateUpdateSearchableTrackReaderService struct {
-	*searchableTrackReaderService
-	stateUpdateService
-}
-
-type conditionalStateUpdateWindowTrackReaderService struct {
-	*windowTrackReaderService
-	stateUpdateService
-}
-
 type stateInitializingService struct {
 	*Service
 	session.StateInitializationService
@@ -355,75 +298,13 @@ type stateInitializingWindowTrackReaderService struct {
 	session.StateInitializationService
 }
 
-type stateInitializingConditionalStateUpdateService struct {
-	*stateInitializingService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableService struct {
-	*stateInitializingSearchableService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateWindowService struct {
-	*stateInitializingWindowService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateTrackService struct {
-	*stateInitializingTrackService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableWindowService struct {
-	*stateInitializingSearchableWindowService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableTrackService struct {
-	*stateInitializingSearchableTrackService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateWindowTrackService struct {
-	*stateInitializingWindowTrackService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateTrackReaderService struct {
-	*stateInitializingTrackReaderService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableWindowTrackService struct {
-	*stateInitializingSearchableWindowTrackService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableWindowTrackReaderService struct {
-	*stateInitializingSearchableWindowTrackReaderService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateSearchableTrackReaderService struct {
-	*stateInitializingSearchableTrackReaderService
-	stateUpdateService
-}
-
-type stateInitializingConditionalStateUpdateWindowTrackReaderService struct {
-	*stateInitializingWindowTrackReaderService
-	stateUpdateService
-}
-
 func wrapOptionalInterfaces(base *Service, inner session.Service) session.Service {
 	wrapped := wrapExistingOptionalInterfaces(base, inner)
-	if initializer, ok := inner.(session.StateInitializationService); ok {
-		wrapped = wrapStateInitializationInterface(wrapped, initializer)
+	initializer, ok := inner.(session.StateInitializationService)
+	if !ok {
+		return wrapped
 	}
-	if updater, ok := inner.(stateUpdateService); ok {
-		wrapped = wrapStateUpdateInterface(wrapped, updater)
-	}
-	return wrapped
+	return wrapStateInitializationInterface(wrapped, initializer)
 }
 
 func wrapExistingOptionalInterfaces(base *Service, inner session.Service) session.Service {
@@ -520,136 +401,6 @@ func wrapStateInitializationInterface(
 		return &stateInitializingService{
 			Service:                    service,
 			StateInitializationService: initializer,
-		}
-	default:
-		return wrapped
-	}
-}
-
-func wrapStateUpdateInterface(
-	wrapped session.Service,
-	updater stateUpdateService,
-) session.Service {
-	switch service := wrapped.(type) {
-	case *stateInitializingSearchableWindowTrackReaderService:
-		return &stateInitializingConditionalStateUpdateSearchableWindowTrackReaderService{
-			stateInitializingSearchableWindowTrackReaderService: service,
-			stateUpdateService: updater,
-		}
-	case *stateInitializingSearchableWindowTrackService:
-		return &stateInitializingConditionalStateUpdateSearchableWindowTrackService{
-			stateInitializingSearchableWindowTrackService: service,
-			stateUpdateService:                            updater,
-		}
-	case *stateInitializingSearchableTrackReaderService:
-		return &stateInitializingConditionalStateUpdateSearchableTrackReaderService{
-			stateInitializingSearchableTrackReaderService: service,
-			stateUpdateService:                            updater,
-		}
-	case *stateInitializingWindowTrackReaderService:
-		return &stateInitializingConditionalStateUpdateWindowTrackReaderService{
-			stateInitializingWindowTrackReaderService: service,
-			stateUpdateService:                        updater,
-		}
-	case *stateInitializingSearchableWindowService:
-		return &stateInitializingConditionalStateUpdateSearchableWindowService{
-			stateInitializingSearchableWindowService: service,
-			stateUpdateService:                       updater,
-		}
-	case *stateInitializingSearchableTrackService:
-		return &stateInitializingConditionalStateUpdateSearchableTrackService{
-			stateInitializingSearchableTrackService: service,
-			stateUpdateService:                      updater,
-		}
-	case *stateInitializingWindowTrackService:
-		return &stateInitializingConditionalStateUpdateWindowTrackService{
-			stateInitializingWindowTrackService: service,
-			stateUpdateService:                  updater,
-		}
-	case *stateInitializingTrackReaderService:
-		return &stateInitializingConditionalStateUpdateTrackReaderService{
-			stateInitializingTrackReaderService: service,
-			stateUpdateService:                  updater,
-		}
-	case *stateInitializingSearchableService:
-		return &stateInitializingConditionalStateUpdateSearchableService{
-			stateInitializingSearchableService: service,
-			stateUpdateService:                 updater,
-		}
-	case *stateInitializingWindowService:
-		return &stateInitializingConditionalStateUpdateWindowService{
-			stateInitializingWindowService: service,
-			stateUpdateService:             updater,
-		}
-	case *stateInitializingTrackService:
-		return &stateInitializingConditionalStateUpdateTrackService{
-			stateInitializingTrackService: service,
-			stateUpdateService:            updater,
-		}
-	case *stateInitializingService:
-		return &stateInitializingConditionalStateUpdateService{
-			stateInitializingService: service,
-			stateUpdateService:       updater,
-		}
-	case *searchableWindowTrackReaderService:
-		return &conditionalStateUpdateSearchableWindowTrackReaderService{
-			searchableWindowTrackReaderService: service,
-			stateUpdateService:                 updater,
-		}
-	case *searchableWindowTrackService:
-		return &conditionalStateUpdateSearchableWindowTrackService{
-			searchableWindowTrackService: service,
-			stateUpdateService:           updater,
-		}
-	case *searchableTrackReaderService:
-		return &conditionalStateUpdateSearchableTrackReaderService{
-			searchableTrackReaderService: service,
-			stateUpdateService:           updater,
-		}
-	case *windowTrackReaderService:
-		return &conditionalStateUpdateWindowTrackReaderService{
-			windowTrackReaderService: service,
-			stateUpdateService:       updater,
-		}
-	case *searchableWindowService:
-		return &conditionalStateUpdateSearchableWindowService{
-			searchableWindowService: service,
-			stateUpdateService:      updater,
-		}
-	case *searchableTrackService:
-		return &conditionalStateUpdateSearchableTrackService{
-			searchableTrackService: service,
-			stateUpdateService:     updater,
-		}
-	case *windowTrackService:
-		return &conditionalStateUpdateWindowTrackService{
-			windowTrackService: service,
-			stateUpdateService: updater,
-		}
-	case *trackReaderService:
-		return &conditionalStateUpdateTrackReaderService{
-			trackReaderService: service,
-			stateUpdateService: updater,
-		}
-	case *searchableService:
-		return &conditionalStateUpdateSearchableService{
-			searchableService:  service,
-			stateUpdateService: updater,
-		}
-	case *windowService:
-		return &conditionalStateUpdateWindowService{
-			windowService:      service,
-			stateUpdateService: updater,
-		}
-	case *trackService:
-		return &conditionalStateUpdateTrackService{
-			trackService:       service,
-			stateUpdateService: updater,
-		}
-	case *Service:
-		return &conditionalStateUpdateService{
-			Service:            service,
-			stateUpdateService: updater,
 		}
 	default:
 		return wrapped

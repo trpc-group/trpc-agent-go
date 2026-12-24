@@ -226,11 +226,14 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
 		name        string
 		opts        []agent.RunOption
 		skipFirst   bool
+		clone       bool
 		partial     bool
 		wantEvents  int
 		wantPending bool
 	}{
 		{name: "error after saving reply", wantEvents: 1},
+		{name: "error after saving cloned reply", clone: true, wantEvents: 1},
+		{name: "error after saving cloned rewritten input", clone: true, opts: []agent.RunOption{rewrite}, wantEvents: 1},
 		{name: "error after saving rewritten input", opts: []agent.RunOption{rewrite}, wantEvents: 1},
 		{name: "skip first then fail", opts: []agent.RunOption{rewrite}, skipFirst: true, wantPending: true},
 		{
@@ -254,6 +257,9 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
 							return nil
 						}
 						return appendErr
+					}
+					if tc.clone {
+						c.Event = c.Event.Clone()
 					}
 					if tc.partial {
 						c.Event.IsPartial = true
@@ -293,7 +299,8 @@ func (s *queuedReplyService) AppendEvent(
 	ctx context.Context, sess *session.Session, evt *event.Event, opts ...session.Option,
 ) error {
 	c := &session.AppendEventContext{Context: ctx, Session: sess, Event: evt, Key: keyFromSession(sess)}
-	hooks := []session.AppendEventHook{func(_ *session.AppendEventContext, next func() error) error {
+	hooks := []session.AppendEventHook{func(c *session.AppendEventContext, next func() error) error {
+		c.Event = c.Event.Clone()
 		if err := next(); err != nil {
 			return err
 		}
@@ -349,7 +356,11 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 		failRestore  bool
 		member       bool
 		wrapped      bool
+		baseOnly     bool
+		cancelOnRead bool
 	}{
+		{name: "request cancelled during recovery", cancelOnRead: true},
+		{name: "wrapped service without conditional updates", wrapped: true, baseOnly: true},
 		{name: "already appended part of the reply", partialWrite: true},
 		{name: "another turn set a route", newRoute: true},
 		{name: "another turn set a route after the recovery read", afterRead: true},
@@ -360,6 +371,8 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 		{name: "root unavailable after member append failed", member: true, failRestore: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			turnKey := key
 			if tc.member {
 				turnKey.SessionID = "member-session"
@@ -385,6 +398,13 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 				sessioninmemory.WithGetSessionHook(func(
 					c *session.GetSessionContext, next func() (*session.Session, error),
 				) (*session.Session, error) {
+					if failed && tc.cancelOnRead {
+						failed = false
+						cancel()
+						require.NoError(t, c.Context.Err())
+						_, bounded := c.Context.Deadline()
+						require.True(t, bounded)
+					}
 					if failed && tc.failRestore && c.Key == key {
 						return nil, readErr
 					}
@@ -412,9 +432,12 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 				require.NoError(t, svc.UpdateSessionState(ctx, key, routing))
 			}
 			var sessionSvc session.Service = svc
+			if tc.baseOnly {
+				sessionSvc = struct{ session.Service }{svc}
+			}
 			if tc.wrapped {
 				sessionSvc = externalization.Wrap(
-					svc,
+					sessionSvc,
 					artifactinmemory.NewService(),
 					externalization.Config{Enabled: true},
 				)
@@ -426,7 +449,10 @@ func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
 			) ([]model.Message, error) {
 				return []model.Message{model.NewUserMessage("first"), model.NewUserMessage("second")}, nil
 			})
-			events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("reply"), rewrite)
+			events, err := r.Run(requestCtx, key.UserID, key.SessionID, model.NewUserMessage("reply"), rewrite)
+			if tc.cancelOnRead {
+				require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+			}
 			require.ErrorIs(t, err, appendErr)
 			require.Nil(t, events)
 			require.Zero(t, child.calls)

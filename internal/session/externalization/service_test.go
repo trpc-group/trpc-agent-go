@@ -18,6 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	artifactmem "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessionmem "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -633,6 +634,9 @@ func TestAppendEventFailureKeepsSavedArtifactsWhenPersistenceUnknown(t *testing.
 func TestWrapPreservesOptionalInterfaces(t *testing.T) {
 	inner := sessionmem.NewSessionService()
 	wrapped := Wrap(inner, artifactmem.NewService(), Config{Enabled: true})
+	if privatestate.ConditionalWriterFor(wrapped) != inner {
+		t.Fatal("wrapped inmemory service lost conditional state updates")
+	}
 	if _, ok := wrapped.(session.TrackService); !ok {
 		t.Fatal("wrapped inmemory service does not implement TrackService")
 	}
@@ -675,6 +679,9 @@ func TestWrapPreservesOptionalInterfaces(t *testing.T) {
 		},
 	}
 	searchWrapped := Wrap(searchInner, artifacts, Config{Enabled: true})
+	if privatestate.ConditionalWriterFor(searchWrapped) != nil {
+		t.Fatal("wrapped search-only service unexpectedly supports conditional state updates")
+	}
 	searchable, ok := searchWrapped.(session.SearchableService)
 	if !ok {
 		t.Fatal("wrapped searchable service does not implement SearchableService")
