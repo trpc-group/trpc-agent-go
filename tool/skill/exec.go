@@ -1008,3 +1008,15 @@ var _ tool.StreamableTool = (*PollSessionTool)(nil)
 var _ stateDeltaProvider = (*PollSessionTool)(nil)
 var _ tool.Tool = (*KillSessionTool)(nil)
 var _ tool.CallableTool = (*KillSessionTool)(nil)
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*ExecTool) ToolOrigin() tool.Origin { return tool.OriginSkill }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*WriteStdinTool) ToolOrigin() tool.Origin { return tool.OriginSkill }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*PollSessionTool) ToolOrigin() tool.Origin { return tool.OriginSkill }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*KillSessionTool) ToolOrigin() tool.Origin { return tool.OriginSkill }

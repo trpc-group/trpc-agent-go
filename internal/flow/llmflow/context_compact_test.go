@@ -908,6 +908,98 @@ func TestRunOneStep_CallLimitFinalizationParticipatesInContextBudget(
 	require.Equal(t, instruction, providerRequest.Messages[2].Content)
 }
 
+func TestRunOneStep_CompactionCountsOnlyVisibleFinalizationTools(t *testing.T) {
+	const threshold = contextCompactionMinTokens
+	const window = 2 * threshold
+	for _, tc := range []struct {
+		name          string
+		history       string
+		schemaSize    int
+		normal        bool
+		toolLimit     bool
+		preserve      bool
+		wantSummaries int
+	}{
+		{name: "normal", history: "short", schemaSize: threshold, normal: true, wantSummaries: 1},
+		{name: "omit", history: "short", schemaSize: threshold},
+		{name: "preserve", history: "short", schemaSize: threshold, preserve: true, wantSummaries: 1},
+		{
+			name: "oversized omitted tool cannot block summary", history: strings.Repeat("h", window),
+			schemaSize: window, toolLimit: true, wantSummaries: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &contextCapturingSummaryService{Service: inmemory.NewSessionService()}
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			sess := &session.Session{Events: []event.Event{{
+				RequestID: "old", Timestamp: time.Now().Add(-time.Hour),
+				Response: &model.Response{Done: true, Choices: []model.Choice{{
+					Message: model.NewUserMessage(tc.history),
+				}}},
+			}}}
+			stub := &mockModel{responses: []*model.Response{windowResponse(1)}}
+			var m model.Model = stub
+			if tc.preserve {
+				m = &preservingFinalizationModel{stub}
+			}
+			lookup := &finalizationDeclarationTool{&tool.Declaration{
+				Name: "lookup", Description: strings.Repeat("x", tc.schemaSize),
+			}}
+			inv := agent.NewInvocation(
+				agent.WithInvocationAgent(&minimalAgent{tools: []tool.Tool{lookup}}),
+				agent.WithInvocationModel(m),
+				agent.WithInvocationSession(sess),
+				agent.WithInvocationSessionService(svc),
+				agent.WithInvocationMessage(model.NewUserMessage("q")),
+				agent.WithInvocationRunOptions(agent.NewRunOptions(
+					agent.WithRequestID("current"), agent.WithModelContextWindow(window),
+				)),
+			)
+			instruction := "finish"
+			if tc.toolLimit {
+				calllimit.Configure(inv, nil, &instruction)
+				calllimit.ScheduleToolFinalization(inv)
+			} else if !tc.normal {
+				inv.MaxLLMCalls = 1
+				calllimit.Configure(inv, &instruction, nil)
+			}
+			var visible bool
+			callbacks := model.NewCallbacks()
+			callbacks.RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+				_, visible = req.Tools["lookup"]
+				return nil, nil
+			})
+			f := newFinalizationCompactionFlow(callbacks)
+			_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+			require.NoError(t, err)
+			req := stub.LastRequest()
+			require.NotNil(t, req)
+			if !tc.normal {
+				require.Equal(t, instruction, req.Messages[len(req.Messages)-1].Content)
+			}
+			require.Equal(t, tc.normal || tc.preserve, visible)
+			require.Equal(t, tc.wantSummaries, svc.Calls())
+			if tc.wantSummaries > 0 {
+				require.Contains(t, svc.ParentRequest().Tools, "lookup")
+			}
+		})
+	}
+}
+
+func newFinalizationCompactionFlow(callbacks *model.Callbacks) *Flow {
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	return New([]flow.RequestProcessor{
+		processor.NewContentRequestProcessor(
+			processor.WithAddSessionSummary(true),
+			processor.WithContextCompactionTokenCounter(counter),
+		),
+	}, nil, Options{
+		EnableContextCompaction:         true,
+		ContextCompactionThresholdRatio: 0.5,
+		ModelCallbacks:                  callbacks,
+	})
+}
+
 func TestMaybeCompactContextBeforeLLM_SkipsWithoutSummaryAwareProcessor(t *testing.T) {
 	modelName := "compact-retry-no-summary"
 	model.RegisterModelContextWindow(modelName, 10000)
@@ -2211,4 +2303,139 @@ func TestCloneRequestForContextCompaction_DeepCopiesMutableFields(t *testing.T) 
 	_, ok := fallbackCloned["bad"].(chan int)
 	require.True(t, ok)
 	require.Nil(t, cloneJSONMapForContextCompaction(nil))
+}
+
+type callbackCompactionCounter struct {
+	model.TokenCounter
+	toolCounts int
+}
+
+func (c *callbackCompactionCounter) CountTokens(ctx context.Context, msg model.Message) (int, error) {
+	c.toolCounts++
+	return c.TokenCounter.CountTokens(ctx, msg)
+}
+
+type compactionWindowModel struct {
+	*mockModel
+	sent *model.Request
+}
+
+func (m *compactionWindowModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	m.sent = req
+	return m.mockModel.GenerateContent(ctx, req)
+}
+
+func (*compactionWindowModel) Info() model.Info {
+	return model.Info{Name: "selected", ContextWindow: 2 * contextCompactionMinTokens}
+}
+
+func TestRunOneStep_CompactionAfterBeforeModel(t *testing.T) {
+	const threshold = contextCompactionMinTokens
+	for _, tc := range []struct {
+		name           string
+		history        int
+		initialTool    int
+		wantSummaries  int
+		wantToolCounts int
+	}{
+		{"add tool", 10, 0, 1, 1},
+		{"change invocation model", threshold, 0, 1, 0},
+		{"remove tool", 10, threshold, 0, 0},
+		{"remove oversized tool", 2 * threshold, 2 * threshold, 1, 0},
+		{"append prompt", 10, 0, 1, 0},
+		{"edit prompt and input", 2 * threshold, 0, 1, 0},
+		{"redact history", 2 * threshold, 0, 0, 0},
+		{"custom response", 2 * threshold, threshold, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &contextCapturingSummaryService{Service: inmemory.NewSessionService()}
+			t.Cleanup(func() { require.NoError(t, svc.Close()) })
+			sess := &session.Session{Events: []event.Event{{
+				RequestID: "old", Timestamp: time.Now().Add(-time.Hour),
+				Response: &model.Response{Done: true, Choices: []model.Choice{{
+					Message: model.NewUserMessage(strings.Repeat("h", tc.history)),
+				}}},
+			}}}
+			lookup := &finalizationDeclarationTool{&tool.Declaration{
+				Name: "lookup", Description: strings.Repeat("x", max(tc.initialTool, threshold)),
+			}}
+			a := &minimalAgent{}
+			if tc.initialTool > 0 {
+				a.tools = []tool.Tool{lookup}
+			}
+			stub := &mockModel{responses: []*model.Response{windowResponse(1)}}
+			selected := &compactionWindowModel{mockModel: stub}
+			inv := agent.NewInvocation(
+				agent.WithInvocationAgent(a), agent.WithInvocationModel(selected),
+				agent.WithInvocationSession(sess), agent.WithInvocationSessionService(svc),
+				agent.WithInvocationMessage(model.NewUserMessage("q")),
+				agent.WithInvocationRunOptions(agent.NewRunOptions(
+					agent.WithRequestID("current"),
+				)),
+			)
+			counter := &callbackCompactionCounter{TokenCounter: model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))}
+			var calls int
+			callbacks := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+				calls++
+				require.Zero(t, svc.Calls())
+				req.Stop = []string{"stop"}
+				req.ExtraFields = map[string]any{"key": "value"}
+				switch tc.name {
+				case "change invocation model":
+					inv.Model = &compactingModel{window: 100 * threshold}
+				case "add tool":
+					req.Tools["lookup"] = lookup
+				case "remove tool", "remove oversized tool":
+					delete(req.Tools, "lookup")
+				case "append prompt":
+					req.Messages = append([]model.Message{model.NewSystemMessage("first")}, req.Messages...)
+					req.Messages = append(req.Messages, model.NewUserMessage(strings.Repeat("p", threshold)))
+				case "edit prompt and input":
+					req.Messages[0].Content = "edited prompt"
+					req.Messages[2].Content = "edited input"
+				case "redact history":
+					req.Messages[1].Content = strings.Repeat("*", tc.history)
+				case "custom response":
+					return windowResponse(1), nil
+				}
+				return nil, nil
+			})
+			f := New([]flow.RequestProcessor{
+				processor.NewInstructionRequestProcessor("prompt", ""),
+				processor.NewContentRequestProcessor(processor.WithAddSessionSummary(true),
+					processor.WithContextCompactionTokenCounter(counter)),
+			}, nil, Options{EnableContextCompaction: true, ContextCompactionThresholdRatio: 0.5, ModelCallbacks: callbacks})
+			_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 16))
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, tc.wantSummaries, svc.Calls())
+			require.Equal(t, tc.wantToolCounts, counter.toolCounts)
+			if tc.name == "custom response" {
+				require.Nil(t, stub.LastRequest())
+				return
+			}
+			request := selected.sent
+			require.NotNil(t, request)
+			sent := request.Messages
+			require.Equal(t, []string{"stop"}, request.Stop)
+			require.Equal(t, "value", request.ExtraFields["key"])
+			if tc.wantSummaries > 0 {
+				require.Contains(t, fmt.Sprint(sent), "compressed with captured parent")
+			}
+			switch tc.name {
+			case "add tool":
+				require.Same(t, lookup, request.Tools["lookup"])
+			case "remove tool", "remove oversized tool":
+				require.Empty(t, request.Tools)
+			case "append prompt":
+				require.Equal(t, "first", sent[0].Content)
+				require.Equal(t, strings.Repeat("p", threshold), sent[len(sent)-1].Content)
+			case "edit prompt and input":
+				require.Contains(t, sent[0].Content, "edited prompt")
+				require.Equal(t, "edited input", sent[len(sent)-1].Content)
+			case "redact history":
+				require.Equal(t, strings.Repeat("*", tc.history), sent[1].Content)
+			}
+		})
+	}
 }

@@ -17,6 +17,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -112,6 +113,11 @@ func (r *Registry) BeforeModel(cb model.BeforeModelCallbackStructured) {
 		func(ctx context.Context, args *model.BeforeModelArgs) (
 			*model.BeforeModelResult, error,
 		) {
+			if args != nil {
+				if meter := contextusage.For(ctx, args.Request); meter != nil {
+					defer meter.BeforeEdit(ctx, r.name)()
+				}
+			}
 			res, err := cb(ctx, args)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", r.name, err)

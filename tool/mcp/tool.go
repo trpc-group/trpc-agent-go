@@ -148,3 +148,6 @@ func (t *mcpTool) Declaration() *tool.Declaration {
 		OutputSchema: t.outputSchema,
 	}
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*mcpTool) ToolOrigin() tool.Origin { return tool.OriginMCP }

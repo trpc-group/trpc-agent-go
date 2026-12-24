@@ -1314,7 +1314,7 @@ Pass 2 默认是关闭的（`0`），需要满足两个条件才会生效：(1) 
 
 此外：
 
-- 如果同时开启了 `WithAddSessionSummary(true)`，并且压完后请求仍接近 context window，会在 LLM 调用前同步执行一次 `CreateSessionSummary(...)` 并重建 request
+- 如果同时开启了 `WithAddSessionSummary(true)`，并且压完后请求仍接近 context window，会在 LLM 调用前同步执行一次 `CreateSessionSummary(...)` 并重建 request。触发判断的请求估算包含消息和可见工具声明（`req.Tools`）
 - 模型层的 token tailoring 仍然作为最后兜底。它按消息轮次裁剪，因此恢复片段应保持足够小，避免在最后的模型请求中被整体挤出
 - LLM 调用前摘要触发和自动摘要检查的请求计数，优先采用 agent 显式设置的
   `WithContextCompactionTokenCounter(...)`，其次是当前

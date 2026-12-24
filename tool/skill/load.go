@@ -203,3 +203,6 @@ func (t *LoadTool) stateDelta(
 var _ tool.Tool = (*LoadTool)(nil)
 var _ tool.CallableTool = (*LoadTool)(nil)
 var _ stateDeltaProvider = (*LoadTool)(nil)
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*LoadTool) ToolOrigin() tool.Origin { return tool.OriginSkill }

@@ -13,6 +13,7 @@ import (
 	"context"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -36,6 +37,7 @@ func contextWithModelRetryCallbacks(
 	flow *Flow,
 	invocation *agent.Invocation,
 	callModel model.Model,
+	recorder *contextusage.Recorder,
 ) context.Context {
 	binder, ok := callModel.(modelRetryCallbackBinder)
 	if ctx == nil || flow == nil || !ok {
@@ -47,12 +49,16 @@ func contextWithModelRetryCallbacks(
 			callbackCtx context.Context,
 			req *model.Request,
 		) (context.Context, *model.Response, error) {
-			return flow.runBeforeModelCallbacks(
+			next, resp, err := flow.runBeforeModelCallbacks(
 				callbackCtx,
 				invocation,
 				req,
 				callModel,
 			)
+			if err == nil && resp == nil && next.Err() == nil {
+				recorder.PrepareRetry(next, req)
+			}
+			return next, resp, err
 		},
 		func(
 			callbackCtx context.Context,

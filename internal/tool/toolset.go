@@ -159,11 +159,31 @@ func ApplyDeclarations(base []tool.Tool, declarations []tool.Declaration) []tool
 	return out
 }
 
-// ResolveDeclaration unwraps framework declaration overlays.
+// originWrapper is the transparent wrapper returned by tool.WithOrigin.
+type originWrapper interface {
+	tool.OriginProvider
+	Original() tool.Tool
+	IsToolOriginWrapper()
+}
+
+func isNilTool(t any) bool {
+	if t == nil {
+		return true
+	}
+	value := reflect.ValueOf(t)
+	return value.Kind() == reflect.Pointer && value.IsNil()
+}
+
+// ResolveDeclaration unwraps framework declaration and origin overlays.
 func ResolveDeclaration(t tool.Tool) tool.Tool {
 	switch current := t.(type) {
 	case nil:
 		return nil
+	case originWrapper:
+		if isNilTool(current) {
+			return nil
+		}
+		return ResolveDeclaration(current.Original())
 	case declarationWrapper:
 		return ResolveDeclaration(current.originalTool())
 	default:
@@ -177,9 +197,13 @@ func ResolveSemantic(t tool.Tool) tool.Tool {
 	switch current := t.(type) {
 	case nil:
 		return nil
+	case originWrapper:
+		if isNilTool(current) {
+			return nil
+		}
+		return ResolveSemantic(current.Original())
 	case declarationWrapper:
-		value := reflect.ValueOf(current)
-		if value.Kind() == reflect.Pointer && value.IsNil() {
+		if isNilTool(current) {
 			return nil
 		}
 		return ResolveSemantic(current.originalTool())
@@ -208,6 +232,11 @@ func (t *declarationTool) ShouldDefer(ctx context.Context) bool {
 }
 
 func (t *declarationTool) originalTool() tool.Tool {
+	return t.base
+}
+
+// Original returns the wrapped tool so origin and capability lookups reach it.
+func (t *declarationTool) Original() tool.Tool {
 	return t.base
 }
 

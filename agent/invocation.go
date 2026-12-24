@@ -1327,6 +1327,11 @@ type RunOptions struct {
 	// process-wide model registry.
 	ModelContextWindow int
 
+	// ContextWindowUsageCallback opts into per-call observation. See WithContextWindowUsage.
+	ContextWindowUsageCallback func(context.Context, ContextWindowUsage) `json:"-"`
+	// ContextWindowTokenCounter optionally estimates input for ContextWindowUsageCallback.
+	ContextWindowTokenCounter model.TokenCounter `json:"-"`
+
 	// ModelRequestExtraFields contains provider-specific top-level request body
 	// fields for model calls made during this run.
 	//

@@ -192,17 +192,29 @@ func emitLatencyDiagnosticEvent(
 }
 
 type contextCompactionDecision struct {
-	shouldCompact  bool
-	tokenCount     int
+	shouldCompact bool
+	// tokenCount estimates the model-visible request input: messages plus
+	// visible tool declarations.
+	tokenCount int
+	// messageTokenCount keeps the message-only estimate so summaryview
+	// RequestTokens preserves its existing message-projection semantics.
+	messageTokenCount int
+	// toolTokenCount estimates the visible tool declaration tokens included in
+	// tokenCount.
+	toolTokenCount int
 	threshold      int
 	contextWindow  int
 	thresholdBasis string
-	err            error
+	// skipReason records why compaction was skipped even if tokenCount is high.
+	skipReason string
+	err        error
 }
 
 const (
 	contextCompactionThresholdBasisContextWindow = "context_window"
 	contextCompactionThresholdBasisMinimumTokens = "minimum_tokens"
+
+	contextCompactionSkipReasonToolDeclarationsExceedWindow = "tool_declarations_exceed_context_window"
 )
 
 func contextCompactionAttrs(
@@ -221,6 +233,10 @@ func contextCompactionAttrs(
 			decision.tokenCount,
 		),
 		attribute.Int(
+			"llmflow.context_compaction.tool_token_count",
+			decision.toolTokenCount,
+		),
+		attribute.Int(
 			"llmflow.context_compaction.threshold",
 			decision.threshold,
 		),
@@ -233,6 +249,15 @@ func contextCompactionAttrs(
 			decision.thresholdBasis,
 		),
 	)
+	if decision.skipReason != "" {
+		attrs = append(
+			attrs,
+			attribute.String(
+				"llmflow.context_compaction.skip_reason",
+				decision.skipReason,
+			),
+		)
+	}
 	return attrs
 }
 

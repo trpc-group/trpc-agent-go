@@ -1892,3 +1892,6 @@ func convertMapToToolSchema(schema map[string]any) *tool.Schema {
 	}
 	return result
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*Tool) ToolOrigin() tool.Origin { return tool.OriginSubAgent }

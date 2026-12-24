@@ -1491,6 +1491,79 @@ multiAgent := chainagent.New("pipeline",
 r := runner.NewRunner("multi-app", multiAgent)
 ```
 
+## Observe context usage per model call
+
+```go
+option := agent.WithContextWindowUsage(nil, func(_ context.Context, u agent.ContextWindowUsage) {
+    if data, err := json.Marshal(u); err == nil {
+        fmt.Println(string(data))
+    }
+})
+events, err := r.Run(ctx, userID, sessionID, message, option)
+```
+
+Collection is off by default. Pass this option to `Runner.Run`, handle errors
+and drain the event stream as usual.
+A nil observer disables collection. LLM Flow calls the observer synchronously
+once per logical model call, skipping short circuits. Streaming chunks are not
+summed. Use concurrency-safe counters and observers across runs. Snapshots
+contain identifiers and counts and can be retained by the observer.
+
+After model selection, each call resolves one counter in this order:
+
+1. A non-nil `counter` in `agent.WithContextWindowUsage(counter, observe)`
+   overrides the counter for observation only.
+2. Otherwise, use the selected model's explicit `WithTokenCounter` setting,
+   even if tailoring is disabled. An implicit tailoring default does not count.
+3. If the model has no counter or returns nil, use the process default set by
+   `summary.SetTokenCounter`, initially `model.NewSimpleTokenCounter()`.
+
+To supply your own `model.TokenCounter`, implement `CountTokens` and
+`CountTokensRange` (half-open range `[start, end)`) and pass the instance as
+the first argument. Treat messages as read-only. Custom models may implement
+`model.TokenCounterProvider` with `TokenCounter() model.TokenCounter`.
+Counting errors mark the snapshot `Incomplete` rather than mixing counters.
+
+- `PromptTokens` preserves the reported input. `InputTokens` includes cache
+  reads and writes when their accounting is known. Ambiguous cache accounting
+  leaves the normalized count unset.
+- `EstimatedTotal` independently counts messages and visible tool declarations
+  after callbacks, before adapter conversion and tailoring. `WindowRatio` uses
+  `InputTokens` when available and otherwise the estimate. Set the window with
+  `agent.WithModelContextWindow` or use model resolution. An unknown window
+  leaves ratios unset.
+- `InputTokenDelta` is `InputTokens - EstimatedTotal` when both are known.
+  Positive values mean underestimation, negative values overestimation.
+  The gap can reflect protocol formatting, tokenization or tailoring.
+- `Segments` estimates system prompts, rules, skills, conversation, tools and
+  plugin contributions locally. Their sum can differ from the aggregate.
+  Provider usage never rescales segments. Custom tools can implement
+  `ToolOrigin() tool.Origin` to supply an origin, or wrap any tool with
+  `tool.WithOrigin`. Built-in tools use the `tool.Origin*` constants. The
+  fallback is `tool.OriginUnknown`.
+- `tools` counts declarations. `conversation/tool_result` groups results by
+  tool name and excludes them from `history`. `skills/skills_loaded` groups
+  bodies and selected docs by skill, including materialized tool results.
+  `skills/skills_overview` names fully rendered default entries. Shared
+  guidance, truncated lists and custom rendering have no `Name`.
+- `conversation/current_input` tracks the current user input even when Runner
+  has already persisted it. Earlier turns and seeded history stay in `history`.
+- Named `BeforeModel` plugins report net growth for inserted messages and
+  text added before or after existing content. Replacing or removing content
+  marks the snapshot `Incomplete`. Segments retain their write-time estimates
+  and the aggregate is computed from the final framework request.
+- `Tailored` indicates adapter-reported tailoring. `Incomplete` flags detected
+  rewrites, counting errors or ambiguous usage. Custom processor writes may
+  appear only in the aggregate estimate.
+
+A model wrapper that retries through the framework callbacks still produces
+one snapshot per logical call. The estimate uses the last retry request after
+callbacks. Because a retry can replace messages, the snapshot keeps only the
+recounted tool segments and sets `Incomplete`. Retries internal to an adapter
+that bypass these callbacks are invisible to the framework.
+
+Observation leaves budgets and compaction unchanged.
+
 ## 📊 Event Processing
 
 ### Completion Semantics

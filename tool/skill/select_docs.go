@@ -314,3 +314,6 @@ func (t *SelectDocsTool) outReplace(
 	}
 	return out
 }
+
+// ToolOrigin identifies the declaration source for context usage estimates.
+func (*SelectDocsTool) ToolOrigin() tool.Origin { return tool.OriginSkill }

@@ -137,13 +137,15 @@ func WithContextWindow(tokens int) Option {
 	}
 }
 
-// WithTokenCounter sets the TokenCounter used for token tailoring.
+// WithTokenCounter shares a counter between tailoring and opt-in context usage
+// estimates. Nil is ignored. The implicit SimpleTokenCounter is for tailoring only.
 func WithTokenCounter(counter model.TokenCounter) Option {
 	return func(opts *options) {
 		if counter == nil {
 			return
 		}
 		opts.tokenCounter = counter
+		opts.tokenCounterConfigured = true
 	}
 }
 

@@ -1851,7 +1851,15 @@ When `WithEnableContextCompaction(true)` is enabled, the framework applies promp
 - Pass 1 placeholders and Pass 2 truncation markers include recovery hints such as `event_id`, `tool_call_id`, and `tool_name`. When the framework merges separately stored results for a model request, each result keeps its original `event_id`. Pass 0 policy placeholders omit these hints.
 - With `WithEnableOnDemandSession(true)` and a backend that implements `session.WindowService`, pass both `event_id` and `tool_call_id` from the hint to `session_load` to select that result. Use `content_offset` and `content_limit` to read a slice.
 - Pass 2 skips tool results returned by `session_load` itself. This prevents recovered slices from being silently compacted again; `session_load` output size is controlled by its own window parameters and `content_limit`, so very large results should be reloaded in slices instead of as one full payload.
-- If `WithAddSessionSummary(true)` is also enabled and the rebuilt request still approaches the model context window, the framework performs one synchronous `CreateSessionSummary(...)` retry before calling the model.
+- With `WithAddSessionSummary(true)`, the framework checks the final messages
+  and visible tool declarations (`req.Tools`) after `BeforeModel` and before
+  calling the model. A callback that returns a response skips this check.
+  If tool counting fails while the request is live, only messages count.
+- At the threshold, the framework calls `CreateSessionSummary(...)` at most
+  once and rebuilds history. It preserves tools, request parameters and
+  identifiable message edits without rerunning callbacks. If a callback
+  rewrites history in a way that prevents a safe rebuild, the framework skips
+  this synchronous summary to avoid restoring removed or redacted content.
 - Model-layer token tailoring remains the final fallback. It trims whole message rounds, so keep recovered slices small enough that they still fit in the final provider request.
 - Request-size estimates for the pre-LLM summary trigger and automatic summary
   checks use the agent's `WithContextCompactionTokenCounter(...)` when set,

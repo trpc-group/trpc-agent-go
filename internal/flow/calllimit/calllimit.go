@@ -80,8 +80,7 @@ func RecordLLMCall(invocation *agent.Invocation, limit int) bool {
 }
 
 // PreviewForLLM reports the finalization instruction that the next allowed
-// LLM call would activate without advancing call-limit state. Framework code
-// uses the preview only to budget the transient instruction before the call.
+// LLM call would activate without advancing call-limit state.
 func PreviewForLLM(
 	invocation *agent.Invocation,
 	limit int,

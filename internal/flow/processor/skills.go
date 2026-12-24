@@ -23,6 +23,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonutils"
 	"trpc.group/trpc-go/trpc-agent-go/internal/skillprofile"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -437,6 +438,7 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 		attribute.Int(processorAttrSkillSelectedCount, len(loaded)),
 	)
 	var lb strings.Builder
+	meter := contextusage.For(ctx, req)
 	for _, name := range loaded {
 		sk, err := skill.GetForContext(loadCtx, repo, name)
 		if err != nil || sk == nil {
@@ -448,6 +450,7 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 			)
 			continue
 		}
+		start := lb.Len()
 		if sk.Body != "" {
 			lb.WriteString("\n[Loaded] ")
 			lb.WriteString(name)
@@ -471,6 +474,9 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 			if docText := p.buildDocsText(sk, sel); docText != "" {
 				lb.WriteString(docText)
 			}
+		}
+		if meter != nil {
+			meter.Skill(ctx, "skills_loaded", name, lb.String()[start:])
 		}
 	}
 	if loadStarted {
@@ -901,6 +907,40 @@ func (p *SkillsRequestProcessor) maybeOffloadLoadedSkills(
 	))
 }
 
+// Record byte boundaries while rendering, but only charge sections if the
+// overview or fallback is actually inserted. Shared text has no skill name.
+type skillSection struct {
+	name       string
+	start, end int
+}
+
+type skillUsage struct {
+	meter    *contextusage.Recorder
+	sections []skillSection
+}
+
+func (u *skillUsage) mark(name string, start, end int) {
+	if u.meter != nil {
+		u.sections = append(u.sections, skillSection{name, start, end})
+	}
+}
+
+func (u *skillUsage) record(ctx context.Context, source, text string, offset int) {
+	if u.meter == nil {
+		return
+	}
+	pos := 0
+	for _, section := range u.sections {
+		start := offset + section.start
+		// The fallback renderer trims the final newline.
+		end := min(offset+section.end, len(text))
+		u.meter.Skill(ctx, source, "", text[pos:start])
+		u.meter.Skill(ctx, source, section.name, text[start:end])
+		pos = end
+	}
+	u.meter.Skill(ctx, source, "", text[pos:])
+}
+
 func (p *SkillsRequestProcessor) injectOverview(
 	ctx context.Context,
 	inv *agent.Invocation,
@@ -935,9 +975,16 @@ func (p *SkillsRequestProcessor) injectOverview(
 	rendered, truncated := p.applyOverviewCap(sums)
 	flags := p.toolFlagsForInvocation(inv)
 	protocol := p.protocolGuidanceText(flags)
-	availableSkills := p.availableSkillsText(summaryCtx, inv, repo, sums, rendered, truncated, flags, topRecommendation)
+	usage := skillUsage{meter: contextusage.For(ctx, req)}
+	availableSkills := p.availableSkillsText(summaryCtx, inv, repo, sums, rendered, truncated, flags, topRecommendation, &usage)
 	overview, prepend := p.defaultOverviewText(flags, availableSkills, protocol)
-	p.mergeOverview(req, overview, prepend)
+	if p.mergeOverview(req, overview, prepend) && usage.meter != nil {
+		offset := 0
+		if prepend {
+			offset = len(overview) - len(availableSkills)
+		}
+		usage.record(ctx, "skills_overview", overview, offset)
+	}
 }
 
 func (p *SkillsRequestProcessor) availableSkillsText(
@@ -947,6 +994,7 @@ func (p *SkillsRequestProcessor) availableSkillsText(
 	sums, rendered, truncated []skill.Summary,
 	flags skillprofile.Flags,
 	topRecommendation string,
+	usage *skillUsage,
 ) string {
 	if renderer := availableSkillsRendererFromInvocation(inv); renderer != nil {
 		return normalizeSkillsOverviewText(
@@ -970,8 +1018,10 @@ func (p *SkillsRequestProcessor) availableSkillsText(
 		}
 	}
 	for _, s := range rendered {
+		start := b.Len()
 		fmt.Fprintf(&b, "- %s: %s%s\n", s.Name, s.Description,
 			p.skillOverviewSuffix(ctx, repo, s.Name))
+		usage.mark(s.Name, start, b.Len())
 	}
 	writeTruncatedTail(&b, truncated)
 	return b.String()
@@ -1063,9 +1113,9 @@ func (p *SkillsRequestProcessor) mergeOverview(
 	req *model.Request,
 	overview string,
 	prepend bool,
-) {
+) bool {
 	if req == nil || overview == "" {
-		return
+		return false
 	}
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
@@ -1082,11 +1132,13 @@ func (p *SkillsRequestProcessor) mergeOverview(
 			} else {
 				sys.Content = overview
 			}
+			return true
 		}
-		return
+		return false
 	}
 	msg := model.NewSystemMessage(overview)
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	return true
 }
 
 // applyOverviewCap splits the available summaries into a "rendered"

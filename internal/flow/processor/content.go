@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/fileref"
 	iflow "trpc.group/trpc-go/trpc-agent-go/internal/flow"
@@ -703,7 +704,8 @@ func (p *ContentRequestProcessor) ProcessRequest(
 	skipHistory := cfg.includeMode == "none"
 
 	p.injectInjectedContextMessages(invocation, req)
-	p.injectFewShotMessages(invocation, req)
+	contextusage.Conversation(ctx, req, "injected_context", invocation.RunOptions.InjectedContextMessages)
+	p.injectFewShotMessages(ctx, invocation, req)
 	// Append per-filter messages from session events when allowed.
 	needToAddInvocationMessage, modelVisibleView := p.appendSessionMessages(
 		ctx,
@@ -721,6 +723,7 @@ func (p *ContentRequestProcessor) ProcessRequest(
 		)
 		msg = annotateUserMessageWithAttachedFiles(msg)
 		req.Messages = append(req.Messages, msg)
+		contextusage.Conversation(ctx, req, "current_input", req.Messages[len(req.Messages)-1:])
 		log.DebugfContext(
 			ctx,
 			"Content request processor: added invocation message with "+
@@ -730,6 +733,7 @@ func (p *ContentRequestProcessor) ProcessRequest(
 	}
 
 	p.injectLateContextMessages(invocation, req)
+	contextusage.Conversation(ctx, req, "injected_context", invocation.RunOptions.LateContextMessages)
 	if modelVisibleView != nil {
 		modelVisibleView.ContentRequestLength = len(req.Messages)
 		summaryview.AttachProjection(invocation, modelVisibleView)
@@ -744,7 +748,7 @@ func (p *ContentRequestProcessor) ProcessRequest(
 }
 
 func (p *ContentRequestProcessor) injectFewShotMessages(
-	invocation *agent.Invocation,
+	ctx context.Context, invocation *agent.Invocation,
 	req *model.Request,
 ) {
 	if p == nil || req == nil || p.fewShotResolver == nil {
@@ -753,6 +757,11 @@ func (p *ContentRequestProcessor) injectFewShotMessages(
 	examples := p.fewShotResolver(invocation)
 	if len(examples) == 0 {
 		return
+	}
+	if contextusage.For(ctx, req) != nil {
+		for _, group := range examples {
+			contextusage.Conversation(ctx, req, "few_shot", group)
+		}
 	}
 	req.Messages = iflow.InsertFewShotMessages(
 		req.Messages,
@@ -802,6 +811,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		summaryText,
 		userContextBlocks,
 	)
+	contextusage.Add(ctx, req, "conversation", "session_summary", summarySelection.block)
 	userContextBlocks = p.appendPreloadSessionRecallContext(
 		ctx,
 		invocation,
@@ -819,6 +829,17 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 	)
 	messages := history.messages
 
+	if meter := contextusage.For(ctx, req); meter != nil {
+		meter.RecordConversation(ctx, "history", messages, func(i int) bool {
+			if len(history.items) != len(messages) || messages[i].Role != model.RoleUser {
+				return false
+			}
+			// The runner persists the current input before building history.
+			// Seeded messages can share both its IDs and its text.
+			evt := history.items[i].EffectiveEvent
+			return isCurrentInvocationEvent(evt, invocation) && !messageorigin.IsSeedHistory(invocation, evt.ID)
+		})
+	}
 	// When user-mode injection is active for summary or preload context, prepend
 	// it as user content near history. Prefer merging into the first user
 	// history/current message so the context stays attached to the live user
@@ -970,6 +991,7 @@ func (p *ContentRequestProcessor) appendPreloadMemoryContext(
 	if memMsg == nil {
 		return userContextBlocks
 	}
+	contextusage.Add(ctx, req, "conversation", "preload_memory", memMsg.Content)
 	if p.PreloadMemoryInjectionMode == PreloadMemoryInjectionUser {
 		return appendUserContextBlock(userContextBlocks, memMsg.Content)
 	}
@@ -1015,6 +1037,7 @@ func (p *ContentRequestProcessor) appendPreloadSessionRecallContext(
 	if recallMsg == nil {
 		return userContextBlocks
 	}
+	contextusage.Add(ctx, req, "conversation", "session_recall", recallMsg.Content)
 	if p.PreloadSessionRecallInjectionMode == PreloadSessionRecallInjectionUser {
 		return appendUserContextBlock(userContextBlocks, recallMsg.Content)
 	}

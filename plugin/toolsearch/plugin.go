@@ -258,11 +258,11 @@ func (p *Plugin) registerToolbox(name, description string, tools []tool.Tool) {
 
 // createSearchTool creates the tool_search function tool.
 func (p *Plugin) createSearchTool() tool.Tool {
-	return function.NewFunctionTool(
+	return tool.WithOrigin(function.NewFunctionTool(
 		p.searchTools,
 		function.WithName(toolSearchToolName),
 		function.WithDescription(p.baseSearchDescription()),
-	)
+	), tool.OriginPlugin)
 }
 
 // baseSearchDescription returns the tool_search description matching the
@@ -279,7 +279,7 @@ func (p *Plugin) baseSearchDescription() string {
 // tools loaded through tool_search. It is only injected when the invocation
 // mode is DispatchToolCalls.
 func (p *Plugin) createCallTool() tool.Tool {
-	return function.NewFunctionTool(
+	return tool.WithOrigin(function.NewFunctionTool(
 		p.callToolFn,
 		function.WithName(callToolToolName),
 		function.WithDescription(callToolDescription),
@@ -302,7 +302,7 @@ func (p *Plugin) createCallTool() tool.Tool {
 		// so an explicit output schema is required; otherwise the framework panics
 		// generating a schema from the nil reflect type.
 		function.WithOutputSchema(&tool.Schema{Type: "object", Description: "Result returned by the invoked tool."}),
-	)
+	), tool.OriginPlugin)
 }
 
 // callToolInput is the call_tool input.
@@ -737,6 +737,11 @@ func (t *searchToolWithDynamicDesc) Declaration() *tool.Declaration {
 	decl := *baseDecl
 	decl.Description = t.description
 	return &decl
+}
+
+// Original returns the wrapped tool so origin lookups reach it.
+func (t *searchToolWithDynamicDesc) Original() tool.Tool {
+	return t.base
 }
 
 // Call forwards the invocation to the underlying tool_search implementation.
