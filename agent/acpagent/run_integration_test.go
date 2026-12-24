@@ -30,6 +30,126 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
 
+func TestRunDisconnectedProcessIsRetiredAndNextRunRestores(t *testing.T) {
+	t.Parallel()
+	requestLog := t.TempDir() + "/requests"
+	acpAgent := newHelperAgentWithOptions(t, "load_disconnect_once", io.Discard, false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_DISCONNECT_MARKER="+t.TempDir()+"/disconnected", "ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+	)
+	service := inmemory.NewSessionService()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "disconnected"}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("hello")
+	binding, err := acpAgent.acquireSession(integrationContext(t), invocation)
+	require.NoError(t, err)
+	otherKey := session.Key{AppName: "app", UserID: "other-user", SessionID: "other"}
+	other := newSessionInvocation(t, service, otherKey)
+	otherBinding, err := acpAgent.acquireSession(integrationContext(t), other)
+	require.NoError(t, err)
+	before := loadSessionState(t, service, invocation.Session)
+	out, err := acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	got := collectEventsBounded(t, out)
+	require.NotEmpty(t, got)
+	require.True(t, got[len(got)-1].IsError())
+	requireProcessDone(t, binding.process)
+	require.True(t, binding.retired.Load())
+	require.True(t, otherBinding.retired.Load())
+	require.Nil(t, acpAgent.sessions.lookup(key))
+	require.Nil(t, acpAgent.sessions.lookup(otherKey))
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	out, err = acpAgent.Run(integrationContext(t), invocation)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, out))
+	restored := acpAgent.sessions.lookup(key)
+	require.Equal(t, binding.id, restored.id)
+	require.NotSame(t, binding.process, restored.process)
+	require.Equal(t, uint64(2), restored.generation)
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	methods := readHelperRequests(t, requestLog)
+	require.Equal(t, 2, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+	require.Equal(t, 2, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+	require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+}
+
+func TestRunPromptUnknownSessionRetiresBindingWithoutReplay(t *testing.T) {
+	for _, mode := range []string{"load_success", "load_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			requestLog := t.TempDir() + "/requests"
+			acpAgent := newHelperAgentWithOptions(t, mode, io.Discard, false,
+				WithAuthMethodSelectorFunc(agentLoginSelector()),
+				WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+			)
+			service := inmemory.NewSessionService()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "unknown"}
+			invocation := newSessionInvocation(t, service, key)
+			invocation.Message = model.NewUserMessage("hello")
+			binding, err := acpAgent.acquireSession(integrationContext(t), invocation)
+			require.NoError(t, err)
+			before := loadSessionState(t, service, invocation.Session)
+			_, err = binding.process.connection.CloseSession(integrationContext(t), acpsdk.CloseSessionRequest{SessionId: binding.id})
+			require.NoError(t, err)
+			out, err := acpAgent.Run(integrationContext(t), invocation)
+			require.NoError(t, err)
+			got := collectEventsBounded(t, out)
+			require.NotEmpty(t, got)
+			require.True(t, got[len(got)-1].IsError())
+			require.Contains(t, got[len(got)-1].Error.Message, "Resource not found")
+			require.True(t, binding.retired.Load())
+			require.Nil(t, acpAgent.sessions.lookup(key))
+			require.Same(t, binding.process, acpAgent.connections.currentProcess())
+			require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+			methods := readHelperRequests(t, requestLog)
+			require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+			require.Zero(t, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+			out, err = acpAgent.Run(integrationContext(t), invocation)
+			if mode == "load_success" {
+				require.NoError(t, err)
+				requirePromptSuccess(t, collectEventsBounded(t, out))
+				require.Equal(t, binding.id, acpAgent.sessions.lookup(key).id)
+			} else {
+				require.Error(t, err)
+				require.NotNil(t, model.ResponseErrorFromError(err, "agent_run_error").Code)
+				require.Equal(t, ErrorCodeSessionUnknown, *model.ResponseErrorFromError(err, "agent_run_error").Code)
+				require.Nil(t, out)
+				require.Nil(t, acpAgent.sessions.lookup(key))
+			}
+			require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+			methods = readHelperRequests(t, requestLog)
+			require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+			require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+			wantPrompts := 2
+			if mode == "load_unknown" {
+				wantPrompts = 1
+			}
+			require.Equal(t, wantPrompts, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+		})
+	}
+}
+
+func TestRunPromptRejectionKeepsBinding(t *testing.T) {
+	t.Parallel()
+	acpAgent := newHelperAgentWithOptions(t, "load_prompt_error", io.Discard, false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+	)
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "rejected"}
+	invocation := newSessionInvocation(t, inmemory.NewSessionService(), key)
+	invocation.Message = model.NewUserMessage("hello")
+	binding, err := acpAgent.acquireSession(integrationContext(t), invocation)
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		out, err := acpAgent.Run(integrationContext(t), invocation)
+		require.NoError(t, err)
+		got := collectEventsBounded(t, out)
+		require.NotEmpty(t, got)
+		require.True(t, got[len(got)-1].IsError())
+		require.Contains(t, got[len(got)-1].Error.Message, "Invalid params")
+		require.Same(t, binding, acpAgent.sessions.lookup(key))
+		require.False(t, binding.retired.Load())
+	}
+}
+
 const integrationTestTimeout = 5 * time.Second
 
 func TestRunSendsAdvertisedPromptBlocks(t *testing.T) {

@@ -102,6 +102,11 @@ Runner 保存 Agent 同步返回的错误事件时也保留该码，但仍同步
 业务按 `Code` 判断，不解析 `Message`。工作区/授权校验、其他绑定冲突、进程启动、
 首次创建和 prompt 执行错误不赋予恢复错误码；错误码不触发自动重试、新建或 prompt 重放。
 
+`session/prompt` 返回 Unknown Session（`-32002`）时，本次 Run 返回 prompt 错误，
+仅移除对应本地 binding，保留持久化身份与工作区元数据。下一次 Run 必须 resume/load
+原身份；恢复失败使用上述结构化错误码。失败的 prompt 不会自动重放，其他 prompt
+拒绝错误仍保留 binding。
+
 启动指纹缺失或不匹配时，在启动进程前返回 `ErrSessionLaunchMismatch`，不清除或覆盖
 原身份。launch fingerprint 包含 command、args、work directory prefix 及合并后的
 `KEY=VALUE` 环境变量覆盖项，环境变量值只进入哈希，不写入 Session 状态。上述两类
@@ -240,6 +245,8 @@ Session 可以共享实例，由应用负责。如果调用方需要独立文件
 替代进程启动。`Close` 同样等待退役进程：先等待最多五秒正常退出，强制取消后再等待
 最多五秒。超过正常退出时限就返回包含 `context.DeadlineExceeded` 的错误，即使随后
 强制取消成功；仍无法确认退出则在第二次等待后返回，Agent 保持关闭。
+ACP 协议断连时，即使子进程仍存活，也会退役共享进程、清理其全部本地 Session
+binding，并使活跃 turn 失败。后续请求仍须等待退出屏障，再严格恢复原身份。
 上述检查覆盖 ACP 直接子进程及本地绑定清理，不保证 Server 的后代进程或后台工具退出。
 
 框架 Session Service 持久化 ACP Session ID，不会同时持久化外部 Agent 的文件、登录
@@ -349,6 +356,11 @@ metadata。仅当登录成功时返回 nil；随后适配器会重试被中断�
 `session/new`、`session/load`、`session/resume` 以及本次获取所需的认证。它不会改变
 单个调用方的等待时长，调用方仍由自己的 context 控制。超时结束后，后续调用可以重新
 发起获取。如果交互式 Terminal 认证可能需要更长时间，应调大该超时。
+
+普通 RPC 超时仍保留进程。如果获取或其共享认证在取消后 100 毫秒仍未结束，框架会
+关闭 stdin 并取消共享进程，解除 SDK 的阻塞写入。初始化采用相同规则。共享进程退役
+也会影响该进程上的其他 Session；后续请求等待清理并恢复原持久化身份。单个获取
+等待者取消不会打断共享获取。业务回调须响应其 context 取消。
 
 ## 工具权限
 

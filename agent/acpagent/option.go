@@ -136,8 +136,10 @@ func WithInitializeTimeout(timeout time.Duration) Option {
 //
 // It does not control how long an individual caller waits; caller contexts
 // remain independent. The timeout includes session/new, session/load,
-// session/resume, and any authentication required by that acquisition. A
-// non-positive timeout is rejected during construction.
+// session/resume, and any authentication required by that acquisition. If an
+// operation still blocks after a short cancellation grace, the shared process
+// is retired to release transport writes, affecting its other sessions too.
+// A non-positive timeout is rejected during construction.
 func WithSessionAcquireTimeout(timeout time.Duration) Option {
 	return func(options *options) {
 		options.sessionAcquireTimeout = timeout

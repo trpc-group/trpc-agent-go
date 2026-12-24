@@ -655,6 +655,9 @@ func (a *ACPAgent) runPrompt(
 			}
 		case result := <-promptResults:
 			promptCompleted = true
+			if isUnknownSessionError(result.err) {
+				a.sessions.remove(session.key, session)
+			}
 			if ctx.Err() != nil {
 				terminalErr = promptContextError(ctx)
 				return

@@ -179,6 +179,8 @@ func (m *connectionManager) authenticateWithMeta(
 			defer cancelDeadline()
 			authCtx = deadlineCtx
 		}
+		stopInterrupt := m.interruptStalledOperation(authCtx, process)
+		defer stopInterrupt()
 		return nil, m.performAgentAuthenticationWithMeta(authCtx, process, operation, challenge)
 	})
 	select {

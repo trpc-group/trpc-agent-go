@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,9 +24,136 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
+
+func TestAcquireSessionTimeoutInterruptsBlockedWriteAndAllowsRecovery(t *testing.T) {
+	t.Parallel()
+	requestLog := t.TempDir() + "/requests"
+	var padded atomic.Bool
+	acpAgent := newHelperAgentWithOptions(t, "load_block_read_once", io.Discard, false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_BLOCK_READ_MARKER="+t.TempDir()+"/blocked", "ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+		WithSessionAcquireTimeout(100*time.Millisecond),
+		WithMetaProviderFunc(func(ctx context.Context, request MetaRequest) (map[string]any, error) {
+			if request.Operation == MetaOperationSessionNew && !padded.Swap(true) {
+				return map[string]any{"padding": strings.Repeat("x", 1024*1024)}, nil
+			}
+			return nil, nil
+		}),
+	)
+	ctx := integrationContext(t)
+	first, err := acpAgent.connections.connect(ctx)
+	require.NoError(t, err)
+	invocation := newSessionInvocation(t, inmemory.NewSessionService(), session.Key{
+		AppName: "app", UserID: "user", SessionID: "blocked-write",
+	})
+	started := time.Now()
+	_, err = acpAgent.acquireSession(ctx, invocation)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(started), time.Second)
+	requireProcessDone(t, first)
+	require.Nil(t, acpAgent.connections.currentProcess())
+	require.Nil(t, acpAgent.sessions.lookup(session.Key{AppName: "app", UserID: "user", SessionID: "blocked-write"}))
+	_, exists := invocation.Session.GetState(newACPSessionStateKeys("acp-helper").sessionID)
+	require.False(t, exists)
+	binding, err := acpAgent.acquireSession(ctx, invocation)
+	require.NoError(t, err)
+	require.NotSame(t, first, binding.process)
+	require.Equal(t, uint64(2), binding.generation)
+	other := newSessionInvocation(t, invocation.SessionService, session.Key{
+		AppName: "app", UserID: "other-user", SessionID: "other-session",
+	})
+	otherBinding, err := acpAgent.acquireSession(ctx, other)
+	require.NoError(t, err)
+	require.Same(t, binding.process, otherBinding.process)
+	require.Equal(t, 2, countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionNew))
+}
+
+func TestAcquireSessionRecoveryTimeoutInterruptsBlockedWrite(t *testing.T) {
+	t.Parallel()
+	var padded atomic.Bool
+	requestLog := t.TempDir() + "/requests"
+	acpAgent := newHelperAgentWithOptions(t, "load_block_read_once", io.Discard, false,
+		WithEnv("ACP_HELPER_BLOCK_READ_MARKER="+t.TempDir()+"/blocked", "ACP_HELPER_REQUEST_LOG="+requestLog),
+		WithSessionAcquireTimeout(100*time.Millisecond),
+		WithMetaProviderFunc(func(ctx context.Context, request MetaRequest) (map[string]any, error) {
+			if request.Operation == MetaOperationSessionLoad && !padded.Swap(true) {
+				return map[string]any{"padding": strings.Repeat("x", 1024*1024)}, nil
+			}
+			return nil, nil
+		}),
+	)
+	service := inmemory.NewSessionService()
+	invocation := newSessionInvocation(t, service, session.Key{AppName: "app", UserID: "user", SessionID: "blocked-load"})
+	setPersistedSessionState(t, acpAgent, invocation.Session, "original-session")
+	keys := newACPSessionStateKeys(acpAgent.config.Name)
+	state := session.StateMap{}
+	for _, key := range []string{keys.sessionID, keys.launchFingerprint, keys.agentVersion, keys.workspaceID, keys.workspaceWorkDir} {
+		state[key], _ = invocation.Session.GetState(key)
+	}
+	require.NoError(t, service.UpdateSessionState(context.Background(), session.Key{
+		AppName: "app", UserID: "user", SessionID: "blocked-load",
+	}, state))
+	before := loadSessionState(t, service, invocation.Session)
+	ctx := integrationContext(t)
+	first, err := acpAgent.connections.connect(ctx)
+	require.NoError(t, err)
+	_, err = acpAgent.acquireSession(ctx, invocation)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	responseErr := model.ResponseErrorFromError(err, "agent_run_error")
+	require.NotNil(t, responseErr.Code)
+	require.Equal(t, ErrorCodeSessionRecoveryFailed, *responseErr.Code)
+	requireProcessDone(t, first)
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	binding, err := acpAgent.acquireSession(ctx, invocation)
+	require.NoError(t, err)
+	require.Equal(t, acpsdk.SessionId("original-session"), binding.id)
+	require.Equal(t, uint64(2), binding.generation)
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	require.Zero(t, countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionNew))
+}
+
+func TestAcquireSessionTimeoutInterruptsSharedAuthenticationWrite(t *testing.T) {
+	t.Parallel()
+	var padded atomic.Bool
+	acpAgent := newHelperAgentWithOptions(t, "load_auth_block_read_once", io.Discard, false,
+		WithAuthMethodSelectorFunc(agentLoginSelector()),
+		WithEnv("ACP_HELPER_BLOCK_READ_MARKER="+t.TempDir()+"/blocked"),
+		WithSessionAcquireTimeout(100*time.Millisecond),
+		WithMetaProviderFunc(func(ctx context.Context, request MetaRequest) (map[string]any, error) {
+			if request.Operation == MetaOperationAuthenticate && !padded.Swap(true) {
+				return map[string]any{"padding": strings.Repeat("x", 1024*1024)}, nil
+			}
+			return nil, nil
+		}),
+	)
+	ctx := integrationContext(t)
+	first, err := acpAgent.connections.connect(ctx)
+	require.NoError(t, err)
+	invocation := newSessionInvocation(t, inmemory.NewSessionService(), session.Key{AppName: "app", UserID: "user", SessionID: "blocked-auth"})
+	_, err = acpAgent.acquireSession(ctx, invocation)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	requireProcessDone(t, first)
+	// The authentication flight must terminate too, rather than leave a
+	// blocked writer behind after its acquisition waiter has returned.
+	result := first.authGroup.DoChan(authSingleflightKey, func() (any, error) { return "released", nil })
+	select {
+	case got := <-result:
+		if got.Shared {
+			require.Error(t, got.Err)
+		} else {
+			require.Equal(t, "released", got.Val)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shared authentication write did not terminate")
+	}
+	binding, err := acpAgent.acquireSession(ctx, invocation)
+	require.NoError(t, err)
+	require.NotSame(t, first, binding.process)
+}
 
 func TestAcquireSessionMapsFullKeyAndPersistsState(t *testing.T) {
 	t.Parallel()

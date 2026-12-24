@@ -143,6 +143,14 @@ func TestACPHelperProcess(t *testing.T) {
 			writeHelperResult(request.ID, response)
 			initialized = true
 			switch mode {
+			case "load_block_read_once":
+				marker := os.Getenv("ACP_HELPER_BLOCK_READ_MARKER")
+				if _, err := os.Stat(marker); os.IsNotExist(err) {
+					if err := os.WriteFile(marker, []byte("blocked"), 0o600); err != nil {
+						os.Exit(1)
+					}
+					time.Sleep(time.Hour)
+				}
 			case "extension_notification":
 				writeHelperExtensionNotification(
 					"_helper.notification",
@@ -180,6 +188,15 @@ func TestACPHelperProcess(t *testing.T) {
 			}
 			if mode == "always_auth_required" || !authenticated {
 				writeHelperError(request.ID, acpsdk.NewAuthRequired(helperAuthData()))
+				if mode == "load_auth_block_read_once" {
+					marker := os.Getenv("ACP_HELPER_BLOCK_READ_MARKER")
+					if _, err := os.Stat(marker); os.IsNotExist(err) {
+						if err := os.WriteFile(marker, []byte("blocked"), 0o600); err != nil {
+							os.Exit(1)
+						}
+						time.Sleep(time.Hour)
+					}
+				}
 				continue
 			}
 			if mode == "session_new_error" {
@@ -262,6 +279,20 @@ func TestACPHelperProcess(t *testing.T) {
 				continue
 			}
 			promptCount++
+			if mode == "load_disconnect_once" {
+				marker := os.Getenv("ACP_HELPER_DISCONNECT_MARKER")
+				if _, err := os.Stat(marker); os.IsNotExist(err) {
+					if err := os.WriteFile(marker, []byte("disconnected"), 0o600); err != nil {
+						os.Exit(1)
+					}
+					_ = os.Stdout.Close()
+					time.Sleep(time.Hour)
+				}
+			}
+			if mode == "load_prompt_error" {
+				writeHelperError(request.ID, acpsdk.NewInvalidParams("prompt rejected"))
+				continue
+			}
 			if mode == "workspace_parallel" {
 				writeHelperNotification(params.SessionId, acpsdk.UpdateAgentMessageText("started"))
 				if parallelPrompt == nil {

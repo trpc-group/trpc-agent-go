@@ -187,6 +187,8 @@ func (a *ACPAgent) acquireSession(
 			acquireTimeout,
 		)
 		defer cancelShared()
+		stopInterrupt := a.connections.interruptStalledOperation(sharedCtx, process)
+		defer stopInterrupt()
 		binding, err := a.acquireSessionOnce(sharedCtx, invocation, process, key, workspace)
 		if ctxErr := sharedCtx.Err(); ctxErr != nil {
 			if binding != nil {

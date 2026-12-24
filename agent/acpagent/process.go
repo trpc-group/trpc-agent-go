@@ -28,11 +28,14 @@ import (
 const (
 	defaultCloseTimeout     = 5 * time.Second
 	defaultProcessWaitDelay = time.Second
+	// Let context-aware RPC waits finish before interrupting a blocked SDK write.
+	defaultOperationCancelGrace = 100 * time.Millisecond
 )
 
 var (
-	errAgentClosed = errors.New("acpagent: agent is closed")
-	errProcessDone = errors.New("acpagent: process is no longer running")
+	errAgentClosed    = errors.New("acpagent: agent is closed")
+	errProcessDone    = errors.New("acpagent: process is no longer running")
+	errConnectionDone = errors.New("acpagent: protocol connection is closed")
 )
 
 type lifecycleState uint8
@@ -138,6 +141,10 @@ func (m *connectionManager) connect(ctx context.Context) (*processConnection, er
 		if m.current != nil {
 			current := m.current
 			m.mu.Unlock()
+			if current.disconnected() {
+				m.retireDisconnectedProcess(current)
+				continue
+			}
 			debugContext(
 				ctx,
 				"acpagent: reusing process",
@@ -208,7 +215,10 @@ func (m *connectionManager) connectWithStartup(
 		}
 		return nil, err
 	}
-	if err := m.initialize(startupCtx, process); err != nil {
+	stopInterrupt := m.interruptStalledOperation(startupCtx, process)
+	err = m.initialize(startupCtx, process)
+	stopInterrupt()
+	if err != nil {
 		m.stopStartedProcess(process)
 		m.mu.Lock()
 		closed := m.closed
@@ -257,6 +267,7 @@ func (m *connectionManager) publishStartedProcess(
 	m.startup = nil
 	m.state = lifecycleRunning
 	go m.wait(process)
+	go m.monitorConnection(process)
 	m.mu.Unlock()
 	infoContext(
 		ctx,
@@ -272,11 +283,86 @@ func (m *connectionManager) currentProcess() *processConnection {
 		return nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
+	current := m.current
+	closed := m.closed
+	m.mu.Unlock()
+	if closed || current == nil {
 		return nil
 	}
-	return m.current
+	if current.disconnected() {
+		m.retireDisconnectedProcess(current)
+		return nil
+	}
+	return current
+}
+
+func (p *processConnection) disconnected() bool {
+	if p.connection == nil {
+		return false
+	}
+	select {
+	case <-p.connection.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *connectionManager) monitorConnection(process *processConnection) {
+	select {
+	case <-process.done:
+	case <-process.connection.Done():
+		// EOF commonly races with cmd.Wait. Preserve natural exit diagnostics
+		// before interrupting a peer that closed its protocol but remains alive.
+		if process.failureWithin(defaultOperationCancelGrace) == nil {
+			m.retireDisconnectedProcess(process)
+		}
+	}
+}
+
+func (m *connectionManager) retireDisconnectedProcess(process *processConnection) {
+	m.mu.Lock()
+	if m.closed || m.current != process {
+		m.mu.Unlock()
+		return
+	}
+	m.current = nil
+	m.stopping = process
+	m.state = lifecycleClosing
+	m.mu.Unlock()
+	m.stopRetiredProcess(process, process.withStderr(errConnectionDone))
+}
+
+// interruptStalledOperation releases writes that the SDK cannot cancel through
+// a request context. The operation owner must call the returned function before
+// canceling its context on successful completion. A normal RPC timeout keeps
+// the process alive; only an operation still blocked after the grace is retired.
+func (m *connectionManager) interruptStalledOperation(
+	ctx context.Context,
+	process *processConnection,
+) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(defaultOperationCancelGrace)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return
+		case <-process.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		select {
+		case <-done:
+			return
+		default:
+			m.retireProcess(process, fmt.Errorf("acpagent: operation did not stop after cancellation: %w", ctx.Err()))
+		}
+	})
+	return func() {
+		close(done)
+		stop()
+	}
 }
 
 func (m *connectionManager) startProcess() (*processConnection, error) {
@@ -538,8 +624,15 @@ func (m *connectionManager) retireProcess(process *processConnection, reason err
 	}
 	m.mu.Unlock()
 
+	m.stopRetiredProcess(process, reason)
+}
+
+func (m *connectionManager) stopRetiredProcess(process *processConnection, reason error) {
 	if process.activeTurns != nil {
 		process.activeTurns.failAll(reason)
+	}
+	if m.sessions != nil {
+		m.sessions.retireProcess(process)
 	}
 	_ = process.stdin.Close()
 	process.cancel()

@@ -113,6 +113,12 @@ event does not carry the original Go error. Use `Code` rather than parsing
 startup, first creation, and prompt execution do not receive recovery codes.
 The codes do not cause automatic retries, replacements, or prompt replay.
 
+If `session/prompt` reports Unknown Session (`-32002`), the current Run returns
+the prompt error and removes only its local binding. Persisted identity and
+workspace metadata remain unchanged. The next Run must resume or load that
+identity; recovery failures use the codes above. The failed prompt is never
+automatically replayed. Other prompt rejections keep the binding available.
+
 A missing or different launch fingerprint returns `ErrSessionLaunchMismatch`
 before starting a process. It does not invalidate or overwrite the persisted
 identity. The fingerprint includes the command, arguments, working directory
@@ -304,6 +310,9 @@ and another five seconds after forced cancellation. Exceeding the graceful
 shutdown limit returns an error wrapping `context.DeadlineExceeded`, even if
 forced cancellation then confirms exit. If exit remains unconfirmed, `Close`
 returns after the second wait and the agent remains closed.
+An ACP protocol disconnect also retires the shared process, even when the
+subprocess remains alive. All its local Session bindings are retired and active
+turns fail; subsequent requests follow the same exit barrier and strict recovery.
 These checks cover the direct ACP subprocess and local binding cleanup. They do
 not guarantee termination of the Server's descendants or background tools.
 
@@ -438,6 +447,14 @@ acquisition. It does not change how long an individual caller waits: each
 caller remains bounded by its own context. After a timed-out acquisition ends,
 a later caller can start a fresh attempt. Increase the timeout when interactive
 terminal authentication may legitimately take longer.
+
+A normal RPC timeout keeps the process available. If acquisition or its shared
+authentication still blocks 100 milliseconds after cancellation, the framework
+closes stdin and cancels the shared process to release blocked SDK writes.
+Initialization uses the same interruption rule. Retiring the shared process
+affects its other Sessions too; later requests wait for cleanup and restore their
+persisted identities. Canceling one acquisition waiter does not interrupt the
+shared attempt. Application callbacks must honor their context cancellation.
 
 ## Tool permissions
 

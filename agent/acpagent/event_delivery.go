@@ -159,6 +159,9 @@ func (d *promptDelivery) run() {
 		terminalItem *promptDeliveryItem
 	)
 	for {
+		// Observe completion before polling so an observed finish always drains
+		// everything queued before it, including the terminal event.
+		finished := d.finished.Load()
 		if updateItem == nil {
 			select {
 			case item := <-d.updates:
@@ -205,7 +208,7 @@ func (d *promptDelivery) run() {
 			d.handleContextDone()
 			return
 		}
-		if d.finished.Load() {
+		if finished {
 			return
 		}
 		select {
