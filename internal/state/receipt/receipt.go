@@ -27,29 +27,75 @@ import (
 // StateKeyEventReceipts is the invocation state key used by Attach.
 const StateKeyEventReceipts = "__event_receipts__"
 
+// stateKeyBorrowed marks an attachment as non-owning: inner invocations may
+// await and acknowledge receipts on the root Runner's tracker, but Close and
+// Clear leave the tracker open so the owning Runner controls shutdown.
+const stateKeyBorrowed = "__event_receipts_borrowed__"
+
 // ErrTrackerClosed indicates the owning Runner event loop exited before
 // acknowledging a pending event receipt.
 var ErrTrackerClosed = errors.New("event receipt tracker closed")
 
+type outcome struct {
+	value any
+	err   error
+}
+
+type waiter struct {
+	claimed chan struct{}
+	done    chan struct{}
+	isClaim bool
+	settled bool
+	res     outcome
+}
+
 // Tracker coordinates error-bearing event receipts within one Runner run.
 type Tracker struct {
-	mu       sync.Mutex
-	waiters  map[string]chan error
-	closed   bool
-	closeErr error
+	mu          sync.Mutex
+	waiters     map[string]*waiter
+	closed      bool
+	closeErr    error
+	closeCtx    context.Context
+	closeCancel context.CancelCauseFunc
 }
 
 // NewTracker creates an empty receipt tracker.
 func NewTracker() *Tracker {
-	return &Tracker{}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	return &Tracker{
+		closeCtx:    ctx,
+		closeCancel: cancel,
+	}
 }
 
-// Attach binds a receipt tracker to the invocation.
+func (t *Tracker) ensureInitLocked() {
+	if t.closeCtx == nil {
+		t.closeCtx, t.closeCancel = context.WithCancelCause(context.Background())
+	}
+}
+
+// Attach binds a receipt tracker to the invocation with owning semantics.
 func Attach(inv *agent.Invocation, tracker *Tracker) {
 	if inv == nil || tracker == nil {
 		return
 	}
 	inv.SetState(StateKeyEventReceipts, tracker)
+	inv.DeleteState(stateKeyBorrowed)
+}
+
+// AttachBorrowed binds a receipt tracker to the invocation without ownership
+// so inner Clear/Close calls do not close the owning Runner's tracker.
+func AttachBorrowed(inv *agent.Invocation, tracker *Tracker) {
+	if inv == nil || tracker == nil {
+		return
+	}
+	inv.SetState(StateKeyEventReceipts, tracker)
+	inv.SetState(stateKeyBorrowed, true)
+}
+
+func isBorrowed(inv *agent.Invocation) bool {
+	borrowed, ok := agent.GetStateValue[bool](inv, stateKeyBorrowed)
+	return ok && borrowed
 }
 
 func trackerFor(inv *agent.Invocation) *Tracker {
@@ -57,25 +103,41 @@ func trackerFor(inv *agent.Invocation) *Tracker {
 	return t
 }
 
+// FromInvocation returns the tracker attached to inv, if any.
+func FromInvocation(inv *agent.Invocation) *Tracker {
+	return trackerFor(inv)
+}
+
 // IsAttached reports whether a receipt tracker is attached to the invocation.
 func IsAttached(inv *agent.Invocation) bool {
 	return trackerFor(inv) != nil
 }
 
-// Clear closes the tracker (waking any stranded waiters) and removes it from
-// the invocation.
+// Close closes the invocation's owned receipt tracker (waking any stranded
+// waiters and aborting blocked emits) without removing it from inv. Borrowed
+// attachments are left open.
+func Close(inv *agent.Invocation, err error) {
+	if inv == nil || isBorrowed(inv) {
+		return
+	}
+	if t := trackerFor(inv); t != nil {
+		t.Close(err)
+	}
+}
+
+// Clear closes the tracker (unless borrowed) and removes it from the
+// invocation.
 func Clear(inv *agent.Invocation) {
 	if inv == nil {
 		return
 	}
-	if t := trackerFor(inv); t != nil {
-		t.Close(ErrTrackerClosed)
-	}
+	Close(inv, ErrTrackerClosed)
 	inv.DeleteState(StateKeyEventReceipts)
+	inv.DeleteState(stateKeyBorrowed)
 }
 
-// Close marks the tracker closed and wakes all currently registered waiters
-// with err (defaulting to ErrTrackerClosed).
+// Close marks the tracker closed, aborts in-flight emits, and wakes all
+// currently registered waiters with err (defaulting to ErrTrackerClosed).
 func (t *Tracker) Close(err error) {
 	if t == nil {
 		return
@@ -84,54 +146,109 @@ func (t *Tracker) Close(err error) {
 		err = ErrTrackerClosed
 	}
 	t.mu.Lock()
+	t.ensureInitLocked()
 	if t.closed {
 		t.mu.Unlock()
 		return
 	}
 	t.closed = true
 	t.closeErr = err
+	cancel := t.closeCancel
 	waiters := t.waiters
 	t.waiters = nil
-	t.mu.Unlock()
-	for _, ch := range waiters {
-		select {
-		case ch <- err:
-		default:
+	for _, w := range waiters {
+		if !w.settled {
+			w.settled = true
+			w.res = outcome{err: err}
+			close(w.done)
 		}
 	}
+	t.mu.Unlock()
+	cancel(err)
+}
+
+// Claim marks eventID as picked up by Runner, starting the processing budget
+// for the waiter. It returns false if no unsettled waiter exists for eventID.
+func Claim(inv *agent.Invocation, eventID string) bool {
+	t := trackerFor(inv)
+	if t == nil || eventID == "" {
+		return false
+	}
+	return t.Claim(eventID)
+}
+
+// Claim marks eventID as claimed on this tracker.
+func (t *Tracker) Claim(eventID string) bool {
+	if t == nil || eventID == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := t.waiters[eventID]
+	if w == nil || w.settled {
+		return false
+	}
+	if !w.isClaim {
+		w.isClaim = true
+		close(w.claimed)
+	}
+	return true
 }
 
 // Acknowledge completes a registered event receipt after Runner finishes
-// processing the event. Late or duplicate acknowledgements are non-blocking
-// no-ops.
-func Acknowledge(inv *agent.Invocation, eventID string, err error) {
+// internal processing. It returns true iff this acknowledgement won the
+// single-settlement race (false if timed out, canceled, closed, or absent).
+func Acknowledge(inv *agent.Invocation, eventID string, err error) bool {
+	return AcknowledgeValue(inv, eventID, nil, err)
+}
+
+// AcknowledgeValue completes a registered event receipt with an optional
+// verified payload value and error. It returns true iff this acknowledgement
+// won the single-settlement race.
+func AcknowledgeValue(
+	inv *agent.Invocation,
+	eventID string,
+	value any,
+	err error,
+) bool {
 	t := trackerFor(inv)
 	if t == nil || eventID == "" {
-		return
+		return false
 	}
-	t.Acknowledge(eventID, err)
+	return t.AcknowledgeValue(eventID, value, err)
 }
 
 // Acknowledge completes the registered receipt for eventID on this tracker.
-func (t *Tracker) Acknowledge(eventID string, err error) {
+func (t *Tracker) Acknowledge(eventID string, err error) bool {
+	return t.AcknowledgeValue(eventID, nil, err)
+}
+
+// AcknowledgeValue completes the registered receipt for eventID with an
+// optional payload value and error.
+func (t *Tracker) AcknowledgeValue(
+	eventID string,
+	value any,
+	err error,
+) bool {
 	if t == nil || eventID == "" {
-		return
+		return false
 	}
 	t.mu.Lock()
-	ch := t.waiters[eventID]
-	delete(t.waiters, eventID)
-	t.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- err:
-		default:
-		}
+	defer t.mu.Unlock()
+	w := t.waiters[eventID]
+	if w == nil || w.settled {
+		return false
 	}
+	w.settled = true
+	w.res = outcome{value: value, err: err}
+	delete(t.waiters, eventID)
+	close(w.done)
+	return true
 }
 
 // EmitAndWait registers a receipt waiter keyed by evt.ID before emitting evt,
 // marks evt.RequiresCompletion, emits evt, and waits for Runner's receipt,
-// context cancellation, or timeout.
+// context cancellation, tracker closure, or post-claim processing timeout.
 func EmitAndWait(
 	ctx context.Context,
 	inv *agent.Invocation,
@@ -139,70 +256,173 @@ func EmitAndWait(
 	evt *event.Event,
 	timeout time.Duration,
 ) error {
+	_, err := EmitAndWaitValue(ctx, inv, out, evt, timeout)
+	return err
+}
+
+// EmitAndWaitValue is like EmitAndWait and returns the optional verified
+// payload attached to a successful acknowledgement.
+func EmitAndWaitValue(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+) (any, error) {
 	if evt == nil {
-		return nil
+		return nil, nil
 	}
 	t := trackerFor(inv)
 	if t == nil {
-		return errors.New("event receipt tracker is not attached")
+		return nil, errors.New("event receipt tracker is not attached")
 	}
-	if evt.ID == "" {
-		return errors.New("event receipt requires a non-empty event ID")
+	// Capture ID locally before exposing evt to downstream consumers, which are
+	// permitted to mutate evt.ID in place once EmitEvent hands it off.
+	eventID := evt.ID
+	if eventID == "" {
+		return nil, errors.New("event receipt requires a non-empty event ID")
 	}
-	ch := make(chan error, 1)
-	t.mu.Lock()
-	if t.closed {
-		err := t.closeErr
-		t.mu.Unlock()
-		return err
+	w, closeCtx, err := t.register(eventID)
+	if err != nil {
+		return nil, err
 	}
-	if t.waiters == nil {
-		t.waiters = make(map[string]chan error)
-	}
-	t.waiters[evt.ID] = ch
-	t.mu.Unlock()
-	defer func() {
-		t.mu.Lock()
-		if t.waiters != nil && t.waiters[evt.ID] == ch {
-			delete(t.waiters, evt.ID)
-		}
-		t.mu.Unlock()
-	}()
 
 	evt.RequiresCompletion = true
-	if err := agent.EmitEvent(ctx, inv, out, evt); err != nil {
-		return err
+	if emitErr := t.emitWithClose(ctx, closeCtx, inv, out, evt); emitErr != nil {
+		res := t.abortWaiter(eventID, w, emitErr)
+		return res.value, res.err
 	}
+
+	// Phase 1: queued until Runner claims the event, settles it directly, ctx
+	// ends, or Tracker closes. Queue backpressure does not consume the
+	// post-claim processing budget.
+	if res, settled := t.waitForClaim(ctx, eventID, w); settled {
+		return res.value, res.err
+	}
+
+	// Phase 2: claimed by Runner; enforce the processing timeout (or ctx's
+	// earlier deadline).
+	res := t.waitForSettlement(ctx, eventID, w, timeout)
+	return res.value, res.err
+}
+
+func (t *Tracker) register(eventID string) (*waiter, context.Context, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ensureInitLocked()
+	if t.closed {
+		return nil, nil, t.closeErr
+	}
+	if t.waiters == nil {
+		t.waiters = make(map[string]*waiter)
+	}
+	if existing := t.waiters[eventID]; existing != nil && !existing.settled {
+		return nil, nil, fmt.Errorf("duplicate pending event receipt: %s", eventID)
+	}
+	w := &waiter{
+		claimed: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	t.waiters[eventID] = w
+	return w, t.closeCtx, nil
+}
+
+func (t *Tracker) emitWithClose(
+	ctx context.Context,
+	closeCtx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+) error {
+	if closeCtx.Err() != nil {
+		return context.Cause(closeCtx)
+	}
+	sendCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(closeCtx, cancel)
+	defer stop()
+	if closeCtx.Err() != nil {
+		return context.Cause(closeCtx)
+	}
+	err := agent.EmitEvent(sendCtx, inv, out, evt)
+	if err != nil && closeCtx.Err() != nil && ctx.Err() == nil {
+		return context.Cause(closeCtx)
+	}
+	return err
+}
+
+func (t *Tracker) waitForClaim(
+	ctx context.Context,
+	eventID string,
+	w *waiter,
+) (outcome, bool) {
+	select {
+	case <-w.done:
+		return w.res, true
+	case <-w.claimed:
+		return outcome{}, false
+	case <-ctx.Done():
+		return t.abortWaiter(eventID, w, ctx.Err()), true
+	}
+}
+
+func (t *Tracker) waitForSettlement(
+	ctx context.Context,
+	eventID string,
+	w *waiter,
+	timeout time.Duration,
+) outcome {
 	// If ctx's own deadline is at or before timeout, wait directly on ctx.Done()
 	// so deadline expiration deterministically returns context.DeadlineExceeded
 	// rather than racing an internal timer.
 	if deadline, ok := ctx.Deadline(); ok {
 		if timeout <= 0 || time.Until(deadline) <= timeout {
 			select {
-			case err := <-ch:
-				return err
+			case <-w.done:
+				return w.res
 			case <-ctx.Done():
-				return ctx.Err()
+				return t.abortWaiter(eventID, w, ctx.Err())
 			}
 		}
 	}
 	if timeout <= 0 {
-		if err := ctx.Err(); err != nil {
-			return err
+		err := ctx.Err()
+		if err == nil {
+			err = fmt.Errorf("timed out waiting for event receipt: %s", eventID)
 		}
-		return fmt.Errorf("timed out waiting for event receipt: %s", evt.ID)
+		return t.abortWaiter(eventID, w, err)
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case err := <-ch:
-		return err
+	case <-w.done:
+		return w.res
 	case <-ctx.Done():
-		return ctx.Err()
+		return t.abortWaiter(eventID, w, ctx.Err())
 	case <-timer.C:
-		if err := ctx.Err(); err != nil {
-			return err
+		err := ctx.Err()
+		if err == nil {
+			err = fmt.Errorf("timed out waiting for event receipt: %s", eventID)
 		}
-		return fmt.Errorf("timed out waiting for event receipt: %s", evt.ID)
+		return t.abortWaiter(eventID, w, err)
 	}
+}
+
+func (t *Tracker) abortWaiter(
+	eventID string,
+	w *waiter,
+	err error,
+) outcome {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if w.settled {
+		return w.res
+	}
+	w.settled = true
+	w.res = outcome{err: err}
+	if t.waiters != nil && t.waiters[eventID] == w {
+		delete(t.waiters, eventID)
+	}
+	close(w.done)
+	return w.res
 }

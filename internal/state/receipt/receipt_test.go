@@ -12,6 +12,7 @@ package receipt
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,9 +22,18 @@ import (
 )
 
 func TestEmitAndWaitOutcomes(t *testing.T) {
-	for _, outcome := range []string{"success", "failure", "timeout", "cancel", "deadline", "clear"} {
-		outcome := outcome
-		t.Run(outcome, func(t *testing.T) {
+	for _, outcomeName := range []string{
+		"success",
+		"success_value",
+		"failure",
+		"claimed_timeout",
+		"unclaimed_cancel",
+		"unclaimed_clear",
+		"claimed_cancel",
+		"deadline",
+	} {
+		outcomeName := outcomeName
+		t.Run(outcomeName, func(t *testing.T) {
 			inv := agent.NewInvocation()
 			tracker := NewTracker()
 			Attach(inv, tracker)
@@ -33,63 +43,225 @@ func TestEmitAndWaitOutcomes(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			timeout := 30 * time.Millisecond
-			if outcome == "deadline" {
+			if outcomeName == "deadline" {
 				ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
 				defer cancel()
 				timeout = 20 * time.Millisecond
 			}
 			evt := event.New(inv.InvocationID, "agent")
-			done := make(chan error, 1)
+			origID := evt.ID
+			type result struct {
+				val any
+				err error
+			}
+			done := make(chan result, 1)
 			go func() {
-				done <- EmitAndWait(ctx, inv, out, evt, timeout)
+				val, err := EmitAndWaitValue(ctx, inv, out, evt, timeout)
+				done <- result{val: val, err: err}
 			}()
 			sent := <-out
 			require.Same(t, evt, sent)
 			require.True(t, sent.RequiresCompletion)
 
 			cause := errors.New("storage unavailable")
-			switch outcome {
+			switch outcomeName {
 			case "success":
-				Acknowledge(inv, evt.ID, nil)
+				require.True(t, Claim(inv, origID))
+				require.True(t, Acknowledge(inv, origID, nil))
+			case "success_value":
+				require.True(t, Claim(inv, origID))
+				require.True(t, AcknowledgeValue(inv, origID, "verified-payload", nil))
 			case "failure":
-				Acknowledge(inv, evt.ID, cause)
-			case "cancel":
+				require.True(t, Claim(inv, origID))
+				require.True(t, Acknowledge(inv, origID, cause))
+			case "claimed_timeout":
+				require.True(t, Claim(inv, origID))
+			case "unclaimed_cancel":
+				// Sleep past timeout without Claim to confirm Phase 1 does not
+				// consume the post-claim processing budget.
+				time.Sleep(50 * time.Millisecond)
+				select {
+				case r := <-done:
+					t.Fatalf("unclaimed waiter must not time out early, got %+v", r)
+				default:
+				}
 				cancel()
-			case "clear":
+			case "unclaimed_clear":
 				Clear(inv)
+			case "claimed_cancel":
+				require.True(t, Claim(inv, origID))
+				cancel()
+			case "deadline":
+				require.True(t, Claim(inv, origID))
 			}
 
-			err := <-done
-			switch outcome {
+			res := <-done
+			switch outcomeName {
 			case "success":
-				require.NoError(t, err)
+				require.NoError(t, res.err)
+				require.Nil(t, res.val)
+			case "success_value":
+				require.NoError(t, res.err)
+				require.Equal(t, "verified-payload", res.val)
 			case "failure":
-				require.ErrorIs(t, err, cause)
-			case "timeout":
-				require.ErrorContains(t, err, "timed out")
-			case "cancel":
-				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, res.err, cause)
+			case "claimed_timeout":
+				require.ErrorContains(t, res.err, "timed out")
+				require.False(t, Acknowledge(inv, origID, nil), "late ack after timeout must lose single-settlement race")
+			case "unclaimed_cancel", "claimed_cancel":
+				require.ErrorIs(t, res.err, context.Canceled)
+			case "unclaimed_clear":
+				require.ErrorIs(t, res.err, ErrTrackerClosed)
 			case "deadline":
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-			case "clear":
-				require.ErrorIs(t, err, ErrTrackerClosed)
+				require.ErrorIs(t, res.err, context.DeadlineExceeded)
 			}
 
 			tracker.mu.Lock()
 			require.Empty(t, tracker.waiters)
 			tracker.mu.Unlock()
-			// Late / duplicate acknowledgements must never block or panic.
-			Acknowledge(inv, evt.ID, nil)
-			tracker.Acknowledge(evt.ID, nil)
+			// Late / duplicate acknowledgements must return false and never block.
+			require.False(t, Acknowledge(inv, origID, nil))
+			require.False(t, tracker.Acknowledge(origID, nil))
 		})
 	}
+}
+
+func TestEmitAndWaitCloseAbortsBlockedEmit(t *testing.T) {
+	inv := agent.NewInvocation()
+	tracker := NewTracker()
+	Attach(inv, tracker)
+
+	// Unbuffered channel with no receiver blocks EmitEvent until Tracker.Close.
+	out := make(chan *event.Event)
+	evt := event.New(inv.InvocationID, "agent")
+	done := make(chan error, 1)
+	go func() {
+		done <- EmitAndWait(context.Background(), inv, out, evt, 30*time.Millisecond)
+	}()
+
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.waiters) == 1
+	}, time.Second, time.Millisecond)
+
+	tracker.Close(nil)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrTrackerClosed)
+	case <-time.After(time.Second):
+		t.Fatal("Tracker.Close must abort blocked EmitAndWait send")
+	}
+	tracker.mu.Lock()
+	require.Empty(t, tracker.waiters)
+	tracker.mu.Unlock()
+}
+
+func TestEmitAndWaitRejectsDuplicatePendingID(t *testing.T) {
+	inv := agent.NewInvocation()
+	tracker := NewTracker()
+	Attach(inv, tracker)
+
+	out := make(chan *event.Event, 2)
+	evt1 := event.New(inv.InvocationID, "agent")
+	evt2 := event.New(inv.InvocationID, "agent")
+	evt2.ID = evt1.ID
+
+	done := make(chan error, 1)
+	go func() {
+		done <- EmitAndWait(context.Background(), inv, out, evt1, time.Second)
+	}()
+	<-out
+
+	err := EmitAndWait(context.Background(), inv, out, evt2, time.Second)
+	require.ErrorContains(t, err, "duplicate pending event receipt")
+
+	require.True(t, Acknowledge(inv, evt1.ID, nil))
+	require.NoError(t, <-done)
+}
+
+func TestEmitAndWaitIDMutationRaceSafe(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		inv := agent.NewInvocation()
+		tracker := NewTracker()
+		Attach(inv, tracker)
+
+		out := make(chan *event.Event, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		evt := event.New(inv.InvocationID, "agent")
+		origID := evt.ID
+		done := make(chan error, 1)
+		go func() {
+			done <- EmitAndWait(ctx, inv, out, evt, 10*time.Millisecond)
+		}()
+		sent := <-out
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			sent.ID = "mutated-by-plugin"
+		}()
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				cancel()
+			} else {
+				Claim(inv, origID)
+			}
+		}()
+		err := <-done
+		wg.Wait()
+		cancel()
+		require.Error(t, err)
+		tracker.mu.Lock()
+		require.Empty(t, tracker.waiters)
+		tracker.mu.Unlock()
+	}
+}
+
+func TestAttachBorrowedLeavesOwnerTrackerOpen(t *testing.T) {
+	root := agent.NewInvocation()
+	inner := agent.NewInvocation()
+	tracker := NewTracker()
+	Attach(root, tracker)
+	AttachBorrowed(inner, tracker)
+	require.Same(t, tracker, FromInvocation(inner))
+
+	// Clearing or closing the borrowed attachment must leave the root tracker open.
+	Close(inner, errors.New("inner close"))
+	Clear(inner)
+	require.False(t, IsAttached(inner))
+	require.True(t, IsAttached(root))
+
+	out := make(chan *event.Event, 1)
+	evt := event.New(root.InvocationID, "agent")
+	done := make(chan error, 1)
+	go func() {
+		done <- EmitAndWait(context.Background(), root, out, evt, time.Second)
+	}()
+	<-out
+	require.True(t, Acknowledge(root, evt.ID, nil))
+	require.NoError(t, <-done)
+
+	// Clearing the owning invocation closes the tracker.
+	Clear(root)
+	require.False(t, IsAttached(root))
+	require.ErrorIs(t, tracker.registerErrForTest("after-clear"), ErrTrackerClosed)
+}
+
+func (t *Tracker) registerErrForTest(id string) error {
+	_, _, err := t.register(id)
+	return err
 }
 
 func TestEmitAndWaitErrorsAndNilSafety(t *testing.T) {
 	require.False(t, IsAttached(nil))
 	Attach(nil, NewTracker())
+	AttachBorrowed(nil, NewTracker())
 	Clear(nil)
-	Acknowledge(nil, "id", nil)
+	Close(nil, nil)
+	require.False(t, Claim(nil, "id"))
+	require.False(t, Acknowledge(nil, "id", nil))
 
 	inv := agent.NewInvocation()
 	evt := event.New(inv.InvocationID, "agent")
