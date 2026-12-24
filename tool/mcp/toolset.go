@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -198,13 +197,7 @@ type mcpSessionManager struct {
 	connected                 bool
 	initialized               bool
 	sessionNeedsValidation    bool
-	sessionValidationEpoch    uint64             // Invalidates earlier validation results under mu.
-	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
-	validationGroup           singleflight.Group // Ensures only one later-call validation happens at a time
-	// Tests may set this before concurrent use to observe shared-flight registration.
-	// A nil override preserves singleflight's synchronous execution and ownership.
-	reconnectDo  func(string, func() (any, error)) (any, error, bool)
-	validationDo func(string, func() (any, error)) (any, error, bool)
+	sessionValidationEpoch    uint64 // Invalidates earlier validation results under mu.
 }
 
 // newMCPSessionManager creates a new MCP session manager.
@@ -369,8 +362,15 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 	// Execute with session reconnection support
 	operationErr := m.executeWithSessionReconnect(ctx, func() (uint64, error) {
 		m.mu.RLock()
-		defer m.mu.RUnlock()
 		generation := m.clientGeneration
+		epoch := m.sessionValidationEpoch
+		validated := false
+		defer func() {
+			m.mu.RUnlock()
+			if validated {
+				m.clearSessionValidation(generation, epoch)
+			}
+		}()
 
 		if m.client == nil || (m.reconnectEnabled() && m.client.GetState() == mcp.StateDisconnected) {
 			return generation, &sessionRecoveryError{errors.New("transport is closed")}
@@ -384,11 +384,12 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 		listCtx, evidence := m.traceSessionRequest(listCtx)
 		listResp, listErr := m.client.ListTools(listCtx, listReq)
 		if listErr != nil {
-			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: ", false))
+			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: ", m.sessionNeedsValidation))
 		}
 
 		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
 		result = listResp.Tools
+		validated = m.sessionNeedsValidation
 		return generation, nil
 	})
 
@@ -402,6 +403,11 @@ func (m *mcpSessionManager) callTool(ctx context.Context, name string, arguments
 
 	// Execute with session reconnection support
 	operationErr := m.executeWithSessionReconnect(ctx, func() (uint64, error) {
+		if m.reconnectEnabled() {
+			if generation, err := m.probeSessionIfNeeded(ctx); err != nil {
+				return generation, err
+			}
+		}
 		m.mu.RLock()
 		defer m.mu.RUnlock()
 		generation := m.clientGeneration
@@ -514,47 +520,31 @@ func (m *mcpSessionManager) isConnected() bool {
 }
 
 // executeWithSessionReconnect executes an operation with automatic session reconnection support.
-// When a prior ambiguous 404 marked the session for validation, it first performs
-// a read-only validation probe so a later independent operation can recover
-// without replaying the uncertain call. Each validation or operation gets
-// independent reconnection attempts.
+// A tool call includes any required read-only validation in the same retry budget.
 // The operation reports its client generation while holding the session read lock.
 // If the operation fails with a session-expired error and session reconnection is enabled,
 // it permits up to maxAttempts reconnection attempts and, when reusing newer
 // clients, up to maxAttempts additional operation retries.
 func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, operation func() (uint64, error)) error {
-	if m.reconnectEnabled() {
-		if err := m.validateSessionIfNeeded(ctx); err != nil {
-			return err
-		}
-	}
-	_, err := m.executeOperationWithSessionReconnect(ctx, operation)
-	return err
-}
-
-func (m *mcpSessionManager) executeOperationWithSessionReconnect(
-	ctx context.Context,
-	operation func() (uint64, error),
-) (uint64, error) {
 	// Execute the operation first
 	failedGeneration, err := operation()
 	if err == nil {
-		return failedGeneration, nil
+		return nil
 	}
 	if m.isSessionValidationRequired(err) {
 		m.markSessionNeedsValidation(failedGeneration)
-		return 0, err
+		return err
 	}
 
 	if m.reconnectEnabled() {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
+			return fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
 		}
 	}
 
 	// Check if session reconnection should be attempted
 	if !m.shouldAttemptSessionReconnect(err) {
-		return 0, err
+		return err
 	}
 
 	// Get max attempts from config
@@ -568,7 +558,7 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 		if ctx.Err() != nil {
 			log.DebugfContext(ctx, "Context cancelled or timed out, stopping reconnection attempts "+
 				"(attempt=%d, error=%v)", attempt, ctx.Err())
-			return 0, fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctx.Err()))
+			return fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctx.Err()))
 		}
 
 		log.DebugfContext(ctx,
@@ -581,17 +571,17 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 			log.ErrorfContext(ctx, "Session reconnection failed (attempt=%d/%d, reconnect_error=%v, "+
 				"original_error=%v)", attempt, maxAttempts, reconnectErr, err)
 
-			// Only this caller's cancellation ends its recovery early. A shared
-			// leader's cancellation or an initialization timeout consumes an attempt.
+			// An initialization timeout consumes an attempt; caller cancellation
+			// stops recovery before another request is dispatched.
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return 0, fmt.Errorf("reconnection aborted: %w", errors.Join(err, reconnectErr, ctxErr))
+				return fmt.Errorf("reconnection aborted: %w", errors.Join(err, reconnectErr, ctxErr))
 			}
 
 			// Keep both the operation and final recovery failure inspectable.
 			if attempt >= maxAttempts {
 				log.WarnfContext(ctx, "Max session reconnect attempts reached for this operation, "+
 					"giving up (attempts=%d/%d)", attempt, maxAttempts)
-				return 0, fmt.Errorf("session reconnection failed: %w", errors.Join(err, reconnectErr))
+				return fmt.Errorf("session reconnection failed: %w", errors.Join(err, reconnectErr))
 			}
 
 			// Continue to next attempt.
@@ -601,13 +591,13 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 
 		if reused {
 			if reuseRetries >= maxAttempts {
-				return 0, err
+				return err
 			}
 			reuseRetries++
 		}
 
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
+			return fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
 		}
 
 		log.DebugfContext(ctx, "Session reconnection successful, retrying operation (attempt=%d)",
@@ -618,21 +608,22 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 		if err == nil {
 			log.DebugfContext(ctx, "Operation succeeded after session reconnection (attempt=%d)",
 				attempt)
-			return failedGeneration, nil
+			return nil
 		}
+
 		if m.isSessionValidationRequired(err) {
 			m.markSessionNeedsValidation(failedGeneration)
-			return 0, err
+			return err
 		}
 
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
+			return fmt.Errorf("reconnection aborted: %w", errors.Join(err, ctxErr))
 		}
 
 		// If operation still fails, check if we should retry reconnection.
 		if !m.shouldAttemptSessionReconnect(err) {
 			// Different error type, don't retry.
-			return 0, err
+			return err
 		}
 
 		// If we have more attempts, continue the loop.
@@ -647,124 +638,45 @@ func (m *mcpSessionManager) executeOperationWithSessionReconnect(
 
 	// All attempts exhausted.
 	log.WarnfContext(ctx, "All reconnection attempts exhausted for this operation (max_attempts=%d)", maxAttempts)
-	return 0, err
+	return err
 }
 
-func (m *mcpSessionManager) validateSessionIfNeeded(ctx context.Context) error {
-	maxTakeovers := m.sessionValidationMaxAttempts()
-	var lastErr error
-	// Concurrent later operations share validation. Only a live waiter whose
-	// shared leader caller context was canceled may take over, within the
-	// configured retry budget.
-	for takeovers := 0; ; {
-		if !m.sessionValidationNeeded() {
-			return nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		do := m.validationGroup.Do
-		if m.validationDo != nil {
-			do = m.validationDo
-		}
-		_, err, _ := do("validate", func() (any, error) {
-			epoch, needed := m.sessionValidationSnapshot()
-			if !needed {
-				return nil, nil
-			}
-			generation, err := m.executeOperationWithSessionReconnect(ctx, func() (uint64, error) {
-				return m.probeSession(ctx)
-			})
-			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					if !errors.Is(err, ctxErr) {
-						err = errors.Join(err, ctxErr)
-					}
-					return nil, &sessionValidationCallerCanceledError{err}
-				}
-				return nil, err
-			}
-			m.clearSessionValidation(generation, epoch)
-			return nil, nil
-		})
-		if err == nil {
-			if !m.sessionValidationNeeded() {
-				return nil
-			}
-			if takeovers >= maxTakeovers {
-				return fmt.Errorf("session validation did not stabilize after %d takeovers", maxTakeovers)
-			}
-			takeovers++
-			continue
-		}
-		lastErr = err
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if !errors.Is(err, ctxErr) {
-				return errors.Join(err, ctxErr)
-			}
-			return err
-		}
-		var callerCanceled *sessionValidationCallerCanceledError
-		if errors.As(err, &callerCanceled) {
-			if takeovers >= maxTakeovers {
-				return fmt.Errorf("session validation failed after %d takeovers: %w", maxTakeovers, lastErr)
-			}
-			takeovers++
-			continue
-		}
-		return err
-	}
-}
-
-func (m *mcpSessionManager) sessionValidationMaxAttempts() int {
-	if m.sessionReconnectConfig != nil && m.sessionReconnectConfig.MaxReconnectAttempts > 0 {
-		return m.sessionReconnectConfig.MaxReconnectAttempts
-	}
-	return 1
-}
-
-// probeSession performs a read-only MCP operation to confirm whether the
-// remembered session is still accepted. Multi-write 404s are safe to treat as
-// rejection evidence here because tools/list cannot execute a tool.
-func (m *mcpSessionManager) probeSession(ctx context.Context) (uint64, error) {
+// probeSessionIfNeeded validates a previously rejected session before a new tool
+// call. Each caller owns its probe and context. Only this read-only operation may
+// treat a multi-write 404 as rejection evidence.
+func (m *mcpSessionManager) probeSessionIfNeeded(ctx context.Context) (uint64, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	generation := m.clientGeneration
-	if m.client == nil || (m.reconnectEnabled() && m.client.GetState() == mcp.StateDisconnected) {
+	generation, epoch := m.clientGeneration, m.sessionValidationEpoch
+	if !m.sessionNeedsValidation || m.client == nil || !m.connected || !m.initialized {
+		m.mu.RUnlock()
+		return generation, nil
+	}
+	if m.client.GetState() == mcp.StateDisconnected {
+		m.mu.RUnlock()
 		return generation, &sessionRecoveryError{errors.New("transport is closed")}
 	}
 	listCtx, cancel := m.createTimeoutContext(ctx, "sessionValidation")
 	defer cancel()
 	listCtx, evidence := m.traceSessionRequest(listCtx)
-	if _, err := m.client.ListTools(listCtx, &mcp.ListToolsRequest{}); err != nil {
-		return generation, fmt.Errorf(
-			"failed to validate MCP session: %w",
-			m.sessionRequestError(listCtx, evidence, err, "list tools request failed: ", true),
-		)
+	_, err := m.client.ListTools(listCtx, &mcp.ListToolsRequest{})
+	if err != nil {
+		err = fmt.Errorf("failed to validate MCP session: %w",
+			m.sessionRequestError(listCtx, evidence, err, "list tools request failed: ", true))
 	}
-	return generation, nil
-}
-
-func (m *mcpSessionManager) sessionValidationSnapshot() (uint64, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.sessionValidationEpoch, m.sessionNeedsValidation &&
-		m.client != nil && m.connected && m.initialized
-}
-
-func (m *mcpSessionManager) sessionValidationNeeded() bool {
-	_, needed := m.sessionValidationSnapshot()
-	return needed
+	m.mu.RUnlock()
+	if err == nil {
+		m.clearSessionValidation(generation, epoch)
+	}
+	return generation, err
 }
 
 func (m *mcpSessionManager) markSessionNeedsValidation(generation uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.clientGeneration != generation || m.client == nil || !m.connected || !m.initialized {
-		return
+	if m.clientGeneration == generation && m.client != nil && m.connected && m.initialized {
+		m.sessionNeedsValidation = true
+		m.sessionValidationEpoch++
 	}
-	m.sessionNeedsValidation = true
-	m.sessionValidationEpoch++
 }
 
 func (m *mcpSessionManager) clearSessionValidation(generation, epoch uint64) {
@@ -791,37 +703,21 @@ func (m *mcpSessionManager) shouldAttemptSessionReconnect(err error) bool {
 	return m.reconnectEnabled() && errors.As(err, &recovery)
 }
 
-// recreateSession recreates the MCP session by closing the old connection,
-// creating a new client, and re-initializing the session.
-// Uses singleflight to ensure only one reconnection happens at a time across all goroutines.
-// Its result distinguishes reuse from a completed reconnect for retry budgeting.
+// recreateSession serializes client replacement under m.mu and reports whether
+// it reused a newer client instead of attempting to initialize another one.
 func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneration uint64) (bool, error) {
-	// Use singleflight to ensure only one reconnection happens at a time
-	// If multiple goroutines call this simultaneously, only one will execute,
-	// and others will wait for the result
-	do := m.reconnectGroup.Do
-	if m.reconnectDo != nil {
-		do = m.reconnectDo
-	}
-	result, err, _ := do("reconnect", func() (any, error) {
-		return m.doRecreateSession(ctx, failedGeneration)
-	})
-	reused, _ := result.(bool)
-	return reused, err
-}
-
-// doRecreateSession performs session recreation and reports whether it reused
-// a healthy replacement instead of attempting to create a client.
-func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGeneration uint64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	// A delayed failure must not retire a healthy replacement and delete its
 	// remote state. Keep the existing reconnect behavior when cleanup is disabled.
 	if m.sessionTerminationTimeout > 0 &&
 		(m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http") &&
 		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
-		m.resetSessionValidationLocked()
 		return true, nil
 	}
 

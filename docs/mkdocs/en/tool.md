@@ -1347,11 +1347,13 @@ performs a read-only `tools/list` probe. A 404 on that probe reinitializes the
 session before the later call runs, while a successful probe reuses the healthy
 session. No enclosing ACP session needs to be recreated.
 
-After an initialization failure, only the current caller's cancellation ends
-recovery early. A shared initialization failure, including another caller's
-cancellation or an initialization-attempt timeout, consumes an attempt; a live
-caller can continue within its remaining configured budget. If attempts are exhausted, the error
-retains both the operation failure and the final initialization failure.
+Validation and the tool call use one reconnection budget. Concurrent calls
+perform their own read-only probes with their own contexts; client replacement
+is serialized, and a newer client can be reused. A later `tools/list` validates
+the session itself without sending a separate probe. Initialization failures
+consume an attempt, and caller cancellation stops recovery. If attempts are
+exhausted, the error retains both the operation failure and the final
+initialization failure.
 
 EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
 and business errors mentioning session keywords do not trigger replacement or
@@ -1380,9 +1382,7 @@ client replacement.
 SDK v0.0.21 does not synchronize legacy SSE stream closure with `GetState()`.
 Consequently, later calls may continue to fail on a closed SSE transport without
 automatic recovery. Fixing SDK connection-state reporting is deferred; this
-ToolSet does not infer disconnection from error text. Shared recovery still uses
-the leader's context; a live waiter with no remaining attempts can fail with the
-shared initialization error.
+ToolSet does not infer disconnection from error text.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
 and per-operation HTTP traces. Every request written by the operation must carry
@@ -1390,13 +1390,10 @@ the current session ID exactly once; missing, changed, duplicate, or unobservabl
 session headers, unknown error wrappers, and handler-generated status-like errors
 fail closed. The classifier uses write-count and session-header evidence rather
 than redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404
-is never interpreted as proof of a redirect or of non-execution. Validation is
-shared by concurrent later calls and uses the configured timeout and
-reconnection bound. Internal probe or reinitialization timeouts are returned to
-every caller in the shared validation flight. Only cancellation of the shared
-leader's caller context lets a live waiter take over, within the configured
-validation bound. Custom handlers must faithfully return responses. User
-headers, hooks, handler/factory options, and cleanup settings remain intact.
+is never interpreted as proof of a redirect or of non-execution. Probes use the
+configured request timeout and do not share results or cancellation between
+callers. Custom handlers must faithfully return responses. User headers, hooks,
+handler/factory options, and cleanup settings remain intact.
 Explicit SDK retries, handlers, and application/model retries are independent
 and can still execute a tool more than once.
 

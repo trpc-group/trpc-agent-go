@@ -283,7 +283,10 @@ an `Idempotency-Key` transport retry, or a custom handler retry, the current cal
 is not replayed because the tool may already have run. It returns an uncertainty
 error and marks the session for validation. A later independent call first runs
 a read-only `tools/list` probe and reinitializes only when that probe receives
-HTTP 404; otherwise the healthy session is reused.
+HTTP 404; otherwise the healthy session is reused. Validation and the tool call
+share the same reconnection budget. Concurrent calls perform their own probes
+with their own contexts; client replacement is serialized. A later `tools/list`
+validates the session itself without an extra probe.
 
 EOF, resets, lost responses, HTTP 500, stateless 404, tool names, and business
 errors containing session keywords do not trigger replacement or replay. Listing
