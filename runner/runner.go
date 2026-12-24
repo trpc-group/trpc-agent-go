@@ -42,6 +42,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/livesession"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
@@ -202,7 +203,8 @@ func WithExecutionTraceEnabled(enabled bool) Option {
 
 // WithPersistInterruptedAssistant sets the runner default for whether a
 // cancelled streaming run persists already-emitted assistant text as a final
-// assistant message.
+// assistant message. It also applies when LLMAgent interrupts model generation
+// for queued user input, marking the persisted message with reason "user_input".
 //
 // The default is false to preserve cancellation semantics for callers that
 // expect cancelled partial text not to affect later turns. A single run can
@@ -271,6 +273,11 @@ type ManagedRunner interface {
 // EnqueueUserMessage never mutates the session immediately. The message is
 // queued and then appended by llmflow only after the current tool_call /
 // tool_response boundary is complete and before the next model request.
+// LLMAgent.WithInterruptOnUserMessage additionally enables preflight request
+// rebuilds and uncommitted model-generation preemption; accepted tool batches
+// still finish. A nil return means in-memory acceptance, not consumption or
+// persistence; consumption is confirmed by the queued user-message event.
+// Closed or unknown runs return ErrRunNotFound.
 type SteerableRunner interface {
 	ManagedRunner
 
@@ -714,6 +721,9 @@ func (r *runner) Run(
 
 	queuedUserMessages := steer.NewQueue()
 	steer.Attach(invocation, queuedUserMessages)
+	eventReceipts := receipt.NewTracker()
+	receipt.Attach(invocation, eventReceipts)
+	persistedEvents := &eventPersistenceDeduper{}
 
 	registerCtx, registerSpan, registerStarted := startRunnerLatencySpan(
 		execCtx,
@@ -756,6 +766,7 @@ func (r *runner) Run(
 		ro,
 	); err != nil {
 		finishRunnerLatencySpan(persistSpan, persistStarted, err)
+		receipt.Clear(invocation)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
 		execCancel()
@@ -772,7 +783,7 @@ func (r *runner) Run(
 	// Create flush channel and attach flusher before agent.Run to ensure cloned invocations inherit it.
 	flushChan := make(chan *flush.FlushRequest)
 	flush.Attach(execCtx, invocation, flushChan)
-	r.attachSessionAppender(invocation, sess)
+	r.attachSessionAppenderWithDeduper(invocation, sess, persistedEvents)
 	// Expose the live session pointer so that downstream components (such
 	// as AgentTool sub-agents) can restore it after the function-call
 	// processor clones the session for state-delta isolation.
@@ -790,6 +801,7 @@ func (r *runner) Run(
 	finishRunnerLatencySpan(startSpan, startStarted, err)
 	if err != nil {
 		r.persistAgentRunError(execCtx, currentTurnSession, invocation, ag, err)
+		receipt.Clear(invocation)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
 		execCancel()
@@ -799,7 +811,7 @@ func (r *runner) Run(
 	executionTraceInput = resolveExecutionTraceInvocationInputSnapshot(invocation, executionTraceInput)
 
 	// Process the agent events and emit them to the output channel.
-	return r.processAgentEvents(
+	return r.processAgentEventsWithDeduper(
 		execCtx,
 		sess,
 		invocation,
@@ -808,6 +820,7 @@ func (r *runner) Run(
 		handle,
 		executionTraceInput,
 		globalAfterRun,
+		persistedEvents,
 	), nil
 }
 
@@ -862,6 +875,14 @@ func (r *runner) attachSessionAppender(
 	invocation *agent.Invocation,
 	defaultSession *session.Session,
 ) {
+	r.attachSessionAppenderWithDeduper(invocation, defaultSession, nil)
+}
+
+func (r *runner) attachSessionAppenderWithDeduper(
+	invocation *agent.Invocation,
+	defaultSession *session.Session,
+	deduper *eventPersistenceDeduper,
+) {
 	appender.Attach(invocation, func(ctx context.Context, e *event.Event) error {
 		if e == nil {
 			return nil
@@ -870,15 +891,21 @@ func (r *runner) attachSessionAppender(
 		if !ok || persistSession == nil {
 			persistSession = defaultSession
 		}
-		appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
-			ctx,
-			invocation,
-			runnerLatencySpanPersistEvent,
-			runnerEventAttrs(e)...,
-		)
-		err := r.sessionService.AppendEvent(appendCtx, persistSession, e)
-		finishRunnerLatencySpan(appendSpan, appendStarted, err)
-		return err
+		appendFn := func() error {
+			appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
+				ctx,
+				invocation,
+				runnerLatencySpanPersistEvent,
+				runnerEventAttrs(e)...,
+			)
+			err := r.sessionService.AppendEvent(appendCtx, persistSession, e)
+			finishRunnerLatencySpan(appendSpan, appendStarted, err)
+			return err
+		}
+		if deduper == nil {
+			return appendFn()
+		}
+		return deduper.do(ctx, appender.DedupeKey(ctx, e.ID), appendFn)
 	})
 }
 
@@ -1353,6 +1380,7 @@ type eventLoopContext struct {
 	visibleCompletionResponseIDs       map[string]struct{}
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
+	sharedPersistedEvents              *eventPersistenceDeduper
 	sawTerminalError                   bool
 	streamFilter                       graph.StreamModeFilter
 	interruptedAssistants              map[string]*interruptedAssistantAccumulator
@@ -1372,9 +1400,20 @@ type eventLoopContext struct {
 	detailSpanCount     int
 }
 
+func (l *eventLoopContext) persistenceDeduper() *eventPersistenceDeduper {
+	if l != nil && l.sharedPersistedEvents != nil {
+		return l.sharedPersistedEvents
+	}
+	if l == nil {
+		return nil
+	}
+	return &l.persistedEvents
+}
+
 // eventPersistenceDeduper coordinates event persistence within one runner
 // event loop. Successful IDs remain recorded for the loop lifetime, while a
-// failed append releases the ID so another delivery can retry it.
+// failed append releases the ID so another delivery can retry it. A panicking
+// append settles waiters with an error and is not retried.
 type eventPersistenceDeduper struct {
 	mu sync.Mutex
 	// records tracks in-flight and completed persistence by event ID. A nil
@@ -1383,15 +1422,25 @@ type eventPersistenceDeduper struct {
 }
 
 type eventPersistenceRecord struct {
-	done chan struct{}
+	done     chan struct{}
+	panicked bool
+	err      error
 }
 
 func (d *eventPersistenceDeduper) start(
 	ctx context.Context,
 	eventID string,
 ) (record *eventPersistenceRecord, proceed bool) {
+	record, proceed, _, _ = d.startStatus(ctx, eventID)
+	return record, proceed
+}
+
+func (d *eventPersistenceDeduper) startStatus(
+	ctx context.Context,
+	eventID string,
+) (record *eventPersistenceRecord, proceed bool, alreadyPersisted bool, err error) {
 	if d == nil || eventID == "" {
-		return nil, true
+		return nil, true, false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1406,11 +1455,16 @@ func (d *eventPersistenceDeduper) start(
 			record = &eventPersistenceRecord{}
 			d.records[eventID] = record
 			d.mu.Unlock()
-			return record, true
+			return record, true, false, nil
 		}
 		if record == nil {
 			d.mu.Unlock()
-			return nil, false
+			return nil, false, true, nil
+		}
+		if record.panicked {
+			panicErr := record.err
+			d.mu.Unlock()
+			return nil, false, false, panicErr
 		}
 		if record.done == nil {
 			record.done = make(chan struct{})
@@ -1421,7 +1475,7 @@ func (d *eventPersistenceDeduper) start(
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return nil, false
+			return nil, false, false, ctx.Err()
 		}
 	}
 }
@@ -1444,6 +1498,50 @@ func (d *eventPersistenceDeduper) finish(
 	if record.done != nil {
 		close(record.done)
 	}
+}
+
+func (d *eventPersistenceDeduper) finishPanicked(
+	eventID string,
+	record *eventPersistenceRecord,
+	err error,
+) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.records[eventID] != record {
+		return
+	}
+	record.panicked = true
+	record.err = err
+	if record.done != nil {
+		close(record.done)
+	}
+}
+
+func (d *eventPersistenceDeduper) do(
+	ctx context.Context,
+	eventID string,
+	fn func() error,
+) (err error) {
+	record, proceed, _, startErr := d.startStatus(ctx, eventID)
+	if startErr != nil {
+		return startErr
+	}
+	if !proceed {
+		return nil
+	}
+	returned := false
+	if record != nil {
+		defer func() {
+			if !returned {
+				d.finishPanicked(eventID, record, fmt.Errorf("event persistence callback panicked: %s", eventID))
+				return
+			}
+			d.finish(eventID, record, err == nil)
+		}()
+	}
+	err = fn()
+	returned = true
+	return err
 }
 
 type interruptedAssistantAccumulator struct {
@@ -1473,6 +1571,30 @@ func (r *runner) processAgentEvents(
 	executionTraceInput *trace.Snapshot,
 	globalAfterRun *globalAfterRunState,
 ) chan *event.Event {
+	return r.processAgentEventsWithDeduper(
+		ctx,
+		sess,
+		invocation,
+		agentEventCh,
+		flushChan,
+		handle,
+		executionTraceInput,
+		globalAfterRun,
+		nil,
+	)
+}
+
+func (r *runner) processAgentEventsWithDeduper(
+	ctx context.Context,
+	sess *session.Session,
+	invocation *agent.Invocation,
+	agentEventCh <-chan *event.Event,
+	flushChan chan *flush.FlushRequest,
+	handle *runHandle,
+	executionTraceInput *trace.Snapshot,
+	globalAfterRun *globalAfterRunState,
+	persistedEvents *eventPersistenceDeduper,
+) chan *event.Event {
 	processedEventCh := make(chan *event.Event, cap(agentEventCh))
 	loop := &eventLoopContext{
 		sess:                      sess,
@@ -1483,6 +1605,7 @@ func (r *runner) processAgentEvents(
 		runHandle:                 handle,
 		executionTraceInput:       executionTraceInput,
 		globalAfterRun:            globalAfterRun,
+		sharedPersistedEvents:     persistedEvents,
 		baselineFinalResponseID:   baselineFinalResponseID(sess, invocation.RunOptions.RuntimeState),
 		priorAssistantResponseIDs: collectPriorAssistantResponseIDs(sess),
 		streamFilter: graph.NewStreamModeFilter(
@@ -1544,6 +1667,7 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		flush.Clear(loop.invocation)
 		appender.Clear(loop.invocation)
 		livesession.Clear(loop.invocation)
+		receipt.Clear(loop.invocation)
 		steer.Clear(loop.invocation)
 		r.unregisterRun(loop.invocation.RunOptions.RequestID)
 		close(loop.processedEventCh)
@@ -1617,6 +1741,8 @@ func (r *runner) processSingleAgentEvent(
 		log.Errorf("agentEvent is nil")
 		return nil
 	}
+	steerReceipt := r.beginSteeredEvent(ctx, loop, agentEvent)
+	defer steerReceipt.acknowledge()
 	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
 	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
 	if toolResultRoundIncomplete {
@@ -1638,7 +1764,7 @@ func (r *runner) processSingleAgentEvent(
 		agentEvent,
 		traceDetails,
 	)
-	if agentEvent == nil {
+	if !steerReceipt.accept(agentEvent) {
 		return nil
 	}
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
@@ -1673,13 +1799,13 @@ func (r *runner) processSingleAgentEvent(
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
 
 	// Append qualifying events to session and trigger summarization.
-	persisted := r.handleEventPersistenceOnce(
+	persisted, shouldForwardEvent := r.persistAgentEventForLoop(
 		ctx,
-		loop.invocation,
-		loop.sess,
+		loop,
 		persistSession,
 		agentEvent,
-		&loop.persistedEvents,
+		steerReceipt,
+		shouldForwardEvent,
 	)
 	if !excludeRootCompletion {
 		r.recordPersistedAssistantEvent(
@@ -1978,12 +2104,14 @@ func (r *runner) applyEventPluginsNoSpan(
 	defer func() {
 		if v := recover(); v != nil {
 			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			steer.Fail(invocation, fmt.Errorf("event plugin panicked: %v", v))
 			result = e
 		}
 	}()
 	updated, err := invocation.Plugins.OnEvent(ctx, invocation, e)
 	if err != nil {
 		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", err)
+		steer.Fail(invocation, fmt.Errorf("event plugin: %w", err))
 		return e
 	}
 	if updated == nil {
@@ -2347,6 +2475,7 @@ func (r *runner) recordInterruptedAssistantDelta(
 	if responseID == "" {
 		responseID = "interrupted-assistant-" + uuid.NewString()
 	}
+	resetSteeredAccumulator(loop, acc, responseID)
 	recorded := false
 	for _, choice := range rsp.Choices {
 		if choice.Delta.Role != "" && choice.Delta.Role != model.RoleAssistant {
@@ -2536,7 +2665,7 @@ func (r *runner) persistInterruptedAssistant(ctx context.Context, loop *eventLoo
 			loop.sess,
 			persistSession,
 			interruptedEvent,
-			&loop.persistedEvents,
+			loop.persistenceDeduper(),
 		) {
 			continue
 		}
@@ -2758,27 +2887,53 @@ func (r *runner) handleEventPersistenceOnce(
 	persistSession *session.Session,
 	agentEvent *event.Event,
 	deduper *eventPersistenceDeduper,
-) (persisted bool) {
+) bool {
+	persisted, _, _ := r.handleEventPersistenceOnceWithStatus(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		agentEvent,
+		deduper,
+	)
+	return persisted
+}
+
+func (r *runner) handleEventPersistenceOnceWithStatus(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	deduper *eventPersistenceDeduper,
+) (persisted bool, alreadyPersisted bool, err error) {
 	eventID := ""
 	if agentEvent != nil {
-		eventID = agentEvent.ID
+		eventID = appender.DedupeKey(ctx, agentEvent.ID)
 	}
-	record, proceed := deduper.start(ctx, eventID)
+	record, proceed, already, startErr := deduper.startStatus(ctx, eventID)
 	if !proceed {
-		return false
+		return false, already, startErr
 	}
+	returned := false
 	if record != nil {
 		defer func() {
+			if !returned {
+				deduper.finishPanicked(eventID, record, fmt.Errorf("event persistence callback panicked: %s", eventID))
+				return
+			}
 			deduper.finish(eventID, record, persisted)
 		}()
 	}
-	return r.handleEventPersistence(
+	persisted = r.handleEventPersistence(
 		ctx,
 		invocation,
 		sess,
 		persistSession,
 		agentEvent,
 	)
+	returned = true
+	return persisted, false, nil
 }
 
 // handleEventPersistence appends qualifying events to the session and triggers
@@ -2826,6 +2981,7 @@ func (r *runner) handleEventPersistence(
 	); err != nil {
 		finishRunnerLatencySpan(appendSpan, appendStarted, err)
 		log.Errorf("Failed to append event to session: %v", err)
+		steer.Fail(invocation, fmt.Errorf("persist event %s: %w", persistEvent.ID, err))
 		return false
 	}
 	finishRunnerLatencySpan(appendSpan, appendStarted, nil)

@@ -437,7 +437,7 @@ _ = ok
 managed.Cancel(requestID)
 ```
 
-#### 在同一轮 run 中排队插入新的用户消息
+#### 在同一轮 run 中排队插入新的用户消息（默认行为）
 
 有些场景下，你并不想启动第二轮 run，而是希望继续使用当前的
 `requestID`，把新的 `role=user` 消息排队，等当前这一轮 assistant 处理完后，
@@ -526,6 +526,27 @@ tool(result B)
 `runOneStep()` 开始之前。
 
 可运行示例：`examples/steer/`
+
+#### 用新输入打断模型生成（主动 Steering）
+
+如果希望在**准备请求阶段**或**模型生成尚未提交阶段**立即响应新输入，可以在 Runner 管理的非 Graph `LLMAgent` 上显式开启主动模式：
+
+```go
+ag := llmagent.New(
+    "assistant",
+    llmagent.WithModel(modelInstance),
+    llmagent.WithInterruptOnUserMessage(true),
+)
+r := runner.NewRunner("app", ag)
+// r.Run 活跃期间，调用 runner.EnqueueUserMessage(r, requestID, message)。
+```
+
+- 默认关闭（保持上述排队模式）。
+- 开启后：准备期收到的新输入会在登记模型调用前直接重建请求（不占 `MaxLLMCalls`、不发 `model.interrupted`）；生成期收到的新输入会取消本次模型子上下文、发出非最终事件 `model.interrupted`，并在同一 Run 内带着更正重新请求模型。
+- 一旦 Flow 接受完整的工具调用批次或 Provider 原生操作，整批仍会按原规则执行并持久化全部结果后才消费新输入。
+- `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项）同样适用于主动中断，会以 `reason: "user_input"` 将已展示文本草稿持久化到 Session。
+
+完整设计、并发边界、场景汇总表与示例说明见 [运行中插话（Steering）设计与使用指南](steering.md) 及 `examples/steer/`。
 
 #### 逐个接收工具结果事件
 
@@ -1195,7 +1216,7 @@ eventChan, err := r.Run(
 
 支持的模式（图相关事件需要图式工作流）：
 
-- `messages`：模型输出事件（例如 `chat.completion.chunk`）
+- `messages`：模型输出事件（例如 `chat.completion.chunk`）及 `model.interrupted` 生命周期标记
 - `latency_diagnostics`：携带可解析、非 null 的 `event.LatencyDiagnostic` 扩展的
   `preprocessing.status` 事件
 - `updates`：`graph.state.update` / `graph.channel.update` / `graph.execution`

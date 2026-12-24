@@ -227,6 +227,7 @@ type Option func(*Options)
 
 // Options contains configuration options for creating an LLMAgent.
 type Options struct {
+	interruptOnUserMessage bool
 	// Name is the name of the agent.
 	Name string
 	// Model is the model to use for generating responses.
@@ -2219,4 +2220,21 @@ func cloneStringMap(src map[string]string) map[string]string {
 		dst[k] = v
 	}
 	return dst
+}
+
+// WithInterruptOnUserMessage enables active steering on a Runner-managed
+// LLMAgent so queued user input submitted via runner.EnqueueUserMessage can
+// rebuild an unsent request or cancel an uncommitted model generation and
+// continue within the same Run. It is disabled by default.
+//
+// Once Flow accepts a complete tool-call batch or provider-native action
+// response, the entire batch executes under its original rules and persists
+// all results before queued input is consumed. Model implementations and
+// callbacks must cooperate with context cancellation. This option does not
+// cancel the enclosing Run, and required history persistence failures stop
+// further inference instead of continuing with incomplete history.
+func WithInterruptOnUserMessage(enabled bool) Option {
+	return func(opts *Options) {
+		opts.interruptOnUserMessage = enabled
+	}
 }

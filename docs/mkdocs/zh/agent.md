@@ -1562,3 +1562,11 @@ for evt := range events {
 - `Error`：步骤失败时记录的终态错误
 
 完整示例见 [examples/graph/execution_trace](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/graph/execution_trace)。
+
+### 运行中插话（主动 Steering）
+
+`llmagent.WithInterruptOnUserMessage(true)` 允许 Runner 管理的非 Graph `LLMAgent` 在收到
+`runner.EnqueueUserMessage` 追加输入时，在准备期提前重建请求或在模型尚未提交完整决策前
+取消当前生成，并在同一个 Run 内继续。默认关闭；已接受的工具批次与原生操作仍完整执行并
+持久化后再消费输入。详见 [运行中插话（Steering）设计与使用指南](steering.md) 与
+[Runner](runner.md#用新输入打断模型生成主动-steering)。

@@ -33,7 +33,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
@@ -623,6 +625,11 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendEventWithReque
 	)
 }
 
+// emitFunctionResponseEventAndWait publishes a tool-result or provider-action
+// result event and waits for Runner processing. Active steering runs require an
+// error-bearing persistence receipt and retain Runner's deduplicated appender
+// before exposing the event to Runner so detached deadline fallbacks stay
+// deduplicated even after invocation cleanup.
 func emitFunctionResponseEventAndWait(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -633,6 +640,35 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
+	if steer.Enabled(invocation) && receipt.IsAttached(invocation) {
+		persistCtx := appender.Retain(ctx, invocation)
+		deadlineEvent := functionResponseEvent.Clone()
+		deadlineEvent.ID = functionResponseEvent.ID
+		if err := receipt.EmitAndWait(
+			ctx,
+			invocation,
+			eventChan,
+			functionResponseEvent,
+			funcRespWaitTimeout(ctx),
+		); err != nil {
+			steer.Fail(invocation, err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				if persistErr := persistFunctionResponseAfterDeadline(
+					persistCtx,
+					invocation,
+					deadlineEvent,
+				); persistErr != nil {
+					log.WarnfContext(
+						ctx,
+						"Persist tool response after deadline failed: %v",
+						persistErr,
+					)
+				}
+			}
+			return nil, err
+		}
+		return functionResponseEvent, nil
+	}
 	emitErr := agent.EmitEvent(
 		ctx,
 		invocation,
@@ -802,6 +838,7 @@ func persistFunctionResponseAfterDeadline(
 		funcRespDeadlinePersistenceTimeout,
 	)
 	defer cancel()
+	originalID := functionResponseEvent.ID
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
@@ -826,6 +863,11 @@ func persistFunctionResponseAfterDeadline(
 		)
 	}
 
+	persistCtx = appender.WithDedupeKey(
+		persistCtx,
+		functionResponseEvent.ID,
+		originalID,
+	)
 	attached, err := appender.Invoke(
 		persistCtx,
 		invocation,

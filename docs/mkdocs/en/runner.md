@@ -453,7 +453,7 @@ _ = ok
 managed.Cancel(requestID)
 ```
 
-#### Queue a New User Message into the Same Run
+#### Queue a New User Message into the Same Run (Default Behavior)
 
 Sometimes you do not want to start a second run. You want to keep the current
 `requestID`, queue a new `role=user` message, and insert it only after the
@@ -547,6 +547,36 @@ If you want the implementation-level mapping, this happens after one
 `runOneStep()` finishes and before the next `runOneStep()` starts.
 
 Runnable example: `examples/steer/`
+
+#### Interrupt Model Generation with New Input (Active Steering)
+
+To react to new user input during request preparation or uncommitted model
+generation on a Runner-managed non-graph `LLMAgent`, opt in to active steering:
+
+```go
+ag := llmagent.New(
+    "assistant",
+    llmagent.WithModel(modelInstance),
+    llmagent.WithInterruptOnUserMessage(true),
+)
+r := runner.NewRunner("app", ag)
+// While r.Run is active, call runner.EnqueueUserMessage(r, requestID, message).
+```
+
+- Disabled by default (preserving queued mode above).
+- When enabled: input arriving during preparation triggers a preflight rebuild
+  before `callLLM` (without consuming `MaxLLMCalls` or emitting
+  `model.interrupted`); input arriving before a model response is committed
+  cancels only that model sub-context, emits a single non-final
+  `model.interrupted` marker, and re-requests the model within the same Run.
+- Once Flow accepts a complete tool-call batch or provider-native action
+  response, the whole batch finishes and persists before queued input is
+  consumed.
+- `runner.WithPersistInterruptedAssistant(true)` (or its per-run override) also
+  persists streamed partial assistant text with reason `"user_input"`.
+
+See [Mid-Run Steering Design & Guide](steering.md) and `examples/steer/` for
+the full design, concurrency boundaries, scenario matrix, and runnable examples.
 
 #### Receive a Result Event for Each Tool Call
 
@@ -1279,7 +1309,8 @@ eventChan, err := r.Run(
 
 Supported modes (graph-specific events require a graph workflow):
 
-- `messages`: model output events (for example, `chat.completion.chunk`)
+- `messages`: model output events (for example, `chat.completion.chunk`) and
+  `model.interrupted` lifecycle markers
 - `latency_diagnostics`: `preprocessing.status` events carrying a decodable, non-null
   `event.LatencyDiagnostic` extension
 - `updates`: `graph.state.update` / `graph.channel.update` / `graph.execution`

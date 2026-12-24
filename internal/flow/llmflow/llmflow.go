@@ -108,6 +108,7 @@ func InvocationFilteredTraceableUserToolNames(invocation *agent.Invocation) ([]s
 
 // Options contains configuration options for creating a Flow.
 type Options struct {
+	InterruptOnUserMessage          bool
 	ChannelBufferSize               int // Buffer size for event channels (default: 256).
 	ModelCallbacks                  *model.Callbacks
 	BaseModelResolver               BaseModelResolver
@@ -138,6 +139,7 @@ type BaseModelResolver func(inv *agent.Invocation) ModelBaseResolution
 
 // Flow provides the basic flow implementation.
 type Flow struct {
+	interruptOnUserMessage          bool
 	requestProcessors               []flow.RequestProcessor
 	responseProcessors              []flow.ResponseProcessor
 	channelBufferSize               int
@@ -184,6 +186,7 @@ func New(
 	opts Options,
 ) *Flow {
 	return &Flow{
+		interruptOnUserMessage:  opts.InterruptOnUserMessage,
 		requestProcessors:       requestProcessors,
 		responseProcessors:      responseProcessors,
 		channelBufferSize:       opts.ChannelBufferSize,
@@ -202,8 +205,13 @@ func New(
 // Run executes the flow in a loop until completion.
 func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *event.Event, error) {
 	eventChan := make(chan *event.Event, f.channelBufferSize) // Configurable buffered channel for events.
+	if f.interruptOnUserMessage {
+		steer.EnableInterrupt(invocation)
+	}
 
-	runCtx := agent.CloneContext(ctx)
+	// A child flow may inherit a parent's tool context, but must never inherit
+	// its model-cycle control or preemption registration.
+	runCtx := agent.CloneContext(context.WithValue(ctx, modelCycleKey{}, false))
 	go func(ctx context.Context) {
 		ctx, runSpan, runStarted := startLatencySpan(
 			ctx,
@@ -249,6 +257,7 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			// emit start event and wait for completion notice.
 			if err := f.emitStartEventAndWait(ctx, invocation, eventChan); err != nil {
 				runErr = err
+				f.emitSteeringError(ctx, invocation, eventChan, err)
 				return
 			}
 
@@ -265,6 +274,7 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			)
 			if err != nil {
 				runErr = err
+				f.emitSteeringError(ctx, invocation, eventChan, err)
 				return
 			}
 			if awaitingFollowUp {
@@ -284,51 +294,15 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			// Run one step (one LLM call cycle).
 			lastEvent, err := f.runOneStepWithResume(ctx, invocation, eventChan, pendingResume)
 			pendingResume = nil
+			if shouldContinueSteeredRun(ctx, invocation, err) {
+				continue
+			}
+			if errors.Is(err, errQueueClosed) {
+				break
+			}
 			if err != nil {
 				runErr = err
-				steer.Close(invocation)
-				// Treat context cancellation as graceful termination (common in streaming
-				// pipelines where the client closes the stream after final event).
-				if errors.Is(err, context.Canceled) {
-					log.DebugfContext(
-						ctx,
-						"Flow context canceled for agent %s; exiting "+
-							"without error",
-						invocation.AgentName,
-					)
-					return
-				}
-				var errorEvent *event.Event
-				if _, ok := agent.AsStopError(err); ok {
-					errorEvent = event.NewErrorEvent(
-						invocation.InvocationID,
-						invocation.AgentName,
-						agent.ErrorTypeStopAgentError,
-						err.Error(),
-					)
-					log.ErrorfContext(
-						ctx,
-						"Flow step stopped for agent %s: %v",
-						invocation.AgentName,
-						err,
-					)
-				} else {
-					// Send error event through channel instead of just logging.
-					errorEvent = event.NewErrorEvent(
-						invocation.InvocationID,
-						invocation.AgentName,
-						model.ErrorTypeFlowError,
-						err.Error(),
-					)
-					log.ErrorfContext(
-						ctx,
-						"Flow step failed for agent %s: %v",
-						invocation.AgentName,
-						err,
-					)
-				}
-
-				agent.EmitEvent(ctx, invocation, eventChan, errorEvent)
+				f.handleRunStepError(ctx, invocation, eventChan, err)
 				return
 			}
 
@@ -470,6 +444,18 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 			),
 		)
 		evt.RequiresCompletion = true
+		if steer.Enabled(invocation) {
+			if err := emitAndWaitForSteer(
+				ctx,
+				invocation,
+				eventChan,
+				evt,
+				flowEventWaitTimeout(ctx),
+			); err != nil {
+				return drained, err
+			}
+			continue
+		}
 
 		if err := agent.EmitEvent(
 			ctx,
@@ -854,6 +840,15 @@ func (f *Flow) emitStartEventAndWait(ctx context.Context, invocation *agent.Invo
 	}
 	startEvent := event.New(invocationID, agentName)
 	startEvent.RequiresCompletion = true
+	if steer.Enabled(invocation) {
+		return emitAndWaitForSteer(
+			ctx,
+			invocation,
+			eventChan,
+			startEvent,
+			flowEventWaitTimeout(ctx),
+		)
+	}
 	agent.EmitEvent(ctx, invocation, eventChan, startEvent)
 
 	// Wait for completion notice.
@@ -1026,8 +1021,12 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 	if startedSpan {
 		defer span.End()
 	}
+	// Model callbacks share the provider's cancellation. Accepted tools and
+	// provider actions are bridged to the Run lifetime during response handling.
+	runCtx := ctx
 	// 2. Call LLM (get response sequence).
-	ctx, responseSeq, modelCalled, err := f.callLLM(ctx, invocation, llmRequest, callModel)
+	ctx, responseSeq, modelCalled, cycle, err := f.callSteeredLLM(ctx, invocation, llmRequest, callModel)
+	defer finishModelCycle(runCtx, invocation, eventChan, cycle, &err)
 	if err != nil {
 		return nil, err
 	}
@@ -1045,6 +1044,7 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 		}
 	}
 	// 3. Process streaming responses.
+	ctx = responseContext(ctx, cycle)
 	lastEvent, err = f.processStreamingResponses(
 		ctx,
 		invocation,
@@ -1136,6 +1136,7 @@ func (f *Flow) processStreamingResponses(
 }
 
 type streamingResponseProcessor struct {
+	cycle                   *modelCycle
 	flow                    *Flow
 	ctx                     context.Context
 	invocation              *agent.Invocation
@@ -1180,7 +1181,9 @@ func newStreamingResponseProcessor(
 	if metricsInvocation == nil {
 		metricsInvocation = currentInvocation
 	}
+	cycle, _ := ctx.Value(modelCycleKey{}).(*modelCycle)
 	processor := &streamingResponseProcessor{
+		cycle:                   cycle,
 		flow:                    flow,
 		ctx:                     ctx,
 		invocation:              invocation,
@@ -1219,6 +1222,9 @@ func newStreamingResponseProcessor(
 func (p *streamingResponseProcessor) process(
 	response *model.Response,
 ) bool {
+	if p.stopForInterruptedResponse(response) {
+		return false
+	}
 	p.recordResponseStats(response)
 	traceDetails := latencyTraceResponseDetails(response)
 	responseCtx := p.ctx
@@ -1269,7 +1275,7 @@ func (p *streamingResponseProcessor) process(
 		responseErr = cbErr
 		return false
 	}
-	p.ctx = updatedCtx
+	p.updateCallbackContext(updatedCtx)
 	p.currentInvocation = invocationFromContextOrDefault(
 		p.ctx,
 		p.currentInvocation,
@@ -1309,12 +1315,18 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
+	if p.shouldSkipOrRejectResponse(response) {
+		return false
+	}
 	llmResponseEvent, sourceID := p.emitLLMResponse(
 		eventInvocation,
 		response,
 		traceDetails,
 	)
 	p.lastEvent = llmResponseEvent
+	if *p.err != nil {
+		return false
+	}
 	if p.tracker != nil {
 		p.tracker.SetLastEvent(p.lastEvent)
 	}
@@ -1323,16 +1335,7 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
-	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
-	p.flow.postprocessWithLatencySpans(
-		postprocessCtx,
-		eventInvocation,
-		p.llmRequest,
-		response,
-		p.eventChan,
-		traceDetails,
-	)
-	if err := agent.CheckContextCancelled(p.ctx); err != nil {
+	if err := p.postprocessResponse(eventInvocation, response, sourceID, traceDetails); err != nil {
 		*p.err = err
 		responseErr = err
 		return false
@@ -1516,18 +1519,50 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		sourceID = processor.ProviderActionSource(llmResponseEvent)
 	}
 	emitCtx := p.ctx
+	requiresReceipt := steer.Enabled(p.invocation) && response != nil && !response.IsPartial
+	if !requiresReceipt && p.cycle != nil && (p.cycle.control.Interrupted() || p.ctx.Err() != nil) {
+		if err := p.ctx.Err(); err != nil {
+			*p.err = err
+		} else {
+			*p.err = context.Canceled
+		}
+		return llmResponseEvent, sourceID
+	}
+	if requiresReceipt && p.cycle != nil {
+		if err := p.ctx.Err(); err != nil {
+			*p.err = err
+			return llmResponseEvent, sourceID
+		}
+		// User input cancels generation, but an already accepted or metadata
+		// non-partial event must finish Runner processing before the next cycle.
+		emitCtx = contextWithRunLifetime(p.cycle.runCtx, emitCtx)
+	}
 	var emitSpan oteltrace.Span
 	emitStarted := false
 	if traceDetails {
 		emitCtx, emitSpan, emitStarted = startLatencySpan(
-			p.ctx,
+			emitCtx,
 			eventInvocation,
 			latencySpanEmitResponse,
 			latencyResponseAttrs(response)...,
 		)
 	}
-	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
-	finishLatencySpan(emitSpan, emitStarted, nil)
+	var emitErr error
+	if requiresReceipt {
+		emitErr = emitAndWaitForSteer(
+			emitCtx,
+			p.invocation,
+			p.eventChan,
+			llmResponseEvent,
+			flowEventWaitTimeout(emitCtx),
+		)
+	} else {
+		emitErr = agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
+	}
+	if emitErr != nil && steer.Enabled(p.invocation) {
+		*p.err = emitErr
+	}
+	finishLatencySpan(emitSpan, emitStarted, emitErr)
 	return llmResponseEvent, sourceID
 }
 
@@ -2880,7 +2915,9 @@ func (f *Flow) callLLM(
 		)
 	}
 	// Run before model callbacks if they exist.
+	modelLifetime := ctx
 	ctx, customResp, err := f.runBeforeModelCallbacks(ctx, invocation, llmRequest, callModel)
+	ctx = bridgeBeforeModelContext(modelLifetime, ctx)
 	if err != nil {
 		reportSummaryInjection(ctx, invocation, llmRequest)
 		return ctx, nil, false, err
@@ -3510,13 +3547,7 @@ func (f *Flow) generateContentSeq(
 		return nil, err
 	}
 
-	return normalizeResponseIDs(func(yield func(*model.Response) bool) {
-		for resp := range responseChan {
-			if !yield(resp) {
-				return
-			}
-		}
-	}), nil
+	return channelResponseSeq(ctx, invocation, responseChan), nil
 }
 
 func normalizeResponseIDs(seq model.Seq[*model.Response]) model.Seq[*model.Response] {

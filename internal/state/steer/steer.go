@@ -41,11 +41,16 @@ type QueuedUserMessageMetadata struct {
 	Status string `json:"status"`
 }
 
-// Queue stores queued user messages in FIFO order.
+// Queue stores queued user messages in FIFO order and, when active steering is
+// enabled, coordinates preemption and decision admission for the current model
+// cycle under the same mutex.
 type Queue struct {
 	mu       sync.Mutex
 	messages []model.Message
 	closed   bool
+	enabled  bool
+	cycle    *Cycle
+	err      error
 }
 
 // NewQueue creates an empty queue.
@@ -53,18 +58,31 @@ func NewQueue() *Queue {
 	return &Queue{}
 }
 
-// Enqueue appends one message unless the queue has been closed.
+// Enqueue appends a defensive copy of one message unless the queue has been
+// closed. When active steering is enabled and an uncommitted model cycle is
+// registered, Enqueue marks that cycle preempted under the lock and cancels it
+// outside the lock.
 func (q *Queue) Enqueue(message model.Message) bool {
 	if q == nil {
 		return false
 	}
 
+	cloned := cloneMessage(message)
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.closed {
+		q.mu.Unlock()
 		return false
 	}
-	q.messages = append(q.messages, message)
+	q.messages = append(q.messages, cloned)
+	var cancel func(error)
+	if q.enabled && q.cycle != nil && !q.cycle.accepted && !q.cycle.interrupted {
+		q.cycle.interrupted = true
+		cancel = q.cycle.cancel
+	}
+	q.mu.Unlock()
+	if cancel != nil {
+		cancel(ErrPreempted)
+	}
 	return true
 }
 

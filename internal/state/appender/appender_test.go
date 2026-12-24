@@ -92,3 +92,53 @@ func TestAppender_NilAndEmptyCases(t *testing.T) {
 	Clear(inv)
 	require.False(t, IsAttached(inv))
 }
+
+func TestAppender_RetainAndDedupeKey(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inv := agent.NewInvocation()
+
+	var seenKeys []string
+	Attach(inv, func(appendCtx context.Context, e *event.Event) error {
+		seenKeys = append(seenKeys, DedupeKey(appendCtx, e.ID))
+		return nil
+	})
+
+	retained := Retain(ctx, inv)
+	Clear(inv)
+	require.False(t, IsAttached(inv))
+
+	evt := event.New(inv.InvocationID, "author")
+	replaced := evt.Clone()
+	fallbackCtx := WithDedupeKey(retained, replaced.ID, evt.ID)
+
+	// Same invocation view still reaches retained appender after Clear.
+	ok, err := Invoke(fallbackCtx, inv.View(), replaced)
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, []string{evt.ID}, seenKeys)
+
+	// Unrelated event sharing the same context uses its own ID.
+	otherEvt := event.New(inv.InvocationID, "author")
+	ok, err = Invoke(fallbackCtx, inv, otherEvt)
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, []string{evt.ID, otherEvt.ID}, seenKeys)
+
+	// Retained appender never leaks across invocations.
+	otherInv := agent.NewInvocation()
+	ok, err = Invoke(fallbackCtx, otherInv, replaced)
+	require.False(t, ok)
+	require.NoError(t, err)
+
+	// Cancellation propagates through Retain.
+	cancel()
+	require.ErrorIs(t, retained.Err(), context.Canceled)
+
+	// Nil / unattached cases leave context unchanged.
+	base, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
+	require.Same(t, base, Retain(base, nil))
+	require.Same(t, base, Retain(base, agent.NewInvocation()))
+	require.Equal(t, "plain", DedupeKey(nil, "plain"))
+}
