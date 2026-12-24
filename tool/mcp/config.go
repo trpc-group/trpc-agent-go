@@ -87,7 +87,8 @@ type ConnectionConfig struct {
 
 // SessionReconnectConfig configures bounded recovery of confirmed stateful HTTP
 // session rejection and locally unavailable clients before request dispatch.
-// Ambiguous operation failures do not authorize replay or session replacement.
+// Ambiguous operation failures do not authorize replay or immediate replacement;
+// they may require validation by a later independent operation.
 type SessionReconnectConfig struct {
 	// EnableAutoReconnect enables session recovery for operations safe to retry.
 	// The zero value disables recovery.
@@ -169,10 +170,8 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // WithSessionReconnect enables bounded session recovery; maxAttempts is clamped
 // to 1-10. Recovery is disabled by default. For Streamable HTTP (including
 // streamable_http), tools/call and tools/list may retry after a confirmed HTTP
-// 404 on a direct request or on the final request of a Host-preserving 307/308
-// redirect chain. Every outgoing request in the operation must carry the current
-// nonempty session ID. Local nil or disconnected clients can be restored before
-// dispatch.
+// 404 on a single outgoing request carrying the current nonempty session ID.
+// Local nil or disconnected clients can be restored before dispatch.
 // A failed shared initialization consumes an attempt; a caller whose context
 // remains live can continue within its remaining recovery budget.
 //
@@ -180,18 +179,24 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // replacement or replay, including on SSE and STDIO. A failed tool may have
 // executed; inspect remote effects before deciding to invoke it again.
 // Result-decoding failures report execution uncertainty and retain SDK causes.
-// A later independent call can restore a locally disconnected client or recover
-// its own confirmed session rejection; it does not retry the failed invocation.
+// Multiple writes for one SDK operation, including 307/308 redirects, transport
+// retries, and custom handler retries, cannot prove that the tool did not run.
+// The current call is not replayed. That client generation is marked for
+// validation, and a later independent call first performs a read-only tools/list
+// probe; only a 404 on that probe reinitializes the session before the later call
+// runs. A later call can also restore a locally disconnected client. Validation
+// and each retry cycle use the configured timeout and reconnection bound, and a
+// live caller can continue if a shared validation leader is canceled.
 // SDK v0.0.21 does not synchronize SSE stream closure with GetState, so later
 // SSE calls may remain unable to recover until the SDK provides that evidence.
 // Classification depends on SDK v0.0.21 legacy HTTP status error structure and
-// outgoing HTTP traces. A multi-write redirect chain is recognized only when
-// net/http adds its automatic Referer header and Host, request body framing, and
-// all other headers remain unchanged across a bounded chain. An explicit Referer
-// or other multiple-write dispatch fails closed, as does missing evidence.
-// Custom HTTP handlers must faithfully report responses; handlers, SDK retries,
-// and application/model retries remain independently configured and can execute
-// a tool more than once.
+// per-operation HTTP traces. Every request written by the operation must carry
+// the current session ID exactly once; missing, changed, duplicate, or
+// unobservable session headers fail closed. The classifier uses write-count and
+// session-header evidence rather than protocol-specific redirect headers, so
+// HTTP/1.1 and HTTP/2 behave the same. Custom HTTP handlers must faithfully
+// report responses; handlers, SDK retries, and application/model retries remain
+// independently configured and can execute a tool more than once.
 func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Clamp to valid range

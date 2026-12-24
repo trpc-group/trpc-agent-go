@@ -1329,15 +1329,24 @@ toolSet := mcp.NewMCPToolSet(
 ```
 
 For Streamable HTTP (including `streamable_http`), `tools/call` and `tools/list`
-can recover a confirmed expired session from a direct request or a 307/308
-redirect chain that preserves the host and request headers, such as same-origin
-`/mcp` redirecting to `/mcp/`. Every outgoing request in the operation must carry
-the current nonempty `Mcp-Session-Id`, and the SDK must report an actual HTTP 404
-through its known status error structure. The rejected request has not executed;
-a new client initializes without the old ID and retries within the configured
-bound. Every retry is classified separately: a 404 followed by response loss
-stops immediately. Local nil or disconnected clients can also recover before
-dispatch.
+can immediately recover a confirmed expired session when the failing SDK
+operation wrote a single HTTP request carrying the current nonempty
+`Mcp-Session-Id` and the SDK reported an actual HTTP 404 through its known status
+error structure. The rejected request has not executed; a new client initializes
+without the old ID and retries within the configured bound. Every retry is
+classified separately: a 404 followed by response loss stops immediately. Local
+nil or disconnected clients can also recover before dispatch.
+
+An operation that produces multiple HTTP writes cannot prove that the tool did
+not execute. This includes same-origin 307/308 redirects such as `/mcp`
+redirecting to `/mcp/`, `net/http` retries permitted by headers such as
+`Idempotency-Key`, and retries performed by a custom HTTP handler. The current
+call is never replayed; it returns an uncertainty error where applicable and
+marks that client generation for validation. A later independent call first
+performs a read-only `tools/list` probe. A 404 on that probe reinitializes the
+session before the later call runs, while a successful probe reuses the healthy
+session. No enclosing ACP session needs to be recreated.
+
 After an initialization failure, only the current caller's cancellation ends
 recovery early. A shared initialization failure, including another caller's
 cancellation or an initialization-attempt timeout, consumes an attempt; a live
@@ -1376,16 +1385,18 @@ the leader's context; a live waiter with no remaining attempts can fail with the
 shared initialization error.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
-and per-operation HTTP traces. Missing, changed, or duplicate session headers,
-missing traces, multiple HTTP writes without redirect evidence, unknown wrappers,
-and handler-generated status-like errors fail closed. Redirect evidence requires
-`net/http` to add its automatic `Referer` header while the Host, request body
-framing, and all other headers remain unchanged across a bounded chain. An
-explicit `Referer` on the original request also fails closed. Custom handlers must
-faithfully return responses. User headers, hooks, handler/factory options, and
-cleanup settings remain intact. Explicit SDK retries, handlers, and
-application/model retries are independent and can still execute a tool more than
-once.
+and per-operation HTTP traces. Every request written by the operation must carry
+the current session ID exactly once; missing, changed, duplicate, or unobservable
+session headers, unknown error wrappers, and handler-generated status-like errors
+fail closed. The classifier uses write-count and session-header evidence rather
+than redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404
+is never interpreted as proof of a redirect or of non-execution. Validation is
+shared by concurrent later calls, uses the configured timeout and reconnection
+bound, and a live waiter can continue if the shared validation leader is
+canceled. Custom handlers must faithfully return responses. User headers, hooks,
+handler/factory options, and cleanup settings remain intact. Explicit SDK
+retries, handlers, and application/model retries are independent and can still
+execute a tool more than once.
 
 ### Dynamic MCP Tool Discovery (LLMAgent Option)
 

@@ -44,6 +44,7 @@ type recoveryServer struct {
 	deletes             atomic.Int32
 	redirects           atomic.Int32
 	badHeaders          atomic.Int32
+	h2Requests          atomic.Int32
 	isError             bool
 	mode                string
 	businessErr         string
@@ -78,8 +79,28 @@ func (s *recoveryServer) execute(_ context.Context, req *tmcp.CallToolRequest) (
 func (s *recoveryServer) start(t *testing.T) *httptest.Server {
 	t.Helper()
 	s.replaceHandler()
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	remote := httptest.NewServer(s.httpHandler(t))
+	t.Cleanup(remote.Close)
+	return remote
+}
+
+func (s *recoveryServer) startTLSHTTP2(t *testing.T) (*httptest.Server, *http.Client) {
+	t.Helper()
+	s.replaceHandler()
+	remote := httptest.NewUnstartedServer(s.httpHandler(t))
+	remote.EnableHTTP2 = true
+	remote.StartTLS()
+	t.Cleanup(remote.Close)
+	return remote, remote.Client()
+}
+
+func (s *recoveryServer) httpHandler(t *testing.T) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.requests.Add(1)
+		if r.ProtoMajor == 2 {
+			s.h2Requests.Add(1)
+		}
 		if r.Method == http.MethodDelete {
 			s.deletes.Add(1)
 		}
@@ -172,9 +193,7 @@ func (s *recoveryServer) start(t *testing.T) *httptest.Server {
 			}
 		}
 		s.currentHandler().ServeHTTP(w, r)
-	}))
-	t.Cleanup(remote.Close)
-	return remote
+	})
 }
 
 func (s *recoveryServer) replaceHandler() {
@@ -1209,66 +1228,101 @@ func TestSessionRecovery_InitializationTimeoutUsesCallerBudget(t *testing.T) {
 	}
 }
 
-func TestSessionRecovery_SameOriginRedirectRecoversExpiredSession(t *testing.T) {
-	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-		for _, staticHeaders := range []bool{false, true} {
-			t.Run(fmt.Sprintf("status=%d/static_headers=%t", status, staticHeaders), func(t *testing.T) {
-				expectedHeaders := http.Header{}
-				config := ConnectionConfig{Transport: "streamable"}
-				if staticHeaders {
-					config.Headers = map[string]string{
-						"Authorization": "Bearer redirect-test",
-						"X-Feature":     "configured",
+func TestSessionRecovery_SameOriginRedirectValidatesLaterCall(t *testing.T) {
+	for _, protocol := range []string{"http1", "http2"} {
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			for _, staticHeaders := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/status=%d/static_headers=%t", protocol, status, staticHeaders), func(t *testing.T) {
+					expectedHeaders := http.Header{}
+					config := ConnectionConfig{Transport: "streamable"}
+					if staticHeaders {
+						config.Headers = map[string]string{
+							"Authorization": "Bearer redirect-test",
+							"X-Feature":     "configured",
+						}
+						expectedHeaders.Set("Authorization", "Bearer redirect-test")
+						expectedHeaders.Set("X-Feature", "configured")
 					}
-					expectedHeaders.Set("Authorization", "Bearer redirect-test")
-					expectedHeaders.Set("X-Feature", "configured")
-				}
-				fixture := &recoveryServer{redirect: status, headers: expectedHeaders}
-				remote := fixture.start(t)
-				config.ServerURL = remote.URL + "/mcp"
-				ts := NewMCPToolSet(config, WithSessionReconnect(3), WithSessionTermination(time.Second),
-					WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
-				t.Cleanup(func() { require.NoError(t, ts.Close()) })
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				require.NoError(t, ts.Init(ctx))
-				tools := ts.Tools(ctx)
-				require.Len(t, tools, 1)
-				callable, ok := tools[0].(tool.CallableTool)
-				require.True(t, ok)
-				oldID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
-				require.NotEmpty(t, oldID)
-				result, err := callable.Call(ctx, []byte(`{}`))
-				require.NoError(t, err)
-				require.NotNil(t, result)
-				require.Equal(t, int32(1), fixture.executions.Load())
-				require.Equal(t, int32(1), fixture.initializes.Load())
+					fixture := &recoveryServer{redirect: status, headers: expectedHeaders}
+					mcpOptions := []tmcp.ClientOption{tmcp.WithClientGetSSEEnabled(false)}
+					var remote *httptest.Server
+					if protocol == "http2" {
+						var tlsClient *http.Client
+						remote, tlsClient = fixture.startTLSHTTP2(t)
+						transport := tlsClient.Transport
+						mcpOptions = append(mcpOptions, tmcp.WithHTTPReqHandler(recoveryHTTPHandler(
+							func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+								clientCopy := *client
+								clientCopy.Transport = transport
+								return clientCopy.Do(req.WithContext(ctx))
+							},
+						)))
+					} else {
+						remote = fixture.start(t)
+					}
+					config.ServerURL = remote.URL + "/mcp"
+					ts := NewMCPToolSet(config, WithSessionReconnect(3), WithSessionTermination(time.Second),
+						WithMCPOptions(mcpOptions...))
+					t.Cleanup(func() { require.NoError(t, ts.Close()) })
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					require.NoError(t, ts.Init(ctx))
+					tools := ts.Tools(ctx)
+					require.Len(t, tools, 1)
+					callable, ok := tools[0].(tool.CallableTool)
+					require.True(t, ok)
+					oldID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+					require.NotEmpty(t, oldID)
+					result, err := callable.Call(ctx, []byte(`{}`))
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, int32(1), fixture.executions.Load())
+					require.Equal(t, int32(1), fixture.initializes.Load())
 
-				// Replace the remote stateful server so the old session is unknown.
-				fixture.replaceHandler()
-				require.Equal(t, http.StatusNotFound,
-					recoveryListStatusWithHeaders(t, remote, oldID, expectedHeaders))
-				result, err = callable.Call(ctx, []byte(`{}`))
-				require.NoError(t, err)
-				require.NotNil(t, result)
-				newID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
-				require.NotEmpty(t, newID)
-				require.NotEqual(t, oldID, newID)
-				require.Equal(t, int32(2), fixture.executions.Load())
-				require.Equal(t, int32(2), fixture.initializes.Load())
-				require.Equal(t, int32(3), fixture.calls.Load())
+					// Replace the remote stateful server so the old session is unknown.
+					fixture.replaceHandler()
+					require.Equal(t, http.StatusNotFound,
+						recoveryListStatusWithHeaders(t, remote, oldID, expectedHeaders))
 
-				result, err = callable.Call(ctx, []byte(`{}`))
-				require.NoError(t, err)
-				require.NotNil(t, result)
-				require.Equal(t, int32(3), fixture.executions.Load())
-				require.Equal(t, int32(2), fixture.initializes.Load())
-				require.Equal(t, int32(4), fixture.calls.Load())
-				require.Zero(t, fixture.badHeaders.Load())
-				require.NotZero(t, fixture.redirects.Load())
-				require.Equal(t, http.StatusOK,
-					recoveryListStatusWithHeaders(t, remote, newID, expectedHeaders))
-			})
+					// The first redirected rejection is ambiguous and must not replay.
+					result, err = callable.Call(ctx, []byte(`{}`))
+					require.Nil(t, result)
+					require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+					require.ErrorContains(t, err, "execution outcome may be uncertain")
+					require.ErrorContains(t, err, "status code 404")
+					require.Equal(t, int32(1), fixture.executions.Load())
+					require.Equal(t, int32(1), fixture.initializes.Load())
+					require.Equal(t, int32(2), fixture.calls.Load())
+					require.Zero(t, fixture.deletes.Load())
+
+					// A later independent call validates the session and may recover it.
+					result, err = callable.Call(ctx, []byte(`{}`))
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					newID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
+					require.NotEmpty(t, newID)
+					require.NotEqual(t, oldID, newID)
+					require.Equal(t, int32(2), fixture.executions.Load())
+					require.Equal(t, int32(2), fixture.initializes.Load())
+					require.Equal(t, int32(3), fixture.calls.Load())
+
+					result, err = callable.Call(ctx, []byte(`{}`))
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, int32(3), fixture.executions.Load())
+					require.Equal(t, int32(2), fixture.initializes.Load())
+					require.Equal(t, int32(4), fixture.calls.Load())
+					require.Zero(t, fixture.badHeaders.Load())
+					require.NotZero(t, fixture.redirects.Load())
+					if protocol == "http2" {
+						require.NotZero(t, fixture.h2Requests.Load())
+					} else {
+						require.Zero(t, fixture.h2Requests.Load())
+					}
+					require.Equal(t, http.StatusOK,
+						recoveryListStatusWithHeaders(t, remote, newID, expectedHeaders))
+				})
+			}
 		}
 	}
 }
@@ -1333,8 +1387,8 @@ func TestSessionRecovery_SameOriginRedirectLostResponseDoesNotReplay(t *testing.
 	}
 }
 
-func TestSessionRecovery_SameOriginRedirectRecoveryRemainsBounded(t *testing.T) {
-	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect, mode: "404"}
+func TestSessionRecovery_SameOriginRedirectValidationRemainsBounded(t *testing.T) {
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
 	remote := fixture.start(t)
 	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
 		WithSessionReconnect(2), WithSessionTermination(time.Second),
@@ -1343,14 +1397,27 @@ func TestSessionRecovery_SameOriginRedirectRecoveryRemainsBounded(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, ts.Init(ctx))
+	fixture.replaceHandler()
 	_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
 	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
-	require.Equal(t, int32(3), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	fixture.onInit = func(w http.ResponseWriter, _ *http.Request, n int32) bool {
+		if n == 1 {
+			return false
+		}
+		http.Error(w, "initialization unavailable", http.StatusServiceUnavailable)
+		return true
+	}
+	_, err = ts.sessionManager.callTool(ctx, "EOF", nil)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.ErrorContains(t, err, "status code 503")
+	require.Equal(t, int32(1), fixture.calls.Load())
 	require.Equal(t, int32(3), fixture.initializes.Load())
 	require.Zero(t, fixture.executions.Load())
 }
 
-func TestSessionRecovery_RedirectEvidenceFailsClosedWithoutPreservedRequest(t *testing.T) {
+func TestSessionRecovery_UnsupportedRedirectStatusesDoNotReplay(t *testing.T) {
 	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
 		t.Run(fmt.Sprintf("status=%d", status), func(t *testing.T) {
 			fixture := &recoveryServer{}
@@ -1368,55 +1435,141 @@ func TestSessionRecovery_RedirectEvidenceFailsClosedWithoutPreservedRequest(t *t
 			require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
 			require.ErrorContains(t, err, "execution outcome may be uncertain")
 			require.Equal(t, int32(1), fixture.initializes.Load())
+			require.Zero(t, fixture.calls.Load())
 			require.Zero(t, fixture.executions.Load())
 			require.Zero(t, fixture.deletes.Load())
 		})
 	}
-
-	t.Run("explicit referer", func(t *testing.T) {
-		fixture := &recoveryServer{}
-		remote := fixture.start(t)
-		ts := NewMCPToolSet(ConnectionConfig{
-			Transport: "streamable",
-			ServerURL: remote.URL + "/mcp",
-			Headers:   map[string]string{"Referer": "https://explicit.example/mcp"},
-		}, WithSessionReconnect(3), WithSessionTermination(time.Second),
-			WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
-		t.Cleanup(func() { require.NoError(t, ts.Close()) })
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		require.NoError(t, ts.Init(ctx))
-		fixture.redirect = http.StatusTemporaryRedirect
-		fixture.mode = "404"
-		_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
-		require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
-		require.ErrorContains(t, err, "execution outcome may be uncertain")
-		require.Equal(t, int32(1), fixture.initializes.Load())
-		require.Equal(t, int32(1), fixture.calls.Load())
-		require.Zero(t, fixture.executions.Load())
-		require.Zero(t, fixture.deletes.Load())
-	})
 }
 
-func TestSessionRecovery_SameOriginRedirectConcurrentCallsRecoverOnce(t *testing.T) {
-	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
-	releaseFirstWave := make(chan struct{})
-	arrived := make(chan struct{}, 2)
-	fixture.onCall = func(w http.ResponseWriter, r *http.Request) bool {
-		if fixture.calls.Load() > 2 {
-			return false
-		}
-		arrived <- struct{}{}
-		select {
-		case <-releaseFirstWave:
-		case <-r.Context().Done():
+func TestSessionRecovery_DefaultTransportRetryDoesNotReplay(t *testing.T) {
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect, mode: "drop first"}
+	fixture.onCall = func(w http.ResponseWriter, _ *http.Request) bool {
+		if fixture.calls.Load() == 2 {
+			http.Error(w, "session expired", http.StatusNotFound)
 			return true
-		case <-time.After(5 * time.Second):
-			t.Error("timed out waiting for concurrent stale calls")
 		}
-		http.Error(w, "expired session", http.StatusNotFound)
-		return true
+		return false
 	}
+	remote := fixture.start(t)
+	ts := NewMCPToolSet(ConnectionConfig{
+		Transport: "streamable",
+		ServerURL: remote.URL + "/mcp",
+		Headers:   map[string]string{"Idempotency-Key": "tool-call-1"},
+	}, WithSessionReconnect(3), WithSessionTermination(time.Second),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, ts.Init(ctx))
+	tools := ts.Tools(ctx)
+	require.Len(t, tools, 1)
+	callable, ok := tools[0].(tool.CallableTool)
+	require.True(t, ok)
+
+	result, err := callable.Call(ctx, []byte(`{}`))
+	require.Nil(t, result)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.ErrorContains(t, err, "execution outcome may be uncertain")
+	require.Equal(t, int32(1), fixture.executions.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	calls := fixture.calls.Load()
+	if calls == 1 {
+		// Older net/http versions do not automatically retry POST requests that
+		// carry Idempotency-Key. The custom handler test covers that retry shape
+		// independently of the Go version.
+		require.ErrorIs(t, err, io.EOF)
+		require.Zero(t, fixture.deletes.Load())
+		return
+	}
+	require.Equal(t, int32(2), calls)
+	require.Zero(t, fixture.deletes.Load())
+
+	fixture.onCall = nil
+	fixture.mode = ""
+	result, err = callable.Call(ctx, []byte(`{}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, int32(2), fixture.executions.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	require.Equal(t, int32(3), fixture.calls.Load())
+}
+
+func TestSessionRecovery_HandlerRetryAfterRedirectDoesNotReplay(t *testing.T) {
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect, mode: "drop first"}
+	fixture.onCall = func(w http.ResponseWriter, _ *http.Request) bool {
+		if fixture.calls.Load() == 2 {
+			http.Error(w, "session expired", http.StatusNotFound)
+			return true
+		}
+		return false
+	}
+	remote := fixture.start(t)
+	var manualRetryPending atomic.Bool
+	manualRetryPending.Store(true)
+	handler := recoveryHTTPHandler(func(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+		if tmcp.RPCMethodFromContext(ctx) != "tools/call" ||
+			!manualRetryPending.CompareAndSwap(true, false) {
+			return client.Do(req.WithContext(ctx))
+		}
+		var redirected *http.Request
+		getBody := req.GetBody
+		clientCopy := *client
+		clientCopy.CheckRedirect = func(next *http.Request, _ []*http.Request) error {
+			redirected = next.Clone(next.Context())
+			return nil
+		}
+		_, err := clientCopy.Do(req.WithContext(ctx))
+		if err == nil {
+			return nil, errors.New("expected redirected response loss")
+		}
+		if redirected == nil {
+			return nil, fmt.Errorf("redirected request not observed: %w", err)
+		}
+		if getBody == nil {
+			return nil, errors.New("request body is not replayable")
+		}
+		body, err := getBody()
+		if err != nil {
+			return nil, err
+		}
+		retry := redirected.Clone(ctx)
+		retry.Body = body
+		return clientCopy.Do(retry.WithContext(ctx))
+	})
+	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+		WithSessionReconnect(3), WithSessionTermination(time.Second),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false), tmcp.WithHTTPReqHandler(handler)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, ts.Init(ctx))
+	tools := ts.Tools(ctx)
+	require.Len(t, tools, 1)
+	callable, ok := tools[0].(tool.CallableTool)
+	require.True(t, ok)
+
+	result, err := callable.Call(ctx, []byte(`{}`))
+	require.Nil(t, result)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.ErrorContains(t, err, "execution outcome may be uncertain")
+	require.Equal(t, int32(1), fixture.executions.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	require.Equal(t, int32(2), fixture.calls.Load())
+	require.Zero(t, fixture.deletes.Load())
+
+	fixture.onCall = nil
+	fixture.mode = ""
+	result, err = callable.Call(ctx, []byte(`{}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, int32(2), fixture.executions.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	require.Equal(t, int32(3), fixture.calls.Load())
+}
+
+func TestSessionRecovery_SameOriginRedirectConcurrentValidationRecoversOnce(t *testing.T) {
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
 	remote := fixture.start(t)
 	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
 		WithSessionReconnect(3), WithSessionTermination(time.Second),
@@ -1425,36 +1578,53 @@ func TestSessionRecovery_SameOriginRedirectConcurrentCallsRecoverOnce(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, ts.Init(ctx))
+	fixture.replaceHandler()
 
-	results := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
-			results <- err
-		}()
-	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-arrived:
-		case <-ctx.Done():
-			t.Fatal("concurrent calls did not reach the expired session")
+	callConcurrently := func() []error {
+		results := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+				results <- err
+			}()
 		}
+		out := make([]error, 0, 2)
+		for i := 0; i < 2; i++ {
+			out = append(out, <-results)
+		}
+		return out
 	}
-	close(releaseFirstWave)
-	for i := 0; i < 2; i++ {
-		require.NoError(t, <-results)
+
+	for _, err := range callConcurrently() {
+		require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	}
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	require.Equal(t, int32(2), fixture.calls.Load())
+	require.Zero(t, fixture.executions.Load())
+
+	for _, err := range callConcurrently() {
+		require.NoError(t, err)
 	}
 	require.Equal(t, int32(2), fixture.initializes.Load())
-	require.Equal(t, int32(2), fixture.executions.Load())
 	require.Equal(t, int32(4), fixture.calls.Load())
+	require.Equal(t, int32(2), fixture.executions.Load())
 }
 
-func TestSessionRecovery_SameOriginRedirectReinitializationPreservesCancellation(t *testing.T) {
+func TestSessionRecovery_SameOriginRedirectValidationPreservesCancellation(t *testing.T) {
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(fmt.Sprintf("status=%d", status), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			fixture := &recoveryServer{redirect: status, mode: "404"}
+			fixture := &recoveryServer{redirect: status}
+			remote := fixture.start(t)
+			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+				WithSessionReconnect(3), WithSessionTermination(time.Second),
+				WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+			t.Cleanup(func() { require.NoError(t, ts.Close()) })
+			require.NoError(t, ts.Init(ctx))
+			fixture.replaceHandler()
+			_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+			require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
 			fixture.onInit = func(_ http.ResponseWriter, r *http.Request, n int32) bool {
 				if n == 1 {
 					return false
@@ -1463,13 +1633,7 @@ func TestSessionRecovery_SameOriginRedirectReinitializationPreservesCancellation
 				<-r.Context().Done()
 				return true
 			}
-			remote := fixture.start(t)
-			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
-				WithSessionReconnect(3), WithSessionTermination(time.Second),
-				WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
-			t.Cleanup(func() { require.NoError(t, ts.Close()) })
-			require.NoError(t, ts.Init(ctx))
-			_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+			_, err = ts.sessionManager.callTool(ctx, "EOF", nil)
 			require.ErrorIs(t, err, context.Canceled)
 			require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
 			require.Equal(t, int32(1), fixture.calls.Load())
@@ -1477,6 +1641,86 @@ func TestSessionRecovery_SameOriginRedirectReinitializationPreservesCancellation
 			require.Zero(t, fixture.executions.Load())
 		})
 	}
+}
+
+func TestSessionRecovery_SharedValidationCancellationKeepsLiveCallerBudget(t *testing.T) {
+	fixture := &recoveryServer{redirect: http.StatusTemporaryRedirect}
+	var lists atomic.Int32
+	probeStarted := make(chan struct{})
+	remote := fixture.start(t)
+	ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+		WithSessionReconnect(3), WithSessionTermination(time.Second),
+		WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+	t.Cleanup(func() { require.NoError(t, ts.Close()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, ts.Init(ctx))
+	fixture.replaceHandler()
+	_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	require.Equal(t, int32(1), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.initializes.Load())
+	fixture.onList = func(w http.ResponseWriter, r *http.Request) bool {
+		switch lists.Add(1) {
+		case 1:
+			close(probeStarted)
+			<-r.Context().Done()
+			return true
+		case 2:
+			http.Error(w, "session expired", http.StatusNotFound)
+			return true
+		default:
+			return false
+		}
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(ctx)
+	defer cancelLeader()
+	followerJoined := make(chan struct{})
+	var registrations atomic.Int32
+	ts.sessionManager.validationDo = func(key string, fn func() (any, error)) (any, error, bool) {
+		resultCh := ts.sessionManager.validationGroup.DoChan(key, fn)
+		if registrations.Add(1) == 2 {
+			close(followerJoined)
+		}
+		result := <-resultCh
+		return result.Val, result.Err, result.Shared
+	}
+	leaderResult, followerResult := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, callErr := ts.sessionManager.callTool(leaderCtx, "EOF", nil)
+		leaderResult <- callErr
+	}()
+	select {
+	case <-probeStarted:
+	case <-ctx.Done():
+		t.Fatal("leader did not start validation")
+	}
+	go func() {
+		_, callErr := ts.sessionManager.callTool(ctx, "EOF", nil)
+		followerResult <- callErr
+	}()
+	select {
+	case <-followerJoined:
+	case <-ctx.Done():
+		t.Fatal("follower did not join validation")
+	}
+	cancelLeader()
+	select {
+	case err := <-leaderResult:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("canceled validation leader did not finish")
+	}
+	select {
+	case err := <-followerResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("live follower did not recover")
+	}
+	require.Equal(t, int32(2), fixture.initializes.Load())
+	require.Equal(t, int32(2), fixture.calls.Load())
+	require.Equal(t, int32(1), fixture.executions.Load())
 }
 
 // A failed invocation stays failed. A later, independently submitted invocation

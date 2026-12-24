@@ -274,11 +274,16 @@ Recovery is opt-in and disabled by default. Enable bounded recovery with
 is clamped to 1-10 per operation.
 
 For Streamable HTTP (including `streamable_http`), a confirmed HTTP 404 on a
-direct request or on a 307/308 redirect chain that preserves the host and request
-headers can restore an expired session and retry `tools/call` or `tools/list`.
-Every outgoing request in the operation must carry the current nonempty session
-ID. Each retry requires its own evidence. Local nil or disconnected clients may
-recover before dispatch.
+single outgoing request carrying the current nonempty session ID can restore an
+expired session and retry `tools/call` or `tools/list`. Local nil or disconnected
+clients may recover before dispatch.
+
+If one operation produces multiple HTTP writes, including a 307/308 redirect,
+an `Idempotency-Key` transport retry, or a custom handler retry, the current call
+is not replayed because the tool may already have run. It returns an uncertainty
+error and marks the session for validation. A later independent call first runs
+a read-only `tools/list` probe and reinitializes only when that probe receives
+HTTP 404; otherwise the healthy session is reused.
 
 EOF, resets, lost responses, HTTP 500, stateless 404, tool names, and business
 errors containing session keywords do not trigger replacement or replay. Listing
@@ -294,12 +299,13 @@ guarantee: explicit SDK, handler, application, and model retries are independent
 
 The HTTP classifier relies on SDK v0.0.21 legacy non-SSE status error structure
 and per-operation HTTP traces. Missing/changed/duplicate session headers,
-missing traces, multiple writes without redirect evidence, unknown wrappers, and
-handler-generated status-like errors fail closed. Redirect evidence requires
-`net/http` to add its automatic `Referer` header while Host, request body framing,
-and all other headers remain unchanged across the chain; an explicit `Referer`
-also fails closed. Custom handlers must faithfully return responses. User hooks,
-handler/factory options, and cleanup settings remain intact.
+missing traces, unknown wrappers, and handler-generated status-like errors fail
+closed. Every request in the operation must carry the current session ID exactly
+once. Classification uses write-count and session-header evidence rather than
+redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404 is
+never treated as proof that a tool did not execute. Custom handlers must
+faithfully return responses. User hooks, handler/factory options, and cleanup
+settings remain intact.
 
 ## Running the Example
 
