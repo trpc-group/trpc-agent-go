@@ -573,7 +573,11 @@ r := runner.NewRunner("app", ag)
   response, the whole batch finishes and persists before queued input is
   consumed.
 - `runner.WithPersistInterruptedAssistant(true)` (or its per-run override) also
-  persists streamed partial assistant text with reason `"user_input"`.
+  persists the accumulated post-plugin assistant text draft with reason
+  `"user_input"`.
+- Even when no user message is enqueued, active mode fails closed on required
+  history persistence failures or `OnEvent` errors/panics on required events
+  instead of continuing silently or falling back to unredacted payloads.
 
 See [Mid-Run Steering Design & Guide](steering.md) and `examples/steer/` for
 the full design, concurrency boundaries, scenario matrix, and runnable examples.

@@ -338,8 +338,15 @@ Some “after” hooks can override:
 
 - If a plugin returns an error from agent/model/tool hooks, the run fails (the
   error is returned to the caller).
-- If an `OnEvent` hook returns an error or panics, Runner logs the failure and
-  continues with the original event.
+- In default mode, if an `OnEvent` hook returns an error or panics, Runner logs
+  the failure and continues with the original event (including the existing
+  default deadline-fallback behavior).
+- When active steering (`llmagent.WithInterruptOnUserMessage(true)`) is enabled
+  on a Runner-managed `LLMAgent`, `OnEvent` errors or panics on required events
+  (model, tool, queued user, `model.interrupted`, `WithOutputKey` state updates,
+  and active-mode deadline fallback persistence) **fail closed** even when no
+  user message is enqueued: inference stops and Runner never falls back to
+  persisting the unredacted original event.
 
 ### Concurrency (important)
 
@@ -385,6 +392,11 @@ the appropriate time in the caller.
   Rewriting a terminal model error as a user-facing reply in `OnEvent`
   leaves the original error intact. The LLM flow stops without consuming
   queued follow-ups or calling the model again.
+  Under active steering (`llmagent.WithInterruptOnUserMessage(true)`), plugins
+  must not strip required history payloads or corrupt `model.interrupted`
+  control events (which fails the run closed); if a plugin strips the
+  `consumed` extension from an otherwise valid queued user message, Runner
+  restores that control marker automatically.
 
 ### Runner completion hooks
 

@@ -2230,9 +2230,17 @@ func cloneStringMap(src map[string]string) map[string]string {
 // Once Flow accepts a complete tool-call batch or provider-native action
 // response, the entire batch executes under its original rules and persists
 // all results before queued input is consumed. Model implementations and
-// callbacks must cooperate with context cancellation. This option does not
-// cancel the enclosing Run, and required history persistence failures stop
-// further inference instead of continuing with incomplete history.
+// callbacks must cooperate with context cancellation, and channel-based
+// models should close their response channel promptly on cancellation (if
+// channel cleanup times out, Flow fails the run instead of starting an
+// overlapping model call).
+//
+// This option does not cancel the enclosing Run. Once enabled, even when no
+// user message is enqueued, required history persistence failures, OnEvent
+// plugin errors or panics on required events (including OutputKey state
+// updates and active deadline fallback), or stripped/corrupted required
+// history stop further inference instead of silently continuing or falling
+// back to unredacted payloads.
 func WithInterruptOnUserMessage(enabled bool) Option {
 	return func(opts *Options) {
 		opts.interruptOnUserMessage = enabled

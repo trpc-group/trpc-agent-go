@@ -544,7 +544,8 @@ r := runner.NewRunner("app", ag)
 - 默认关闭（保持上述排队模式）。
 - 开启后：准备期收到的新输入会在登记模型调用前直接重建请求（不占 `MaxLLMCalls`、不发 `model.interrupted`）；生成期收到的新输入会取消本次模型子上下文、发出非最终事件 `model.interrupted`，并在同一 Run 内带着更正重新请求模型。
 - 一旦 Flow 接受完整的工具调用批次或 Provider 原生操作，整批仍会按原规则执行并持久化全部结果后才消费新输入。
-- `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项）同样适用于主动中断，会以 `reason: "user_input"` 将已展示文本草稿持久化到 Session。
+- `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项）同样适用于主动中断，会以 `reason: "user_input"` 将经 `OnEvent` 插件处理后的助手文本草稿持久化到 Session。
+- 即使本次 Run 从未调用 `EnqueueUserMessage`，开启主动模式后关键历史持久化失败或关键事件上的 `OnEvent` 报错/panic 也会按 fail-closed 停止继续推理，不会静默继续或回退写入未脱敏原文。
 
 完整设计、并发边界、场景汇总表与示例说明见 [运行中插话（Steering）设计与使用指南](steering.md) 及 `examples/steer/`。
 

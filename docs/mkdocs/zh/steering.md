@@ -121,9 +121,9 @@ flowchart TD
 ### 4.2 从 `U` 入队到 `M₂` 发出的执行链路
 
 1. **锁内失效**：`EnqueueUserMessage` 与 `Cycle.Accept()` 共用队列锁。若入队抢先，则在锁内将 `M₁` 标记为 `interrupted`，确保迟到的完整响应无法再触发工具。
-2. **局部取消**：在锁外用专属原因 `steer.ErrPreempted` 取消 `M₁` 的子上下文，Run 自身上下文与事件流保持存活。模型与回调必须配合 `ctx.Done()` 协作退出；框架会等待旧调用退出，不会并发启动 `M₂`。
-3. **归因校验与中断标记**：退出后确认 `Cycle.Interrupted()` 且有效上下文取消原因为 `steer.ErrPreempted`，Run 未取消、未到限额、未发生独立真实错误后，发出 1 次非最终事件 `model.interrupted`（`Done=false`，无 `Choices` 与 `Error`，携带旧响应 ID），并等待 Runner 确认处理（若开启草稿保存，会在此处先将已展示文本以 `reason: "user_input"` 持久化并清空累积器）。
-4. **带着更正发起 `M₂`**：Flow 回到轮首按 FIFO 顺序取出待处理消息，逐条发出 `role=user` 消费事件并等待 Runner 持久化回执，确认历史完整后复用原 `requestID` 与剩余额度发起 `M₂`。
+2. **局部取消与 Channel 清理**：在锁外用专属原因 `steer.ErrPreempted` 取消 `M₁` 的子上下文，Run 自身上下文与事件流保持存活。模型与回调必须配合 `ctx.Done()` 协作退出；对于基于 channel 的 `model.Model`，无论在 `ctx.Done()` 还是消费端提前停止时，Flow 都会在有界清理时限（最长 5 秒或剩余 Run 时限）内排空直至 channel 关闭。若模型未配合关闭导致清理超时，Flow 会直接报错退出，**绝不并发启动重叠的 `M₂`**。
+3. **归因校验与中断标记**：退出后确认 `Cycle.Interrupted()`、Run 未取消/未到限额/未发生独立真实错误，且错误链属于纯插话取消（仅包含 `nil`、`context.Canceled`、`steer.ErrPreempted` 及其 `%w` 包装；含任意独立错误的 `errors.Join` 多错误链会保留原错误而非继续）后，发出 1 次非最终事件 `model.interrupted`（`Done=false`，无 `Choices` 与 `Error`，携带旧响应 ID），并等待 Runner 确认处理（若开启草稿保存，会在此处先将经插件处理后的助手文本草稿以 `reason: "user_input"` 持久化并清空累积器）。
+4. **带着更正发起 `M₂`**：Flow 回到轮首按 FIFO 顺序取出待处理消息，逐条发出 `role=user` 消费事件并等待 Runner 持久化回执，从实际落盘的记录回读有效消息更新 `invocation.Message`，确认本轮必需初始输入与历史完整后复用原 `requestID` 与剩余额度发起 `M₂`。
 
 ---
 
@@ -175,7 +175,8 @@ M₁ 返回 [A₁]     → 执行 A₁（U 入队）→ M₂ 收到 A₁ 结果�
      ```
    - **`CloseIfEmpty` 先完成**：队列标记 `closed=true`，随后到达的 `EnqueueUserMessage` 立即返回 `runner.ErrRunNotFound`，即便此时 `RunStatus` 仍可查到该 Run 或 `runner.completion` 尚未到达客户端。
 2. 若末轮补发等待期间唯一的补充 `U` 被撤回，Flow 在下一轮取队列为空时会再次调用 `CloseIfEmpty()` 并直接结束，不额外发起空模型调用。
-3. 遇到取消、超时、`EndInvocation`、终止错误（`IsTerminalError()`）或额度耗尽时，不再补发。
+3. 遇到取消、超时、`EndInvocation`（包括 `llmagent.WithSkipSummarization(true)` 触发的显式终止）、终止错误（`IsTerminalError()`）或额度耗尽时，不再补发；在 `WithSkipSummarization(true)` 场景下，工具执行期间已被队列接受的插话可能没有机会再被消费。
+4. **Ralph 循环边界（`runner.WithRalphLoop`）**：仅 Ralph 主 Agent 借用根队列与回执跟踪器（关闭权归根 Runner）。一旦某轮 `verifyIteration` 验证通过，Ralph 会直接结束，不对验证通过后这一收尾窗口内到达的插话承诺额外补跑一轮。
 
 ### 6.2 收到 `ErrRunNotFound` 后如何在同一 Session 启动新 Run？
 
@@ -227,7 +228,10 @@ err = runner.EnqueueUserMessage(r, requestID, model.NewUserMessage("只使用工
 旧回答片段 → model.interrupted → 用户消息 consumed → 新调用 A₂ → A₂ 结果 → 最终回答 → runner.completion
 ```
 
-当启用 `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项 `agent.WithPersistInterruptedAssistant(true)`）时，Runner 会在处理 `model.interrupted` 时将旧草稿以 `reason: "user_input"` 持久化到 Session 并清空对应累积器，且**不会**在 `model.interrupted` 之前向客户端重复发送伪造的 `Done=true` 助手完成事件。残缺工具参数永不写入可执行历史。
+当启用 `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项 `agent.WithPersistInterruptedAssistant(true)`）时，Runner 会在处理 `model.interrupted` 时将**经 `OnEvent` 插件处理后的助手文本草稿**（避免写入脱敏前原文，独立于客户端 `StreamMode` 展示过滤，与显式取消路径一致）以 `reason: "user_input"` 持久化到 Session 并清空对应累积器，且**不会**在 `model.interrupted` 之前向客户端重复发送伪造的 `Done=true` 助手完成事件。残缺工具参数永不写入可执行历史。
+
+!!! note "主动模式在无插话时同样执行严格持久化护栏"
+    只要开启 `llmagent.WithInterruptOnUserMessage(true)`，**即使本次 Run 从未调用 `EnqueueUserMessage`**，关键事件（含本轮必需初始输入、模型响应、工具结果、`WithOutputKey` 状态写入）的 Session 持久化失败、`OnEvent` 插件报错/panic、或插件/Hook 破坏必要历史载荷都会立即触发 fail-closed 停止继续推理，不会带着残缺历史静默继续。
 
 ---
 
@@ -255,9 +259,16 @@ err = runner.EnqueueUserMessage(r, requestID, model.NewUserMessage("只使用工
 | 提交完整决策（`Cycle.Accept`） | 返回 `false`，丢弃旧响应，不触发工具或原生操作 | 锁定 `accepted=true`，完整保留普通回答、工具批次与原生操作 |
 | 正常末轮收尾（`CloseIfEmpty`） | 保持队列开放，进入补发轮次 | 置 `closed=true`，拒绝迟到入队并返回 `ErrRunNotFound` |
 
-2. **关键事件回执（`internal/state/receipt`）**：主动模式下，Flow 对关键事件（轮首启动、消费用户消息、已提交非增量模型响应、`model.interrupted`、工具与原生操作结果）按原始事件 ID 向 Runner 等待带错误结果的回执。插件报错、插件过滤掉必要事件、Session 写入失败或回执超时都会记录 `steer.Fail` 并终止继续推理，避免带着残缺历史发起下一次模型请求。
-3. **持久化去重（Runner `eventPersistenceDeduper` + `internal/state/appender`）**：Runner 为单次 Run 创建一个共享的 `eventPersistenceDeduper`，同时服务常规事件循环和 `appender` 超时兜底写入；结合 `appender.Retain` 与 `appender.WithDedupeKey`，即使插件克隆替换事件 ID 或 Runner 清理后才触发超时兜底，同一逻辑事件仍严格最多持久化一次。
-4. **原生操作与错误归因**：决策提交条件显式涵盖普通终态响应、错误、常规工具调用以及 `providerdata.ResponseRequestsActions(response)`（`Done=false` 原生操作）。模型子上下文采用 `context.WithCancelCause` + 私有哨兵 `steer.ErrPreempted`，确保只有真正由插话抢先引起的退出才走纠偏继续路径，独立的模型错误、回调自取消或回调超时不会被误吞。
+2. **两阶段回执、单次结算与历史核验（`internal/state/receipt`）**：主动模式下，Flow 对关键事件（轮首启动、消费用户消息、已提交非增量模型响应、`model.interrupted`、工具与原生操作结果、`WithOutputKey` 状态事件）在发送前锁定原始事件 ID 并等待带错误结果的回执：
+   - **两阶段计时与关闭中止**：事件在通道排队期间不启动 5 秒处理超时（避免慢客户端触发误超时），仍受 Run 取消、截止时间与 `Tracker.Close` 约束（`Tracker.Close` 可中止阻塞中的发送，并在 `runner.completion` 前释放等待者）；Runner 认领（`Claim`）事件后才启动处理计时。
+   - **先结算后转发**：Runner 在写入 `processedEventCh` 前完成插件处理、持久化与历史校验，并竞争唯一终态结算；若超时已先胜出，则保留真实写入但不对外发布迟到的 `consumed`。
+   - **回读校验与初始输入核对**：`AppendEvent` 成功后校验目标 Session 新增记录的角色、内容与工具配对，并将实际落盘的深拷贝消息交还 `llmflow` 更新 `invocation.Message`；首次消费插话前核对本轮必需初始输入集合（覆盖普通 Q1、`WithUserMessageRewriter` 多条输入与 `WithMessages` 种子尾条）。
+   - **本次执行快照隔离**：Flow 对外发布的非增量事件使用独立克隆并持有私有 `lastEvent`，确保 `OnEvent` 脱敏/改写展示事件不会污染本次已接受工具的执行参数；该隔离仅覆盖本次执行内存态，跨 Run 的 `WithResume(true)` 脱敏重放协议属于独立持久化议题。
+3. **插件单飞协调、B2 探针与存储保证边界（Runner `eventPersistenceDeduper` + `internal/session/hook` + `internal/state/appender`）**：
+   - **插件单飞与策略冻结**：主动模式在工具执行前冻结 fail-closed 策略与 `appender.Retain`（防止 Runner 清理后退回默认模式；默认模式保留原有原文回退兼容性）。正常路径与超时补写共享每 Run 的逻辑事件协调记录：同一事件的 `OnEvent` 最多执行一次并复用脱敏后快照，插件失败、panic 或拒收均严格 fail-closed，不重入、不写入原文。
+   - **B2 探针与降级为 B1**：仅当工具已完成、Run 真正因 `context.DeadlineExceeded` 到期且首写因该到期失败时才评估补写。`internal/session/hook.RunAppendEventHooks` 在用户 Hook 执行前绑定单次尝试探针并校验目标会话与事件指针；仅当探针明确证明内置存储后端尚未进入 `final` 时才撤销原路径执行权（阻止迟到或重复的 `next()`）并允许补写一次。
+   - **保证范围与第三方后端**：内置 8 个存储后端共享该公共 Hook 入口；对不经过公共入口的第三方自定义 `session.Service`、`noop` 服务，或任何已进入 `final` / 结果未知（`StorageEntered` / `Unknown`）的失败，主动模式自动退回 **B1（禁止盲目重试）**，且绝不将“禁止重试”误判为写入成功。持久化确认以**当前会话对象可读到匹配记录**为界，不承诺任意异步或远端存储后端的跨进程强幂等落盘。
+4. **原生操作、纯取消归因与双槽回调桥**：决策提交条件显式涵盖普通终态响应、错误、常规工具调用以及 `providerdata.ResponseRequestsActions(response)`（`Done=false` 原生操作）。模型子上下文采用 `context.WithCancelCause` + 私有哨兵 `steer.ErrPreempted`，通过递归纯取消检查拒绝 `errors.Join` 混入的独立错误。`BeforeModel`/模型调用桥与当前 `AfterModel` 回调桥采用双槽分离，并在 `RunBeforeModel` / `RunAfterModel` 入口一次性捕获重绑钩子，确保即便回调返回 `context.Background()` 或 `context.WithoutCancel(ctx)` 仍能响应插话取消，且框架额外维护的活跃监听有界。
 
 ---
 
@@ -285,5 +296,5 @@ err = runner.EnqueueUserMessage(r, requestID, model.NewUserMessage("只使用工
 | 16 | 四类撤回时机 | 分别在（a）旧生成失效后、（b）工具批次中、（c）`R₁` 提交后、（d）消费后调用 `CancelQueuedUserMessages` | （b）保留工具结果无 `U`；（c）不发多余请求；（d）不删历史 | （a）仍按原 `Q1` 重新生成；（b）（c）（d）与排队模式一致 | （a）`M₂` 仅含 `Q1`；（c）总调用 `1` 次 | `TestRunner_SteerAcceptance_TwoRoundAndApprovalAndWithdrawal`；`examples/steer/multi_input -withdraw` |
 | 17 | 连续多条与重复插话 | 旧调用退出前连续入队 3 条（含重复文本），或工具期入队 `Q2..Q4` | 按 FIFO 全量保留不去重 | 同一次旧调用仅发 `1` 次 `model.interrupted`，3 条按 FIFO 全量进入 `M₂` | `1` 次中断标记（工具期 `0` 次），顺序与条数严格一致 | `TestRunner_SteerAcceptance_MultiInputAndDuplicates`；`examples/steer/multi_input` |
 | 18 | 显式取消、超时与预算上限 | 主动插话期间发生 `ManagedRunner.Cancel`、Run 截止时间到期、`MaxLLMCalls` 耗尽或 `EndInvocation` | 立即终止 Run | 整体终止优先于插话继续，不复活已终止 Run，不发多余请求 | 提供方观察到 `context.Canceled`，`1` 次 `runner.completion` | `TestRunner_InterruptUserMessageTerminalConditions`；`examples/steer/cancel` |
-| 19 | 真实错误、持久化失败与去重 | 真实模型/回调错误、回调超时/自取消、插件报错或过滤必要事件、Session 写入失败、超时兜底去重 | 按原错误路径结束 | 独立错误与超时绝不被误判为插话中断；关键历史写入失败/被过滤立即停止继续推理；常规写入与超时兜底严格去重 | 客户端可观测错误事件，不带着残缺历史发起 `M₂` | `TestRunner_InterruptUserMessagePersistenceFailures`；`TestRunner_InterruptModelRequestCancellation`；`TestRunner_InterruptDeadlineReplacementIdentity` |
-| 20 | `StreamModeMessages` 过滤与借用队列 | 订阅 `agent.WithStreamMode(agent.StreamModeMessages)`；或 Ralph 循环借用队列 | 仅转发消息类事件；借用者不关闭主队列 | `StreamModeMessages` 按序转发 `chunk → model.interrupted → completion → runner.completion`；子 Flow 与借用者边界隔离 | 事件顺序严格一致，子 Flow 不窃取父周期 | `TestRunner_InterruptMessagesStreamOrdering`；`TestBorrowedQueueLeavesCloseOpenWhenActive`；`TestInterruptCycleNotInheritedByChildFlow` |
+| 19 | 真实错误、持久化失败、B2 补写与快照隔离 | 真实模型/回调错误、多错误 `errors.Join`、回调取消链、Channel 清理超时、插件报错/panic/改写、`OutputKey`、Hook 改写/缺写、Run 到期 B2/B1 仲裁 | 按原错误与默认回退路径处理 | 独立错误与 `errors.Join` 绝不误吞；插件/panic/历史缺失（含无插话与 `OutputKey`）严格 fail-closed；执行快照与展示隔离；B2 仅对明确未进 `final` 的 Run 到期补写一次，未知退回 B1 且不重入插件、不写原文 | 客户端可观测错误事件，不带着残缺历史发起 `M₂`，慢客户端不误超时，无迟到 `consumed` | `TestRunner_InterruptUserMessagePersistenceFailures`；`TestRunner_InterruptToolSnapshotIsolation`；`TestRunner_InterruptPanicReceiptBlocksTools`；`TestRunner_InterruptOutputKeyPluginErrorAndPanic`；`TestRunner_InterruptSlowReaderDoesNotFalseTimeout`；`TestRunner_InterruptMissingHistoryAndRewrites`；`TestRunner_InterruptB2PersistenceArbitration`；`TestRunner_InterruptActiveFallbackPluginSafety`；`TestRunner_InterruptPreemptionErrorCauses`；`TestRunner_InterruptCallbackContextBridging`；`TestRunner_InterruptChannelCleanupSerializesGenerations` |
+| 20 | `StreamModeMessages` 过滤与借用队列/回执 | 订阅 `agent.WithStreamMode(agent.StreamModeMessages)`；或 Ralph 循环借用队列与回执跟踪器 | 仅转发消息类事件；借用者不关闭主队列 | `StreamModeMessages` 按序转发 `chunk → model.interrupted → completion → runner.completion`；仅 Ralph 主 Agent 借用队列与 Tracker，验证通过后直接退出；子 Flow 不继承父周期 | 事件顺序严格一致，Ralph 跨轮回执正常，子 Flow 不窃取父周期 | `TestRunner_InterruptMessagesStreamOrdering`；`TestRunner_InterruptRalphReceiptsAndSteer`；`TestBorrowedQueueLeavesCloseOpenWhenActive`；`TestInterruptCycleNotInheritedByChildFlow` |

@@ -363,7 +363,8 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 ### 错误处理
 
 - agent/model/tool 回调返回 error 会让本次运行失败（错误返回给调用方）。
-- `OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件。
+- 默认模式下，`OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件（包括超时兜底持久化时的默认回退行为）。
+- 当 Runner 管理的 `LLMAgent` 开启主动插话（`llmagent.WithInterruptOnUserMessage(true)`）时，即使本次 Run 未入队任何插话，关键事件（模型/工具/消费用户消息/`model.interrupted`/`WithOutputKey` 状态事件及主动模式超时兜底持久化）上的 `OnEvent` 返回 error 或 panic 都会采用 **fail-closed** 策略：停止继续推理并让本次运行失败，不会回退写入未经插件处理的原始事件内容。
 
 ### 并发（很重要）
 
@@ -405,6 +406,7 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
   原地修改事件，或者返回一个新的事件作为替代。
   在 `OnEvent` 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
   LLM 流程会结束，不会消费队列中的追问或再次调用模型。
+  在主动插话模式（`llmagent.WithInterruptOnUserMessage(true)`）下，插件不得破坏必要历史载荷或把 `model.interrupted` 控制事件替换为非中断响应（否则运行按 fail-closed 失败）；若合法入队用户消息的 `consumed` 扩展字段被清空，Runner 会自动恢复该控制标记。
 
 ### Runner 完成 Hook
 
