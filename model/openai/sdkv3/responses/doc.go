@@ -27,6 +27,11 @@
 // resources and any bindings it needs to recover across Runs.
 // WithHostedTools(WebSearch{}) offers provider-executed web search. Web search
 // calls and citations remain in the completed message's native output.
+// The adapter stores unrecognized top-level output items in ProviderData
+// and replays them without invoking local tools or granting approval.
+// It preserves existing acknowledgments without verifying who made them.
+// Replay assumes the application trusts the provider and the receiving endpoint.
+// Other protocols apply their own conversion rules.
 // Other hosted tools, background execution, and server-managed continuation
 // require additional runtime capabilities and are outside this adapter's contract.
 package responses

@@ -261,6 +261,8 @@ func TestStreamDoneItemsIgnoreUnfinishedPreviewsAndIndexGaps(t *testing.T) {
 		{"content part", `{"type":"response.content_part.added","output_index":0,"part":{"type":"output_text","text":""}}`, a},
 		{"argument delta", `{"type":"response.function_call_arguments.delta","item_id":"fc2","delta":"{"}`, a},
 		{"missing call ID", `{"type":"response.output_item.done","item":{"type":"function_call","id":"fc2","name":"calculator","arguments":"{}"}}`, a},
+		{"numeric call ID", `{"type":"response.output_item.done","item":{"type":"function_call","call_id":42,"name":"calculator","arguments":"{}"}}`, a},
+		{"unidentified item", `{"type":"response.output_item.done","item":{"vendor":{"state":"opaque"}}}`, a},
 		{"text preview", `{"type":"response.output_text.delta","delta":"partial"}`, a},
 		{"sparse index", `{"type":"response.output_item.done","output_index":2147483647,"item":` + b + `}`, a + "," + b},
 		{"same index with distinct call IDs", `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`, a + "," + b},

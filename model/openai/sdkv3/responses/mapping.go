@@ -444,7 +444,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 	if err := providerdata.ValidateMessage(msg, info); err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data at message %d: %w", messageIndex, err)
 	}
-	native, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+	native, err := readOutputItems(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
@@ -469,11 +469,9 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 				return nil, fmt.Errorf("openai/responses: encode reasoning item: %w", err)
 			}
 		}
-		var input responses.ResponseInputItemUnion
-		if err := json.Unmarshal(rawItem, &input); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode provider data item: %w", err)
-		}
-		items = append(items, input.ToParam())
+		// Preserve provider fields and numeric precision without requiring the
+		// input union in this SDK version to recognize the output type.
+		items = append(items, param.Override[responses.ResponseInputItemUnionParam](rawItem))
 	}
 	return items, nil
 }
@@ -988,7 +986,7 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 			raw = string(encoded)
 		}
 		encoded := json.RawMessage(raw)
-		native, err := responseshistory.ReadCompletedItem(encoded)
+		native, err := readOutputItem(encoded)
 		if err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}

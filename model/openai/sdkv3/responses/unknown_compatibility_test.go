@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -76,6 +77,34 @@ func TestUnknownNativeFieldsSurviveMessageJSONAndNextInput(t *testing.T) {
 	require.NoError(t, json.Unmarshal(nextInput, &inputItems))
 	require.Len(t, inputItems, 3)
 	require.Equal(t, nativeItem, string(inputItems[1]), "the next request must send the complete native item unchanged")
+}
+
+func TestUnknownOutputReplaySurfacesProviderRejection(t *testing.T) {
+	const record = `{"type":"vendor_state","data":{"n":9007199254740993}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !strings.Contains(string(body), record) {
+			t.Errorf("expected original record in request, got %s (read error %v)", body, err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"state expired","type":"invalid_request_error","code":"expired_state"}}`)
+	}))
+	defer srv.Close()
+
+	m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL))
+	msg := model.NewAssistantMessage("")
+	msg.ProviderData = &model.ProviderData{
+		Protocol: responseProvider, Model: "gpt-5", Payload: json.RawMessage("[" + record + "]"),
+	}
+	ch, err := m.GenerateContent(context.Background(), &model.Request{
+		Messages: []model.Message{msg, model.NewUserMessage("continue")},
+	})
+	require.NoError(t, err)
+	respErr := requireTerminalError(t, collect(t, ch))
+	require.Equal(t, "state expired", respErr.Message)
+	require.NotNil(t, respErr.Code)
+	require.Equal(t, "expired_state", *respErr.Code)
 }
 
 func TestKeepaliveAndUnknownStreamExtensionsAreNotProjected(t *testing.T) {
@@ -223,16 +252,26 @@ func TestUndecodableEventDoesNotMaskStreamReadError(t *testing.T) {
 	require.Contains(t, requireTerminalError(t, got).Message, "read stream: unexpected EOF")
 }
 
-func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.T) {
+func TestInvalidOutputAndUnknownContentFailForStreamingAndNonStreaming(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		item string
 		want string
 	}{
 		{
-			name: "output item",
-			item: `{"type":"file_search_call","id":"fs_1","status":"completed","call_id":"call_fake","name":"calculator","arguments":"{}"}`,
-			want: `unsupported native item type "file_search_call"`,
+			name: "blank output type",
+			item: `{"type":"  ","call_id":"call_fake","name":"calculator","arguments":"{}"}`,
+			want: `output item has an empty type`,
+		},
+		{
+			name: "conflicting approval type",
+			item: `{"type":"mcp_approval_response","approval_request_id":"a","approve":true,"Type":"vendor"}`,
+			want: "ambiguous output item type",
+		},
+		{
+			name: "duplicate type before filling message status",
+			item: `{"type":"message","type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"hi"}]}`,
+			want: "ambiguous output item type",
 		},
 		{
 			name: "nested content part",
@@ -250,7 +289,7 @@ func TestUnknownOutputAndContentTypesFailForStreamingAndNonStreaming(t *testing.
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if streaming {
 						writeSSE(w,
-							`{"type":"response.output_text.delta","delta":"preview"}`,
+							`{"type":"response.output_text.delta","output_index":0,"delta":"preview"}`,
 							`{"type":"response.output_item.done","output_index":0,"item":`+tc.item+`}`,
 							emptyCompletedEvent,
 						)

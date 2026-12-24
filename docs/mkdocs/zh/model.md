@@ -2423,7 +2423,9 @@ llm := responses.New("gpt-5.4",
 
 内置摘要器复用主请求前缀时，Responses 适配器会保留工具定义，并将 `tool_choice` 设为
 `"none"`，覆盖主请求或模型配置的强制搜索。如果摘要器为满足输入预算移除了工具定义，
-适配器也会移除服务端工具。独立摘要和上下文超限后的重试都不携带工具。
+适配器也会移除服务端工具。独立摘要和上下文超限后的重试都会省略顶层 `tools`。
+如果回放的历史中仍有工具声明，这些请求和达到调用上限后的收尾请求都会保留历史，
+并设置 `tool_choice: "none"`，禁止本次调用工具。
 
 即使禁止调用，保留的工具定义仍可能占用上下文。[摘要输入预算](session/summary.md)
 的估算不包含适配器随后添加的服务端工具。可根据所用模型和端点的实际开销，
@@ -2586,10 +2588,14 @@ billing := staticToolSet{
 - 每次请求都发送客户端维护的完整对话。默认 `store=false`。`WithStore(true)` 只改变提供方侧的存储。在普通的 `LLMAgent` 和 `Runner` 用法中，业务代码不需要读取或修改 `Message.ProviderData`。请把该记录视为敏感的对话状态。注册了 Responses 模型但从未选中它，不会改写已有的旧会话。
 - 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
-- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。流式 done 事件和非流式输出中出现未知类型会报错。此适配器不是完整的 Responses API 客户端。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
+- 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
+- 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。
+- 如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
+- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
 - 流式请求可通过 `responses.WithShowToolCallDelta(true)` 开启工具参数预览，默认关闭。`Choices[0].Delta.ToolCalls` 每次只包含新增的参数片段，可以按调用 ID 分组展示。片段可能不是完整 JSON，执行和回放仍以完成的 `Message.ToolCalls` 为准。需要 AG-UI 逐段发送 `TOOL_CALL_ARGS` 时，还要在服务端开启 `agui.WithToolCallDeltaStreamingEnabled(true)`。
 - 本地函数调用由框架中的工具执行器处理。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
-- 流式响应按 `response.output_item.done` 的到达顺序收集消息、网页搜索记录、工具调用和推理项。增量只用于预览。假设 A 已完成，B 只有参数片段，收到成功的 `response.completed` 后只执行 A。框架忽略终帧的 `output`。只在终帧提供的正文、工具调用和加密推理内容都不会进入后续请求。此类网关可使用非流式模式。
+- 流式响应按 `response.output_item.done` 的到达顺序收集各条输出，包括网页搜索记录和框架未识别的顶层记录。增量只用于预览。假设 A 已完成，B 只有参数片段，收到成功的 `response.completed` 后只执行 A。框架忽略终帧的 `output`。只在终帧出现的正文、工具调用、加密推理内容和未识别的记录都不会进入后续请求。如果网关只在终帧返回这些记录，可以改用非流式模式，适配器会读取完整的 `output` 数组。
 - 无法解码的 SSE 帧会被跳过。这样可以兼容非 JSON 心跳，也可能丢失文本或个别工具调用。遇到已解码的错误或完成前断流，仍然不会执行工具。
 - 遇到未注册的工具，按原 `call_id` 返回找不到工具，不换成终帧里的其他工具。选中的客户端搜索即使没在终帧里重复出现，也会调用已配置的 handler。未配置时，如果同一批流式输出里还有已注册的普通函数，就给搜索返回空的 `tool_search_output`，普通函数仍可执行。禁用工具时，搜索报错，不调 handler。
 - 历史、回调、摘要、兼容性、恢复、模块版本和发布要求见 [Responses 适配器 README](https://github.com/trpc-group/trpc-agent-go/blob/main/model/openai/sdkv3/responses/README.md)。

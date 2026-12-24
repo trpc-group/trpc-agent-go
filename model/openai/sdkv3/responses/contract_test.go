@@ -629,8 +629,8 @@ func TestNonStreamErrorsAreTerminalResponses(t *testing.T) {
 			wantType: model.ErrorTypeAPIError},
 		{name: "queued", body: `{"id":"r","status":"queued","output":[]}`,
 			wantMsg: "responses request did not complete: status queued", wantType: model.ErrorTypeAPIError},
-		{name: "unsupported output", body: `{"id":"r","status":"completed","output":[{"type":"file_search_call","id":"fs","status":"completed"}]}`,
-			wantMsg: `unsupported native item type "file_search_call"`, wantType: model.ErrorTypeAPIError},
+		{name: "output without type", body: `{"id":"r","status":"completed","output":[{"id":"ct","status":"completed"}]}`,
+			wantMsg: `output item has an empty type`, wantType: model.ErrorTypeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -700,10 +700,10 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 		{name: "completed with another status", events: []string{
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
-		{name: "unsupported done item", events: []string{
-			`{"type":"response.output_item.done","item":{"type":"file_search_call","id":"fs","status":"completed"}}`,
+		{name: "missing type in done item", events: []string{
+			`{"type":"response.output_item.done","output_index":0,"item":{"id":"ct","status":"completed"}}`,
 			emptyCompletedEvent,
-		}, want: `unsupported native item type "file_search_call"`},
+		}, want: `output item has an empty type`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
