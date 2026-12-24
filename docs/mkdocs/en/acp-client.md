@@ -295,6 +295,18 @@ it. `Runner.Close()` does not automatically close the supplied agent or agents
 created by a Runner factory. See
 [Runner resource ownership](runner.md#resource-ownership-inside-agent-factories).
 
+When the shared process is retired, subsequent requests wait for its exit and
+local Session binding cleanup before starting a replacement. The wait honors
+the request context and has a five-second limit. Cancellation or timeout returns
+an error and leaves the replacement blocked until cleanup completes. `Close`
+also waits for a retiring process. It allows five seconds for graceful shutdown
+and another five seconds after forced cancellation. Exceeding the graceful
+shutdown limit returns an error wrapping `context.DeadlineExceeded`, even if
+forced cancellation then confirms exit. If exit remains unconfirmed, `Close`
+returns after the second wait and the agent remains closed.
+These checks cover the direct ACP subprocess and local binding cleanup. They do
+not guarantee termination of the Server's descendants or background tools.
+
 Persisting an ACP session ID in the framework Session Service does not persist
 the external agent's files, login cache, or conversation store. Recovery after
 moving to another process or host depends on the external agent's capabilities

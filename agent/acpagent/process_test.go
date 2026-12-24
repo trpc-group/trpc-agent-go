@@ -532,13 +532,255 @@ func TestConnectionManagerRetireProcessCancelsProcess(t *testing.T) {
 	manager.retireProcess(nil, errProcessDone)
 	manager.retireProcess(process, errProcessDone)
 	require.Nil(t, manager.current)
-	require.Equal(t, lifecycleStopped, manager.state)
+	require.Same(t, process, manager.stopping)
+	require.Equal(t, lifecycleClosing, manager.state)
 	require.ErrorIs(t, processCtx.Err(), context.Canceled)
 	select {
 	case <-stdin.closed:
 	default:
 		t.Fatal("retiring a process did not close stdin")
 	}
+}
+
+func TestConnectionManagerWaitsForRetiredProcessBeforeRestart(t *testing.T) {
+	acpAgent := newHelperAgent(t, "wait", io.Discard)
+	manager := acpAgent.connections
+	process := newRetiringTestProcess(t, manager)
+	manager.retireProcess(process, errProcessDone)
+	manager.retireProcess(process, errProcessDone)
+
+	const waiters = 4
+	results := make(chan *processConnection, waiters)
+	errors := make(chan error, waiters)
+	for i := 0; i < waiters; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		t.Cleanup(cancel)
+		observed := &observedContext{Context: ctx, doneCalls: make(chan struct{})}
+		go func() {
+			connected, err := manager.connect(observed)
+			results <- connected
+			errors <- err
+		}()
+		select {
+		case <-observed.doneCalls:
+		case <-time.After(time.Second):
+			t.Fatal("connect did not wait for retired process")
+		}
+	}
+	require.Equal(t, testConnectionSnapshot{
+		state: lifecycleClosing, generation: 1,
+	}, snapshotConnectionManager(manager))
+	select {
+	case <-results:
+		t.Fatal("connect returned before retired process exited")
+	default:
+	}
+
+	require.NoError(t, process.cmd.Process.Kill())
+	var replacement *processConnection
+	for i := 0; i < waiters; i++ {
+		select {
+		case connected := <-results:
+			require.NoError(t, <-errors)
+			if replacement == nil {
+				replacement = connected
+			} else {
+				require.Same(t, replacement, connected)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("connect did not restart after retired process exited")
+		}
+	}
+	require.Equal(t, uint64(2), replacement.generation)
+	manager.retireProcess(process, errProcessDone)
+	require.Same(t, replacement, manager.currentProcess())
+	manager.mu.Lock()
+	stopping := manager.stopping
+	manager.mu.Unlock()
+	require.Nil(t, stopping)
+}
+
+func TestConnectionManagerRetirementWaitHonorsTimeoutAndCancellation(t *testing.T) {
+	for _, mode := range []string{"canceled", "deadline", "manager_timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			acpAgent := newHelperAgent(t, "wait", io.Discard)
+			manager := acpAgent.connections
+			manager.closeTimeout = time.Second
+			process := newRetiringTestProcess(t, manager)
+			manager.retireProcess(process, errProcessDone)
+			ctx, cancel := context.WithCancel(context.Background())
+			if mode == "deadline" {
+				cancel()
+				ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+			} else if mode == "manager_timeout" {
+				manager.closeTimeout = 50 * time.Millisecond
+			}
+			defer cancel()
+			observed := &observedContext{Context: ctx, doneCalls: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() {
+				_, err := manager.connect(observed)
+				result <- err
+			}()
+			select {
+			case <-observed.doneCalls:
+			case <-time.After(time.Second):
+				t.Fatal("connect did not wait for retired process")
+			}
+			if mode == "canceled" {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if mode == "canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+				require.ErrorContains(t, err, "wait for retired process")
+			case <-time.After(time.Second):
+				t.Fatal("retirement wait ignored timeout or cancellation")
+			}
+			manager.mu.Lock()
+			require.Nil(t, manager.current)
+			require.Nil(t, manager.startup)
+			require.Same(t, process, manager.stopping)
+			manager.mu.Unlock()
+			require.Equal(t, uint64(1), snapshotConnectionManager(manager).generation)
+			require.NoError(t, process.cmd.Process.Kill())
+			manager.closeTimeout = time.Second
+			replacement, err := manager.connect(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), replacement.generation)
+		})
+	}
+}
+
+func TestConnectionManagerCloseWaitsForRetiredProcess(t *testing.T) {
+	acpAgent := newHelperAgent(t, "wait", io.Discard)
+	manager := acpAgent.connections
+	process := newRetiringTestProcess(t, manager)
+	manager.retireProcess(process, errProcessDone)
+	result := make(chan error, 1)
+	go func() { result <- acpAgent.Close() }()
+	require.Eventually(t, func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return manager.closed
+	}, time.Second, time.Millisecond)
+	select {
+	case <-result:
+		t.Fatal("Close returned before retired process exited")
+	default:
+	}
+	_, err := manager.connect(context.Background())
+	require.ErrorIs(t, err, errAgentClosed)
+	require.NoError(t, process.cmd.Process.Kill())
+	select {
+	case err := <-result:
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after retired process exited")
+	}
+	require.Equal(t, lifecycleStopped, snapshotConnectionManager(manager).state)
+}
+
+func TestConnectionManagerRestartWaitsForSessionCleanup(t *testing.T) {
+	acpAgent := newHelperAgent(t, "wait", io.Discard)
+	manager := acpAgent.connections
+	process := newRetiringTestProcess(t, manager)
+	// Let the process exit naturally from the manager's perspective, but hold
+	// its Session cleanup to verify that exit alone does not release the barrier.
+	manager.sessions.mu.Lock()
+	var unlock sync.Once
+	release := func() { unlock.Do(manager.sessions.mu.Unlock) }
+	t.Cleanup(release)
+	require.NoError(t, process.cmd.Process.Kill())
+	require.Eventually(t, func() bool {
+		return snapshotConnectionManager(manager).state == lifecycleClosing
+	}, time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	observed := &observedContext{Context: ctx, doneCalls: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := manager.connect(observed)
+		result <- err
+	}()
+	select {
+	case <-observed.doneCalls:
+	case <-time.After(time.Second):
+		t.Fatal("connect did not wait for Session cleanup")
+	}
+	select {
+	case <-result:
+		t.Fatal("connect returned before Session cleanup completed")
+	default:
+	}
+	release()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("connect did not restart after Session cleanup")
+	}
+	require.Equal(t, uint64(2), snapshotConnectionManager(manager).generation)
+}
+
+func TestConnectionManagerCloseReportsUnconfirmedRetiredProcess(t *testing.T) {
+	acpAgent := newHelperAgent(t, "wait", io.Discard)
+	manager := acpAgent.connections
+	manager.closeTimeout = 50 * time.Millisecond
+	process := newRetiringTestProcess(t, manager)
+	manager.retireProcess(process, errProcessDone)
+	result := make(chan error, 1)
+	go func() { result <- acpAgent.Close() }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualError(t, acpAgent.Close(), err.Error())
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked indefinitely on retired process")
+	}
+	manager.mu.Lock()
+	require.Same(t, process, manager.stopping)
+	manager.mu.Unlock()
+	require.Equal(t, lifecycleClosing, snapshotConnectionManager(manager).state)
+	_, err := manager.connect(context.Background())
+	require.ErrorIs(t, err, errAgentClosed)
+}
+
+// newRetiringTestProcess keeps a real subprocess alive after cancellation so
+// that the test controls when Wait can confirm its exit.
+func newRetiringTestProcess(t *testing.T, manager *connectionManager) *processConnection {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+	cmd.Env = append(os.Environ(), "GO_WANT_ACP_HELPER=1", "ACP_HELPER_MODE=hang_initialize")
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	ctx, cancel := context.WithCancel(context.Background())
+	process := &processConnection{
+		generation: 1, cmd: cmd, stdin: stdin, ctx: ctx, cancel: cancel,
+		done: make(chan struct{}), activeTurns: newActiveTurnRegistry(),
+	}
+	manager.mu.Lock()
+	manager.current = process
+	manager.generation = 1
+	manager.state = lifecycleRunning
+	manager.mu.Unlock()
+	go manager.wait(process)
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		cancel()
+		select {
+		case <-process.done:
+		case <-time.After(time.Second):
+			t.Error("test subprocess did not exit")
+		}
+	})
+	return process
 }
 
 type testConnectionSnapshot struct {

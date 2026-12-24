@@ -79,9 +79,11 @@ type connectionManager struct {
 	extension           ExtensionMethodHandler
 	stderrWriteMu       sync.Mutex
 
-	mu         sync.Mutex
-	state      lifecycleState
-	current    *processConnection
+	mu      sync.Mutex
+	state   lifecycleState
+	current *processConnection
+	// stopping blocks replacement until wait completes process and Session cleanup.
+	stopping   *processConnection
 	startup    *startupAttempt
 	generation uint64
 	closed     bool
@@ -125,6 +127,13 @@ func (m *connectionManager) connect(ctx context.Context) (*processConnection, er
 		if m.closed {
 			m.mu.Unlock()
 			return nil, errAgentClosed
+		}
+		if stopping := m.stopping; stopping != nil {
+			m.mu.Unlock()
+			if err := m.waitProcess(ctx, stopping); err != nil {
+				return nil, fmt.Errorf("acpagent: wait for retired process: %w", err)
+			}
+			continue
 		}
 		if m.current != nil {
 			current := m.current
@@ -357,21 +366,31 @@ func (m *connectionManager) wait(process *processConnection) {
 		duration   time.Duration
 		unexpected bool
 	)
-	if m.current == process {
-		unexpected = m.state == lifecycleRunning
+	if m.current == process || m.stopping == process {
+		unexpected = m.current == process && m.state == lifecycleRunning
 		failureErr = process.failureError()
 		duration = time.Since(process.startedAt)
 		if process.activeTurns != nil {
 			process.activeTurns.failAll(failureErr)
 		}
-		m.current = nil
-		m.state = lifecycleStopped
+		if m.current == process {
+			m.current = nil
+			m.stopping = process
+		}
+		m.state = lifecycleClosing
 	}
 	m.mu.Unlock()
 	if m.sessions != nil {
 		m.sessions.retireProcess(process)
 	}
+	// Keep the replacement barrier until process and Session cleanup complete.
+	m.mu.Lock()
 	close(process.done)
+	if m.stopping == process {
+		m.stopping = nil
+		m.state = lifecycleStopped
+	}
+	m.mu.Unlock()
 	if failureErr == nil {
 		return
 	}
@@ -406,6 +425,12 @@ func (m *connectionManager) close() error {
 		m.mu.Lock()
 		m.closed = true
 		process := m.current
+		if process != nil {
+			m.current = nil
+			m.stopping = process
+		} else {
+			process = m.stopping
+		}
 		startup := m.startup
 		if process != nil || startup != nil {
 			m.state = lifecycleClosing
@@ -419,15 +444,12 @@ func (m *connectionManager) close() error {
 		}
 		if process != nil {
 			closeErr = errors.Join(closeErr, m.closeProcess(process))
-			m.mu.Lock()
-			if m.current == process {
-				m.current = nil
-			}
-			m.mu.Unlock()
 		}
 
 		m.mu.Lock()
-		m.state = lifecycleStopped
+		if m.startup == nil && m.stopping == nil {
+			m.state = lifecycleStopped
+		}
 		m.mu.Unlock()
 
 		switch {
@@ -481,12 +503,26 @@ func (m *connectionManager) closeProcess(process *processConnection) error {
 		return errors.Join(stdinErr, process.waitErr)
 	case <-timer.C:
 		process.cancel()
-		<-process.done
+		// A stalled Wait must not make Close block indefinitely after cancellation.
+		if err := m.waitProcess(context.Background(), process); err != nil {
+			return errors.Join(stdinErr, fmt.Errorf("acpagent: close process: %w", err))
+		}
 		return errors.Join(
 			stdinErr,
 			fmt.Errorf("acpagent: close process: %w", context.DeadlineExceeded),
 			process.waitErr,
 		)
+	}
+}
+
+func (m *connectionManager) waitProcess(ctx context.Context, process *processConnection) error {
+	ctx, cancel := context.WithTimeout(ctx, m.closeTimeout)
+	defer cancel()
+	select {
+	case <-process.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -497,7 +533,8 @@ func (m *connectionManager) retireProcess(process *processConnection, reason err
 	m.mu.Lock()
 	if m.current == process {
 		m.current = nil
-		m.state = lifecycleStopped
+		m.stopping = process
+		m.state = lifecycleClosing
 	}
 	m.mu.Unlock()
 

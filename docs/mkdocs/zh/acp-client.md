@@ -235,6 +235,13 @@ Session 可以共享实例，由应用负责。如果调用方需要独立文件
 传入的 Agent 或 Runner factory 创建的 Agent。参见
 [Runner 资源所有权说明](../en/runner.md#resource-ownership-inside-agent-factories)。
 
+共享进程退役后，后续请求须等待旧进程退出、本地 Session binding 清理完成，才能启动
+替代进程。等待遵守请求 context，最长五秒；取消或超时返回错误，清理完成前继续阻止
+替代进程启动。`Close` 同样等待退役进程：先等待最多五秒正常退出，强制取消后再等待
+最多五秒。超过正常退出时限就返回包含 `context.DeadlineExceeded` 的错误，即使随后
+强制取消成功；仍无法确认退出则在第二次等待后返回，Agent 保持关闭。
+上述检查覆盖 ACP 直接子进程及本地绑定清理，不保证 Server 的后代进程或后台工具退出。
+
 框架 Session Service 持久化 ACP Session ID，不会同时持久化外部 Agent 的文件、登录
 缓存或对话存储。迁移到其他进程或宿主后的恢复，取决于外部 Agent 的能力及其能否访问
 自身的持久化状态。prompt gate 和 binding lock 只在适配器实例内生效，共享 Session

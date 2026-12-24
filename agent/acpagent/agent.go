@@ -209,8 +209,11 @@ func (*ACPAgent) FindSubAgent(string) agent.Agent {
 	return nil
 }
 
-// Close stops the shared ACP process.
+// Close stops the shared ACP process, including a process being retired.
 //
+// Close waits for process exit and local Session cleanup. It returns an error
+// wrapping context.DeadlineExceeded if shutdown exceeds its bounded wait;
+// the agent remains closed even when process exit cannot be confirmed.
 // Close is safe to call repeatedly and from multiple goroutines.
 func (a *ACPAgent) Close() error {
 	if a == nil {
