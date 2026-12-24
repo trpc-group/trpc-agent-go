@@ -2161,3 +2161,312 @@ func TestRunner_InterruptMissingHistoryAndRewrites(t *testing.T) {
 		})
 	})
 }
+
+type causeReturningModel struct {
+	mu       sync.Mutex
+	requests [][]model.Message
+	started  chan struct{}
+	onFirst  func(context.Context) error
+}
+
+func (m *causeReturningModel) Info() model.Info { return model.Info{Name: "cause-test"} }
+
+func (m *causeReturningModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	m.mu.Lock()
+	m.requests = append(m.requests, append([]model.Message(nil), req.Messages...))
+	n := len(m.requests)
+	m.mu.Unlock()
+	if n == 1 {
+		close(m.started)
+		<-ctx.Done()
+		return nil, m.onFirst(ctx)
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- interruptFinal("new", "ok")
+	close(ch)
+	return ch, nil
+}
+
+func TestRunner_InterruptPreemptionErrorCauses(t *testing.T) {
+	indep := errors.New("upstream transport failure")
+	for _, tc := range []struct {
+		name      string
+		errFn     func(context.Context) error
+		wantCalls int
+		wantErr   bool
+	}{
+		{
+			name:      "ctx.Err",
+			errFn:     func(ctx context.Context) error { return ctx.Err() },
+			wantCalls: 2,
+		},
+		{
+			name:      "context.Cause",
+			errFn:     func(ctx context.Context) error { return context.Cause(ctx) },
+			wantCalls: 2,
+		},
+		{
+			name:      "wrapped context.Cause",
+			errFn:     func(ctx context.Context) error { return fmt.Errorf("transport: %w", context.Cause(ctx)) },
+			wantCalls: 2,
+		},
+		{
+			name:      "joined ctx.Err and independent error",
+			errFn:     func(ctx context.Context) error { return errors.Join(ctx.Err(), indep) },
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "joined context.Cause and independent error",
+			errFn:     func(ctx context.Context) error { return errors.Join(context.Cause(ctx), indep) },
+			wantCalls: 1,
+			wantErr:   true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			m := &causeReturningModel{started: make(chan struct{}), onFirst: tc.errFn}
+			r := NewRunner("cause", llmagent.New("a", llmagent.WithModel(m), llmagent.WithInterruptOnUserMessage(true)))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			select {
+			case <-m.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			events := interruptRead(t, ctx, ch, nil)
+			m.mu.Lock()
+			gotCalls := len(m.requests)
+			m.mu.Unlock()
+			require.Equal(t, tc.wantCalls, gotCalls)
+			var sawErr bool
+			var consumed int
+			for _, e := range events {
+				if e.Response != nil && e.Error != nil {
+					sawErr = true
+				}
+				if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+					consumed++
+				}
+			}
+			if tc.wantErr {
+				require.True(t, sawErr)
+				require.Equal(t, 0, interruptCount(events, model.ObjectTypeModelInterrupted))
+				require.Equal(t, 0, consumed)
+			} else {
+				require.False(t, sawErr)
+				require.Equal(t, 1, interruptCount(events, model.ObjectTypeModelInterrupted))
+				require.Equal(t, 1, consumed)
+			}
+		})
+	}
+}
+
+func TestRunner_InterruptCallbackContextBridging(t *testing.T) {
+	t.Run("same-chunk and cross-chunk AfterModel replacements retain preemption and model bridge", func(t *testing.T) {
+		for _, mode := range []string{"same_chunk_without_cancel", "same_chunk_background", "cross_chunk_without_cancel", "plugin_to_agent"} {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				entered := make(chan struct{})
+				var once sync.Once
+				modelCanceled := make(chan struct{})
+				var modelCanceledOnce sync.Once
+				callbacks := model.NewCallbacks()
+				callbacks.RegisterBeforeModel(func(cbCtx context.Context, _ *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					// Detached BeforeModel context proves AfterModel rebinding never
+					// severs the model's own BeforeModel bridge.
+					return &model.BeforeModelResult{Context: context.WithoutCancel(cbCtx)}, nil
+				})
+				var runnerOpts []Option
+				switch mode {
+				case "same_chunk_without_cancel", "same_chunk_background":
+					callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+						if args.Response.ID == "old" {
+							if mode == "same_chunk_background" {
+								return &model.AfterModelResult{Context: context.Background()}, nil
+							}
+							return &model.AfterModelResult{Context: context.WithoutCancel(cbCtx)}, nil
+						}
+						return nil, nil
+					})
+					callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+						if args.Response.ID == "old" {
+							once.Do(func() { close(entered) })
+							<-cbCtx.Done()
+						}
+						return nil, nil
+					})
+				case "cross_chunk_without_cancel":
+					callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+						if args.Response.IsPartial && args.Response.ID == "old" {
+							return &model.AfterModelResult{Context: context.WithoutCancel(cbCtx)}, nil
+						}
+						if args.Response.ID == "old" {
+							once.Do(func() { close(entered) })
+							<-cbCtx.Done()
+						}
+						return nil, nil
+					})
+				case "plugin_to_agent":
+					p := &testPlugin{name: "after-plugin", reg: func(reg *plugin.Registry) {
+						reg.AfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+							if args.Response.ID == "old" {
+								return &model.AfterModelResult{Context: context.WithoutCancel(cbCtx)}, nil
+							}
+							return nil, nil
+						})
+					}}
+					runnerOpts = append(runnerOpts, WithPlugins(p))
+					callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+						if args.Response.ID == "old" {
+							once.Do(func() { close(entered) })
+							<-cbCtx.Done()
+						}
+						return nil, nil
+					})
+				}
+
+				m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							go func() {
+								<-modelCtx.Done()
+								modelCanceledOnce.Do(func() { close(modelCanceled) })
+							}()
+							if yield(interruptPartial("old", "x")) {
+								yield(interruptFinal("old", "xy"))
+							}
+							return
+						}
+						yield(interruptFinal("new", "ok"))
+					}
+				}}
+				r := NewRunner("cb-bridge", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithModelCallbacks(callbacks), llmagent.WithInterruptOnUserMessage(true)), runnerOpts...)
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("target AfterModel callback not entered")
+				}
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+				events := interruptRead(t, ctx, ch, nil)
+				require.Len(t, m.snapshot(), 2)
+				require.Equal(t, 1, interruptCount(events, model.ObjectTypeModelInterrupted))
+				select {
+				case <-modelCanceled:
+				case <-time.After(time.Second):
+					t.Fatal("BeforeModel bridge used by model was severed during AfterModel rebinding")
+				}
+			})
+		}
+	})
+
+	t.Run("AfterModel earlier independent deadline is preserved over steering", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		callbacks := model.NewCallbacks()
+		callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+			if args.Response.IsPartial {
+				shortCtx, _ := context.WithTimeout(cbCtx, 25*time.Millisecond)
+				return &model.AfterModelResult{Context: shortCtx}, nil
+			}
+			<-cbCtx.Done()
+			return nil, cbCtx.Err()
+		})
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					if yield(interruptPartial("old", "x")) {
+						yield(interruptFinal("old", "xy"))
+					}
+					return
+				}
+				yield(interruptFinal("new", "should-not-run"))
+			}
+		}}
+		r := NewRunner("cb-deadline", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithModelCallbacks(callbacks), llmagent.WithInterruptOnUserMessage(true)))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, nil)
+		require.Len(t, m.snapshot(), 1)
+		var sawErr bool
+		for _, e := range events {
+			if e.Response != nil && e.Error != nil {
+				sawErr = true
+			}
+		}
+		require.True(t, sawErr)
+	})
+}
+
+func TestRunner_InterruptChannelCleanupSerializesGenerations(t *testing.T) {
+	for _, yieldFalsePath := range []bool{false, true} {
+		yieldFalsePath := yieldFalsePath
+		name := "ctx_done_drain"
+		if yieldFalsePath {
+			name = "yield_false_drain"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cleanup := make(chan struct{})
+			started := make(chan struct{})
+			done := make(chan struct{})
+			second := make(chan struct{})
+			m := &interruptTestModel{generate: func(mc context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						close(started)
+						<-mc.Done()
+						if yieldFalsePath {
+							// Push one more chunk after preemption so channelResponseSeq
+							// exits via !yield(resp) rather than <-ctx.Done().
+							yield(interruptPartial("old", "late"))
+						}
+						select {
+						case <-cleanup:
+						case <-ctx.Done():
+						}
+						close(done)
+						return
+					}
+					close(second)
+					yield(interruptFinal("new", "answer"))
+				}
+			}}
+			r := NewRunner("chan-drain-"+name, llmagent.New("a", llmagent.WithModel(m), llmagent.WithInterruptOnUserMessage(true)))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("first model did not start")
+			}
+			require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			select {
+			case <-second:
+				t.Fatal("M2 started before M1 channel producer closed")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(cleanup)
+			<-done
+			events := interruptRead(t, ctx, ch, nil)
+			require.Equal(t, 1, interruptCount(events, model.ObjectTypeModelInterrupted))
+			require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+			require.Len(t, m.snapshot(), 2)
+		})
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
@@ -210,8 +211,8 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 	}
 
 	// A child flow may inherit a parent's tool context, but must never inherit
-	// its model-cycle control or preemption registration.
-	runCtx := agent.CloneContext(context.WithValue(ctx, modelCycleKey{}, false))
+	// its model-cycle control, callback rebinder, or preemption registration.
+	runCtx := agent.CloneContext(callbackctx.ClearRebinder(context.WithValue(ctx, modelCycleKey{}, false)))
 	go func(ctx context.Context) {
 		ctx, runSpan, runStarted := startLatencySpan(
 			ctx,

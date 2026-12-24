@@ -145,7 +145,8 @@ func TestInterruptCycleNotInheritedByChildFlow(t *testing.T) {
 		}
 	}
 	require.Empty(t, cycle.responseID)
-	require.Empty(t, cycle.cleanup)
+	require.Empty(t, cycle.modelBridgeCleanup)
+	require.Nil(t, cycle.afterBridgeStop)
 	require.True(t, q.Enqueue(model.NewUserMessage("parent input")))
 	require.True(t, cycle.control.Interrupted(), "child completion must not accept the parent's response")
 }
@@ -671,4 +672,71 @@ func TestModelCyclePreemptedAttributionWithBridgedCallbackContext(t *testing.T) 
 		require.NotErrorIs(t, stepErr, errQueuedInput)
 		require.Empty(t, out)
 	})
+}
+
+func TestIsPurePreemptionError(t *testing.T) {
+	indep := errors.New("backend broken")
+	require.True(t, isPurePreemptionError(nil))
+	require.True(t, isPurePreemptionError(context.Canceled))
+	require.True(t, isPurePreemptionError(steer.ErrPreempted))
+	require.True(t, isPurePreemptionError(fmt.Errorf("transport: %w", steer.ErrPreempted)))
+	require.True(t, isPurePreemptionError(fmt.Errorf("transport: %w", context.Canceled)))
+	require.True(t, isPurePreemptionError(errors.Join(context.Canceled, steer.ErrPreempted)))
+
+	require.False(t, isPurePreemptionError(indep))
+	require.False(t, isPurePreemptionError(context.DeadlineExceeded))
+	require.False(t, isPurePreemptionError(errors.Join(context.Canceled, indep)))
+	require.False(t, isPurePreemptionError(errors.Join(steer.ErrPreempted, indep)))
+	require.False(t, isPurePreemptionError(fmt.Errorf("multi: %w + %w", context.Canceled, indep)))
+}
+
+func TestChannelDrainTimeoutFailsWithoutStartingNextModel(t *testing.T) {
+	orig := channelCleanupTimeout
+	channelCleanupTimeout = 40 * time.Millisecond
+	defer func() { channelCleanupTimeout = orig }()
+
+	inv := agent.NewInvocation()
+	q := steer.NewQueue()
+	steer.Attach(inv, q)
+	receipt.Attach(inv, receipt.NewTracker())
+	steer.EnableInterrupt(inv)
+
+	neverClose := make(chan *model.Response)
+	m := &channelOnlyInterruptModel{
+		generate: func(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+			return neverClose, nil
+		},
+	}
+	f := New(
+		[]flow.RequestProcessor{&seedMessagesRequestProcessor{messages: []model.Message{model.NewUserMessage("Q1")}}},
+		nil,
+		Options{InterruptOnUserMessage: true},
+	)
+	inv.Model = m
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out := make(chan *event.Event, 8)
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		q.Enqueue(model.NewUserMessage("Q2"))
+	}()
+	_, err := f.runOneStep(ctx, inv, out)
+	require.ErrorContains(t, err, "timed out waiting for interrupted model channel to close")
+	require.NotErrorIs(t, err, errQueuedInput)
+	require.EqualValues(t, 1, m.calls.Load())
+}
+
+type channelOnlyInterruptModel struct {
+	calls    atomic.Int32
+	generate func(context.Context, *model.Request) (<-chan *model.Response, error)
+}
+
+func (m *channelOnlyInterruptModel) Info() model.Info { return model.Info{Name: "chan-only"} }
+
+func (m *channelOnlyInterruptModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	m.calls.Add(1)
+	return m.generate(ctx, req)
 }

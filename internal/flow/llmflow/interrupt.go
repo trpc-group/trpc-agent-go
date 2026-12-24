@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
@@ -29,21 +30,27 @@ import (
 )
 
 var (
-	errQueuedInput = errors.New("queued user input requires a new model request")
-	errQueueClosed = errors.New("steering queue closed before model request")
+	errQueuedInput        = errors.New("queued user input requires a new model request")
+	errQueueClosed        = errors.New("steering queue closed before model request")
+	channelCleanupTimeout = 5 * time.Second
 )
 
 type modelCycleKey struct{}
+type afterBridgeTokenKey struct{}
 
 type modelCycle struct {
-	control      *steer.Cycle
-	cancel       context.CancelCauseFunc
-	modelCtx     context.Context
-	cbCtx        context.Context
-	effectiveCtx context.Context
-	runCtx       context.Context
-	responseID   string
-	cleanup      []func()
+	control            *steer.Cycle
+	cancel             context.CancelCauseFunc
+	modelCtx           context.Context
+	cbCtx              context.Context
+	effectiveCtx       context.Context
+	runCtx             context.Context
+	responseID         string
+	cleanupErr         error
+	modelBridgeCleanup []func()
+	afterBridgeStop    func()
+	afterBridgeCancel  context.CancelCauseFunc
+	afterBridgeToken   *int
 }
 
 func contextCanceledByOtherCause(ctx context.Context) bool {
@@ -169,7 +176,10 @@ func beginModelCycle(
 			effectiveCtx: modelCtx,
 			runCtx:       ctx,
 		}
-		return context.WithValue(modelCtx, modelCycleKey{}, cycle), cycle, nil
+		cycleCtx := context.WithValue(modelCtx, modelCycleKey{}, cycle)
+		cycleCtx = callbackctx.WithRebinder(cycleCtx, cycle.rebindBeforeModel)
+		cycle.effectiveCtx = cycleCtx
+		return cycleCtx, cycle, nil
 	case steer.BeginPending:
 		cancel(nil)
 		return ctx, nil, errQueuedInput
@@ -204,8 +214,10 @@ func finishModelCycle(
 		*err = effectiveErr
 	}
 	cycle.cancel(context.Canceled)
-	for _, cleanup := range cycle.cleanup {
-		cleanup()
+	cycle.runCleanups()
+	if cycle.cleanupErr != nil {
+		*err = cycle.cleanupErr
+		return
 	}
 	if failure := steer.Err(inv); failure != nil {
 		*err = failure
@@ -219,7 +231,7 @@ func finishModelCycle(
 		calllimit.Active(inv) {
 		return
 	}
-	if *err != nil && !errors.Is(*err, context.Canceled) {
+	if !isPurePreemptionError(*err) {
 		return
 	}
 	marker := event.NewResponseEvent(
@@ -257,6 +269,122 @@ func (f *Flow) callSteeredLLM(
 	return ctx, seq, called, cycle, err
 }
 
+func (c *modelCycle) runCleanups() {
+	if c.afterBridgeStop != nil {
+		c.afterBridgeStop()
+		c.afterBridgeStop = nil
+	}
+	if c.afterBridgeCancel != nil {
+		c.afterBridgeCancel(context.Canceled)
+		c.afterBridgeCancel = nil
+	}
+	for _, cleanup := range c.modelBridgeCleanup {
+		cleanup()
+	}
+	c.modelBridgeCleanup = nil
+}
+
+// isPurePreemptionError reports whether err contains only cancellation /
+// steering preemption errors and no independent failure. Multi-error trees
+// (such as errors.Join(ctx.Err(), independentErr)) return false when any child
+// is an independent error.
+func isPurePreemptionError(err error) bool {
+	if err == nil || err == context.Canceled || err == steer.ErrPreempted {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		hasChild := false
+		for _, child := range multi.Unwrap() {
+			if child == nil {
+				continue
+			}
+			hasChild = true
+			if !isPurePreemptionError(child) {
+				return false
+			}
+		}
+		return hasChild
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPurePreemptionError(wrapped)
+	}
+	return false
+}
+
+func (c *modelCycle) rebindBeforeModel(cbCtx context.Context) context.Context {
+	if c == nil || cbCtx == nil || cbCtx == c.effectiveCtx {
+		return cbCtx
+	}
+	c.cbCtx = cbCtx
+	if cbCtx.Done() != nil && c.effectiveCtx != nil && cbCtx.Done() == c.effectiveCtx.Done() {
+		if callbackctx.Rebinder(cbCtx) == nil {
+			cbCtx = callbackctx.WithRebinder(cbCtx, c.rebindBeforeModel)
+		}
+		c.effectiveCtx = cbCtx
+		return cbCtx
+	}
+	bridgedCtx, cancel := context.WithCancelCause(cbCtx)
+	stop := context.AfterFunc(c.modelCtx, func() {
+		cancel(context.Cause(c.modelCtx))
+	})
+	c.modelBridgeCleanup = append(c.modelBridgeCleanup, func() {
+		stop()
+		cancel(context.Canceled)
+	})
+	if c.modelCtx.Err() != nil {
+		cancel(context.Cause(c.modelCtx))
+	}
+	bridgedCtx = context.WithValue(bridgedCtx, modelCycleKey{}, c)
+	bridgedCtx = callbackctx.WithRebinder(bridgedCtx, c.rebindBeforeModel)
+	c.effectiveCtx = bridgedCtx
+	return bridgedCtx
+}
+
+func (c *modelCycle) rebindAfterModel(cbCtx context.Context) context.Context {
+	if c == nil || cbCtx == nil || cbCtx == c.effectiveCtx {
+		return cbCtx
+	}
+	c.cbCtx = cbCtx
+	if cbCtx.Done() != nil && c.effectiveCtx != nil && cbCtx.Done() == c.effectiveCtx.Done() {
+		if callbackctx.Rebinder(cbCtx) == nil {
+			cbCtx = callbackctx.WithRebinder(cbCtx, c.rebindAfterModel)
+		}
+		c.effectiveCtx = cbCtx
+		return cbCtx
+	}
+	if c.afterBridgeStop != nil {
+		c.afterBridgeStop()
+		c.afterBridgeStop = nil
+	}
+	if c.afterBridgeCancel != nil {
+		if cbCtx.Value(afterBridgeTokenKey{}) != c.afterBridgeToken {
+			c.afterBridgeCancel(context.Canceled)
+		} else {
+			prevCancel := c.afterBridgeCancel
+			c.modelBridgeCleanup = append(c.modelBridgeCleanup, func() {
+				prevCancel(context.Canceled)
+			})
+		}
+		c.afterBridgeCancel = nil
+	}
+	bridgedCtx, cancel := context.WithCancelCause(cbCtx)
+	stop := context.AfterFunc(c.modelCtx, func() {
+		cancel(context.Cause(c.modelCtx))
+	})
+	token := new(int)
+	c.afterBridgeStop = func() { stop() }
+	c.afterBridgeCancel = cancel
+	c.afterBridgeToken = token
+	if c.modelCtx.Err() != nil {
+		cancel(context.Cause(c.modelCtx))
+	}
+	bridgedCtx = context.WithValue(bridgedCtx, afterBridgeTokenKey{}, token)
+	bridgedCtx = context.WithValue(bridgedCtx, modelCycleKey{}, c)
+	bridgedCtx = callbackctx.WithRebinder(bridgedCtx, c.rebindAfterModel)
+	c.effectiveCtx = bridgedCtx
+	return bridgedCtx
+}
+
 func bridgeBeforeModelContext(
 	modelLifetime context.Context,
 	cbCtx context.Context,
@@ -265,32 +393,17 @@ func bridgeBeforeModelContext(
 	if !ok || cycle == nil {
 		return cbCtx
 	}
-	if cbCtx == modelLifetime {
-		cycle.effectiveCtx = cbCtx
-		return cbCtx
-	}
-	cycle.cbCtx = cbCtx
-	bridgedCtx, cancel := context.WithCancelCause(cbCtx)
-	stop := context.AfterFunc(modelLifetime, func() {
-		cancel(context.Cause(modelLifetime))
-	})
-	cycle.cleanup = append(cycle.cleanup, func() {
-		stop()
-		cancel(context.Canceled)
-	})
-	if modelLifetime.Err() != nil {
-		cancel(context.Cause(modelLifetime))
-	}
-	cycle.effectiveCtx = bridgedCtx
-	return bridgedCtx
+	return cycle.rebindBeforeModel(cbCtx)
 }
 
 func responseContext(modelCtx context.Context, cycle *modelCycle) context.Context {
 	if cycle == nil {
 		return modelCtx
 	}
-	cycle.effectiveCtx = modelCtx
-	return context.WithValue(modelCtx, modelCycleKey{}, cycle)
+	ctx := context.WithValue(modelCtx, modelCycleKey{}, cycle)
+	ctx = callbackctx.WithRebinder(ctx, cycle.rebindAfterModel)
+	cycle.effectiveCtx = ctx
+	return ctx
 }
 
 func responseCommitsDecision(response *model.Response) bool {
@@ -307,7 +420,7 @@ func (p *streamingResponseProcessor) updateCallbackContext(
 	updatedCtx context.Context,
 ) {
 	if p.cycle != nil && updatedCtx != p.ctx {
-		p.cycle.effectiveCtx = updatedCtx
+		updatedCtx = p.cycle.rebindAfterModel(updatedCtx)
 	}
 	p.ctx = updatedCtx
 }
@@ -390,17 +503,63 @@ func channelResponseSeq(
 			}
 			return
 		}
+		cycle, _ := ctx.Value(modelCycleKey{}).(*modelCycle)
 		for {
 			select {
 			case <-ctx.Done():
+				drainInterruptedChannel(ctx, cycle, responseChan)
 				return
 			case resp, ok := <-responseChan:
-				if !ok || !yield(resp) {
+				if !ok {
+					return
+				}
+				if !yield(resp) {
+					drainInterruptedChannel(ctx, cycle, responseChan)
 					return
 				}
 			}
 		}
 	})
+}
+
+// drainInterruptedChannel stops forwarding and drains a channel-based model's
+// responseChan until the producer closes it, bounded by runCtx and
+// channelCleanupTimeout, so M2 never overlaps M1's cleanup. If the producer
+// ignores cancellation and fails to close in time, cycle.cleanupErr records a
+// failure instead of launching an overlapping M2.
+func drainInterruptedChannel(
+	ctx context.Context,
+	cycle *modelCycle,
+	responseChan <-chan *model.Response,
+) {
+	runCtx := ctx
+	if cycle != nil && cycle.runCtx != nil {
+		runCtx = cycle.runCtx
+	}
+	if runCtx.Err() != nil {
+		return
+	}
+	timeout := channelCleanupTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-responseChan:
+			if !ok {
+				return
+			}
+		case <-runCtx.Done():
+			return
+		case <-timer.C:
+			if cycle != nil && cycle.cleanupErr == nil {
+				cycle.cleanupErr = errors.New("timed out waiting for interrupted model channel to close")
+			}
+			return
+		}
+	}
 }
 
 func (f *Flow) handleRunStepError(
