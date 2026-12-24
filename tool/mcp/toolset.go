@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	"trpc.group/trpc-go/trpc-agent-go/internal/mcpcatalog"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -87,9 +88,8 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	return toolSet
 }
 
-// Init establishes the MCP session and preloads tools by calling
-// Initialize and ListTools once. It returns any initialization error so
-// callers can fail fast during startup.
+// Init establishes the MCP session and loads the complete tool catalog.
+// It returns any initialization error so callers can fail fast during startup.
 func (ts *ToolSet) Init(ctx context.Context) error {
 	if err := ts.listTools(ctx); err != nil {
 		return fmt.Errorf("failed to initialize MCP tool set %q: %w", ts.name, err)
@@ -375,19 +375,31 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 
 		listCtx, cancel := m.createTimeoutContext(ctx, "listTools")
 		defer cancel()
-		listReq := &mcp.ListToolsRequest{}
-		listCtx, evidence := m.traceSessionRequest(listCtx)
-		listResp, listErr := m.client.ListTools(listCtx, listReq)
+		tools, listErr := mcpcatalog.List(listCtx, sessionToolLister{manager: m})
 		if listErr != nil {
-			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: "))
+			return generation, fmt.Errorf("failed to list tools: %w", listErr)
 		}
 
-		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
-		result = listResp.Tools
+		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(tools))
+		result = tools
 		return generation, nil
 	})
 
 	return result, operationErr
+}
+
+type sessionToolLister struct {
+	manager *mcpSessionManager
+}
+
+// ListTools traces one page at a time while the session read lock is held.
+func (l sessionToolLister) ListTools(ctx context.Context, req *mcp.ListToolsRequest) (*mcp.ListToolsResult, error) {
+	ctx, evidence := l.manager.traceSessionRequest(ctx)
+	result, err := l.manager.client.ListTools(ctx, req)
+	if err != nil {
+		return nil, l.manager.sessionRequestError(ctx, evidence, err, "list tools request failed: ")
+	}
+	return result, nil
 }
 
 // callTool executes a tool call on the MCP server.
