@@ -210,12 +210,15 @@ func cycleScored(exs []recordedExchange, out string) bool {
 		for j, match := range matches {
 			score, _ := strconv.Atoi(match[1])
 			continuing := strings.HasPrefix(match[2], "⚠️")
-			if score > 100 || (score < 82) != continuing || !cycleResultMatches(exs[i+1:], ids[j], score, continuing, stopped) {
+			if score > 100 || (score < 82) != continuing {
 				return false
 			}
 			// The demo's escalation callback returns on the first score in the batch.
 			if j == 0 {
 				stopped = !continuing
+			}
+			if !cycleResultMatches(exs[i+1:], ids[j], score, continuing, stopped) {
+				return false
 			}
 		}
 		scored = true
@@ -223,7 +226,7 @@ func cycleScored(exs []recordedExchange, out string) bool {
 	return scored && len(calls) == 0
 }
 
-func cycleResultMatches(following []recordedExchange, id string, score int, continuing, stopped bool) bool {
+func cycleResultMatches(following []recordedExchange, id string, score int, continuing, allowMissing bool) bool {
 	for _, ex := range following {
 		msg, ok := findExactToolResultMessage(ex.Messages, id)
 		if !ok {
@@ -238,7 +241,7 @@ func cycleResultMatches(following []recordedExchange, id string, score int, cont
 			result.NeedsImprovement != nil && *result.NeedsImprovement == continuing
 	}
 	// A stop can end the cycle before any result in the batch reaches the model.
-	return !continuing || stopped
+	return allowMissing
 }
 
 func teamSwarm(t *testing.T, f fixture) {

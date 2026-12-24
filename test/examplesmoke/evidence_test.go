@@ -355,6 +355,10 @@ func TestProxyEvidenceAssertions(t *testing.T) {
 		if !cycleScored(batch, headers+low+pass+final) {
 			t.Error("rejected the next iteration after a continuing first score")
 		}
+		batch[1].Messages = batch[1].Messages[:1]
+		if cycleScored(batch, headers+low+pass+final) {
+			t.Error("accepted [81, 82] when only the first tool result (81) reached the model")
+		}
 	})
 
 	t.Run("guardrail_verified", func(t *testing.T) {
