@@ -17,7 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	artifactinmemory "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -153,6 +157,328 @@ func TestRunner_Run_AwaitUserReplyRoutingConsumesRoute(t *testing.T) {
 	_, ok, err := agent.PendingAwaitUserReplyRoute(sess)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingRetriesFailedAppend(t *testing.T) {
+	ctx := context.Background()
+	appendErr := errors.New("temporary append failure")
+	failNext := true
+	svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(
+		func(_ *session.AppendEventContext, next func() error) error {
+			if failNext {
+				failNext = false
+				return appendErr
+			}
+			return next()
+		},
+	))
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	route := agent.AwaitUserReplyRoute{AgentName: "child", LookupPath: "parent/child"}
+	state, err := route.State()
+	require.NoError(t, err)
+	_, err = svc.CreateSession(ctx, key, state)
+	require.NoError(t, err)
+	child := &awaitReplyTrackingAgent{name: "child"}
+	parent := &awaitReplyTrackingAgent{name: "parent", subAgents: []agent.Agent{child}}
+	r := NewRunner(key.AppName, parent, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	reply := model.NewUserMessage("follow up")
+	request := agent.WithRequestID("retry-reply")
+	events, err := r.Run(ctx, key.UserID, key.SessionID, reply, request)
+	require.ErrorIs(t, err, appendErr)
+	require.Nil(t, events)
+	require.Zero(t, parent.calls)
+	require.Zero(t, child.calls)
+	sess, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, route, pending)
+
+	events, err = r.Run(ctx, key.UserID, key.SessionID, reply, request)
+	require.NoError(t, err)
+	for range events {
+	}
+	require.Equal(t, 1, child.calls)
+	require.Zero(t, parent.calls)
+
+	events, err = r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("next turn"))
+	require.NoError(t, err)
+	for range events {
+	}
+	require.Equal(t, 1, child.calls)
+	require.Equal(t, 1, parent.calls)
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingAppendHooks(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	appendErr := errors.New("hook failed")
+	reply := model.NewUserMessage("reply")
+	rewrite := agent.WithUserMessageRewriter(func(
+		context.Context, *agent.UserMessageRewriteArgs,
+	) ([]model.Message, error) {
+		return []model.Message{model.NewUserMessage("first"), reply}, nil
+	})
+	for _, tc := range []struct {
+		name        string
+		opts        []agent.RunOption
+		skipFirst   bool
+		clone       bool
+		partial     bool
+		wantEvents  int
+		wantPending bool
+	}{
+		{name: "error after saving reply", wantEvents: 1},
+		{name: "error after saving cloned reply", clone: true, wantEvents: 1},
+		{name: "error after saving cloned rewritten input", clone: true, opts: []agent.RunOption{rewrite}, wantEvents: 1},
+		{name: "error after saving rewritten input", opts: []agent.RunOption{rewrite}, wantEvents: 1},
+		{name: "skip first then fail", opts: []agent.RunOption{rewrite}, skipFirst: true, wantPending: true},
+		{
+			name:        "filtered partial event is not accepted",
+			partial:     true,
+			wantPending: true,
+		},
+		{
+			name:       "error after saving only seed history",
+			opts:       []agent.RunOption{agent.WithMessages([]model.Message{model.NewUserMessage("old")})},
+			wantEvents: 1, wantPending: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(
+				func(c *session.AppendEventContext, next func() error) error {
+					calls++
+					if tc.skipFirst {
+						if calls == 1 {
+							return nil
+						}
+						return appendErr
+					}
+					if tc.clone {
+						c.Event = c.Event.Clone()
+					}
+					if tc.partial {
+						c.Event.IsPartial = true
+					}
+					require.NoError(t, next())
+					return appendErr
+				},
+			))
+			state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
+			require.NoError(t, err)
+			_, err = svc.CreateSession(ctx, key, state)
+			require.NoError(t, err)
+			child := &awaitReplyTrackingAgent{name: "child"}
+			r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(ctx, key.UserID, key.SessionID, reply, tc.opts...)
+			require.ErrorIs(t, err, appendErr)
+			require.Nil(t, events)
+			require.Zero(t, child.calls)
+			sess, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEvents, sess.GetEventCount())
+			_, pending, err := agent.PendingAwaitUserReplyRoute(sess)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPending, pending)
+		})
+	}
+}
+
+type queuedReplyService struct {
+	session.Service
+	queued    *event.Event
+	appendErr error
+}
+
+func (s *queuedReplyService) AppendEvent(
+	ctx context.Context, sess *session.Session, evt *event.Event, opts ...session.Option,
+) error {
+	c := &session.AppendEventContext{Context: ctx, Session: sess, Event: evt, Key: keyFromSession(sess)}
+	hooks := []session.AppendEventHook{func(c *session.AppendEventContext, next func() error) error {
+		c.Event = c.Event.Clone()
+		if err := next(); err != nil {
+			return err
+		}
+		return s.appendErr
+	}}
+	return hook.RunAppendEventHooks(hooks, c, func(c *session.AppendEventContext, _ func() error) error {
+		c.Session.UpdateUserSession(c.Event, opts...)
+		s.queued = c.Event
+		return nil
+	})
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingQueuedAppend(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	svc := &queuedReplyService{Service: sessioninmemory.NewSessionService(), appendErr: errors.New("after enqueue")}
+	state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
+	require.NoError(t, err)
+	_, err = svc.CreateSession(ctx, key, state)
+	require.NoError(t, err)
+	child := &awaitReplyTrackingAgent{name: "child"}
+	r := NewRunner(key.AppName, child, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("reply"))
+	require.ErrorIs(t, err, svc.appendErr)
+	require.Nil(t, events)
+	require.Zero(t, child.calls)
+	// Complete the queued write only after the recovery decision.
+	sess, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Zero(t, sess.GetEventCount())
+	require.NotNil(t, svc.queued)
+	require.NoError(t, svc.Service.AppendEvent(ctx, sess, svc.queued))
+	sess, err = svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, 1, sess.GetEventCount())
+	_, pending, err := agent.PendingAwaitUserReplyRoute(sess)
+	require.NoError(t, err)
+	require.False(t, pending)
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingAppendFailureBoundaries(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	appendErr := errors.New("append failed")
+	readErr := errors.New("session unavailable")
+	for _, tc := range []struct {
+		name         string
+		partialWrite bool
+		newRoute     bool
+		afterRead    bool
+		failRestore  bool
+		member       bool
+		wrapped      bool
+		baseOnly     bool
+		cancelOnRead bool
+	}{
+		{name: "request cancelled during recovery", cancelOnRead: true},
+		{name: "wrapped service without conditional updates", wrapped: true, baseOnly: true},
+		{name: "already appended part of the reply", partialWrite: true},
+		{name: "another turn set a route", newRoute: true},
+		{name: "another turn set a route after the recovery read", afterRead: true},
+		{name: "another turn set a route after the recovery read through externalization", afterRead: true, wrapped: true},
+		{name: "restore failed", failRestore: true},
+		{name: "member append failed before storing", member: true},
+		{name: "member stored part of the reply", member: true, partialWrite: true},
+		{name: "root unavailable after member append failed", member: true, failRestore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			turnKey := key
+			if tc.member {
+				turnKey.SessionID = "member-session"
+			}
+			var svc *sessioninmemory.SessionService
+			var failed bool
+			svc = sessioninmemory.NewSessionService(
+				sessioninmemory.WithAppendEventHook(func(
+					c *session.AppendEventContext, next func() error,
+				) error {
+					require.Equal(t, turnKey, c.Key)
+					if tc.partialWrite && c.Session.GetEventCount() == 0 {
+						return next()
+					}
+					if tc.newRoute {
+						state, err := (agent.AwaitUserReplyRoute{AgentName: "other"}).State()
+						require.NoError(t, err)
+						require.NoError(t, svc.UpdateSessionState(ctx, key, state))
+					}
+					failed = true
+					return appendErr
+				}),
+				sessioninmemory.WithGetSessionHook(func(
+					c *session.GetSessionContext, next func() (*session.Session, error),
+				) (*session.Session, error) {
+					if failed && tc.cancelOnRead {
+						failed = false
+						cancel()
+						require.NoError(t, c.Context.Err())
+						_, bounded := c.Context.Deadline()
+						require.True(t, bounded)
+					}
+					if failed && tc.failRestore && c.Key == key {
+						return nil, readErr
+					}
+					snapshot, err := next()
+					if failed && tc.afterRead {
+						failed = false
+						state, err := (agent.AwaitUserReplyRoute{AgentName: "other"}).State()
+						require.NoError(t, err)
+						require.NoError(t, svc.UpdateSessionState(ctx, key, state))
+					}
+					return snapshot, err
+				}),
+			)
+			state, err := (agent.AwaitUserReplyRoute{AgentName: "child"}).State()
+			require.NoError(t, err)
+			root, err := svc.CreateSession(ctx, key, state)
+			require.NoError(t, err)
+			child := &awaitReplyTrackingAgent{name: "child"}
+			if tc.member {
+				member, err := svc.CreateSession(ctx, turnKey, nil)
+				require.NoError(t, err)
+				child.subAgents = []agent.Agent{&awaitReplyTrackingAgent{name: "member"}}
+				routing, err := sessionroute.CurrentTurnRouteState("child", "member", root, member)
+				require.NoError(t, err)
+				require.NoError(t, svc.UpdateSessionState(ctx, key, routing))
+			}
+			var sessionSvc session.Service = svc
+			if tc.baseOnly {
+				sessionSvc = struct{ session.Service }{svc}
+			}
+			if tc.wrapped {
+				sessionSvc = externalization.Wrap(
+					sessionSvc,
+					artifactinmemory.NewService(),
+					externalization.Config{Enabled: true},
+				)
+			}
+			r := NewRunner(key.AppName, child, WithSessionService(sessionSvc), WithAwaitUserReplyRouting(true))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			rewrite := agent.WithUserMessageRewriter(func(
+				context.Context, *agent.UserMessageRewriteArgs,
+			) ([]model.Message, error) {
+				return []model.Message{model.NewUserMessage("first"), model.NewUserMessage("second")}, nil
+			})
+			events, err := r.Run(requestCtx, key.UserID, key.SessionID, model.NewUserMessage("reply"), rewrite)
+			if tc.cancelOnRead {
+				require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+			}
+			require.ErrorIs(t, err, appendErr)
+			require.Nil(t, events)
+			require.Zero(t, child.calls)
+			if tc.failRestore {
+				require.ErrorIs(t, err, readErr)
+				return
+			}
+			sess, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
+			require.NoError(t, err)
+			switch {
+			case tc.newRoute || tc.afterRead:
+				require.True(t, ok)
+				require.Equal(t, "other", pending.AgentName)
+			case tc.partialWrite:
+				turn, err := svc.GetSession(ctx, turnKey)
+				require.NoError(t, err)
+				require.Equal(t, 1, turn.GetEventCount())
+				require.False(t, ok)
+			default:
+				require.True(t, ok)
+				require.Equal(t, "child", pending.AgentName)
+			}
+		})
+	}
 }
 
 func TestRunner_Run_AwaitUserReplyRoutingDisabledByDefault(t *testing.T) {
@@ -527,7 +853,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		r := &runner{}
 
-		got, rootName, lookupPath, err := r.applyAwaitUserReplyRoute(
+		got, rootName, consumedRoute, err := r.applyAwaitUserReplyRoute(
 			ctx,
 			key,
 			nil,
@@ -536,7 +862,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Empty(t, rootName)
-		require.Empty(t, lookupPath)
+		require.Empty(t, consumedRoute)
 		require.Nil(t, got.Agent)
 		require.Empty(t, got.AgentByName)
 	})
@@ -544,7 +870,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 	t.Run("non user message", func(t *testing.T) {
 		r := &runner{awaitUserReplyRouting: true}
 
-		got, rootName, lookupPath, err := r.applyAwaitUserReplyRoute(
+		got, rootName, consumedRoute, err := r.applyAwaitUserReplyRoute(
 			ctx,
 			key,
 			nil,
@@ -553,7 +879,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Empty(t, rootName)
-		require.Empty(t, lookupPath)
+		require.Empty(t, consumedRoute)
 		require.Nil(t, got.Agent)
 	})
 
@@ -561,7 +887,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 		r := &runner{awaitUserReplyRouting: true}
 		sess := session.NewSession("app", "user", "sess")
 
-		got, rootName, lookupPath, err := r.applyAwaitUserReplyRoute(
+		got, rootName, consumedRoute, err := r.applyAwaitUserReplyRoute(
 			ctx,
 			key,
 			sess,
@@ -570,7 +896,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Empty(t, rootName)
-		require.Empty(t, lookupPath)
+		require.Empty(t, consumedRoute)
 		require.Nil(t, got.Agent)
 	})
 
@@ -623,7 +949,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 			}),
 		)
 
-		got, rootName, lookupPath, err := r.applyAwaitUserReplyRoute(
+		got, rootName, consumedRoute, err := r.applyAwaitUserReplyRoute(
 			ctx,
 			key,
 			sess,
@@ -632,7 +958,7 @@ func TestRunner_ApplyAwaitUserReplyRoute_EdgeCases(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Empty(t, rootName)
-		require.Empty(t, lookupPath)
+		require.Empty(t, consumedRoute)
 		require.Nil(t, got.Agent)
 		require.Len(t, svc.updateCalls, 1)
 	})
