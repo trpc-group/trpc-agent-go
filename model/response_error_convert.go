@@ -43,7 +43,9 @@ type codeInt64er interface {
 //
 // This helper is primarily used when an internal workflow error needs to be
 // serialized into an event stream. It attempts to preserve structured fields
-// (type/code) when the error carries them.
+// (type/code) when the error carries them. A nonempty ErrorCode from a wrapper
+// takes precedence over a wrapped ResponseError's code and retains the full
+// error message; otherwise the wrapped ResponseError's fields are preserved.
 func ResponseErrorFromError(err error, fallbackType string) *ResponseError {
 	if err == nil {
 		return nil
@@ -52,6 +54,15 @@ func ResponseErrorFromError(err error, fallbackType string) *ResponseError {
 	var respErr *ResponseError
 	if errors.As(err, &respErr) && respErr != nil {
 		clone := *respErr
+		// A coded wrapper may classify a lower-level ResponseError while
+		// retaining it as the cause. Keep the wrapper's code and full message.
+		var coded errorCoder
+		if errors.As(err, &coded) && coded != nil {
+			if code := coded.ErrorCode(); code != "" {
+				clone.Code = stringPtr(code)
+				clone.Message = err.Error()
+			}
+		}
 		if clone.Message == "" {
 			clone.Message = err.Error()
 		}

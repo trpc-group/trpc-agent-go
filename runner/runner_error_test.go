@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -218,6 +219,45 @@ func TestRunner_FixesDirectRunError(t *testing.T) {
 		errorEvent.Response.Choices[0].Message.Content)
 	assert.Equal(t, "error", *errorEvent.Response.Choices[0].FinishReason)
 	assert.True(t, errorcontent.IsSynthetic(&errorEvent))
+}
+
+type codedRunError struct {
+	err error
+}
+
+func (e codedRunError) Error() string     { return e.err.Error() }
+func (e codedRunError) Unwrap() error     { return e.err }
+func (e codedRunError) ErrorCode() string { return "example_run_failure" }
+
+func TestRunnerPreservesDirectErrorCodeAndCancellationType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		typ  string
+	}{
+		{"run failure", errors.New("run failed"), model.ErrorTypeRunError},
+		{"cancellation", context.Canceled, model.ErrorTypeCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := sessioninmemory.NewSessionService()
+			runErr := fmt.Errorf("wrapped: %w", codedRunError{err: tc.err})
+			r := NewRunner("app", &specificFailingAgent{name: "agent", err: runErr}, WithSessionService(svc))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			ch, err := r.Run(context.Background(), "user", "session", model.NewUserMessage("start"))
+			require.Nil(t, ch)
+			require.ErrorIs(t, err, tc.err)
+			sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app", UserID: "user", SessionID: "session"})
+			require.NoError(t, err)
+			require.Len(t, sess.Events, 2)
+			responseErr := sess.Events[1].Error
+			require.NotNil(t, responseErr)
+			require.Equal(t, tc.typ, responseErr.Type)
+			require.Equal(t, runErr.Error(), responseErr.Message)
+			require.NotNil(t, responseErr.Code)
+			require.Equal(t, "example_run_failure", *responseErr.Code)
+		})
+	}
 }
 
 // streamingSuccessThenErrorAgent emits a normal response event followed by an error event.

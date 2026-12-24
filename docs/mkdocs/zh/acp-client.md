@@ -75,19 +75,40 @@ name、command 和绝对工作区目录前缀为必填项。ACP 传输错误、�
 
 同一 Session 内的 Prompt 串行；不同 Session 允许并行，包括共用项目目录的多个 Session。
 
-进程退出后，下一次 Prompt 会根据 Agent 声明能力选择恢复方式：
+进程退出后，下一次 Prompt 必须恢复已有 ACP Session：支持 `session/resume` 时选择
+resume，否则选择 `session/load`。resume 失败不降级到 load；两者都不支持则返回
+`ErrSessionRecoveryUnsupported`。只有没有既有 ACP 身份或绑定元数据的框架 Session
+才能执行 `session/new`。
 
-1. `session/resume`
-2. `session/load`
-3. `session/new`
+恢复失败（包括 Unknown Session）保留失败操作与底层原因，并保留原 ACP Session ID、
+工作区元数据及原生数据，不创建替代 Session，也不发送 Prompt。业务可以稍后重试恢复、
+修复原生数据或配置，或显式创建另一个框架 Session；框架不会重放之前的 Prompt 或工具
+操作。认证仍可按现有契约重试同一个获取操作，不能用 `session/new` 绕过恢复失败。
 
-当 Agent 不支持 `session/resume` 和 `session/load` 时，`session/new` 会创建替代
-ACP Session。适配器会保留框架 `session.Key`，但不会恢复对话历史，也不会重放之前的
-Prompt；只有当前 Prompt 会发送到替代 Session。
+恢复 RPC 与启动指纹错误携带稳定错误码。同步返回的 `Run` 错误可通过
+`model.ResponseErrorFromError(err, model.ErrorTypeRunError)` 读取 `Code`；
+等待 Session prompt gate 后的恢复失败使用相同的 `event.Response.Error.Code`。
+Runner 保存 Agent 同步返回的错误事件时也保留该码，但仍同步返回错误，不返回输出通道。
 
-最终生效的启动配置发生变化时，持久化的 ACP Session 会失效。launch fingerprint
-包含 command、args、work directory prefix 以及合并后的 `KEY=VALUE` 环境变量覆盖项。
-环境变量值只进入哈希，不写入 Session 状态。
+| `acpagent` 常量 | 序列化值 | 含义 |
+| --- | --- | --- |
+| `ErrorCodeSessionUnknown` | `acp_session_unknown` | resume/load 报原 ACP Session 不存在（`-32002`）；修复原生存储，或明确开启另一框架 Session。 |
+| `ErrorCodeSessionRecoveryUnsupported` | `acp_session_recovery_unsupported` | 未声明 resume/load 能力；调整 Server 能力，或明确开启另一框架 Session。 |
+| `ErrorCodeSessionRecoveryFailed` | `acp_session_recovery_failed` | 其他 resume/load 失败，包括认证、metadata、超时和连接错误；需检查原因，该码本身不保证可重试。 |
+| `ErrorCodeSessionLaunchMismatch` | `acp_session_launch_mismatch` | 已有绑定的启动指纹缺失或不匹配；修复配置，或明确开启另一框架 Session。 |
+
+`Message` 保留完整的包装错误文本，同步错误仍支持 `errors.Is/As`，包括读取 ACP SDK
+的数字 RPC 错误码。事件 `Code` 是框架分类，不是 ACP 数字码；事件不携带原 Go error。
+业务按 `Code` 判断，不解析 `Message`。工作区/授权校验、其他绑定冲突、进程启动、
+首次创建和 prompt 执行错误不赋予恢复错误码；错误码不触发自动重试、新建或 prompt 重放。
+
+启动指纹缺失或不匹配时，在启动进程前返回 `ErrSessionLaunchMismatch`，不清除或覆盖
+原身份。launch fingerprint 包含 command、args、work directory prefix 及合并后的
+`KEY=VALUE` 环境变量覆盖项，环境变量值只进入哈希，不写入 Session 状态。上述两类
+错误可通过 `errors.Is` 识别。绑定元数据不完整（例如保留工作区元数据但缺少 Session ID）
+也会报错，不当作首次创建。默认解析器在已绑定的项目目录缺失时拒绝，
+不重新创建空目录；自定义解析器须检查预期项目数据是否可用。工作区之外的原生历史存储
+仍由 ACP Server 负责。
 
 ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。Prompt
 事件不会再把该 identity 写入 `StateDelta`，因此旧 binding 的迟到事件不能覆盖较新的
@@ -117,17 +138,21 @@ ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。P
 替换框架 Session 时，旧 ACP binding 会在活跃 Prompt 释放 gate 后退役。仍持有旧
 binding 的 Run 会重新获取当前 canonical binding，而不会向已关闭的 ACP Session 发送
 Prompt。旧调用也不能反向替换由更新框架 Session 创建的 binding。如果关闭被替换的 ACP
-Session 失败，旧 binding 仍会在本地移除，后续获取可以恢复或创建替代 Session。
+Session 失败，旧 binding 仍会在本地移除；后续获取恢复新框架 Session 携带的身份。
+只有明确重建且不携带 ACP 绑定元数据的框架 Session，才允许创建新的 ACP Session。
 
 `Run` 的 context 被取消后，普通事件会停止发送，适配器会发送 `session/cancel`。在原始
 Prompt 响应确认远端 turn 已结束前，同一个 ACP Session 不会接受新的 Prompt。终止错误
 事件会在有限时间内尽力发送。如果无法在超时前确认，适配器会尝试关闭 ACP Session；
-若 Agent 不支持关闭或关闭失败，则退役 ACP process。持久化的 ACP Session ID 会同时
-清除，后续 Run 会创建新的 Session，而不会恢复状态不确定的旧 Session。
+若 Agent 不支持关闭或关闭失败，则退役 ACP process。清理完成后，终止事件合并返回
+原取消错误、结果不确定及清理失败原因；关闭运行时 Session 不代表原 Prompt 或工具没有
+产生副作用。原 ACP Session ID 与工作区元数据保留；后续 Run 必须恢复该身份或返回
+恢复错误，不静默新建，也不重放被取消的 Prompt。
 
 如果 Prompt 的 SessionUpdate 队列溢出，适配器会取消对应的远端 turn，并在确认取消
 完成前禁止同一个 ACP Session 启动新的 Prompt。若在有限时间内无法确认，适配器会退役
-ACP process，等待中的调用会通过新 process 重新获取 Session。调用方不读取事件
+ACP process，等待中的调用会通过新 process 恢复原 Session；恢复失败直接报错，不创建
+替代 Session。调用方不读取事件
 channel 造成的背压不会阻止 overflow 处理或 Prompt 清理。
 
 每次 `Run` 都通过独立投递路径发送事件，对外的 event channel 默认带 256 个缓冲槽，
@@ -185,8 +210,8 @@ acpagent.WithSessionWorkDirResolver(
 
 缺少工作区元数据的旧 ACP 绑定会被拒绝，不自动迁移。`WithWorkDir` 已替换为
 `WithWorkDirPrefix`，默认 Session cwd 改为 Scope 子目录；原共享目录下的文件与项目
-配置不会自动复制到子目录。如需打开已有项目目录，可注入自定义解析器。上述现有尽力
-恢复策略保持不变，目录归属不提供文件隔离或运行 adapter。
+配置不会自动复制到子目录。如需打开已有项目目录，可注入自定义解析器。已有 Session
+遵守上述严格恢复契约；目录归属不提供文件隔离或运行 adapter。
 
 ## 部署边界
 
@@ -433,8 +458,8 @@ setter 会等待当前 Prompt 完成。框架 Session 没有当前 ACP 绑定时
 Session。
 
 如果 setter 收到对端明确返回的 Unknown Session 错误，适配器会退役并移除本地 ACP
-binding，同时保留持久化 Session 状态。下一次 Prompt 可以恢复原 Session 或创建替代
-Session。其他配置拒绝错误仍保留 binding。请求发送前取消或超时同样保留 binding；
+binding，同时保留持久化 Session 状态。下一次 Prompt 必须恢复原 Session 或显式返回
+恢复错误。其他配置拒绝错误仍保留 binding。请求发送前取消或超时同样保留 binding；
 请求发送后的取消或超时表示远端结果不确定，适配器会退役本地 binding，但不会关闭
 远端 Session。下一次 Prompt 会恢复 Session 和完整配置快照。
 

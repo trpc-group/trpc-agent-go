@@ -100,6 +100,14 @@ func TestACPHelperProcess(t *testing.T) {
 			pendingExtensionResponseID = nil
 			continue
 		}
+		if path := os.Getenv("ACP_HELPER_REQUEST_LOG"); path != "" {
+			file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				os.Exit(1)
+			}
+			_, _ = fmt.Fprintln(file, request.Method)
+			_ = file.Close()
+		}
 		switch request.Method {
 		case acpsdk.AgentMethodInitialize:
 			if initialized {
@@ -309,8 +317,7 @@ func TestACPHelperProcess(t *testing.T) {
 					os.Exit(7)
 				}
 			}
-			if mode == "prompt_cancel_hold" ||
-				mode == "prompt_cancel_hold_close_error" {
+			if strings.HasPrefix(mode, "prompt_cancel_hold") {
 				marker := os.Getenv("ACP_HELPER_CANCEL_MARKER")
 				if marker == "" {
 					pendingCancelID = append(json.RawMessage(nil), request.ID...)
@@ -384,8 +391,7 @@ func TestACPHelperProcess(t *testing.T) {
 			_ = json.Unmarshal(request.Params, &params)
 			if mode == "prompt_overflow_ignore_cancel_once" ||
 				mode == "prompt_overflow_ignore_cancel_close_error" ||
-				mode == "prompt_cancel_hold" ||
-				mode == "prompt_cancel_hold_close_error" {
+				strings.HasPrefix(mode, "prompt_cancel_hold") {
 				continue
 			}
 			if len(pendingCancelID) > 0 && params.SessionId == pendingCancelSession {
@@ -413,7 +419,7 @@ func TestACPHelperProcess(t *testing.T) {
 				writeHelperError(request.ID, helperUnknownSessionError(params.SessionId))
 				continue
 			}
-			if mode == "resume_error" {
+			if mode == "resume_error" || mode == "resume_both_error" {
 				writeHelperError(request.ID, acpsdk.NewInternalError("resume failed"))
 				continue
 			}
@@ -424,7 +430,7 @@ func TestACPHelperProcess(t *testing.T) {
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
 		case acpsdk.AgentMethodSessionLoad:
-			if mode == "resume_both_success" {
+			if mode == "resume_both_success" || mode == "resume_both_error" {
 				writeHelperError(request.ID, acpsdk.NewInternalError("load must not be called"))
 				continue
 			}
@@ -435,6 +441,10 @@ func TestACPHelperProcess(t *testing.T) {
 			var params acpsdk.LoadSessionRequest
 			if err := json.Unmarshal(request.Params, &params); err != nil {
 				writeHelperError(request.ID, acpsdk.NewInvalidParams(err.Error()))
+				continue
+			}
+			if mode == "load_auth_required" && !authenticated {
+				writeHelperError(request.ID, acpsdk.NewAuthRequired(helperAuthData()))
 				continue
 			}
 			if mode == "load_unknown" {
@@ -594,12 +604,15 @@ func helperInitializeResponseForMode(mode string) acpsdk.InitializeResponse {
 	sessionCapabilities := acpsdk.SessionCapabilities{
 		Close: &acpsdk.SessionCloseCapabilities{},
 	}
+	if mode == "prompt_cancel_hold_no_close" {
+		sessionCapabilities.Close = nil
+	}
 	loadSession := true
 	if strings.HasPrefix(mode, "resume_") {
 		loadSession = false
 		sessionCapabilities.Resume = &acpsdk.SessionResumeCapabilities{}
 	}
-	if mode == "resume_both_success" {
+	if mode == "resume_both_success" || mode == "resume_both_error" {
 		loadSession = true
 		sessionCapabilities.Resume = &acpsdk.SessionResumeCapabilities{}
 	}

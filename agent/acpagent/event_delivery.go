@@ -336,7 +336,13 @@ func (d *promptDelivery) handleContextDone() {
 	d.stalled.Store(true)
 	d.drainUpdates()
 	d.drainDurable()
-	timer := time.NewTimer(defaultPromptFinalDeliveryTimeout)
+	// Cancellation may need both the prompt cancellation deadline and a
+	// bounded Session close before the terminal failure includes its outcome.
+	closeTimeout := defaultSessionCloseTimeout
+	if d.agent.connections != nil && d.agent.connections.closeTimeout > 0 {
+		closeTimeout = d.agent.connections.closeTimeout
+	}
+	timer := time.NewTimer(defaultPromptCancelTimeout + closeTimeout + defaultPromptFinalDeliveryTimeout)
 	defer timer.Stop()
 	for {
 		select {

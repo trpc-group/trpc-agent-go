@@ -70,6 +70,15 @@ Multiple Sessions can share a project and execute concurrently. The resolver
 owns directory preparation and access checks. Both the default and custom
 resolvers validate and persist workspace metadata; old ACP bindings lacking
 that metadata are rejected. These CLI examples use the default Scope directories.
+Existing ACP Sessions must be restored with resume or load. Recovery failures,
+missing capabilities, and launch fingerprint conflicts return errors and retain
+identity; they never silently create a replacement or replay previous prompts.
+Recovery RPC and launch-fingerprint failures expose stable codes through
+`model.ResponseErrorFromError` for returned errors and `event.Response.Error.Code`
+for terminal events. See the
+[recovery error code table](../../docs/mkdocs/en/acp-client.md#process-and-session-lifecycle)
+for classification and caller actions; other validation and prompt errors do not
+receive recovery codes.
 `-work-dir` and `WithWorkDir` have been replaced by `-work-dir-prefix` and
 `WithWorkDirPrefix`. Existing files and project configuration in the prefix are
 not copied into the Scope child; populate the child or use a custom resolver to

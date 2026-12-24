@@ -525,7 +525,15 @@ func (a *ACPAgent) runPrompt(
 	content []acpsdk.ContentBlock,
 	delivery *promptDelivery,
 ) {
-	defer delivery.close()
+	var terminalErr error
+	// Report the terminal failure after cleanup so an unconfirmed outcome is
+	// returned with its original cause instead of being reduced to a warning.
+	defer func() {
+		if terminalErr != nil {
+			delivery.fail(terminalErr)
+		}
+		delivery.close()
+	}()
 	started := time.Now()
 	fields := acpSessionLogFields(session)
 	if invocation != nil {
@@ -538,7 +546,7 @@ func (a *ACPAgent) runPrompt(
 	)
 	session, err := a.acquirePromptSession(ctx, invocation, session)
 	if err != nil {
-		delivery.fail(err)
+		terminalErr = err
 		return
 	}
 	defer session.releasePrompt()
@@ -567,6 +575,7 @@ func (a *ACPAgent) runPrompt(
 				session,
 				promptResults,
 			); err != nil {
+				terminalErr = errors.Join(terminalErr, err)
 				warnContext(
 					ctx,
 					"acpagent: prompt cancellation cleanup failed",
@@ -578,12 +587,16 @@ func (a *ACPAgent) runPrompt(
 	}()
 	cancelOverflowedPrompt := func(emitTerminal bool) {
 		cancel()
+		if emitTerminal {
+			terminalErr = errSessionUpdateOverflow
+		}
 		if err := a.cancelPromptAndWait(
 			ctx,
 			invocation,
 			session,
 			promptResults,
 		); err != nil {
+			terminalErr = errors.Join(terminalErr, err)
 			warnContext(
 				ctx,
 				"acpagent: overflow prompt cancellation cleanup failed",
@@ -591,9 +604,6 @@ func (a *ACPAgent) runPrompt(
 			)
 		}
 		promptCompleted = true
-		if emitTerminal {
-			delivery.fail(errSessionUpdateOverflow)
-		}
 	}
 
 	call := metaCallFromInvocation(invocation)
@@ -605,11 +615,11 @@ func (a *ACPAgent) runPrompt(
 		MetaTargetRequest,
 	)
 	if err != nil {
-		delivery.fail(err)
+		terminalErr = err
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		delivery.fail(err)
+		terminalErr = err
 		return
 	}
 	promptStarted = true
@@ -629,7 +639,7 @@ func (a *ACPAgent) runPrompt(
 	for {
 		select {
 		case <-ctx.Done():
-			delivery.fail(promptContextError(ctx))
+			terminalErr = promptContextError(ctx)
 			return
 		case <-turn.overflowed():
 			cancelOverflowedPrompt(true)
@@ -637,7 +647,7 @@ func (a *ACPAgent) runPrompt(
 		case notification := <-turn.updates:
 			updates, err := translator.translate(notification)
 			if err != nil {
-				delivery.fail(err)
+				terminalErr = err
 				return
 			}
 			for _, update := range updates {
@@ -646,7 +656,7 @@ func (a *ACPAgent) runPrompt(
 		case result := <-promptResults:
 			promptCompleted = true
 			if ctx.Err() != nil {
-				delivery.fail(promptContextError(ctx))
+				terminalErr = promptContextError(ctx)
 				return
 			}
 			if a.drainPromptResultUpdates(
@@ -657,7 +667,7 @@ func (a *ACPAgent) runPrompt(
 				return
 			}
 			if result.err != nil {
-				terminalErr := result.err
+				terminalErr = result.err
 				if ctx.Err() == nil {
 					if processErr := session.process.failureWithin(
 						200 * time.Millisecond,
@@ -668,7 +678,6 @@ func (a *ACPAgent) runPrompt(
 				if turnErr := turn.failureError(); turnErr != nil {
 					terminalErr = turnErr
 				}
-				delivery.fail(terminalErr)
 				return
 			}
 			a.connections.observerMeta(
@@ -832,16 +841,12 @@ func (a *ACPAgent) cancelPromptAndWait(
 			case cancelWriteCh != nil:
 				err := errors.Join(reason, errors.New("session/cancel write did not finish"))
 				return a.retireUnconfirmedPrompt(
-					ctx,
-					invocation,
 					session,
 					err,
 				)
 			case cancelWriteErr != nil:
 				err := errors.Join(reason, cancelWriteErr)
 				return a.retireUnconfirmedPrompt(
-					ctx,
-					invocation,
 					session,
 					err,
 				)
@@ -875,55 +880,25 @@ func (a *ACPAgent) quarantinePromptSession(
 	if closeErr == nil {
 		session.retire()
 		a.sessions.remove(session.key, session)
-		clearErr := a.clearPromptSessionState(ctx, invocation, session)
-		fields := append(acpSessionLogFields(session), "reason", reason)
-		if clearErr != nil {
-			fields = append(fields, "session_state_error", clearErr)
-		}
 		infoContext(
 			ctx,
-			"acpagent: closed ACP session after unconfirmed prompt cancellation",
-			fields...,
+			"acpagent: closed ACP session after unconfirmed prompt cancellation; identity retained",
+			append(acpSessionLogFields(session), "reason", reason)...,
 		)
-		return clearErr
+		// Closing releases the runtime Session, but does not establish whether
+		// the original prompt or its tools produced side effects.
+		return reason
 	}
 	a.retireSessionProcess(session.process, errors.Join(reason, closeErr))
-	return errors.Join(
-		reason,
-		closeErr,
-		a.clearPromptSessionState(ctx, invocation, session),
-	)
+	return errors.Join(reason, closeErr)
 }
 
 func (a *ACPAgent) retireUnconfirmedPrompt(
-	ctx context.Context,
-	invocation *agent.Invocation,
 	session *acpSession,
 	reason error,
 ) error {
 	a.retireSessionProcess(session.process, reason)
-	return errors.Join(reason, a.clearPromptSessionState(ctx, invocation, session))
-}
-
-func (a *ACPAgent) clearPromptSessionState(
-	ctx context.Context,
-	invocation *agent.Invocation,
-	session *acpSession,
-) error {
-	if invocation == nil || invocation.Session == nil || invocation.SessionService == nil {
-		return nil
-	}
-	clearCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		defaultPromptCancelTimeout,
-	)
-	defer cancel()
-	unlock := a.sessions.lockState(session.key)
-	defer unlock()
-	if current := a.sessions.lookup(session.key); current != nil && current != session {
-		return nil
-	}
-	return a.clearPersistedSessionID(clearCtx, invocation)
+	return reason
 }
 
 func promptRPCContext(
@@ -1023,10 +998,12 @@ func (a *ACPAgent) promptTerminalErrorEvent(
 	if err == nil {
 		err = errors.New("acpagent: prompt failed")
 	}
-	return event.NewErrorEvent(
+	evt := event.NewErrorEvent(
 		invocation.InvocationID,
 		a.config.Name,
 		model.ErrorTypeRunError,
 		err.Error(),
 	)
+	evt.Response.Error.Code = model.ResponseErrorFromError(err, model.ErrorTypeRunError).Code
+	return evt
 }

@@ -39,6 +39,14 @@ var (
 	errSessionCloseUnsupported = errors.New("acpagent: session close capability is not advertised")
 	errSessionServiceRequired  = errors.New("acpagent: session service is required")
 	errSessionRetired          = errors.New("acpagent: session binding is retired")
+	// ErrSessionRecoveryUnsupported indicates that an existing ACP Session cannot
+	// be restored because the agent advertises neither resume nor load. The
+	// persisted identity and workspace are retained; no replacement is created.
+	ErrSessionRecoveryUnsupported = errors.New("acpagent: session recovery is not supported")
+	// ErrSessionLaunchMismatch indicates that an existing ACP Session's launch
+	// fingerprint is missing or differs from the configured process. The call
+	// fails without discarding the identity or creating a replacement Session.
+	ErrSessionLaunchMismatch = errors.New("acpagent: session launch fingerprint does not match")
 	// ErrSessionInstanceChanged indicates that concurrent session acquisition
 	// completed for a different framework Session instance with the same key.
 	ErrSessionInstanceChanged = errors.New("acpagent: session instance changed during acquisition")
@@ -146,11 +154,17 @@ func (a *ACPAgent) acquireSession(
 		warnContext(ctx, "acpagent: invalid session key", append(sessionLogFields(key), "error", err)...)
 		return nil, err
 	}
+	if err := a.validateRecoveryWorkspace(invocation.Session); err != nil {
+		return nil, err
+	}
 	workspace, err := a.resolveSessionWorkspace(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	if err := a.validateSessionWorkspace(invocation.Session, a.sessions.lookup(key), workspace); err != nil {
+		return nil, err
+	}
+	if _, err := a.persistedSessionID(invocation.Session); err != nil {
 		return nil, err
 	}
 	process, err := a.connections.connect(ctx)
@@ -234,11 +248,11 @@ func sessionFlightKey(key session.Key, generation uint64) string {
 // CloseSession closes the ACP session mapped to key.
 //
 // CloseSession is idempotent: closing an unmapped session returns nil. Persisted
-// ACP session state is retained; a later acquire can recover it or create a new
-// session after an Unknown Session response. Any error after attempting the
-// remote close retires the local binding because its outcome is uncertain. An
-// unsupported close capability or a request metadata failure before sending
-// keeps the binding.
+// ACP session state is retained; a later acquire must restore that identity.
+// Recovery errors, including Unknown Session, never create a replacement. Any
+// error after attempting the remote close retires the local binding because its
+// outcome is uncertain. An unsupported close capability or a request metadata
+// failure before sending keeps the binding.
 func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 	if a == nil {
 		return nil
@@ -315,8 +329,17 @@ func (a *ACPAgent) acquireSessionOnce(
 	if err := a.validateSessionWorkspace(invocation.Session, existing, workspace); err != nil {
 		return nil, err
 	}
-	sessionIDHint := acpsdk.SessionId("")
+	sessionID, err := a.persistedSessionID(invocation.Session)
+	if err != nil {
+		return nil, err
+	}
 	if existing != nil {
+		if sameACPSession(existing, invocation.Session) {
+			if sessionID != "" && sessionID != existing.id {
+				return nil, errors.New("acpagent: persisted session identity conflicts with local binding")
+			}
+			sessionID = existing.id
+		}
 		switch {
 		case bindingCreatedAfterSession(existing, invocation.Session):
 			warnContext(
@@ -338,9 +361,6 @@ func (a *ACPAgent) acquireSessionOnce(
 			if err := a.retireReplacedSession(ctx, process, existing, call); err != nil {
 				return nil, err
 			}
-			if err := a.clearPersistedSessionID(ctx, invocation); err != nil {
-				return nil, err
-			}
 		case existing.generation == process.generation &&
 			existing.process == process:
 			existing.applySessionState(invocation.Session)
@@ -351,7 +371,6 @@ func (a *ACPAgent) acquireSessionOnce(
 			)
 			return existing, nil
 		default:
-			sessionIDHint = existing.id
 			if err := a.retireReplacedSession(ctx, process, existing, call); err != nil {
 				return nil, err
 			}
@@ -373,10 +392,6 @@ func (a *ACPAgent) acquireSessionOnce(
 		a.sessions.endSessionConfigAcquisition(process, stagedSessionIDs)
 	}()
 
-	sessionID := sessionIDHint
-	if sessionID == "" {
-		sessionID = a.persistedSessionID(invocation.Session)
-	}
 	if sessionID != "" {
 		stagedSessionIDs[sessionID] = struct{}{}
 		debugContext(
@@ -388,51 +403,29 @@ func (a *ACPAgent) acquireSessionOnce(
 				"acp_session_id", string(sessionID),
 			)...,
 		)
-		supported, config, err := a.restoreACPSession(ctx, process, sessionID, call, workspace.WorkDir)
+		config, err := a.restoreACPSession(ctx, process, sessionID, call, workspace.WorkDir)
 		if err != nil {
-			if isUnknownSessionRecoveryError(err) {
-				warnContext(
-					ctx,
-					"acpagent: persisted ACP session is unknown; clearing session state",
-					append(
-						sessionLogFields(key),
-						"agent", a.config.Name,
-						"acp_session_id", string(sessionID),
-						"error", err,
-					)...,
-				)
-				if clearErr := a.clearPersistedSessionID(ctx, invocation); clearErr != nil {
-					return nil, errors.Join(err, clearErr)
-				}
-			} else {
-				return nil, err
-			}
-		} else if supported {
-			binding := a.newSessionBinding(
-				key,
-				sessionID,
-				process,
-				createdAt,
-				nil,
-				config,
-				workspace,
-			)
-			state := a.sessionState(sessionID, process, workspace)
-			if err := a.persistAndPublishSessionBinding(
-				ctx,
-				invocation,
-				binding,
-				state,
-			); err != nil {
-				return nil, err
-			}
-			return binding, nil
+			return nil, sessionRecoveryFailure(err)
 		}
-		debugContext(
-			ctx,
-			"acpagent: ACP session cannot be restored; creating a new session",
-			append(sessionLogFields(key), "agent", a.config.Name)...,
+		binding := a.newSessionBinding(
+			key,
+			sessionID,
+			process,
+			createdAt,
+			nil,
+			config,
+			workspace,
 		)
+		state := a.sessionState(sessionID, process, workspace)
+		if err := a.persistAndPublishSessionBinding(
+			ctx,
+			invocation,
+			binding,
+			state,
+		); err != nil {
+			return nil, err
+		}
+		return binding, nil
 	}
 
 	var response acpsdk.NewSessionResponse
@@ -444,7 +437,7 @@ func (a *ACPAgent) acquireSessionOnce(
 			processLogFields(process)...,
 		)...,
 	)
-	err := a.connections.withSessionAuthentication(
+	err = a.connections.withSessionAuthentication(
 		ctx,
 		process,
 		sessionAcquisitionNew,
@@ -536,7 +529,7 @@ func (a *ACPAgent) restoreACPSession(
 	sessionID acpsdk.SessionId,
 	call metaCall,
 	workDir string,
-) (bool, sessionConfiguration, error) {
+) (sessionConfiguration, error) {
 	call.acpSessionID = string(sessionID)
 	if process.agentDescriptor.agentCapabilities.SessionCapabilities.Resume != nil {
 		debugContext(
@@ -598,7 +591,7 @@ func (a *ACPAgent) restoreACPSession(
 				return nil
 			},
 		)
-		return true, config, err
+		return config, err
 	}
 	if process.agentDescriptor.agentCapabilities.LoadSession {
 		debugContext(
@@ -660,53 +653,31 @@ func (a *ACPAgent) restoreACPSession(
 				return nil
 			},
 		)
-		return true, config, err
+		return config, err
 	}
-	return false, sessionConfiguration{}, nil
+	return sessionConfiguration{}, ErrSessionRecoveryUnsupported
 }
 
-func (a *ACPAgent) persistedSessionID(target *session.Session) acpsdk.SessionId {
+func (a *ACPAgent) persistedSessionID(target *session.Session) (acpsdk.SessionId, error) {
 	if target == nil {
-		return ""
+		return "", nil
 	}
 	keys := newACPSessionStateKeys(a.config.Name)
-	rawID, ok := target.GetState(keys.sessionID)
-	if !ok || len(rawID) == 0 {
-		return ""
+	rawID, _ := target.GetState(keys.sessionID)
+	rawFingerprint, _ := target.GetState(keys.launchFingerprint)
+	if len(rawID) == 0 {
+		workspaceID, _ := target.GetState(keys.workspaceID)
+		workDir, _ := target.GetState(keys.workspaceWorkDir)
+		agentVersion, _ := target.GetState(keys.agentVersion)
+		if len(rawFingerprint) != 0 || len(workspaceID) != 0 || len(workDir) != 0 || len(agentVersion) != 0 {
+			return "", errors.New("acpagent: persisted session binding has no session id")
+		}
+		return "", nil
 	}
-	rawFingerprint, ok := target.GetState(keys.launchFingerprint)
-	if !ok || string(rawFingerprint) != a.launchFingerprint {
-		return ""
+	if string(rawFingerprint) != a.launchFingerprint || len(rawFingerprint) == 0 {
+		return "", &sessionError{code: ErrorCodeSessionLaunchMismatch, err: ErrSessionLaunchMismatch}
 	}
-	return acpsdk.SessionId(rawID)
-}
-
-func (a *ACPAgent) clearPersistedSessionID(
-	ctx context.Context,
-	invocation *agent.Invocation,
-) error {
-	key := session.Key{
-		AppName:   invocation.Session.AppName,
-		UserID:    invocation.Session.UserID,
-		SessionID: invocation.Session.ID,
-	}
-	stateKey := newACPSessionStateKeys(a.config.Name).sessionID
-	if err := invocation.SessionService.UpdateSessionState(ctx, key, session.StateMap{
-		stateKey: nil,
-	}); err != nil {
-		return fmt.Errorf("acpagent: clear stale ACP session ID: %w", err)
-	}
-	invocation.Session.SetState(stateKey, nil)
-	debugContext(
-		ctx,
-		"acpagent: cleared persisted ACP session id",
-		append(
-			sessionLogFields(key),
-			"agent", a.config.Name,
-			"state_key", stateKey,
-		)...,
-	)
-	return nil
+	return acpsdk.SessionId(rawID), nil
 }
 
 func (a *ACPAgent) retireSessionProcess(
@@ -1371,19 +1342,6 @@ func sessionCloseOutcomeUncertain(err error) bool {
 		return false
 	}
 	return true
-}
-
-func isUnknownSessionRecoveryError(err error) bool {
-	var rpcErr *sessionRPCError
-	if !errors.As(err, &rpcErr) || rpcErr == nil {
-		return false
-	}
-	if rpcErr.Operation != sessionAcquisitionResume &&
-		rpcErr.Operation != sessionAcquisitionLoad {
-		return false
-	}
-	var requestErr *acpsdk.RequestError
-	return errors.As(rpcErr, &requestErr) && requestErr.Code == -32002
 }
 
 func computeLaunchFingerprint(config processConfig) (string, error) {

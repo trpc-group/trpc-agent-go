@@ -334,6 +334,7 @@ func TestRunContextCancellationSendsCancelAndKeepsProcess(t *testing.T) {
 }
 
 func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name           string
 		mode           string
@@ -349,6 +350,11 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			mode:           "prompt_cancel_hold_close_error",
 			wantGeneration: 2,
 		},
+		{
+			name:           "missing close capability retires process",
+			mode:           "prompt_cancel_hold_no_close",
+			wantGeneration: 2,
+		},
 	}
 	for _, test := range tests {
 		test := test
@@ -356,13 +362,14 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			t.Parallel()
 
 			marker := t.TempDir() + "/cancel-marker"
+			requestLog := t.TempDir() + "/requests"
 			acpAgent := newHelperAgentWithOptions(
 				t,
 				test.mode,
 				io.Discard,
 				false,
 				WithAuthMethodSelectorFunc(agentLoginSelector()),
-				WithEnv("ACP_HELPER_CANCEL_MARKER="+marker),
+				WithEnv("ACP_HELPER_CANCEL_MARKER="+marker, "ACP_HELPER_REQUEST_LOG="+requestLog),
 			)
 			service := inmemory.NewSessionService()
 			key := session.Key{
@@ -391,6 +398,8 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			oldBinding := acpAgent.sessions.lookup(key)
 			require.NotNil(t, oldBinding)
 
+			before := loadSessionState(t, service, firstInvocation.Session)
+			newRequests := countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionNew)
 			cancel()
 			secondEvents, err := acpAgent.Run(integrationContext(t), secondInvocation)
 			require.NoError(t, err)
@@ -400,17 +409,26 @@ func TestRunContextCancellationIsolatesUnconfirmedRemoteTurn(t *testing.T) {
 			first := waitCollectedEvents(t, firstCollected)
 			second := waitCollectedEvents(t, secondCollected)
 			require.True(t, hasEventError(first, context.Canceled.Error()))
-			requirePromptSuccess(t, second)
+			require.True(t, hasEventError(first, errPromptCancelUnconfirmed.Error()))
+			if test.mode == "prompt_cancel_hold_close_error" {
+				require.True(t, hasEventError(first, "session close called"))
+			}
+			if test.mode == "prompt_cancel_hold_no_close" {
+				require.True(t, hasEventError(first, errSessionCloseUnsupported.Error()))
+			}
+			require.True(t, hasEventError(second, "session/load"))
+			require.False(t, hasEventError(second, "prompt arrived"))
+			require.Equal(t, before, loadSessionState(t, service, firstInvocation.Session))
+			require.Equal(t, before, loadSessionState(t, service, secondInvocation.Session))
+			methods := readHelperRequests(t, requestLog)
+			require.Equal(t, newRequests, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+			require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+			require.Contains(t, methods, acpsdk.AgentMethodSessionLoad)
 			require.Equal(t, test.wantGeneration,
 				snapshotConnectionManager(acpAgent.connections).generation)
 
-			replacement := acpAgent.sessions.lookup(key)
-			require.NotNil(t, replacement)
-			require.NotSame(t, oldBinding, replacement)
+			require.Nil(t, acpAgent.sessions.lookup(key))
 			require.True(t, oldBinding.retired.Load())
-			if test.wantGeneration == 1 {
-				require.NotEqual(t, oldBinding.id, replacement.id)
-			}
 		})
 	}
 }
@@ -661,13 +679,14 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	t.Parallel()
 
 	exitMarker := t.TempDir() + "/process-exited"
+	requestLog := t.TempDir() + "/requests"
 	acpAgent := newHelperAgentWithOptions(
 		t,
 		"prompt_process_exit",
 		io.Discard,
 		false,
 		WithAuthMethodSelectorFunc(agentLoginSelector()),
-		WithEnv("ACP_HELPER_PROCESS_EXIT_MARKER="+exitMarker),
+		WithEnv("ACP_HELPER_PROCESS_EXIT_MARKER="+exitMarker, "ACP_HELPER_REQUEST_LOG="+requestLog),
 	)
 	service := inmemory.NewSessionService()
 	invocation := newSessionInvocation(t, service, session.Key{
@@ -686,6 +705,7 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	}
 	binding := acpAgent.sessions.lookup(key)
 	require.NotNil(t, binding)
+	before := loadSessionState(t, service, invocation.Session)
 	var firstError *event.Event
 	for _, evt := range collectEventsBounded(t, firstEvents) {
 		if evt.Error != nil {
@@ -702,10 +722,18 @@ func TestRunProcessExitFailsTurnAndNextRunRebuilds(t *testing.T) {
 	require.True(t, binding.retired.Load())
 	require.Nil(t, acpAgent.sessions.lookup(key))
 
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	newRequests := countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionNew)
 	invocation.Message = model.NewUserMessage("again")
 	secondEvents, err := acpAgent.Run(integrationContext(t), invocation)
 	require.NoError(t, err)
 	requirePromptSuccess(t, collectEventsBounded(t, secondEvents))
+	require.Equal(t, before, loadSessionState(t, service, invocation.Session))
+	require.Equal(t, binding.id, acpAgent.sessions.lookup(key).id)
+	methods := readHelperRequests(t, requestLog)
+	require.Equal(t, newRequests, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+	require.Equal(t, 2, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+	require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
 	require.Equal(t, uint64(2),
 		snapshotConnectionManager(acpAgent.connections).generation)
 }

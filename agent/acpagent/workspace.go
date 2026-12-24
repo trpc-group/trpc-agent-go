@@ -106,6 +106,27 @@ func (a *ACPAgent) defaultSessionWorkspace(
 	return SessionWorkspace{ID: id, WorkDir: workDir}, nil
 }
 
+// validateRecoveryWorkspace prevents the default resolver from recreating an
+// empty project directory for an existing binding. Custom resolvers own data
+// availability and recovery checks for their workspaces.
+func (a *ACPAgent) validateRecoveryWorkspace(target *session.Session) error {
+	if a.sessionWorkDirResolver != nil {
+		return nil
+	}
+	workDir, _ := target.GetState(newACPSessionStateKeys(a.config.Name).workspaceWorkDir)
+	if len(workDir) == 0 {
+		return nil
+	}
+	info, err := os.Lstat(string(workDir))
+	if err != nil {
+		return fmt.Errorf("acpagent: restore workspace directory: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("acpagent: existing workspace must be a directory, not a symbolic link or file")
+	}
+	return nil
+}
+
 func (a *ACPAgent) validateSessionWorkspace(
 	target *session.Session,
 	binding *acpSession,
@@ -135,6 +156,9 @@ func (a *ACPAgent) validatePromptWorkspace(
 	invocation *agent.Invocation,
 	binding *acpSession,
 ) error {
+	if err := a.validateRecoveryWorkspace(invocation.Session); err != nil {
+		return err
+	}
 	workspace, err := a.resolveSessionWorkspace(ctx, binding.key)
 	if err != nil {
 		return err

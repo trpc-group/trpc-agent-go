@@ -77,22 +77,53 @@ are returned by construction or by the first run.
 A complete `session.Key` maps one framework Session to one ACP Session. Later
 prompts normally reuse that ACP Session without loading its history again.
 
-When a process exits, the next prompt recovers the session using the best
-capability advertised by the agent:
+When a process exits, the next prompt must restore an existing ACP Session.
+The adapter chooses `session/resume` when advertised, otherwise `session/load`.
+A failed resume is not retried with load. If neither capability is advertised,
+`Run` returns `ErrSessionRecoveryUnsupported`. `session/new` is used only for a
+framework Session without an existing ACP identity or binding metadata.
 
-1. `session/resume`
-2. `session/load`
-3. `session/new`
+Recovery failures, including Unknown Session, return the operation and original
+cause. They preserve the ACP Session ID, workspace metadata, and native data,
+without creating a replacement or sending a prompt. Callers can retry recovery,
+repair the native data or configuration, or explicitly create another framework
+Session. Previously sent prompts and tool operations are never replayed.
+Authentication may retry the same acquisition operation under the existing
+authentication contract; it cannot replace a failed recovery with `session/new`.
 
-When neither `session/resume` nor `session/load` is supported, `session/new`
-creates a replacement ACP Session. The framework `session.Key` is preserved,
-but conversation history is not restored and previous prompts are not replayed.
-Only the current prompt is sent to the replacement session.
+Recovery RPC and launch-fingerprint errors carry stable codes. Convert a returned
+`Run` error with `model.ResponseErrorFromError(err, model.ErrorTypeRunError)` to
+read `Code`. Recovery failures after waiting for the Session prompt gate use the
+same codes in `event.Response.Error.Code`. Runner also preserves these codes
+when persisting an error returned by the agent; it still returns that error
+synchronously without an output channel.
 
-Persisted ACP sessions are invalidated when the effective launch configuration
-changes. The launch fingerprint includes the command, arguments, working
-directory prefix, and the final `KEY=VALUE` environment overrides. Environment
-values are hashed and are not written to session state.
+| Code constant in `acpagent` | Serialized value | Meaning |
+| --- | --- | --- |
+| `ErrorCodeSessionUnknown` | `acp_session_unknown` | Resume or load reports the original ACP Session as unknown (`-32002`). Repair native storage or explicitly start another framework Session. |
+| `ErrorCodeSessionRecoveryUnsupported` | `acp_session_recovery_unsupported` | Neither resume nor load is advertised. Change the Server capability or explicitly start another framework Session. |
+| `ErrorCodeSessionRecoveryFailed` | `acp_session_recovery_failed` | Another resume/load failure, including authentication, metadata, timeout, or transport errors. Inspect the cause; this code alone does not establish retryability. |
+| `ErrorCodeSessionLaunchMismatch` | `acp_session_launch_mismatch` | An existing binding has a missing or different launch fingerprint. Repair the configuration or explicitly start another framework Session. |
+
+`Message` retains the full wrapped error text, and returned errors retain their
+causes for `errors.Is`/`errors.As`, including the ACP SDK's numeric RPC code.
+Event `Code` is the framework classification, not a numeric ACP RPC code; the
+event does not carry the original Go error. Use `Code` rather than parsing
+`Message`. Workspace/authorization validation, other binding conflicts, process
+startup, first creation, and prompt execution do not receive recovery codes.
+The codes do not cause automatic retries, replacements, or prompt replay.
+
+A missing or different launch fingerprint returns `ErrSessionLaunchMismatch`
+before starting a process. It does not invalidate or overwrite the persisted
+identity. The fingerprint includes the command, arguments, working directory
+prefix, and final `KEY=VALUE` environment overrides. Environment values are
+hashed and are not written to session state. Callers can use `errors.Is` to
+identify both recovery-capability and launch-fingerprint errors. Incomplete
+binding metadata, including workspace metadata without a Session ID, also fails
+instead of being treated as a first creation. The default resolver rejects a missing
+bound project directory instead of recreating an empty one. Custom resolvers
+must check that the expected project data is available. Native history storage
+outside the workspace remains the ACP Server's responsibility.
 
 ACP session identity is persisted only through `SessionService.UpdateSessionState`.
 Prompt events do not copy that identity into `StateDelta`, so a delayed event
@@ -132,22 +163,29 @@ prompt releases the prompt gate. Runs that still hold the old binding reacquire
 the canonical binding instead of sending a prompt to the closed ACP Session. A
 stale invocation cannot replace a binding created from a newer framework Session.
 If closing the replaced ACP Session fails, the old binding is still removed
-locally so a later acquisition can recover or create the replacement Session.
+locally. A later acquisition restores any identity carried by the new framework
+Session; only an explicitly recreated framework Session without ACP binding
+metadata can create a new ACP Session.
 
 If the `Run` context is canceled, normal event delivery stops and the adapter
 sends `session/cancel`. The ACP Session remains unavailable for another prompt
 until the original prompt response confirms that the remote turn ended. A
 terminal error event is sent on a best-effort basis with a bounded timeout. If
 confirmation times out, the adapter tries to close the ACP Session; if that is
-unsupported or fails, it retires the ACP process. The persisted ACP Session ID
-is cleared so a later run creates a fresh Session instead of restoring uncertain
-state.
+unsupported or fails, it retires the ACP process. The original cancellation
+error and unconfirmed outcome, including cleanup failures, are reported together
+through the terminal event after cleanup. Closing a runtime Session does not
+prove that the original prompt or its tools produced no side effects. The
+persisted ACP Session ID and workspace metadata are retained. A later run must
+restore that identity or return a recovery error; it never silently creates a
+fresh Session or replays the canceled prompt.
 
 If a prompt's session-update queue overflows, the adapter cancels that remote
 turn and does not admit another prompt on the same ACP Session until the
 cancellation is confirmed. If confirmation does not arrive within the bounded
 timeout, the ACP process is retired and the waiting invocation reacquires the
-Session through a new process. Backpressure from an unread event channel cannot
+original Session through a new process. Recovery failures are reported without
+creating a replacement. Backpressure from an unread event channel cannot
 prevent overflow handling or prompt cleanup.
 
 Each `Run` delivers events through an independent delivery path with a buffered
@@ -224,7 +262,7 @@ automatic migration. `WithWorkDir` has been replaced by `WithWorkDirPrefix`:
 Session cwd now defaults to a Scope child rather than the shared prefix. Files
 and project configuration from the former shared cwd are not copied into the
 child. Configure a custom resolver when opening an existing project directory.
-The existing best-effort recovery policy described above is unchanged. Directory
+Existing Sessions follow the strict recovery contract described above. Directory
 ownership does not provide file isolation or a runtime adapter.
 
 ## Deployment boundaries
@@ -523,7 +561,7 @@ recovers the session.
 
 If a setter receives a peer-confirmed Unknown Session error, the adapter retires
 and removes the local ACP binding while preserving persisted session state. The
-next prompt can recover the previous session or create a replacement. Other
+next prompt must recover the previous session or report a recovery error. Other
 configuration rejections keep the binding available. Cancellation or timeout
 before the request is sent also keeps the binding. If cancellation or timeout
 occurs after the request has been sent, the remote outcome is unknown, so the

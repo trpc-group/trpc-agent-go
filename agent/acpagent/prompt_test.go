@@ -1170,46 +1170,6 @@ func TestEmitTerminalErrorDoesNotWriteBindingState(t *testing.T) {
 	require.Empty(t, retiredEvent.StateDelta)
 }
 
-func TestClearPromptSessionStateIgnoresUnavailableOrReplacedSession(t *testing.T) {
-	t.Parallel()
-
-	key := session.Key{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "session",
-	}
-	store := newACPSessionStore()
-	acpAgent := &ACPAgent{sessions: store}
-	stale := &acpSession{key: key, id: "session-1"}
-
-	require.NoError(t, acpAgent.clearPromptSessionState(
-		context.Background(),
-		nil,
-		stale,
-	))
-	require.NoError(t, acpAgent.clearPromptSessionState(
-		context.Background(),
-		&agent.Invocation{},
-		stale,
-	))
-	require.NoError(t, acpAgent.clearPromptSessionState(
-		context.Background(),
-		&agent.Invocation{Session: &session.Session{}},
-		stale,
-	))
-
-	replacement := &acpSession{key: key, id: "session-2"}
-	store.put(replacement)
-	require.NoError(t, acpAgent.clearPromptSessionState(
-		context.Background(),
-		&agent.Invocation{
-			Session:        &session.Session{},
-			SessionService: inmemory.NewSessionService(),
-		},
-		stale,
-	))
-}
-
 func TestPromptDeliveryStopsAfterContextCancellation(t *testing.T) {
 	t.Parallel()
 
