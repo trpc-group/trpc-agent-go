@@ -36,10 +36,15 @@ func TestResumeOrdinaryToolCallScope(t *testing.T) {
 		filterKey   string
 		triggerType string
 		legacy      bool
+		resumeKey   string
 		wantCalls   int
 	}{
 		{name: "isolated AgentTool child", author: "child", filterKey: "child/run", triggerType: event.TriggerTypeToolCall},
 		{name: "legacy isolated child", author: "child", filterKey: "child/run", legacy: true},
+		{name: "legacy parent named branch", author: "parent", filterKey: "parent", legacy: true, wantCalls: 1},
+		{name: "legacy parent in another scope", author: "parent", filterKey: "parent", legacy: true, resumeKey: "other"},
+		{name: "legacy child with parent named branch", author: "child", filterKey: "parent", legacy: true},
+		{name: "legacy AgentTool with parent name", author: "parent", filterKey: "parent", triggerType: event.TriggerTypeToolCall, legacy: true},
 		{name: "child inheriting parent history", author: "child", filterKey: "app/child", triggerType: event.TriggerTypeToolCall},
 		{name: "AgentTool with matching filter key", author: "parent", filterKey: "app", triggerType: event.TriggerTypeToolCall},
 		{name: "handoff in the current scope", author: "handoff", filterKey: "app", triggerType: event.TriggerTypeTransfer, wantCalls: 1},
@@ -103,7 +108,8 @@ func TestResumeOrdinaryToolCallScope(t *testing.T) {
 			r := runner.NewRunner(key.AppName, parent, runner.WithSessionService(svc))
 			defer r.Close()
 
-			out, err := r.Run(ctx, key.UserID, key.SessionID, model.Message{}, agent.WithResume(true))
+			out, err := r.Run(ctx, key.UserID, key.SessionID, model.Message{},
+				agent.WithResume(true), agent.WithEventFilterKey(tc.resumeKey))
 			require.NoError(t, err)
 			for e := range out {
 				if e.IsError() {

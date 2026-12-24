@@ -541,11 +541,18 @@ func pendingToolCallResponse(invocation *agent.Invocation) *model.Response {
 // History can include events from a related scope. Resuming a tool call
 // requires the event to belong to the invocation's own execution scope.
 func ordinaryResumeEventMatches(invocation *agent.Invocation, evt *event.Event) bool {
+	key := invocation.GetEventFilterKey()
 	eventKey := evt.FilterKey
 	if evt.Version != event.CurrentVersion {
 		eventKey = evt.Branch
+		// Legacy root events used the agent name as their default branch.
+		if key == invocation.Session.AppName && invocation.GetParentInvocation() == nil &&
+			evt.ParentInvocationID == "" && evt.Author == invocation.AgentName &&
+			eventKey == invocation.AgentName {
+			eventKey = key
+		}
 	}
-	if key := invocation.GetEventFilterKey(); key != "" && eventKey != "" && key != eventKey {
+	if key != "" && eventKey != "" && key != eventKey {
 		return false
 	}
 	metadata := evt.ParentMetadata
