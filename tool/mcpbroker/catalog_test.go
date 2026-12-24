@@ -108,15 +108,17 @@ func TestPaginatedCatalogAcrossToolSetAndBroker(t *testing.T) {
 
 func TestPaginatedCatalogKeepsLastCompleteSnapshotOnPageFailure(t *testing.T) {
 	var failSecondPage atomic.Bool
+	var failedPageReads atomic.Int32
 	server := newCatalogHTTPServer(t, func(_, cursor string) (catalogPage, bool) {
 		switch cursor {
 		case "":
-			if failSecondPage.Load() {
-				return catalogPage{names: []string{"incomplete"}, next: "next"}, true
-			}
-			return catalogPage{names: []string{"first"}, next: "next"}, true
+			return catalogPage{names: []string{"zebra"}, next: "next"}, true
 		case "next":
-			return catalogPage{names: []string{"second"}}, !failSecondPage.Load()
+			if failSecondPage.Load() {
+				failedPageReads.Add(1)
+				return catalogPage{}, false
+			}
+			return catalogPage{names: []string{"alpha"}}, true
 		default:
 			return catalogPage{}, false
 		}
@@ -126,14 +128,24 @@ func TestPaginatedCatalogKeepsLastCompleteSnapshotOnPageFailure(t *testing.T) {
 	toolSet := newCatalogToolSet(t, server.URL)
 	require.NoError(t, toolSet.Init(ctx))
 	failSecondPage.Store(true)
-	require.Equal(t, []string{"first", "second"}, catalogToolNames(toolSet.Tools(ctx)))
+	require.Equal(t, []string{"zebra", "alpha"}, catalogToolNames(toolSet.Tools(ctx)))
+	require.Positive(t, failedPageReads.Load(), "refresh should attempt to read the second page")
 
 	broker := newCatalogBroker(server.URL)
+	readsBeforeCall := failedPageReads.Load()
+	result, err := broker.callTool(ctx, callToolInput{
+		Selector: "catalog.zebra", Arguments: map[string]any{"id": "record-1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []any{tmcp.NewTextContent("ok")}, result.Content)
+	require.Equal(t, readsBeforeCall, failedPageReads.Load(), "validation should stop at the page containing zebra")
+
 	listed, err := broker.listTools(ctx, listToolsInput{Selector: "catalog"})
 	require.ErrorContains(t, err, "list MCP tools")
 	require.Empty(t, listed.Tools)
-	_, err = broker.callTool(ctx, callToolInput{Selector: "catalog.second", Arguments: map[string]any{"id": "record-1"}})
+	_, err = broker.callTool(ctx, callToolInput{Selector: "catalog.alpha", Arguments: map[string]any{"id": "record-1"}})
 	require.ErrorContains(t, err, "list MCP tools for validation")
+	require.ErrorContains(t, err, "catalog page unavailable")
 }
 
 func TestPaginatedCatalogRejectsCursorCycle(t *testing.T) {
