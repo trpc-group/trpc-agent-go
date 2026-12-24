@@ -1659,8 +1659,11 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		if rr := recover(); rr != nil {
 			log.Errorf(log.PanicPrefix+" panic in runner event loop: %v\n%s", rr, string(debug.Stack()))
 		}
-		// Agent event stream completed.
+		// Agent event stream completed. Close steer queue and receipt tracker
+		// before potentially blocking completion emission so stranded Flow
+		// waiters (including blocked emits) exit immediately.
 		steer.Close(loop.invocation)
+		receipt.Close(loop.invocation, receipt.ErrTrackerClosed)
 		r.safePersistInterruptedAssistant(ctx, loop)
 		r.safeEmitRunnerCompletion(ctx, loop)
 		// Disable further flush requests for this invocation.
@@ -1741,8 +1744,13 @@ func (r *runner) processSingleAgentEvent(
 		log.Errorf("agentEvent is nil")
 		return nil
 	}
-	steerReceipt := r.beginSteeredEvent(ctx, loop, agentEvent)
-	defer steerReceipt.acknowledge()
+	originalID := agentEvent.ID
+	originalRequiresCompletion := agentEvent.RequiresCompletion
+	steerReceipt := r.claimSteeredEvent(loop, agentEvent)
+	defer func() {
+		r.settleOnExit(ctx, loop, steerReceipt, originalID, originalRequiresCompletion, recover(), &err)
+	}()
+	r.prepareSteeredEvent(ctx, loop, agentEvent, steerReceipt)
 	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
 	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
 	if toolResultRoundIncomplete {
@@ -1821,11 +1829,19 @@ func (r *runner) processSingleAgentEvent(
 		persisted,
 	)
 
-	// Notify completion if required.
-	if agentEvent.RequiresCompletion {
-		completionID := agent.GetAppendEventNoticeKey(agentEvent.ID)
-		loop.invocation.NotifyCompletion(ctx, completionID)
-	}
+	// Notify completion and settle active-steering receipt before writing to
+	// processedEventCh so slow client readers cannot cause false receipt
+	// timeouts.
+	shouldForwardEvent = r.settleAndNotifyEventCompletion(
+		ctx,
+		loop,
+		steerReceipt,
+		agentEvent,
+		originalID,
+		originalRequiresCompletion,
+		nil,
+		shouldForwardEvent,
+	)
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {

@@ -1119,3 +1119,340 @@ func TestRunner_InterruptToolSnapshotIsolation(t *testing.T) {
 		require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
 	})
 }
+
+func TestRunner_InterruptPanicReceiptBlocksTools(t *testing.T) {
+	t.Run("append hook panic before tool dispatch blocks tool and emits visible error", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		toolStarted := make(chan struct{}, 1)
+		panicked := make(chan struct{}, 1)
+		svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if c.Event.IsToolCallResponse() {
+				panicked <- struct{}{}
+				panic("append hook boom")
+			}
+			return next()
+		}))
+		p := &testPlugin{name: "slow-completion", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.IsRunnerCompletion() {
+					select {
+					case <-toolStarted:
+						t.Error("tool started despite AppendEvent panic")
+					case <-time.After(150 * time.Millisecond):
+					}
+				}
+				return e, nil
+			})
+		}}
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			toolStarted <- struct{}{}
+			return "ok", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					resp := interruptFinal("batch", "")
+					resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+						ID:       "A",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					yield(resp)
+					return
+				}
+				yield(interruptFinal("done", "ok"))
+			}
+		}}
+		r := NewRunner("panic-tool", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p), WithSessionService(svc))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, nil)
+		require.Len(t, panicked, 1)
+		require.Empty(t, toolStarted)
+		require.Len(t, m.snapshot(), 1)
+		var sawError bool
+		for _, e := range events {
+			if e.Response != nil && e.Error != nil {
+				sawError = true
+			}
+		}
+		require.True(t, sawError)
+		require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+	})
+
+	t.Run("panic while persisting interrupted assistant draft stops next model call", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var r Runner
+		svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if c.Event != nil && c.Event.Extensions != nil {
+				if _, ok := c.Event.Extensions[interruptedAssistantExtensionKey]; ok {
+					panic("draft append boom")
+				}
+			}
+			return next()
+		}))
+		m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					yield(interruptPartial("old", "partial-draft"))
+					<-modelCtx.Done()
+					return
+				}
+				yield(interruptFinal("new", "should-not-run"))
+			}
+		}}
+		r = NewRunner("panic-draft", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc), WithPersistInterruptedAssistant(true))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+		require.NoError(t, err)
+		var enqueued bool
+		events := interruptRead(t, ctx, ch, func(e *event.Event) {
+			if e.Response != nil && e.IsPartial && !enqueued {
+				enqueued = true
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			}
+		})
+		require.Len(t, m.snapshot(), 1)
+		var sawError bool
+		for _, e := range events {
+			if e.Response != nil && e.Error != nil {
+				sawError = true
+			}
+		}
+		require.True(t, sawError)
+	})
+}
+
+func TestRunner_InterruptOutputKeyPluginErrorAndPanic(t *testing.T) {
+	for _, mode := range []string{"error", "panic", "replace_id"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			p := &testPlugin{name: "output-key-" + mode, reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if _, ok := e.StateDelta["answer"]; ok && e.RequiresCompletion {
+						switch mode {
+						case "error":
+							return nil, errors.New("output key plugin failed")
+						case "panic":
+							panic("output key plugin panic")
+						case "replace_id":
+							cloned := e.Clone()
+							cloned.ID = "replaced-state-id"
+							return cloned, nil
+						}
+					}
+					return e, nil
+				})
+			}}
+			m := &interruptTestModel{generate: func(context.Context, int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) { yield(interruptFinal("id", "hello")) }
+			}}
+			r := NewRunner("output-key", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithOutputKey("answer"), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			events := interruptRead(t, ctx, ch, nil)
+			require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+			var sawError bool
+			for _, e := range events {
+				if e.Response != nil && e.Error != nil {
+					sawError = true
+				}
+			}
+			if mode == "replace_id" {
+				require.False(t, sawError)
+			} else {
+				require.True(t, sawError)
+			}
+		})
+	}
+}
+
+func TestRunner_InterruptRalphReceiptsAndSteer(t *testing.T) {
+	t.Run("two iterations with mid-run steer in active mode", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var r Runner
+		var enqueued atomic.Bool
+		m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				switch n {
+				case 1:
+					yield(interruptFinal("iter1", "not done yet"))
+				case 2:
+					yield(interruptPartial("iter2-old", "working"))
+					<-modelCtx.Done()
+				default:
+					yield(interruptFinal("iter2-new", "<promise>DONE</promise>"))
+				}
+			}
+		}}
+		r = NewRunner(
+			"ralph-steer",
+			llmagent.New("lead", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)),
+			WithRalphLoop(RalphLoopConfig{MaxIterations: 2, CompletionPromise: "DONE"}),
+		)
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, func(e *event.Event) {
+			if e.Response != nil && e.IsPartial && e.Response.ID == "iter2-old" && enqueued.CompareAndSwap(false, true) {
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			}
+		})
+		for _, e := range events {
+			if e.Response != nil {
+				require.Nil(t, e.Error)
+			}
+		}
+		require.Len(t, m.snapshot(), 3)
+		require.Contains(t, interruptUsers(m.snapshot()[2]), "Q2")
+		require.Equal(t, 1, interruptCount(events, model.ObjectTypeModelInterrupted))
+		require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+	})
+}
+
+func TestRunner_InterruptSlowReaderDoesNotFalseTimeout(t *testing.T) {
+	for _, priorBlocked := range []bool{false, true} {
+		priorBlocked := priorBlocked
+		name := "current_event_output_blocked"
+		if priorBlocked {
+			name = "prior_chunk_blocks_unclaimed_final"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			readyToPause := make(chan struct{})
+			var once sync.Once
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				err := next()
+				if !priorBlocked && err == nil && c.Event.Response != nil && !c.Event.IsPartial && c.Event.Response.ID == "answer" {
+					once.Do(func() { close(readyToPause) })
+				}
+				return err
+			}))
+			p := &testPlugin{name: "pause-on-second-partial", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if priorBlocked && e.Response != nil && e.IsPartial && len(e.Choices) > 0 && e.Choices[0].Delta.Content == "b" {
+						once.Do(func() { close(readyToPause) })
+					}
+					return e, nil
+				})
+			}}
+			m := &interruptTestModel{generate: func(context.Context, int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					p1 := interruptPartial("answer", "a")
+					p1.Object = model.ObjectTypeChatCompletionChunk
+					if !yield(p1) {
+						return
+					}
+					if priorBlocked {
+						p2 := interruptPartial("answer", "b")
+						p2.Object = model.ObjectTypeChatCompletionChunk
+						if !yield(p2) {
+							return
+						}
+					}
+					final := interruptFinal("answer", "ok")
+					final.Object = model.ObjectTypeChatCompletion
+					yield(final)
+				}
+			}}
+			r := NewRunner(
+				"slow-reader",
+				llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithChannelBufferSize(1), llmagent.WithInterruptOnUserMessage(true)),
+				WithSessionService(svc),
+				WithPlugins(p),
+			)
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"), agent.WithStreamMode(agent.StreamModeMessages))
+			require.NoError(t, err)
+			select {
+			case <-readyToPause:
+			case <-time.After(2 * time.Second):
+				t.Fatal("pause trigger not reached")
+			}
+			// Pause past default 5s receipt timeout without reading ch.
+			time.Sleep(5300 * time.Millisecond)
+			readCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+			defer stop()
+			events := interruptRead(t, readCtx, ch, nil)
+			var sawFinal bool
+			for _, e := range events {
+				if e.Response != nil {
+					require.Nil(t, e.Error)
+					if !e.IsPartial && e.Response.ID == "answer" {
+						sawFinal = true
+					}
+				}
+			}
+			require.True(t, sawFinal)
+			require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+		})
+	}
+}
+
+func TestRunner_InterruptLateConsumedSuppressedAfterTimeout(t *testing.T) {
+	t.Parallel()
+	// Run has no deadline so flowEventWaitTimeout uses default 5s processing budget.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var r Runner
+	releaseHook := make(chan struct{})
+	hookEntered := make(chan struct{}, 1)
+	svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q2" {
+			hookEntered <- struct{}{}
+			<-releaseHook
+		}
+		return next()
+	}))
+	m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+		return func(yield func(*model.Response) bool) {
+			if n == 1 {
+				yield(interruptPartial("old", "working"))
+				<-modelCtx.Done()
+				return
+			}
+			yield(interruptFinal("new", "should-not-run"))
+		}
+	}}
+	r = NewRunner("late-consumed", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc))
+	defer r.Close()
+	ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+	require.NoError(t, err)
+
+	var enqueued bool
+	go func() {
+		<-hookEntered
+		// Wait past the 5s processing receipt timeout before letting AppendEvent succeed.
+		time.Sleep(5300 * time.Millisecond)
+		close(releaseHook)
+	}()
+	readCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	events := interruptRead(t, readCtx, ch, func(e *event.Event) {
+		if e.Response != nil && e.IsPartial && !enqueued {
+			enqueued = true
+			require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+		}
+	})
+	require.Len(t, m.snapshot(), 1)
+	var consumedCount, errCount int
+	for _, e := range events {
+		if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+			consumedCount++
+		}
+		if e.Response != nil && e.Error != nil {
+			errCount++
+		}
+	}
+	require.Equal(t, 0, consumedCount, "late consumed must be suppressed once receipt timed out")
+	require.GreaterOrEqual(t, errCount, 1)
+}
