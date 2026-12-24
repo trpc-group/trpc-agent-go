@@ -26,7 +26,96 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	agenttool "trpc.group/trpc-go/trpc-agent-go/tool/agent"
+	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
+
+func TestResumeOrdinaryToolCallScope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		author      string
+		filterKey   string
+		triggerType string
+		legacy      bool
+		wantCalls   int
+	}{
+		{name: "isolated AgentTool child", author: "child", filterKey: "child/run", triggerType: event.TriggerTypeToolCall},
+		{name: "legacy isolated child", author: "child", filterKey: "child/run", legacy: true},
+		{name: "child inheriting parent history", author: "child", filterKey: "app/child", triggerType: event.TriggerTypeToolCall},
+		{name: "AgentTool with matching filter key", author: "parent", filterKey: "app", triggerType: event.TriggerTypeToolCall},
+		{name: "handoff in the current scope", author: "handoff", filterKey: "app", triggerType: event.TriggerTypeTransfer, wantCalls: 1},
+		{name: "parent call in the current scope", author: "parent", filterKey: "app", wantCalls: 1},
+		{name: "parent call without a scope", author: "parent", wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+			sess, err := svc.CreateSession(ctx, key, session.StateMap{})
+			require.NoError(t, err)
+
+			user := event.NewResponseEvent("original", "user", &model.Response{
+				Choices: []model.Choice{{Message: model.NewUserMessage("record a value")}},
+			})
+			user.FilterKey = key.AppName
+			require.NoError(t, svc.AppendEvent(ctx, sess, user))
+
+			message := model.NewAssistantMessage("")
+			message.ToolCalls = []model.ToolCall{{
+				ID:   "pending-record",
+				Type: "function",
+				Function: model.FunctionDefinitionParam{
+					Name:      "record_value",
+					Arguments: []byte(`{"value":"pending"}`),
+				},
+			}}
+			pending := event.NewResponseEvent("previous", tc.author, &model.Response{
+				Done:    true,
+				Choices: []model.Choice{{Message: message}},
+			})
+			if tc.legacy {
+				pending.Version = event.InitVersion
+				pending.Branch = tc.filterKey
+			} else {
+				pending.FilterKey = tc.filterKey
+			}
+			if tc.author != "parent" || tc.triggerType != "" {
+				pending.ParentInvocationID = "original"
+			}
+			if tc.triggerType != "" {
+				pending.ParentMetadata = &event.ParentInvocationMetadata{
+					TriggerType: tc.triggerType,
+					TriggerID:   "previous-delegation",
+				}
+			}
+			require.NoError(t, svc.AppendEvent(ctx, sess, pending))
+
+			var calls []string
+			recordTool := function.NewFunctionTool(func(_ context.Context, input struct {
+				Value string `json:"value"`
+			}) (string, error) {
+				calls = append(calls, input.Value)
+				return "recorded", nil
+			}, function.WithName("record_value"), function.WithDescription("Records a value."))
+			parentModel := &replayTestModel{info: model.Info{Name: "parent-model"}, answer: "done"}
+			parent := llmagent.New("parent", llmagent.WithModel(parentModel), llmagent.WithTools([]tool.Tool{recordTool}))
+			r := runner.NewRunner(key.AppName, parent, runner.WithSessionService(svc))
+			defer r.Close()
+
+			out, err := r.Run(ctx, key.UserID, key.SessionID, model.Message{}, agent.WithResume(true))
+			require.NoError(t, err)
+			for e := range out {
+				if e.IsError() {
+					t.Errorf("resume: %v", e.Error)
+				}
+			}
+			require.NoError(t, ctx.Err())
+			require.Len(t, calls, tc.wantCalls)
+			require.Len(t, parentModel.recorded(), 1)
+		})
+	}
+}
 
 // Resuming a parent AgentTool call starts the child's own task. The child
 // must not treat the parent's pending call as its own and execute it again.
