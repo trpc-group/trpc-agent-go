@@ -720,9 +720,19 @@ registration is needed. Only the answer contributes to visible text.
 
 This applies even if the SDK has no type for the record. The adapter preserves
 its JSON without interpreting its status, arguments or execution fields.
-An unknown item cannot trigger local execution or produce an approval. A
-response containing only such items can finish with no visible text. If your
-provider expects client action, inspect the native payload before continuing.
+A response containing only such items can finish with no visible text.
+
+The adapter does not run local tools or grant approval based on an unknown
+item. If a provider returns a `computer_call_output` with
+`acknowledged_safety_checks`, the adapter replays the check IDs without
+verifying who acknowledged them. The receiving endpoint may treat those
+IDs as confirmation from your application.
+
+Automatic replay assumes you trust both the provider that supplied the record
+and the receiving endpoint. If your application handles approvals or other
+client actions, you can inspect `Message.ProviderData.Payload` in an
+[`AfterModel` callback](#native-history-and-ownership) before the framework
+saves the response.
 
 In a stream, each record needs its own `response.output_item.done` event.
 If only the answer has a done event and `vendor_lookup_call` appears only in
