@@ -1456,3 +1456,348 @@ func TestRunner_InterruptLateConsumedSuppressedAfterTimeout(t *testing.T) {
 	require.Equal(t, 0, consumedCount, "late consumed must be suppressed once receipt timed out")
 	require.GreaterOrEqual(t, errCount, 1)
 }
+
+func TestRunner_InterruptMissingHistoryAndRewrites(t *testing.T) {
+	t.Run("state-only or skipped history never confirms consumed or continues", func(t *testing.T) {
+		for _, mode := range []string{"state-only", "drop-tool", "skip-append"} {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var r Runner
+				var enqueued atomic.Bool
+				enq := func() {
+					if enqueued.CompareAndSwap(false, true) {
+						require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+					}
+				}
+				tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+					enq()
+					return "ok", nil
+				}, function.WithName("work"))
+				m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							if mode == "drop-tool" {
+								resp := interruptFinal("batch", "")
+								resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+									ID:       "A",
+									Type:     "function",
+									Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+								}}
+								yield(resp)
+								return
+							}
+							yield(interruptPartial("old", "hi"))
+							<-modelCtx.Done()
+							return
+						}
+						yield(interruptFinal("new", "should-not-run"))
+					}
+				}}
+				p := &testPlugin{name: "strip-history", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if (mode == "drop-tool" && e.IsToolResultResponse()) ||
+							(mode == "state-only" && e.IsUserMessage() && len(e.Choices) > 0 && e.Choices[0].Message.Content == "Q2") {
+							c := e.Clone()
+							c.Choices = nil
+							c.StateDelta = map[string][]byte{"ok": []byte("true")}
+							return c, nil
+						}
+						return e, nil
+					})
+				}}
+				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if mode == "skip-append" && c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q2" {
+						return nil
+					}
+					return next()
+				}))
+				r = NewRunner("missing-"+mode, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p), WithSessionService(svc))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				events := interruptRead(t, ctx, ch, func(e *event.Event) {
+					if e.Response != nil && e.IsPartial {
+						enq()
+					}
+				})
+				var consumed int
+				for _, e := range events {
+					if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+						consumed++
+					}
+				}
+				require.Equal(t, 0, consumed)
+				require.Len(t, m.snapshot(), 1)
+			})
+		}
+	})
+
+	t.Run("plugin or session hook rewriting Q2 preserves order without prepending raw Q2", func(t *testing.T) {
+		for _, source := range []string{"plugin", "session_hook"} {
+			source := source
+			t.Run(source, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var r Runner
+				var enqueued atomic.Bool
+				wantText := "masked-Q2"
+				if source == "session_hook" {
+					wantText = "hook-Q2"
+				}
+				m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							yield(interruptPartial("old", "hi"))
+							<-modelCtx.Done()
+							return
+						}
+						yield(interruptFinal("new", "answer"))
+					}
+				}}
+				var opts []Option
+				if source == "plugin" {
+					p := &testPlugin{name: "rewrite-q2", reg: func(reg *plugin.Registry) {
+						reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+							if e.IsUserMessage() && len(e.Choices) > 0 && e.Choices[0].Message.Content == "Q2" {
+								c := e.Clone()
+								c.Choices[0].Message.Content = wantText
+								return c, nil
+							}
+							return e, nil
+						})
+					}}
+					opts = append(opts, WithPlugins(p))
+				} else {
+					svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+						if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q2" {
+							cloned := c.Event.Clone()
+							cloned.ID = c.Event.ID
+							cloned.Choices[0].Message.Content = wantText
+							c.Event = cloned
+						}
+						return next()
+					}))
+					opts = append(opts, WithSessionService(svc))
+				}
+				r = NewRunner("rewrite-"+source, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), opts...)
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				events := interruptRead(t, ctx, ch, func(e *event.Event) {
+					if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+						require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+					}
+				})
+				reqs := m.snapshot()
+				require.Len(t, reqs, 2)
+				require.Equal(t, []string{"Q1", wantText}, interruptUsers(reqs[1]))
+				require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
+			})
+		}
+	})
+
+	t.Run("missing initial turn input blocks Q2 across normal, rewriter, and seeded history", func(t *testing.T) {
+		for _, kind := range []string{"normal", "rewriter_first_skipped", "seeded_tail_skipped"} {
+			kind := kind
+			t.Run(kind, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var r Runner
+				var enqueued atomic.Bool
+				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 {
+						text := c.Event.Choices[0].Message.Content
+						if (kind == "normal" && text == "Q1") ||
+							(kind == "rewriter_first_skipped" && text == "Q1a") ||
+							(kind == "seeded_tail_skipped" && text == "Q1") {
+							return nil
+						}
+					}
+					return next()
+				}))
+				m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							yield(interruptPartial("old", "hi"))
+							<-modelCtx.Done()
+							return
+						}
+						yield(interruptFinal("new", "should-not-run"))
+					}
+				}}
+				r = NewRunner("init-check-"+kind, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc))
+				defer r.Close()
+				runOpts := []agent.RunOption{agent.WithRequestID("req")}
+				switch kind {
+				case "rewriter_first_skipped":
+					runOpts = append(runOpts, agent.WithUserMessageRewriter(func(_ context.Context, _ *agent.UserMessageRewriteArgs) ([]model.Message, error) {
+						return []model.Message{model.NewUserMessage("Q1a"), model.NewUserMessage("Q1b")}, nil
+					}))
+				case "seeded_tail_skipped":
+					runOpts = append(runOpts, agent.WithMessages([]model.Message{
+						model.NewUserMessage("prior"),
+						model.NewAssistantMessage("prior-ans"),
+						model.NewUserMessage("Q1"),
+					}))
+				}
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), runOpts...)
+				require.NoError(t, err)
+				events := interruptRead(t, ctx, ch, func(e *event.Event) {
+					if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+						require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+					}
+				})
+				require.Len(t, m.snapshot(), 1, "M2 must not run when initial turn input was skipped")
+				var consumed int
+				for _, e := range events {
+					if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+						consumed++
+					}
+				}
+				require.Equal(t, 0, consumed)
+			})
+		}
+	})
+
+	t.Run("interrupted draft accumulates post-plugin delta rather than raw delta", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var r Runner
+		var enqueued atomic.Bool
+		svc := sessioninmemory.NewSessionService()
+		p := &testPlugin{name: "mask-delta", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.Response != nil && e.IsPartial && len(e.Choices) > 0 && e.Choices[0].Delta.Content == "original-delta" {
+					c := e.Clone()
+					c.Choices[0].Delta.Content = "masked-delta"
+					return c, nil
+				}
+				return e, nil
+			})
+		}}
+		m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					yield(interruptPartial("old", "original-delta"))
+					<-modelCtx.Done()
+					return
+				}
+				yield(interruptFinal("new", "done"))
+			}
+		}}
+		r = NewRunner("draft-mask", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p), WithSessionService(svc), WithPersistInterruptedAssistant(true))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+		require.NoError(t, err)
+		interruptRead(t, ctx, ch, func(e *event.Event) {
+			if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			}
+		})
+		reqs := m.snapshot()
+		require.Len(t, reqs, 2)
+		var sawMasked, sawOriginal bool
+		for _, msg := range reqs[1] {
+			if msg.Role == model.RoleAssistant && msg.Content == "masked-delta" {
+				sawMasked = true
+			}
+			if strings.Contains(msg.Content, "original-delta") {
+				sawOriginal = true
+			}
+		}
+		require.True(t, sawMasked)
+		require.False(t, sawOriginal)
+	})
+
+	t.Run("control event guards fail corrupted model.interrupted and restore consumed extension", func(t *testing.T) {
+		t.Run("corrupted model.interrupted fails run", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var r Runner
+			var enqueued atomic.Bool
+			p := &testPlugin{name: "corrupt-marker", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.Response != nil && e.Object == model.ObjectTypeModelInterrupted {
+						c := e.Clone()
+						c.Response = &model.Response{}
+						return c, nil
+					}
+					return e, nil
+				})
+			}}
+			m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						yield(interruptPartial("old", "hi"))
+						<-modelCtx.Done()
+						return
+					}
+					yield(interruptFinal("new", "should-not-run"))
+				}
+			}}
+			r = NewRunner("corrupt-marker", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			events := interruptRead(t, ctx, ch, func(e *event.Event) {
+				if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+					require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+				}
+			})
+			require.Len(t, m.snapshot(), 1)
+			var sawErr bool
+			for _, e := range events {
+				if e.Response != nil && e.Error != nil {
+					sawErr = true
+				}
+			}
+			require.True(t, sawErr)
+		})
+
+		t.Run("cleared consumed extension on valid Q2 is restored", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var r Runner
+			var enqueued atomic.Bool
+			p := &testPlugin{name: "clear-ext", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+						c := e.Clone()
+						c.Extensions = nil
+						return c, nil
+					}
+					return e, nil
+				})
+			}}
+			m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						yield(interruptPartial("old", "hi"))
+						<-modelCtx.Done()
+						return
+					}
+					yield(interruptFinal("new", "ok"))
+				}
+			}}
+			r = NewRunner("restore-ext", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			events := interruptRead(t, ctx, ch, func(e *event.Event) {
+				if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+					require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+				}
+			})
+			require.Len(t, m.snapshot(), 2)
+			var consumed int
+			for _, e := range events {
+				if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
+					consumed++
+				}
+			}
+			require.Equal(t, 1, consumed)
+		})
+	})
+}

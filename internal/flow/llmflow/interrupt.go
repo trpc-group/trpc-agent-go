@@ -93,14 +93,25 @@ func emitAndWaitForSteer(
 	evt *event.Event,
 	timeout time.Duration,
 ) error {
+	_, err := emitAndWaitForSteerValue(ctx, inv, out, evt, timeout)
+	return err
+}
+
+func emitAndWaitForSteerValue(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+) (any, error) {
 	if !receipt.IsAttached(inv) {
-		return errors.New("active steering requires a Runner-managed invocation with event receipts")
+		return nil, errors.New("active steering requires a Runner-managed invocation with event receipts")
 	}
-	err := receipt.EmitAndWait(ctx, inv, out, evt, timeout)
+	val, err := receipt.EmitAndWaitValue(ctx, inv, out, evt, timeout)
 	if err != nil {
 		steer.Fail(inv, err)
 	}
-	return err
+	return val, err
 }
 
 func (f *Flow) emitSteeringError(

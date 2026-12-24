@@ -424,8 +424,6 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 	}
 
 	for _, message := range messages {
-		invocation.Message = message
-
 		evt := event.NewResponseEvent(
 			invocation.InvocationID,
 			queuedUserAuthor,
@@ -445,18 +443,25 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		)
 		evt.RequiresCompletion = true
 		if steer.Enabled(invocation) {
-			if err := emitAndWaitForSteer(
+			confirmed, err := emitAndWaitForSteerValue(
 				ctx,
 				invocation,
 				eventChan,
 				evt,
 				flowEventWaitTimeout(ctx),
-			); err != nil {
+			)
+			if err != nil {
 				return drained, err
+			}
+			if confirmedMsg, ok := confirmed.(model.Message); ok {
+				invocation.Message = confirmedMsg
+			} else {
+				invocation.Message = message
 			}
 			continue
 		}
 
+		invocation.Message = message
 		if err := agent.EmitEvent(
 			ctx,
 			invocation,

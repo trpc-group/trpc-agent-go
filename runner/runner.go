@@ -1051,6 +1051,7 @@ func (r *runner) appendMessagesAsSessionEvents(
 		}
 		if pending.currentTurn {
 			messageorigin.MarkCurrentTurn(invocation, evt.ID)
+			recordRequiredInitialEvent(invocation, sess, evt.ID)
 		}
 	}
 	return nil
@@ -1079,7 +1080,11 @@ func (r *runner) appendIncomingMessage(
 	)
 	agent.InjectIntoEvent(invocation, evt)
 	evt = r.applyEventPlugins(ctx, invocation, evt)
-	return r.sessionService.AppendEvent(ctx, sess, evt)
+	if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+		return err
+	}
+	recordRequiredInitialEvent(invocation, sess, evt.ID)
+	return nil
 }
 
 func (r *runner) Cancel(requestID string) bool {
@@ -1381,6 +1386,7 @@ type eventLoopContext struct {
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
 	sharedPersistedEvents              *eventPersistenceDeduper
+	verifiedInitialInputs              bool
 	sawTerminalError                   bool
 	streamFilter                       graph.StreamModeFilter
 	interruptedAssistants              map[string]*interruptedAssistantAccumulator
@@ -1672,6 +1678,7 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		livesession.Clear(loop.invocation)
 		receipt.Clear(loop.invocation)
 		steer.Clear(loop.invocation)
+		clearRequiredInitialEvents(loop.invocation)
 		r.unregisterRun(loop.invocation.RunOptions.RequestID)
 		close(loop.processedEventCh)
 		loop.invocation.CleanupNotice(ctx)
@@ -1762,9 +1769,7 @@ func (r *runner) processSingleAgentEvent(
 		loop.invocation,
 		routeEvent,
 	)
-	if shouldPersistInterruptedAssistant(loop) {
-		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
-	}
+	r.recordPrePluginInterruptedAssistantDelta(loop, agentEvent, persistSession, steerReceipt)
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
@@ -1775,6 +1780,7 @@ func (r *runner) processSingleAgentEvent(
 	if !steerReceipt.accept(agentEvent) {
 		return nil
 	}
+	r.recordSteeredInterruptedAssistantDelta(loop, agentEvent, persistSession, steerReceipt)
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
 	agentEvent = errorEventWithContent(agentEvent)
 	excludeRootCompletion := shouldExcludeRootCompletion(
@@ -1807,7 +1813,7 @@ func (r *runner) processSingleAgentEvent(
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
 
 	// Append qualifying events to session and trigger summarization.
-	persisted, shouldForwardEvent := r.persistAgentEventForLoop(
+	persisted, shouldForwardEvent, receiptPayload := r.persistAgentEventForLoop(
 		ctx,
 		loop,
 		persistSession,
@@ -1839,7 +1845,7 @@ func (r *runner) processSingleAgentEvent(
 		agentEvent,
 		originalID,
 		originalRequiresCompletion,
-		nil,
+		receiptPayload,
 		shouldForwardEvent,
 	)
 

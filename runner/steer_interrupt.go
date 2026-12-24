@@ -26,7 +26,69 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-const interruptedAssistantReasonUserInput = "user_input"
+const (
+	interruptedAssistantReasonUserInput = "user_input"
+	stateKeyRequiredInitialEvents       = "__steer_required_initial_events__"
+)
+
+type requiredInitialEvent struct {
+	sess    *session.Session
+	eventID string
+}
+
+func recordRequiredInitialEvent(
+	inv *agent.Invocation,
+	sess *session.Session,
+	eventID string,
+) {
+	if inv == nil || sess == nil || eventID == "" {
+		return
+	}
+	existing, _ := agent.GetStateValue[[]requiredInitialEvent](inv, stateKeyRequiredInitialEvents)
+	updated := append(existing, requiredInitialEvent{sess: sess, eventID: eventID})
+	inv.SetState(stateKeyRequiredInitialEvents, updated)
+}
+
+func clearRequiredInitialEvents(inv *agent.Invocation) {
+	if inv == nil {
+		return
+	}
+	inv.DeleteState(stateKeyRequiredInitialEvents)
+}
+
+func verifyRequiredInitialEvents(inv *agent.Invocation) error {
+	required, ok := agent.GetStateValue[[]requiredInitialEvent](inv, stateKeyRequiredInitialEvents)
+	if !ok || len(required) == 0 {
+		return nil
+	}
+	lastIndexBySess := make(map[*session.Session]int)
+	for _, req := range required {
+		idx, found := findVerifiedSessionEventIndex(req.sess, req.eventID)
+		if !found {
+			return fmt.Errorf("required initial turn input missing from session: %s", req.eventID)
+		}
+		if prev, hasPrev := lastIndexBySess[req.sess]; hasPrev && idx <= prev {
+			return fmt.Errorf("required initial turn input out of order in session: %s", req.eventID)
+		}
+		lastIndexBySess[req.sess] = idx
+	}
+	return nil
+}
+
+func findVerifiedSessionEventIndex(sess *session.Session, eventID string) (int, bool) {
+	if sess == nil || eventID == "" {
+		return -1, false
+	}
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	for i := len(sess.Events) - 1; i >= 0; i-- {
+		evt := &sess.Events[i]
+		if evt.ID == eventID && evt.Response != nil && !evt.IsPartial && evt.IsValidContent() {
+			return i, true
+		}
+	}
+	return -1, false
+}
 
 // finishSteeredAssistant settles and clears the interrupted assistant draft for
 // the preempted generation before queued user input is consumed. When
@@ -86,9 +148,26 @@ func (r *runner) finishSteeredAssistant(
 	if evt == nil {
 		return fmt.Errorf("interrupted assistant event filtered by plugin: %s", originalID)
 	}
+	if err := r.persistSteeredAssistantEvent(ctx, loop, acc, persistSession, evt, originalID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *runner) persistSteeredAssistantEvent(
+	ctx context.Context,
+	loop *eventLoopContext,
+	acc *interruptedAssistantAccumulator,
+	persistSession *session.Session,
+	evt *event.Event,
+	originalID string,
+) error {
 	if evt.Response != nil &&
 		r.interruptedAssistantAlreadyPersistedForAccumulator(acc, evt.Response.Choices) {
 		return nil
+	}
+	if !eventRequiresSessionHistory(evt) {
+		return fmt.Errorf("interrupted assistant event lost valid content: %s", originalID)
 	}
 	persistCtx := appender.WithDedupeKey(ctx, evt.ID, originalID)
 	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithStatus(
@@ -108,6 +187,9 @@ func (r *runner) finishSteeredAssistant(
 	if !persisted && !alreadyPersisted {
 		return fmt.Errorf("interrupted assistant event was not persisted: %s", originalID)
 	}
+	if _, ok := findVerifiedSessionEventIndex(persistSession, evt.ID); !ok {
+		return fmt.Errorf("interrupted assistant event missing from session: %s", evt.ID)
+	}
 	recordPersistedAssistantOnAccumulator(acc, evt, true)
 	if sameSession(persistSession, loop.sess) {
 		r.recordPersistedAssistantEvent(loop, evt, true)
@@ -124,6 +206,14 @@ type steerEventReceipt struct {
 	id                         string
 	originalRequiresCompletion bool
 	needsPersistence           bool
+	needsHistory               bool
+	expectedRole               model.Role
+	expectedToolCallIDs        []string
+	expectedToolResultIDs      []string
+	isModelInterrupted         bool
+	isQueuedUserMessage        bool
+	queuedUserExtRaw           json.RawMessage
+	originalResponseID         string
 	required                   bool
 	claimed                    bool
 	settled                    bool
@@ -145,10 +235,49 @@ func (r *runner) claimSteeredEvent(
 		id:                         evt.ID,
 		originalRequiresCompletion: evt.RequiresCompletion,
 		needsPersistence:           r.shouldPersistEvent(evt),
+		needsHistory:               eventRequiresSessionHistory(evt),
 		claimed:                    receipt.Claim(loop.invocation, evt.ID),
 	}
 	sr.required = evt.RequiresCompletion || sr.needsPersistence
+	snapshotEventExpectations(sr, evt)
 	return sr
+}
+
+func eventRequiresSessionHistory(evt *event.Event) bool {
+	return evt != nil && evt.Response != nil && !evt.IsPartial && evt.IsValidContent()
+}
+
+func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
+	if evt == nil {
+		return
+	}
+	if evt.Response != nil {
+		sr.originalResponseID = evt.Response.ID
+		sr.isModelInterrupted = evt.Object == model.ObjectTypeModelInterrupted
+	}
+	if raw, ok := evt.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok && len(raw) > 0 {
+		sr.isQueuedUserMessage = true
+		sr.queuedUserExtRaw = append(json.RawMessage(nil), raw...)
+	}
+	if !sr.needsHistory {
+		return
+	}
+	if len(evt.Choices) > 0 {
+		sr.expectedRole = evt.Choices[0].Message.Role
+		if sr.expectedRole == "" {
+			sr.expectedRole = evt.Choices[0].Delta.Role
+		}
+	}
+	if evt.IsToolCallResponse() && len(evt.Choices) > 0 {
+		for _, tc := range evt.Choices[0].Message.ToolCalls {
+			sr.expectedToolCallIDs = append(sr.expectedToolCallIDs, tc.ID)
+		}
+	}
+	if evt.IsToolResultResponse() {
+		for _, ch := range evt.Choices {
+			sr.expectedToolResultIDs = append(sr.expectedToolResultIDs, ch.Message.ToolID)
+		}
+	}
 }
 
 func (r *runner) prepareSteeredEvent(
@@ -160,7 +289,7 @@ func (r *runner) prepareSteeredEvent(
 	if sr == nil {
 		return
 	}
-	if evt.Response != nil && evt.Object == model.ObjectTypeModelInterrupted {
+	if sr.isModelInterrupted {
 		if err := r.finishSteeredAssistant(ctx, loop, evt); err != nil {
 			steer.Fail(loop.invocation, err)
 		}
@@ -337,8 +466,108 @@ func (sr *steerEventReceipt) accept(evt *event.Event) bool {
 		}
 		return false
 	}
-	if sr != nil && steer.Err(sr.invocation) != nil {
+	if sr == nil {
+		return true
+	}
+	if steer.Err(sr.invocation) != nil {
 		return evt.Response != nil && evt.Error != nil
+	}
+	if err := sr.validateAfterPlugins(evt); err != nil {
+		steer.Fail(sr.invocation, err)
+		return false
+	}
+	return true
+}
+
+func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
+	if sr.isModelInterrupted {
+		if evt.Response == nil ||
+			evt.Object != model.ObjectTypeModelInterrupted ||
+			evt.Done ||
+			evt.IsPartial ||
+			len(evt.Choices) > 0 ||
+			evt.Error != nil {
+			return fmt.Errorf("plugin corrupted model.interrupted control event: %s", sr.id)
+		}
+		if evt.Response.ID == "" && sr.originalResponseID != "" {
+			evt.Response.ID = sr.originalResponseID
+		}
+		return nil
+	}
+	if sr.needsHistory {
+		if err := sr.validateEventHistoryShape(evt, "plugin"); err != nil {
+			return err
+		}
+	}
+	if sr.isQueuedUserMessage {
+		if evt.Extensions == nil {
+			evt.Extensions = make(map[string]json.RawMessage)
+		}
+		if len(evt.Extensions[steer.ExtensionKeyQueuedUserMessage]) == 0 {
+			evt.Extensions[steer.ExtensionKeyQueuedUserMessage] = append(json.RawMessage(nil), sr.queuedUserExtRaw...)
+		}
+	}
+	return nil
+}
+
+func (sr *steerEventReceipt) validateEventHistoryShape(
+	evt *event.Event,
+	stage string,
+) error {
+	if !eventRequiresSessionHistory(evt) {
+		return fmt.Errorf("%s stripped required history content for event: %s", stage, sr.id)
+	}
+	if sr.expectedRole != "" {
+		if len(evt.Choices) == 0 {
+			return fmt.Errorf("%s stripped choices for event: %s", stage, sr.id)
+		}
+		role := evt.Choices[0].Message.Role
+		if role == "" {
+			role = evt.Choices[0].Delta.Role
+		}
+		if role != sr.expectedRole {
+			return fmt.Errorf(
+				"%s changed event %s role from %q to %q",
+				stage,
+				sr.id,
+				sr.expectedRole,
+				role,
+			)
+		}
+	}
+	if len(sr.expectedToolCallIDs) > 0 && !matchesToolCallIDs(evt, sr.expectedToolCallIDs) {
+		return fmt.Errorf("%s corrupted tool call IDs for event: %s", stage, sr.id)
+	}
+	if len(sr.expectedToolResultIDs) > 0 && !matchesToolResultIDs(evt, sr.expectedToolResultIDs) {
+		return fmt.Errorf("%s corrupted tool result IDs for event: %s", stage, sr.id)
+	}
+	return nil
+}
+
+func matchesToolCallIDs(evt *event.Event, expected []string) bool {
+	if evt == nil || !evt.IsToolCallResponse() || len(evt.Choices) == 0 {
+		return false
+	}
+	calls := evt.Choices[0].Message.ToolCalls
+	if len(calls) != len(expected) {
+		return false
+	}
+	for i, id := range expected {
+		if calls[i].ID != id {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesToolResultIDs(evt *event.Event, expected []string) bool {
+	if evt == nil || !evt.IsToolResultResponse() || len(evt.Choices) != len(expected) {
+		return false
+	}
+	for i, id := range expected {
+		if evt.Choices[i].Message.ToolID != id {
+			return false
+		}
 	}
 	return true
 }
@@ -374,7 +603,14 @@ func (r *runner) persistAgentEventForLoop(
 	agentEvent *event.Event,
 	steerReceipt *steerEventReceipt,
 	shouldForward bool,
-) (bool, bool) {
+) (bool, bool, any) {
+	if steerReceipt != nil && steerReceipt.isQueuedUserMessage && !loop.verifiedInitialInputs {
+		if err := verifyRequiredInitialEvents(loop.invocation); err != nil {
+			steer.Fail(loop.invocation, err)
+			return false, false, nil
+		}
+		loop.verifiedInitialInputs = true
+	}
 	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithStatus(
 		steerReceipt.persistenceContext(ctx, agentEvent.ID),
 		loop.invocation,
@@ -383,11 +619,111 @@ func (r *runner) persistAgentEventForLoop(
 		agentEvent,
 		loop.persistenceDeduper(),
 	)
-	return persisted, steerReceipt.forwardable(
+	forward := steerReceipt.forwardable(
 		shouldForward,
 		persisted || alreadyPersisted,
 		persistErr,
 	)
+	if steerReceipt == nil || steer.Err(loop.invocation) != nil || !steerReceipt.needsHistory {
+		return persisted, forward, nil
+	}
+	targetSession := persistSession
+	if targetSession == nil {
+		targetSession = loop.sess
+	}
+	payload, err := steerReceipt.verifyStoredHistory(targetSession, agentEvent)
+	if err != nil {
+		steer.Fail(loop.invocation, err)
+		return persisted, false, nil
+	}
+	return persisted, forward, payload
+}
+
+// verifyStoredHistory confirms that a required history event actually entered
+// targetSession.Events (catching AppendEventHooks that short-circuit without
+// calling next() or corrupt role/content) and extracts an isolated copy of the
+// actually stored user message for queued-input handback to Flow.
+func (sr *steerEventReceipt) verifyStoredHistory(
+	targetSession *session.Session,
+	agentEvent *event.Event,
+) (any, error) {
+	if targetSession == nil || agentEvent == nil {
+		return nil, fmt.Errorf("target session unavailable for history verification: %s", sr.id)
+	}
+	targetSession.EventMu.RLock()
+	var matched *event.Event
+	for i := len(targetSession.Events) - 1; i >= 0; i-- {
+		cand := &targetSession.Events[i]
+		if cand.ID != agentEvent.ID {
+			continue
+		}
+		if agentEvent.RequestID != "" && cand.RequestID != "" && cand.RequestID != agentEvent.RequestID {
+			continue
+		}
+		if agentEvent.InvocationID != "" && cand.InvocationID != "" && cand.InvocationID != agentEvent.InvocationID {
+			continue
+		}
+		copied := *cand
+		matched = &copied
+		break
+	}
+	var verifiedUserMsg *model.Message
+	if matched != nil && sr.isQueuedUserMessage && len(matched.Choices) > 0 {
+		msg := cloneModelMessage(matched.Choices[0].Message)
+		verifiedUserMsg = &msg
+	}
+	targetSession.EventMu.RUnlock()
+
+	if matched == nil {
+		return nil, fmt.Errorf("required history event missing from session after append: %s", agentEvent.ID)
+	}
+	if err := sr.validateEventHistoryShape(matched, "session"); err != nil {
+		return nil, err
+	}
+	if verifiedUserMsg != nil {
+		return *verifiedUserMsg, nil
+	}
+	return nil, nil
+}
+
+func cloneModelMessage(msg model.Message) model.Message {
+	cloned := (&model.Response{
+		Choices: []model.Choice{{Message: msg}},
+	}).Clone()
+	return cloned.Choices[0].Message
+}
+
+func (r *runner) recordPrePluginInterruptedAssistantDelta(
+	loop *eventLoopContext,
+	agentEvent *event.Event,
+	persistSession *session.Session,
+	steerReceipt *steerEventReceipt,
+) {
+	if steerReceipt == nil && shouldPersistInterruptedAssistant(loop) {
+		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
+	}
+}
+
+func (r *runner) recordSteeredInterruptedAssistantDelta(
+	loop *eventLoopContext,
+	agentEvent *event.Event,
+	persistSession *session.Session,
+	steerReceipt *steerEventReceipt,
+) {
+	if steerReceipt == nil || !shouldPersistInterruptedAssistant(loop) ||
+		agentEvent == nil || agentEvent.Response == nil {
+		return
+	}
+	originalResponseID := steerReceipt.originalResponseID
+	if originalResponseID != "" && agentEvent.Response.ID != originalResponseID {
+		eventCopy := *agentEvent
+		rspCopy := *agentEvent.Response
+		rspCopy.ID = originalResponseID
+		eventCopy.Response = &rspCopy
+		r.recordInterruptedAssistantDelta(loop, &eventCopy, persistSession)
+		return
+	}
+	r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 }
 
 func resetSteeredAccumulator(
