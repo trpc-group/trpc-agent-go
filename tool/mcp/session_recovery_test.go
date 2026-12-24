@@ -1433,6 +1433,23 @@ func TestSessionRecovery_SameOriginRedirectConcurrentValidationRecoversOnce(t *t
 	require.NoError(t, ts.Init(ctx))
 	fixture.replaceHandler()
 
+	firstCalls := make(chan struct{})
+	var arrivals atomic.Int32
+	fixture.onCall = func(_ http.ResponseWriter, r *http.Request) bool {
+		if n := arrivals.Add(1); n <= 2 {
+			if n == 2 {
+				// Both initial requests must reach the expired session before either fails.
+				close(firstCalls)
+			}
+			select {
+			case <-firstCalls:
+			case <-r.Context().Done():
+				return true
+			}
+		}
+		return false
+	}
+
 	callConcurrently := func() []error {
 		results := make(chan error, 2)
 		for i := 0; i < 2; i++ {
@@ -1461,6 +1478,153 @@ func TestSessionRecovery_SameOriginRedirectConcurrentValidationRecoversOnce(t *t
 	require.Equal(t, int32(2), fixture.initializes.Load())
 	require.Equal(t, int32(4), fixture.calls.Load())
 	require.Equal(t, int32(2), fixture.executions.Load())
+}
+
+func TestSessionRecovery_ConcurrentRecoveryWithoutTermination(t *testing.T) {
+	for _, redirect := range []int{0, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("redirect=%d", redirect), func(t *testing.T) {
+			fixture := &recoveryServer{redirect: redirect}
+			remote := fixture.start(t)
+			ts := NewMCPToolSet(ConnectionConfig{Transport: "streamable", ServerURL: remote.URL + "/mcp"},
+				WithSessionReconnect(1), WithMCPOptions(tmcp.WithClientGetSSEEnabled(false)))
+			t.Cleanup(func() { require.NoError(t, ts.Close()) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, ts.Init(ctx))
+			fixture.replaceHandler()
+			if redirect != 0 {
+				_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+				require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+			}
+
+			arrived := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var requests atomic.Int32
+			barrier := func(_ http.ResponseWriter, r *http.Request) bool {
+				if requests.Add(1) <= 2 {
+					arrived <- struct{}{}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return true
+					}
+				}
+				return false
+			}
+			if redirect == 0 {
+				fixture.onCall = barrier
+			} else {
+				fixture.onList = barrier
+			}
+			results := make(chan error, 2)
+			for i := 0; i < 2; i++ {
+				go func() {
+					_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
+					results <- err
+				}()
+			}
+			waitForValidationSignal(t, arrived, "first caller did not reach the expired session")
+			waitForValidationSignal(t, arrived, "second caller did not reach the expired session")
+			close(release)
+			for i := 0; i < 2; i++ {
+				require.NoError(t, <-results)
+			}
+			require.Equal(t, int32(2), fixture.initializes.Load())
+			require.Equal(t, int32(2), fixture.executions.Load())
+			require.Zero(t, fixture.deletes.Load())
+		})
+	}
+}
+
+type recoverySessionConnector struct{ *stubConnector }
+
+func (*recoverySessionConnector) GetSessionID() string { return "test-session" }
+
+func (*recoverySessionConnector) TerminateSession(context.Context) error { return nil }
+
+func TestSessionRecovery_ValidationBookkeepingDoesNotWaitForRPC(t *testing.T) {
+	for _, operation := range []string{"probe", "canceled probe", "listing", "mark", "new mark"} {
+		t.Run(operation, func(t *testing.T) {
+			manager := newMCPSessionManager(ConnectionConfig{Transport: "streamable"}, nil,
+				&SessionReconnectConfig{EnableAutoReconnect: true, MaxReconnectAttempts: 1})
+			manager.clientGeneration = 1
+			manager.connected, manager.initialized = true, true
+			manager.resetSessionValidation(1)
+			if operation != "mark" {
+				manager.markSessionNeedsValidation(1)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
+			var lists atomic.Int32
+			manager.client = &recoverySessionConnector{&stubConnector{
+				listToolsFn: func(context.Context, *tmcp.ListToolsRequest) (*tmcp.ListToolsResult, error) {
+					if lists.Add(1) == 1 {
+						close(started)
+						<-release
+					} else if operation == "canceled probe" {
+						cancel()
+					}
+					return &tmcp.ListToolsResult{}, nil
+				},
+				callToolFn: func(ctx context.Context, _ *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
+					if operation == "mark" || operation == "new mark" {
+						trace := httptrace.ContextClientTrace(ctx)
+						for i := 0; i < 2; i++ {
+							trace.WroteHeaderField("Mcp-Session-Id", []string{"test-session"})
+							trace.WroteHeaders()
+						}
+						return nil, fmt.Errorf("tool call request failed: %w",
+							fmt.Errorf("%w: status code 404", tmcp.ErrHTTPRequestFailed))
+					}
+					return &tmcp.CallToolResult{}, ctx.Err()
+				},
+			}}
+			slowDone := make(chan error, 1)
+			go func() {
+				_, err := manager.listTools(context.Background())
+				slowDone <- err
+			}()
+			waitForValidationSignal(t, started, "slow listing did not acquire the session read lock")
+			fastDone := make(chan error, 1)
+			go func() {
+				if operation == "listing" {
+					_, err := manager.listTools(ctx)
+					fastDone <- err
+				} else {
+					_, err := manager.callTool(ctx, "EOF", nil)
+					fastDone <- err
+				}
+			}()
+			select {
+			case err := <-fastDone:
+				switch operation {
+				case "mark", "new mark":
+					require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+				case "canceled probe":
+					require.ErrorIs(t, err, context.Canceled)
+				default:
+					require.NoError(t, err)
+				}
+			case <-time.After(2 * time.Second):
+				unblock()
+				<-fastDone
+				<-slowDone
+				t.Fatal("validation bookkeeping waited for an unrelated RPC")
+			}
+			_, pending := manager.sessionValidationSnapshot(1)
+			require.Equal(t, operation == "mark" || operation == "new mark", pending)
+			unblock()
+			require.NoError(t, <-slowDone)
+			_, pending = manager.sessionValidationSnapshot(1)
+			require.Equal(t, operation == "mark" || operation == "new mark", pending,
+				"a stale successful listing must not clear a newer validation mark")
+		})
+	}
 }
 
 func TestSessionRecovery_SameOriginRedirectValidationPreservesCancellation(t *testing.T) {
@@ -1580,7 +1744,8 @@ func TestSessionRecovery_ValidationProbeTimeout(t *testing.T) {
 	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
 	require.Equal(t, int32(1), probes.Load())
 	require.Equal(t, int32(1), fixture.initializes.Load())
-	require.True(t, ts.sessionManager.sessionNeedsValidation)
+	_, pending := ts.sessionManager.sessionValidationSnapshot(ts.sessionManager.clientGeneration)
+	require.True(t, pending)
 }
 
 func TestSessionRecovery_ValidationAndCallShareReconnectBudget(t *testing.T) {
@@ -1624,6 +1789,7 @@ func TestSessionRecovery_DelayedRecoveryPreservesValidation(t *testing.T) {
 	defer cancel()
 	require.NoError(t, ts.Init(ctx))
 	oldGeneration := ts.sessionManager.clientGeneration
+	oldEpoch, _ := ts.sessionManager.sessionValidationSnapshot(oldGeneration)
 	fixture.replaceHandler()
 	_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
 	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
@@ -1632,6 +1798,14 @@ func TestSessionRecovery_DelayedRecoveryPreservesValidation(t *testing.T) {
 	fixture.replaceHandler()
 	_, err = ts.sessionManager.callTool(ctx, "EOF", nil)
 	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
+	generation := ts.sessionManager.clientGeneration
+	epoch, pending := ts.sessionManager.sessionValidationSnapshot(generation)
+	require.True(t, pending)
+	ts.sessionManager.markSessionNeedsValidation(oldGeneration)
+	ts.sessionManager.clearSessionValidation(oldGeneration, oldEpoch)
+	currentEpoch, pending := ts.sessionManager.sessionValidationSnapshot(generation)
+	require.True(t, pending)
+	require.Equal(t, epoch, currentEpoch, "old validation results must not update the new generation")
 	reused, err := ts.sessionManager.recreateSession(ctx, oldGeneration)
 	require.NoError(t, err)
 	require.True(t, reused)
@@ -1674,7 +1848,8 @@ func TestSessionRecovery_LaterListingDoesNotProbeTwice(t *testing.T) {
 				want++
 			}
 			require.Equal(t, want, lists.Load())
-			require.False(t, ts.sessionManager.sessionNeedsValidation)
+			_, pending := ts.sessionManager.sessionValidationSnapshot(ts.sessionManager.clientGeneration)
+			require.False(t, pending)
 			require.Equal(t, want, fixture.initializes.Load())
 		})
 	}

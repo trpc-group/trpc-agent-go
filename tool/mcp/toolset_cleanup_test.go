@@ -909,10 +909,14 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 					t.Fatal("delayed recovery did not complete")
 				}
 				currentID := ts.sessionManager.client.(tmcp.SessionClient).GetSessionID()
-				if tc.timeout > 0 && !tc.replacementFails {
+				if !tc.replacementFails {
 					require.Equal(t, replacementID, currentID, "an old failure must reuse the healthy replacement")
 					require.Equal(t, int32(tc.gateAttempt+1), s.initCount.Load())
-					require.Equal(t, []string{oldID}, s.deleted())
+					if tc.timeout > 0 {
+						require.Equal(t, []string{oldID}, s.deleted())
+					} else {
+						require.Empty(t, s.deleted())
+					}
 					require.Equal(t, http.StatusOK, s.listStatus(t, replacementID))
 				} else {
 					require.NotEqual(t, replacementID, currentID)
@@ -921,7 +925,7 @@ func TestToolSet_SessionTerminationDelayedReconnect(t *testing.T) {
 						require.Equal(t, append(append([]string(nil), retiredIDs...), replacementID), s.deleted(), "a failure on the replacement can still retire it")
 					} else {
 						require.Empty(t, s.deleted())
-						require.Equal(t, http.StatusOK, s.listStatus(t, replacementID), "disabled cleanup preserves local-only reconnect behavior")
+						require.Equal(t, http.StatusOK, s.listStatus(t, replacementID), "disabled cleanup does not delete the remote session")
 					}
 				}
 				_, err = callable.Call(ctx, []byte(`{}`))

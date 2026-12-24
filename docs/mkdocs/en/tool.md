@@ -1349,11 +1349,17 @@ session. No enclosing ACP session needs to be recreated.
 
 Validation and the tool call use one reconnection budget. Concurrent calls
 perform their own read-only probes with their own contexts; client replacement
-is serialized, and a newer client can be reused. A later `tools/list` validates
+is serialized, and an initialized newer Streamable HTTP client is reused even
+when session termination is disabled. Validation state updates do not wait for
+unrelated probes or tool calls. A later `tools/list` validates
 the session itself without sending a separate probe. Initialization failures
 consume an attempt, and caller cancellation stops recovery. If attempts are
 exhausted, the error retains both the operation failure and the final
 initialization failure.
+
+While validation is pending, a probe timeout or any error that does not confirm
+session rejection is returned before dispatching the new tool call. The marker
+remains pending until validation succeeds or the client is retired.
 
 EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
 and business errors mentioning session keywords do not trigger replacement or

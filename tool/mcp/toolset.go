@@ -196,8 +196,12 @@ type mcpSessionManager struct {
 	mu                        sync.RWMutex
 	connected                 bool
 	initialized               bool
-	sessionNeedsValidation    bool
-	sessionValidationEpoch    uint64 // Invalidates earlier validation results under mu.
+	// validationMu protects bookkeeping only and is never held across RPCs.
+	// When both locks are needed, mu is acquired before validationMu.
+	validationMu                sync.Mutex
+	sessionValidationGeneration uint64
+	sessionNeedsValidation      bool
+	sessionValidationEpoch      uint64 // Invalidates earlier results under validationMu.
 }
 
 // newMCPSessionManager creates a new MCP session manager.
@@ -229,7 +233,6 @@ func (m *mcpSessionManager) connect(ctx context.Context) error {
 
 	m.client = client
 	m.clientGeneration++
-	m.resetSessionValidationLocked()
 	m.connected = true
 
 	// Initialize the session.
@@ -243,6 +246,7 @@ func (m *mcpSessionManager) connect(ctx context.Context) error {
 		m.client = nil
 		return fmt.Errorf("failed to initialize MCP session: %w", err)
 	}
+	m.resetSessionValidation(m.clientGeneration)
 
 	log.DebugContext(ctx, "Successfully connected to MCP server")
 	return nil
@@ -363,7 +367,7 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 	operationErr := m.executeWithSessionReconnect(ctx, func() (uint64, error) {
 		m.mu.RLock()
 		generation := m.clientGeneration
-		epoch := m.sessionValidationEpoch
+		epoch, needsValidation := m.sessionValidationSnapshot(generation)
 		validated := false
 		defer func() {
 			m.mu.RUnlock()
@@ -384,12 +388,12 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 		listCtx, evidence := m.traceSessionRequest(listCtx)
 		listResp, listErr := m.client.ListTools(listCtx, listReq)
 		if listErr != nil {
-			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: ", m.sessionNeedsValidation))
+			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: ", needsValidation))
 		}
 
 		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
 		result = listResp.Tools
-		validated = m.sessionNeedsValidation
+		validated = needsValidation
 		return generation, nil
 	})
 
@@ -486,7 +490,7 @@ func (m *mcpSessionManager) closeClient(ctx context.Context) error {
 func (m *mcpSessionManager) close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.resetSessionValidationLocked()
+	m.resetSessionValidation(0)
 
 	if !m.connected || m.client == nil {
 		return nil
@@ -646,8 +650,9 @@ func (m *mcpSessionManager) executeWithSessionReconnect(ctx context.Context, ope
 // treat a multi-write 404 as rejection evidence.
 func (m *mcpSessionManager) probeSessionIfNeeded(ctx context.Context) (uint64, error) {
 	m.mu.RLock()
-	generation, epoch := m.clientGeneration, m.sessionValidationEpoch
-	if !m.sessionNeedsValidation || m.client == nil || !m.connected || !m.initialized {
+	generation := m.clientGeneration
+	epoch, needsValidation := m.sessionValidationSnapshot(generation)
+	if !needsValidation || m.client == nil || !m.connected || !m.initialized {
 		m.mu.RUnlock()
 		return generation, nil
 	}
@@ -671,23 +676,34 @@ func (m *mcpSessionManager) probeSessionIfNeeded(ctx context.Context) (uint64, e
 }
 
 func (m *mcpSessionManager) markSessionNeedsValidation(generation uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.clientGeneration == generation && m.client != nil && m.connected && m.initialized {
+	m.validationMu.Lock()
+	defer m.validationMu.Unlock()
+	if generation != 0 && m.sessionValidationGeneration == generation {
 		m.sessionNeedsValidation = true
 		m.sessionValidationEpoch++
 	}
 }
 
 func (m *mcpSessionManager) clearSessionValidation(generation, epoch uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.clientGeneration == generation && m.sessionValidationEpoch == epoch {
+	m.validationMu.Lock()
+	defer m.validationMu.Unlock()
+	if m.sessionValidationGeneration == generation && m.sessionValidationEpoch == epoch {
 		m.sessionNeedsValidation = false
 	}
 }
 
-func (m *mcpSessionManager) resetSessionValidationLocked() {
+func (m *mcpSessionManager) sessionValidationSnapshot(generation uint64) (uint64, bool) {
+	m.validationMu.Lock()
+	defer m.validationMu.Unlock()
+	return m.sessionValidationEpoch, m.sessionValidationGeneration == generation && m.sessionNeedsValidation
+}
+
+// resetSessionValidation runs under mu when a client is retired or initialized.
+// A zero generation prevents delayed failures from marking a retired client.
+func (m *mcpSessionManager) resetSessionValidation(generation uint64) {
+	m.validationMu.Lock()
+	defer m.validationMu.Unlock()
+	m.sessionValidationGeneration = generation
 	m.sessionNeedsValidation = false
 	m.sessionValidationEpoch++
 }
@@ -713,15 +729,15 @@ func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneratio
 		return false, err
 	}
 
-	// A delayed failure must not retire a healthy replacement and delete its
-	// remote state. Keep the existing reconnect behavior when cleanup is disabled.
-	if m.sessionTerminationTimeout > 0 &&
-		(m.config.Transport == string(transportStreamable) || m.config.Transport == "streamable_http") &&
+	// A delayed failure must reuse an initialized replacement, independently of
+	// whether retiring a client also terminates its remote session.
+	if m.isStreamable() &&
 		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
 		return true, nil
 	}
 
 	log.DebugContext(ctx, "Recreating MCP session")
+	m.resetSessionValidation(0)
 
 	// Close existing client if any.
 	if m.client != nil {
@@ -740,7 +756,6 @@ func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneratio
 	// Reset connection state (will be set to true on success).
 	m.connected = false
 	m.initialized = false
-	m.resetSessionValidationLocked()
 
 	// Create new client.
 	client, err := m.createClient()
@@ -763,6 +778,7 @@ func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneratio
 		m.client = nil
 		return false, fmt.Errorf("failed to re-initialize MCP session: %w", err)
 	}
+	m.resetSessionValidation(m.clientGeneration)
 
 	log.DebugContext(ctx, "MCP session recreation completed successfully")
 	return false, nil
