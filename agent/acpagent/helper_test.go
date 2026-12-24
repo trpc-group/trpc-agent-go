@@ -229,6 +229,15 @@ func TestACPHelperProcess(t *testing.T) {
 				ConfigOptions: helperSessionConfigOptions(model, readOnly),
 				Meta:          helperEchoResponseMeta(echoMeta, params.Meta),
 			})
+			if mode == "load_session_block_read_once" && sessionCount == 2 {
+				marker := os.Getenv("ACP_HELPER_BLOCK_READ_MARKER")
+				if _, err := os.Stat(marker); os.IsNotExist(err) {
+					if err := os.WriteFile(marker, []byte("blocked"), 0o600); err != nil {
+						os.Exit(1)
+					}
+					time.Sleep(time.Hour)
+				}
+			}
 		case acpsdk.AgentMethodSessionClose:
 			if !initialized {
 				writeHelperError(request.ID, acpsdk.NewInvalidRequest("not initialized"))

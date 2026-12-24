@@ -123,6 +123,8 @@ ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。P
 是幂等的。持久化 ACP Session 状态始终保留，供后续恢复。只要发起了关闭请求，任何错误
 都会使本地 binding 退役，因为关闭结果无法确认。缺少关闭能力，或在发送前的请求 metadata
 失败时，保留 binding。
+如果 SDK 调用在 context 取消后 100 毫秒仍阻塞，适配器会关闭 stdin 并退役共享进程，
+同时清理该进程上的其他本地 Session binding；后续 Prompt 必须恢复各自的持久化身份。
 
 `ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
@@ -166,7 +168,8 @@ Prompt 清理和 ACP Session gate 不会因等待事件消费者而无限占用�
 partial 事件可能在有限投递超时后被丢弃。完整 tool-call 和 tool-result 事件使用独立的
 durable 投递路径，不会因为 partial 事件积压而被丢弃。如果 durable 事件在限定时间内
 仍无法投递，成功 final response 会被替换为明确的 delivery-incomplete terminal
-error。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
+error。保留的事件在两个队列间按入队顺序投递，final response 不会越过此前已入队的
+事件。final response 或 terminal error 会单独尝试投递，partial 或终态事件被丢弃时
 会记录 warning。
 
 ## Session 工作区
@@ -481,6 +484,8 @@ binding，同时保留持久化 Session 状态。下一次 Prompt 必须恢复�
 恢复错误。其他配置拒绝错误仍保留 binding。请求发送前取消或超时同样保留 binding；
 请求发送后的取消或超时表示远端结果不确定，适配器会退役本地 binding，但不会关闭
 远端 Session。下一次 Prompt 会恢复 Session 和完整配置快照。
+如果 SDK 调用在取消后 100 毫秒仍阻塞，适配器会关闭 stdin 并退役共享进程以解除
+阻塞写入，也会影响该进程上的其他 Session。普通响应超时仍保留进程。
 
 `config_option_update` 携带完整配置集合。因此 setter 执行期间收到的通知可以新增、
 删除、更新或重排配置。适配器不会合并不同快照的字段。成功 response 会原子替换此前

@@ -521,6 +521,9 @@ func TestSetSessionConfigOptionPreservesCancellationAfterRPC(t *testing.T) {
 	}
 	require.True(t, binding.retired.Load())
 	require.Nil(t, acpAgent.sessions.lookup(key))
+	// A response wait honors cancellation without retiring the shared process.
+	time.Sleep(2 * defaultOperationCancelGrace)
+	require.Same(t, binding.process, acpAgent.connections.currentProcess())
 	_, ok := acpAgent.SessionConfigSelectOptions(key)
 	require.False(t, ok)
 	err = acpAgent.SetSessionConfigSelectOption(

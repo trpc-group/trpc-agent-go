@@ -388,6 +388,8 @@ func (a *ACPAgent) liveSessionConfigBinding(key session.Key) *acpSession {
 // the ACP process exits until a later prompt recovers the session. It returns
 // the exported config validation errors when the option or value is not
 // advertised.
+// If the SDK call remains blocked 100 milliseconds after context cancellation,
+// the shared process is retired, affecting all sessions using that process.
 func (a *ACPAgent) SetSessionConfigSelectOption(
 	ctx context.Context,
 	key session.Key,
@@ -411,6 +413,8 @@ func (a *ACPAgent) SetSessionConfigSelectOption(
 // the ACP process exits until a later prompt recovers the session. It returns
 // the exported config validation errors when the option is not advertised or
 // has another type.
+// If the SDK call remains blocked 100 milliseconds after context cancellation,
+// the shared process is retired, affecting all sessions using that process.
 func (a *ACPAgent) SetSessionConfigBooleanOption(
 	ctx context.Context,
 	key session.Key,
@@ -493,7 +497,9 @@ func (a *ACPAgent) setSessionConfigOption(
 			Meta:      meta,
 		}
 	}
+	stopInterrupt := a.connections.interruptStalledOperation(ctx, binding.process)
 	response, err := binding.process.connection.SetSessionConfigOption(ctx, request)
+	stopInterrupt()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = errors.Join(err, ctxErr)

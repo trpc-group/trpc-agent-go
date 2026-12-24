@@ -484,6 +484,89 @@ func TestCloseSessionUnconfirmedRetiresBinding(t *testing.T) {
 	require.Nil(t, acpAgent.sessions.lookupByID(binding.id))
 	require.Equal(t, persistedID,
 		loadSessionState(t, service, invocation.Session)[stateKeys.sessionID])
+	// A response wait honors cancellation without retiring the shared process.
+	time.Sleep(2 * defaultOperationCancelGrace)
+	require.Same(t, binding.process, acpAgent.connections.currentProcess())
+}
+
+func TestPublicSessionOperationsInterruptBlockedWriteAndRecover(t *testing.T) {
+	for _, operation := range []string{"close", "select", "boolean"} {
+		operation := operation
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			marker := t.TempDir() + "/blocked"
+			acpAgent := newHelperAgentWithOptions(t, "load_session_block_read_once", io.Discard, false,
+				WithEnv("ACP_HELPER_SKIP_AUTH=1", "ACP_HELPER_BLOCK_READ_MARKER="+marker),
+				WithMetaProviderFunc(func(ctx context.Context, request MetaRequest) (map[string]any, error) {
+					if request.Operation == MetaOperationSessionClose || request.Operation == MetaOperationSessionConfigOption {
+						return map[string]any{"padding": strings.Repeat("x", 1024*1024)}, nil
+					}
+					return nil, nil
+				}),
+			)
+			service := inmemory.NewSessionService()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "blocked-operation"}
+			invocation := newSessionInvocation(t, service, key)
+			binding, err := acpAgent.acquireSession(integrationContext(t), invocation)
+			require.NoError(t, err)
+			otherKey := session.Key{AppName: "app", UserID: "other-user", SessionID: "other-session"}
+			otherInvocation := newSessionInvocation(t, service, otherKey)
+			other, err := acpAgent.acquireSession(integrationContext(t), otherInvocation)
+			require.NoError(t, err)
+			require.Same(t, binding.process, other.process)
+			requireFileEventually(t, marker)
+			state := loadSessionState(t, service, invocation.Session)
+			otherState := loadSessionState(t, service, otherInvocation.Session)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				switch operation {
+				case "close":
+					result <- acpAgent.CloseSession(ctx, key)
+				case "select":
+					result <- acpAgent.SetSessionConfigSelectOption(ctx, key, "model", "model-2")
+				case "boolean":
+					result <- acpAgent.SetSessionConfigBooleanOption(ctx, key, "read_only", true)
+				}
+			}()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(time.Second):
+				t.Fatal("public session operation did not interrupt its blocked write")
+			}
+			requireProcessDone(t, binding.process)
+			require.Nil(t, acpAgent.connections.currentProcess())
+			require.True(t, binding.retired.Load())
+			require.True(t, other.retired.Load())
+			require.Nil(t, acpAgent.sessions.lookup(key))
+			require.Nil(t, acpAgent.sessions.lookup(otherKey))
+			require.Nil(t, acpAgent.sessions.lookupByID(binding.id))
+			require.Nil(t, acpAgent.sessions.lookupByID(other.id))
+			require.Equal(t, state, loadSessionState(t, service, invocation.Session))
+			require.Equal(t, otherState, loadSessionState(t, service, otherInvocation.Session))
+			select {
+			case <-binding.promptGate:
+				binding.releasePrompt()
+			default:
+				t.Fatal("public session operation did not release its session gate")
+			}
+
+			recovered, err := acpAgent.acquireSession(integrationContext(t), invocation)
+			require.NoError(t, err)
+			require.NotSame(t, binding.process, recovered.process)
+			require.Equal(t, binding.id, recovered.id)
+			otherRecovered, err := acpAgent.acquireSession(integrationContext(t), otherInvocation)
+			require.NoError(t, err)
+			require.Same(t, recovered.process, otherRecovered.process)
+			require.Equal(t, other.id, otherRecovered.id)
+			selectOptions, ok := acpAgent.SessionConfigSelectOptions(key)
+			require.True(t, ok)
+			require.Equal(t, "model-1", selectOptions[0].CurrentValue)
+		})
+	}
 }
 
 func TestCloseSessionHonorsContextWhileWaitingForPrompt(t *testing.T) {

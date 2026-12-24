@@ -48,6 +48,7 @@ type promptDelivery struct {
 	done       chan struct{}
 
 	nextSequence   atomic.Uint64
+	queueMu        sync.Mutex
 	finishOnce     sync.Once
 	finished       atomic.Bool
 	stalled        atomic.Bool
@@ -84,10 +85,13 @@ func (d *promptDelivery) update(evt *event.Event) {
 	if d != nil {
 		d.telemetry.observe(evt)
 	}
-	if d == nil || evt == nil || d.finished.Load() {
-		if d != nil && evt != nil {
-			d.dropped.Add(1)
-		}
+	if d == nil || evt == nil {
+		return
+	}
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	if d.finished.Load() {
+		d.dropped.Add(1)
 		return
 	}
 	item := promptDeliveryItem{
@@ -137,6 +141,8 @@ func (d *promptDelivery) finish(evt *event.Event) {
 		return
 	}
 	d.finishOnce.Do(func() {
+		d.queueMu.Lock()
+		defer d.queueMu.Unlock()
 		if evt != nil {
 			d.terminal <- promptDeliveryItem{
 				sequence: d.nextSequence.Add(1),
@@ -159,8 +165,9 @@ func (d *promptDelivery) run() {
 		terminalItem *promptDeliveryItem
 	)
 	for {
-		// Observe completion before polling so an observed finish always drains
-		// everything queued before it, including the terminal event.
+		// Poll all queue heads with publication paused so a later event cannot
+		// overtake a predecessor enqueued after its queue was polled empty.
+		d.queueMu.Lock()
 		finished := d.finished.Load()
 		if updateItem == nil {
 			select {
@@ -186,6 +193,7 @@ func (d *promptDelivery) run() {
 			default:
 			}
 		}
+		d.queueMu.Unlock()
 
 		switch {
 		case terminalItem != nil &&

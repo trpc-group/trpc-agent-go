@@ -140,6 +140,9 @@ idempotent for an unmapped session. Persisted ACP session state is always
 retained for later recovery. Any error after attempting the remote close retires
 the local binding because the result is uncertain. A missing close capability or
 a request metadata failure before sending keeps the binding.
+If the SDK call is still blocked 100 milliseconds after context cancellation,
+the adapter closes stdin and retires the shared process. This also retires its
+other local Session bindings; later prompts must recover their persisted identities.
 
 `ACPAgent.Close` stops the shared process and is safe to call repeatedly or
 concurrently.
@@ -203,7 +206,9 @@ bounded delivery timeout. Complete tool-call and tool-result events use a
 separate durable delivery path and are not discarded because of a partial-event
 backlog. If a durable event cannot be delivered within its bounded timeout, the
 successful final response is replaced by an explicit delivery-incomplete
-terminal error. The final response or terminal error is attempted separately,
+terminal error. Retained events follow their publication order across both
+queues; the final response cannot overtake earlier queued events.
+The final response or terminal error is attempted separately,
 and a warning is logged when partial or terminal events are dropped.
 
 ## Session workspaces
@@ -596,6 +601,10 @@ before the request is sent also keeps the binding. If cancellation or timeout
 occurs after the request has been sent, the remote outcome is unknown, so the
 adapter retires the local binding without closing the remote session. The next
 prompt recovers the session and its complete configuration snapshot.
+If the SDK call is still blocked 100 milliseconds after cancellation, the adapter
+closes stdin and retires the shared process to release blocked writes. This also
+affects other Sessions using that process. A normal response timeout keeps the
+process available.
 
 `config_option_update` carries a complete option collection. Notifications that
 arrive while a setter is in flight can therefore add, remove, update, or reorder

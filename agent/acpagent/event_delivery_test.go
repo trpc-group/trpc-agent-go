@@ -12,6 +12,7 @@ package acpagent
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,32 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
+
+func TestPromptDeliveryPreservesPredecessorsDuringCompletion(t *testing.T) {
+	t.Parallel()
+	for iteration := 0; iteration < 20000; iteration++ {
+		out := make(chan *event.Event, 8)
+		delivery := newPromptDelivery(
+			&ACPAgent{config: processConfig{Name: "test-agent"}},
+			context.Background(), &agent.Invocation{InvocationID: "invocation-1"},
+			&acpSession{}, out, nil,
+		)
+		if iteration%2 == 0 {
+			runtime.Gosched()
+		}
+		partial := deliveryTestEvent("partial", false)
+		toolCall := deliveryToolCallTestEvent()
+		toolResult := deliveryToolResultTestEvent()
+		final := deliveryTestEvent("final", true)
+		delivery.update(partial)
+		delivery.update(toolCall)
+		delivery.update(toolResult)
+		delivery.complete(final)
+		got := collectEventsBounded(t, out)
+		require.Equal(t, []*event.Event{partial, toolCall, toolResult, final}, got, "iteration %d", iteration)
+		require.Zero(t, delivery.dropped.Load())
+	}
+}
 
 func TestPromptDeliveryFinishDuringIdleCheckDrainsEvents(t *testing.T) {
 	for _, terminal := range []string{"final", "error", "close"} {

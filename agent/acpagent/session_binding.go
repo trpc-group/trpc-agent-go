@@ -255,6 +255,8 @@ func sessionFlightKey(key session.Key, generation uint64) string {
 // error after attempting the remote close retires the local binding because its
 // outcome is uncertain. An unsupported close capability or a request metadata
 // failure before sending keeps the binding.
+// If the SDK call remains blocked 100 milliseconds after context cancellation,
+// the shared process is retired, affecting all sessions using that process.
 func (a *ACPAgent) CloseSession(ctx context.Context, key session.Key) error {
 	if a == nil {
 		return nil
@@ -1302,10 +1304,12 @@ func closeACPSession(
 	if err != nil {
 		return err
 	}
+	stopInterrupt := connections.interruptStalledOperation(ctx, process)
 	response, err := process.connection.CloseSession(ctx, acpsdk.CloseSessionRequest{
 		SessionId: sessionID,
 		Meta:      meta,
 	})
+	stopInterrupt()
 	if isUnknownSessionError(err) {
 		debugContext(
 			ctx,
@@ -1318,6 +1322,9 @@ func closeACPSession(
 		return nil
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
+		}
 		return fmt.Errorf("acpagent: close ACP session: %w", err)
 	}
 	connections.observerMeta(
