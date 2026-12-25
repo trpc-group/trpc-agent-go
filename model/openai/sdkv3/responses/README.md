@@ -102,10 +102,18 @@ are outside this contract. Unsupported Chat-specific parameters fail validation.
 A completed native `function_call` must have a name, a call ID and a string
 `arguments` field. If that string does not contain a JSON object, the adapter
 still returns the complete response, including its text and sibling calls.
-LLMAgent and the graph tools node return a tool result under the original
-call ID explaining that the tool did not run. They skip the tool and its
-callbacks. Other calls can proceed, and the model can send a corrected call
-in a later step. Direct model consumers must validate arguments before execution.
+
+LLMAgent and the graph tools node validate arguments only for calls admitted
+for local execution. If validation fails, they skip the tool and its callbacks
+and return a tool result under the original call ID explaining why the tool
+did not run. Other calls can proceed, and the model can send a corrected call
+in a later step.
+
+If an LLMAgent execution filter (`agent.WithToolExecutionFilter`) defers a
+call, the caller supplies the result. The graph tools node rejects unregistered
+tools before checking their arguments. Neither path produces a tool result
+for invalid arguments.
+Direct model consumers must validate arguments before execution.
 
 Native Responses history replays the **original string** with its tool result.
 It is not replaced with `{}` or heuristically repaired. A compatible endpoint
@@ -872,9 +880,10 @@ both the payload and its projections, the payload takes precedence.
   malformed arguments in a new or changed call fails before persistence or
   execution. Unrelated edits may preserve a malformed string from the model.
 - Editing only `Message.ToolCalls[i].Function.Arguments` changes local execution.
-  If the edited arguments are invalid, the executor skips that call and returns
-  a tool result explaining why. The next Responses request pairs that result
-  with the original native arguments using the same call ID.
+  If an admitted local call has [invalid arguments](#invalid-function-arguments),
+  the executor skips it and returns a tool result explaining why.
+  The next Responses request pairs that result with the original native
+  arguments using the same call ID.
 
 Ordinary Chat Completions responses retain their existing callback behavior.
 
