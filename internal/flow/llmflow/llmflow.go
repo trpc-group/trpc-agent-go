@@ -546,6 +546,7 @@ func ordinaryResumeEventMatches(invocation *agent.Invocation, evt *event.Event) 
 	if evt.Version != event.CurrentVersion {
 		eventKey = evt.Branch
 		// Legacy root events used the agent name as their default branch.
+		// The same branch could also contain events from other agents.
 		if key == invocation.Session.AppName && invocation.GetParentInvocation() == nil &&
 			evt.ParentInvocationID == "" && evt.Author == invocation.AgentName &&
 			eventKey == invocation.AgentName {

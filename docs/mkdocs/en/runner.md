@@ -768,6 +768,10 @@ Only the current pending round is eligible for execution during resume.
 For ordinary tool calls, the pending event must belong to the current
 execution scope. A parent's resume skips tool calls made by an `AgentTool`
 child, even when the child shares conversation history with the parent.
+For legacy events that use the root agent's name as the branch, Runner can map
+that branch to the default application scope when the author is the root agent.
+An older handoff event with the same branch and a different author is skipped
+during that resume because the branch alone cannot identify its origin.
 
 If the pending call is an `AgentTool` (static or dynamic), the child agent
 starts a new task with the call's input. It does not inherit
