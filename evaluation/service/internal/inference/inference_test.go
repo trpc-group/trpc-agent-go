@@ -20,6 +20,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/parallelagent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/evalset"
 	"trpc.group/trpc-go/trpc-agent-go/evaluation/toolmock"
@@ -27,6 +29,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -897,6 +900,150 @@ func TestInference_PrefersRootFinalResponseOverChildFinalResponse(t *testing.T) 
 	require.Len(t, result.Invocations, 1)
 	require.NotNil(t, result.Invocations[0].FinalResponse)
 	assert.Equal(t, "root answer", result.Invocations[0].FinalResponse.Content)
+}
+
+type transferModel struct {
+	replies []model.Message
+}
+
+func (*transferModel) Info() model.Info { return model.Info{Name: "test"} }
+
+func (m *transferModel) GenerateContent(context.Context, *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	// The source can resume after a transfer without producing another event.
+	if len(m.replies) > 0 {
+		ch <- &model.Response{
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: m.replies[0]}},
+		}
+		m.replies = m.replies[1:]
+	}
+	close(ch)
+	return ch, nil
+}
+
+func transferMessage(target string) model.Message {
+	return model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+		ID:   "call-" + target,
+		Type: "function",
+		Function: model.FunctionDefinitionParam{
+			Name:      "transfer_to_agent",
+			Arguments: []byte(fmt.Sprintf(`{"agent_name":%q}`, target)),
+		},
+	}}}
+}
+
+// replacingRunner keeps running the evaluation callbacks after overriding
+// the root's response. The runner emits the override after the chain returns.
+type replacingRunner struct {
+	runner.Runner
+}
+
+func (r replacingRunner) Run(ctx context.Context, userID, sessionID string, msg model.Message, opts ...agent.RunOption) (<-chan *event.Event, error) {
+	replace := func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+		if args.Invocation.AgentName != "root" {
+			return nil, nil
+		}
+		return &agent.AfterAgentResult{CustomResponse: makeFinalEvent("approved").Response}, nil
+	}
+	opts = append(opts, func(o *agent.RunOptions) {
+		for _, manager := range o.Plugins {
+			if callbacks := manager.AgentCallbacks(); callbacks != nil {
+				agent.WithContinueOnResponse(true)(callbacks)
+				callbacks.AfterAgent = append([]agent.AfterAgentCallbackStructured{replace}, callbacks.AfterAgent...)
+			}
+		}
+	})
+	return r.Runner.Run(ctx, userID, sessionID, msg, opts...)
+}
+
+func TestInference_TransferFinalResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		nested       bool
+		messagesOnly bool
+		resume       bool
+		replace      string
+		parallel     bool
+		deferred     bool
+		want         string
+	}{
+		{name: "transfer", want: "quote"},
+		{name: "messages only", messagesOnly: true, want: "quote"},
+		{name: "chained transfer", nested: true, want: "quote"},
+		{name: "intermediate summary", nested: true, replace: "manager", want: "approved"},
+		{name: "root resumes", resume: true, want: "approved"},
+		{name: "root resumes without output", resume: true, messagesOnly: true},
+		{name: "root replaces reply", replace: "root", want: "approved"},
+		{name: "filtered root summary", messagesOnly: true, replace: "root"},
+		{name: "filtered child revision", messagesOnly: true, replace: "sales"},
+		{name: "runner replaces reply", replace: "runner", want: "approved"},
+		{name: "filtered runner replacement", messagesOnly: true, replace: "runner"},
+		{name: "parallel branch", parallel: true},
+		{name: "pending approval", deferred: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rootID string
+			callbacks := agent.NewCallbacks()
+			callbacks.RegisterAfterAgent(func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+				if args.Invocation.AgentName == "root" {
+					rootID = args.Invocation.InvocationID
+				}
+				if args.Invocation.AgentName == tc.replace {
+					// A response without a chat object is filtered in messages-only mode.
+					return &agent.AfterAgentResult{CustomResponse: makeFinalEvent("approved").Response}, nil
+				}
+				return nil, nil
+			})
+			var target agent.Agent = llmagent.New("sales", llmagent.WithAgentCallbacks(callbacks),
+				llmagent.WithModel(&transferModel{replies: []model.Message{model.NewAssistantMessage("quote")}}))
+			if tc.nested {
+				target = llmagent.New("manager", llmagent.WithAgentCallbacks(callbacks),
+					llmagent.WithSubAgents([]agent.Agent{target}),
+					llmagent.WithModel(&transferModel{replies: []model.Message{transferMessage("sales")}}))
+			}
+			if tc.parallel {
+				target = parallelagent.New("group", parallelagent.WithSubAgents([]agent.Agent{target}))
+			}
+			var opts []agent.RunOption
+			if tc.messagesOnly {
+				opts = append(opts, agent.WithStreamMode(agent.StreamModeMessages))
+			}
+			replies := []model.Message{transferMessage(target.Info().Name)}
+			if tc.resume && tc.want != "" {
+				replies = append(replies, model.NewAssistantMessage("approved"))
+			}
+			if tc.deferred {
+				replies[0].ToolCalls = append(replies[0].ToolCalls, model.ToolCall{
+					ID: "approval", Type: "function",
+					Function: model.FunctionDefinitionParam{Name: "approve", Arguments: []byte("{}")},
+				})
+				opts = append(opts, agent.WithExternalTools([]tool.Tool{&declarationOnlyTool{name: "approve"}}))
+			}
+			root := llmagent.New("root", llmagent.WithAgentCallbacks(callbacks),
+				llmagent.WithModel(&transferModel{replies: replies}),
+				llmagent.WithSubAgents([]agent.Agent{target}),
+				llmagent.WithEndInvocationAfterTransfer(!tc.resume))
+			r := runner.NewRunner("evaluation-transfer", root)
+			if tc.replace == "runner" {
+				r = replacingRunner{r}
+			}
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			msg := model.NewUserMessage("pricing")
+			got, _, err := inferenceInvocation(context.Background(), r, "s", &evalset.SessionInput{UserID: "u"},
+				&evalset.Invocation{UserContent: &msg}, opts, nil)
+			require.NoError(t, err)
+			require.NotEmpty(t, rootID)
+			require.Equal(t, rootID, got.InvocationID)
+			if tc.want == "" {
+				require.Nil(t, got.FinalResponse)
+				return
+			}
+			require.NotNil(t, got.FinalResponse)
+			assert.Equal(t, tc.want, got.FinalResponse.Content)
+		})
+	}
 }
 
 func TestInference_PreservesInvocationAlignmentWhenRunnerRunFailsMidway(t *testing.T) {
