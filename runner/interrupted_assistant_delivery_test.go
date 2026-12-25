@@ -280,3 +280,177 @@ func TestRunner_CancelBlockedSendRunsEventPluginOnceOnDeliveredText(t *testing.T
 	require.Len(t, sess.Events, 2)
 	require.Equal(t, "alpha!", sess.Events[1].Choices[0].Message.Content)
 }
+
+func TestRunner_CancelPersistsDeliveredAssistantDeltaWithStateDelta(t *testing.T) {
+	tests := []struct {
+		name       string
+		runOpts    []agent.RunOption
+		sendSecond bool
+	}{
+		{
+			name:       "forwarded partial with state delta and blocked next chunk",
+			sendSecond: true,
+		},
+		{
+			name:    "StreamModeUpdates partial with state delta",
+			runOpts: []agent.RunOption{agent.WithStreamMode(agent.StreamModeUpdates)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+
+			p := &testPlugin{
+				name: "attach-state-delta",
+				reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(
+						_ context.Context,
+						_ *agent.Invocation,
+						e *event.Event,
+					) (*event.Event, error) {
+						if e != nil && e.Response != nil && e.IsPartial {
+							e.StateDelta = map[string][]byte{"step": []byte("1")}
+						}
+						return e, nil
+					})
+				},
+			}
+
+			svc := sessioninmemory.NewSessionService()
+			ag := &pacedTextStreamAgent{
+				mockAgent: mockAgent{name: "writer"},
+				input:     make(chan *event.Event),
+			}
+			r := NewRunner(
+				"app",
+				ag,
+				WithSessionService(svc),
+				WithPlugins(p),
+				WithPersistInterruptedAssistant(true),
+			)
+			defer func() {
+				require.NoError(t, r.Close())
+			}()
+
+			opts := append([]agent.RunOption{agent.WithRequestID("req-state")}, tt.runOpts...)
+			out, err := r.Run(ctx, "user", "sess-state", model.NewUserMessage("start"), opts...)
+			require.NoError(t, err)
+
+			sendPartialTextDelta(t, ctx, ag.input, ag.invocationID, "writer", "alpha")
+			wantEvents := 1
+			if tt.sendSecond {
+				first, ok := <-out
+				require.True(t, ok)
+				require.Equal(t, "alpha", first.Choices[0].Delta.Content)
+				sendPartialTextDelta(t, ctx, ag.input, ag.invocationID, "writer", " beta")
+				wantEvents = 2
+			}
+
+			mr, ok := r.(ManagedRunner)
+			require.True(t, ok)
+			require.Eventually(t, func() bool {
+				status, running := mr.RunStatus("req-state")
+				return running && status.EventCount == wantEvents
+			}, 2*time.Second, time.Millisecond)
+			require.True(t, mr.Cancel("req-state"))
+			require.Eventually(t, func() bool {
+				_, running := mr.RunStatus("req-state")
+				return !running
+			}, 4*time.Second, time.Millisecond)
+
+			for range out {
+			}
+
+			sess, err := svc.GetSession(
+				ctx,
+				session.Key{AppName: "app", UserID: "user", SessionID: "sess-state"},
+			)
+			require.NoError(t, err)
+			require.Equal(t, []byte("1"), sess.State["step"])
+			require.Len(t, sess.Events, 2)
+			require.Equal(t, "alpha", sess.Events[1].Choices[0].Message.Content)
+		})
+	}
+}
+
+func TestRunner_CancelSkipsInterruptedDeltaPromotedToPersistedReply(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+
+	p := &testPlugin{
+		name: "promote-partial-to-complete",
+		reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(
+				_ context.Context,
+				_ *agent.Invocation,
+				e *event.Event,
+			) (*event.Event, error) {
+				if e == nil || e.Response == nil || !e.IsPartial {
+					return e, nil
+				}
+				promoted := e.Clone()
+				promoted.ID = "promoted-reply"
+				promoted.Object = model.ObjectTypeChatCompletion
+				promoted.Done = true
+				promoted.IsPartial = false
+				promoted.Choices = []model.Choice{{
+					Index:   0,
+					Message: model.NewAssistantMessage("alpha complete"),
+				}}
+				return promoted, nil
+			})
+		},
+	}
+
+	svc := sessioninmemory.NewSessionService()
+	ag := &pacedTextStreamAgent{
+		mockAgent: mockAgent{name: "writer"},
+		input:     make(chan *event.Event),
+	}
+	r := NewRunner(
+		"app",
+		ag,
+		WithSessionService(svc),
+		WithPlugins(p),
+		WithPersistInterruptedAssistant(true),
+	)
+	defer func() {
+		require.NoError(t, r.Close())
+	}()
+
+	out, err := r.Run(
+		ctx,
+		"user",
+		"sess-promoted",
+		model.NewUserMessage("start"),
+		agent.WithRequestID("req-promoted"),
+	)
+	require.NoError(t, err)
+
+	sendPartialTextDelta(t, ctx, ag.input, ag.invocationID, "writer", "alpha")
+	got, ok := <-out
+	require.True(t, ok)
+	require.False(t, got.IsPartial)
+	require.Equal(t, "alpha complete", got.Choices[0].Message.Content)
+
+	mr, ok := r.(ManagedRunner)
+	require.True(t, ok)
+	require.True(t, mr.Cancel("req-promoted"))
+	require.Eventually(t, func() bool {
+		_, running := mr.RunStatus("req-promoted")
+		return !running
+	}, 4*time.Second, time.Millisecond)
+
+	for range out {
+	}
+
+	sess, err := svc.GetSession(
+		ctx,
+		session.Key{AppName: "app", UserID: "user", SessionID: "sess-promoted"},
+	)
+	require.NoError(t, err)
+	require.Len(t, sess.Events, 2)
+	require.Equal(t, "alpha complete", sess.Events[1].Choices[0].Message.Content)
+}
