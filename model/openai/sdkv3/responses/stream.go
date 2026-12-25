@@ -200,10 +200,15 @@ func completeDoneMessage(item *responses.ResponseOutputItemUnion) error {
 	if item.JSON.Status.Raw() != respjson.Omitted {
 		return nil // projectOutput validates explicit values.
 	}
+	// A map would silently merge duplicate type fields before projection.
+	original := json.RawMessage(item.RawJSON())
+	if _, err := outputItemType(original); err != nil {
+		return err
+	}
 	// The two completion events establish status. Persist only that implied
 	// field so native replay can validate this otherwise unchanged message.
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(item.RawJSON()), &fields); err != nil {
+	if err := json.Unmarshal(original, &fields); err != nil {
 		return err
 	}
 	fields["status"] = json.RawMessage(`"completed"`)

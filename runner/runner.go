@@ -35,6 +35,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/runoutcome"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/summaryrestore"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
@@ -619,6 +620,7 @@ func (r *runner) Run(
 		sessionCtx,
 		sessionRestoreFilterKey(effectiveAppName, ro),
 	)
+	sessionCtx, loadedHistory := hook.WithLoadedHistoryCapture(sessionCtx, sessionKey)
 	sess, err := r.getOrCreateSession(sessionCtx, ro, sessionKey)
 	if sessionStarted && sess != nil {
 		sessionSpan.SetAttributes(runnerSessionAttrs(sessionKey, sess)...)
@@ -697,6 +699,7 @@ func (r *runner) Run(
 		awaitUserReplyRootName,
 		awaitUserReplyLookupPath,
 	)
+	summaryview.AttachLoadedHistory(invocation, loadedHistory.History())
 	globalAfterRun.attach(invocation)
 	currentTurnSession, err := sessionroute.ResolveCurrentTurnSession(
 		execCtx,
@@ -2864,6 +2867,12 @@ func (r *runner) handleEventPersistence(
 		return true
 	}
 
+	r.enqueueAsyncAfterAppend(ctx, invocation, persistSession, agentEvent)
+	// Full-session cascade and automatic memory extraction remain separate.
+	return true
+}
+
+func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {
 	// Use EnqueueSummaryJob for true asynchronous processing.
 	// Prefer filter-specific summarization to avoid scanning all filters.
 	summaryCtx, summarySpan, summaryStarted := startRunnerLatencySpan(
@@ -2878,9 +2887,7 @@ func (r *runner) handleEventPersistence(
 			parentRequest,
 		)
 	}
-	if view, ok := summaryview.Snapshot(invocation); ok {
-		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
-	}
+	summaryCtx = summaryview.ContextForAsyncSummary(summaryCtx, invocation)
 	if err := r.sessionService.EnqueueSummaryJob(
 		summaryCtx, persistSession, agentEvent.FilterKey, false,
 	); err != nil {
@@ -2889,12 +2896,6 @@ func (r *runner) handleEventPersistence(
 	} else {
 		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
 	}
-	// Do not enqueue full-session summary here. The worker will cascade
-	// a full-session summarization after a branch update when appropriate.
-
-	// Note: Auto memory extraction is triggered once at runner completion,
-	// not here, to avoid redundant extraction calls.
-	return true
 }
 
 func shouldAppendSummaryForkResponse(agentEvent *event.Event) bool {

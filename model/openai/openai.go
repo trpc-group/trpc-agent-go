@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -37,11 +38,13 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/fileref"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modeltelemetry"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	"trpc.group/trpc-go/trpc-agent-go/internal/toolorder"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	imodel "trpc.group/trpc-go/trpc-agent-go/model/internal/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/internal/modeltailoring"
+	"trpc.group/trpc-go/trpc-agent-go/model/internal/tailoringproof"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -479,7 +482,8 @@ func New(name string, opts ...Option) *Model {
 		clientOpts = append(clientOpts, openaiopt.WithBaseURL(o.BaseURL))
 	}
 
-	clientOpts = append(clientOpts, openaiopt.WithHTTPClient(model.DefaultNewHTTPClient(o.HTTPClientOptions...)))
+	clientHTTP := model.DefaultNewHTTPClient(o.HTTPClientOptions...)
+	clientOpts = append(clientOpts, openaiopt.WithHTTPClient(clientHTTP))
 	clientOpts = append(clientOpts, o.OpenAIOptions...)
 
 	client := openai.NewClient(clientOpts...)
@@ -668,12 +672,16 @@ func (m *Model) prepareChatRequest(
 		copyRequest.Messages = prepared
 		request = &copyRequest
 	}
+	rejection := m.preTailoringRejection(ctx, request, changed)
 	// Optimize message structure for cache if enabled.
 	if m.optimizeForCache {
-		request.Messages = m.optimizeMessagesForCache(request.Messages)
+		before := request.Messages
+		request.Messages = m.optimizeMessagesForCache(before)
+		if rejection == "" && !reflect.DeepEqual(before, request.Messages) {
+			rejection = imodelrequest.PreTailoringMessagesMismatch
+		}
 	}
-	// Apply token tailoring if configured.
-	m.applyTokenTailoring(ctx, request)
+	m.applyObservedTokenTailoring(ctx, request, rejection)
 	chatRequest, opts := m.buildChatRequestWithToolControl(
 		request,
 		imodelrequest.ToolsDisabled(ctx) && !m.preserveToolsWhenDisabled,
@@ -754,10 +762,10 @@ func (m *Model) GenerateContentIter(
 	return func(yield func(*model.Response) bool) {
 		reporter := modeltelemetry.StartChat(ctx, m, request, m.chatTelemetry)
 		defer reporter.End()
-		m.runChatRequestCallback(ctx, chatRequest)
 		callOpts := opts
+		m.runChatRequestCallback(ctx, chatRequest)
 		if imodelrequest.ToolsDisabled(ctx) {
-			callOpts = m.enforceDisabledTools(chatRequest, opts)
+			callOpts = m.enforceDisabledTools(chatRequest, callOpts)
 		}
 		m.runChatRequestJSONCallback(ctx, chatRequest)
 		emit := func(resp *model.Response) bool {
@@ -804,6 +812,10 @@ func (m *Model) optimizeMessagesForCache(messages []model.Message) []model.Messa
 // applyTokenTailoring performs best-effort token tailoring if configured.
 // It uses the token tailoring strategy defined in imodel package.
 func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request) {
+	m.applyObservedTokenTailoring(ctx, request, preTailoringNotRequested)
+}
+
+func (m *Model) applyObservedTokenTailoring(ctx context.Context, request *model.Request, rejection string) {
 	// Early return if token tailoring is disabled or no messages to process.
 	if !m.enableTokenTailoring || len(request.Messages) == 0 {
 		return
@@ -819,14 +831,40 @@ func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request)
 			maxInputTokens,
 		)
 	}
-	finishObservation := modeltailoring.ObserveChanges(
-		ctx, "openai.Model", request, maxInputTokens,
-	)
-	defer finishObservation()
+	var overBudgetInputTokens int
+	var normalizedOnly bool
+	before := statecopy.Messages(request.Messages)
+	defer func() {
+		unchanged := reflect.DeepEqual(before, request.Messages)
+		if unchanged && overBudgetInputTokens == 0 {
+			return
+		}
+		record := imodelrequest.TokenTailoringRecord{
+			Provider: "openai.Model", MaxInputTokens: maxInputTokens,
+			BeforeMessages: len(before), AfterMessages: len(request.Messages),
+			OverBudgetInputTokens: overBudgetInputTokens, Unchanged: unchanged,
+			NormalizedOnly: normalizedOnly,
+		}
+		if rejection != preTailoringNotRequested {
+			record.PreTailoringRejection = rejection
+		}
+		imodelrequest.RecordTokenTailoring(ctx, record)
+	}()
 
 	// Apply token tailoring.
-	tailored, err := m.tailoringStrategy.TailorMessages(ctx, request.Messages, maxInputTokens)
+	tailoringCtx := ctx
+	// Only the exact built-in strategy owns this budget check. An arbitrary
+	// wrapper may pass different input to its embedded MiddleOut.
+	if _, builtIn := m.tailoringStrategy.(*model.MiddleOutStrategy); builtIn {
+		observer := tailoringproof.Observer{OverBudget: func(n int) { overBudgetInputTokens = n }}
+		if rejection == "" {
+			observer.Normalized = func() { normalizedOnly = true }
+		}
+		tailoringCtx = tailoringproof.WithObserver(ctx, observer)
+	}
+	tailored, err := m.tailoringStrategy.TailorMessages(tailoringCtx, request.Messages, maxInputTokens)
 	if err != nil {
+		normalizedOnly = false
 		if len(tailored) > 0 {
 			log.WarnContext(
 				ctx,
@@ -846,9 +884,9 @@ func (m *Model) applyTokenTailoring(ctx context.Context, request *model.Request)
 		return
 	}
 
-	modeltailoring.ApplyResult(
-		ctx, "openai.Model", request, tailored,
-	)
+	if !modeltailoring.ApplyResult(ctx, "openai.Model", request, tailored) {
+		normalizedOnly = false
+	}
 }
 
 // InputTokenBudget returns the same input budget used by token tailoring.

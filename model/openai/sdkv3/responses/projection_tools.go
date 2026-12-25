@@ -23,12 +23,12 @@ func reconcileProjectedToolNames(request *model.Request, before, after *model.Pr
 	var oldItems []nativeItem
 	var err error
 	if before != nil {
-		oldItems, err = responseshistory.ReadCompletedWithToolSearch(before.Payload)
+		oldItems, err = readOutputItems(before.Payload)
 		if err != nil {
 			return err
 		}
 	}
-	newItems, err := responseshistory.ReadCompletedWithToolSearch(after.Payload)
+	newItems, err := readOutputItems(after.Payload)
 	if err != nil {
 		return err
 	}
