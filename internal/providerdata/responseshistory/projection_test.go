@@ -302,3 +302,29 @@ func TestProjectorTracksClientResultsAcrossNativeRecords(t *testing.T) {
 	require.False(t, include)
 	require.NoError(t, projection.Finish())
 }
+
+func TestNativeMalformedArgumentsAreNotInventedForAnotherProtocol(t *testing.T) {
+	for _, tc := range []struct{ args, id string }{
+		{"", "item-id"}, {"{", ""}, {"[]", "item-id"}, {"null", ""},
+	} {
+		args := tc.args
+		call := map[string]string{
+			"type": "function_call", "call_id": "call", "name": "lookup", "arguments": args,
+		}
+		if tc.id != "" {
+			call["id"] = tc.id
+		}
+		raw, err := json.Marshal([]map[string]string{call})
+		require.NoError(t, err)
+		message := responsesHistory(string(raw))
+		message.ToolCalls = []model.ToolCall{{ID: "call", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(args)}}}
+		items, err := ReadCompleted(message.ProviderData.Payload)
+		require.NoError(t, err)
+		original, err := items[0].FunctionArguments()
+		require.NoError(t, err)
+		require.Equal(t, args, original)
+		_, _, err = new(Projector).ProjectMessage(message)
+		require.EqualError(t, err, `item 0: function_call "call" has invalid JSON arguments`)
+		require.Equal(t, args, string(message.ToolCalls[0].Function.Arguments))
+	}
+}

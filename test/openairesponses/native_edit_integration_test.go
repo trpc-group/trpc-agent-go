@@ -36,6 +36,10 @@ func nativeShapeCallback(mode string) model.AfterModelCallbackStructured {
 			response = response.Clone()
 		}
 		message := &response.Choices[0].Message
+		if mode == "invalid projection" {
+			message.ToolCalls[0].Function.Arguments = []byte("{")
+			return nil, nil
+		}
 		var items []sdkresponses.ResponseOutputItemUnion
 		if err := json.Unmarshal(message.ProviderData.Payload, &items); err != nil {
 			return nil, err
@@ -99,7 +103,7 @@ func nativeShapeCallback(mode string) model.AfterModelCallbackStructured {
 
 func TestNativeEditsDriveLLMAgentAndGraph(t *testing.T) {
 	for _, graphMode := range []bool{false, true} {
-		for _, mode := range []string{"remove", "remove one", "add", "text", "replacement", "invalid", "plugin"} {
+		for _, mode := range []string{"remove", "remove one", "add", "text", "replacement", "invalid", "invalid projection", "plugin"} {
 			name := "llmagent/" + mode
 			if graphMode {
 				name = "graph/" + mode
@@ -150,6 +154,15 @@ func TestNativeEditsDriveLLMAgentAndGraph(t *testing.T) {
 					return
 				}
 				require.Empty(t, callbackIsolationErrors(events))
+				if mode == "invalid projection" {
+					// Reject local execution, but replay the original native call.
+					require.Zero(t, calls.Load())
+					require.EqualValues(t, 2, transport.calls.Load())
+					<-transport.requests
+					assertCallbackIsolationContinuation(t, <-transport.requests,
+						`tool "calculator" was not executed: arguments must be a JSON object; send a corrected call`)
+					return
+				}
 				want := 1
 				if mode == "remove" {
 					want = 0
