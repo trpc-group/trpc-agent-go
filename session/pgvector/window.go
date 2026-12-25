@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	sessionwindow "trpc.group/trpc-go/trpc-agent-go/session/internal/window"
 )
 
 var _ session.WindowService = (*Service)(nil)
@@ -116,39 +117,55 @@ func (s *Service) loadWindowAnchor(
 	roles []string,
 	roleFilter map[model.Role]struct{},
 ) (*persistedWindowEntry, error) {
-	query := fmt.Sprintf(
+	baseQuery := fmt.Sprintf(
 		`SELECT se.id, se.event, se.created_at
 		FROM %s se
 		WHERE se.app_name = $1 AND se.user_id = $2
 		AND se.session_id = $3
 		AND se.deleted_at IS NULL
 		AND (se.expires_at IS NULL OR se.expires_at > $5)
-		AND se.content_text <> ''
 		AND se.event->>'id' = $4`,
 		s.tableSessionEvents,
 	)
-
-	args := []any{
+	baseArgs := []any{
 		key.AppName, key.UserID, key.SessionID,
 		anchorEventID, time.Now(),
 	}
+	query, args := baseQuery+` AND se.content_text <> ''`, baseArgs
 	if len(roles) > 0 {
-		query += fmt.Sprintf(
-			` AND se.role = ANY($%d::varchar[])`,
-			len(args)+1,
-		)
+		query += ` AND se.role = ANY($6::varchar[])`
 		args = append(args, roles)
 	}
-	query += ` ORDER BY se.created_at ASC, se.id ASC LIMIT 1`
+	query += ` ORDER BY se.created_at ASC, se.id ASC`
+	anchor, err := s.queryWindowAnchor(ctx, query, args, roleFilter, false)
+	if err != nil || anchor != nil {
+		return anchor, err
+	}
 
+	// Older parallel results can lack an index when the first result
+	// was empty. Only the requested tool event may fill that gap.
+	if len(roleFilter) > 0 {
+		if _, ok := roleFilter[model.RoleTool]; !ok {
+			return nil, nil
+		}
+		roleFilter = map[model.Role]struct{}{model.RoleTool: {}}
+	}
+	query = baseQuery + ` AND se.event->'choices'->1 IS NOT NULL
+		ORDER BY se.created_at ASC, se.id ASC`
+	return s.queryWindowAnchor(ctx, query, baseArgs, roleFilter, true)
+}
+
+func (s *Service) queryWindowAnchor(
+	ctx context.Context,
+	query string,
+	args []any,
+	roleFilter map[model.Role]struct{},
+	parallelOnly bool,
+) (*persistedWindowEntry, error) {
 	var anchor *persistedWindowEntry
-	err := s.pgClient.Query(
-		ctx,
-		func(rows *sql.Rows) error {
-			if !rows.Next() {
-				return nil
-			}
-
+	var filtered bool
+	scan := func(rows *sql.Rows) error {
+		for rows.Next() {
 			var (
 				rowID      int64
 				eventBytes []byte
@@ -158,28 +175,40 @@ func (s *Service) loadWindowAnchor(
 				return fmt.Errorf("scan event window anchor row: %w", err)
 			}
 
-			entry, ok, err := decodeWindowEntry(
-				eventBytes,
-				createdAt,
-				roleFilter,
-			)
+			entry, ok, err := decodeWindowEntry(eventBytes, createdAt, roleFilter)
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return nil
+				filtered = true
+				continue
 			}
+			if parallelOnly {
+				if !hasParallelToolResults(&entry.Event) {
+					continue
+				}
+				// An unfiltered ownership check may also read a caption
+				// attached to an otherwise empty tool result.
+				if len(roleFilter) == 0 && !sessionwindow.EventAllowed(&entry.Event, nil) {
+					continue
+				}
+			}
+			anchor = &persistedWindowEntry{rowID: rowID, entry: entry}
+			break
+		}
+		return nil
+	}
 
-			anchor = &persistedWindowEntry{
-				rowID: rowID,
-				entry: entry,
-			}
-			return nil
-		},
-		query,
-		args...,
-	)
-	if err != nil {
+	// Only a filtered first row can hide a later indexed event with the same ID.
+	if !parallelOnly {
+		if err := s.pgClient.Query(ctx, scan, query+" LIMIT 1", args...); err != nil {
+			return nil, err
+		}
+		if !filtered {
+			return anchor, nil
+		}
+	}
+	if err := s.pgClient.Query(ctx, scan, query, args...); err != nil {
 		return nil, err
 	}
 	return anchor, nil
@@ -206,6 +235,8 @@ func (s *Service) loadWindowNeighbors(
 		orderBy = `ORDER BY se.created_at ASC, se.id ASC`
 	}
 
+	// A session ID can be reused between reads. Only load neighbors
+	// while the original anchor row is still visible.
 	query := fmt.Sprintf(
 		`SELECT se.event, se.created_at
 		FROM %s se
@@ -214,7 +245,12 @@ func (s *Service) loadWindowNeighbors(
 		AND se.deleted_at IS NULL
 		AND (se.expires_at IS NULL OR se.expires_at > $6)
 		AND se.content_text <> ''
+		AND EXISTS (
+			SELECT 1 FROM %s anchor
+			WHERE anchor.id = $5 AND anchor.deleted_at IS NULL
+		)
 		AND %s`,
+		s.tableSessionEvents,
 		s.tableSessionEvents,
 		comparator,
 	)
@@ -324,6 +360,16 @@ func eventAllowedInWindow(
 	if len(roleFilter) == 0 {
 		return true
 	}
+	if _, tool := roleFilter[model.RoleTool]; tool {
+		return sessionwindow.EventAllowed(evt, roleFilter)
+	}
+	// Mixed events may be indexed under their first user or assistant
+	// message. Preserve that match for non-tool role filters.
+	if hasParallelToolResults(evt) {
+		resp := *evt.Response
+		resp.Choices = resp.Choices[:1]
+		evt = &event.Event{Response: &resp}
+	}
 	_, role, ok := extractWindowEventText(evt)
 	if !ok {
 		return false
@@ -335,50 +381,5 @@ func eventAllowedInWindow(
 func extractWindowEventText(
 	evt *event.Event,
 ) (string, model.Role, bool) {
-	if evt == nil || evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Response.Choices) == 0 {
-		return "", "", false
-	}
-
-	msg := evt.Response.Choices[0].Message
-	if len(msg.ToolCalls) > 0 {
-		return "", "", false
-	}
-
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
-		return "", "", false
-	}
-
-	text := strings.TrimSpace(msg.Content)
-	if text == "" && len(msg.ContentParts) > 0 {
-		var parts []string
-		for _, part := range msg.ContentParts {
-			if part.Text == nil {
-				continue
-			}
-			partText := strings.TrimSpace(*part.Text)
-			if partText == "" {
-				continue
-			}
-			parts = append(parts, partText)
-		}
-		text = strings.TrimSpace(strings.Join(parts, "\n"))
-	}
-	if text == "" {
-		return "", "", false
-	}
-	if role == model.RoleTool {
-		toolName := strings.TrimSpace(msg.ToolName)
-		if toolName != "" {
-			text = toolName + ": " + text
-		}
-	}
-	return text, role, true
+	return sessionwindow.ExtractEventText(evt)
 }

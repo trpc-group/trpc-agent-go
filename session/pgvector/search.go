@@ -207,7 +207,7 @@ func (s *Service) queryEventSearchResults(
 				resultText := strings.TrimSpace(contentText)
 				resultRole := model.Role(role)
 				if resultText == "" || resultRole == "" {
-					if fallbackText, fallbackRole := extractEventText(&evt); resultText == "" {
+					if fallbackText, fallbackRole := s.indexBaseText(&evt); resultText == "" {
 						resultText = fallbackText
 						if resultRole == "" {
 							resultRole = fallbackRole
@@ -583,57 +583,22 @@ func compactRoles(roles []model.Role) []string {
 	return out
 }
 
-// updateEventEmbedding updates the matching persisted
-// event row with embedding data. Matching by event
-// identity avoids writing an embedding back to the wrong
-// row when multiple events are persisted concurrently.
+// Bind writeback to the original insert. A recreated session can reuse
+// the same session key and logical event ID while indexing is in flight.
 func (s *Service) updateEventEmbedding(
 	ctx context.Context,
 	sess *session.Session,
-	evt *event.Event,
+	rowID int64,
 	contentText string,
 	role string,
 	emb []float64,
 ) error {
 	vector := pgvector.NewVector(toFloat32(emb))
 
-	matchExpr := `event = $7::jsonb`
-	matchValue := any("")
-	if evt != nil {
-		switch {
-		case evt.ID != "":
-			matchExpr = `event->>'id' = $7`
-			matchValue = evt.ID
-		}
-	}
-	if matchValue == "" {
-		eventBytes, err := json.Marshal(evt)
-		if err != nil {
-			return fmt.Errorf(
-				"marshal event matcher failed: %w",
-				err,
-			)
-		}
-		matchValue = string(eventBytes)
-	}
-
 	updateSQL := fmt.Sprintf(
-		`UPDATE %s SET `+
-			`content_text = $1, `+
-			`role = $2, `+
-			`embedding = $3 `+
-			`WHERE id = (`+
-			`  SELECT id FROM %s `+
-			`  WHERE app_name = $4 `+
-			`  AND user_id = $5 `+
-			`  AND session_id = $6 `+
-			`  AND embedding IS NULL `+
-			`  AND deleted_at IS NULL `+
-			`  AND `+matchExpr+` `+
-			`  ORDER BY created_at DESC `+
-			`  LIMIT 1`+
-			`)`,
-		s.tableSessionEvents,
+		`UPDATE %s SET content_text = $1, role = $2, embedding = $3
+		WHERE id = $7 AND app_name = $4 AND user_id = $5 AND session_id = $6
+		AND embedding IS NULL AND deleted_at IS NULL`,
 		s.tableSessionEvents,
 	)
 
@@ -641,7 +606,7 @@ func (s *Service) updateEventEmbedding(
 		ctx, updateSQL,
 		contentText, role, vector,
 		sess.AppName, sess.UserID, sess.ID,
-		matchValue,
+		rowID,
 	)
 	if err != nil {
 		return fmt.Errorf(
