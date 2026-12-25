@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
+	cubesandboxexec "trpc.group/trpc-go/trpc-agent-go/codeexecutor/cubesandbox"
 	e2bexec "trpc.group/trpc-go/trpc-agent-go/codeexecutor/e2b"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor/jupyter"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor/local"
@@ -36,7 +37,7 @@ import (
 func main() {
 	// Parse command line arguments
 	modelName := flag.String("model", "deepseek-v4-flash", "Model name to use")
-	executorKind := flag.String("executor", "local", "Code executor backend: local or jupyter")
+	executorKind := flag.String("executor", "local", "Code executor backend: local, e2b, cubesandbox, or jupyter")
 	flag.Parse()
 
 	fmt.Printf("🚀 Code Execution Tool Demo\n")
@@ -107,6 +108,14 @@ func (c *codeExecChat) setup(_ context.Context) error {
 			return fmt.Errorf("e2b executor: %w", err)
 		}
 		executor = e2be
+		c.cleanup = e2be.Close
+	case "cubesandbox":
+		cbe, err := cubesandboxexec.New()
+		if err != nil {
+			return fmt.Errorf("cubesandbox executor: %w", err)
+		}
+		executor = cbe
+		c.cleanup = cbe.Close
 	case "jupyter":
 		je, err := jupyter.New(
 			jupyter.WithStartTimeout(30*time.Second),
@@ -118,7 +127,7 @@ func (c *codeExecChat) setup(_ context.Context) error {
 		executor = je
 		c.cleanup = je.Close
 	default:
-		return fmt.Errorf("unknown -executor=%q (supported: local, jupyter)", c.executorKind)
+		return fmt.Errorf("unknown -executor=%q (supported: local, e2b, cubesandbox, jupyter)", c.executorKind)
 	}
 
 	// Create code execution tool
