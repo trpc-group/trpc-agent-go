@@ -861,6 +861,14 @@ func (c interruptDeadlineContext) Err() error {
 }
 
 func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
+	runDeadlineReplacementIdentityTest(t, false)
+}
+
+func TestRunner_InterruptRalphDeadlineReplacementIdentity(t *testing.T) {
+	runDeadlineReplacementIdentityTest(t, true)
+}
+
+func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
 	for _, clone := range []bool{false, true} {
 		for _, afterCleanup := range []bool{false, true} {
 			clone, afterCleanup := clone, afterCleanup
@@ -922,11 +930,20 @@ func TestRunner_InterruptDeadlineReplacementIdentity(t *testing.T) {
 						yield(resp)
 					}
 				}}
+				opts := []Option{
+					WithSessionService(svc),
+					WithPlugins(p),
+				}
+				if withRalph {
+					opts = append(opts, WithRalphLoop(RalphLoopConfig{
+						MaxIterations:     1,
+						CompletionPromise: "DONE",
+					}))
+				}
 				r := NewRunner(
 					"replacement",
 					llmagent.New("agent", llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(callbacks)),
-					WithSessionService(svc),
-					WithPlugins(p),
+					opts...,
 				)
 				defer r.Close()
 				ch, err := r.Run(runCtx, "user", "session", model.NewUserMessage("Q1"))

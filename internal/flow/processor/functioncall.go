@@ -640,11 +640,11 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
-	if (steer.Enabled(invocation) && receipt.IsAttached(invocation)) || appender.IsActiveFallback(ctx) {
+	if (steer.Enabled(invocation) && receipt.IsAttached(invocation)) || appender.IsActiveFallback(ctx, invocation) {
 		// Freeze both the retained Runner appender and active-steering
 		// fail-closed policy before handing the event to Runner so detached
 		// deadline persistence retains them even after invocation cleanup.
-		persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation))
+		persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
 		deadlineEvent := functionResponseEvent.Clone()
 		deadlineEvent.ID = functionResponseEvent.ID
 		var err error
@@ -824,8 +824,8 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendPerCallResultE
 	}
 	toolresultround.Mark(errorEvent, true)
 	fallbackCtx := ctx
-	if steer.Enabled(invocation) {
-		fallbackCtx = appender.WithActiveFallback(appender.Retain(ctx, invocation))
+	if steer.Enabled(invocation) || appender.IsActiveFallback(ctx, invocation) {
+		fallbackCtx = appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
 	}
 	emitErr := agent.EmitEvent(ctx, invocation, eventChan, errorEvent)
 	if emitErr != nil {
@@ -872,7 +872,7 @@ func persistFunctionResponseAfterDeadline(
 	// flight OnEvent plugin execution, snapshot reuse, and B2 probe dedup in
 	// one place. Hand it the pre-plugin event directly without re-running
 	// plugins eagerly.
-	if appender.IsActiveFallback(ctx) {
+	if appender.IsActiveFallback(ctx, invocation) {
 		activeCtx := appender.WithDedupeKey(persistCtx, originalID, originalID)
 		attached, err := appender.Invoke(activeCtx, invocation, functionResponseEvent)
 		if attached {

@@ -141,8 +141,43 @@ func TestAppender_RetainAndDedupeKey(t *testing.T) {
 	require.Same(t, base, Retain(base, nil))
 	require.Same(t, base, Retain(base, agent.NewInvocation()))
 	require.Equal(t, "plain", DedupeKey(nil, "plain"))
-	require.False(t, IsActiveFallback(nil))
-	require.False(t, IsActiveFallback(base))
-	require.True(t, IsActiveFallback(WithActiveFallback(base)))
-	require.True(t, IsActiveFallback(WithActiveFallback(nil)))
+	require.False(t, IsActiveFallback(nil, inv))
+	require.False(t, IsActiveFallback(base, inv))
+	require.False(t, IsActiveFallback(WithActiveFallback(base, nil), inv))
+	require.False(t, IsActiveFallback(WithActiveFallback(base, inv), nil))
+	require.True(t, IsActiveFallback(WithActiveFallback(base, inv), inv))
+	require.True(t, IsActiveFallback(WithActiveFallback(nil, inv), inv))
+	// Different invocation (e.g. AgentTool child) never inherits parent active fallback.
+	childInv := agent.NewInvocation()
+	parentFallbackCtx := WithActiveFallback(base, inv)
+	require.False(t, IsActiveFallback(parentFallbackCtx, childInv))
+	require.False(t, IsActiveDispatch(nil))
+	require.False(t, IsActiveDispatch(parentFallbackCtx))
+
+	// Invoke resolves authorization per caller invocation so:
+	// 1. Cloned invocations (e.g. Ralph inner iteration) sharing the root appender
+	//    still authorize when WithActiveFallback was bound to the inner invocation.
+	// 2. Child invocations inheriting a parent's context explicitly resolve false.
+	rootInv := agent.NewInvocation()
+	var dispatches []bool
+	Attach(rootInv, func(callCtx context.Context, _ *event.Event) error {
+		dispatches = append(dispatches, IsActiveDispatch(callCtx))
+		return nil
+	})
+	ralphInner := rootInv.Clone()
+	ralphCtx := WithActiveFallback(Retain(base, ralphInner), ralphInner)
+	ok, err = Invoke(ralphCtx, ralphInner, event.New(ralphInner.InvocationID, "author"))
+	require.True(t, ok)
+	require.NoError(t, err)
+	// Child invocation carrying parent's already-resolved context must overwrite to false.
+	parentDispatchedCtx := context.WithValue(ralphCtx, activeDispatchKey{}, true)
+	unrelatedChild := agent.NewInvocation()
+	Attach(unrelatedChild, func(callCtx context.Context, _ *event.Event) error {
+		dispatches = append(dispatches, IsActiveDispatch(callCtx))
+		return nil
+	})
+	ok, err = Invoke(parentDispatchedCtx, unrelatedChild, event.New(unrelatedChild.InvocationID, "author"))
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, false}, dispatches)
 }

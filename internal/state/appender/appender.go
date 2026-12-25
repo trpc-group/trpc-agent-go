@@ -91,24 +91,43 @@ type dedupeIdentity struct {
 }
 
 type activeFallbackKey struct{}
+type activeDispatchKey struct{}
 
 // WithActiveFallback freezes active-steering fail-closed fallback semantics on
-// ctx before an event is emitted so detached deadline persistence retains that
-// policy even after Runner clears invocation state on shutdown.
-func WithActiveFallback(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.WithValue(context.Background(), activeFallbackKey{}, true)
+// ctx for inv before an event is emitted so detached deadline persistence
+// retains that policy even after Runner clears invocation state on shutdown.
+// Binding to inv.InvocationID ensures child invocations (such as AgentTool
+// sub-agents) never inherit a parent's active fallback policy.
+func WithActiveFallback(ctx context.Context, inv *agent.Invocation) context.Context {
+	if inv == nil || inv.InvocationID == "" {
+		return ctx
 	}
-	return context.WithValue(ctx, activeFallbackKey{}, true)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, activeFallbackKey{}, inv.InvocationID)
 }
 
 // IsActiveFallback reports whether ctx carries frozen active-steering fallback
-// policy.
-func IsActiveFallback(ctx context.Context) bool {
+// policy authorized for inv.
+func IsActiveFallback(ctx context.Context, inv *agent.Invocation) bool {
+	if ctx == nil || inv == nil || inv.InvocationID == "" {
+		return false
+	}
+	id, _ := ctx.Value(activeFallbackKey{}).(string)
+	return id == inv.InvocationID
+}
+
+// IsActiveDispatch reports whether the enclosing Invoke call authorized active
+// steering fallback persistence for the actual invoking invocation. Root
+// appender closures (including those shared by Ralph loop inner iterations)
+// check this resolved per-call flag rather than re-comparing against the root
+// invocation ID.
+func IsActiveDispatch(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	active, _ := ctx.Value(activeFallbackKey{}).(bool)
+	active, _ := ctx.Value(activeDispatchKey{}).(bool)
 	return active
 }
 
@@ -174,17 +193,23 @@ func Invoke(
 	inv *agent.Invocation,
 	evt *event.Event,
 ) (bool, error) {
+	authorized := IsActiveFallback(ctx, inv)
+	callCtx := ctx
+	if callCtx == nil {
+		callCtx = context.Background()
+	}
+	callCtx = context.WithValue(callCtx, activeDispatchKey{}, authorized)
 	if holder, ok := agent.GetStateValue[*appenderHolder](
 		inv, StateKeyAppendEvent,
 	); ok && holder != nil {
 		if fn := holder.get(); fn != nil {
-			return true, fn(ctx, evt)
+			return true, fn(callCtx, evt)
 		}
 	}
 	if ctx != nil && inv != nil {
 		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
 			retained.invocationID == inv.InvocationID && retained.fn != nil {
-			return true, retained.fn(ctx, evt)
+			return true, retained.fn(callCtx, evt)
 		}
 	}
 	return false, nil

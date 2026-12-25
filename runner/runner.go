@@ -887,7 +887,7 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		if e == nil {
 			return nil
 		}
-		if appender.IsActiveFallback(ctx) && deduper != nil {
+		if appender.IsActiveDispatch(ctx) && deduper != nil {
 			return r.persistActiveFallbackEvent(ctx, invocation, defaultSession, e, deduper)
 		}
 		persistSession, ok := sessionroute.RouteEvent(invocation, e)

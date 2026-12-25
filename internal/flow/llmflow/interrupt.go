@@ -472,7 +472,7 @@ func (p *streamingResponseProcessor) postprocessResponse(
 		// policy before tools start so post-cleanup fallbacks never downgrade
 		// to default mode.
 		postprocessBaseCtx = contextWithRunLifetime(p.cycle.runCtx, p.ctx)
-		postprocessBaseCtx = appender.WithActiveFallback(appender.Retain(postprocessBaseCtx, p.invocation))
+		postprocessBaseCtx = appender.WithActiveFallback(appender.Retain(postprocessBaseCtx, p.invocation), p.invocation)
 	}
 	postprocessCtx := processor.WithProviderActionSource(postprocessBaseCtx, sourceID)
 	p.flow.postprocessWithLatencySpans(
