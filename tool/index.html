@@ -7227,10 +7227,11 @@ timeout disables termination; it is disabled by default. Only Streamable HTTP
 clients implementing the SDK's <code>SessionClient</code> with a nonempty session ID are
 eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
 capability receive local cleanup only. Failed initialization session cleanup
-remains owned by the SDK. When cleanup is enabled, a delayed failure from an
-older client reuses a healthy replacement established by another reconnect
-instead of retiring it again. Reuse retries do not consume configured reconnect
-attempts; each operation permits at most that same number of additional reuse
+remains owned by the SDK. Across all transports, a delayed failure from an
+older client reuses an initialized replacement established by another reconnect
+unless the SDK reports it disconnected, independently of whether cleanup is
+enabled. Reuse retries do not consume configured reconnect attempts; each
+operation permits at most that same number of additional reuse
 retries.</p>
 <p>Termination uses the client's existing HTTP headers, before-request hook,
 request handler, factory configuration, and path. It does not retry, even if
@@ -7413,17 +7414,45 @@ with <code>llmagent.WithRefreshToolSetsOnRun(true)</code> or pre-load tools with
 </span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8"></a><span class="p">)</span>
 </span></code></pre></div></td></tr></table></div>
 <p>For Streamable HTTP (including <code>streamable_http</code>), <code>tools/call</code> and <code>tools/list</code>
-can recover a confirmed expired session: a single outgoing request must carry
-the current nonempty <code>Mcp-Session-Id</code>, and the SDK must report an actual HTTP 404
-through its known status error structure. The rejected request has not executed;
-a new client initializes without the old ID and retries within the configured
-bound. Every retry is classified separately: a 404 followed by response loss stops
-immediately. Local nil or disconnected clients can also recover before dispatch.
-After an initialization failure, only the current caller's cancellation ends
-recovery early. A shared initialization failure, including another caller's
-cancellation or an initialization-attempt timeout, consumes an attempt; a live
-caller can continue within its remaining configured budget. If attempts are exhausted, the error
-retains both the operation failure and the final initialization failure.</p>
+can immediately recover a confirmed expired session when the failing SDK
+operation wrote a single HTTP request carrying the current nonempty
+<code>Mcp-Session-Id</code> and the SDK reported an actual HTTP 404 through its known status
+error structure. The rejected request has not executed; a new client initializes
+without the old ID and retries within the configured bound. Every retry is
+classified separately: a 404 followed by response loss stops immediately. Local
+nil or disconnected clients can also recover before dispatch.</p>
+<p>An operation that produces multiple HTTP writes cannot prove that the tool did
+not execute. This includes same-origin 307/308 redirects such as <code>/mcp</code>
+redirecting to <code>/mcp/</code>, <code>net/http</code> retries permitted by headers such as
+<code>Idempotency-Key</code>, and retries performed by a custom HTTP handler. The current
+call is never replayed; it returns an uncertainty error where applicable and
+marks that client generation for validation. A later independent call first
+performs a read-only <code>tools/list</code> probe. A 404 on that probe reinitializes the
+session before the later call runs, while a successful probe reuses the healthy
+session. No enclosing ACP session needs to be recreated.</p>
+<p>Validation and the tool call use one reconnection budget. Concurrent calls
+perform their own read-only probes with their own contexts; client replacement
+is serialized. Across STDIO, SSE, and Streamable HTTP, an initialized newer client
+is reused unless the SDK reports it disconnected, even when session termination
+is disabled. Validation state updates do not wait for unrelated probes or tool
+calls. A later <code>tools/list</code> validates
+the session itself without sending a separate probe. Initialization failures
+consume an attempt, and caller cancellation stops recovery. If attempts are
+exhausted, the error retains both the operation failure and the final
+initialization failure.</p>
+<p>When validation is not pending, a multi-write <code>tools/list</code> 404 also returns an
+error and marks the current generation, including when listing is the first
+operation after session expiry. <code>ToolSet.Init(ctx)</code> returns the error;
+<code>ToolSet.Tools(ctx)</code> logs the refresh failure and returns its cached tools.
+A later independent listing validates the session itself and may recover it.
+Successful initialization resets the validation mark. If a retry on the new
+generation receives another multi-write 404, it stops and marks that generation
+for a later independent validation, even if reconnection attempts remain.
+Each generation needs its own recovery evidence; the retry budget is an upper
+bound, not permission to replace a session after an ambiguous rejection.</p>
+<p>While validation is pending, a probe timeout or any error that does not confirm
+session rejection is returned before dispatching the new tool call. The marker
+remains pending until validation succeeds or the client is retired.</p>
 <p>EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
 and business errors mentioning session keywords do not trigger replacement or
 replay. <code>isError</code> tool results remain ordinary results. This restriction applies
@@ -7448,14 +7477,17 @@ client replacement.</p>
 <p>SDK v0.0.21 does not synchronize legacy SSE stream closure with <code>GetState()</code>.
 Consequently, later calls may continue to fail on a closed SSE transport without
 automatic recovery. Fixing SDK connection-state reporting is deferred; this
-ToolSet does not infer disconnection from error text. Shared recovery still uses
-the leader's context; a live waiter with no remaining attempts can fail with the
-shared initialization error.</p>
+ToolSet does not infer disconnection from error text.</p>
 <p>Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
-and per-operation HTTP traces. Missing, changed, or duplicate session headers,
-missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
-status-like errors fail closed. Custom handlers must faithfully return responses.
-User headers, hooks, handler/factory options, and cleanup settings remain intact.
+and per-operation HTTP traces. Every request written by the operation must carry
+the current session ID exactly once; missing, changed, duplicate, or unobservable
+session headers, unknown error wrappers, and handler-generated status-like errors
+fail closed. The classifier uses write-count and session-header evidence rather
+than redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404
+is never interpreted as proof of a redirect or of non-execution. Probes use the
+configured request timeout and do not share results or cancellation between
+callers. Custom handlers must faithfully return responses. User headers, hooks,
+handler/factory options, and cleanup settings remain intact.
 Explicit SDK retries, handlers, and application/model retries are independent
 and can still execute a tool more than once.</p>
 <h3 id="dynamic-mcp-tool-discovery-llmagent-option">Dynamic MCP Tool Discovery (LLMAgent Option)</h3>
@@ -10107,7 +10139,7 @@ explicitly at the right time.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 23, 2026 03:22:57 UTC">2026-12-23 03:22:57</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 25, 2026 10:04:14 UTC">2026-12-25 10:04:14</span>
   </span>
 
     
