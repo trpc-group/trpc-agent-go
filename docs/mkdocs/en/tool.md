@@ -1163,10 +1163,11 @@ timeout disables termination; it is disabled by default. Only Streamable HTTP
 clients implementing the SDK's `SessionClient` with a nonempty session ID are
 eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
 capability receive local cleanup only. Failed initialization session cleanup
-remains owned by the SDK. When cleanup is enabled, a delayed failure from an
-older client reuses a healthy replacement established by another reconnect
-instead of retiring it again. Reuse retries do not consume configured reconnect
-attempts; each operation permits at most that same number of additional reuse
+remains owned by the SDK. Across all transports, a delayed failure from an
+older client reuses an initialized replacement established by another reconnect
+unless the SDK reports it disconnected, independently of whether cleanup is
+enabled. Reuse retries do not consume configured reconnect attempts; each
+operation permits at most that same number of additional reuse
 retries.
 
 Termination uses the client's existing HTTP headers, before-request hook,
@@ -1349,9 +1350,10 @@ session. No enclosing ACP session needs to be recreated.
 
 Validation and the tool call use one reconnection budget. Concurrent calls
 perform their own read-only probes with their own contexts; client replacement
-is serialized, and an initialized newer Streamable HTTP client is reused even
-when session termination is disabled. Validation state updates do not wait for
-unrelated probes or tool calls. A later `tools/list` validates
+is serialized. Across STDIO, SSE, and Streamable HTTP, an initialized newer client
+is reused unless the SDK reports it disconnected, even when session termination
+is disabled. Validation state updates do not wait for unrelated probes or tool
+calls. A later `tools/list` validates
 the session itself without sending a separate probe. Initialization failures
 consume an attempt, and caller cancellation stops recovery. If attempts are
 exhausted, the error retains both the operation failure and the final

@@ -179,8 +179,9 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // probe; only a confirmed 404 on that probe authorizes session replacement.
 // A later tools/list performs validation itself without an extra probe.
 // Concurrent calls own their probes and contexts; replacement is serialized.
-// Streamable HTTP recovery reuses an initialized newer client even when session
-// termination is disabled. Validation updates do not wait for unrelated RPCs.
+// Recovery on all transports reuses an initialized newer client unless the SDK
+// reports it disconnected, independently of session termination settings.
+// Validation updates do not wait for unrelated RPCs.
 // Validation and the tool call use the same reconnection budget. Failed
 // initialization consumes an attempt, and caller cancellation stops recovery.
 //

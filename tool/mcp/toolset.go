@@ -731,8 +731,9 @@ func (m *mcpSessionManager) recreateSession(ctx context.Context, failedGeneratio
 
 	// A delayed failure must reuse an initialized replacement, independently of
 	// whether retiring a client also terminates its remote session.
-	if m.isStreamable() &&
-		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
+	if m.clientGeneration != failedGeneration &&
+		m.client != nil && m.connected && m.initialized &&
+		m.client.GetState() != mcp.StateDisconnected {
 		return true, nil
 	}
 
