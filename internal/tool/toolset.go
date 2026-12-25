@@ -314,12 +314,9 @@ func (t *NamedTool) Declaration() *tool.Declaration {
 		name = t.name + "_" + name
 	}
 
-	return &tool.Declaration{
-		Name:         name,
-		Description:  decl.Description,
-		InputSchema:  decl.InputSchema,
-		OutputSchema: decl.OutputSchema,
-	}
+	named := *decl
+	named.Name = name
+	return &named
 }
 
 // Original returns the underlying Tool instance wrapped by the NamedTool.
@@ -332,9 +329,18 @@ func (t *NamedTool) ToolMetadata() tool.ToolMetadata {
 	return tool.MetadataOf(t.original)
 }
 
+// MetadataOf prefers the full metadata record. A direct concurrency query
+// should preserve the original method's answer when both are available.
+func isConcurrencySafe(t tool.Tool) bool {
+	if aware, ok := t.(tool.ConcurrencyAware); ok {
+		return aware.IsConcurrencySafe()
+	}
+	return tool.MetadataOf(t).ConcurrencySafe
+}
+
 // IsConcurrencySafe delegates to the original tool.
 func (t *NamedTool) IsConcurrencySafe() bool {
-	return tool.MetadataOf(t.original).ConcurrencySafe
+	return isConcurrencySafe(t.original)
 }
 
 // ShouldDefer delegates to the original tool.

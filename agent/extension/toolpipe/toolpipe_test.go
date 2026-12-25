@@ -254,6 +254,21 @@ func TestToolPipe_BeforeModel_AugmentsSchema(t *testing.T) {
 	assert.NotNil(t, decl.InputSchema.Properties["query"])
 }
 
+func TestToolPipePreservesStrictDeclarations(t *testing.T) {
+	on, off := true, false
+	strict := &mockTool{decl: &tool.Declaration{Name: "strict", Strict: &on, InputSchema: &tool.Schema{Type: "object"}}}
+	loose := &mockTool{decl: &tool.Declaration{Name: "loose", Strict: &off, InputSchema: &tool.Schema{Type: "object"}}}
+	req := &model.Request{Tools: map[string]tool.Tool{"strict": strict, "loose": loose}}
+	tp := New(WithToolNames("strict", "loose"))
+	_, err := tp.beforeModel(context.Background(), &model.BeforeModelArgs{Request: req})
+	require.NoError(t, err)
+	require.Same(t, strict, req.Tools["strict"])
+	require.Nil(t, strict.decl.InputSchema.Properties)
+	augmented := req.Tools["loose"].Declaration()
+	require.Contains(t, augmented.InputSchema.Properties, "result_filter")
+	require.Equal(t, &off, augmented.Strict)
+}
+
 func TestToolPipe_BeforeModel_SkipsNotAllowed(t *testing.T) {
 	tp := New(WithToolNames("allowed_only"))
 

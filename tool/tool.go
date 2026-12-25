@@ -53,6 +53,11 @@ type Declaration struct {
 
 	// OutputSchema defines the expected output for the tool in JSON schema format.
 	OutputSchema *Schema `json:"outputSchema,omitempty"`
+
+	// Strict asks supporting model adapters to enable or disable strict
+	// argument generation. Nil keeps the adapter's default. The caller
+	// supplies an input schema compatible with the target provider.
+	Strict *bool `json:"strict,omitempty"`
 }
 
 // Schema represents the structure of JSON Schema used for defining arguments and responses.

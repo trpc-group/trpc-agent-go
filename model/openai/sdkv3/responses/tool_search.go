@@ -536,7 +536,7 @@ func namespaceFunctionParam(name string, decl *tool.Declaration, deferred bool) 
 	fn := responses.NamespaceToolToolFunctionParam{
 		Name:       name,
 		Parameters: parameters,
-		Strict:     openai.Bool(false),
+		Strict:     openai.Bool(strictFunction(decl)),
 	}
 	if decl.Description != "" {
 		fn.Description = openai.String(decl.Description)
@@ -1001,6 +1001,7 @@ func (m *Model) toolSearchOutputMessage(
 			Description:  decl.Description,
 			DeferLoading: true,
 			Parameters:   parameters,
+			Strict:       strictFunction(decl),
 		}
 		if fn.namespace == "" {
 			output.Tools = append(output.Tools, function)

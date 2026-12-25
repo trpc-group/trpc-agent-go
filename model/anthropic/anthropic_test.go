@@ -359,6 +359,61 @@ func Test_convertTools(t *testing.T) {
 	assert.Equal(t, "t1", params[0].OfTool.Name)
 }
 
+func TestToolStrictPerDeclaration(t *testing.T) {
+	on, off := true, false
+	tools := make(map[string]tool.Tool)
+	for name, strict := range map[string]*bool{"default": nil, "loose": &off, "strict": &on} {
+		tools[name] = stubTool{decl: &tool.Declaration{
+			Name: name, Strict: strict, InputSchema: &tool.Schema{
+				Type:       "object",
+				Properties: map[string]*tool.Schema{"id": {Ref: "#/$defs/id"}},
+				Defs:       map[string]*tool.Schema{"id": {Type: "string"}},
+				Required:   []string{"id"}, AdditionalProperties: false,
+			},
+		}}
+	}
+	raw, err := json.Marshal(convertTools(tools))
+	require.NoError(t, err)
+	var got []struct {
+		Name   string
+		Strict *bool
+		Input  json.RawMessage `json:"input_schema"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &got))
+	require.Len(t, got, 3)
+	require.NotContains(t, string(raw), `"strict":null`)
+	for _, entry := range got {
+		decl := tools[entry.Name].Declaration()
+		require.Equal(t, decl.Strict, entry.Strict)
+		if decl.Strict != nil {
+			expected, err := json.Marshal(decl.InputSchema)
+			require.NoError(t, err)
+			require.JSONEq(t, string(expected), string(entry.Input))
+		}
+	}
+}
+
+func TestStrictNoArgToolPreservesObjectShape(t *testing.T) {
+	on := true
+	for _, schema := range []*tool.Schema{nil, {AdditionalProperties: false}} {
+		params := convertTools(map[string]tool.Tool{
+			"ping": stubTool{decl: &tool.Declaration{
+				Name: "ping", Strict: &on, InputSchema: schema,
+			}},
+		})
+		body, err := json.Marshal(params)
+		require.NoError(t, err)
+		require.Contains(t, string(body), `"properties":{}`)
+		require.Contains(t, string(body), `"type":"object"`)
+		require.Contains(t, string(body), `"strict":true`)
+		if schema != nil {
+			require.Contains(t, string(body), `"additionalProperties":false`)
+			require.Empty(t, schema.Type)
+			require.Nil(t, schema.Properties)
+		}
+	}
+}
+
 func Test_convertTools_NoArgObjectSchemaUsesEmptyProperties(t *testing.T) {
 	tests := []struct {
 		name                string

@@ -1619,6 +1619,34 @@ func TestModel_convertTools(t *testing.T) {
 	assert.Empty(t, props, "expected empty properties for no-arg tool")
 }
 
+func TestChatFunctionStrictPerTool(t *testing.T) {
+	on, off := true, false
+	tools := make(map[string]tool.Tool)
+	for name, strict := range map[string]*bool{"default": nil, "loose": &off, "strict": &on} {
+		tools[name] = stubTool{decl: &tool.Declaration{
+			Name: name, Strict: strict, InputSchema: &tool.Schema{Type: "object", AdditionalProperties: false},
+		}}
+	}
+	raw, err := json.Marshal(New("dummy").convertTools(tools))
+	require.NoError(t, err)
+	var got []struct {
+		Function struct {
+			Name       string
+			Strict     *bool
+			Parameters map[string]any
+		}
+	}
+	require.NoError(t, json.Unmarshal(raw, &got))
+	require.Len(t, got, 3)
+	require.NotContains(t, string(raw), `"strict":null`)
+	for _, entry := range got {
+		fn := entry.Function
+		require.Equal(t, tools[fn.Name].Declaration().Strict, fn.Strict)
+		require.Equal(t, false, fn.Parameters["additionalProperties"])
+		require.NotContains(t, fn.Parameters, "strict")
+	}
+}
+
 func TestModel_convertTools_PreservesAnyOf(t *testing.T) {
 	schema := &tool.Schema{
 		Type: "object",
