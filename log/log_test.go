@@ -10,11 +10,14 @@
 package log_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -347,4 +350,24 @@ func findLogCallLine(t *testing.T, file string, funcName string, selector string
 
 	require.NotZero(t, line, "log call not found")
 	return line
+}
+
+func TestDefaultLoggersWriteToStderr(t *testing.T) {
+	if os.Getenv("TRPC_AGENT_LOG_STDERR_HELPER") == "1" {
+		log.Info("default-stderr-sentinel")
+		log.InfoContext(context.Background(), "context-stderr-sentinel")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDefaultLoggersWriteToStderr$")
+	cmd.Env = append(os.Environ(), "TRPC_AGENT_LOG_STDERR_HELPER=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	require.NoError(t, cmd.Run())
+	assert.NotContains(t, stdout.String(), "default-stderr-sentinel")
+	assert.NotContains(t, stdout.String(), "context-stderr-sentinel")
+	assert.Contains(t, stderr.String(), "default-stderr-sentinel")
+	assert.Contains(t, stderr.String(), "context-stderr-sentinel")
 }
