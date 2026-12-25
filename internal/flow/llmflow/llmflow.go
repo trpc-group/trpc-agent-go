@@ -43,6 +43,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytoken"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
@@ -641,12 +642,17 @@ func (f *Flow) resumePendingToolCalls(
 		return
 	}
 	resumed = true
-	if providerdata.ResponseRequestsActions(lastResp) && invocation.Session != nil {
+	nativeAction := providerdata.ResponseRequestsActions(lastResp)
+	if invocation.Session != nil && (nativeAction || !providerdata.ResponseHasData(lastResp)) {
 		invocation.Session.EventMu.RLock()
 		for i := len(invocation.Session.Events) - 1; i >= 0; i-- {
 			evt := &invocation.Session.Events[i]
 			if evt.Response == lastResp {
-				ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				if nativeAction {
+					ctx = processor.WithProviderActionSource(ctx, processor.ProviderActionSource(evt))
+				} else {
+					ctx = toolresultround.WithResumeSource(ctx, invocation.InvocationID, evt.ID)
+				}
 				break
 			}
 		}

@@ -18,6 +18,18 @@ cd examples/canceltool
 go run -race .
 ```
 
+## Continuing the conversation
+
+Send a new message in the same session to ask about progress. If the run
+stopped before both lookups returned, the model can see only saved results.
+Use `agent.WithToolResultEventPerCallEnabled(true)` on the initial run to save
+each result as it arrives. The next model request marks missing outcomes as
+unknown. These placeholders never enter the session.
+
+An [overlapping retry test](../../runner/tool_replay_test.go) shows how two
+lookups can share a tool call ID without sharing a result. Explicit resume
+can still execute the tool again.
+
 ## See also
 
 - `examples/cancelrun` (interactive context cancellation)

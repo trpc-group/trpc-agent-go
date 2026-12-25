@@ -693,21 +693,32 @@ eventChan, err := r.Run(
 eventChan, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("刚才发生了什么？"))
 ```
 
-在新的顶层用户轮次中，若沿用发起普通函数调用的 Responses 模型，LLMAgent 会按调用 ID 匹配
-已保存的结果，不会重跑这些调用。真实结果会保留，包括空结果，以及能够明确归属到调用的
-迟到结果。每个缺失结果仅在发给模型的请求中标记为“上次运行可能在结果记录前被打断，
+在新的顶层用户轮次中，LLMAgent 会保留上一轮中断的工具调用及其已保存的结果，包括空结果。
+这适用于批次内 ID 非空且唯一的普通工具调用，也适用于沿用同一 Responses 模型的原生函数调用。
+读取历史不会执行工具。每个缺失结果仅在发给模型的请求中标记为“上次运行可能在结果记录前被打断，
 执行状态未知”。Session 保留原始事件。如果之后保存了真实结果，下次请求会用它替换占位。
 模型先前的回答可能仍说结果未知，提示词缓存也可能只能复用到这处变更之前。
 
 使用自定义模型包装器时，如果发新消息仍报 `function call "..." has no tool result`，
 请检查包装器是否将 `model.ProviderDataProjector` 转发给底层 Responses 模型，以便 Runner 匹配原生调用 ID。
 使用工具命名空间时，还需要转发
-`model.ProviderDataRequestProjector` 以解析注册的工具名。Chat、`tool_search` 和其他
+`model.ProviderDataRequestProjector` 以解析注册的工具名。`tool_search` 和其他
 provider action 保持原有行为。
 
 Runner 默认合并保存并行工具的结果。如果 A 已返回、B 仍在运行，停止时整批结果还没写入
 Session，模型会看到 A 和 B 都是未知。开启 `agent.WithToolResultEventPerCallEnabled(true)`
 后，如果 A 的结果已经写入 Session，模型能看到 A 的真实结果，只有 B 标为未知。
+
+将迟到的外部结果作为新一轮输入时，LLMAgent 会把结果放在原普通工具调用之后。
+如果中间还有其他对话，本次模型请求末尾会附上一条到达通知。通知不重复结果内容，也不写入 Session。
+即使历史窗口已截掉原调用，本次输入对应的调用批次也会保留。
+
+两次查询可能复用同一工具调用 ID。同一 invocation 和 request 内，普通工具直接返回的结果归属于
+最近一次发出该 ID 的模型步骤。通过 `agent.WithResume(true)` 恢复执行的结果会额外记录原始助手事件 ID。
+如果两次执行都写入结果，Session 会保留两条事件，模型看到该调用最先写入的结果。
+对于缺少来源的旧记录或外部结果，只有在截断历史前就能确定归属时才会匹配。
+
+这条规则只影响模型看到的历史。显式重试仍可能重复产生外部副作用，建议为写操作设置幂等键。
 
 #### 中断恢复（工具优先继续执行）
 

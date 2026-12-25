@@ -33,6 +33,11 @@ This matches the common protocol order:
   - Sends the external tool result back with the original `tool_call_id`.
   - The next `runner.Run` continues the same session from that result.
 
+If another question and answer intervene before you submit a result, the next
+request preserves both turns. The result follows its call and a short notice
+at the end tells the model that the result just arrived. Only the result
+carries the tool output. The notice is local to that request.
+
 Use `agent.WithToolExecutionFilter(...)` when the tool is already registered on
 the agent and only its execution policy should change for a run.
 
