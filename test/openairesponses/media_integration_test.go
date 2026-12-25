@@ -98,9 +98,9 @@ func TestRunnerVideoToolResultAndSQLiteReplay(t *testing.T) {
 			require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
 			requests := server.requests()
 			require.Len(t, requests, 5)
-			require.Equal(t, []string{"function:render"}, toolSummary(t, requests[0]["tools"]))
-			require.Equal(t, []string{"function:render", "video_read:client"}, toolSummary(t, requests[1]["tools"]))
-			requireAppendOnlySearchRequests(t, requests[1:])
+			require.Equal(t, []string{"function:render", "video_read:client"}, toolSummary(t, requests[0]["tools"]))
+			require.NotContains(t, string(requests[0]["input"]), "input_video_reference")
+			requireAppendOnlySearchRequests(t, requests)
 			input := conversationItems(t, requests[4]["input"])
 			require.Equal(t, []string{"message:user", "function_call", "function_call_output", "message:user", "reasoning",
 				"video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output",
@@ -159,9 +159,33 @@ func TestRunnerVideoToolResultAndSQLiteReplay(t *testing.T) {
 			require.Len(t, reader.calls, 2, "replay must not decode old intervals")
 			requests = server.requests()
 			require.Len(t, requests, 6)
-			requireAppendOnlySearchRequests(t, requests[1:])
+			requireAppendOnlySearchRequests(t, requests)
 		})
 	}
+}
+
+func TestRunnerVideoFirstAttachedOnFollowUp(t *testing.T) {
+	server, srv := newSearchServer(t, messageOutput("m1", "ready"), videoRead, messageOutput("m2", "done"))
+	reader := &renderReader{}
+	a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))))
+	r := runner.NewRunner("watch", a)
+	defer r.Close()
+
+	_, failures := runSearch(t, r, model.NewUserMessage("I will send a video."))
+	require.Empty(t, failures)
+	require.Empty(t, reader.calls)
+	user := model.NewUserMessage("Inspect this clip.")
+	user.AddVideoAssetID("v1")
+	events, failures := runSearch(t, r, user)
+	require.Empty(t, failures)
+	require.Equal(t, "done", finalText(events))
+	require.Equal(t, []string{"read:v1"}, reader.calls)
+	requests := server.requests()
+	require.Len(t, requests, 3)
+	require.Equal(t, []string{"video_read:client"}, toolSummary(t, requests[0]["tools"]))
+	require.NotContains(t, string(requests[0]["input"]), "input_video_reference")
+	require.Contains(t, string(requests[1]["input"]), "input_video_reference")
+	requireAppendOnlySearchRequests(t, requests)
 }
 
 func TestRunnerUserVideoFailureAndResume(t *testing.T) {
@@ -242,7 +266,7 @@ func TestRunnerVideoReferencesStayInTheirSession(t *testing.T) {
 	require.Equal(t, []string{"read:v1"}, reader.calls)
 	requests := server.requests()
 	require.Len(t, requests, 4)
-	require.Empty(t, requests[2]["tools"])
+	require.Equal(t, []string{"video_read:client"}, toolSummary(t, requests[2]["tools"]))
 	require.NotContains(t, string(requests[2]["input"]), "input_video_reference")
 	require.NotContains(t, string(requests[3]["input"]), "video_read_call_output")
 }

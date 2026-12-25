@@ -2380,6 +2380,11 @@ msg := model.NewUserMessage("检查画面和声音是否同步，给出时间点
 msg.AddVideoAssetID("render-v1")
 ```
 
+通过 `WithClientVideoRead(reader)` 配置非空 Reader 后，适配器从首个启用工具的请求起就声明
+客户端 `video_read`，即使首轮只有文字。这样用户或工具随后提供视频时，工具列表保持不变。
+每次读取都需要请求中的用户消息或工具结果带有匹配的结构化视频引用 `AssetID`，
+并由 Reader 鉴权。指定 `FileID` 时仍走托管读取。
+
 把 `llm` 交给 `LLMAgent`，在原会话调用一次 `Runner.Run`。模型按需请求元数据和区间，
 `Reader.Metadata` 与 `Reader.Read` 分别返回视频信息、带时间戳的画面和音轨。
 客户端读取使用默认的 `store=false`。托管方式只需文件 ID，无需注册 Reader。

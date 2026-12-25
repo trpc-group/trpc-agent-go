@@ -70,12 +70,15 @@ func WithBaseURL(url string) Option {
 	}
 }
 
-// WithClientVideoRead enables client-executed video reads for explicit
-// model.Video.AssetID references. The reader must authorize each access.
-// The adapter uses stateless replay (store=false) and only declares the
-// video tool when a reference is present. Hosted FileID reads need no reader.
-// The last reader wins. Passing nil disables client video reads.
+// WithClientVideoRead declares the client video tool from the first request
+// with tools enabled, even before a video is attached. An explicit FileID
+// selects hosted reads instead. Client reads require store=false and a
+// matching model.Video.AssetID in the request. The reader must authorize
+// each access. The last reader wins. Passing nil disables client reads.
 func WithClientVideoRead(reader video.Reader) Option {
+	if isNilToolValue(reader) {
+		reader = nil
+	}
 	return func(o *options) {
 		o.videoReader = reader
 	}

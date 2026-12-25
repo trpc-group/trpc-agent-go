@@ -2448,6 +2448,12 @@ msg := model.NewUserMessage("Check audio sync and give timestamps.")
 msg.AddVideoAssetID("render-v1")
 ```
 
+With a non-nil reader, `WithClientVideoRead` declares `video_read` in client
+mode from the first request with tools enabled, even before a user or tool
+provides a video. This keeps the tool list stable when a video arrives.
+Each read requires a matching structured `AssetID` in the request and
+authorization by the reader. A `FileID` selects hosted reads instead.
+
 Pass `llm` to `LLMAgent` and call `Runner.Run` once. The model requests
 metadata or intervals as needed. `Reader.Metadata` returns source properties
 and `Reader.Read` supplies timestamped frames and audio. Client reads use

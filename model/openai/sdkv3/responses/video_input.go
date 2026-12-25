@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,9 +25,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Report a client action from the first matching request so LLMAgent's
-// tool guidance stays stable when the first result arrives. Configuring a
-// reader alone must not change ordinary text conversations.
+// Keep LLMAgent's tool guidance stable before the first asset arrives.
+// A hosted file reference selects server reads even with a reader configured.
 func (o options) builtinTools() builtinTools {
 	if o.toolSearch.mode == toolSearchClient {
 		return func(*model.Request) bool { return true }
@@ -45,12 +43,12 @@ func (o options) builtinTools() builtinTools {
 				continue
 			}
 			for _, part := range msg.ContentParts {
-				if part.Type == model.ContentTypeVideo && part.Video != nil && part.Video.AssetID != "" {
-					return true
+				if part.Type == model.ContentTypeVideo && part.Video != nil && part.Video.FileID != "" {
+					return false
 				}
 			}
 		}
-		return false
+		return true
 	}
 }
 
@@ -163,8 +161,7 @@ func (m *Model) checkClientVideo(ctx context.Context) error {
 	if modelrequest.ToolsDisabled(ctx) {
 		return errors.New("openai/responses: client video requested while tools are disabled")
 	}
-	r := reflect.ValueOf(m.videoReader)
-	if !r.IsValid() || (r.Kind() == reflect.Pointer && r.IsNil()) {
+	if m.videoReader == nil {
 		return errors.New("openai/responses: client video requires WithClientVideoRead with a non-nil reader")
 	}
 	return m.checkClientVideoStore()
@@ -188,9 +185,14 @@ func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSou
 		return nil
 	}
 	plan.videos = sources
-	switch sources.execution {
+	// Declare the capability without adding any authorized video sources.
+	execution := sources.execution
+	switch execution {
 	case "":
-		return nil
+		if m.videoReader == nil {
+			return nil
+		}
+		execution = executionClient
 	case executionClient:
 		if err := m.checkClientVideo(ctx); err != nil {
 			return err
@@ -201,8 +203,8 @@ func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSou
 		}
 	}
 	plan.addTool(param.Override[responses.ToolUnionParam](map[string]string{
-		"type": VideoReadToolName, "execution": sources.execution,
-	}), sources.execution)
+		"type": VideoReadToolName, "execution": execution,
+	}), execution)
 	return nil
 }
 

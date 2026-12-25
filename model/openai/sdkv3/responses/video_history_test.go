@@ -26,10 +26,13 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
 )
 
-func TestClientVideoPromptOnlyForReferences(t *testing.T) {
+func TestClientVideoPromptBeforeFirstReference(t *testing.T) {
 	m := New("gpt-5", WithClientVideoRead(&testVideoReader{}))
 	require.False(t, modelrequest.HasBuiltinTools(m, nil))
-	require.False(t, modelrequest.HasBuiltinTools(m, &model.Request{Messages: []model.Message{model.NewUserMessage("clip")}}))
+	text := &model.Request{Messages: []model.Message{model.NewUserMessage("clip")}}
+	require.True(t, modelrequest.HasBuiltinTools(m, text))
+	require.False(t, modelrequest.HasBuiltinTools(New("gpt-5"), text))
+	require.False(t, modelrequest.HasBuiltinTools(New("gpt-5", WithClientVideoRead((*testVideoReader)(nil))), text))
 	require.True(t, modelrequest.HasBuiltinTools(m, videoRequest()))
 	hosted := model.NewUserMessage("inspect")
 	hosted.AddVideoFileID("file-test")

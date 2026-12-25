@@ -168,8 +168,10 @@ go run ./media -file-id file-abc123 -prompt "When does the color change?"
 
 `-tool` simulates a completed media job. Only the local tool sees the
 configured file path. Its structured result goes back to the original agent.
-For video, the application supplies an opaque asset ID. Model-requested
-frames and audio are sent in subsequent Responses requests. The hosted
+With `-video` and `-tool`, the first request declares both `get_result`
+and client `video_read`. The model can read the clip only after
+`get_result` returns its structured asset reference. Subsequent requests
+keep both tools and send the requested frames and audio. The hosted
 `-file-id` mode runs without local tools.
 
 The [example reader](media/clip.go) uses `ffprobe` and `ffmpeg` from `PATH`

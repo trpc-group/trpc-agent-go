@@ -37,11 +37,43 @@ func (r *testVideoReader) Read(ctx context.Context, id string, req video.ReadReq
 	return r.read(ctx, id, req)
 }
 
+func TestClientVideoDeclarationBeforeFirstReference(t *testing.T) {
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("render a clip")}}
+	reader := WithClientVideoRead(&testVideoReader{})
+	plain := captureRequest(t, req).body
+	require.NotContains(t, plain, "tools")
+	for _, disabled := range []Option{WithClientVideoRead(nil), WithClientVideoRead((*testVideoReader)(nil))} {
+		require.Equal(t, plain, captureRequest(t, req, reader, disabled).body)
+	}
+
+	first := captureRequest(t, req, WithClientVideoRead(nil), reader).body
+	requireJSONField(t, `[{"type":"video_read","execution":"client"}]`, first["tools"])
+	require.Equal(t, plain["input"], first["input"])
+	final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req, reader).body
+	require.NotContains(t, final, "tools")
+}
+
+func TestClientVideoKeepsToolSearchDeclarationsStable(t *testing.T) {
+	opts := []Option{
+		WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) { return nil, nil }),
+		WithClientVideoRead(&testVideoReader{}),
+		WithHostedTools(WebSearch{}),
+	}
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("prepare a clip")}}
+	before := captureRequest(t, req, opts...).body["tools"].([]any)
+	require.Len(t, before, 3)
+	require.Equal(t, "tool_search", before[0].(map[string]any)["type"])
+	require.Equal(t, "client", before[0].(map[string]any)["execution"])
+	requireJSONField(t, `{"type":"video_read","execution":"client"}`, before[1])
+	requireJSONField(t, `{"type":"web_search"}`, before[2])
+	req.Messages = append(req.Messages, videoRequest().Messages...)
+	require.Equal(t, before, captureRequest(t, req, opts...).body["tools"])
+}
+
 func TestVideoReferenceWire(t *testing.T) {
 	opt := WithClientVideoRead(&testVideoReader{})
 	user := model.NewUserMessage("compare")
 	req := &model.Request{Messages: []model.Message{user}}
-	require.Nil(t, captureRequest(t, req, opt).body["tools"])
 
 	user.AddVideoFileID("file-123")
 	req.Messages[0] = user
@@ -103,6 +135,8 @@ func TestServerVideoOnlyChecksExposedTools(t *testing.T) {
 	reader := WithClientVideoRead(&testVideoReader{})
 	got := captureRequest(t, req, reader)
 	requireJSONField(t, `[{"type":"video_read","execution":"server"}]`, got.body["tools"])
+	got = captureRequest(t, req, reader, WithHostedTools(WebSearch{}))
+	requireJSONField(t, `[{"type":"video_read","execution":"server"},{"type":"web_search"}]`, got.body["tools"])
 
 	// Prior hosted search keeps its declaration even without current functions.
 	history := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
@@ -179,12 +213,15 @@ func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {
 		{"type":"input_text","text":"v1"},
 		{"type":"input_text","text":"{\"video_ids\":[\"v1\"]}"}]}`, items[6])
 
-	plain := model.NewToolMessage("call_image", "read_image", `{"asset_id":"v1","video_ids":["v1"],"type":"input_video_reference"}`)
+	plain := model.NewToolMessage("call_image", "read_image", `{"asset_id":"clip","video_ids":["clip"],"type":"input_video_reference"}`)
 	req.Messages = []model.Message{imageToolCall(), plain}
 	got = captureRequest(t, req, WithClientVideoRead(&testVideoReader{}))
 	require.Len(t, got.body["input"], 2)
 	require.Equal(t, plain.Content, got.body["input"].([]any)[1].(map[string]any)["output"])
-	require.Nil(t, got.body["tools"])
+	requireJSONField(t, `[{"type":"video_read","execution":"client"}]`, got.body["tools"])
+	_, err = New("gpt-5", WithClientVideoRead(&testVideoReader{})).CompleteProviderActions(
+		t.Context(), req, videoResponse(metadataCall))
+	require.ErrorContains(t, err, "no matching client video reference")
 }
 
 func TestParallelToolVideoIDsStayWithTheirCalls(t *testing.T) {

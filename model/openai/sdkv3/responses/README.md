@@ -126,10 +126,7 @@ size and model access against the
 
 Use one execution mode across the current message and retained history.
 Even an unread video reference limits [model switching](#switching-models).
-When tools are enabled, the adapter adds one `video_read` declaration for
-the references in the request.
-A plain text request without video history gets no video tool. Use the
-[media example](../../../../examples/openairesponses#audio-and-video)
+Use the [media example](../../../../examples/openairesponses#audio-and-video)
 to try both paths.
 
 | Source | User message | Who reads the video | Can call local functions |
@@ -154,6 +151,14 @@ msg.AddVideoAssetID("render-v1")
 ```
 
 Register the model with `LLMAgent` and pass `msg` to `Runner.Run` as usual.
+With a non-nil reader, the adapter declares `video_read` in client mode
+from the first request with tools enabled, even on a text-only turn.
+This keeps the tool list stable when a later message introduces an asset.
+A `FileID` selects server mode instead. Without a reader or a video
+reference, the adapter omits the video tool.
+
+Client reads require a matching `AssetID` in a structured video part of
+a user message or tool result in the request. An ID in text grants no access.
 The model can request metadata, a time range, frames, audio, or both.
 Implement [two methods](video/reader.go) on the application's reader.
 
