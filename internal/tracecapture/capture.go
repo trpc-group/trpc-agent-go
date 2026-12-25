@@ -316,6 +316,14 @@ func traceStepUsage(usage *model.Usage) *model.Usage {
 	}
 	out := *usage
 	out.TimingInfo = nil
+	if out.CostDetails != nil {
+		if *out.CostDetails == (model.CostDetails{}) {
+			out.CostDetails = nil
+		} else {
+			cost := *out.CostDetails
+			out.CostDetails = &cost
+		}
+	}
 	if out == (model.Usage{}) {
 		return nil
 	}
@@ -522,5 +530,15 @@ func addUsage(total *model.Usage, next *model.Usage) *model.Usage {
 	total.PromptTokensDetails.CacheCreationTokens += next.PromptTokensDetails.CacheCreationTokens
 	total.PromptTokensDetails.CacheReadTokens += next.PromptTokensDetails.CacheReadTokens
 	total.CompletionTokensDetails.ReasoningTokens += next.CompletionTokensDetails.ReasoningTokens
+	if next.CostDetails != nil && *next.CostDetails != (model.CostDetails{}) {
+		if total.CostDetails == nil {
+			total.CostDetails = &model.CostDetails{}
+		}
+		total.CostDetails.Input += next.CostDetails.Input
+		total.CostDetails.InputCachedTokens += next.CostDetails.InputCachedTokens
+		total.CostDetails.Output += next.CostDetails.Output
+		total.CostDetails.OutputReasoningTokens += next.CostDetails.OutputReasoningTokens
+		total.CostDetails.Total += next.CostDetails.Total
+	}
 	return total
 }
