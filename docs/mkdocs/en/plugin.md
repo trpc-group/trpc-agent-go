@@ -343,10 +343,13 @@ Some “after” hooks can override:
   default deadline-fallback behavior).
 - When active steering (`llmagent.WithInterruptOnUserMessage(true)`) is enabled
   on a Runner-managed `LLMAgent`, `OnEvent` errors or panics on required events
-  (model, tool, queued user, `model.interrupted`, `WithOutputKey` state updates,
-  and active-mode deadline fallback persistence) **fail closed** even when no
-  user message is enqueued: inference stops and Runner never falls back to
-  persisting the unredacted original event.
+  (initial/seeded inputs, model, tool, queued user, interrupted drafts,
+  `model.interrupted`, `WithOutputKey` state updates, and active-mode deadline
+  fallback persistence) **fail closed** even when no user message is enqueued:
+  inference stops and Runner never falls back to persisting the unredacted
+  original event. For the active-mode Run-deadline fallback retry contract
+  (Scheme A `%w` vs `errors.Join` examples) and `AppendEventHook` boundaries,
+  see the [Steering guide](steering.md).
 
 ### Concurrency (important)
 
@@ -394,14 +397,16 @@ the appropriate time in the caller.
   queued follow-ups or calling the model again.
   Under active steering (`llmagent.WithInterruptOnUserMessage(true)`), plugins
   may redact display fields (such as text `Content` or tool `Arguments`), but
-  must not strip required history payloads, alter committed tool call
-  IDs/types/names, strip or mutate committed native `ProviderData` or its
-  source extension (editing `ProviderData.Payload` belongs in `AfterModel`
-  before commit), remove mandatory `WithOutputKey` state keys, collide a public
-  event ID with an existing session event, or alter non-empty correlation
-  fields on `model.interrupted` (all of which fail closed); if a plugin strips
-  the `consumed` extension from an otherwise valid queued user message, Runner
-  restores that control marker automatically.
+  must not strip required history payloads, alter any `Choice` role, inject or
+  alter tool calls/results (`ID`/type/name/order), inject or mutate native
+  `ProviderData` or its source extension (editing `ProviderData.Payload`
+  belongs in `AfterModel` before commit), remove mandatory `WithOutputKey`
+  state keys, clear or collide a public event ID with an existing session
+  event, or alter correlation fields on `model.interrupted` (including forging
+  an originally empty field)—all of which fail closed. If a plugin strips the
+  `consumed` extension from an otherwise valid queued user message, Runner
+  restores that control marker automatically, whereas mutating it to a
+  conflicting status (such as `pending`) or invalid JSON fails closed.
 
 ### Runner completion hooks
 
