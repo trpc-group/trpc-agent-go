@@ -1047,6 +1047,11 @@ history even after the model sends a corrected call. During a rolling upgrade
 or rollback, route affected sessions to compatible readers while the original
 call remains in the replayed history.
 
+Resume Graph checkpoints with pending Responses tool calls only on workers
+that validate arguments before running tool callbacks. Older workers may
+run callbacks or execute tools with malformed arguments. Before a full
+rollback, let compatible workers finish processing these calls.
+
 This adapter requires a root module version containing `Message.ProviderData` and
 `Info.ProviderDataProtocol`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
