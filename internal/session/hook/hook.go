@@ -13,6 +13,7 @@ package hook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -35,16 +36,18 @@ const (
 // and fallback revocation under one mutex. The mutex guards only state
 // transitions; user hooks and storage I/O always execute outside the lock.
 type AppendAttemptProbe struct {
-	targetSess    *session.Session
-	targetEvt     *event.Event
-	targetKey     session.Key
-	targetEventID string
+	targetSess        *session.Session
+	targetEvt         *event.Event
+	targetKey         session.Key
+	targetEventID     string
+	requiredStateKeys []string
 
-	mu        sync.Mutex
-	observed  bool
-	hookDone  bool
-	reentered bool
-	state     uint32 // attemptPending -> attemptEntered | attemptRevoked
+	mu            sync.Mutex
+	observed      bool
+	hookDone      bool
+	reentered     bool
+	state         uint32 // attemptPending -> attemptEntered | attemptRevoked
+	validationErr error
 }
 
 type appendAttemptProbeKey struct{}
@@ -116,6 +119,56 @@ func bindAppendAttemptProbe(
 	}
 	p.reentered = true
 	return p, false, nil
+}
+
+// SetRequiredStateKeys configures explicit mandatory StateDelta keys that must
+// still be present on the actual event passed to final storage.
+func (p *AppendAttemptProbe) SetRequiredStateKeys(keys ...string) {
+	if p == nil || len(keys) == 0 {
+		return
+	}
+	p.requiredStateKeys = append([]string(nil), keys...)
+}
+
+// ValidationErr returns the pre-final validation failure recorded on this
+// probe, if any. Callers check this alongside EnteredFinal so outer hooks that
+// swallow next() errors cannot turn a rejected write into success.
+func (p *AppendAttemptProbe) ValidationErr() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.validationErr
+}
+
+func (p *AppendAttemptProbe) validateBeforeFinal(
+	c *session.AppendEventContext,
+) error {
+	if p == nil || len(p.requiredStateKeys) == 0 {
+		return nil
+	}
+	for _, key := range p.requiredStateKeys {
+		if c == nil || c.Event == nil {
+			err := fmt.Errorf("required state key missing before storage: %s", key)
+			p.recordValidationErr(err)
+			return err
+		}
+		if _, ok := c.Event.StateDelta[key]; !ok {
+			err := fmt.Errorf("required state key missing before storage: %s", key)
+			p.recordValidationErr(err)
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *AppendAttemptProbe) recordValidationErr(err error) {
+	p.mu.Lock()
+	if p.validationErr == nil {
+		p.validationErr = err
+	}
+	p.mu.Unlock()
 }
 
 func (p *AppendAttemptProbe) markHookDone() {
@@ -197,6 +250,9 @@ func RunAppendEventHooks(
 		if probe != nil {
 			origFinal := final
 			final = func(c *session.AppendEventContext, next func() error) error {
+				if err := probe.validateBeforeFinal(c); err != nil {
+					return err
+				}
 				if !probe.tryEnterFinal() {
 					return ErrAppendAttemptRevoked
 				}

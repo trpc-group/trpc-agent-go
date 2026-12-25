@@ -10,6 +10,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
@@ -29,6 +31,7 @@ import (
 const (
 	interruptedAssistantReasonUserInput = "user_input"
 	stateKeyRequiredInitialEvents       = "__steer_required_initial_events__"
+	providerActionSourceExtKey          = "trpc.provider_action.source_event.v1"
 )
 
 type requiredInitialEvent struct {
@@ -290,27 +293,55 @@ func (r *runner) persistSteeredAssistantEvent(
 	return nil
 }
 
+type expectedToolCall struct {
+	id       string
+	callType string
+	name     string
+}
+
+type expectedToolResult struct {
+	toolID   string
+	toolName string
+}
+
+type expectedProviderRecord struct {
+	choiceIndex int
+	protocol    string
+	modelName   string
+	payload     []byte
+}
+
 // steerEventReceipt captures pre-plugin requirements and fail-closed
 // settlement state for one Runner event when active steering is enabled. It is
 // nil for default queued-mode runs, leaving their notification and persistence
 // rules unchanged.
 type steerEventReceipt struct {
-	invocation                 *agent.Invocation
-	id                         string
-	originalRequiresCompletion bool
-	needsPersistence           bool
-	needsHistory               bool
-	expectedRole               model.Role
-	expectedToolCallIDs        []string
-	expectedToolResultIDs      []string
-	isModelInterrupted         bool
-	isQueuedUserMessage        bool
-	queuedUserExtRaw           json.RawMessage
-	originalResponseID         string
-	required                   bool
-	claimed                    bool
-	settled                    bool
-	legacyNotified             bool
+	invocation                   *agent.Invocation
+	id                           string
+	originalRequiresCompletion   bool
+	needsPersistence             bool
+	needsHistory                 bool
+	expectedRole                 model.Role
+	expectedToolCalls            []expectedToolCall
+	expectedToolResults          []expectedToolResult
+	requiresNativeActionRequest  bool
+	expectedProviderRecords      []expectedProviderRecord
+	expectedProviderActionSource string
+	expectedStateKeys            []string
+	expectedStateValues          map[string][]byte
+	isModelInterrupted           bool
+	isQueuedUserMessage          bool
+	queuedUserExtRaw             json.RawMessage
+	originalRequestID            string
+	originalInvocationID         string
+	originalParentInvocationID   string
+	originalBranch               string
+	originalFilterKey            string
+	originalResponseID           string
+	required                     bool
+	claimed                      bool
+	settled                      bool
+	legacyNotified               bool
 }
 
 // claimSteeredEvent claims any pending receipt for evt before running draft
@@ -329,9 +360,10 @@ func (r *runner) claimSteeredEvent(
 		originalRequiresCompletion: evt.RequiresCompletion,
 		needsPersistence:           r.shouldPersistEvent(evt),
 		needsHistory:               eventRequiresSessionHistory(evt),
+		expectedStateKeys:          receipt.RequiredStateKeys(loop.invocation, evt.ID),
 		claimed:                    receipt.Claim(loop.invocation, evt.ID),
 	}
-	sr.required = evt.RequiresCompletion || sr.needsPersistence
+	sr.required = evt.RequiresCompletion || sr.needsPersistence || len(sr.expectedStateKeys) > 0
 	snapshotEventExpectations(sr, evt)
 	return sr
 }
@@ -344,6 +376,11 @@ func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
 	if evt == nil {
 		return
 	}
+	sr.originalRequestID = evt.RequestID
+	sr.originalInvocationID = evt.InvocationID
+	sr.originalParentInvocationID = evt.ParentInvocationID
+	sr.originalBranch = evt.Branch
+	sr.originalFilterKey = evt.FilterKey
 	if evt.Response != nil {
 		sr.originalResponseID = evt.Response.ID
 		sr.isModelInterrupted = evt.Object == model.ObjectTypeModelInterrupted
@@ -351,6 +388,9 @@ func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
 	if raw, ok := evt.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok && len(raw) > 0 {
 		sr.isQueuedUserMessage = true
 		sr.queuedUserExtRaw = append(json.RawMessage(nil), raw...)
+	}
+	if source, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey); err == nil && ok && source != "" {
+		sr.expectedProviderActionSource = source
 	}
 	if !sr.needsHistory {
 		return
@@ -361,15 +401,38 @@ func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
 			sr.expectedRole = evt.Choices[0].Delta.Role
 		}
 	}
+	snapshotToolAndProviderExpectations(sr, evt)
+}
+
+func snapshotToolAndProviderExpectations(sr *steerEventReceipt, evt *event.Event) {
 	if evt.IsToolCallResponse() && len(evt.Choices) > 0 {
 		for _, tc := range evt.Choices[0].Message.ToolCalls {
-			sr.expectedToolCallIDs = append(sr.expectedToolCallIDs, tc.ID)
+			sr.expectedToolCalls = append(sr.expectedToolCalls, expectedToolCall{
+				id:       tc.ID,
+				callType: tc.Type,
+				name:     tc.Function.Name,
+			})
 		}
 	}
 	if evt.IsToolResultResponse() {
 		for _, ch := range evt.Choices {
-			sr.expectedToolResultIDs = append(sr.expectedToolResultIDs, ch.Message.ToolID)
+			sr.expectedToolResults = append(sr.expectedToolResults, expectedToolResult{
+				toolID:   ch.Message.ToolID,
+				toolName: ch.Message.ToolName,
+			})
 		}
+	}
+	sr.requiresNativeActionRequest = providerdata.ResponseRequestsActions(evt.Response)
+	for i, ch := range evt.Choices {
+		if ch.Message.ProviderData == nil {
+			continue
+		}
+		sr.expectedProviderRecords = append(sr.expectedProviderRecords, expectedProviderRecord{
+			choiceIndex: i,
+			protocol:    ch.Message.ProviderData.Protocol,
+			modelName:   ch.Message.ProviderData.Model,
+			payload:     bytes.Clone(ch.Message.ProviderData.Payload),
+		})
 	}
 }
 
@@ -549,7 +612,8 @@ func (sr *steerEventReceipt) persistenceContext(
 	if sr == nil {
 		return ctx
 	}
-	return appender.WithDedupeKey(ctx, eventID, sr.id)
+	ctx = appender.WithDedupeKey(ctx, eventID, sr.id)
+	return withSteerPersistPolicy(ctx, sr.needsPersistence, sr.expectedStateKeys)
 }
 
 func (sr *steerEventReceipt) accept(evt *event.Event) bool {
@@ -574,21 +638,15 @@ func (sr *steerEventReceipt) accept(evt *event.Event) bool {
 
 func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 	if sr.isModelInterrupted {
-		if evt.Response == nil ||
-			evt.Object != model.ObjectTypeModelInterrupted ||
-			evt.Done ||
-			evt.IsPartial ||
-			len(evt.Choices) > 0 ||
-			evt.Error != nil {
-			return fmt.Errorf("plugin corrupted model.interrupted control event: %s", sr.id)
-		}
-		if evt.Response.ID == "" && sr.originalResponseID != "" {
-			evt.Response.ID = sr.originalResponseID
-		}
-		return nil
+		return sr.validateModelInterruptedAfterPlugins(evt)
 	}
 	if sr.needsHistory {
 		if err := sr.validateEventHistoryShape(evt, "plugin"); err != nil {
+			return err
+		}
+	}
+	if len(sr.expectedStateKeys) > 0 {
+		if err := sr.validateStateKeysAfterPlugins(evt); err != nil {
 			return err
 		}
 	}
@@ -603,6 +661,71 @@ func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 	return nil
 }
 
+func (sr *steerEventReceipt) validateModelInterruptedAfterPlugins(evt *event.Event) error {
+	if evt.ID == "" ||
+		evt.Response == nil ||
+		evt.Object != model.ObjectTypeModelInterrupted ||
+		evt.Done ||
+		evt.IsPartial ||
+		len(evt.Choices) > 0 ||
+		evt.Error != nil {
+		return fmt.Errorf("plugin corrupted model.interrupted control event: %s", sr.id)
+	}
+	for _, field := range []struct {
+		got      *string
+		original string
+		name     string
+	}{
+		{&evt.RequestID, sr.originalRequestID, "request_id"},
+		{&evt.InvocationID, sr.originalInvocationID, "invocation_id"},
+		{&evt.ParentInvocationID, sr.originalParentInvocationID, "parent_invocation_id"},
+		{&evt.Branch, sr.originalBranch, "branch"},
+		{&evt.FilterKey, sr.originalFilterKey, "filter_key"},
+		{&evt.Response.ID, sr.originalResponseID, "response_id"},
+	} {
+		if err := enforceCorrelationField(field.got, field.original, field.name, sr.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enforceCorrelationField(got *string, original, name, eventID string) error {
+	if original == "" {
+		return nil
+	}
+	if *got == "" {
+		*got = original
+		return nil
+	}
+	if *got != original {
+		return fmt.Errorf(
+			"plugin altered model.interrupted %s for event %s from %q to %q",
+			name,
+			eventID,
+			original,
+			*got,
+		)
+	}
+	return nil
+}
+
+func (sr *steerEventReceipt) validateStateKeysAfterPlugins(evt *event.Event) error {
+	sr.expectedStateValues = make(map[string][]byte, len(sr.expectedStateKeys))
+	for _, key := range sr.expectedStateKeys {
+		val, ok := evt.StateDelta[key]
+		if !ok {
+			return fmt.Errorf("plugin removed required state key %q for event: %s", key, sr.id)
+		}
+		if val == nil {
+			sr.expectedStateValues[key] = nil
+		} else {
+			sr.expectedStateValues[key] = bytes.Clone(val)
+		}
+	}
+	return nil
+}
+
 func (sr *steerEventReceipt) validateEventHistoryShape(
 	evt *event.Event,
 	stage string,
@@ -610,34 +733,88 @@ func (sr *steerEventReceipt) validateEventHistoryShape(
 	if !eventRequiresSessionHistory(evt) {
 		return fmt.Errorf("%s stripped required history content for event: %s", stage, sr.id)
 	}
-	if sr.expectedRole != "" {
-		if len(evt.Choices) == 0 {
-			return fmt.Errorf("%s stripped choices for event: %s", stage, sr.id)
-		}
-		role := evt.Choices[0].Message.Role
-		if role == "" {
-			role = evt.Choices[0].Delta.Role
-		}
-		if role != sr.expectedRole {
-			return fmt.Errorf(
-				"%s changed event %s role from %q to %q",
-				stage,
-				sr.id,
-				sr.expectedRole,
-				role,
-			)
-		}
+	if err := sr.validateRole(evt, stage); err != nil {
+		return err
 	}
-	if len(sr.expectedToolCallIDs) > 0 && !matchesToolCallIDs(evt, sr.expectedToolCallIDs) {
-		return fmt.Errorf("%s corrupted tool call IDs for event: %s", stage, sr.id)
+	if len(sr.expectedToolCalls) > 0 && !matchesToolCalls(evt, sr.expectedToolCalls) {
+		return fmt.Errorf("%s corrupted tool calls for event: %s", stage, sr.id)
 	}
-	if len(sr.expectedToolResultIDs) > 0 && !matchesToolResultIDs(evt, sr.expectedToolResultIDs) {
-		return fmt.Errorf("%s corrupted tool result IDs for event: %s", stage, sr.id)
+	if len(sr.expectedToolResults) > 0 && !matchesToolResults(evt, sr.expectedToolResults) {
+		return fmt.Errorf("%s corrupted tool results for event: %s", stage, sr.id)
+	}
+	return sr.validateProviderIdentity(evt, stage)
+}
+
+func (sr *steerEventReceipt) validateRole(evt *event.Event, stage string) error {
+	if sr.expectedRole == "" {
+		return nil
+	}
+	if len(evt.Choices) == 0 {
+		return fmt.Errorf("%s stripped choices for event: %s", stage, sr.id)
+	}
+	role := evt.Choices[0].Message.Role
+	if role == "" {
+		role = evt.Choices[0].Delta.Role
+	}
+	if role != sr.expectedRole {
+		return fmt.Errorf(
+			"%s changed event %s role from %q to %q",
+			stage,
+			sr.id,
+			sr.expectedRole,
+			role,
+		)
 	}
 	return nil
 }
 
-func matchesToolCallIDs(evt *event.Event, expected []string) bool {
+func (sr *steerEventReceipt) validateProviderIdentity(evt *event.Event, stage string) error {
+	if sr.requiresNativeActionRequest && !providerdata.ResponseRequestsActions(evt.Response) {
+		return fmt.Errorf("%s corrupted native action request for event: %s", stage, sr.id)
+	}
+	for _, exp := range sr.expectedProviderRecords {
+		if exp.choiceIndex >= len(evt.Choices) {
+			return fmt.Errorf("%s stripped choice %d provider data for event: %s", stage, exp.choiceIndex, sr.id)
+		}
+		got := evt.Choices[exp.choiceIndex].Message.ProviderData
+		if got == nil ||
+			got.Protocol != exp.protocol ||
+			got.Model != exp.modelName ||
+			!providerPayloadEquivalent(exp.payload, got.Payload) {
+			return fmt.Errorf("%s corrupted provider data identity for event: %s", stage, sr.id)
+		}
+	}
+	if sr.expectedProviderActionSource != "" {
+		got, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey)
+		if err != nil || !ok || got != sr.expectedProviderActionSource {
+			return fmt.Errorf("%s corrupted provider action source for event: %s", stage, sr.id)
+		}
+	}
+	return nil
+}
+
+// providerPayloadEquivalent checks whether two opaque ProviderData JSON
+// payloads are byte-equal or differ only in insignificant JSON whitespace.
+// Using json.Compact preserves large integer literals and duplicate keys
+// verbatim without float64 conversion.
+func providerPayloadEquivalent(expected, actual []byte) bool {
+	if len(actual) == 0 || !json.Valid(actual) {
+		return false
+	}
+	if bytes.Equal(expected, actual) {
+		return true
+	}
+	var expBuf, actBuf bytes.Buffer
+	if err := json.Compact(&expBuf, expected); err != nil {
+		return false
+	}
+	if err := json.Compact(&actBuf, actual); err != nil {
+		return false
+	}
+	return bytes.Equal(expBuf.Bytes(), actBuf.Bytes())
+}
+
+func matchesToolCalls(evt *event.Event, expected []expectedToolCall) bool {
 	if evt == nil || !evt.IsToolCallResponse() || len(evt.Choices) == 0 {
 		return false
 	}
@@ -645,20 +822,26 @@ func matchesToolCallIDs(evt *event.Event, expected []string) bool {
 	if len(calls) != len(expected) {
 		return false
 	}
-	for i, id := range expected {
-		if calls[i].ID != id {
+	for i, exp := range expected {
+		if calls[i].ID != exp.id ||
+			calls[i].Type != exp.callType ||
+			calls[i].Function.Name != exp.name {
 			return false
 		}
 	}
 	return true
 }
 
-func matchesToolResultIDs(evt *event.Event, expected []string) bool {
+func matchesToolResults(evt *event.Event, expected []expectedToolResult) bool {
 	if evt == nil || !evt.IsToolResultResponse() || len(evt.Choices) != len(expected) {
 		return false
 	}
-	for i, id := range expected {
-		if evt.Choices[i].Message.ToolID != id {
+	for i, exp := range expected {
+		msg := evt.Choices[i].Message
+		if msg.ToolID != exp.toolID {
+			return false
+		}
+		if exp.toolName != "" && msg.ToolName != exp.toolName {
 			return false
 		}
 	}
@@ -704,8 +887,29 @@ func (r *runner) persistAgentEventForLoop(
 		}
 		loop.verifiedInitialInputs = true
 	}
+	targetSession := persistSession
+	if targetSession == nil {
+		targetSession = loop.sess
+	}
+	// Freeze post-plugin public identity and target session before AppendEvent
+	// so readback checks the exact frozen snapshot and pre-existing ID
+	// collisions are rejected before writing.
+	publicID := agentEvent.ID
+	expectedReqID := agentEvent.RequestID
+	expectedInvID := agentEvent.InvocationID
+	if steerReceipt != nil && steerReceipt.needsHistory && !loop.persistenceDeduper().isPersisted(steerReceipt.id) {
+		if publicID == "" {
+			steer.Fail(loop.invocation, fmt.Errorf("required history event missing public ID: %s", steerReceipt.id))
+			return false, false, nil
+		}
+		if sessionHasEventID(targetSession, publicID) {
+			steer.Fail(loop.invocation, fmt.Errorf("required history event public ID collides with existing session event: %s", publicID))
+			return false, false, nil
+		}
+	}
+
 	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithStatus(
-		steerReceipt.persistenceContext(ctx, agentEvent.ID),
+		steerReceipt.persistenceContext(ctx, publicID),
 		loop.invocation,
 		loop.sess,
 		persistSession,
@@ -717,14 +921,19 @@ func (r *runner) persistAgentEventForLoop(
 		persisted || alreadyPersisted,
 		persistErr,
 	)
-	if steerReceipt == nil || steer.Err(loop.invocation) != nil || !steerReceipt.needsHistory {
+	if steerReceipt == nil || steer.Err(loop.invocation) != nil {
 		return persisted, forward, nil
 	}
-	targetSession := persistSession
-	if targetSession == nil {
-		targetSession = loop.sess
+	if len(steerReceipt.expectedStateKeys) > 0 {
+		if err := steerReceipt.verifyStoredState(targetSession); err != nil {
+			steer.Fail(loop.invocation, err)
+			return persisted, false, nil
+		}
 	}
-	payload, err := steerReceipt.verifyStoredHistory(targetSession, agentEvent)
+	if !steerReceipt.needsHistory {
+		return persisted, forward, nil
+	}
+	payload, err := steerReceipt.verifyStoredHistory(targetSession, publicID, expectedReqID, expectedInvID)
 	if err != nil {
 		steer.Fail(loop.invocation, err)
 		return persisted, false, nil
@@ -732,28 +941,52 @@ func (r *runner) persistAgentEventForLoop(
 	return persisted, forward, payload
 }
 
+func (sr *steerEventReceipt) verifyStoredState(targetSession *session.Session) error {
+	if targetSession == nil {
+		return fmt.Errorf("target session unavailable for state verification: %s", sr.id)
+	}
+	for _, key := range sr.expectedStateKeys {
+		got, ok := targetSession.GetState(key)
+		if !ok {
+			return fmt.Errorf("required state key %q missing from session after append: %s", key, sr.id)
+		}
+		if expected, hasExpected := sr.expectedStateValues[key]; hasExpected {
+			if expected == nil && got != nil {
+				return fmt.Errorf("required state key %q value mismatch in session: %s", key, sr.id)
+			}
+			if expected != nil && !bytes.Equal(got, expected) {
+				return fmt.Errorf("required state key %q value mismatch in session: %s", key, sr.id)
+			}
+		}
+	}
+	return nil
+}
+
 // verifyStoredHistory confirms that a required history event actually entered
 // targetSession.Events (catching AppendEventHooks that short-circuit without
-// calling next() or corrupt role/content) and extracts an isolated copy of the
-// actually stored user message for queued-input handback to Flow.
+// calling next() or corrupt role/content/tool/provider identity) and extracts
+// an isolated copy of the actually stored user message for queued-input
+// handback to Flow.
 func (sr *steerEventReceipt) verifyStoredHistory(
 	targetSession *session.Session,
-	agentEvent *event.Event,
+	publicID string,
+	expectedReqID string,
+	expectedInvID string,
 ) (any, error) {
-	if targetSession == nil || agentEvent == nil {
+	if targetSession == nil || publicID == "" {
 		return nil, fmt.Errorf("target session unavailable for history verification: %s", sr.id)
 	}
 	targetSession.EventMu.RLock()
 	var matched *event.Event
 	for i := len(targetSession.Events) - 1; i >= 0; i-- {
 		cand := &targetSession.Events[i]
-		if cand.ID != agentEvent.ID {
+		if cand.ID != publicID {
 			continue
 		}
-		if agentEvent.RequestID != "" && cand.RequestID != "" && cand.RequestID != agentEvent.RequestID {
+		if expectedReqID != "" && cand.RequestID != expectedReqID {
 			continue
 		}
-		if agentEvent.InvocationID != "" && cand.InvocationID != "" && cand.InvocationID != agentEvent.InvocationID {
+		if expectedInvID != "" && cand.InvocationID != expectedInvID {
 			continue
 		}
 		copied := *cand
@@ -768,7 +1001,7 @@ func (sr *steerEventReceipt) verifyStoredHistory(
 	targetSession.EventMu.RUnlock()
 
 	if matched == nil {
-		return nil, fmt.Errorf("required history event missing from session after append: %s", agentEvent.ID)
+		return nil, fmt.Errorf("required history event missing from session after append: %s", publicID)
 	}
 	if err := sr.validateEventHistoryShape(matched, "session"); err != nil {
 		return nil, err
@@ -784,6 +1017,27 @@ func cloneModelMessage(msg model.Message) model.Message {
 		Choices: []model.Choice{{Message: msg}},
 	}).Clone()
 	return cloned.Choices[0].Message
+}
+
+func (r *runner) capturePrePersistCompletionState(
+	loop *eventLoopContext,
+	agentEvent *event.Event,
+	steerReceipt *steerEventReceipt,
+	excludeRootCompletion bool,
+) bool {
+	if excludeRootCompletion {
+		r.captureRoutedCompletionError(loop, agentEvent)
+		return false
+	}
+	if isGraphCompletionSnapshotEvent(agentEvent) {
+		loop.graphCompletionSeen = true
+		loop.finalStateDelta, loop.finalChoices = r.captureGraphCompletion(agentEvent)
+	}
+	if steerReceipt != nil && len(steerReceipt.expectedStateKeys) > 0 {
+		return true
+	}
+	r.captureCompletionFallback(loop, agentEvent)
+	return false
 }
 
 func (r *runner) recordPrePluginInterruptedAssistantDelta(

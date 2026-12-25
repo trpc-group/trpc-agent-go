@@ -553,4 +553,62 @@ func TestAppendAttemptProbe(t *testing.T) {
 			require.NoError(t, RunAppendEventHooks(nil, &otherArg, store))
 		}
 	})
+
+	t.Run("required state key validation runs before EnteredFinal even when outer hook masks error", func(t *testing.T) {
+		for _, mode := range []string{"normal", "skip", "rename", "mask-next-error", "passthrough-nonrequired"} {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				sess := session.NewSession("app", "user", "sess")
+				evt := event.New("inv", "agent")
+				evt.StateDelta = map[string][]byte{"answer": []byte("ok")}
+				probe := NewAppendAttemptProbe(sess, evt)
+				if mode != "passthrough-nonrequired" {
+					probe.SetRequiredStateKeys("answer")
+				}
+				var finalCalls atomic.Int32
+				var hookFn session.AppendEventHook = func(c *session.AppendEventContext, next func() error) error {
+					switch mode {
+					case "skip":
+						return nil
+					case "rename", "mask-next-error", "passthrough-nonrequired":
+						replacement := c.Event.Clone()
+						replacement.ID = c.Event.ID
+						replacement.StateDelta = map[string][]byte{"other": []byte("ok")}
+						c.Event = replacement
+						if mode == "mask-next-error" {
+							err := next()
+							require.Error(t, err)
+							return nil
+						}
+					}
+					return next()
+				}
+				err := RunAppendEventHooks([]session.AppendEventHook{hookFn}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+					finalCalls.Add(1)
+					return nil
+				})
+				switch mode {
+				case "normal", "passthrough-nonrequired":
+					require.NoError(t, err)
+					require.True(t, probe.EnteredFinal())
+					require.NoError(t, probe.ValidationErr())
+					require.EqualValues(t, 1, finalCalls.Load())
+				case "skip":
+					require.NoError(t, err)
+					require.False(t, probe.EnteredFinal())
+					require.Zero(t, finalCalls.Load())
+				case "rename":
+					require.ErrorContains(t, err, "required state key missing")
+					require.False(t, probe.EnteredFinal(), "validation failure must not mark EnteredFinal")
+					require.Error(t, probe.ValidationErr())
+					require.Zero(t, finalCalls.Load())
+				case "mask-next-error":
+					require.NoError(t, err)
+					require.False(t, probe.EnteredFinal(), "validation failure must not mark EnteredFinal")
+					require.ErrorContains(t, probe.ValidationErr(), "required state key missing")
+					require.Zero(t, finalCalls.Load(), "rejected replacement must never reach storage")
+				}
+			})
+		}
+	})
 }

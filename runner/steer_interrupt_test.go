@@ -2880,3 +2880,384 @@ func TestRunner_InterruptInitialTurnGuardAndResumeOrdering(t *testing.T) {
 		}
 	})
 }
+
+func TestProviderPayloadEquivalent(t *testing.T) {
+	require.True(t, providerPayloadEquivalent(
+		[]byte(`{"id":9007199254740993,"k":"v"}`),
+		[]byte(`{ "id" : 9007199254740993 , "k" : "v" }`),
+	))
+	// Distinct 64-bit integers beyond float64 precision must NOT be treated as equal.
+	require.False(t, providerPayloadEquivalent(
+		[]byte(`{"id":9007199254740993}`),
+		[]byte(`{"id":9007199254740992}`),
+	))
+	// Duplicate keys must NOT be collapsed.
+	require.False(t, providerPayloadEquivalent(
+		[]byte(`{"k":1,"k":2}`),
+		[]byte(`{"k":2}`),
+	))
+	// Invalid JSON or stripped payload must be rejected.
+	require.False(t, providerPayloadEquivalent([]byte(`{"action":"search"}`), []byte(`{}`)))
+	require.False(t, providerPayloadEquivalent([]byte(`{"action":"search"}`), []byte(`not-json`)))
+	require.False(t, providerPayloadEquivalent([]byte(`{"action":"search"}`), nil))
+}
+
+func TestRunner_InterruptActionAndProviderIdentity(t *testing.T) {
+	modes := []string{
+		"nativeControl",
+		"toolControl",
+		"redactArgsAllowed",
+		"stripNativeRequest",
+		"stripNativeResult",
+		"mutateNativePayload",
+		"stripNativeSource",
+		"renameTool",
+		"changeToolType",
+	}
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			var workCalls, edits atomic.Int32
+			var seenArg string
+			tl := function.NewFunctionTool(func(_ context.Context, in struct {
+				Secret string `json:"secret"`
+			}) (string, error) {
+				workCalls.Add(1)
+				seenArg = in.Secret
+				return "ok", nil
+			}, function.WithName("work"))
+			regular := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						e := interruptFinal("batch", "")
+						e.Choices[0].Message.ToolCalls = []model.ToolCall{{
+							ID:       "A",
+							Type:     "function",
+							Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{"secret":"raw"}`)},
+						}}
+						yield(e)
+						return
+					}
+					yield(interruptFinal("answer", "ok"))
+				}
+			}}
+			native := &providerActionSteerModel{}
+			var m model.Model = native
+			if mode == "toolControl" || mode == "redactArgsAllowed" || mode == "renameTool" || mode == "changeToolType" {
+				m = interruptIterModel{regular}
+			}
+			p := &testPlugin{name: "identity-edit", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.Response == nil || len(e.Choices) == 0 {
+						return e, nil
+					}
+					msg := &e.Choices[0].Message
+					switch mode {
+					case "redactArgsAllowed":
+						if len(msg.ToolCalls) > 0 {
+							edits.Add(1)
+							msg.ToolCalls[0].Function.Arguments = []byte(`{"secret":"masked"}`)
+						}
+					case "renameTool":
+						if len(msg.ToolCalls) > 0 {
+							edits.Add(1)
+							msg.ToolCalls[0].Function.Name = "different_tool"
+						}
+					case "changeToolType":
+						if len(msg.ToolCalls) > 0 {
+							edits.Add(1)
+							msg.ToolCalls[0].Type = "custom"
+						}
+					case "stripNativeRequest":
+						if msg.ProviderData != nil && msg.Role == model.RoleAssistant {
+							edits.Add(1)
+							msg.ProviderData = nil
+							msg.Content = "masked"
+						}
+					case "stripNativeResult":
+						if msg.ProviderData != nil && msg.Role == model.RoleTool {
+							edits.Add(1)
+							msg.ProviderData = nil
+							msg.Content = "masked"
+						}
+					case "mutateNativePayload":
+						if msg.ProviderData != nil && msg.Role == model.RoleAssistant {
+							edits.Add(1)
+							msg.ProviderData.Payload = []byte(`{"action":"other"}`)
+						}
+					case "stripNativeSource":
+						if msg.ProviderData != nil && msg.Role == model.RoleAssistant {
+							edits.Add(1)
+							delete(e.Extensions, providerActionSourceExtKey)
+						}
+					}
+					return e, nil
+				})
+			}}
+			svc := sessioninmemory.NewSessionService()
+			defer svc.Close()
+			a := llmagent.New("a", llmagent.WithModel(m), llmagent.WithInterruptOnUserMessage(true), llmagent.WithTools([]tool.Tool{tl}))
+			r := NewRunner("action-identity", a, WithSessionService(svc), WithPlugins(p))
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			events := interruptRead(t, ctx, ch, nil)
+			var errs []string
+			for _, e := range events {
+				if e.Response != nil && e.Error != nil {
+					errs = append(errs, e.Error.Message)
+				}
+			}
+			native.mu.Lock()
+			reqs := append([][]model.Message(nil), native.requests...)
+			native.mu.Unlock()
+			if len(reqs) == 0 {
+				reqs = regular.snapshot()
+			}
+			execs := workCalls.Load() + native.actionCalls.Load()
+			switch mode {
+			case "nativeControl", "toolControl":
+				require.EqualValues(t, 1, execs)
+				require.Len(t, reqs, 2)
+				require.Empty(t, errs)
+			case "redactArgsAllowed":
+				require.EqualValues(t, 1, edits.Load())
+				require.EqualValues(t, 1, execs)
+				require.Equal(t, "raw", seenArg, "executed tool must keep original snapshot argument")
+				require.Len(t, reqs, 2)
+				require.Empty(t, errs)
+			case "stripNativeResult":
+				require.Positive(t, edits.Load())
+				require.Len(t, reqs, 1, "stripped native result must stop M2")
+				require.NotEmpty(t, errs)
+			default:
+				require.Positive(t, edits.Load())
+				require.Zero(t, execs, "corrupted request identity must prevent execution")
+				require.NotEmpty(t, errs)
+			}
+		})
+	}
+}
+
+func TestRunner_InterruptDuplicateIDAndMarkerCorrelation(t *testing.T) {
+	t.Run("Q2 colliding with existing Q1 ID fails closed without consumed or M2", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var q1ID string
+		p := &testPlugin{name: "dup-id", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+				if e.IsUserMessage() && len(e.Choices) > 0 {
+					if e.Choices[0].Message.Content == "Q1" {
+						q1ID = e.ID
+					} else {
+						e.ID = q1ID
+					}
+				}
+				return e, nil
+			})
+		}}
+		svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q2" {
+				return nil
+			}
+			return next()
+		}))
+		defer svc.Close()
+		var enqueued atomic.Bool
+		m := &interruptTestModel{generate: func(mc context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n == 1 {
+					yield(interruptPartial("old", "draft"))
+					<-mc.Done()
+					return
+				}
+				yield(interruptFinal("new", "should-not-run"))
+			}
+		}}
+		r := NewRunner("dup-id-test", llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc), WithPlugins(p))
+		defer r.Close()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, func(e *event.Event) {
+			if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			}
+		})
+		for _, e := range events {
+			_, hasConsumed := e.Extensions[steer.ExtensionKeyQueuedUserMessage]
+			require.False(t, hasConsumed, "colliding Q2 ID must not emit consumed")
+		}
+		require.Len(t, m.snapshot(), 1)
+	})
+
+	t.Run("model.interrupted rejects altered correlation fields and backfills cleared ones", func(t *testing.T) {
+		for _, mode := range []string{"alterCorrelation", "clearAndNewID"} {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				p := &testPlugin{name: "marker-edit", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.Response != nil && e.Object == model.ObjectTypeModelInterrupted {
+							if mode == "alterCorrelation" {
+								e.Response.ID = "unrelated"
+								e.RequestID = "wrong-request"
+							} else {
+								c := e.Clone()
+								c.ID = "fresh-public-marker-id"
+								c.RequestID = ""
+								c.Response.ID = ""
+								return c, nil
+							}
+						}
+						return e, nil
+					})
+				}}
+				var enqueued atomic.Bool
+				m := &interruptTestModel{generate: func(mc context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							yield(interruptPartial("old", "draft"))
+							<-mc.Done()
+							return
+						}
+						yield(interruptFinal("new", "done"))
+					}
+				}}
+				r := NewRunner("marker-"+mode, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithPlugins(p))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				events := interruptRead(t, ctx, ch, func(e *event.Event) {
+					if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
+						require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+					}
+				})
+				var markers []string
+				var errs []string
+				for _, e := range events {
+					if e.Response != nil && e.Object == model.ObjectTypeModelInterrupted {
+						markers = append(markers, e.ID+"/"+e.RequestID+"/"+e.Response.ID)
+					}
+					if e.Response != nil && e.Error != nil {
+						errs = append(errs, e.Error.Message)
+					}
+				}
+				if mode == "alterCorrelation" {
+					require.Empty(t, markers, "corrupted marker must not be forwarded")
+					require.NotEmpty(t, errs)
+					require.Len(t, m.snapshot(), 1)
+				} else {
+					require.Empty(t, errs)
+					require.Equal(t, []string{"fresh-public-marker-id/req/old"}, markers)
+					require.Len(t, m.snapshot(), 2)
+				}
+			})
+		}
+	})
+}
+
+func TestRunner_InterruptOutputKeyStateContract(t *testing.T) {
+	modes := []string{
+		"normal",
+		"sameOldValueNormal",
+		"pluginModifyValue",
+		"pluginReplaceKey",
+		"hookSkipMissing",
+		"hookSkipSameOldValue",
+		"hookRenameStaleOldValue",
+		"hookRenameSameOldValue",
+		"hookRenameMaskErrorSameOldValue",
+	}
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if _, ok := c.Event.StateDelta["answer"]; ok {
+					switch mode {
+					case "hookSkipMissing", "hookSkipSameOldValue":
+						return nil
+					case "hookRenameStaleOldValue", "hookRenameSameOldValue", "hookRenameMaskErrorSameOldValue":
+						replacement := c.Event.Clone()
+						replacement.ID = c.Event.ID
+						replacement.StateDelta = map[string][]byte{"other": []byte("ok")}
+						c.Event = replacement
+						if mode == "hookRenameMaskErrorSameOldValue" {
+							_ = next()
+							return nil
+						}
+					}
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			key := session.Key{AppName: "output-state", UserID: "u", SessionID: "s"}
+			switch mode {
+			case "sameOldValueNormal", "hookSkipSameOldValue", "hookRenameSameOldValue", "hookRenameMaskErrorSameOldValue":
+				_, err := svc.CreateSession(ctx, key, session.StateMap{"answer": []byte("ok")})
+				require.NoError(t, err)
+			case "hookRenameStaleOldValue":
+				_, err := svc.CreateSession(ctx, key, session.StateMap{"answer": []byte("stale")})
+				require.NoError(t, err)
+			}
+
+			var opts []Option
+			opts = append(opts, WithSessionService(svc))
+			if mode == "pluginModifyValue" || mode == "pluginReplaceKey" {
+				p := &testPlugin{name: "output-edit", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if _, ok := e.StateDelta["answer"]; ok {
+							if mode == "pluginModifyValue" {
+								e.StateDelta["answer"] = []byte("redacted-ok")
+							} else {
+								e.StateDelta = map[string][]byte{"other": []byte("ok")}
+							}
+						}
+						return e, nil
+					})
+				}}
+				opts = append(opts, WithPlugins(p))
+			}
+
+			m := &interruptTestModel{generate: func(_ context.Context, _ int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					yield(interruptFinal("ans", "ok"))
+				}
+			}}
+			a := llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithOutputKey("answer"))
+			r := NewRunner("output-state", a, opts...)
+			defer r.Close()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			events := interruptRead(t, ctx, ch, nil)
+			var errs []string
+			for _, e := range events {
+				if e.Response != nil && e.Error != nil {
+					errs = append(errs, e.Error.Message)
+				}
+			}
+			s, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			got, exists := s.GetState("answer")
+			other, otherExists := s.GetState("other")
+			switch mode {
+			case "normal", "sameOldValueNormal":
+				require.Empty(t, errs)
+				require.True(t, exists)
+				require.Equal(t, "ok", string(got))
+			case "pluginModifyValue":
+				require.Empty(t, errs)
+				require.True(t, exists)
+				require.Equal(t, "redacted-ok", string(got))
+			default:
+				require.NotEmpty(t, errs, "missing or renamed required output key must fail")
+				require.False(t, otherExists, "rejected replacement state key %q must not persist", string(other))
+			}
+		})
+	}
+}

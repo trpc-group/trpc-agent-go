@@ -42,11 +42,12 @@ type outcome struct {
 }
 
 type waiter struct {
-	claimed chan struct{}
-	done    chan struct{}
-	isClaim bool
-	settled bool
-	res     outcome
+	claimed           chan struct{}
+	done              chan struct{}
+	isClaim           bool
+	settled           bool
+	requiredStateKeys []string
+	res               outcome
 }
 
 // Tracker coordinates error-bearing event receipts within one Runner run.
@@ -177,6 +178,31 @@ func Claim(inv *agent.Invocation, eventID string) bool {
 	return t.Claim(eventID)
 }
 
+// RequiredStateKeys returns a copy of the state keys explicitly registered as
+// mandatory for eventID's receipt, if any.
+func RequiredStateKeys(inv *agent.Invocation, eventID string) []string {
+	t := trackerFor(inv)
+	if t == nil || eventID == "" {
+		return nil
+	}
+	return t.RequiredStateKeys(eventID)
+}
+
+// RequiredStateKeys returns a copy of the required state keys registered for
+// eventID on this tracker.
+func (t *Tracker) RequiredStateKeys(eventID string) []string {
+	if t == nil || eventID == "" {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := t.waiters[eventID]
+	if w == nil || len(w.requiredStateKeys) == 0 {
+		return nil
+	}
+	return append([]string(nil), w.requiredStateKeys...)
+}
+
 // Claim marks eventID as claimed on this tracker.
 func (t *Tracker) Claim(eventID string) bool {
 	if t == nil || eventID == "" {
@@ -260,6 +286,21 @@ func EmitAndWait(
 	return err
 }
 
+// EmitStateAndWait is like EmitAndWait and explicitly registers requiredKeys as
+// mandatory session state keys that must survive plugins and enter storage for
+// the receipt to succeed.
+func EmitStateAndWait(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+	requiredKeys ...string,
+) error {
+	_, err := emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, requiredKeys)
+	return err
+}
+
 // EmitAndWaitValue is like EmitAndWait and returns the optional verified
 // payload attached to a successful acknowledgement.
 func EmitAndWaitValue(
@@ -268,6 +309,17 @@ func EmitAndWaitValue(
 	out chan<- *event.Event,
 	evt *event.Event,
 	timeout time.Duration,
+) (any, error) {
+	return emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, nil)
+}
+
+func emitAndWaitValueWithKeys(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+	requiredKeys []string,
 ) (any, error) {
 	if evt == nil {
 		return nil, nil
@@ -282,7 +334,7 @@ func EmitAndWaitValue(
 	if eventID == "" {
 		return nil, errors.New("event receipt requires a non-empty event ID")
 	}
-	w, closeCtx, err := t.register(eventID)
+	w, closeCtx, err := t.register(eventID, requiredKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +358,10 @@ func EmitAndWaitValue(
 	return res.value, res.err
 }
 
-func (t *Tracker) register(eventID string) (*waiter, context.Context, error) {
+func (t *Tracker) register(
+	eventID string,
+	requiredKeys []string,
+) (*waiter, context.Context, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ensureInitLocked()
@@ -319,9 +374,16 @@ func (t *Tracker) register(eventID string) (*waiter, context.Context, error) {
 	if existing := t.waiters[eventID]; existing != nil && !existing.settled {
 		return nil, nil, fmt.Errorf("duplicate pending event receipt: %s", eventID)
 	}
+	var keys []string
+	for _, k := range requiredKeys {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
 	w := &waiter{
-		claimed: make(chan struct{}),
-		done:    make(chan struct{}),
+		claimed:           make(chan struct{}),
+		done:              make(chan struct{}),
+		requiredStateKeys: keys,
 	}
 	t.waiters[eventID] = w
 	return w, t.closeCtx, nil

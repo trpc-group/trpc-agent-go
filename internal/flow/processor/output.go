@@ -180,12 +180,13 @@ func (p *OutputResponseProcessor) handleOutputKey(ctx context.Context, invocatio
 		p.outputKey,
 	)
 	if steer.Enabled(invocation) && receipt.IsAttached(invocation) {
-		if err := receipt.EmitAndWait(
+		if err := receipt.EmitStateAndWait(
 			ctx,
 			invocation,
 			ch,
 			stateEvent,
 			funcRespWaitTimeout(ctx),
+			p.outputKey,
 		); err != nil {
 			steer.Fail(invocation, err)
 			log.WarnfContext(

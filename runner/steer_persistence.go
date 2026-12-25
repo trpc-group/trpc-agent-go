@@ -143,6 +143,16 @@ func (d *eventPersistenceDeduper) releasePluginSnapshot(eventID string) {
 	}
 }
 
+func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
+	if d == nil || eventID == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rec, ok := d.records[eventID]
+	return ok && rec == nil
+}
+
 func (d *eventPersistenceDeduper) finishTerminal(
 	eventID string,
 	record *eventPersistenceRecord,
@@ -382,11 +392,16 @@ func (r *runner) resolveActiveFallbackPluginEvent(
 		return nil, err
 	}
 	restoreFallbackEventMetadata(evt, routeEvent, parentMetadata, hasToolResultRoundMarker, toolResultRoundIncomplete)
-	if eventRequiresSessionHistory(rawEvent) && !eventRequiresSessionHistory(evt) {
-		err = fmt.Errorf("plugin stripped required history content during fallback: %s", originalID)
-		deduper.finishPlugin(originalID, rec, nil, err)
-		finished = true
-		return nil, err
+	var fallbackReceipt steerEventReceipt
+	fallbackReceipt.id = originalID
+	fallbackReceipt.needsHistory = eventRequiresSessionHistory(rawEvent)
+	snapshotEventExpectations(&fallbackReceipt, rawEvent)
+	if fallbackReceipt.needsHistory {
+		if err := fallbackReceipt.validateEventHistoryShape(evt, "fallback plugin"); err != nil {
+			deduper.finishPlugin(originalID, rec, nil, err)
+			finished = true
+			return nil, err
+		}
 	}
 	deduper.finishPlugin(originalID, rec, evt, nil)
 	finished = true
@@ -443,6 +458,35 @@ func isPureDeadlineError(err error) bool {
 	return false
 }
 
+type steerPersistPolicyKey struct{}
+
+type steerPersistPolicy struct {
+	requireFinalEntry bool
+	requiredStateKeys []string
+}
+
+func withSteerPersistPolicy(
+	ctx context.Context,
+	requireFinalEntry bool,
+	requiredStateKeys []string,
+) context.Context {
+	if !requireFinalEntry && len(requiredStateKeys) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, steerPersistPolicyKey{}, steerPersistPolicy{
+		requireFinalEntry: requireFinalEntry,
+		requiredStateKeys: append([]string(nil), requiredStateKeys...),
+	})
+}
+
+func steerPersistPolicyFromContext(ctx context.Context) steerPersistPolicy {
+	if ctx == nil {
+		return steerPersistPolicy{}
+	}
+	p, _ := ctx.Value(steerPersistPolicyKey{}).(steerPersistPolicy)
+	return p
+}
+
 // appendEventWithSteerProbe invokes SessionService.AppendEvent. In active
 // steering mode it attaches a single-use B2 AppendAttemptProbe bound to
 // (persistSession, persistEvent) so failures report retryable=true ONLY when
@@ -462,10 +506,20 @@ func (r *runner) appendEventWithSteerProbe(
 		err = r.sessionService.AppendEvent(appendCtx, persistSession, persistEvent)
 		return err != nil, err
 	}
+	policy := steerPersistPolicyFromContext(ctx)
 	probe := sessionhook.NewAppendAttemptProbe(persistSession, persistEvent)
+	if len(policy.requiredStateKeys) > 0 {
+		probe.SetRequiredStateKeys(policy.requiredStateKeys...)
+	}
 	probedCtx := sessionhook.WithAppendAttemptProbe(appendCtx, probe)
 	err = r.sessionService.AppendEvent(probedCtx, persistSession, persistEvent)
 	if err == nil {
+		if valErr := probe.ValidationErr(); valErr != nil {
+			return false, valErr
+		}
+		if policy.requireFinalEntry && probe.Observed() && !probe.EnteredFinal() {
+			return false, fmt.Errorf("required event skipped by session hook: %s", persistEvent.ID)
+		}
 		return false, nil
 	}
 	runExpired := errors.Is(ctx.Err(), context.DeadlineExceeded)

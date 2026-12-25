@@ -250,8 +250,26 @@ func TestAttachBorrowedLeavesOwnerTrackerOpen(t *testing.T) {
 }
 
 func (t *Tracker) registerErrForTest(id string) error {
-	_, _, err := t.register(id)
+	_, _, err := t.register(id, nil)
 	return err
+}
+
+func TestEmitStateAndWaitRequiredKeys(t *testing.T) {
+	inv := agent.NewInvocation()
+	Attach(inv, NewTracker())
+	out := make(chan *event.Event, 1)
+	evt := event.New(inv.InvocationID, "agent")
+	done := make(chan error, 1)
+	go func() {
+		done <- EmitStateAndWait(context.Background(), inv, out, evt, time.Second, "answer", "", "extra")
+	}()
+	received := <-out
+	require.Equal(t, []string{"answer", "extra"}, RequiredStateKeys(inv, received.ID))
+	require.Nil(t, RequiredStateKeys(nil, received.ID))
+	require.True(t, Claim(inv, received.ID))
+	require.True(t, Acknowledge(inv, received.ID, nil))
+	require.NoError(t, <-done)
+	require.Nil(t, RequiredStateKeys(inv, received.ID))
 }
 
 func TestEmitAndWaitErrorsAndNilSafety(t *testing.T) {

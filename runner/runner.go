@@ -1839,16 +1839,12 @@ func (r *runner) processSingleAgentEvent(
 		loop.sess,
 		dynamicWorkflowChild,
 	)
-	if excludeRootCompletion {
-		r.captureRoutedCompletionError(loop, agentEvent)
-	} else {
-		// Capture graph-level completion snapshot for final event.
-		if isGraphCompletionSnapshotEvent(agentEvent) {
-			loop.graphCompletionSeen = true
-			loop.finalStateDelta, loop.finalChoices = r.captureGraphCompletion(agentEvent)
-		}
-		r.captureCompletionFallback(loop, agentEvent)
-	}
+	deferStateFallbackCapture := r.capturePrePersistCompletionState(
+		loop,
+		agentEvent,
+		steerReceipt,
+		excludeRootCompletion,
+	)
 	r.markCompletionSnapshotOnly(loop, agentEvent)
 	if shouldSuppressGraphCompletionEvent(loop, agentEvent) {
 		return nil
@@ -1871,6 +1867,9 @@ func (r *runner) processSingleAgentEvent(
 		steerReceipt,
 		shouldForwardEvent,
 	)
+	if deferStateFallbackCapture && steer.Err(loop.invocation) == nil {
+		r.captureCompletionFallback(loop, agentEvent)
+	}
 	if !excludeRootCompletion {
 		r.recordPersistedAssistantEvent(
 			loop,
