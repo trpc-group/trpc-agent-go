@@ -200,6 +200,7 @@ func (f *fileToolSet) readFileFromRef(
 	if replaced {
 		rsp.Message += invalidUTF8Note
 	}
+	rsp.Message += f.unrangedLineTruncationNote(req, end, total)
 	return true, nil
 }
 
@@ -208,6 +209,9 @@ func (f *fileToolSet) readFileFromDiskOrCache(
 	req *readFileRequest,
 	rsp *readFileResponse,
 ) error {
+	if f != nil && f.engineV2 {
+		return f.readFileFromDiskOrCacheV2(ctx, req, rsp)
+	}
 	filePath, err := f.resolveReadPath(req.FileName)
 	if err != nil {
 		rsp.Message = fmt.Sprintf("Error: %v", err)
@@ -294,6 +298,7 @@ func (f *fileToolSet) readFileFromDiskOrCache(
 	if replaced {
 		rsp.Message += invalidUTF8Note
 	}
+	rsp.Message += f.unrangedLineTruncationNote(req, endLine, total)
 	return nil
 }
 
@@ -342,7 +347,25 @@ func (f *fileToolSet) readFileFromCache(
 	if replaced {
 		rsp.Message += invalidUTF8Note
 	}
+	rsp.Message += f.unrangedLineTruncationNote(req, end, total)
 	return true, nil
+}
+
+func (f *fileToolSet) unrangedLineTruncationNote(
+	req *readFileRequest,
+	endLine int,
+	totalLines int,
+) string {
+	if f == nil || f.maxLinesPerRead <= 0 || req == nil || req.NumLines != nil {
+		return ""
+	}
+	if endLine >= totalLines {
+		return ""
+	}
+	return fmt.Sprintf(
+		" (truncated to %d lines; use search_content to filter large files by regex instead of paging with read_file, or pass start_line and num_lines for a specific range)",
+		f.maxLinesPerRead,
+	)
 }
 
 func (f *fileToolSet) sliceReadFile(
@@ -360,10 +383,15 @@ func (f *fileToolSet) sliceReadFile(
 	if content == "" {
 		return "", 0, 0, 0, true, nil
 	}
+	numLines := req.NumLines
+	if numLines == nil && f != nil && f.maxLinesPerRead > 0 {
+		limit := f.maxLinesPerRead
+		numLines = &limit
+	}
 	chunk, start, end, total, err := sliceTextByLines(
 		content,
 		req.StartLine,
-		req.NumLines,
+		numLines,
 	)
 	return chunk, start, end, total, false, err
 }

@@ -971,6 +971,42 @@ func TestFileTool_ReadFile_InvalidUTF8ScriptKeepsSurroundingLines(t *testing.T) 
 	)
 }
 
+func TestFileTool_ReadFile_DefaultMaxLinesPerReadTruncation(t *testing.T) {
+	tempDir := t.TempDir()
+	toolSet, err := NewToolSet(WithBaseDir(tempDir), WithMaxLinesPerRead(5))
+	assert.NoError(t, err)
+	fileToolSet := toolSet.(*fileToolSet)
+
+	lines := make([]string, 10)
+	for i := range lines {
+		lines[i] = "line"
+	}
+	err = os.WriteFile(
+		filepath.Join(tempDir, "big.log"),
+		[]byte(strings.Join(lines, "\n")),
+		0644,
+	)
+	assert.NoError(t, err)
+
+	rsp, err := fileToolSet.readFile(context.Background(), &readFileRequest{
+		FileName: "big.log",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, strings.Join(lines[:5], "\n"), rsp.Contents)
+	assert.Contains(t, rsp.Message, "start line: 1, end line: 5, total lines: 10")
+	assert.Contains(t, rsp.Message, "truncated to 5 lines")
+
+	// Explicit num_lines overrides default truncation.
+	numLines := 8
+	rspExplicit, err := fileToolSet.readFile(context.Background(), &readFileRequest{
+		FileName: "big.log",
+		NumLines: &numLines,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, strings.Join(lines[:8], "\n"), rspExplicit.Contents)
+	assert.NotContains(t, rspExplicit.Message, "truncated to")
+}
+
 func TestFileTool_ReadFile_ValidUTF8IsNotAnnotated(t *testing.T) {
 	tempDir := t.TempDir()
 	toolSet, err := NewToolSet(WithBaseDir(tempDir))
