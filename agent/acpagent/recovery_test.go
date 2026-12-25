@@ -221,7 +221,7 @@ func TestQueuedRecoveryFailureHasStructuredCode(t *testing.T) {
 	}
 }
 
-func TestRunnerRecoveryFailurePersistsStructuredCode(t *testing.T) {
+func TestRunnerRecoveryFailurePreservesReturnedCodeAndPersistsMessage(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		mode string
@@ -251,9 +251,9 @@ func TestRunnerRecoveryFailurePersistsStructuredCode(t *testing.T) {
 			events, err := r.Run(integrationContext(t), key.UserID, key.SessionID, model.NewUserMessage("must not be sent"))
 			require.Nil(t, events)
 			require.Error(t, err)
-			responseErr := model.ResponseErrorFromError(err, model.ErrorTypeRunError)
-			require.NotNil(t, responseErr.Code)
-			require.Equal(t, tc.code, *responseErr.Code)
+			var coded interface{ ErrorCode() string }
+			require.ErrorAs(t, err, &coded)
+			require.Equal(t, tc.code, coded.ErrorCode())
 			if tc.mode == "launch_mismatch" {
 				require.ErrorIs(t, err, ErrSessionLaunchMismatch)
 				require.Equal(t, uint64(0), snapshotConnectionManager(acpAgent.connections).generation)
@@ -268,7 +268,9 @@ func TestRunnerRecoveryFailurePersistsStructuredCode(t *testing.T) {
 				}
 			}
 			require.Len(t, storedErrors, 1)
-			require.Equal(t, responseErr, storedErrors[0])
+			require.Equal(t, model.ErrorTypeRunError, storedErrors[0].Type)
+			require.Equal(t, err.Error(), storedErrors[0].Message)
+			require.Nil(t, storedErrors[0].Code)
 		})
 	}
 }

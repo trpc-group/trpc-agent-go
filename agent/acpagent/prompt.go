@@ -1007,6 +1007,14 @@ func (a *ACPAgent) promptTerminalErrorEvent(
 		model.ErrorTypeRunError,
 		err.Error(),
 	)
-	evt.Response.Error.Code = model.ResponseErrorFromError(err, model.ErrorTypeRunError).Code
+	responseErr := model.ResponseErrorFromError(err, model.ErrorTypeRunError)
+	// Keep ACP's recovery classification even when the shared converter
+	// preserves a lower-level ResponseError's code.
+	var sessionErr *sessionError
+	if errors.As(err, &sessionErr) {
+		code := sessionErr.ErrorCode()
+		responseErr.Code = &code
+	}
+	evt.Response.Error.Code = responseErr.Code
 	return evt
 }

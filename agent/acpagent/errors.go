@@ -14,9 +14,10 @@ import (
 	"fmt"
 )
 
-// Session error codes are exposed through model.ResponseErrorFromError for
-// returned errors and ResponseError.Code for terminal events. They classify
-// failures without triggering retries or replacing the original Session.
+// Session error codes are exposed through ErrorCode() string on returned errors
+// and ResponseError.Code on ACP terminal events. Use errors.As to inspect the
+// returned error's code. They classify failures without triggering retries or
+// replacing the original Session.
 const (
 	// ErrorCodeSessionUnknown indicates that resume or load rejected the original
 	// ACP Session ID as unknown. The binding is retained without a replacement.
@@ -32,8 +33,8 @@ const (
 	ErrorCodeSessionLaunchMismatch = "acp_session_launch_mismatch"
 )
 
-// sessionError preserves the cause for errors.Is/As and supplies the code used
-// by model.ResponseErrorFromError for both returned errors and terminal events.
+// sessionError preserves the cause for errors.Is/As and supplies the ACP
+// classification for returned errors and ACP terminal events.
 type sessionError struct {
 	code string
 	err  error

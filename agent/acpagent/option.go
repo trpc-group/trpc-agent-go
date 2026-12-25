@@ -136,9 +136,13 @@ func WithInitializeTimeout(timeout time.Duration) Option {
 //
 // It does not control how long an individual caller waits; caller contexts
 // remain independent. The timeout includes session/new, session/load,
-// session/resume, and any authentication required by that acquisition. If an
-// operation still blocks after a short cancellation grace, the shared process
-// is retired to release transport writes, affecting its other sessions too.
+// session/resume, required authentication, callbacks, and persistence. If an
+// ACP RPC still blocks after a short cancellation grace, the shared process is
+// retired to release transport writes, affecting its other sessions too.
+// Storage operations and session metadata callbacks do not trigger that
+// retirement. They must honor their contexts to stop promptly. If persistence
+// and binding publication succeed after the deadline, the caller receives a
+// timeout but the binding is retained for subsequent requests.
 // A non-positive timeout is rejected during construction.
 func WithSessionAcquireTimeout(timeout time.Duration) Option {
 	return func(options *options) {

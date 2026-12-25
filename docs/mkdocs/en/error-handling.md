@@ -125,18 +125,6 @@ normally implement one code convention, not all of them.
 | `Code() int32` | converts the value to a decimal string |
 | `Code() int64` | converts the value to a decimal string |
 
-When an error wraps a `model.ResponseError`, a nonempty `ErrorCode()` on the
-error chain takes precedence over the wrapped response's code and keeps the
-full error message. Without a nonempty `ErrorCode()`, the wrapped response's
-fields remain unchanged, with missing type/message filled as before. This lets
-an outer error classify a lower-level failure while retaining its cause.
-
-If `agent.Run` returns an error, Runner preserves its structured code in the
-persisted error event and returns the original error synchronously without an
-output channel. The existing Runner cancellation/run-error type and message
-remain unchanged. Errors already emitted in the event stream retain their code
-when Runner forwards and persists them.
-
 ### Recommended default for new business code
 
 The recommended pattern is:

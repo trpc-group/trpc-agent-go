@@ -83,6 +83,14 @@ A failed resume is not retried with load. If neither capability is advertised,
 `Run` returns `ErrSessionRecoveryUnsupported`. `session/new` is used only for a
 framework Session without an existing ACP identity or binding metadata.
 
+Before creating an ACP Session from an invocation without a binding, the adapter
+reloads the framework Session from its Session Service. If the same instance now
+has a persisted ACP identity, the adapter restores that identity. A missing or
+recreated framework Session returns `ErrSessionInstanceChanged`; storage read
+errors and invalid binding metadata also prevent creation. The reload and later
+persistence update remain separate operations; this check does not provide
+atomic protection against deletion and recreation during the update.
+
 Recovery failures, including Unknown Session, return the operation and original
 cause. They preserve the ACP Session ID, workspace metadata, and native data,
 without creating a replacement or sending a prompt. Callers can retry recovery,
@@ -91,12 +99,29 @@ Session. Previously sent prompts and tool operations are never replayed.
 Authentication may retry the same acquisition operation under the existing
 authentication contract; it cannot replace a failed recovery with `session/new`.
 
-Recovery RPC and launch-fingerprint errors carry stable codes. Convert a returned
-`Run` error with `model.ResponseErrorFromError(err, model.ErrorTypeRunError)` to
-read `Code`. Recovery failures after waiting for the Session prompt gate use the
-same codes in `event.Response.Error.Code`. Runner also preserves these codes
-when persisting an error returned by the agent; it still returns that error
-synchronously without an output channel.
+Recovery RPC and launch-fingerprint errors carry stable codes. Use `errors.As`
+to read the ACP classification from a returned `Run` error:
+
+```go
+var coded interface{ ErrorCode() string }
+if errors.As(err, &coded) {
+    code := coded.ErrorCode()
+    // Handle the ACP classification.
+    _ = code
+}
+```
+
+Recovery failures after waiting for the Session prompt gate use the same codes
+in `event.Response.Error.Code`. ACP applies its recovery classification when
+constructing these events, including when the cause is a coded
+`model.ResponseError`. The shared `model.ResponseErrorFromError` converter may
+instead preserve the wrapped response's code; use the returned error's
+`ErrorCode()` for the ACP classification.
+
+Initial acquisition failures still return synchronously without an output
+channel. With the declared root-module dependency, Runner persists their type
+and full error message, but leaves the persisted event's `Code` empty. Record
+the returned ACP code at the call site if historical classification is needed.
 
 | Code constant in `acpagent` | Serialized value | Meaning |
 | --- | --- | --- |
@@ -157,8 +182,11 @@ One ACP process can serve multiple framework Sessions. Prompts on the same ACP
 Session are serialized; different Sessions can execute concurrently, including
 Sessions that share a project directory.
 
-Concurrent acquisitions for the same `session.Key` are coalesced. If a caller
-joins an acquisition for a different framework Session instance, such as when
+Concurrent acquisitions for the same `session.Key` are coalesced. Every successful
+caller receives the complete ACP binding state in its own invocation Session,
+including the Session ID, launch fingerprint, agent version, and workspace
+metadata. If a caller joins an acquisition for a different framework Session
+instance, such as when
 the framework recreates the Session while an earlier acquisition is still in
 flight, `Run` fails with `ErrSessionInstanceChanged` rather than sending the
 prompt through another Session instance's ACP Session. Session instance identity

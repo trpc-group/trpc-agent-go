@@ -49,8 +49,9 @@ func TestRecoveryErrorCodesPreserveCausesAndSurviveEventSerialization(t *testing
 			}
 			// Reacquisition joins the retired binding with the recovery failure.
 			joined := errors.Join(errSessionRetired, fmt.Errorf("wrapped: %w", err))
-			responseErr := model.ResponseErrorFromError(joined, model.ErrorTypeRunError)
-			require.Equal(t, tc.code, *responseErr.Code)
+			var coded interface{ ErrorCode() string }
+			require.ErrorAs(t, joined, &coded)
+			require.Equal(t, tc.code, coded.ErrorCode())
 			acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
 			evt := acpAgent.promptTerminalErrorEvent(&agent.Invocation{InvocationID: "invocation"}, joined)
 			data, marshalErr := json.Marshal(evt)
@@ -88,15 +89,23 @@ func TestRecoveryClassificationOverridesCodedMetadataCause(t *testing.T) {
 	code := "metadata_failure"
 	cause := &model.ResponseError{Type: model.ErrorTypeRunError, Code: &code, Message: "metadata rejected"}
 	err := sessionRecoveryFailure(&metaProviderError{Err: cause})
+	var coded interface{ ErrorCode() string }
+	require.ErrorAs(t, err, &coded)
+	require.Equal(t, ErrorCodeSessionRecoveryFailed, coded.ErrorCode())
+	require.ErrorIs(t, err, cause)
 	var responseCause *model.ResponseError
 	require.ErrorAs(t, err, &responseCause)
 	require.Same(t, cause, responseCause)
 	responseErr := model.ResponseErrorFromError(err, model.ErrorTypeRunError)
-	require.Equal(t, ErrorCodeSessionRecoveryFailed, *responseErr.Code)
-	require.Equal(t, err.Error(), responseErr.Message)
+	// The shared converter retains the cause's fields. ACP applies its own
+	// recovery classification only when constructing an ACP terminal event.
+	require.Equal(t, "metadata_failure", *responseErr.Code)
+	require.Equal(t, cause.Message, responseErr.Message)
 	acpAgent := &ACPAgent{config: processConfig{Name: "test-agent"}}
-	evt := acpAgent.promptTerminalErrorEvent(&agent.Invocation{}, err)
+	joined := errors.Join(errSessionRetired, fmt.Errorf("wrapped: %w", err))
+	evt := acpAgent.promptTerminalErrorEvent(&agent.Invocation{}, joined)
 	require.Equal(t, ErrorCodeSessionRecoveryFailed, *evt.Error.Code)
-	require.Equal(t, err.Error(), evt.Error.Message)
+	require.Equal(t, joined.Error(), evt.Error.Message)
 	require.Equal(t, "metadata_failure", *cause.Code)
+	require.Equal(t, "metadata rejected", cause.Message)
 }

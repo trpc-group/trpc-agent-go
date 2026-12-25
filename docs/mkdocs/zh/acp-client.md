@@ -80,15 +80,37 @@ resume，否则选择 `session/load`。resume 失败不降级到 load；两者�
 `ErrSessionRecoveryUnsupported`。只有没有既有 ACP 身份或绑定元数据的框架 Session
 才能执行 `session/new`。
 
+当调用方快照没有绑定、准备创建 ACP Session 时，适配器会先从 Session Service
+重新读取框架 Session。如果同一实例已持久化 ACP 身份，则恢复该身份。框架 Session
+已删除或重建时返回 `ErrSessionInstanceChanged`；读取失败或绑定元数据无效时也不会
+创建新的 ACP Session。重新读取与后续持久化更新仍是独立操作；该检查不能原子保护
+更新期间发生的 Session 删除重建。
+
 恢复失败（包括 Unknown Session）保留失败操作与底层原因，并保留原 ACP Session ID、
 工作区元数据及原生数据，不创建替代 Session，也不发送 Prompt。业务可以稍后重试恢复、
 修复原生数据或配置，或显式创建另一个框架 Session；框架不会重放之前的 Prompt 或工具
 操作。认证仍可按现有契约重试同一个获取操作，不能用 `session/new` 绕过恢复失败。
 
 恢复 RPC 与启动指纹错误携带稳定错误码。同步返回的 `Run` 错误可通过
-`model.ResponseErrorFromError(err, model.ErrorTypeRunError)` 读取 `Code`；
+`errors.As` 读取 ACP 分类码：
+
+```go
+var coded interface{ ErrorCode() string }
+if errors.As(err, &coded) {
+    code := coded.ErrorCode()
+    // Handle the ACP classification.
+    _ = code
+}
+```
+
 等待 Session prompt gate 后的恢复失败使用相同的 `event.Response.Error.Code`。
-Runner 保存 Agent 同步返回的错误事件时也保留该码，但仍同步返回错误，不返回输出通道。
+ACP 构造这些事件时优先使用恢复分类码，即使底层原因是带码的
+`model.ResponseError`。公共转换函数 `model.ResponseErrorFromError` 可能保留
+底层 response 的码；需要 ACP 分类时，应读取返回错误的 `ErrorCode()`。
+
+首次获取失败仍同步返回错误，不返回输出通道。在当前声明的根模块依赖版本下，
+Runner 保存这类失败的类型和完整错误消息，但持久化事件的 `Code` 为空。
+若需要按 ACP 分类进行历史统计，应在调用处记录返回错误的分类码。
 
 | `acpagent` 常量 | 序列化值 | 含义 |
 | --- | --- | --- |
@@ -135,7 +157,9 @@ ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。P
 
 一个 ACP 进程可以服务多个框架 Session。同一个 ACP Session 上的 Prompt 会串行执行。
 
-相同 `session.Key` 的并发获取会合并为一次 ACP Session 操作。如果调用方加入的是
+相同 `session.Key` 的并发获取会合并为一次 ACP Session 操作。每个成功调用方的
+Invocation Session 都会同步完整 ACP 绑定状态，包括 Session ID、启动指纹、agent
+版本及工作区元数据。如果调用方加入的是
 另一个框架 Session 实例的获取操作，例如框架在旧实例仍在获取时重建了 Session，
 `Run` 会返回 `ErrSessionInstanceChanged`，不会把 Prompt 发送到另一个 Session
 实例的 ACP Session。Session 实例身份由 `Session.CreatedAt` 判断。调用方可以通过

@@ -137,8 +137,10 @@ Existing ACP Sessions must be restored with resume or load. Recovery failures,
 missing capabilities, and launch fingerprint conflicts return errors and retain
 identity; they never silently create a replacement or replay previous prompts.
 Recovery RPC and launch-fingerprint failures expose stable codes through
-`model.ResponseErrorFromError` for returned errors and `event.Response.Error.Code`
-for terminal events. See the
+`ErrorCode() string` on returned errors (inspect with `errors.As`) and
+`event.Response.Error.Code` for ACP terminal events. With the declared root
+dependency, Runner persists synchronous failures with their type and message,
+but without a code. See the
 [recovery error code table](../../docs/mkdocs/en/acp-client.md#process-and-session-lifecycle)
 for classification and caller actions; other validation and prompt errors do not
 receive recovery codes.

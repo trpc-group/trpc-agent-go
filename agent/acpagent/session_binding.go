@@ -47,8 +47,11 @@ var (
 	// fingerprint is missing or differs from the configured process. The call
 	// fails without discarding the identity or creating a replacement Session.
 	ErrSessionLaunchMismatch = errors.New("acpagent: session launch fingerprint does not match")
-	// ErrSessionInstanceChanged indicates that concurrent session acquisition
-	// completed for a different framework Session instance with the same key.
+	// ErrSessionInstanceChanged indicates that acquisition no longer matches the
+	// stored framework Session instance or joined a concurrent acquisition for a
+	// different instance with the same key. Reload the Session before retrying.
+	// Instance comparisons truncate CreatedAt to milliseconds; instances created
+	// within the same millisecond cannot be distinguished by their timestamps.
 	ErrSessionInstanceChanged = errors.New("acpagent: session instance changed during acquisition")
 )
 
@@ -187,13 +190,10 @@ func (a *ACPAgent) acquireSession(
 			acquireTimeout,
 		)
 		defer cancelShared()
-		stopInterrupt := a.connections.interruptStalledOperation(sharedCtx, process)
-		defer stopInterrupt()
 		binding, err := a.acquireSessionOnce(sharedCtx, invocation, process, key, workspace)
 		if ctxErr := sharedCtx.Err(); ctxErr != nil {
-			if binding != nil {
-				a.sessions.remove(key, binding)
-			}
+			// A successful persistence and publication remains usable even if
+			// the acquisition deadline elapsed while storage was completing.
 			return nil, errors.Join(
 				fmt.Errorf("acpagent: shared session acquisition: %w", ctxErr),
 				err,
@@ -219,6 +219,7 @@ func (a *ACPAgent) acquireSession(
 		if err := a.validateSessionWorkspace(invocation.Session, binding, workspace); err != nil {
 			return nil, err
 		}
+		binding.applySessionState(invocation.Session)
 		return binding, nil
 	}
 }
@@ -390,6 +391,15 @@ func (a *ACPAgent) acquireSessionOnce(
 		}
 	}
 
+	if sessionID == "" {
+		// An invocation snapshot can predate another acquisition whose local
+		// binding has since been closed. Consult storage before creating an ID.
+		sessionID, err = a.refreshPersistedSessionID(ctx, invocation, key, workspace)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	a.sessions.beginSessionConfigAcquisition(process)
 	stagedSessionIDs := make(map[acpsdk.SessionId]struct{}, 2)
 	defer func() {
@@ -456,11 +466,13 @@ func (a *ACPAgent) acquireSessionOnce(
 				return metaErr
 			}
 			var callErr error
+			stopInterrupt := a.connections.interruptStalledOperation(callCtx, process)
 			response, callErr = process.connection.NewSession(callCtx, acpsdk.NewSessionRequest{
 				Cwd:        workspace.WorkDir,
 				McpServers: []acpsdk.McpServer{},
 				Meta:       meta,
 			})
+			stopInterrupt()
 			if callErr == nil {
 				return nil
 			}
@@ -527,6 +539,39 @@ func (a *ACPAgent) acquireSessionOnce(
 	return binding, nil
 }
 
+func (a *ACPAgent) refreshPersistedSessionID(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	key session.Key,
+	workspace SessionWorkspace,
+) (acpsdk.SessionId, error) {
+	current, err := invocation.SessionService.GetSession(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("acpagent: read current session before acquisition: %w", err)
+	}
+	if current == nil || !sameSessionCreatedAt(current.CreatedAt, invocation.Session.CreatedAt) {
+		return "", ErrSessionInstanceChanged
+	}
+	if err := a.validateRecoveryWorkspace(current); err != nil {
+		return "", err
+	}
+	if err := a.validateSessionWorkspace(current, nil, workspace); err != nil {
+		return "", err
+	}
+	sessionID, err := a.persistedSessionID(current)
+	if err != nil || sessionID == "" {
+		return sessionID, err
+	}
+	keys := newACPSessionStateKeys(a.config.Name)
+	// Keep rollback state consistent with the identity being restored without
+	// replacing unrelated state in the caller's invocation snapshot.
+	applySessionState(invocation.Session, snapshotSessionState(current, session.StateMap{
+		keys.sessionID: nil, keys.launchFingerprint: nil, keys.agentVersion: nil,
+		keys.workspaceID: nil, keys.workspaceWorkDir: nil,
+	}))
+	return sessionID, nil
+}
+
 func (a *ACPAgent) restoreACPSession(
 	ctx context.Context,
 	process *processConnection,
@@ -560,6 +605,7 @@ func (a *ACPAgent) restoreACPSession(
 				if metaErr != nil {
 					return metaErr
 				}
+				stopInterrupt := a.connections.interruptStalledOperation(callCtx, process)
 				response, err := process.connection.ResumeSession(
 					callCtx,
 					acpsdk.ResumeSessionRequest{
@@ -569,6 +615,7 @@ func (a *ACPAgent) restoreACPSession(
 						Meta:       meta,
 					},
 				)
+				stopInterrupt()
 				if err != nil {
 					return &sessionRPCError{
 						Operation: sessionAcquisitionResume,
@@ -622,6 +669,7 @@ func (a *ACPAgent) restoreACPSession(
 				if metaErr != nil {
 					return metaErr
 				}
+				stopInterrupt := a.connections.interruptStalledOperation(callCtx, process)
 				response, err := process.connection.LoadSession(
 					callCtx,
 					acpsdk.LoadSessionRequest{
@@ -631,6 +679,7 @@ func (a *ACPAgent) restoreACPSession(
 						Meta:       meta,
 					},
 				)
+				stopInterrupt()
 				if err != nil {
 					return &sessionRPCError{
 						Operation: sessionAcquisitionLoad,
@@ -840,6 +889,9 @@ func (a *ACPAgent) persistAndPublishSessionBinding(
 	if err := a.validateSessionBindingProcess(binding); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := invocation.SessionService.UpdateSessionState(
 		ctx,
 		binding.key,
@@ -847,6 +899,7 @@ func (a *ACPAgent) persistAndPublishSessionBinding(
 	); err != nil {
 		return err
 	}
+	binding.boundState = cloneSessionState(state)
 	if err := a.publishSessionBinding(binding); err != nil {
 		rollbackErr := a.rollbackPersistedSessionState(
 			ctx,
@@ -888,10 +941,16 @@ func sameACPSession(binding *acpSession, target *session.Session) bool {
 	if binding == nil || target == nil {
 		return false
 	}
-	if binding.createdAt.IsZero() || target.CreatedAt.IsZero() {
-		return binding.createdAt.IsZero() && target.CreatedAt.IsZero()
+	return sameSessionCreatedAt(binding.createdAt, target.CreatedAt)
+}
+
+func sameSessionCreatedAt(left, right time.Time) bool {
+	if left.IsZero() || right.IsZero() {
+		return left.IsZero() && right.IsZero()
 	}
-	return binding.createdAt.Equal(target.CreatedAt)
+	// Use one precision for every backend and acquisition path. Persistence
+	// may discard sub-millisecond digits from the creation snapshot.
+	return left.Truncate(time.Millisecond).Equal(right.Truncate(time.Millisecond))
 }
 
 func bindingCreatedAfterSession(binding *acpSession, target *session.Session) bool {
@@ -901,7 +960,7 @@ func bindingCreatedAfterSession(binding *acpSession, target *session.Session) bo
 	if target.CreatedAt.IsZero() {
 		return true
 	}
-	return binding.createdAt.After(target.CreatedAt)
+	return binding.createdAt.Truncate(time.Millisecond).After(target.CreatedAt.Truncate(time.Millisecond))
 }
 
 func (a *ACPAgent) sessionState(

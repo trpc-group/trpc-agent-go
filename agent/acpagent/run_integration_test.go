@@ -16,6 +16,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,98 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
+
+func TestRunStaleEmptySnapshotRestoresCurrentPersistedIdentity(t *testing.T) {
+	for _, mode := range []string{"load_success", "load_unknown", "new_only"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := integrationContext(t)
+			requestLog := t.TempDir() + "/requests"
+			workspace := SessionWorkspace{ID: "workspace", WorkDir: t.TempDir()}
+			started, unblock := make(chan struct{}), make(chan struct{})
+			var release sync.Once
+			t.Cleanup(func() { release.Do(func() { close(unblock) }) })
+			var first atomic.Bool
+			acpAgent := newHelperAgentWithOptions(t, mode, io.Discard, false,
+				WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+				WithSessionWorkDirResolver(func(ctx context.Context, key session.Key) (SessionWorkspace, error) {
+					if !first.Swap(true) {
+						close(started)
+						select {
+						case <-unblock:
+						case <-ctx.Done():
+							return SessionWorkspace{}, ctx.Err()
+						}
+					}
+					return workspace, nil
+				}),
+			)
+			service := inmemory.NewSessionService()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "stale"}
+			newSessionInvocation(t, service, key)
+			r := trunner.NewRunner(key.AppName, acpAgent, trunner.WithSessionService(service))
+			t.Cleanup(func() { _ = r.Close() })
+			type runResult struct {
+				events []*event.Event
+				err    error
+			}
+			done := make(chan runResult, 1)
+			go func() {
+				out, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("A"))
+				result := runResult{err: err}
+				if err == nil {
+					result.events = collectEvents(out)
+				}
+				done <- result
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("first request did not reach workspace resolution")
+			}
+			out, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("B"))
+			require.NoError(t, err)
+			requirePromptSuccess(t, collectEventsBounded(t, out))
+			original := acpAgent.sessions.lookup(key)
+			require.NotNil(t, original)
+			before := snapshotSessionStateMustLoad(t, service, key, original.boundState)
+			require.NoError(t, acpAgent.CloseSession(ctx, key))
+			require.Nil(t, acpAgent.sessions.lookup(key))
+			require.Equal(t, before, snapshotSessionStateMustLoad(t, service, key, original.boundState))
+			release.Do(func() { close(unblock) })
+			var result runResult
+			select {
+			case result = <-done:
+			case <-ctx.Done():
+				t.Fatal("first request did not finish")
+			}
+			wantPrompts, wantLoads := 1, 1
+			switch mode {
+			case "load_success":
+				require.NoError(t, result.err)
+				requirePromptSuccess(t, result.events)
+				restored := acpAgent.sessions.lookup(key)
+				require.NotNil(t, restored)
+				require.Equal(t, original.id, restored.id)
+				wantPrompts = 2
+			case "load_unknown":
+				require.Error(t, result.err)
+				require.Equal(t, ErrorCodeSessionUnknown, *model.ResponseErrorFromError(result.err, "agent_run_error").Code)
+				require.Nil(t, acpAgent.sessions.lookup(key))
+			case "new_only":
+				require.ErrorIs(t, result.err, ErrSessionRecoveryUnsupported)
+				require.Nil(t, acpAgent.sessions.lookup(key))
+				wantLoads = 0
+			}
+			require.Equal(t, before, snapshotSessionStateMustLoad(t, service, key, original.boundState))
+			methods := readHelperRequests(t, requestLog)
+			require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+			require.Equal(t, wantLoads, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+			require.Equal(t, wantPrompts, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+		})
+	}
+}
 
 func TestRunDisconnectedProcessIsRetiredAndNextRunRestores(t *testing.T) {
 	t.Parallel()

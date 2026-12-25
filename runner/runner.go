@@ -893,7 +893,6 @@ func (r *runner) persistAgentRunError(
 		agentRunErrorType(ctx, runErr),
 		runErr.Error(),
 	)
-	errorEvent.Response.Error.Code = model.ResponseErrorFromError(runErr, errorEvent.Response.Error.Type).Code
 	agent.InjectIntoEvent(invocation, errorEvent)
 	ensureErrorEventContent(errorEvent)
 	errorEvent = r.applyEventPlugins(persistCtx, invocation, errorEvent)

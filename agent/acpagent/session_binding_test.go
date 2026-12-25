@@ -12,6 +12,7 @@ package acpagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -28,6 +29,273 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
+
+func TestAcquireSessionStorageTimeoutPreservesOtherActivePrompt(t *testing.T) {
+	for _, stage := range []string{"read", "write"} {
+		stage := stage
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			ctx := integrationContext(t)
+			requestLog := t.TempDir() + "/requests"
+			acpAgent := newHelperAgentWithOptions(t, "prompt_cancel", io.Discard, false,
+				WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+				WithSessionAcquireTimeout(200*time.Millisecond))
+			base := inmemory.NewSessionService()
+			keyA := session.Key{AppName: "app", UserID: "user", SessionID: "active"}
+			invocationA := newSessionInvocation(t, base, keyA)
+			invocationA.Message = model.NewUserMessage("held prompt")
+			promptCtx, cancelPrompt := context.WithCancel(ctx)
+			t.Cleanup(cancelPrompt)
+			out, err := acpAgent.Run(promptCtx, invocationA)
+			require.NoError(t, err)
+			bindingA := acpAgent.sessions.lookup(keyA)
+			require.NotNil(t, bindingA)
+			require.Eventually(t, func() bool {
+				return countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionPrompt) == 1
+			}, time.Second, time.Millisecond)
+			service := &blockedSessionStorageService{
+				Service: base, stage: stage, started: make(chan context.Context, 1), release: make(chan struct{}),
+			}
+			var release sync.Once
+			t.Cleanup(func() { release.Do(func() { close(service.release) }) })
+			keyB := session.Key{AppName: "app", UserID: "user", SessionID: "blocked"}
+			invocationB := newSessionInvocation(t, service, keyB)
+			done := make(chan error, 1)
+			go func() {
+				_, err := acpAgent.acquireSession(ctx, invocationB)
+				done <- err
+			}()
+			var storageCtx context.Context
+			select {
+			case storageCtx = <-service.started:
+			case <-ctx.Done():
+				t.Fatal("storage operation did not start")
+			}
+			select {
+			case <-storageCtx.Done():
+			case <-ctx.Done():
+				t.Fatal("storage operation did not receive acquisition timeout")
+			}
+			// Keep storage blocked beyond the transport interruption grace.
+			select {
+			case <-bindingA.process.done:
+				t.Fatal("storage timeout retired the shared ACP process")
+			case <-time.After(2 * defaultOperationCancelGrace):
+			}
+			require.Same(t, bindingA.process, acpAgent.connections.currentProcess())
+			require.Same(t, bindingA, acpAgent.sessions.lookup(keyA))
+			_, active := bindingA.process.activeTurns.get(bindingA.id)
+			require.True(t, active)
+			release.Do(func() { close(service.release) })
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-ctx.Done():
+				t.Fatal("storage acquisition did not finish after release")
+			}
+			require.Nil(t, acpAgent.sessions.lookup(keyB))
+			stored, err := base.GetSession(ctx, keyB)
+			require.NoError(t, err)
+			_, exists := stored.GetState(newACPSessionStateKeys(acpAgent.config.Name).sessionID)
+			require.False(t, exists)
+			cancelPrompt()
+			for _, evt := range collectEventsBounded(t, out) {
+				if evt.Error != nil {
+					require.Contains(t, evt.Error.Message, context.Canceled.Error())
+				}
+			}
+			require.Same(t, bindingA.process, acpAgent.connections.currentProcess())
+		})
+	}
+}
+
+type blockedSessionStorageService struct {
+	session.Service
+	stage   string
+	started chan context.Context
+	release chan struct{}
+	blocked atomic.Bool
+}
+
+func (s *blockedSessionStorageService) GetSession(ctx context.Context, key session.Key, opts ...session.Option) (*session.Session, error) {
+	if s.stage == "read" && s.blocked.CompareAndSwap(false, true) {
+		s.started <- ctx
+		<-s.release
+		return nil, ctx.Err()
+	}
+	return s.Service.GetSession(ctx, key, opts...)
+}
+
+func (s *blockedSessionStorageService) UpdateSessionState(ctx context.Context, key session.Key, state session.StateMap) error {
+	if s.stage == "write" && s.blocked.CompareAndSwap(false, true) {
+		s.started <- ctx
+		<-s.release
+		return ctx.Err()
+	}
+	return s.Service.UpdateSessionState(ctx, key, state)
+}
+
+func TestAcquireSessionMetadataTimeoutDoesNotRetireProcessOrPersist(t *testing.T) {
+	for _, tc := range []struct {
+		mode      string
+		operation MetaOperation
+	}{
+		{mode: "new_only", operation: MetaOperationSessionNew},
+		{mode: "load_success", operation: MetaOperationSessionLoad},
+		{mode: "resume_success", operation: MetaOperationSessionResume},
+	} {
+		tc := tc
+		for _, stage := range []string{"provider", "observer"} {
+			stage := stage
+			t.Run(tc.mode+"/"+stage, func(t *testing.T) {
+				t.Parallel()
+				ctx := integrationContext(t)
+				started, release := make(chan context.Context, 1), make(chan struct{})
+				var releaseOnce sync.Once
+				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+				block := func(ctx context.Context) {
+					started <- ctx
+					<-release
+				}
+				acpAgent := newHelperAgentWithOptions(t, tc.mode, io.Discard, false,
+					WithEnv("ACP_HELPER_ECHO_META=1", "ACP_HELPER_SKIP_AUTH=1"),
+					WithSessionAcquireTimeout(200*time.Millisecond),
+					WithMetaProviderFunc(func(ctx context.Context, request MetaRequest) (map[string]any, error) {
+						if stage == "provider" && request.Operation == tc.operation {
+							block(ctx)
+						}
+						return map[string]any{"trace": "metadata-timeout"}, nil
+					}),
+					WithMetaObserverFunc(func(ctx context.Context, meta InboundMeta) {
+						if stage == "observer" && meta.Operation == tc.operation && meta.Source == MetaSourceResponse {
+							block(ctx)
+						}
+					}))
+				base := inmemory.NewSessionService()
+				key := session.Key{AppName: "app", UserID: "user", SessionID: "metadata"}
+				invocation := newSessionInvocation(t, base, key)
+				if tc.operation != MetaOperationSessionNew {
+					persistRecoveryState(t, acpAgent, invocation, "original-session")
+				}
+				before := loadSessionState(t, base, invocation.Session)
+				service := &recordingSessionStateService{Service: base}
+				invocation.SessionService = service
+				process, err := acpAgent.connections.connect(ctx)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() {
+					_, err := acpAgent.acquireSession(ctx, invocation)
+					done <- err
+				}()
+				var callbackCtx context.Context
+				select {
+				case callbackCtx = <-started:
+				case <-ctx.Done():
+					t.Fatal("metadata callback did not start")
+				}
+				select {
+				case <-callbackCtx.Done():
+				case <-ctx.Done():
+					t.Fatal("metadata callback did not receive acquisition timeout")
+				}
+				select {
+				case <-process.done:
+					t.Fatal("metadata callback timeout retired the ACP process")
+				case <-time.After(2 * defaultOperationCancelGrace):
+				}
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case <-ctx.Done():
+					t.Fatal("acquisition did not stop after metadata callback returned")
+				}
+				require.Same(t, process, acpAgent.connections.currentProcess())
+				require.Nil(t, acpAgent.sessions.lookup(key))
+				require.Equal(t, before, loadSessionState(t, base, invocation.Session))
+				service.mu.Lock()
+				updates := len(service.updates)
+				service.mu.Unlock()
+				require.Zero(t, updates)
+			})
+		}
+	}
+}
+
+func TestRunAcquisitionDeadlineRetainsCommittedBinding(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		restore bool
+	}{
+		{mode: "new_only"},
+		{mode: "load_success"},
+		{mode: "load_success", restore: true},
+		{mode: "resume_success", restore: true},
+	} {
+		tc := tc
+		t.Run(fmt.Sprintf("%s/restore=%t", tc.mode, tc.restore), func(t *testing.T) {
+			t.Parallel()
+			ctx := integrationContext(t)
+			requestLog := t.TempDir() + "/requests"
+			acpAgent := newHelperAgentWithOptions(t, tc.mode, io.Discard, false,
+				WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"),
+				WithSessionAcquireTimeout(200*time.Millisecond))
+			base := inmemory.NewSessionService()
+			service := &deadlineCommitSessionService{Service: base}
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "committed"}
+			invocation := newSessionInvocation(t, base, key)
+			if tc.restore {
+				persistRecoveryState(t, acpAgent, invocation, "original-session")
+			}
+			invocation.SessionService = service
+			invocation.Message = model.NewUserMessage("timed out before prompt")
+			out, err := acpAgent.Run(ctx, invocation)
+			require.Nil(t, out)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			binding := acpAgent.sessions.lookup(key)
+			require.NotNil(t, binding)
+			require.Same(t, binding, acpAgent.sessions.lookupByID(binding.id))
+			require.False(t, binding.retired.Load())
+			require.Same(t, binding.process, acpAgent.connections.currentProcess())
+			require.Equal(t, binding.boundState, snapshotSessionStateMustLoad(t, base, key, binding.boundState))
+			require.Equal(t, binding.boundState, snapshotSessionState(invocation.Session, binding.boundState))
+			before := readHelperRequests(t, requestLog)
+			require.Zero(t, countHelperRequests(before, acpsdk.AgentMethodSessionPrompt))
+			require.Zero(t, countHelperRequests(before, acpsdk.AgentMethodSessionClose))
+			stored, err := base.GetSession(ctx, key)
+			require.NoError(t, err)
+			next := &agent.Invocation{
+				Session: stored, SessionService: base, Message: model.NewUserMessage("continue"),
+			}
+			out, err = acpAgent.Run(ctx, next)
+			require.NoError(t, err)
+			requirePromptSuccess(t, collectEventsBounded(t, out))
+			require.Same(t, binding, acpAgent.sessions.lookup(key))
+			after := readHelperRequests(t, requestLog)
+			for _, method := range []string{
+				acpsdk.AgentMethodSessionNew, acpsdk.AgentMethodSessionLoad, acpsdk.AgentMethodSessionResume,
+			} {
+				require.Equal(t, countHelperRequests(before, method), countHelperRequests(after, method))
+			}
+			require.Equal(t, 1, countHelperRequests(after, acpsdk.AgentMethodSessionPrompt))
+		})
+	}
+}
+
+type deadlineCommitSessionService struct {
+	session.Service
+	blocked atomic.Bool
+}
+
+func (s *deadlineCommitSessionService) UpdateSessionState(ctx context.Context, key session.Key, state session.StateMap) error {
+	if s.blocked.CompareAndSwap(false, true) {
+		<-ctx.Done()
+		// A late successful storage write must not activate the RPC watchdog.
+		<-time.After(2 * defaultOperationCancelGrace)
+		return s.Service.UpdateSessionState(context.Background(), key, state)
+	}
+	return s.Service.UpdateSessionState(ctx, key, state)
+}
 
 func TestAcquireSessionTimeoutInterruptsBlockedWriteAndAllowsRecovery(t *testing.T) {
 	t.Parallel()
@@ -647,6 +915,258 @@ func TestAcquireSessionConcurrentSameKeyCreatesOneACPSession(t *testing.T) {
 	require.Len(t, acpAgent.sessions.byKey, 1)
 }
 
+func TestAcquireSessionSynchronizesEachWaitingInvocation(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		restore := restore
+		t.Run(fmt.Sprintf("restore=%t", restore), func(t *testing.T) {
+			t.Parallel()
+			acpAgent := newHelperAgentWithOptions(t, "load_success", io.Discard, false,
+				WithEnv("ACP_HELPER_SKIP_AUTH=1"))
+			base := inmemory.NewSessionService()
+			service := &blockingSessionStateService{
+				Service: base, started: make(chan struct{}), release: make(chan struct{}),
+			}
+			var release sync.Once
+			t.Cleanup(func() { release.Do(func() { close(service.release) }) })
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "shared"}
+			first := newSessionInvocation(t, base, key)
+			secondSession, err := base.GetSession(context.Background(), key)
+			require.NoError(t, err)
+			secondSession.CreatedAt = secondSession.CreatedAt.Truncate(time.Millisecond)
+			if restore {
+				persistRecoveryState(t, acpAgent, first, "original-session")
+			}
+			first.SessionService = service
+			first.Session.SetState("caller-state", []byte("first"))
+			secondSession.SetState("caller-state", []byte("second"))
+			second := &agent.Invocation{Session: secondSession, SessionService: service}
+			ctx := integrationContext(t)
+			_, err = acpAgent.connections.connect(ctx)
+			require.NoError(t, err)
+			type result struct {
+				binding *acpSession
+				err     error
+			}
+			firstResult := make(chan result, 1)
+			go func() {
+				binding, err := acpAgent.acquireSession(ctx, first)
+				firstResult <- result{binding: binding, err: err}
+			}()
+			select {
+			case <-service.started:
+			case <-ctx.Done():
+				t.Fatal("first acquisition did not reach persistence")
+			}
+			waiterCtx := &sessionWaiterContext{Context: ctx, waiting: make(chan struct{})}
+			secondResult := make(chan result, 1)
+			go func() {
+				binding, err := acpAgent.acquireSession(waiterCtx, second)
+				secondResult <- result{binding: binding, err: err}
+			}()
+			select {
+			case <-waiterCtx.waiting:
+			case <-ctx.Done():
+				t.Fatal("second acquisition did not join the flight")
+			}
+			release.Do(func() { close(service.release) })
+			var results [2]result
+			for index, ch := range []<-chan result{firstResult, secondResult} {
+				select {
+				case results[index] = <-ch:
+				case <-ctx.Done():
+					t.Fatal("shared acquisition did not finish")
+				}
+				require.NoError(t, results[index].err)
+			}
+			require.Same(t, results[0].binding, results[1].binding)
+			expected := acpAgent.sessionState(results[0].binding.id, results[0].binding.process, results[0].binding.workspace)
+			require.Equal(t, expected, snapshotSessionState(first.Session, expected))
+			require.Equal(t, expected, snapshotSessionState(second.Session, expected))
+			require.Equal(t, expected, snapshotSessionStateMustLoad(t, base, key, expected))
+			firstState, _ := first.Session.GetState("caller-state")
+			secondState, _ := second.Session.GetState("caller-state")
+			require.Equal(t, "first", string(firstState))
+			require.Equal(t, "second", string(secondState))
+		})
+	}
+}
+
+type sessionWaiterContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *sessionWaiterContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func snapshotSessionStateMustLoad(t *testing.T, service session.Service, key session.Key, state session.StateMap) session.StateMap {
+	t.Helper()
+	stored, err := service.GetSession(context.Background(), key)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	return snapshotSessionState(stored, state)
+}
+
+func TestRunSessionCreatedAtPrecisionLoss(t *testing.T) {
+	t.Parallel()
+	ctx := integrationContext(t)
+	requestLog := t.TempDir() + "/requests"
+	acpAgent := newHelperAgentWithOptions(t, "load_success", io.Discard, false,
+		WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"))
+	createdAt := time.Date(2026, time.December, 25, 12, 0, 0, 123456789, time.UTC)
+	service := &millisecondSessionService{
+		Service: inmemory.NewSessionService(), createdAt: createdAt,
+	}
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "precision"}
+	invocation := newSessionInvocation(t, service, key)
+	invocation.Message = model.NewUserMessage("first")
+	out, err := acpAgent.Run(ctx, invocation)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, out))
+	first := acpAgent.sessions.lookup(key)
+	require.NotNil(t, first)
+	require.True(t, invocation.Session.CreatedAt.Equal(createdAt))
+
+	loaded, err := service.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.True(t, loaded.CreatedAt.Equal(createdAt.Truncate(time.Millisecond)))
+	second := &agent.Invocation{
+		Session: loaded, SessionService: service, Message: model.NewUserMessage("second"),
+	}
+	out, err = acpAgent.Run(ctx, second)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, out))
+	require.Same(t, first, acpAgent.sessions.lookup(key))
+
+	require.NoError(t, acpAgent.CloseSession(ctx, key))
+	out, err = acpAgent.Run(ctx, second)
+	require.NoError(t, err)
+	requirePromptSuccess(t, collectEventsBounded(t, out))
+	restored := acpAgent.sessions.lookup(key)
+	require.NotNil(t, restored)
+	require.NotSame(t, first, restored)
+	require.Equal(t, first.id, restored.id)
+	require.True(t, second.Session.CreatedAt.Equal(createdAt.Truncate(time.Millisecond)))
+	methods := readHelperRequests(t, requestLog)
+	require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+	require.Equal(t, 1, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+	require.Equal(t, 3, countHelperRequests(methods, acpsdk.AgentMethodSessionPrompt))
+}
+
+// millisecondSessionService models a backend that returns the original creation
+// timestamp on create and discards sub-millisecond digits when reading storage.
+type millisecondSessionService struct {
+	session.Service
+	createdAt time.Time
+}
+
+func (s *millisecondSessionService) CreateSession(ctx context.Context, key session.Key, state session.StateMap, opts ...session.Option) (*session.Session, error) {
+	created, err := s.Service.CreateSession(ctx, key, state, opts...)
+	if created != nil {
+		created.CreatedAt = s.createdAt
+	}
+	return created, err
+}
+
+func (s *millisecondSessionService) GetSession(ctx context.Context, key session.Key, opts ...session.Option) (*session.Session, error) {
+	loaded, err := s.Service.GetSession(ctx, key, opts...)
+	if loaded != nil {
+		loaded.CreatedAt = s.createdAt.Truncate(time.Millisecond)
+	}
+	return loaded, err
+}
+
+func TestAcquireSessionChecksCurrentStorageBeforeCreating(t *testing.T) {
+	for _, scenario := range []string{
+		"read error", "read canceled", "deleted", "recreated", "launch mismatch",
+		"workspace mismatch", "missing workspace", "metadata without identity",
+	} {
+		scenario := scenario
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx := integrationContext(t)
+			requestLog := t.TempDir() + "/requests"
+			acpAgent := newHelperAgentWithOptions(t, "load_success", io.Discard, false,
+				WithEnv("ACP_HELPER_REQUEST_LOG="+requestLog, "ACP_HELPER_SKIP_AUTH=1"))
+			service := inmemory.NewSessionService()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "current"}
+			invocation := newSessionInvocation(t, service, key)
+			var expectedErr error
+			var expectedMessage string
+			keys := newACPSessionStateKeys(acpAgent.config.Name)
+			switch scenario {
+			case "read error", "read canceled":
+				expectedErr = errors.New("session read failed")
+				if scenario == "read canceled" {
+					expectedErr = context.Canceled
+				}
+				invocation.SessionService = &failingSessionReadService{Service: service, err: expectedErr}
+			case "deleted", "recreated":
+				require.NoError(t, service.DeleteSession(ctx, key))
+				if scenario == "recreated" {
+					createSessionInNextMillisecond(t, service, key, invocation.Session.CreatedAt)
+				}
+				expectedErr = ErrSessionInstanceChanged
+			default:
+				current, err := service.GetSession(ctx, key)
+				require.NoError(t, err)
+				persisted := &agent.Invocation{Session: current, SessionService: service}
+				state := persistRecoveryState(t, acpAgent, persisted, "original-session")
+				switch scenario {
+				case "launch mismatch":
+					state[keys.launchFingerprint] = []byte("different-launch")
+					expectedErr = ErrSessionLaunchMismatch
+				case "workspace mismatch":
+					state[keys.workspaceID] = []byte("different-workspace")
+					expectedMessage = "session workspace conflicts with persisted binding"
+				case "missing workspace":
+					state[keys.workspaceID] = nil
+					expectedMessage = "persisted session binding has no workspace metadata"
+				case "metadata without identity":
+					state[keys.sessionID] = nil
+					expectedMessage = "persisted session binding has no session id"
+				}
+				require.NoError(t, service.UpdateSessionState(ctx, key, state))
+			}
+			storedBefore, getErr := service.GetSession(ctx, key)
+			require.NoError(t, getErr)
+			var before session.StateMap
+			if storedBefore != nil {
+				before = snapshotSessionState(storedBefore, session.StateMap{
+					keys.sessionID: nil, keys.launchFingerprint: nil, keys.agentVersion: nil,
+					keys.workspaceID: nil, keys.workspaceWorkDir: nil,
+				})
+			}
+			binding, err := acpAgent.acquireSession(ctx, invocation)
+			require.Nil(t, binding)
+			if expectedErr != nil {
+				require.ErrorIs(t, err, expectedErr)
+			} else {
+				require.ErrorContains(t, err, expectedMessage)
+			}
+			require.Nil(t, acpAgent.sessions.lookup(key))
+			methods := readHelperRequests(t, requestLog)
+			require.Zero(t, countHelperRequests(methods, acpsdk.AgentMethodSessionNew))
+			require.Zero(t, countHelperRequests(methods, acpsdk.AgentMethodSessionLoad))
+			if storedBefore != nil {
+				require.Equal(t, before, snapshotSessionStateMustLoad(t, service, key, before))
+			}
+		})
+	}
+}
+
+type failingSessionReadService struct {
+	session.Service
+	err error
+}
+
+func (s *failingSessionReadService) GetSession(context.Context, session.Key, ...session.Option) (*session.Session, error) {
+	return nil, s.err
+}
+
 func TestSessionFlightKeyDistinguishesEmbeddedNUL(t *testing.T) {
 	t.Parallel()
 
@@ -785,7 +1305,7 @@ func TestAcquireSessionDoesNotPublishAfterDeadlineDuringMetadataObservation(t *t
 		SessionID: "late-load-success",
 	}
 	invocation := newSessionInvocation(t, service, key)
-	setPersistedSessionState(t, acpAgent, invocation.Session, "remote-session")
+	persistRecoveryState(t, acpAgent, invocation, "remote-session")
 
 	result := make(chan struct {
 		binding *acpSession
@@ -1290,12 +1810,8 @@ func TestAcquireSessionRecreatesSameKeyForNewSessionGeneration(t *testing.T) {
 	first, err := acpAgent.acquireSession(context.Background(), firstInvocation)
 	require.NoError(t, err)
 
-	recreated := session.NewSession(
-		key.AppName,
-		key.UserID,
-		key.SessionID,
-		session.WithSessionCreatedAt(firstInvocation.Session.CreatedAt.Add(time.Second)),
-	)
+	require.NoError(t, service.DeleteSession(context.Background(), key))
+	recreated := createSessionInNextMillisecond(t, service, key, firstInvocation.Session.CreatedAt)
 	secondInvocation := &agent.Invocation{
 		Session:        recreated,
 		SessionService: service,
@@ -1339,12 +1855,8 @@ func TestAcquireSessionReplacementWaitsForActivePrompt(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, first.acquirePrompt(context.Background()))
 
-	recreated := session.NewSession(
-		key.AppName,
-		key.UserID,
-		key.SessionID,
-		session.WithSessionCreatedAt(firstInvocation.Session.CreatedAt.Add(time.Second)),
-	)
+	require.NoError(t, service.DeleteSession(context.Background(), key))
+	recreated := createSessionInNextMillisecond(t, service, key, firstInvocation.Session.CreatedAt)
 	secondInvocation := &agent.Invocation{
 		Session:        recreated,
 		SessionService: service,
@@ -1397,12 +1909,7 @@ func TestAcquireSessionTTLReplacementAttemptsOldSessionClose(t *testing.T) {
 	_, err := acpAgent.acquireSession(context.Background(), firstInvocation)
 	require.NoError(t, err)
 
-	recreated, err := service.CreateSession(
-		context.Background(),
-		key,
-		nil,
-	)
-	require.NoError(t, err)
+	recreated := createSessionInNextMillisecond(t, service, key, firstInvocation.Session.CreatedAt)
 	secondInvocation := &agent.Invocation{
 		Session:        recreated,
 		SessionService: service,
@@ -1579,6 +2086,53 @@ func TestACPSessionInstancePredicates(t *testing.T) {
 		&acpSession{createdAt: now},
 		&session.Session{CreatedAt: now},
 	))
+}
+
+func TestACPSessionInstanceMillisecondPrecision(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, time.December, 25, 12, 0, 0, 123000000, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		binding   time.Time
+		target    time.Time
+		wantSame  bool
+		wantAfter bool
+	}{
+		{name: "precision loss", binding: base.Add(456789 * time.Nanosecond), target: base, wantSame: true},
+		{name: "same millisecond later snapshot", binding: base, target: base.Add(999999 * time.Nanosecond), wantSame: true},
+		{name: "same millisecond earlier snapshot", binding: base.Add(999999 * time.Nanosecond), target: base, wantSame: true},
+		{name: "next millisecond", binding: base.Add(999999 * time.Nanosecond), target: base.Add(time.Millisecond)},
+		{name: "previous millisecond", binding: base, target: base.Add(-time.Nanosecond), wantAfter: true},
+		{name: "different location", binding: base, target: base.In(time.FixedZone("offset", 8*60*60)), wantSame: true},
+		{name: "zero and submillisecond", binding: time.Time{}, target: time.Time{}.Add(time.Nanosecond)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binding := &acpSession{createdAt: tc.binding}
+			target := &session.Session{CreatedAt: tc.target}
+			require.Equal(t, tc.wantSame, sameACPSession(binding, target))
+			require.Equal(t, tc.wantAfter, bindingCreatedAfterSession(binding, target))
+			if tc.wantSame {
+				acquired, err := acquiredSessionFromResult(binding, target)
+				require.NoError(t, err)
+				require.Same(t, binding, acquired)
+			} else {
+				_, err := acquiredSessionFromResult(binding, target)
+				require.ErrorIs(t, err, ErrSessionInstanceChanged)
+			}
+		})
+	}
+}
+
+func createSessionInNextMillisecond(t *testing.T, service session.Service, key session.Key, previous time.Time) *session.Session {
+	t.Helper()
+	// Recreation tests must cross the adapter's instance comparison boundary.
+	if delay := time.Until(previous.Truncate(time.Millisecond).Add(time.Millisecond)); delay > 0 {
+		time.Sleep(delay)
+	}
+	created, err := service.CreateSession(context.Background(), key, nil)
+	require.NoError(t, err)
+	require.True(t, created.CreatedAt.Truncate(time.Millisecond).After(previous.Truncate(time.Millisecond)))
+	return created
 }
 
 func TestACPSessionPromptGateLifecycle(t *testing.T) {

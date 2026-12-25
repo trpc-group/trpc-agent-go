@@ -11,7 +11,6 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -41,15 +40,6 @@ const errorCodeStringErrCode = "E_CODE"
 func (errorCodeStringError) Error() string { return typedCodedErrMsg }
 
 func (errorCodeStringError) ErrorCode() string { return errorCodeStringErrCode }
-
-type codedResponseErrorWrapper struct {
-	err  error
-	code string
-}
-
-func (e codedResponseErrorWrapper) Error() string     { return "classified: " + e.err.Error() }
-func (e codedResponseErrorWrapper) Unwrap() error     { return e.err }
-func (e codedResponseErrorWrapper) ErrorCode() string { return e.code }
 
 type codeStringError struct{}
 
@@ -356,34 +346,6 @@ func TestResponseErrorFromError_UsesErrorCodeMethod(t *testing.T) {
 	require.NotNil(t, got)
 	require.NotNil(t, got.Code)
 	assert.Equal(t, errorCodeStringErrCode, *got.Code)
-}
-
-func TestResponseErrorFromErrorCodedWrapperRetainsCause(t *testing.T) {
-	for _, tc := range []struct {
-		code    string
-		message string
-	}{
-		{"recovery_failed", "outer: classified: rejected"},
-		{"", "rejected"},
-	} {
-		t.Run(tc.code, func(t *testing.T) {
-			code, param := "api_failure", "field"
-			cause := &ResponseError{Type: ErrorTypeAPIError, Code: &code, Param: &param, Message: "rejected"}
-			err := fmt.Errorf("outer: %w", codedResponseErrorWrapper{err: cause, code: tc.code})
-			got := ResponseErrorFromError(err, ErrorTypeRunError)
-			wantCode := tc.code
-			if wantCode == "" {
-				wantCode = code
-			}
-			require.Equal(t, wantCode, *got.Code)
-			require.Equal(t, tc.message, got.Message)
-			require.Equal(t, ErrorTypeAPIError, got.Type)
-			require.Equal(t, "field", *got.Param)
-			require.Equal(t, "api_failure", *cause.Code)
-			require.Equal(t, "rejected", cause.Message)
-			require.ErrorIs(t, err, cause)
-		})
-	}
 }
 
 func TestResponseErrorFromError_UsesCodeStringMethod(t *testing.T) {
