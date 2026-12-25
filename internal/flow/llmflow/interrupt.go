@@ -148,10 +148,11 @@ func emitAndWaitForSteerValue(
 	evt *event.Event,
 	timeout time.Duration,
 ) (any, error) {
-	if !receipt.IsAttached(inv) {
+	tracker := receipt.FromInvocation(inv)
+	if tracker == nil {
 		return nil, errors.New("active steering requires a Runner-managed invocation with event receipts")
 	}
-	val, err := receipt.EmitAndWaitValue(ctx, inv, out, evt, timeout)
+	val, err := tracker.EmitAndWaitValue(ctx, inv, out, evt, timeout)
 	if err != nil {
 		steer.Fail(inv, err)
 	}

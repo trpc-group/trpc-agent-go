@@ -111,7 +111,7 @@ func newInitialEventPreFinalValidator(
 	expected eventHistoryExpectation,
 ) func(*session.AppendEventContext) error {
 	return func(c *session.AppendEventContext) error {
-		if c == nil || c.Session != sess || c.Event == nil {
+		if c == nil || c.Session == nil || !sameSession(c.Session, sess) || c.Event == nil {
 			return fmt.Errorf("session hook altered initial event target before storage: %s", publicID)
 		}
 		if c.Event.ID != publicID {
@@ -255,6 +255,13 @@ func (r *runner) finishSteeredAssistant(
 		interruptedAssistantExtensionKey: payload,
 	}
 	originalID := evt.ID
+	draftReceipt := steerEventReceipt{
+		invocation:       loop.invocation,
+		id:               originalID,
+		needsPersistence: true,
+		needsHistory:     true,
+	}
+	snapshotEventExpectations(&draftReceipt, evt)
 	evt = r.applyEventPlugins(ctx, loop.invocation, evt)
 	if failure := steer.Err(loop.invocation); failure != nil {
 		return failure
@@ -262,7 +269,10 @@ func (r *runner) finishSteeredAssistant(
 	if evt == nil {
 		return fmt.Errorf("interrupted assistant event filtered by plugin: %s", originalID)
 	}
-	if err := r.persistSteeredAssistantEvent(ctx, loop, acc, persistSession, evt, originalID); err != nil {
+	if err := draftReceipt.validateEventHistoryShape(evt, "interrupted assistant plugin"); err != nil {
+		return err
+	}
+	if err := r.persistSteeredAssistantEvent(ctx, loop, acc, persistSession, evt, originalID, &draftReceipt); err != nil {
 		return err
 	}
 	return nil
@@ -275,22 +285,46 @@ func (r *runner) persistSteeredAssistantEvent(
 	persistSession *session.Session,
 	evt *event.Event,
 	originalID string,
+	draftReceipt *steerEventReceipt,
 ) error {
 	if evt.Response != nil &&
 		r.interruptedAssistantAlreadyPersistedForAccumulator(acc, evt.Response.Choices) {
 		return nil
 	}
-	if !eventRequiresSessionHistory(evt) {
-		return fmt.Errorf("interrupted assistant event lost valid content: %s", originalID)
+	publicID := evt.ID
+	expectedReqID := evt.RequestID
+	expectedInvID := evt.InvocationID
+	if publicID == "" {
+		return fmt.Errorf("interrupted assistant event missing public event ID: %s", originalID)
 	}
-	persistCtx := appender.WithDedupeKey(ctx, evt.ID, originalID)
-	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithStatus(
+	preAppendCheck := func() error {
+		return validatePublicEventIDBeforeAppend(persistSession, publicID, "interrupted assistant event")
+	}
+	preFinalValidator := newSteerEventPreFinalValidator(
+		persistSession,
+		publicID,
+		expectedReqID,
+		expectedInvID,
+		draftReceipt,
+		"interrupted assistant event",
+	)
+	persistCtx := appender.WithDedupeKey(ctx, publicID, originalID)
+	persistCtx = withSteerPersistPolicy(persistCtx, true, nil, preAppendCheck, preFinalValidator)
+	verifyDraft := func() error {
+		if evt.ID != publicID {
+			return fmt.Errorf("session hook altered interrupted assistant event ID from %q to %q", publicID, evt.ID)
+		}
+		_, err := draftReceipt.verifyStoredHistory(persistSession, publicID, expectedReqID, expectedInvID)
+		return err
+	}
+	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithVerify(
 		persistCtx,
 		loop.invocation,
 		loop.sess,
 		persistSession,
 		evt,
 		loop.persistenceDeduper(),
+		verifyDraft,
 	)
 	if persistErr != nil {
 		return persistErr
@@ -301,17 +335,10 @@ func (r *runner) persistSteeredAssistantEvent(
 	if !persisted && !alreadyPersisted {
 		return fmt.Errorf("interrupted assistant event was not persisted: %s", originalID)
 	}
-	if _, ok := findVerifiedSessionEventIndex(requiredInitialEvent{
-		sess:         persistSession,
-		eventID:      evt.ID,
-		requestID:    evt.RequestID,
-		invocationID: evt.InvocationID,
-		expectation: eventHistoryExpectation{
-			needsHistory:        true,
-			expectedChoiceRoles: []model.Role{model.RoleAssistant},
-		},
-	}); !ok {
-		return fmt.Errorf("interrupted assistant event missing from session: %s", evt.ID)
+	if alreadyPersisted {
+		if err := verifyDraft(); err != nil {
+			return err
+		}
 	}
 	recordPersistedAssistantOnAccumulator(acc, evt, true)
 	if sameSession(persistSession, loop.sess) {
@@ -716,12 +743,71 @@ func (r *runner) settleAndNotifyEventCompletion(
 func (sr *steerEventReceipt) persistenceContext(
 	ctx context.Context,
 	eventID string,
+	preAppendCheck func() error,
+	preFinalValidator func(*session.AppendEventContext) error,
 ) context.Context {
 	if sr == nil {
 		return ctx
 	}
 	ctx = appender.WithDedupeKey(ctx, eventID, sr.id)
-	return withSteerPersistPolicy(ctx, sr.needsPersistence, sr.expectedStateKeys)
+	return withSteerPersistPolicy(
+		ctx,
+		sr.needsPersistence,
+		sr.expectedStateKeys,
+		preAppendCheck,
+		preFinalValidator,
+	)
+}
+
+func hasConsumedQueuedUserStatus(evt *event.Event) bool {
+	if evt == nil {
+		return false
+	}
+	raw := evt.Extensions[steer.ExtensionKeyQueuedUserMessage]
+	if len(raw) == 0 {
+		return false
+	}
+	var meta steer.QueuedUserMessageMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return false
+	}
+	return meta.Status == steer.QueuedUserMessageStatusConsumed
+}
+
+func newSteerEventPreFinalValidator(
+	targetSession *session.Session,
+	publicID string,
+	expectedReqID string,
+	expectedInvID string,
+	sr *steerEventReceipt,
+	kind string,
+) func(*session.AppendEventContext) error {
+	return func(c *session.AppendEventContext) error {
+		if c == nil || c.Session == nil || !sameSession(c.Session, targetSession) || c.Event == nil {
+			return fmt.Errorf("session hook altered %s target before storage: %s", kind, publicID)
+		}
+		if c.Event.ID != publicID {
+			return fmt.Errorf("session hook altered %s ID from %q to %q", kind, publicID, c.Event.ID)
+		}
+		if expectedReqID != "" && c.Event.RequestID != expectedReqID {
+			return fmt.Errorf("session hook altered %s request ID for %s", kind, publicID)
+		}
+		if expectedInvID != "" && c.Event.InvocationID != expectedInvID {
+			return fmt.Errorf("session hook altered %s invocation ID for %s", kind, publicID)
+		}
+		if sr.needsHistory {
+			if err := sr.validateEventHistoryShape(c.Event, "session hook"); err != nil {
+				return err
+			}
+			if err := validatePublicEventIDBeforeAppend(targetSession, publicID, kind); err != nil {
+				return err
+			}
+		}
+		if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(c.Event) {
+			return fmt.Errorf("session hook corrupted queued user message status before storage: %s", publicID)
+		}
+		return nil
+	}
 }
 
 func (sr *steerEventReceipt) accept(evt *event.Event) bool {
@@ -765,6 +851,9 @@ func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 		if len(evt.Extensions[steer.ExtensionKeyQueuedUserMessage]) == 0 {
 			evt.Extensions[steer.ExtensionKeyQueuedUserMessage] = append(json.RawMessage(nil), sr.queuedUserExtRaw...)
 		}
+		if !hasConsumedQueuedUserStatus(evt) {
+			return fmt.Errorf("plugin corrupted queued user message status for event: %s", sr.id)
+		}
 	}
 	return nil
 }
@@ -799,9 +888,6 @@ func (sr *steerEventReceipt) validateModelInterruptedAfterPlugins(evt *event.Eve
 }
 
 func enforceCorrelationField(got *string, original, name, eventID string) error {
-	if original == "" {
-		return nil
-	}
 	if *got == "" {
 		*got = original
 		return nil
@@ -1041,29 +1127,58 @@ func (r *runner) persistAgentEventForLoop(
 		targetSession = loop.sess
 	}
 	// Freeze post-plugin public identity and target session before AppendEvent
-	// so readback checks the exact frozen snapshot and pre-existing ID
-	// collisions are rejected before writing.
+	// so pre-append collision checks, pre-final validation, post-append
+	// readback, and outgoing emission checks all enforce the exact same identity.
 	publicID := agentEvent.ID
 	expectedReqID := agentEvent.RequestID
 	expectedInvID := agentEvent.InvocationID
-	if steerReceipt != nil && steerReceipt.needsHistory && !loop.persistenceDeduper().isPersisted(steerReceipt.id) {
-		if publicID == "" {
-			steer.Fail(loop.invocation, fmt.Errorf("required history event missing public ID: %s", steerReceipt.id))
-			return false, false, nil
+
+	var preAppendCheck func() error
+	var preFinalValidator func(*session.AppendEventContext) error
+	var postVerify func() error
+	var verifiedPayload any
+	if steerReceipt != nil {
+		if steerReceipt.needsHistory {
+			preAppendCheck = func() error {
+				return validatePublicEventIDBeforeAppend(targetSession, publicID, "required history event")
+			}
 		}
-		if sessionHasEventID(targetSession, publicID) {
-			steer.Fail(loop.invocation, fmt.Errorf("required history event public ID collides with existing session event: %s", publicID))
-			return false, false, nil
+		if steerReceipt.needsHistory || steerReceipt.isQueuedUserMessage {
+			preFinalValidator = newSteerEventPreFinalValidator(
+				targetSession,
+				publicID,
+				expectedReqID,
+				expectedInvID,
+				steerReceipt,
+				"required history event",
+			)
+		}
+		if len(steerReceipt.expectedStateKeys) > 0 || steerReceipt.needsHistory || steerReceipt.isQueuedUserMessage {
+			postVerify = func() error {
+				payload, err := steerReceipt.verifyPersistedAndOutgoing(
+					targetSession,
+					agentEvent,
+					publicID,
+					expectedReqID,
+					expectedInvID,
+				)
+				if err != nil {
+					return err
+				}
+				verifiedPayload = payload
+				return nil
+			}
 		}
 	}
 
-	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithStatus(
-		steerReceipt.persistenceContext(ctx, publicID),
+	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithVerify(
+		steerReceipt.persistenceContext(ctx, publicID, preAppendCheck, preFinalValidator),
 		loop.invocation,
 		loop.sess,
 		persistSession,
 		agentEvent,
 		loop.persistenceDeduper(),
+		postVerify,
 	)
 	forward := steerReceipt.forwardable(
 		shouldForward,
@@ -1073,21 +1188,58 @@ func (r *runner) persistAgentEventForLoop(
 	if steerReceipt == nil || steer.Err(loop.invocation) != nil {
 		return persisted, forward, nil
 	}
-	if len(steerReceipt.expectedStateKeys) > 0 {
-		if err := steerReceipt.verifyStoredState(targetSession); err != nil {
+	if alreadyPersisted && postVerify != nil {
+		if err := postVerify(); err != nil {
 			steer.Fail(loop.invocation, err)
 			return persisted, false, nil
 		}
 	}
-	if !steerReceipt.needsHistory {
-		return persisted, forward, nil
+	return persisted, forward, verifiedPayload
+}
+
+func (sr *steerEventReceipt) verifyPersistedAndOutgoing(
+	targetSession *session.Session,
+	outgoingEvent *event.Event,
+	publicID string,
+	expectedReqID string,
+	expectedInvID string,
+) (any, error) {
+	if len(sr.expectedStateKeys) > 0 {
+		if err := sr.verifyStoredState(targetSession); err != nil {
+			return nil, err
+		}
 	}
-	payload, err := steerReceipt.verifyStoredHistory(targetSession, publicID, expectedReqID, expectedInvID)
-	if err != nil {
-		steer.Fail(loop.invocation, err)
-		return persisted, false, nil
+	var payload any
+	if sr.needsHistory {
+		var err error
+		payload, err = sr.verifyStoredHistory(targetSession, publicID, expectedReqID, expectedInvID)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return persisted, forward, payload
+	if sr.needsHistory || sr.isQueuedUserMessage {
+		if err := sr.validateOutgoingEvent(outgoingEvent, publicID); err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
+}
+
+func (sr *steerEventReceipt) validateOutgoingEvent(
+	outgoingEvent *event.Event,
+	publicID string,
+) error {
+	if outgoingEvent == nil || outgoingEvent.ID != publicID {
+		gotID := ""
+		if outgoingEvent != nil {
+			gotID = outgoingEvent.ID
+		}
+		return fmt.Errorf("outgoing event ID changed from %q to %q before publish", publicID, gotID)
+	}
+	if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(outgoingEvent) {
+		return fmt.Errorf("outgoing queued user message status corrupted before publish: %s", publicID)
+	}
+	return nil
 }
 
 func (sr *steerEventReceipt) verifyStoredState(targetSession *session.Session) error {
@@ -1151,6 +1303,9 @@ func (sr *steerEventReceipt) verifyStoredHistory(
 
 	if matched == nil {
 		return nil, fmt.Errorf("required history event missing from session after append: %s", publicID)
+	}
+	if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(matched) {
+		return nil, fmt.Errorf("stored queued user message has invalid status: %s", publicID)
 	}
 	if err := sr.validateEventHistoryShape(matched, "session"); err != nil {
 		return nil, err

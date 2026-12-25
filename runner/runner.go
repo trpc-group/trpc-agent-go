@@ -3054,6 +3054,26 @@ func (r *runner) handleEventPersistenceOnceWithStatus(
 	agentEvent *event.Event,
 	deduper *eventPersistenceDeduper,
 ) (persisted bool, alreadyPersisted bool, err error) {
+	return r.handleEventPersistenceOnceWithVerify(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		agentEvent,
+		deduper,
+		nil,
+	)
+}
+
+func (r *runner) handleEventPersistenceOnceWithVerify(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	deduper *eventPersistenceDeduper,
+	postVerify func() error,
+) (persisted bool, alreadyPersisted bool, err error) {
 	eventID := ""
 	if agentEvent != nil {
 		eventID = appender.DedupeKey(ctx, agentEvent.ID)
@@ -3064,7 +3084,9 @@ func (r *runner) handleEventPersistenceOnceWithStatus(
 	}
 	returned := false
 	retryable := false
+	verifiedOK := false
 	var appendErr error
+	var verifyErr error
 	if record != nil {
 		defer func() {
 			if !returned {
@@ -3072,8 +3094,13 @@ func (r *runner) handleEventPersistenceOnceWithStatus(
 				deduper.releasePluginSnapshot(eventID)
 				return
 			}
-			if persisted {
+			if verifiedOK {
 				deduper.finish(eventID, record, true)
+				deduper.releasePluginSnapshot(eventID)
+				return
+			}
+			if verifyErr != nil {
+				deduper.finishTerminal(eventID, record, verifyErr)
 				deduper.releasePluginSnapshot(eventID)
 				return
 			}
@@ -3092,6 +3119,19 @@ func (r *runner) handleEventPersistenceOnceWithStatus(
 		persistSession,
 		agentEvent,
 	)
+	if appendErr != nil {
+		returned = true
+		return false, false, appendErr
+	}
+	if persisted && postVerify != nil {
+		if verifyErr = postVerify(); verifyErr != nil {
+			returned = true
+			return false, false, verifyErr
+		}
+	}
+	if persisted {
+		verifiedOK = true
+	}
 	returned = true
 	return persisted, false, nil
 }

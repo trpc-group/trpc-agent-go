@@ -286,6 +286,21 @@ func EmitAndWait(
 	return err
 }
 
+// EmitAndWait registers a receipt waiter on t keyed by evt.ID before emitting
+// evt and waits for settlement, context cancellation, tracker closure, or
+// post-claim processing timeout. Using a captured *Tracker avoids lookup races
+// with concurrent Clear calls.
+func (t *Tracker) EmitAndWait(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+) error {
+	_, err := t.EmitAndWaitValue(ctx, inv, out, evt, timeout)
+	return err
+}
+
 // EmitStateAndWait is like EmitAndWait and explicitly registers requiredKeys as
 // mandatory session state keys that must survive plugins and enter storage for
 // the receipt to succeed.
@@ -301,6 +316,20 @@ func EmitStateAndWait(
 	return err
 }
 
+// EmitStateAndWait is like (*Tracker).EmitAndWait and registers requiredKeys as
+// mandatory session state keys on t.
+func (t *Tracker) EmitStateAndWait(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+	requiredKeys ...string,
+) error {
+	_, err := t.emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, requiredKeys)
+	return err
+}
+
 // EmitAndWaitValue is like EmitAndWait and returns the optional verified
 // payload attached to a successful acknowledgement.
 func EmitAndWaitValue(
@@ -311,6 +340,18 @@ func EmitAndWaitValue(
 	timeout time.Duration,
 ) (any, error) {
 	return emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, nil)
+}
+
+// EmitAndWaitValue is like (*Tracker).EmitAndWait and returns the optional
+// verified payload attached to a successful acknowledgement on t.
+func (t *Tracker) EmitAndWaitValue(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+) (any, error) {
+	return t.emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, nil)
 }
 
 func emitAndWaitValueWithKeys(
@@ -324,7 +365,20 @@ func emitAndWaitValueWithKeys(
 	if evt == nil {
 		return nil, nil
 	}
-	t := trackerFor(inv)
+	return trackerFor(inv).emitAndWaitValueWithKeys(ctx, inv, out, evt, timeout, requiredKeys)
+}
+
+func (t *Tracker) emitAndWaitValueWithKeys(
+	ctx context.Context,
+	inv *agent.Invocation,
+	out chan<- *event.Event,
+	evt *event.Event,
+	timeout time.Duration,
+	requiredKeys []string,
+) (any, error) {
+	if evt == nil {
+		return nil, nil
+	}
 	if t == nil {
 		return nil, errors.New("event receipt tracker is not attached")
 	}

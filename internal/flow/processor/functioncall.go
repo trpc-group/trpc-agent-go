@@ -640,7 +640,8 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
-	if (steer.Enabled(invocation) && receipt.IsAttached(invocation)) || appender.IsActiveFallback(ctx, invocation) {
+	tracker := receipt.FromInvocation(invocation)
+	if (steer.Enabled(invocation) && tracker != nil) || appender.IsActiveFallback(ctx, invocation) {
 		// Freeze both the retained Runner appender and active-steering
 		// fail-closed policy before handing the event to Runner so detached
 		// deadline persistence retains them even after invocation cleanup.
@@ -648,8 +649,8 @@ func emitFunctionResponseEventAndWait(
 		deadlineEvent := functionResponseEvent.Clone()
 		deadlineEvent.ID = functionResponseEvent.ID
 		var err error
-		if receipt.IsAttached(invocation) {
-			err = receipt.EmitAndWait(
+		if tracker != nil {
+			err = tracker.EmitAndWait(
 				ctx,
 				invocation,
 				eventChan,

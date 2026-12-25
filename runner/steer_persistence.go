@@ -34,6 +34,8 @@ const (
 	pluginFailed
 )
 
+var errPluginPersistenceSettled = errors.New("event persistence already settled")
+
 // pluginCoordRecord coordinates single-flight OnEvent plugin execution and
 // post-plugin snapshot reuse between Runner's normal event loop and detached
 // active-steering deadline fallbacks for one logical event ID.
@@ -87,10 +89,15 @@ func (d *eventPersistenceDeduper) claimPlugin(
 		switch existing.stage {
 		case pluginSucceeded:
 			snap := cloneEventPreservingID(existing.snapshot)
-			d.mu.Unlock()
 			if snap == nil {
+				if settled, _, _ := d.settledStatusLocked(eventID); settled {
+					d.mu.Unlock()
+					return nil, false, nil, errPluginPersistenceSettled
+				}
+				d.mu.Unlock()
 				return nil, false, nil, fmt.Errorf("plugin snapshot already released for event: %s", eventID)
 			}
+			d.mu.Unlock()
 			return nil, false, snap, nil
 		case pluginFailed:
 			failErr := existing.err
@@ -151,6 +158,33 @@ func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
 	defer d.mu.Unlock()
 	rec, ok := d.records[eventID]
 	return ok && rec == nil
+}
+
+func (d *eventPersistenceDeduper) settledStatus(
+	eventID string,
+) (settled bool, alreadyPersisted bool, termErr error) {
+	if d == nil || eventID == "" {
+		return false, false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.settledStatusLocked(eventID)
+}
+
+func (d *eventPersistenceDeduper) settledStatusLocked(
+	eventID string,
+) (settled bool, alreadyPersisted bool, termErr error) {
+	rec, ok := d.records[eventID]
+	if !ok {
+		return false, false, nil
+	}
+	if rec == nil {
+		return true, true, nil
+	}
+	if rec.panicked || rec.terminal {
+		return true, false, rec.err
+	}
+	return false, false, nil
 }
 
 func (d *eventPersistenceDeduper) finishTerminal(
@@ -269,12 +303,14 @@ func (r *runner) applyEventPluginsStrict(
 
 // persistActiveFallbackEvent handles active-steering deadline fallback
 // persistence using Runner's shared per-Run deduper. It enforces:
-//  1. Single-flight plugin ownership & post-plugin snapshot reuse (never
-//     re-entering OnEvent concurrently or persisting raw unredacted payloads on
-//     plugin failure/panic).
-//  2. B2/B1 persistence arbitration: retries only when the primary path was
-//     NotStarted or proved HookAborted with final entry revoked; never retries
-//     StorageEntered, Unknown (B1), or Panicked attempts.
+//  1. Settled-outcome short-circuiting before claiming plugin snapshots so
+//     confirmed successes return nil and terminal failures stay terminal.
+//  2. Pre-plugin expectation freezing, single-flight plugin ownership, and
+//     post-plugin snapshot validation (never persisting unredacted or corrupted
+//     payloads even when plugins mutate rawEvent in place).
+//  3. B2/B1 persistence arbitration plus pre-append ID collision check,
+//     pre-final hook validation, and post-append readback before settling the
+//     deduper as persisted.
 func (r *runner) persistActiveFallbackEvent(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -286,7 +322,20 @@ func (r *runner) persistActiveFallbackEvent(
 		return nil
 	}
 	originalID := appender.DedupeKey(ctx, rawEvent.ID)
-	defer deduper.releasePluginSnapshot(originalID)
+	if settled, alreadyPersisted, termErr := deduper.settledStatus(originalID); settled {
+		if alreadyPersisted {
+			return nil
+		}
+		return termErr
+	}
+
+	// Freeze expectations and routing metadata BEFORE plugins can mutate
+	// rawEvent in place so both fresh plugin runs and reused snapshots verify
+	// against the original event shape.
+	var fallbackReceipt steerEventReceipt
+	fallbackReceipt.id = originalID
+	fallbackReceipt.needsHistory = eventRequiresSessionHistory(rawEvent)
+	snapshotEventExpectations(&fallbackReceipt, rawEvent)
 
 	routeEvent := sessionroute.SnapshotEventIdentity(rawEvent)
 	hasToolResultRoundMarker := toolresultround.HasMarker(rawEvent)
@@ -302,6 +351,7 @@ func (r *runner) persistActiveFallbackEvent(
 		invocation,
 		rawEvent,
 		originalID,
+		&fallbackReceipt,
 		routeEvent,
 		parentMetadata,
 		hasToolResultRoundMarker,
@@ -309,6 +359,14 @@ func (r *runner) persistActiveFallbackEvent(
 		deduper,
 	)
 	if err != nil {
+		if errors.Is(err, errPluginPersistenceSettled) {
+			if settled, alreadyPersisted, termErr := deduper.settledStatus(originalID); settled {
+				if alreadyPersisted {
+					return nil
+				}
+				return termErr
+			}
+		}
 		return err
 	}
 
@@ -324,12 +382,35 @@ func (r *runner) persistActiveFallbackEvent(
 	if !ok || persistSession == nil {
 		persistSession = defaultSession
 	}
+	return r.executeActiveFallbackAppend(
+		ctx,
+		invocation,
+		persistSession,
+		evt,
+		originalID,
+		&fallbackReceipt,
+		deduper,
+		record,
+	)
+}
+
+func (r *runner) executeActiveFallbackAppend(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	persistSession *session.Session,
+	evt *event.Event,
+	originalID string,
+	fallbackReceipt *steerEventReceipt,
+	deduper *eventPersistenceDeduper,
+	record *eventPersistenceRecord,
+) error {
 	returned := false
 	var appendErr error
 	if record != nil {
 		defer func() {
 			if !returned {
 				deduper.finishPanicked(originalID, record, fmt.Errorf("event persistence callback panicked: %s", originalID))
+				deduper.releasePluginSnapshot(originalID)
 				return
 			}
 			if appendErr == nil {
@@ -337,7 +418,24 @@ func (r *runner) persistActiveFallbackEvent(
 			} else {
 				deduper.finishTerminal(originalID, record, appendErr)
 			}
+			deduper.releasePluginSnapshot(originalID)
 		}()
+	}
+
+	publicID := ""
+	expectedReqID := ""
+	expectedInvID := ""
+	if evt != nil {
+		publicID = evt.ID
+		expectedReqID = evt.RequestID
+		expectedInvID = evt.InvocationID
+	}
+	if fallbackReceipt.needsHistory {
+		if err := validatePublicEventIDBeforeAppend(persistSession, publicID, "fallback history event"); err != nil {
+			appendErr = err
+			returned = true
+			return appendErr
+		}
 	}
 
 	appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
@@ -347,11 +445,52 @@ func (r *runner) persistActiveFallbackEvent(
 		runnerEventAttrs(evt)...,
 	)
 	fallbackProbe := sessionhook.NewAppendAttemptProbe(persistSession, evt)
+	if fallbackReceipt.needsHistory {
+		fallbackProbe.SetPreFinalValidator(newSteerEventPreFinalValidator(
+			persistSession,
+			publicID,
+			expectedReqID,
+			expectedInvID,
+			fallbackReceipt,
+			"fallback history event",
+		))
+	}
 	appendCtx = sessionhook.WithAppendAttemptProbe(appendCtx, fallbackProbe)
 	appendErr = r.sessionService.AppendEvent(appendCtx, persistSession, evt)
 	finishRunnerLatencySpan(appendSpan, appendStarted, appendErr)
+	if appendErr == nil {
+		appendErr = verifyFallbackAppendOutcome(
+			fallbackProbe,
+			fallbackReceipt,
+			persistSession,
+			publicID,
+			expectedReqID,
+			expectedInvID,
+		)
+	}
 	returned = true
 	return appendErr
+}
+
+func verifyFallbackAppendOutcome(
+	probe *sessionhook.AppendAttemptProbe,
+	fallbackReceipt *steerEventReceipt,
+	persistSession *session.Session,
+	publicID string,
+	expectedReqID string,
+	expectedInvID string,
+) error {
+	if valErr := probe.ValidationErr(); valErr != nil {
+		return valErr
+	}
+	if !fallbackReceipt.needsHistory {
+		return nil
+	}
+	if probe.Observed() && !probe.EnteredFinal() {
+		return fmt.Errorf("fallback history event skipped by session hook: %s", publicID)
+	}
+	_, err := fallbackReceipt.verifyStoredHistory(persistSession, publicID, expectedReqID, expectedInvID)
+	return err
 }
 
 func (r *runner) resolveActiveFallbackPluginEvent(
@@ -359,6 +498,7 @@ func (r *runner) resolveActiveFallbackPluginEvent(
 	invocation *agent.Invocation,
 	rawEvent *event.Event,
 	originalID string,
+	fallbackReceipt *steerEventReceipt,
 	routeEvent *event.Event,
 	parentMetadata *event.ParentInvocationMetadata,
 	hasToolResultRoundMarker bool,
@@ -369,6 +509,11 @@ func (r *runner) resolveActiveFallbackPluginEvent(
 	if !owner {
 		if pluginErr != nil {
 			return nil, pluginErr
+		}
+		if fallbackReceipt.needsHistory {
+			if err := fallbackReceipt.validateEventHistoryShape(cachedSnap, "fallback plugin"); err != nil {
+				return nil, err
+			}
 		}
 		return cachedSnap, nil
 	}
@@ -391,11 +536,13 @@ func (r *runner) resolveActiveFallbackPluginEvent(
 		finished = true
 		return nil, err
 	}
+	if evt == nil {
+		err = fmt.Errorf("fallback event filtered by plugin: %s", originalID)
+		deduper.finishPlugin(originalID, rec, nil, err)
+		finished = true
+		return nil, err
+	}
 	restoreFallbackEventMetadata(evt, routeEvent, parentMetadata, hasToolResultRoundMarker, toolResultRoundIncomplete)
-	var fallbackReceipt steerEventReceipt
-	fallbackReceipt.id = originalID
-	fallbackReceipt.needsHistory = eventRequiresSessionHistory(rawEvent)
-	snapshotEventExpectations(&fallbackReceipt, rawEvent)
 	if fallbackReceipt.needsHistory {
 		if err := fallbackReceipt.validateEventHistoryShape(evt, "fallback plugin"); err != nil {
 			deduper.finishPlugin(originalID, rec, nil, err)
@@ -463,19 +610,26 @@ type steerPersistPolicyKey struct{}
 type steerPersistPolicy struct {
 	requireFinalEntry bool
 	requiredStateKeys []string
+	preAppendCheck    func() error
+	preFinalValidator func(*session.AppendEventContext) error
 }
 
 func withSteerPersistPolicy(
 	ctx context.Context,
 	requireFinalEntry bool,
 	requiredStateKeys []string,
+	preAppendCheck func() error,
+	preFinalValidator func(*session.AppendEventContext) error,
 ) context.Context {
-	if !requireFinalEntry && len(requiredStateKeys) == 0 {
+	if !requireFinalEntry && len(requiredStateKeys) == 0 &&
+		preAppendCheck == nil && preFinalValidator == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, steerPersistPolicyKey{}, steerPersistPolicy{
 		requireFinalEntry: requireFinalEntry,
 		requiredStateKeys: append([]string(nil), requiredStateKeys...),
+		preAppendCheck:    preAppendCheck,
+		preFinalValidator: preFinalValidator,
 	})
 }
 
@@ -507,9 +661,17 @@ func (r *runner) appendEventWithSteerProbe(
 		return err != nil, err
 	}
 	policy := steerPersistPolicyFromContext(ctx)
+	if policy.preAppendCheck != nil {
+		if checkErr := policy.preAppendCheck(); checkErr != nil {
+			return false, checkErr
+		}
+	}
 	probe := sessionhook.NewAppendAttemptProbe(persistSession, persistEvent)
 	if len(policy.requiredStateKeys) > 0 {
 		probe.SetRequiredStateKeys(policy.requiredStateKeys...)
+	}
+	if policy.preFinalValidator != nil {
+		probe.SetPreFinalValidator(policy.preFinalValidator)
 	}
 	probedCtx := sessionhook.WithAppendAttemptProbe(appendCtx, probe)
 	err = r.sessionService.AppendEvent(probedCtx, persistSession, persistEvent)

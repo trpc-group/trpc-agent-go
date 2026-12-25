@@ -165,6 +165,10 @@ func (p *AppendAttemptProbe) validateBeforeFinal(
 		return nil
 	}
 	p.mu.Lock()
+	if p.state == attemptRevoked {
+		p.mu.Unlock()
+		return ErrAppendAttemptRevoked
+	}
 	validator := p.preFinalValidator
 	p.mu.Unlock()
 	for _, key := range p.requiredStateKeys {

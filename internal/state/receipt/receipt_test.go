@@ -298,3 +298,22 @@ func TestEmitAndWaitErrorsAndNilSafety(t *testing.T) {
 	tracker.Close(nil)
 	require.ErrorIs(t, EmitAndWait(context.Background(), inv, make(chan *event.Event, 1), evt, time.Second), ErrTrackerClosed)
 }
+
+func TestTracker_CapturedEmitAndWaitAfterClear(t *testing.T) {
+	inv := agent.NewInvocation()
+	tracker := NewTracker()
+	Attach(inv, tracker)
+
+	// Capture tracker once, then clear from invocation concurrently.
+	captured := FromInvocation(inv)
+	require.Same(t, tracker, captured)
+	Clear(inv)
+	require.False(t, IsAttached(inv))
+
+	evt := event.New(inv.InvocationID, "agent")
+	err := captured.EmitAndWait(context.Background(), inv, make(chan *event.Event, 1), evt, time.Second)
+	require.ErrorIs(t, err, ErrTrackerClosed)
+
+	err = captured.EmitStateAndWait(context.Background(), inv, make(chan *event.Event, 1), evt, time.Second, "answer")
+	require.ErrorIs(t, err, ErrTrackerClosed)
+}

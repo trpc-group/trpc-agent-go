@@ -179,8 +179,8 @@ func (p *OutputResponseProcessor) handleOutputKey(ctx context.Context, invocatio
 		"Emitted state delta event with key '%s'.",
 		p.outputKey,
 	)
-	if steer.Enabled(invocation) && receipt.IsAttached(invocation) {
-		if err := receipt.EmitStateAndWait(
+	if tracker := receipt.FromInvocation(invocation); steer.Enabled(invocation) && tracker != nil {
+		if err := tracker.EmitStateAndWait(
 			ctx,
 			invocation,
 			ch,
