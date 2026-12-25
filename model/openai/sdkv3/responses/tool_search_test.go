@@ -250,7 +250,7 @@ func TestClientToolSearchSkipsNilRegisteredTools(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, projected.ToolCalls, 1)
 	require.Equal(t, "lookup", projected.ToolCalls[0].Function.Name)
-	require.NoError(t, reconcileProjectedToolNames(request, nil, call, nil, projected.ToolCalls))
+	require.NoError(t, reconcileProjectedTools(request, nil, call, nil, projected.ToolCalls))
 	bindings, err := providerdata.ResolveActionBindings(request, projected)
 	require.NoError(t, err)
 	require.Equal(t, []providerdata.ActionBinding{{
@@ -839,8 +839,8 @@ func TestClientToolSearchRecoveryRejectsInvalidSavedResults(t *testing.T) {
 	for _, tc := range []struct {
 		name, modelName, payload, want string
 	}{
-		{"different model", "other", `[]`, "invalid saved search result"},
-		{"invalid item", "gpt-5", `[{"type":"function_call"}]`, "invalid saved search result"},
+		{"different model", "other", `[]`, "invalid saved action result"},
+		{"invalid item", "gpt-5", `[{"type":"function_call"}]`, "invalid saved action result"},
 		{"different call", "gpt-5", `[{"type":"tool_search_output","execution":"client","call_id":"s2","status":"completed","tools":[]}]`, "does not answer call_id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1024,7 +1024,7 @@ func TestClientSearchExactSavedResultsSkipOnlyCurrentRound(t *testing.T) {
 	foreign.ProviderData = &foreignData
 	ctx = providerdata.WithActionTools(context.Background(), &providerdata.ActionTools{SavedResults: []model.Message{foreign}})
 	_, err = m.CompleteProviderActions(ctx, &model.Request{}, pending)
-	require.ErrorContains(t, err, "invalid saved search result")
+	require.ErrorContains(t, err, "invalid saved action result")
 }
 
 func TestClientSearchRejectsInvalidForeignSavedResults(t *testing.T) {

@@ -88,8 +88,10 @@ func readOutputItem(raw json.RawMessage) (nativeItem, error) {
 	}
 	switch typ {
 	case outputTypeMessage, outputTypeReasoning, outputTypeFunctionCall,
-		outputTypeToolSearchCall, outputTypeToolSearchOutput:
-		return responseshistory.ReadCompletedItem(raw)
+		outputTypeToolSearchCall, outputTypeToolSearchOutput,
+		responseshistory.VideoMetadataCall, responseshistory.VideoMetadataOutput,
+		responseshistory.VideoReadCall, responseshistory.VideoReadOutput:
+		return responseshistory.ReadCompletedActionItem(raw)
 	case "function_call_output", "mcp_approval_response":
 		// Local function results and MCP approval decisions belong to the application.
 		return nativeItem{}, fmt.Errorf("unsupported native item type %q", typ)

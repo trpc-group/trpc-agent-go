@@ -4361,7 +4361,13 @@ func queuedUserMessageContentPartsSupported(parts []model.ContentPart) bool {
 			if part.Video == nil {
 				return false
 			}
-			if !queuedUserMessageURLOrDataSupported(part.Video.URL, part.Video.Data) {
+			if queuedUserMessageURLOrDataSupported(part.Video.URL, part.Video.Data) {
+				continue
+			}
+			// A reference-only video must identify exactly one source.
+			hasAssetID := strings.TrimSpace(part.Video.AssetID) != ""
+			hasFileID := strings.TrimSpace(part.Video.FileID) != ""
+			if hasAssetID == hasFileID {
 				return false
 			}
 		case model.ContentTypeFile:

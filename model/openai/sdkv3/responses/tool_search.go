@@ -97,7 +97,11 @@ type wireFunction struct {
 
 // toolPlan is the exposure of one request's tools.
 type toolPlan struct {
+	videos *videoSources
 	params []responses.ToolUnionParam
+	// Only declarations sent with this request count, not all registered
+	// tools or functions remembered for history replay.
+	requiresClientHandoff bool
 	// functions maps namespaced wire functions to request tool keys.
 	functions map[wireFunction]string
 	// flat maps the wire names of functions outside namespaces to request
@@ -115,6 +119,15 @@ type toolPlan struct {
 	searchOrigins map[wireFunction]string
 	// deferred lists client tool search candidates in request key order.
 	deferred []ToolSearchEntry
+}
+
+// Record execution when adding a tool. The SDK union may contain an opaque
+// override, and hosted search can expose functions that still run locally.
+func (p *toolPlan) addTool(param responses.ToolUnionParam, execution string) {
+	p.params = append(p.params, param)
+	if execution == executionClient {
+		p.requiresClientHandoff = true
+	}
 }
 
 // projectionToolPlan resolves stable tool identities without re-evaluating
@@ -296,7 +309,7 @@ func (m *Model) planTools(ctx context.Context, request *model.Request) (*toolPla
 		return nil, err
 	}
 	if p.client || anyDeferred || history.seen {
-		p.plan.params = append(p.plan.params, m.toolSearchParam())
+		p.addToolSearch()
 	}
 	return p.plan, nil
 }
@@ -323,11 +336,9 @@ func plainToolPlan(request *model.Request) (*toolPlan, error) {
 	if len(request.Tools) == 0 {
 		return plan, nil
 	}
-	params, err := convertTools(request.Tools)
-	if err != nil {
+	if err := plan.addFunctions(request.Tools); err != nil {
 		return nil, err
 	}
-	plan.params = params
 	return plan, nil
 }
 
@@ -344,7 +355,7 @@ type toolEntry struct {
 }
 
 // toolEntries lists request tools in request key order and reports the
-// ToolSets that have deferred members. Like convertTools, it skips nil tools
+// ToolSets that have deferred members. Like addFunctions, it skips nil tools
 // and tools without a declaration.
 func toolEntries(ctx context.Context, tools map[string]tool.Tool) ([]toolEntry, map[string]bool) {
 	entries := make([]toolEntry, 0, len(tools))
@@ -431,7 +442,7 @@ func (p *toolPlanner) addTopLevel(e toolEntry) error {
 		fn.DeferLoading = openai.Bool(true)
 	}
 	p.topLevel[fn.Name] = struct{}{}
-	p.plan.params = append(p.plan.params, responses.ToolUnionParam{OfFunction: &fn})
+	p.plan.addTool(responses.ToolUnionParam{OfFunction: &fn}, executionClient)
 	return nil
 }
 
@@ -460,9 +471,9 @@ func (p *toolPlanner) addNamespaced(e toolEntry) error {
 	if !ok {
 		group = &namespaceGroup{description: description}
 		p.groups[e.namespace] = group
-		p.plan.params = append(p.plan.params, responses.ToolUnionParam{
+		p.plan.addTool(responses.ToolUnionParam{
 			OfNamespace: &responses.NamespaceToolParam{Name: e.namespace},
-		})
+		}, executionClient)
 	}
 	group.tools = append(group.tools, responses.NamespaceToolToolUnionParam{OfFunction: &member})
 	return nil
@@ -507,9 +518,9 @@ func (p *toolPlanner) finishNamespaces() error {
 	return nil
 }
 
-func (m *Model) toolSearchParam() responses.ToolUnionParam {
-	if m.toolSearch.mode == toolSearchClient {
-		return responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{
+func (p *toolPlanner) addToolSearch() {
+	if p.client {
+		p.plan.addTool(responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{
 			Execution:   responses.ToolSearchToolExecutionClient,
 			Description: openai.String(clientToolSearchDescription),
 			Parameters: map[string]any{
@@ -523,9 +534,10 @@ func (m *Model) toolSearchParam() responses.ToolUnionParam {
 				"required":             []string{"query"},
 				"additionalProperties": false,
 			},
-		}}
+		}}, executionClient)
+		return
 	}
-	return responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{}}
+	p.plan.addTool(responses.ToolUnionParam{OfToolSearch: &responses.ToolSearchToolParam{}}, executionServer)
 }
 
 func namespaceFunctionParam(name string, decl *tool.Declaration, deferred bool) (responses.NamespaceToolToolFunctionParam, error) {
@@ -627,7 +639,7 @@ func forEachSearchFunction(tools []json.RawMessage, visit func(wireFunction)) {
 }
 
 func init() {
-	providerdata.RegisterActionDecoder(responseProvider, resolveActionBindings, clientSearchIDs, reconcileProjectedToolNames)
+	providerdata.RegisterActionDecoder(responseProvider, resolveActionBindings, clientActionIDs, reconcileProjectedTools)
 }
 
 func resolveActionBindings(request *model.Request, message model.Message) ([]providerdata.ActionBinding, error) {
@@ -696,78 +708,6 @@ func resolveActionBindings(request *model.Request, message model.Message) ([]pro
 	return bindings, nil
 }
 
-// CompleteProviderActions implements model.ProviderActionCompleter. It answers
-// each client tool_search_call in response with one tool message. If client
-// search is not configured, a streaming response with a registered ordinary
-// function call gets an empty search result instead of blocking the function.
-// Each message carries the complete tool_search_output with any loaded tools as
-// ProviderData. A response without client tool search calls returns nil.
-// Candidates are the deferred tools of request that earlier searches in its
-// history have not loaded. Calls already answered in request history are
-// skipped when resuming a partially persisted search round.
-func (m *Model) CompleteProviderActions(
-	ctx context.Context,
-	request *model.Request,
-	response *model.Response,
-) ([]model.Message, error) {
-	calls, err := pendingToolSearchCalls(response, m.Info())
-	if err != nil || len(calls) == 0 {
-		return nil, err
-	}
-	configured := m.toolSearch.mode == toolSearchClient && m.toolSearch.handler != nil
-	disabled := imodelrequest.ToolsDisabled(ctx)
-	if !configured && (disabled || !hasRegisteredStreamedFunction(request, response)) {
-		return nil, errors.New("openai/responses: the response requests a client tool search, but client tool search is not configured")
-	}
-	if disabled {
-		return nil, errors.New("openai/responses: the response requests a client tool search while tools are disabled")
-	}
-	if request == nil {
-		return nil, errors.New("openai/responses: client tool search requires the model request")
-	}
-	results := request.Messages
-	exact := false
-	if actions := providerdata.ActionToolsFromContext(ctx); actions != nil && actions.SavedResults != nil {
-		results = actions.SavedResults
-		exact = true
-	}
-	answered, err := answeredClientSearchCalls(results, m.Info(), exact)
-	if err != nil {
-		return nil, err
-	}
-	var plan *toolPlan
-	if configured {
-		plan, err = m.planTools(ctx, request)
-		if err != nil {
-			return nil, err
-		}
-	}
-	messages := make([]model.Message, 0, len(calls))
-	loaded := make(map[wireFunction]bool)
-	for _, call := range calls {
-		if answered[call.CallID] {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var result []ToolSearchEntry
-		if configured {
-			result, err = m.runClientToolSearch(ctx, call, plan, loaded)
-			if err != nil {
-				return nil, err
-			}
-		}
-		// Nil entries answer an unavailable search without loading or binding tools.
-		message, err := m.toolSearchOutputMessage(ctx, call.CallID, result, plan, loaded)
-		if err != nil {
-			return nil, fmt.Errorf("openai/responses: client tool search %q: %w", call.CallID, err)
-		}
-		messages = append(messages, message)
-	}
-	return messages, nil
-}
-
 // The stream already projected native identities to execution keys. Checking
 // for a registered function here is not admission or a new routing pass.
 func hasRegisteredStreamedFunction(request *model.Request, response *model.Response) bool {
@@ -812,110 +752,6 @@ func (m *Model) runClientToolSearch(
 		return nil, fmt.Errorf("openai/responses: client tool search %q: %w", call.CallID, err)
 	}
 	return result, ctx.Err()
-}
-
-func answeredClientSearchCalls(messages []model.Message, info model.Info, exact bool) (map[string]bool, error) {
-	answered := make(map[string]bool)
-	previous := newCallTracker()
-	for _, msg := range messages {
-		data := msg.ProviderData
-		// A direct caller may supply completed searches from previous models
-		// alongside this round. Validate their pairs without counting them here.
-		foreign := !exact && data != nil && data.Protocol == info.ProviderDataProtocol && data.Model != info.Name
-		switch {
-		case msg.Role == model.RoleTool && data != nil:
-		case exact:
-			return nil, errors.New("openai/responses: invalid saved search result")
-		case msg.Role == model.RoleAssistant && foreign:
-		default:
-			continue
-		}
-		producer := info
-		if foreign {
-			producer.Name = data.Model
-		}
-		if err := providerdata.ValidateMessage(msg, producer); err != nil {
-			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
-		}
-		items, err := readOutputItems(data.Payload)
-		if err != nil {
-			return nil, fmt.Errorf("openai/responses: invalid saved search result: %w", err)
-		}
-		if msg.Role == model.RoleTool && !isClientSearchResult(items, msg.ToolID) {
-			return nil, fmt.Errorf("openai/responses: invalid saved search result: tool message does not answer call_id %q", msg.ToolID)
-		}
-		if !foreign {
-			answered[msg.ToolID] = true
-			continue
-		}
-		for _, item := range items {
-			if item.Type == outputTypeToolSearchCall || item.Type == outputTypeToolSearchOutput {
-				if err := previous.track(item, msg.Role, producer.Name); err != nil {
-					return nil, fmt.Errorf("openai/responses: invalid saved search history: %w", err)
-				}
-			}
-		}
-	}
-	if err := previous.checkSearchResults(); err != nil {
-		return nil, fmt.Errorf("openai/responses: invalid saved search history: %w", err)
-	}
-	return answered, nil
-}
-
-func isClientSearchResult(items []nativeItem, callID string) bool {
-	return len(items) == 1 && items[0].Type == outputTypeToolSearchOutput &&
-		items[0].Execution == executionClient && items[0].CallID == callID
-}
-
-// pendingToolSearchCalls returns the client tool search calls recorded in a
-// completed response of this model.
-func pendingToolSearchCalls(response *model.Response, info model.Info) ([]nativeItem, error) {
-	if response == nil || response.IsPartial {
-		return nil, nil
-	}
-	var calls []nativeItem
-	for _, choice := range response.Choices {
-		data := choice.Message.ProviderData
-		if data == nil {
-			continue
-		}
-		if data.Protocol != info.ProviderDataProtocol || data.Model != info.Name {
-			return nil, fmt.Errorf("openai/responses: provider data belongs to protocol %q and model %q, not %q and %q",
-				data.Protocol, data.Model, info.ProviderDataProtocol, info.Name)
-		}
-		pending, err := clientSearchItems(data)
-		if err != nil {
-			return nil, err
-		}
-		calls = append(calls, pending...)
-	}
-	return calls, nil
-}
-
-func clientSearchItems(data *model.ProviderData) ([]nativeItem, error) {
-	items, err := readOutputItems(data.Payload)
-	if err != nil {
-		return nil, fmt.Errorf("openai/responses: invalid provider data items: %w", err)
-	}
-	var calls []nativeItem
-	for _, item := range items {
-		if item.Type == outputTypeToolSearchCall && item.Execution == executionClient {
-			calls = append(calls, item)
-		}
-	}
-	return calls, nil
-}
-
-func clientSearchIDs(data *model.ProviderData) ([]string, error) {
-	calls, err := clientSearchItems(data)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for _, call := range calls {
-		ids = append(ids, call.CallID)
-	}
-	return ids, nil
 }
 
 type loadedFunction struct {

@@ -23,14 +23,18 @@ const Protocol = "openai.responses"
 
 // Native output item and content types supported by the adapters.
 const (
-	Message          = "message"
-	FunctionCall     = "function_call"
-	WebSearchCall    = "web_search_call"
-	Reasoning        = "reasoning"
-	ToolSearchCall   = "tool_search_call"
-	ToolSearchOutput = "tool_search_output"
-	OutputText       = "output_text"
-	Refusal          = "refusal"
+	Message             = "message"
+	FunctionCall        = "function_call"
+	WebSearchCall       = "web_search_call"
+	Reasoning           = "reasoning"
+	ToolSearchCall      = "tool_search_call"
+	ToolSearchOutput    = "tool_search_output"
+	VideoMetadataCall   = "video_metadata_call"
+	VideoMetadataOutput = "video_metadata_call_output"
+	VideoReadCall       = "video_read_call"
+	VideoReadOutput     = "video_read_call_output"
+	OutputText          = "output_text"
+	Refusal             = "refusal"
 )
 
 // Item exposes the fields used to interpret an output item. Raw retains the
@@ -46,12 +50,16 @@ type Item struct {
 	Name      string            `json:"name"`
 	Namespace string            `json:"namespace"`
 	Execution string            `json:"execution"`
+	VideoID   string            `json:"-"`
+	FileID    string            `json:"-"`
 	Tools     []json.RawMessage `json:"tools"`
 	Arguments json.RawMessage   `json:"arguments"`
 	Content   []Content         `json:"content"`
 	Summary   []struct {
 		Text string `json:"text"`
 	} `json:"summary"`
+	// MissingVideoMedia marks a hosted read result without replayable media or a diagnostic.
+	MissingVideoMedia bool `json:"-"`
 }
 
 // Content contains a message's text or refusal and its original annotations.
@@ -65,16 +73,30 @@ type Content struct {
 // ReadCompleted reads message, reasoning, function call, and web search items in order.
 // Consumers must opt into tool search so they can handle paired search results.
 func ReadCompleted(payload json.RawMessage) ([]Item, error) {
-	return readCompleted(payload, false)
+	return readCompleted(payload, basicItems)
 }
 
 // ReadCompletedWithToolSearch also accepts native tool search calls and outputs.
 // The consumer pairs items across messages according to its target protocol.
 func ReadCompletedWithToolSearch(payload json.RawMessage) ([]Item, error) {
-	return readCompleted(payload, true)
+	return readCompleted(payload, searchItems)
 }
 
-func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
+// ReadCompletedWithActions also accepts video calls and outputs. Consumers
+// must preserve video references and pair these records across messages.
+func ReadCompletedWithActions(payload json.RawMessage) ([]Item, error) {
+	return readCompleted(payload, actionItems)
+}
+
+type itemSupport int
+
+const (
+	basicItems itemSupport = iota
+	searchItems
+	actionItems
+)
+
+func readCompleted(payload json.RawMessage, support itemSupport) ([]Item, error) {
 	if len(bytes.TrimSpace(payload)) == 0 {
 		return nil, fmt.Errorf("provider data payload is empty")
 	}
@@ -87,12 +109,9 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 	}
 	items := make([]Item, len(raw))
 	for i, encoded := range raw {
-		item, err := ReadCompletedItem(encoded)
+		item, err := readCompletedItem(encoded, support)
 		if err != nil {
 			return nil, fmt.Errorf("item %d: %w", i, err)
-		}
-		if !toolSearch && (item.Type == ToolSearchCall || item.Type == ToolSearchOutput) {
-			return nil, fmt.Errorf("item %d: unsupported native item type %q", i, item.Type)
 		}
 		items[i] = item
 	}
@@ -102,14 +121,29 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 // ReadCompletedItem decodes and validates one item from a completed response.
 // Its Raw field refers to encoded, which the caller must treat as read-only.
 func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
+	return readCompletedItem(encoded, searchItems)
+}
+
+// ReadCompletedActionItem also accepts video actions. Raw retains encoded
+// unless an implicit video execution mode must be made explicit for replay.
+// Treat both buffers as read-only.
+func ReadCompletedActionItem(encoded json.RawMessage) (Item, error) {
+	return readCompletedItem(encoded, actionItems)
+}
+
+func readCompletedItem(encoded json.RawMessage, support itemSupport) (Item, error) {
 	var item Item
 	if err := json.Unmarshal(encoded, &item); err != nil {
 		return Item{}, fmt.Errorf("decode: %w", err)
 	}
+	if (support < searchItems && (item.Type == ToolSearchCall || item.Type == ToolSearchOutput)) ||
+		(support < actionItems && (item.IsVideoCall() || item.IsVideoOutput())) {
+		return Item{}, fmt.Errorf("unsupported native item type %q", item.Type)
+	}
+	item.Raw = encoded
 	if err := item.validate(); err != nil {
 		return Item{}, err
 	}
-	item.Raw = encoded
 	return item, nil
 }
 
@@ -120,10 +154,12 @@ func (item *Item) validate() error {
 		// determine whether the response is complete.
 		return nil
 	case Message, Reasoning, FunctionCall, ToolSearchCall, ToolSearchOutput:
+	case VideoMetadataCall, VideoReadCall, VideoMetadataOutput, VideoReadOutput:
+		return item.validateVideo()
 	default:
 		return fmt.Errorf("unsupported native item type %q", item.Type)
 	}
-	// Only reasoning and message items require a native item ID.
+	// Reasoning and message items require a native item ID.
 	if (item.Type == Message || item.Type == Reasoning) && strings.TrimSpace(item.ID) == "" {
 		return fmt.Errorf("%s item has an empty id", item.Type)
 	}

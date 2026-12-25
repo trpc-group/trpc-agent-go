@@ -1018,6 +1018,23 @@ func TestEnqueueUserMessage_Errors(t *testing.T) {
 	)
 	require.ErrorIs(t, err, ErrInvalidQueuedUserMessage)
 
+	for _, tc := range []struct {
+		video *model.Video
+		want  error
+	}{
+		{&model.Video{AssetID: "clip"}, ErrRunNotFound},
+		{&model.Video{FileID: "file-123"}, ErrRunNotFound},
+		{&model.Video{AssetID: " ", FileID: "\t"}, ErrInvalidQueuedUserMessage},
+		{&model.Video{AssetID: "clip", FileID: "file-123"}, ErrInvalidQueuedUserMessage},
+		{&model.Video{URL: "https://example.com/clip", AssetID: "clip", FileID: "file-123"}, ErrRunNotFound},
+		{&model.Video{Data: []byte("clip"), AssetID: "clip", FileID: "file-123"}, ErrRunNotFound},
+	} {
+		msg := model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{{
+			Type: model.ContentTypeVideo, Video: tc.video,
+		}}}
+		require.ErrorIs(t, EnqueueUserMessage(r, "req-1", msg), tc.want, "video: %+v", tc.video)
+	}
+
 	textPart := "hello from part"
 	err = EnqueueUserMessage(
 		r,

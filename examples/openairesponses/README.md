@@ -11,6 +11,9 @@ This independent module shows how to use the OpenAI Responses adapter with
   user messages.
 - `imagetool` uses `ToolResultMessages` to return a local image directly to
   the main model in a native function output.
+- `media` uses audio, a client-managed video or an uploaded video ID.
+  A local `get_result` tool can deliver audio or a new client video to the
+  same agent. See [Audio and video](#audio-and-video).
 - `toolsearch` defers support tools behind native tool search. It supports hosted
   search (`-mode server`) and client-executed keyword (`-mode client`) or
   semantic (`-mode semantic`) search. See
@@ -42,12 +45,12 @@ The OpenAI SDK reads the API key and base URL from the environment.
 
 | Flag | Description | Default |
 | --- | --- | --- |
-| `-model` | Model name passed to `responses.New`. | `gpt-5`; `gpt-5.4` for `toolsearch` |
+| `-model` | Model name passed to `responses.New`. | `gpt-5`, `gpt-5.4` for `toolsearch`, `gpt-6.3-astra` for `media` |
 | `-streaming` | Stream assistant text. | `true` |
 | `-web-search` | `chat` only. Allow web search on a supporting endpoint. | `false` |
 | `-mode` | `toolsearch` only. `server` runs hosted search, `client` uses keyword matching, and `semantic` uses embeddings. | `server` |
 
-`go run ./chat -help`, `go run ./tools -help`, and `go run ./toolsearch -help`
+`go run ./chat -help`, `go run ./tools -help`, `go run ./media -help` and `go run ./toolsearch -help`
 print those flags and do not call the API.
 
 ## Run
@@ -142,6 +145,49 @@ You: Hello
 Assistant: Hello.
 You: /exit
 ```
+
+## Audio and video
+
+Use a model and project with the relevant input and tool permissions.
+Run these commands from `examples/openairesponses`. Each invocation sends
+media to your configured endpoint and can incur charges. Add
+`-streaming=false` for a non-streaming request.
+
+```sh
+# User audio, or a tool returning the same recording.
+go run ./media -audio sample.wav -prompt "Transcribe the recording."
+go run ./media -audio sample.mp3 -tool -prompt "Summarize the result."
+
+# Client video from a user or the get_result tool.
+go run ./media -video sample.mp4 -prompt "When does the color change?"
+go run ./media -video sample.mp4 -tool -prompt "Check the render and improve its prompt."
+
+# Hosted video already uploaded to the same project's Files API.
+go run ./media -file-id file-abc123 -prompt "When does the color change?"
+```
+
+`-tool` simulates a completed media job. Only the local tool sees the
+configured file path. Its structured result goes back to the original agent.
+With `-video` and `-tool`, the first request declares both `get_result`
+and client `video_read`. The model can read the clip only after
+`get_result` returns its structured asset reference. Subsequent requests
+keep both tools and send the requested frames and audio. The hosted
+`-file-id` mode runs without local tools.
+
+The [example reader](media/clip.go) uses `ffprobe` and `ffmpeg` from `PATH`
+only for `-video`. Use a trusted, short, unrotated MP4 with timestamps
+starting at zero. The demo accepts clips up to 30 seconds, 64 MiB and
+1920 × 1080, with up to 32 frames per read. It indexes source timestamps,
+crops before resizing and extracts mono audio. These are demo limits.
+Replace this reader with your authorized media service in production.
+See the [adapter contract](../../model/openai/sdkv3/responses#video-input)
+for history, authorization and provider limits.
+
+For offline verification, run `go test ./media`. With FFmpeg installed, it
+generates and reads a short local clip. No API credentials are required.
+From the repository root, run
+`(cd test && CGO_ENABLED=1 go test ./openairesponses -run 'TestRunner(Video|Audio|UserVideo)')`
+for scripted HTTP, SSE, tool results and SQLite replay.
 
 ## ReadImage tool
 
@@ -332,7 +378,7 @@ The full contract is in the
   record. See [Replaying provider records](../../model/openai/sdkv3/responses/README.md#replaying-provider-records).
 - This module does not demonstrate server-managed `previous_response_id` or
   `conversation` continuation, background responses, hosted tools other than
-  tool search and web search, or approval flows.
+  tool search, web search and video reads, or approval flows.
 - Between completed turns, selecting another Responses model replays the saved
   native input. Selecting the built-in Chat Completions model sends the visible
   conversation and pairs each tool result with its call by ID. When this

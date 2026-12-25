@@ -2419,6 +2419,88 @@ go run ./tools -streaming=false
 
 Type `/exit` to quit. In `tools`, use two turns in the same process, such as `Calculate 123 * 456.` and then `Add 789 to that result.` The session retains the first result for the second turn and is discarded when the process exits. The example README shows an illustrative transcript.
 
+### Audio input and video understanding
+
+Use `msg.AddAudioData(wavBytes, "wav")` or `msg.AddAudioFilePath(path)`
+for WAV or MP3. A function can return `model.ToolResultContent` by value
+with a `ContentTypeAudio` part. Both paths send `input_audio`.
+Function audio stays in the original `function_call_output`.
+
+For tools that return audio or video, omit `function.WithResultFormatter`
+to preserve the media in `model.ToolResultContent`. In `LLMAgent`, a formatter
+takes precedence and produces a text-only default message. To keep the
+formatter, use `ToolResultMessages` to return a `model.RoleTool` message with
+the media parts from `in.Result` and `ToolID` set to `in.ToolCallID`.
+
+Use one video mode across the current message and retained history. The
+model, project and endpoint need access to the video tool. Even an unread
+video reference limits [model switching](#switching-models-and-resuming-tools).
+
+| Video source | User message | Reader |
+| --- | --- | --- |
+| Application asset | `msg.AddVideoAssetID("render-v1")` | An application `video.Reader`, compatible with ordinary functions |
+| File already uploaded to the Files API | `msg.AddVideoFileID("file-abc123")` | The provider, with no client-executed tools in that request |
+
+```go
+// reader implements responses/video.Reader for the caller's authorized assets.
+llm := responses.New("gpt-6.3-astra", responses.WithClientVideoRead(reader))
+msg := model.NewUserMessage("Check audio sync and give timestamps.")
+msg.AddVideoAssetID("render-v1")
+```
+
+With a non-nil reader, `WithClientVideoRead` declares `video_read` in client
+mode from the first request with tools enabled, even before a user or tool
+provides a video. This keeps the tool list stable when a video arrives.
+Each read requires a matching structured `AssetID` in the request and
+authorization by the reader. A `FileID` selects hosted reads instead.
+
+Pass `llm` to `LLMAgent` and call `Runner.Run` once. The model requests
+metadata or intervals as needed. `Reader.Metadata` returns source properties
+and `Reader.Read` supplies timestamped frames and audio. Client reads use
+the default `store=false`. Hosted reads require only the uploaded file ID.
+The adapter leaves downloads and uploads to the application.
+
+If a hosted read omits its result or returns timestamps without media,
+the session keeps the answer and the original response. Follow-up requests
+skip only the affected read and its result. The model can read the file again.
+
+If the reader returns an error, the run stops. To retry, resume the session
+with `model.Message{}` and `agent.WithResume(true)` before sending a new
+message. If you send a new message instead, the adapter forwards unanswered
+client video calls without retrying them or adding results. The provider
+may reject this history. Client tool search still requires a matching result.
+
+With `llmagent.WithLLMCallLimitFinalization` or
+`llmagent.WithToolIterationLimitFinalization`, the finalization request
+keeps video references and available results, even for videos the model
+never read. Tools are disabled for this request. Allow a model call with
+tools enabled to inspect new renders before finalization.
+
+A render tool can return a versioned reference when the asset is ready
+and authorized.
+
+```go
+return model.ToolResultContent{
+    {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
+}, nil
+```
+
+The adapter includes `{"video_ids":["render-v1"]}` in the corresponding
+function output. For video alone this is a string. When the tool also
+returns text, images or audio, the adapter appends the JSON as a separate
+`input_text` item. The tool can omit the ID from its status text.
+
+Function outputs cannot contain video references. The adapter sends
+the batch of results in call order followed in the same request by a
+media-only user item for new references. The same model can inspect the
+render. Session history retains the tool origin and call ID. Plain IDs
+in text or JSON do not attach assets. Check access, retention and size
+before replay because frames and audio may be stored in `ProviderData`.
+
+See the [runnable example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/openairesponses#audio-and-video),
+[reader contract](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses/video)
+and [video history and limits](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#video-input).
+
 ### Images returned by tools
 
 For a custom ReadImage tool, use `ToolResultMessages` to return one `RoleTool`
@@ -2463,6 +2545,21 @@ only the encrypted reasoning field from other configured models on each request.
 The session retains the original records. The target still receives the reasoning
 item with its ID and summary. If it looks up that ID, it may return HTTP 400
 when the original response used `store=false` (the adapter default).
+
+**Video history.** To keep video context, continue with a Responses model
+that supports the same video mode. When converting Responses history, the
+built-in Chat Completions and Gemini adapters reject these items before
+sending a request.
+
+- A user video reference (`AssetID` or `FileID`), even if the model never read it.
+- A `video_metadata_call`, a `video_read_call`, or the output of either call.
+- An audio or video part in a function result, even alongside text.
+
+The adapter leaves earlier messages intact. `Runner.Run` may have already
+saved the new user message and does not roll it back if conversion fails.
+Check the session before retrying to avoid duplicates. For a text-only
+follow-up on another adapter, you can start a new session with a text summary.
+
 Switching to the built-in Chat Completions adapter sends the visible history,
 matching tool results to calls by `call_id`. Conversion happens on the outgoing
 request, so switching back can replay the native items kept in the session.
@@ -2715,7 +2812,7 @@ the [adapter README](https://github.com/trpc-group/trpc-agent-go/tree/main/model
 - The adapter does not invoke local tools or grant approval based on an unknown item. If a provider returns a `computer_call_output` with `acknowledged_safety_checks`, the adapter replays those IDs unchanged. The receiving endpoint may interpret them as confirmation from your application.
 - Automatic replay assumes you trust both the provider and the receiving endpoint. If your application handles approvals or other client actions, you can inspect `Message.ProviderData.Payload` in an `AfterModel` callback.
 - The receiving endpoint decides whether it accepts replayed records. Its errors are returned to the caller. Other protocols keep their own conversion checks.
-- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than web search and tool search, background execution, approval interactions, and provider compaction are outside this adapter. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
+- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than web search, tool search and video reads, background execution, approval interactions, and provider compaction are outside this adapter. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
 - Local function calls run through the framework's tool executor. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
 - In streaming mode, the adapter collects output items, including web search records and unknown types, from `response.output_item.done` events in arrival order. Deltas are previews. If A is complete and B only has an argument delta, only A runs after a successful `response.completed`. The adapter ignores its `output` field. Text, calls, encrypted reasoning, and unknown records sent only there are omitted from replay. If your provider sends records only in the terminal event, use non-streaming mode to read the full `output` array.
 - The adapter skips undecodable SSE payloads. This tolerates non-JSON keepalives but can also lose text or individual calls. A decoded error or a disconnect before completion still prevents execution.

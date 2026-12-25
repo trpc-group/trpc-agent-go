@@ -43,7 +43,7 @@ const multiCallOutput = `[
 
 func messageOutput(id, text string) string {
 	return `[{"type":"message","id":"` + id + `","status":"completed","role":"assistant",` +
-		`"content":[{"type":"output_text","text":"` + text + `"}]}]`
+		`"content":[{"type":"output_text","text":"` + text + `","annotations":[],"logprobs":[]}]}]`
 }
 
 func TestSummaryCutoffInsideNativeMultiCallRoundRestoresTheRound(t *testing.T) {

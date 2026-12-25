@@ -35,23 +35,31 @@ import (
 )
 
 func TestRunnerMixedSearchContinuationAfterFunctionInterrupted(t *testing.T) {
-	for _, namespaced := range []bool{false, true} {
-		t.Run(fmt.Sprintf("namespaced=%v", namespaced), func(t *testing.T) {
+	for _, tc := range []struct{ namespaced, video bool }{
+		{}, {namespaced: true}, {video: true}, {namespaced: true, video: true},
+	} {
+		t.Run(fmt.Sprintf("namespaced=%v/video=%v", tc.namespaced, tc.video), func(t *testing.T) {
 			call := weatherCallItem
-			if namespaced {
-				call = `{"type":"function_call","id":"fc_lookup","status":"completed","call_id":"lookup_1","namespace":"crm","name":"lookup","arguments":"{\"id\":\"customer\"}"}`
-			}
 			callID := "weather_1"
-			if namespaced {
+			if tc.namespaced {
+				call = `{"type":"function_call","id":"fc_lookup","status":"completed","call_id":"lookup_1","namespace":"crm","name":"lookup","arguments":"{\"id\":\"customer\"}"}`
 				callID = "lookup_1"
 			}
-			server, srv := newSearchServer(t, "["+call+","+clientSearchItem+"]", messageOutput("msg_done", "done"))
 			var searches, functions atomic.Int32
 			handler := func(_ context.Context, req *responses.ToolSearchRequest) ([]responses.ToolSearchEntry, error) {
 				searches.Add(1)
 				return selectSearchCandidates(req, "billing_lookup"), nil
 			}
-			m := newSearchModel(srv, responses.WithClientToolSearch(handler))
+			user := model.NewUserMessage("search and run a function")
+			opts := []responses.Option{responses.WithClientToolSearch(handler)}
+			reader := &renderReader{}
+			if tc.video {
+				user.AddVideoAssetID("v1")
+				call += "," + videoReadItem
+				opts = append(opts, responses.WithClientVideoRead(reader))
+			}
+			server, srv := newSearchServer(t, "["+call+","+clientSearchItem+"]", messageOutput("msg_done", "done"))
+			m := newSearchModel(srv, opts...)
 			started := make(chan struct{})
 			var startOnce sync.Once
 			block := func(name string) tool.Tool {
@@ -99,7 +107,7 @@ func TestRunnerMixedSearchContinuationAfterFunctionInterrupted(t *testing.T) {
 			r := runner.NewRunner("search", newAgent(), runner.WithSessionService(svc))
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			ch, err := r.Run(ctx, "user", "session", model.NewUserMessage("search and run a function"))
+			ch, err := r.Run(ctx, "user", "session", user)
 			require.NoError(t, err)
 			drained := make(chan struct{})
 			go func() {
@@ -128,20 +136,26 @@ func TestRunnerMixedSearchContinuationAfterFunctionInterrupted(t *testing.T) {
 			key := session.Key{AppName: "search", UserID: "user", SessionID: "session"}
 			stored, err := svc.GetSession(context.Background(), key)
 			require.NoError(t, err)
-			var searchPayload json.RawMessage
+			saved := make(map[string]json.RawMessage)
 			for _, evt := range stored.Events {
 				if evt.Response == nil || len(evt.Choices) == 0 {
 					continue
 				}
 				msg := evt.Choices[0].Message
-				if msg.Role == model.RoleTool && msg.ToolID == "search_1" {
+				if msg.Role == model.RoleTool && (msg.ToolID == "search_1" || msg.ToolID == "read") {
 					require.NotNil(t, msg.ProviderData)
-					searchPayload = append(json.RawMessage(nil), msg.ProviderData.Payload...)
+					var payload []json.RawMessage
+					require.NoError(t, json.Unmarshal(msg.ProviderData.Payload, &payload))
+					require.Len(t, payload, 1)
+					saved[msg.ToolID] = payload[0]
 				}
 				require.False(t, msg.Role == model.RoleTool && msg.ToolID == callID,
 					"the interrupted function has no stored result")
 			}
-			require.NotEmpty(t, searchPayload)
+			require.Contains(t, saved, "search_1")
+			if tc.video {
+				require.Contains(t, saved, "read")
+			}
 			r = runner.NewRunner("search", newAgent(), runner.WithSessionService(svc))
 			defer r.Close()
 			events, failures := runSearch(t, r, model.NewUserMessage("continue without rerunning"))
@@ -149,23 +163,23 @@ func TestRunnerMixedSearchContinuationAfterFunctionInterrupted(t *testing.T) {
 			require.Equal(t, "done", finalText(events))
 			require.EqualValues(t, 1, searches.Load(), "the saved search must not run again")
 			require.EqualValues(t, 1, functions.Load(), "the interrupted function must not run again")
+			if tc.video {
+				require.Equal(t, []string{"read:v1"}, reader.calls, "the saved video must not be read again")
+			}
 			requests := server.requests()
 			require.Len(t, requests, 2)
 			var input []map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(requests[1]["input"], &input))
-			var savedOutput []json.RawMessage
-			require.NoError(t, json.Unmarshal(searchPayload, &savedOutput))
-			require.Len(t, savedOutput, 1)
-			var searchOutputs, functionOutputs int
+			var functionOutputs int
 			for _, item := range input {
 				var kind, id string
 				_ = json.Unmarshal(item["type"], &kind)
 				_ = json.Unmarshal(item["call_id"], &id)
 				switch kind {
-				case "tool_search_output":
-					searchOutputs++
-					require.Equal(t, "search_1", id)
-					require.JSONEq(t, string(savedOutput[0]), stringMustJSON(t, item))
+				case "tool_search_output", "video_read_call_output":
+					require.Contains(t, saved, id)
+					require.JSONEq(t, string(saved[id]), stringMustJSON(t, item))
+					delete(saved, id)
 				case "function_call_output":
 					functionOutputs++
 					require.Equal(t, callID, id)
@@ -174,7 +188,7 @@ func TestRunnerMixedSearchContinuationAfterFunctionInterrupted(t *testing.T) {
 					require.Contains(t, output, "outcome is unknown")
 				}
 			}
-			require.Equal(t, 1, searchOutputs)
+			require.Empty(t, saved, "each saved provider result must be replayed once")
 			require.Equal(t, 1, functionOutputs)
 			stored, err = svc.GetSession(context.Background(), key)
 			require.NoError(t, err)

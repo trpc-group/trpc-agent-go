@@ -18,8 +18,9 @@ Use the tag format `model/openai/sdkv3/v1.x.x`. For example, a module release
 at `v1.12.0` uses `model/openai/sdkv3/v1.12.0`.
 
 Before publishing this module, release a root framework version containing
-the ProviderData and decision APIs and the shared Responses history reader
-(`internal/providerdata/responseshistory`). Set that release as this module's
+the ProviderData and decision APIs, the video fields on `model.Video`,
+request-dependent built-in tools and video support in the shared Responses
+history reader (`internal/providerdata/responseshistory`). Set that release as this module's
 minimum root dependency and verify an external consumer without repository
 `replace` directives.
 

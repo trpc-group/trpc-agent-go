@@ -23,9 +23,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses/video"
 )
 
-type builtinTools = modelrequest.BuiltinTools
+type builtinTools = modelrequest.RequestTools
 
 // Model implements model.Model using the official OpenAI Responses API.
 // It supports concurrent requests.
@@ -39,6 +40,7 @@ type Model struct {
 	extraFields               map[string]any
 	hostedTools               hostedTools
 	toolSearch                toolSearchConfig
+	videoReader               video.Reader
 }
 
 // New creates a Responses API adapter with client-managed history and
@@ -60,7 +62,7 @@ func New(name string, opts ...Option) *Model {
 	))
 	clientOpts = append(clientOpts, o.openaiOptions...)
 	return &Model{
-		builtinTools:              builtinTools(o.toolSearch.mode == toolSearchClient),
+		builtinTools:              o.builtinTools(),
 		client:                    openai.NewClient(clientOpts...),
 		name:                      name,
 		store:                     o.store,
@@ -69,6 +71,7 @@ func New(name string, opts ...Option) *Model {
 		extraFields:               o.extraFields,
 		hostedTools:               o.hostedTools,
 		toolSearch:                o.toolSearch,
+		videoReader:               o.videoReader,
 	}
 }
 
@@ -93,11 +96,11 @@ func (m *Model) ProjectProviderData(data *model.ProviderData) (model.Message, er
 	return m.ProjectProviderDataWithRequest(nil, data)
 }
 
-// ProjectProviderDataWithRequest rebuilds fields after a native payload edit,
-// resolving namespaced function calls against request's registered tools. It
-// implements model.ProviderDataRequestProjector. Neither argument is modified,
-// and no API request or tool execution is performed. With a nil request,
-// namespaced calls cannot be resolved and return an error.
+// ProjectProviderDataWithRequest implements model.ProviderDataRequestProjector.
+// It rebuilds display fields and resolves namespaced functions against request
+// tools. A nil request cannot resolve namespaced calls. History recovery may
+// call this before request messages are assembled, so projection alone does
+// not validate video references or authorize media access.
 func (m *Model) ProjectProviderDataWithRequest(request *model.Request, data *model.ProviderData) (model.Message, error) {
 	message := model.Message{Role: model.RoleAssistant, ProviderData: data}
 	if data == nil {
