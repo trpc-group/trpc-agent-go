@@ -4891,6 +4891,96 @@ done:
 // Test that when RunOptions.Resume is enabled and the latest session event
 // is an assistant tool_call response, the flow executes the pending tool
 // before issuing a new LLM request.
+func TestPendingOrdinaryToolCallScope(t *testing.T) {
+	const appName = "app"
+	sess := &session.Session{AppName: appName}
+	parent := agent.NewInvocation(
+		agent.WithInvocationAgent(&mockAgentWithTools{name: "parent"}),
+		agent.WithInvocationSession(sess),
+		agent.WithInvocationEventFilterKey(appName),
+		agent.WithInvocationRunOptions(agent.RunOptions{Resume: true}),
+	)
+	metadata := &event.ParentInvocationMetadata{
+		TriggerType: event.TriggerTypeToolCall,
+		TriggerID:   "delegate",
+	}
+	child := parent.Clone(
+		agent.WithInvocationAgent(&mockAgentWithTools{name: "child"}),
+		agent.WithInvocationParentMetadata(metadata),
+	)
+	message := model.NewAssistantMessage("")
+	message.ToolCalls = []model.ToolCall{{
+		ID: "pending",
+		Function: model.FunctionDefinitionParam{
+			Name:      "record",
+			Arguments: []byte(`{}`),
+		},
+	}}
+	response := &model.Response{Done: true, Choices: []model.Choice{{Message: message}}}
+	childEvent := event.Event{
+		Version:            event.CurrentVersion,
+		Author:             child.AgentName,
+		FilterKey:          appName,
+		ParentInvocationID: parent.InvocationID,
+		ParentMetadata:     metadata,
+	}
+	otherCall := childEvent
+	otherCall.ParentMetadata = &event.ParentInvocationMetadata{
+		TriggerType: event.TriggerTypeToolCall,
+		TriggerID:   "other",
+	}
+
+	for _, tc := range []struct {
+		name   string
+		inv    *agent.Invocation
+		event  event.Event
+		resume bool
+	}{
+		{
+			name:   "legacy root branch",
+			inv:    parent,
+			event:  event.Event{Version: event.InitVersion, Author: "parent", Branch: "parent"},
+			resume: true,
+		},
+		{
+			name:  "legacy root branch with another author",
+			inv:   parent,
+			event: event.Event{Version: event.InitVersion, Author: "child", Branch: "parent"},
+		},
+		{
+			name:  "different current scope",
+			inv:   parent,
+			event: event.Event{Version: event.CurrentVersion, Author: "parent", FilterKey: "other"},
+		},
+		{
+			name: "handoff in the same scope",
+			inv:  parent,
+			event: event.Event{
+				Version:        event.CurrentVersion,
+				Author:         "target",
+				FilterKey:      appName,
+				ParentMetadata: &event.ParentInvocationMetadata{TriggerType: event.TriggerTypeTransfer},
+			},
+			resume: true,
+		},
+		{name: "parent skips child in the same scope", inv: parent, event: childEvent},
+		{name: "child resumes its own call", inv: child, event: childEvent, resume: true},
+		{name: "child skips a different delegation", inv: child, event: otherCall},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := tc.event
+			pending.Response = response
+			sess.Events = []event.Event{pending}
+			got := pendingToolCallResponse(tc.inv)
+			if tc.resume {
+				require.Same(t, response, got)
+				return
+			}
+			require.Nil(t, got)
+		})
+	}
+}
+
 func TestRun_WithResumeExecutesPendingToolCalls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

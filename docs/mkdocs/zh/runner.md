@@ -724,6 +724,12 @@ eventChan, err := r.Run(ctx, userID, sessionID, model.Message{}, agent.WithResum
 仍按原有方式恢复；已被后续用户消息取代的旧函数调用轮次，则按上文所述仅修复发出的请求，
 不会重新执行其中的工具。
 
+普通工具调用的挂起事件必须属于当前执行作用域。即使 `AgentTool` 子 Agent
+与父 Agent 共享对话历史，恢复父 Agent 时也会跳过子 Agent 发出的工具调用。
+对于以根 Agent 名称作为分支的旧版事件，如果作者也是根 Agent，Runner 会将该分支
+映射到默认应用作用域。如果旧版交接事件沿用了该分支，但作者是接手的 Agent，
+恢复时会跳过该事件，因为仅凭分支无法判断事件来源。
+
 如果挂起的调用是 `AgentTool`（包括动态 AgentTool），子 Agent 会以该调用的输入启动新任务，
 不会继承父级运行的 `agent.WithResume(true)`。
 
