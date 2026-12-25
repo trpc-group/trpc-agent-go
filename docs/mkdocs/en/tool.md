@@ -1359,6 +1359,17 @@ consume an attempt, and caller cancellation stops recovery. If attempts are
 exhausted, the error retains both the operation failure and the final
 initialization failure.
 
+When validation is not pending, a multi-write `tools/list` 404 also returns an
+error and marks the current generation, including when listing is the first
+operation after session expiry. `ToolSet.Init(ctx)` returns the error;
+`ToolSet.Tools(ctx)` logs the refresh failure and returns its cached tools.
+A later independent listing validates the session itself and may recover it.
+Successful initialization resets the validation mark. If a retry on the new
+generation receives another multi-write 404, it stops and marks that generation
+for a later independent validation, even if reconnection attempts remain.
+Each generation needs its own recovery evidence; the retry budget is an upper
+bound, not permission to replace a session after an ambiguous rejection.
+
 While validation is pending, a probe timeout or any error that does not confirm
 session rejection is returned before dispatching the new tool call. The marker
 remains pending until validation succeeds or the client is retired.

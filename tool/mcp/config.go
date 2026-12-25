@@ -178,6 +178,11 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 // validation. A later independent tool call first sends a read-only tools/list
 // probe; only a confirmed 404 on that probe authorizes session replacement.
 // A later tools/list performs validation itself without an extra probe.
+// Without a pending validation mark, a multi-write tools/list 404 also returns
+// an error and marks the generation, including when invoked by Init or Tools.
+// Tools retains its cached tools on refresh failure. Successful initialization
+// resets the mark; a multi-write 404 on a new generation requires another
+// independent validation even when reconnection attempts remain.
 // Concurrent calls own their probes and contexts; replacement is serialized.
 // Recovery on all transports reuses an initialized newer client unless the SDK
 // reports it disconnected, independently of session termination settings.
