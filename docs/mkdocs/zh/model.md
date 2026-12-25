@@ -2592,7 +2592,8 @@ billing := staticToolSet{
 - 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
 - 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。
 - 如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
-- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 流式请求可通过 `responses.WithShowToolCallDelta(true)` 开启工具参数预览，默认关闭。`Choices[0].Delta.ToolCalls` 每次只包含新增的参数片段，可以按调用 ID 分组展示。片段可能不是完整 JSON，执行和回放仍以完成的 `Message.ToolCalls` 为准。需要 AG-UI 逐段发送 `TOOL_CALL_ARGS` 时，还要在服务端开启 `agui.WithToolCallDeltaStreamingEnabled(true)`。
 - 本地函数调用由框架中的工具执行器处理。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
 - 流式响应按 `response.output_item.done` 的到达顺序收集各条输出，包括网页搜索记录和框架未识别的顶层记录。增量只用于预览。假设 A 已完成，B 只有参数片段，收到成功的 `response.completed` 后只执行 A。框架忽略终帧的 `output`。只在终帧出现的正文、工具调用、加密推理内容和未识别的记录都不会进入后续请求。如果网关只在终帧返回这些记录，可以改用非流式模式，适配器会读取完整的 `output` 数组。
 - 无法解码的 SSE 帧会被跳过。这样可以兼容非 JSON 心跳，也可能丢失文本或个别工具调用。遇到已解码的错误或完成前断流，仍然不会执行工具。

@@ -1812,6 +1812,31 @@ func TestTranslateStreamsToolCallDeltaAndSkipsFinalDuplicate(t *testing.T) {
 	assert.Equal(t, "call-1", end.ToolCallID)
 }
 
+func TestTranslateDoesNotCompleteAnotherCallsPreview(t *testing.T) {
+	tr := newTranslatorForTest(t, WithToolCallDeltaStreamingEnabled(true))
+	ctx := context.Background()
+	call := func(id, args string) model.ToolCall {
+		return model.ToolCall{ID: id, Type: "function", Function: model.FunctionDefinitionParam{
+			Name: "lookup", Arguments: []byte(args),
+		}}
+	}
+	_, err := tr.Translate(ctx, &agentevent.Event{Response: &model.Response{
+		ID: "msg", Object: model.ObjectTypeChatCompletionChunk, IsPartial: true,
+		Choices: []model.Choice{{Delta: model.Message{ToolCalls: []model.ToolCall{call("a", "{")}}}},
+	}})
+	require.NoError(t, err)
+	// Only B completes. Its position matches A, but B had no preview.
+	events, err := tr.Translate(ctx, &agentevent.Event{Response: &model.Response{
+		ID: "msg", Object: model.ObjectTypeChatCompletion,
+		Choices: []model.Choice{{Message: model.Message{ToolCalls: []model.ToolCall{call("b", "{}")}}}},
+	}})
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	require.Equal(t, "b", events[0].(*aguievents.ToolCallStartEvent).ToolCallID)
+	require.Equal(t, "{}", events[1].(*aguievents.ToolCallArgsEvent).Delta)
+	require.Equal(t, "b", events[2].(*aguievents.ToolCallEndEvent).ToolCallID)
+}
+
 func TestTranslateBuffersToolCallDeltaArgsUntilStart(t *testing.T) {
 	translator := newTranslatorImplForTest(t, WithToolCallDeltaStreamingEnabled(true))
 	if translator == nil {

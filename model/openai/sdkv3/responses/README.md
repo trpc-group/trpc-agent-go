@@ -97,6 +97,34 @@ for native replay. Audio/video input, other hosted tool integrations, background
 approval interactions, `conversation`, `previous_response_id`, and provider compaction
 are outside this contract. Unsupported Chat-specific parameters fail validation.
 
+## Previewing function arguments
+
+To display arguments as the model generates them, enable streaming and opt in
+to `responses.WithShowToolCallDelta(true)`. The option is off by default.
+
+```go
+llm := responses.New("gpt-5", responses.WithShowToolCallDelta(true))
+a := llmagent.New("assistant",
+    llmagent.WithModel(llm),
+    llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+    llmagent.WithTools(tools),
+)
+```
+
+Each matching `response.function_call_arguments.delta` yields a partial
+`Choices[0].Delta.ToolCalls` entry. Group fragments by `ToolCall.ID` (the
+provider's `call_id`). Each `Function.Arguments` holds just the new bytes,
+which can be incomplete JSON. A tool preview index counts announced functions.
+Completed calls may arrive in a different order or omit unfinished previews.
+
+The adapter uses `response.output_item.added` to identify the function.
+If the event omits `item.id`, a later argument fragment or completion can
+supply it for the same `output_index`. The adapter skips unmatched fragments
+and conflicting IDs. Previews never supply arguments for execution or history.
+Use the completed `Message.ToolCalls` for the final arguments.
+For live AG-UI `TOOL_CALL_ARGS` events, also enable
+`agui.WithToolCallDeltaStreamingEnabled(true)` on the server.
+
 ## Web search
 
 Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
