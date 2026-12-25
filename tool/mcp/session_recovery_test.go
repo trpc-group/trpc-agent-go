@@ -34,6 +34,7 @@ import (
 
 // recoveryServer counts executions inside the MCP tool handler, independently
 // of HTTP attempts. A lost response is discarded only after the effect occurs.
+// Configure redirect before starting the server; use setRedirect afterward.
 type recoveryServer struct {
 	initializes         atomic.Int32
 	calls               atomic.Int32
@@ -56,8 +57,15 @@ type recoveryServer struct {
 	onCall              func(http.ResponseWriter, *http.Request) bool
 	onExecute           func(*tmcp.CallToolRequest)
 
-	handlerMu sync.RWMutex
-	handler   http.Handler
+	redirectMu sync.RWMutex
+	handlerMu  sync.RWMutex
+	handler    http.Handler
+}
+
+func (s *recoveryServer) setRedirect(status int) {
+	s.redirectMu.Lock()
+	defer s.redirectMu.Unlock()
+	s.redirect = status
 }
 
 func (s *recoveryServer) execute(_ context.Context, req *tmcp.CallToolRequest) (*tmcp.CallToolResult, error) {
@@ -102,12 +110,15 @@ func (s *recoveryServer) httpHandler(t *testing.T) http.Handler {
 		if r.Method == http.MethodDelete {
 			s.deletes.Add(1)
 		}
-		if s.redirect != 0 && r.URL.Path == "/mcp" {
+		s.redirectMu.RLock()
+		redirect := s.redirect
+		s.redirectMu.RUnlock()
+		if redirect != 0 && r.URL.Path == "/mcp" {
 			s.redirects.Add(1)
-			http.Redirect(w, r, "/mcp/", s.redirect)
+			http.Redirect(w, r, "/mcp/", redirect)
 			return
 		}
-		if s.redirect != 0 && r.URL.Path == "/mcp/" {
+		if redirect != 0 && r.URL.Path == "/mcp/" {
 			r.URL.Path = "/mcp"
 		}
 		if s.redirectFinalStatus != 0 {
@@ -1282,7 +1293,7 @@ func TestSessionRecovery_UnsupportedRedirectStatusesDoNotReplay(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			require.NoError(t, ts.Init(ctx))
-			fixture.redirect = status
+			fixture.setRedirect(status)
 			fixture.redirectFinalStatus = http.StatusNotFound
 			_, err := ts.sessionManager.callTool(ctx, "EOF", nil)
 			require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
@@ -1677,6 +1688,9 @@ func TestSessionRecovery_ConcurrentValidationOwnsCancellation(t *testing.T) {
 	var probes atomic.Int32
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	fixture.onList = func(_ http.ResponseWriter, r *http.Request) bool {
 		if probes.Add(1) <= 2 {
 			started <- struct{}{}
@@ -1709,7 +1723,7 @@ func TestSessionRecovery_ConcurrentValidationOwnsCancellation(t *testing.T) {
 		t.Fatal("canceled caller waited for the live probe")
 	}
 	require.Equal(t, int32(1), fixture.initializes.Load())
-	close(release)
+	unblock()
 	select {
 	case err := <-liveResult:
 		require.NoError(t, err)
@@ -1764,7 +1778,7 @@ func TestSessionRecovery_ValidationAndCallShareReconnectBudget(t *testing.T) {
 	// The probe consumes the only reconnect attempt. A subsequent direct tool
 	// rejection must not start a second recovery budget in the same invocation.
 	fixture.onInit = func(_ http.ResponseWriter, _ *http.Request, _ int32) bool {
-		fixture.redirect = 0
+		fixture.setRedirect(0)
 		return false
 	}
 	fixture.onCall = func(w http.ResponseWriter, _ *http.Request) bool {
