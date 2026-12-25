@@ -196,14 +196,10 @@ func TestService_CreateSessionSummary_NoTTL(t *testing.T) {
 		assert.Len(t, args, 9)
 		summary := sess.Summaries["key"]
 		if assert.NotNil(t, summary) {
-			updatedAt, ok := args[6].(time.Time)
-			if assert.True(t, ok) {
-				assert.True(t, updatedAt.Equal(summary.CutoffTime()))
-			}
-			writeVersion, ok := args[7].(time.Time)
-			if assert.True(t, ok) {
-				assert.True(t, writeVersion.After(summary.CutoffTime()))
-			}
+			assert.Contains(t, query, "fromUnixTimestamp64Micro(?)")
+			assert.Contains(t, query, "fromUnixTimestamp64Nano(?)")
+			assert.Equal(t, summary.CutoffTime().UnixMicro(), args[6])
+			assert.Greater(t, args[7].(int64), summary.CutoffTime().UnixNano())
 		}
 		assert.Nil(t, args[8]) // expires_at should be nil
 		return nil

@@ -59,16 +59,46 @@ func (c *Client) AppendTrackEvent(ctx context.Context, key session.Key, trackEve
 		boolToInt(c.cfg.TrackEventTTL != nil),
 		tracksVal,
 		string(track),
+		"",
 	}
 
-	result, err := c.runScript(ctx, luaAppendTrackEvent, keys, args...).Int64()
-	if err != nil {
-		return fmt.Errorf("append track event: %w", err)
+	for {
+		result, err := c.runScript(ctx, luaAppendTrackEvent, keys, args...).Result()
+		if err != nil {
+			return fmt.Errorf("append track event: %w", err)
+		}
+		if id, ok := result.(int64); ok {
+			if id == 0 {
+				return fmt.Errorf("session not found")
+			}
+			return nil
+		}
+		previous, ok := result.(string)
+		if !ok {
+			return fmt.Errorf("unexpected track index reply %T", result)
+		}
+		var names []string
+		if previous != "" {
+			raw, err := base64.StdEncoding.DecodeString(previous)
+			if err != nil {
+				return fmt.Errorf("decode stored track index: %w", err)
+			}
+			if err := json.Unmarshal(raw, &names); err != nil {
+				return fmt.Errorf("decode stored track names: %w", err)
+			}
+		}
+		var proposed []session.Track
+		if len(tracksState) > 0 {
+			if err := json.Unmarshal(tracksState, &proposed); err != nil {
+				return fmt.Errorf("decode proposed track names: %w", err)
+			}
+		}
+		merged, err := json.Marshal(mergeTrackNames(append(proposed, track), names))
+		if err != nil {
+			return err
+		}
+		args[4], args[6] = base64.StdEncoding.EncodeToString(merged), previous
 	}
-	if result == 0 {
-		return fmt.Errorf("session not found")
-	}
-	return nil
 }
 
 func ttlSecondsCeil(ttl time.Duration) int64 {
