@@ -89,6 +89,16 @@ func (f *fakeRunner) Close() error {
 	return nil
 }
 
+func beforeToolCount(opts agent.RunOptions) int {
+	count := 0
+	for _, manager := range opts.Plugins {
+		if callbacks := manager.ToolCallbacks(); callbacks != nil {
+			count += len(callbacks.BeforeTool)
+		}
+	}
+	return count
+}
+
 type toolCallbackRunner struct{}
 
 func (r *toolCallbackRunner) Run(ctx context.Context, userID string, sessionID string, message model.Message, runOpts ...agent.RunOption) (<-chan *event.Event, error) {
@@ -213,11 +223,11 @@ func TestInferExpectedInferencesPreservesToolMockInputConfig(t *testing.T) {
 	require.Len(t, got, 1)
 	expectedRunner.mu.Lock()
 	calls := append([]model.Message(nil), expectedRunner.calls...)
-	pluginCount := len(expectedRunner.runOptions.Plugins)
+	beforeTools := beforeToolCount(expectedRunner.runOptions)
 	expectedRunner.mu.Unlock()
 	require.Len(t, calls, 1)
 	assert.Equal(t, "question", calls[0].Content)
-	assert.Equal(t, 1, pluginCount)
+	assert.Equal(t, 1, beforeTools)
 }
 
 func TestInferExpectedInferencesUsesExpectedToolMockResult(t *testing.T) {
@@ -280,11 +290,11 @@ func TestInferTraceConversationUsesActualUserContentAndConversationToolMockForEx
 	require.Len(t, expectedInferences, 1)
 	expectedRunner.mu.Lock()
 	calls := append([]model.Message(nil), expectedRunner.calls...)
-	pluginCount := len(expectedRunner.runOptions.Plugins)
+	beforeTools := beforeToolCount(expectedRunner.runOptions)
 	expectedRunner.mu.Unlock()
 	require.Len(t, calls, 1)
 	assert.Equal(t, "actual-question", calls[0].Content)
-	assert.Equal(t, 1, pluginCount)
+	assert.Equal(t, 1, beforeTools)
 	assert.Equal(t, "actual", inferenceResult.Invocations[0].InvocationID)
 	assert.Equal(t, "expected", expectedInferences[0].FinalResponse.Content)
 	assert.Equal(t, []string{"expected_metric"}, expectedInferences[0].MetricNames)
@@ -318,9 +328,9 @@ func TestInferTraceConversationClearsActualToolMockWhenConversationHasNoToolMock
 	require.NoError(t, err)
 	require.Len(t, expectedInferences, 1)
 	expectedRunner.mu.Lock()
-	pluginCount := len(expectedRunner.runOptions.Plugins)
+	beforeTools := beforeToolCount(expectedRunner.runOptions)
 	expectedRunner.mu.Unlock()
-	assert.Equal(t, 0, pluginCount)
+	assert.Equal(t, 0, beforeTools)
 }
 
 func TestInferTraceConversationExpectedRunnerErrorPreservesExecutionTraces(t *testing.T) {
