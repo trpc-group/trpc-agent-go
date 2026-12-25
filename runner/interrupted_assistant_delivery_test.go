@@ -344,6 +344,11 @@ func TestRunner_CancelPersistsDeliveredAssistantDeltaWithStateDelta(t *testing.T
 				first, ok := <-out
 				require.True(t, ok)
 				require.Equal(t, "alpha", first.Choices[0].Delta.Content)
+				first.IsPartial = false
+				first.Choices = []model.Choice{{
+					Index:   0,
+					Message: model.NewAssistantMessage("mutated by caller"),
+				}}
 				sendPartialTextDelta(t, ctx, ag.input, ag.invocationID, "writer", " beta")
 				wantEvents = 2
 			}

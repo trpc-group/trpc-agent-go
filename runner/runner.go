@@ -1692,6 +1692,7 @@ func (r *runner) processSingleAgentEvent(
 		agentEvent,
 		persisted,
 	)
+	assistantPersisted := isPersistedAssistantMessage(agentEvent, persisted)
 
 	// Notify completion if required.
 	if agentEvent.RequiresCompletion {
@@ -1701,7 +1702,7 @@ func (r *runner) processSingleAgentEvent(
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {
-		r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, agentEvent, persistSession, persisted)
+		r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, persistSession, assistantPersisted)
 		return nil
 	}
 
@@ -1735,7 +1736,7 @@ func (r *runner) processSingleAgentEvent(
 		return fmt.Errorf("emit event to output channel: %w", err)
 	}
 	loop.emittedEventCount++
-	r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, agentEvent, persistSession, persisted)
+	r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, persistSession, assistantPersisted)
 	finishRunnerLatencySpan(emitSpan, emitStarted, nil)
 
 	return nil
@@ -1938,11 +1939,10 @@ func cloneInterruptedAssistantDelta(loop *eventLoopContext, e *event.Event) *eve
 func (r *runner) recordDeliveredInterruptedAssistantDelta(
 	loop *eventLoopContext,
 	delta *event.Event,
-	current *event.Event,
 	persistSession *session.Session,
-	persisted bool,
+	assistantPersisted bool,
 ) {
-	if delta == nil || isPersistedAssistantMessage(current, persisted) {
+	if assistantPersisted || delta == nil {
 		return
 	}
 	r.recordInterruptedAssistantDelta(loop, delta, persistSession)
