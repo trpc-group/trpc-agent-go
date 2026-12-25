@@ -816,13 +816,12 @@ func (m *Model) convertMessages(messages []model.Message) []*genai.Content {
 func (m *Model) convertMessageContent(
 	msg model.Message,
 ) []*genai.Content {
-	// Gemini generateContent requires tool results to be sent as FunctionResponse
-	// parts (role=user) rather than plain text. The API matches responses to calls
-	// by name and position in the contents array; no explicit ID is required.
-	// See: https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling
+	// Replay the same ID as the function call, including when the adapter
+	// supplied it. Leave older results without an ID unchanged.
 	if msg.Role == model.RoleTool {
 		part := &genai.Part{
 			FunctionResponse: &genai.FunctionResponse{
+				ID:       msg.ToolID,
 				Name:     msg.ToolName,
 				Response: encodeToolResult(msg.Content),
 			},
