@@ -297,7 +297,9 @@ func (m *mcpSessionManager) createClient() (mcp.Connector, error) {
 // required values from context inside the hook. See the package-level
 // documentation for an example.
 func (m *mcpSessionManager) buildHTTPOptions() []mcp.ClientOption {
-	var options []mcp.ClientOption
+	options := []mcp.ClientOption{
+		mcp.WithHTTPReqHandler(&schemaPreservingHTTPReqHandler{}),
+	}
 
 	if len(m.config.Headers) > 0 {
 		headers := http.Header{}
@@ -375,12 +377,14 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 
 		listCtx, cancel := m.createTimeoutContext(ctx, "listTools")
 		defer cancel()
+		listCtx, capture := withRawToolSchemaCapture(listCtx)
 		listReq := &mcp.ListToolsRequest{}
 		listCtx, evidence := m.traceSessionRequest(listCtx)
 		listResp, listErr := m.client.ListTools(listCtx, listReq)
 		if listErr != nil {
 			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: "))
 		}
+		capture.applyToTools(listResp.Tools)
 
 		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
 		result = listResp.Tools
