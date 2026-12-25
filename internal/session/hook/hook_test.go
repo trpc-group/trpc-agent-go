@@ -611,4 +611,58 @@ func TestAppendAttemptProbe(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("pre-final validator blocks storage before tryEnterFinal", func(t *testing.T) {
+		for _, mode := range []string{"pass", "inplace-reject", "copy-reject", "mask-error"} {
+			t.Run(mode, func(t *testing.T) {
+				sess := session.NewSession("app", "user", "sess-"+mode)
+				evt := &event.Event{ID: "evt-" + mode}
+				probe := NewAppendAttemptProbe(sess, evt)
+				probe.SetPreFinalValidator(func(c *session.AppendEventContext) error {
+					if c == nil || c.Session != sess || c.Event == nil || c.Event.ID != "evt-"+mode {
+						return errors.New("pre-final identity mismatch")
+					}
+					return nil
+				})
+				var finalCalls atomic.Int32
+				hookFn := func(c *session.AppendEventContext, next func() error) error {
+					switch mode {
+					case "inplace-reject":
+						c.Event.ID = "mutated"
+					case "copy-reject":
+						copyEvt := *c.Event
+						copyEvt.ID = "mutated-copy"
+						c.Event = &copyEvt
+					case "mask-error":
+						c.Event.ID = "masked"
+						err := next()
+						require.Error(t, err)
+						return nil
+					}
+					return next()
+				}
+				err := RunAppendEventHooks([]session.AppendEventHook{hookFn}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+					finalCalls.Add(1)
+					return nil
+				})
+				switch mode {
+				case "pass":
+					require.NoError(t, err)
+					require.True(t, probe.EnteredFinal())
+					require.NoError(t, probe.ValidationErr())
+					require.EqualValues(t, 1, finalCalls.Load())
+				case "inplace-reject", "copy-reject":
+					require.ErrorContains(t, err, "pre-final identity mismatch")
+					require.False(t, probe.EnteredFinal())
+					require.ErrorContains(t, probe.ValidationErr(), "pre-final identity mismatch")
+					require.Zero(t, finalCalls.Load())
+				case "mask-error":
+					require.NoError(t, err)
+					require.False(t, probe.EnteredFinal())
+					require.ErrorContains(t, probe.ValidationErr(), "pre-final identity mismatch")
+					require.Zero(t, finalCalls.Load())
+				}
+			})
+		}
+	})
 }

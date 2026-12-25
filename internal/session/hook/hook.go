@@ -41,6 +41,7 @@ type AppendAttemptProbe struct {
 	targetKey         session.Key
 	targetEventID     string
 	requiredStateKeys []string
+	preFinalValidator func(*session.AppendEventContext) error
 
 	mu            sync.Mutex
 	observed      bool
@@ -130,6 +131,21 @@ func (p *AppendAttemptProbe) SetRequiredStateKeys(keys ...string) {
 	p.requiredStateKeys = append([]string(nil), keys...)
 }
 
+// SetPreFinalValidator configures a domain-agnostic validation callback invoked
+// immediately before final storage entry (prior to tryEnterFinal). A non-nil
+// error is recorded on ValidationErr and prevents final storage without marking
+// the attempt entered.
+func (p *AppendAttemptProbe) SetPreFinalValidator(
+	fn func(*session.AppendEventContext) error,
+) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.preFinalValidator = fn
+	p.mu.Unlock()
+}
+
 // ValidationErr returns the pre-final validation failure recorded on this
 // probe, if any. Callers check this alongside EnteredFinal so outer hooks that
 // swallow next() errors cannot turn a rejected write into success.
@@ -145,9 +161,12 @@ func (p *AppendAttemptProbe) ValidationErr() error {
 func (p *AppendAttemptProbe) validateBeforeFinal(
 	c *session.AppendEventContext,
 ) error {
-	if p == nil || len(p.requiredStateKeys) == 0 {
+	if p == nil {
 		return nil
 	}
+	p.mu.Lock()
+	validator := p.preFinalValidator
+	p.mu.Unlock()
 	for _, key := range p.requiredStateKeys {
 		if c == nil || c.Event == nil {
 			err := fmt.Errorf("required state key missing before storage: %s", key)
@@ -156,6 +175,12 @@ func (p *AppendAttemptProbe) validateBeforeFinal(
 		}
 		if _, ok := c.Event.StateDelta[key]; !ok {
 			err := fmt.Errorf("required state key missing before storage: %s", key)
+			p.recordValidationErr(err)
+			return err
+		}
+	}
+	if validator != nil {
+		if err := validator(c); err != nil {
 			p.recordValidationErr(err)
 			return err
 		}

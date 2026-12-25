@@ -241,7 +241,7 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
 		// after an assistant tool_call response but before tools executed.
-		pendingResume := pendingToolCallResponse(invocation)
+		pendingResume := pendingToolCallResponseForMode(invocation, f.interruptOnUserMessage)
 		// Native records are resumed by selectModelAndResumeTools after the
 		// first model selection and provider data validation, before the model request.
 		// Records without ProviderData retain the existing resume timing here.
@@ -507,6 +507,13 @@ func flowEventWaitTimeout(ctx context.Context) time.Duration {
 // behind the error content Runner persisted for the failure, so that error
 // does not end the pending boundary.
 func pendingToolCallResponse(invocation *agent.Invocation) *model.Response {
+	return pendingToolCallResponseForMode(invocation, false)
+}
+
+func pendingToolCallResponseForMode(
+	invocation *agent.Invocation,
+	activeSteering bool,
+) *model.Response {
 	if invocation == nil || !invocation.RunOptions.Resume || invocation.Session == nil {
 		return nil
 	}
@@ -519,6 +526,10 @@ func pendingToolCallResponse(invocation *agent.Invocation) *model.Response {
 	last := events[len(events)-1]
 	if last.Response != nil && !last.IsPartial && last.IsValidContent() &&
 		last.Response.IsToolCallResponse() {
+		if activeSteering && !providerdata.ResponseHasData(last.Response) &&
+			(len(last.Choices) == 0 || last.Choices[0].Message.Role != model.RoleAssistant) {
+			return nil
+		}
 		return last.Response
 	}
 	if isProviderActionResponse(last.Response) && nativeResumeEventMatches(invocation, &last) {

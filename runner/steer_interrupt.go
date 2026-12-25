@@ -37,9 +37,10 @@ const (
 type requiredInitialEvent struct {
 	sess         *session.Session
 	eventID      string
-	expectedRole model.Role
 	requestID    string
 	invocationID string
+	expectation  eventHistoryExpectation
+	err          error
 }
 
 func (r *runner) attachRunSteering(
@@ -59,51 +60,77 @@ func (r *runner) attachRunSteering(
 
 func recordRequiredInitialEvent(
 	inv *agent.Invocation,
-	sess *session.Session,
-	evt *event.Event,
-	expectedRole model.Role,
+	req requiredInitialEvent,
 ) {
-	if inv == nil || sess == nil || evt == nil || evt.ID == "" {
+	if inv == nil {
 		return
 	}
 	existing, _ := agent.GetStateValue[[]requiredInitialEvent](inv, stateKeyRequiredInitialEvents)
-	updated := append(existing, requiredInitialEvent{
-		sess:         sess,
-		eventID:      evt.ID,
-		expectedRole: expectedRole,
-		requestID:    evt.RequestID,
-		invocationID: evt.InvocationID,
-	})
+	updated := append(existing, req)
 	inv.SetState(stateKeyRequiredInitialEvents, updated)
+}
+
+func validatePublicEventIDBeforeAppend(
+	sess *session.Session,
+	publicID string,
+	kind string,
+) error {
+	if publicID == "" {
+		return fmt.Errorf("%s missing public event ID", kind)
+	}
+	if sessionHasEventID(sess, publicID) {
+		return fmt.Errorf("%s public event ID collides with existing session event: %s", kind, publicID)
+	}
+	return nil
 }
 
 func validateInitialTurnEventAfterPlugins(
 	sess *session.Session,
 	evt *event.Event,
-	expectedRole model.Role,
+	expected eventHistoryExpectation,
 ) error {
 	if evt == nil || evt.ID == "" {
 		return fmt.Errorf("required initial turn input missing event ID after plugin")
 	}
-	if !eventRequiresSessionHistory(evt) {
-		return fmt.Errorf("plugin stripped required initial turn content: %s", evt.ID)
+	if err := expected.validate(evt, evt.ID, "plugin"); err != nil {
+		return err
 	}
-	if expectedRole != "" {
-		if len(evt.Choices) == 0 {
-			return fmt.Errorf("plugin stripped choices for initial turn input: %s", evt.ID)
+	if expected.needsHistory {
+		if err := validatePublicEventIDBeforeAppend(sess, evt.ID, "initial turn input"); err != nil {
+			return err
 		}
-		role := evt.Choices[0].Message.Role
-		if role == "" {
-			role = evt.Choices[0].Delta.Role
-		}
-		if role != expectedRole {
-			return fmt.Errorf("plugin changed initial turn input %s role from %q to %q", evt.ID, expectedRole, role)
-		}
-	}
-	if sessionHasEventID(sess, evt.ID) {
-		return fmt.Errorf("initial turn input event ID collides with existing session event: %s", evt.ID)
 	}
 	return nil
+}
+
+func newInitialEventPreFinalValidator(
+	sess *session.Session,
+	publicID string,
+	requestID string,
+	invocationID string,
+	expected eventHistoryExpectation,
+) func(*session.AppendEventContext) error {
+	return func(c *session.AppendEventContext) error {
+		if c == nil || c.Session != sess || c.Event == nil {
+			return fmt.Errorf("session hook altered initial event target before storage: %s", publicID)
+		}
+		if c.Event.ID != publicID {
+			return fmt.Errorf("session hook altered initial event ID from %q to %q", publicID, c.Event.ID)
+		}
+		if requestID != "" && c.Event.RequestID != requestID {
+			return fmt.Errorf("session hook altered initial event request ID for %s", publicID)
+		}
+		if invocationID != "" && c.Event.InvocationID != invocationID {
+			return fmt.Errorf("session hook altered initial event invocation ID for %s", publicID)
+		}
+		if err := expected.validate(c.Event, publicID, "session hook"); err != nil {
+			return err
+		}
+		if expected.needsHistory {
+			return validatePublicEventIDBeforeAppend(sess, publicID, "initial turn input")
+		}
+		return nil
+	}
 }
 
 func sessionHasEventID(sess *session.Session, eventID string) bool {
@@ -134,6 +161,12 @@ func verifyRequiredInitialEvents(inv *agent.Invocation) error {
 	}
 	lastIndexBySess := make(map[*session.Session]int)
 	for _, req := range required {
+		if req.err != nil {
+			return req.err
+		}
+		if !req.expectation.needsHistory {
+			continue
+		}
 		idx, found := findVerifiedSessionEventIndex(req)
 		if !found {
 			return fmt.Errorf("required initial turn input missing from session: %s", req.eventID)
@@ -154,7 +187,7 @@ func findVerifiedSessionEventIndex(req requiredInitialEvent) (int, bool) {
 	defer req.sess.EventMu.RUnlock()
 	for i := len(req.sess.Events) - 1; i >= 0; i-- {
 		evt := &req.sess.Events[i]
-		if evt.ID != req.eventID || evt.Response == nil || evt.IsPartial || !evt.IsValidContent() {
+		if evt.ID != req.eventID {
 			continue
 		}
 		if req.requestID != "" && evt.RequestID != req.requestID {
@@ -163,17 +196,8 @@ func findVerifiedSessionEventIndex(req requiredInitialEvent) (int, bool) {
 		if req.invocationID != "" && evt.InvocationID != req.invocationID {
 			continue
 		}
-		if req.expectedRole != "" {
-			if len(evt.Choices) == 0 {
-				continue
-			}
-			role := evt.Choices[0].Message.Role
-			if role == "" {
-				role = evt.Choices[0].Delta.Role
-			}
-			if role != req.expectedRole {
-				continue
-			}
+		if err := req.expectation.validate(evt, req.eventID, "session"); err != nil {
+			continue
 		}
 		return i, true
 	}
@@ -280,9 +304,12 @@ func (r *runner) persistSteeredAssistantEvent(
 	if _, ok := findVerifiedSessionEventIndex(requiredInitialEvent{
 		sess:         persistSession,
 		eventID:      evt.ID,
-		expectedRole: model.RoleAssistant,
 		requestID:    evt.RequestID,
 		invocationID: evt.InvocationID,
+		expectation: eventHistoryExpectation{
+			needsHistory:        true,
+			expectedChoiceRoles: []model.Role{model.RoleAssistant},
+		},
 	}); !ok {
 		return fmt.Errorf("interrupted assistant event missing from session: %s", evt.ID)
 	}
@@ -294,21 +321,36 @@ func (r *runner) persistSteeredAssistantEvent(
 }
 
 type expectedToolCall struct {
-	id       string
-	callType string
-	name     string
+	choiceIndex int
+	isDelta     bool
+	id          string
+	callType    string
+	name        string
 }
 
 type expectedToolResult struct {
-	toolID   string
-	toolName string
+	choiceIndex int
+	isDelta     bool
+	toolID      string
+	toolName    string
 }
 
 type expectedProviderRecord struct {
 	choiceIndex int
+	isDelta     bool
 	protocol    string
 	modelName   string
 	payload     []byte
+}
+
+type eventHistoryExpectation struct {
+	needsHistory                 bool
+	expectedChoiceRoles          []model.Role
+	expectedToolCalls            []expectedToolCall
+	expectedToolResults          []expectedToolResult
+	requiresNativeActionRequest  bool
+	expectedProviderRecords      []expectedProviderRecord
+	expectedProviderActionSource string
 }
 
 // steerEventReceipt captures pre-plugin requirements and fail-closed
@@ -316,32 +358,27 @@ type expectedProviderRecord struct {
 // nil for default queued-mode runs, leaving their notification and persistence
 // rules unchanged.
 type steerEventReceipt struct {
-	invocation                   *agent.Invocation
-	id                           string
-	originalRequiresCompletion   bool
-	needsPersistence             bool
-	needsHistory                 bool
-	expectedRole                 model.Role
-	expectedToolCalls            []expectedToolCall
-	expectedToolResults          []expectedToolResult
-	requiresNativeActionRequest  bool
-	expectedProviderRecords      []expectedProviderRecord
-	expectedProviderActionSource string
-	expectedStateKeys            []string
-	expectedStateValues          map[string][]byte
-	isModelInterrupted           bool
-	isQueuedUserMessage          bool
-	queuedUserExtRaw             json.RawMessage
-	originalRequestID            string
-	originalInvocationID         string
-	originalParentInvocationID   string
-	originalBranch               string
-	originalFilterKey            string
-	originalResponseID           string
-	required                     bool
-	claimed                      bool
-	settled                      bool
-	legacyNotified               bool
+	invocation                 *agent.Invocation
+	id                         string
+	originalRequiresCompletion bool
+	needsPersistence           bool
+	needsHistory               bool
+	expectation                eventHistoryExpectation
+	expectedStateKeys          []string
+	expectedStateValues        map[string][]byte
+	isModelInterrupted         bool
+	isQueuedUserMessage        bool
+	queuedUserExtRaw           json.RawMessage
+	originalRequestID          string
+	originalInvocationID       string
+	originalParentInvocationID string
+	originalBranch             string
+	originalFilterKey          string
+	originalResponseID         string
+	required                   bool
+	claimed                    bool
+	settled                    bool
+	legacyNotified             bool
 }
 
 // claimSteeredEvent claims any pending receipt for evt before running draft
@@ -389,51 +426,122 @@ func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
 		sr.isQueuedUserMessage = true
 		sr.queuedUserExtRaw = append(json.RawMessage(nil), raw...)
 	}
-	if source, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey); err == nil && ok && source != "" {
-		sr.expectedProviderActionSource = source
-	}
-	if !sr.needsHistory {
-		return
-	}
-	if len(evt.Choices) > 0 {
-		sr.expectedRole = evt.Choices[0].Message.Role
-		if sr.expectedRole == "" {
-			sr.expectedRole = evt.Choices[0].Delta.Role
-		}
-	}
-	snapshotToolAndProviderExpectations(sr, evt)
+	sr.expectation = snapshotEventHistoryExpectation(evt, sr.needsHistory)
 }
 
-func snapshotToolAndProviderExpectations(sr *steerEventReceipt, evt *event.Event) {
-	if evt.IsToolCallResponse() && len(evt.Choices) > 0 {
-		for _, tc := range evt.Choices[0].Message.ToolCalls {
-			sr.expectedToolCalls = append(sr.expectedToolCalls, expectedToolCall{
-				id:       tc.ID,
-				callType: tc.Type,
-				name:     tc.Function.Name,
-			})
+func snapshotEventHistoryExpectation(
+	evt *event.Event,
+	needsHistory bool,
+) eventHistoryExpectation {
+	exp := eventHistoryExpectation{
+		needsHistory: needsHistory,
+	}
+	if evt == nil {
+		return exp
+	}
+	if source, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey); err == nil && ok && source != "" {
+		exp.expectedProviderActionSource = source
+	}
+	if evt.Response == nil {
+		return exp
+	}
+	if len(evt.Choices) > 0 {
+		exp.expectedChoiceRoles = make([]model.Role, len(evt.Choices))
+		for i, ch := range evt.Choices {
+			exp.expectedChoiceRoles[i] = choiceRole(ch)
 		}
 	}
-	if evt.IsToolResultResponse() {
-		for _, ch := range evt.Choices {
-			sr.expectedToolResults = append(sr.expectedToolResults, expectedToolResult{
-				toolID:   ch.Message.ToolID,
-				toolName: ch.Message.ToolName,
-			})
-		}
+	exp.expectedToolCalls = extractToolCalls(evt)
+	exp.expectedToolResults = extractToolResults(evt)
+	exp.requiresNativeActionRequest = providerdata.ResponseRequestsActions(evt.Response)
+	exp.expectedProviderRecords = extractProviderRecords(evt)
+	return exp
+}
+
+func choiceRole(ch model.Choice) model.Role {
+	if ch.Message.Role != "" {
+		return ch.Message.Role
 	}
-	sr.requiresNativeActionRequest = providerdata.ResponseRequestsActions(evt.Response)
+	return ch.Delta.Role
+}
+
+func extractToolCalls(evt *event.Event) []expectedToolCall {
+	if evt == nil || evt.Response == nil {
+		return nil
+	}
+	var out []expectedToolCall
 	for i, ch := range evt.Choices {
-		if ch.Message.ProviderData == nil {
-			continue
+		for _, tc := range ch.Message.ToolCalls {
+			out = append(out, expectedToolCall{
+				choiceIndex: i,
+				id:          tc.ID,
+				callType:    tc.Type,
+				name:        tc.Function.Name,
+			})
 		}
-		sr.expectedProviderRecords = append(sr.expectedProviderRecords, expectedProviderRecord{
-			choiceIndex: i,
-			protocol:    ch.Message.ProviderData.Protocol,
-			modelName:   ch.Message.ProviderData.Model,
-			payload:     bytes.Clone(ch.Message.ProviderData.Payload),
-		})
+		for _, tc := range ch.Delta.ToolCalls {
+			out = append(out, expectedToolCall{
+				choiceIndex: i,
+				isDelta:     true,
+				id:          tc.ID,
+				callType:    tc.Type,
+				name:        tc.Function.Name,
+			})
+		}
 	}
+	return out
+}
+
+func extractToolResults(evt *event.Event) []expectedToolResult {
+	if evt == nil || evt.Response == nil {
+		return nil
+	}
+	var out []expectedToolResult
+	for i, ch := range evt.Choices {
+		if ch.Message.Role == model.RoleTool || ch.Message.ToolID != "" || ch.Message.ToolName != "" {
+			out = append(out, expectedToolResult{
+				choiceIndex: i,
+				toolID:      ch.Message.ToolID,
+				toolName:    ch.Message.ToolName,
+			})
+		}
+		if ch.Delta.Role == model.RoleTool || ch.Delta.ToolID != "" || ch.Delta.ToolName != "" {
+			out = append(out, expectedToolResult{
+				choiceIndex: i,
+				isDelta:     true,
+				toolID:      ch.Delta.ToolID,
+				toolName:    ch.Delta.ToolName,
+			})
+		}
+	}
+	return out
+}
+
+func extractProviderRecords(evt *event.Event) []expectedProviderRecord {
+	if evt == nil || evt.Response == nil {
+		return nil
+	}
+	var out []expectedProviderRecord
+	for i, ch := range evt.Choices {
+		if ch.Message.ProviderData != nil {
+			out = append(out, expectedProviderRecord{
+				choiceIndex: i,
+				protocol:    ch.Message.ProviderData.Protocol,
+				modelName:   ch.Message.ProviderData.Model,
+				payload:     bytes.Clone(ch.Message.ProviderData.Payload),
+			})
+		}
+		if ch.Delta.ProviderData != nil {
+			out = append(out, expectedProviderRecord{
+				choiceIndex: i,
+				isDelta:     true,
+				protocol:    ch.Delta.ProviderData.Protocol,
+				modelName:   ch.Delta.ProviderData.Model,
+				payload:     bytes.Clone(ch.Delta.ProviderData.Payload),
+			})
+		}
+	}
+	return out
 }
 
 func (r *runner) prepareSteeredEvent(
@@ -730,65 +838,109 @@ func (sr *steerEventReceipt) validateEventHistoryShape(
 	evt *event.Event,
 	stage string,
 ) error {
-	if !eventRequiresSessionHistory(evt) {
-		return fmt.Errorf("%s stripped required history content for event: %s", stage, sr.id)
-	}
-	if err := sr.validateRole(evt, stage); err != nil {
-		return err
-	}
-	if len(sr.expectedToolCalls) > 0 && !matchesToolCalls(evt, sr.expectedToolCalls) {
-		return fmt.Errorf("%s corrupted tool calls for event: %s", stage, sr.id)
-	}
-	if len(sr.expectedToolResults) > 0 && !matchesToolResults(evt, sr.expectedToolResults) {
-		return fmt.Errorf("%s corrupted tool results for event: %s", stage, sr.id)
-	}
-	return sr.validateProviderIdentity(evt, stage)
+	return sr.expectation.validate(evt, sr.id, stage)
 }
 
-func (sr *steerEventReceipt) validateRole(evt *event.Event, stage string) error {
-	if sr.expectedRole == "" {
+func (exp eventHistoryExpectation) validate(
+	evt *event.Event,
+	eventID string,
+	stage string,
+) error {
+	if evt == nil {
+		return fmt.Errorf("%s returned nil event: %s", stage, eventID)
+	}
+	if exp.needsHistory {
+		if !eventRequiresSessionHistory(evt) {
+			return fmt.Errorf("%s stripped required history content for event: %s", stage, eventID)
+		}
+		if err := exp.validateChoiceRoles(evt, eventID, stage); err != nil {
+			return err
+		}
+	}
+	if !matchesToolCalls(evt, exp.expectedToolCalls) {
+		return fmt.Errorf("%s corrupted tool calls for event: %s", stage, eventID)
+	}
+	if !matchesToolResults(evt, exp.expectedToolResults) {
+		return fmt.Errorf("%s corrupted tool results for event: %s", stage, eventID)
+	}
+	return exp.validateProviderIdentity(evt, eventID, stage)
+}
+
+func (exp eventHistoryExpectation) validateChoiceRoles(
+	evt *event.Event,
+	eventID string,
+	stage string,
+) error {
+	if len(exp.expectedChoiceRoles) == 0 {
 		return nil
 	}
-	if len(evt.Choices) == 0 {
-		return fmt.Errorf("%s stripped choices for event: %s", stage, sr.id)
-	}
-	role := evt.Choices[0].Message.Role
-	if role == "" {
-		role = evt.Choices[0].Delta.Role
-	}
-	if role != sr.expectedRole {
+	if len(evt.Choices) != len(exp.expectedChoiceRoles) {
 		return fmt.Errorf(
-			"%s changed event %s role from %q to %q",
+			"%s changed choice count for event %s from %d to %d",
 			stage,
-			sr.id,
-			sr.expectedRole,
-			role,
+			eventID,
+			len(exp.expectedChoiceRoles),
+			len(evt.Choices),
 		)
+	}
+	for i, expRole := range exp.expectedChoiceRoles {
+		gotRole := choiceRole(evt.Choices[i])
+		if expRole != "" {
+			if gotRole != expRole {
+				return fmt.Errorf(
+					"%s changed event %s choice %d role from %q to %q",
+					stage,
+					eventID,
+					i,
+					expRole,
+					gotRole,
+				)
+			}
+		} else if evt.Author == authorUser && gotRole != "" && gotRole != model.RoleUser {
+			return fmt.Errorf(
+				"%s changed user event %s choice %d role from %q to %q",
+				stage,
+				eventID,
+				i,
+				expRole,
+				gotRole,
+			)
+		}
 	}
 	return nil
 }
 
-func (sr *steerEventReceipt) validateProviderIdentity(evt *event.Event, stage string) error {
-	if sr.requiresNativeActionRequest && !providerdata.ResponseRequestsActions(evt.Response) {
-		return fmt.Errorf("%s corrupted native action request for event: %s", stage, sr.id)
+func (exp eventHistoryExpectation) validateProviderIdentity(
+	evt *event.Event,
+	eventID string,
+	stage string,
+) error {
+	if providerdata.ResponseRequestsActions(evt.Response) != exp.requiresNativeActionRequest {
+		return fmt.Errorf("%s corrupted native action request for event: %s", stage, eventID)
 	}
-	for _, exp := range sr.expectedProviderRecords {
-		if exp.choiceIndex >= len(evt.Choices) {
-			return fmt.Errorf("%s stripped choice %d provider data for event: %s", stage, exp.choiceIndex, sr.id)
-		}
-		got := evt.Choices[exp.choiceIndex].Message.ProviderData
-		if got == nil ||
-			got.Protocol != exp.protocol ||
-			got.Model != exp.modelName ||
-			!providerPayloadEquivalent(exp.payload, got.Payload) {
-			return fmt.Errorf("%s corrupted provider data identity for event: %s", stage, sr.id)
+	actualRecords := extractProviderRecords(evt)
+	if len(actualRecords) != len(exp.expectedProviderRecords) {
+		return fmt.Errorf("%s corrupted provider data count for event: %s", stage, eventID)
+	}
+	for i, expected := range exp.expectedProviderRecords {
+		got := actualRecords[i]
+		if got.choiceIndex != expected.choiceIndex ||
+			got.isDelta != expected.isDelta ||
+			got.protocol != expected.protocol ||
+			got.modelName != expected.modelName ||
+			!providerPayloadEquivalent(expected.payload, got.payload) {
+			return fmt.Errorf("%s corrupted provider data identity for event: %s", stage, eventID)
 		}
 	}
-	if sr.expectedProviderActionSource != "" {
-		got, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey)
-		if err != nil || !ok || got != sr.expectedProviderActionSource {
-			return fmt.Errorf("%s corrupted provider action source for event: %s", stage, sr.id)
+	if exp.expectedProviderActionSource == "" {
+		if _, exists := evt.Extensions[providerActionSourceExtKey]; exists {
+			return fmt.Errorf("%s injected provider action source for event: %s", stage, eventID)
 		}
+		return nil
+	}
+	got, ok, err := event.GetExtension[string](evt, providerActionSourceExtKey)
+	if err != nil || !ok || got != exp.expectedProviderActionSource {
+		return fmt.Errorf("%s corrupted provider action source for event: %s", stage, eventID)
 	}
 	return nil
 }
@@ -815,17 +967,12 @@ func providerPayloadEquivalent(expected, actual []byte) bool {
 }
 
 func matchesToolCalls(evt *event.Event, expected []expectedToolCall) bool {
-	if evt == nil || !evt.IsToolCallResponse() || len(evt.Choices) == 0 {
+	actual := extractToolCalls(evt)
+	if len(actual) != len(expected) {
 		return false
 	}
-	calls := evt.Choices[0].Message.ToolCalls
-	if len(calls) != len(expected) {
-		return false
-	}
-	for i, exp := range expected {
-		if calls[i].ID != exp.id ||
-			calls[i].Type != exp.callType ||
-			calls[i].Function.Name != exp.name {
+	for i := range expected {
+		if actual[i] != expected[i] {
 			return false
 		}
 	}
@@ -833,15 +980,17 @@ func matchesToolCalls(evt *event.Event, expected []expectedToolCall) bool {
 }
 
 func matchesToolResults(evt *event.Event, expected []expectedToolResult) bool {
-	if evt == nil || !evt.IsToolResultResponse() || len(evt.Choices) != len(expected) {
+	actual := extractToolResults(evt)
+	if len(actual) != len(expected) {
 		return false
 	}
 	for i, exp := range expected {
-		msg := evt.Choices[i].Message
-		if msg.ToolID != exp.toolID {
+		if actual[i].choiceIndex != exp.choiceIndex ||
+			actual[i].isDelta != exp.isDelta ||
+			actual[i].toolID != exp.toolID {
 			return false
 		}
-		if exp.toolName != "" && msg.ToolName != exp.toolName {
+		if exp.toolName != "" && actual[i].toolName != exp.toolName {
 			return false
 		}
 	}

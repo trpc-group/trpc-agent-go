@@ -1045,7 +1045,7 @@ func (r *runner) appendMessagesAsSessionEvents(
 		)
 		agent.InjectIntoEvent(invocation, evt)
 		var err error
-		evt, err = r.appendInitialTurnEvent(ctx, sess, invocation, evt, current.Role, pending.currentTurn)
+		evt, err = r.appendInitialTurnEvent(ctx, sess, invocation, evt, pending.currentTurn, pending.seededHistory)
 		if err != nil {
 			return err
 		}
@@ -1081,7 +1081,7 @@ func (r *runner) appendIncomingMessage(
 		&model.Response{Done: false, Choices: []model.Choice{{Index: 0, Message: message}}},
 	)
 	agent.InjectIntoEvent(invocation, evt)
-	_, err := r.appendInitialTurnEvent(ctx, sess, invocation, evt, message.Role, true)
+	_, err := r.appendInitialTurnEvent(ctx, sess, invocation, evt, true, false)
 	return err
 }
 
@@ -1090,39 +1090,115 @@ func (r *runner) appendInitialTurnEvent(
 	sess *session.Session,
 	invocation *agent.Invocation,
 	evt *event.Event,
-	expectedRole model.Role,
 	required bool,
+	seededHistory bool,
 ) (*event.Event, error) {
+	trackInitial := required || seededHistory
+	rawNeedsHistory := required || eventRequiresSessionHistory(evt)
+	expected := snapshotEventHistoryExpectation(evt, rawNeedsHistory)
 	if !steer.Enabled(invocation) {
-		evt = r.applyEventPlugins(ctx, invocation, evt)
-		if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
-			return nil, err
-		}
-		if required {
-			recordRequiredInitialEvent(invocation, sess, evt, expectedRole)
-		}
-		return evt, nil
+		return r.appendInitialTurnEventDefault(ctx, sess, invocation, evt, trackInitial, expected)
+	}
+	return r.appendInitialTurnEventActive(ctx, sess, invocation, evt, trackInitial, expected)
+}
+
+func (r *runner) appendInitialTurnEventDefault(
+	ctx context.Context,
+	sess *session.Session,
+	invocation *agent.Invocation,
+	evt *event.Event,
+	trackInitial bool,
+	expected eventHistoryExpectation,
+) (*event.Event, error) {
+	evt = r.applyEventPlugins(ctx, invocation, evt)
+	var preErr error
+	var publicID, reqID, invID string
+	if evt != nil {
+		publicID = evt.ID
+		reqID = evt.RequestID
+		invID = evt.InvocationID
+	}
+	if trackInitial {
+		preErr = validateInitialTurnEventAfterPlugins(sess, evt, expected)
+	}
+	if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+		return nil, err
+	}
+	if trackInitial {
+		recordRequiredInitialEvent(invocation, requiredInitialEvent{
+			sess:         sess,
+			eventID:      publicID,
+			requestID:    reqID,
+			invocationID: invID,
+			expectation:  expected,
+			err:          preErr,
+		})
+	}
+	return evt, nil
+}
+
+func (r *runner) appendInitialTurnEventActive(
+	ctx context.Context,
+	sess *session.Session,
+	invocation *agent.Invocation,
+	evt *event.Event,
+	trackInitial bool,
+	expected eventHistoryExpectation,
+) (*event.Event, error) {
+	originalID := ""
+	if evt != nil {
+		originalID = evt.ID
 	}
 	var err error
 	evt, err = r.applyEventPluginsStrict(ctx, invocation, evt)
 	if err != nil {
 		return nil, err
 	}
-	if required {
-		if err := validateInitialTurnEventAfterPlugins(sess, evt, expectedRole); err != nil {
+	if evt == nil {
+		return nil, fmt.Errorf("required initial turn input filtered by plugin: %s", originalID)
+	}
+	publicID := evt.ID
+	reqID := evt.RequestID
+	invID := evt.InvocationID
+	if trackInitial {
+		if err := validateInitialTurnEventAfterPlugins(sess, evt, expected); err != nil {
 			return nil, err
 		}
 	}
 	probe := hook.NewAppendAttemptProbe(sess, evt)
+	if trackInitial {
+		probe.SetPreFinalValidator(newInitialEventPreFinalValidator(
+			sess,
+			publicID,
+			reqID,
+			invID,
+			expected,
+		))
+	}
 	probedCtx := hook.WithAppendAttemptProbe(ctx, probe)
 	if err := r.sessionService.AppendEvent(probedCtx, sess, evt); err != nil {
 		return nil, err
 	}
-	if required {
+	if err := probe.ValidationErr(); err != nil {
+		return nil, err
+	}
+	if !trackInitial {
+		return evt, nil
+	}
+	if expected.needsHistory {
 		if probe.Observed() && !probe.EnteredFinal() {
-			return nil, fmt.Errorf("required initial turn input skipped by session hook: %s", evt.ID)
+			return nil, fmt.Errorf("required initial turn input skipped by session hook: %s", publicID)
 		}
-		recordRequiredInitialEvent(invocation, sess, evt, expectedRole)
+		if evt.ID != publicID {
+			return nil, fmt.Errorf("session hook altered initial turn input ID from %q to %q", publicID, evt.ID)
+		}
+		recordRequiredInitialEvent(invocation, requiredInitialEvent{
+			sess:         sess,
+			eventID:      publicID,
+			requestID:    reqID,
+			invocationID: invID,
+			expectation:  expected,
+		})
 		if err := verifyRequiredInitialEvents(invocation); err != nil {
 			return nil, err
 		}
