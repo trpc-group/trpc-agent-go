@@ -155,14 +155,22 @@ func (c *Cycle) Interrupted() bool {
 // End unregisters only this cycle identity so stale cleanup cannot clear a
 // subsequent cycle.
 func (c *Cycle) End() {
+	_ = c.EndInterrupted()
+}
+
+// EndInterrupted atomically unregisters this cycle identity and reports
+// whether queued user input had already preempted it under the same queue
+// mutex.
+func (c *Cycle) EndInterrupted() bool {
 	if c == nil {
-		return
+		return false
 	}
 	c.queue.mu.Lock()
 	defer c.queue.mu.Unlock()
 	if c.queue.cycle == c {
 		c.queue.cycle = nil
 	}
+	return c.interrupted
 }
 
 // Fail records the first fatal processing or persistence failure on an active

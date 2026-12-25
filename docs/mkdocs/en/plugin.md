@@ -393,9 +393,14 @@ the appropriate time in the caller.
   leaves the original error intact. The LLM flow stops without consuming
   queued follow-ups or calling the model again.
   Under active steering (`llmagent.WithInterruptOnUserMessage(true)`), plugins
-  must not strip required history payloads or corrupt `model.interrupted`
-  control events (which fails the run closed); if a plugin strips the
-  `consumed` extension from an otherwise valid queued user message, Runner
+  may redact display fields (such as text `Content` or tool `Arguments`), but
+  must not strip required history payloads, alter committed tool call
+  IDs/types/names, strip or mutate committed native `ProviderData` or its
+  source extension (editing `ProviderData.Payload` belongs in `AfterModel`
+  before commit), remove mandatory `WithOutputKey` state keys, collide a public
+  event ID with an existing session event, or alter non-empty correlation
+  fields on `model.interrupted` (all of which fail closed); if a plugin strips
+  the `consumed` extension from an otherwise valid queued user message, Runner
   restores that control marker automatically.
 
 ### Runner completion hooks

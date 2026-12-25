@@ -406,7 +406,7 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
   原地修改事件，或者返回一个新的事件作为替代。
   在 `OnEvent` 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
   LLM 流程会结束，不会消费队列中的追问或再次调用模型。
-  在主动插话模式（`llmagent.WithInterruptOnUserMessage(true)`）下，插件不得破坏必要历史载荷或把 `model.interrupted` 控制事件替换为非中断响应（否则运行按 fail-closed 失败）；若合法入队用户消息的 `consumed` 扩展字段被清空，Runner 会自动恢复该控制标记。
+  在主动插话模式（`llmagent.WithInterruptOnUserMessage(true)`）下，插件可对展示字段（如文本 `Content` 或工具参数 `Arguments`）做脱敏，但不得破坏必要历史载荷、修改已提交的工具名称/类型/ID、删除或篡改已提交的原生 `ProviderData` / 来源扩展（合法编辑 `ProviderData.Payload` 应在提交前的 `AfterModel` 回调进行）、移除 `WithOutputKey` 必写状态键、将公开事件 ID 改为同会话已有记录 ID，或篡改 `model.interrupted` 的非空关联字段（否则按 fail-closed 失败）；若合法入队用户消息的 `consumed` 扩展字段被清空，Runner 会自动恢复该控制标记。
 
 ### Runner 完成 Hook
 

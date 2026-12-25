@@ -2377,7 +2377,8 @@ func TestRunner_InterruptCallbackContextBridging(t *testing.T) {
 		callbacks := model.NewCallbacks()
 		callbacks.RegisterAfterModel(func(cbCtx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
 			if args.Response.IsPartial {
-				shortCtx, _ := context.WithTimeout(cbCtx, 25*time.Millisecond)
+				shortCtx, shortCancel := context.WithTimeout(cbCtx, 25*time.Millisecond)
+				t.Cleanup(shortCancel)
 				return &model.AfterModelResult{Context: shortCtx}, nil
 			}
 			<-cbCtx.Done()
@@ -3260,4 +3261,189 @@ func TestRunner_InterruptOutputKeyStateContract(t *testing.T) {
 			}
 		})
 	}
+}
+
+type bufferedErrorChannelModel struct {
+	calls atomic.Int32
+	mode  string
+}
+
+func (m *bufferedErrorChannelModel) Info() model.Info { return model.Info{Name: "buffered-err-chan"} }
+
+func (m *bufferedErrorChannelModel) GenerateContent(
+	_ context.Context,
+	_ *model.Request,
+) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 2)
+	defer close(ch)
+	if m.calls.Add(1) > 1 {
+		ch <- interruptFinal("second", "ok")
+		return ch, nil
+	}
+	ch <- interruptPartial("first", "draft")
+	code, param := "quota_exceeded", "max_tokens"
+	switch m.mode {
+	case "apiError":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "independent upstream failure"},
+		}
+	case "codedBeforeQ2":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Code: &code, Message: "quota exhausted: context canceled"},
+		}
+	case "paramOnly":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Param: &param, Message: "quota exhausted: context canceled"},
+		}
+	case "codeAndParam":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Code: &code, Param: &param, Message: "quota exhausted: context canceled"},
+		}
+	case "noMetadata":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "quota exhausted: context canceled"},
+		}
+	case "streamCancel":
+		ch <- &model.Response{
+			ID:    "first",
+			Done:  true,
+			Error: &model.ResponseError{Type: model.ErrorTypeStreamError, Message: "stream: context canceled"},
+		}
+	}
+	return ch, nil
+}
+
+type waitForCancelChannelModel struct {
+	closed chan struct{}
+}
+
+func (m *waitForCancelChannelModel) Info() model.Info { return model.Info{Name: "wait-for-cancel"} }
+
+func (m *waitForCancelChannelModel) GenerateContent(
+	ctx context.Context,
+	_ *model.Request,
+) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	ch <- interruptPartial("first", "draft")
+	go func() {
+		<-ctx.Done()
+		close(ch)
+		close(m.closed)
+	}()
+	return ch, nil
+}
+
+func TestRunner_InterruptBufferedChannelErrorsAndEarlyCallbackCancel(t *testing.T) {
+	t.Run("buffered independent errors during drain preserve fields and stop continuation", func(t *testing.T) {
+		modes := []string{
+			"control",
+			"apiError",
+			"codedBeforeQ2",
+			"paramOnly",
+			"codeAndParam",
+			"noMetadata",
+			"streamCancel",
+		}
+		for _, mode := range modes {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				entered := make(chan struct{})
+				cb := model.NewCallbacks()
+				cb.RegisterAfterModel(func(mc context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+					if args.Response != nil && args.Response.IsPartial {
+						close(entered)
+						<-mc.Done()
+					}
+					return nil, nil
+				})
+				m := &bufferedErrorChannelModel{mode: mode}
+				r := NewRunner("buffered-"+mode, llmagent.New("a", llmagent.WithModel(m), llmagent.WithModelCallbacks(cb), llmagent.WithInterruptOnUserMessage(true)))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("partial frame not received")
+				}
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+				events := interruptRead(t, ctx, ch, nil)
+				markers := interruptCount(events, model.ObjectTypeModelInterrupted)
+				var gotErr *model.ResponseError
+				for _, e := range events {
+					if e.Response != nil && e.Error != nil {
+						gotErr = e.Error
+						break
+					}
+				}
+				if mode == "control" || mode == "streamCancel" {
+					require.EqualValues(t, 2, m.calls.Load())
+					require.Equal(t, 1, markers)
+					require.Nil(t, gotErr)
+					return
+				}
+				require.EqualValues(t, 1, m.calls.Load(), "buffered independent error must stop continuation")
+				require.Zero(t, markers)
+				require.NotNil(t, gotErr)
+				require.Equal(t, model.ErrorTypeAPIError, gotErr.Type)
+				if mode == "apiError" {
+					require.Equal(t, "independent upstream failure", gotErr.Message)
+					return
+				}
+				require.Equal(t, "quota exhausted: context canceled", gotErr.Message)
+				if mode == "codedBeforeQ2" || mode == "codeAndParam" {
+					require.NotNil(t, gotErr.Code)
+					require.Equal(t, "quota_exceeded", *gotErr.Code)
+				}
+				if mode == "paramOnly" || mode == "codeAndParam" {
+					require.NotNil(t, gotErr.Param)
+					require.Equal(t, "max_tokens", *gotErr.Param)
+				}
+			})
+		}
+	})
+
+	t.Run("AfterModel callback failure cancels cooperative channel producer before drain", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+		defer cancel()
+		cb := model.NewCallbacks()
+		cb.RegisterAfterModel(func(context.Context, *model.AfterModelArgs) (*model.AfterModelResult, error) {
+			return nil, errors.New("reject in callback")
+		})
+		m := &waitForCancelChannelModel{closed: make(chan struct{})}
+		r := NewRunner("early-cb-exit", llmagent.New("a", llmagent.WithModel(m), llmagent.WithModelCallbacks(cb), llmagent.WithInterruptOnUserMessage(true)))
+		defer r.Close()
+		start := time.Now()
+		ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		events := interruptRead(t, ctx, ch, nil)
+		select {
+		case <-m.closed:
+		case <-ctx.Done():
+			t.Fatal("producer did not close")
+		}
+		elapsed := time.Since(start)
+		require.Less(t, elapsed, 2*time.Second, "cooperative producer must be canceled before 5s drain timeout")
+		var errMsgs []string
+		for _, e := range events {
+			if e.Response != nil && e.Error != nil {
+				errMsgs = append(errMsgs, e.Error.Message)
+			}
+		}
+		joined := strings.Join(errMsgs, "/")
+		require.Contains(t, joined, "reject in callback")
+		require.NotContains(t, joined, "timed out waiting for interrupted model channel")
+	})
 }

@@ -32,8 +32,31 @@ import (
 var (
 	errQueuedInput        = errors.New("queued user input requires a new model request")
 	errQueueClosed        = errors.New("steering queue closed before model request")
+	errLocalModelStop     = errors.New("model generation stopped locally")
 	channelCleanupTimeout = 5 * time.Second
 )
+
+type modelResponseError struct {
+	respErr *model.ResponseError
+}
+
+func newModelResponseError(resp *model.Response) error {
+	if resp == nil || resp.Error == nil {
+		return nil
+	}
+	cloned := resp.Clone()
+	if cloned == nil || cloned.Error == nil {
+		return nil
+	}
+	return &modelResponseError{respErr: cloned.Error}
+}
+
+func (e *modelResponseError) Error() string {
+	if e == nil || e.respErr == nil {
+		return ""
+	}
+	return e.respErr.Message
+}
 
 type modelCycleKey struct{}
 type afterBridgeTokenKey struct{}
@@ -46,6 +69,7 @@ type modelCycle struct {
 	effectiveCtx       context.Context
 	runCtx             context.Context
 	responseID         string
+	drainErr           error
 	cleanupErr         error
 	modelBridgeCleanup []func()
 	afterBridgeStop    func()
@@ -227,6 +251,20 @@ func finishModelCycle(
 	}
 	cycle.cancel(context.Canceled)
 	cycle.runCleanups()
+	// Error precedence:
+	// 1. Existing non-preemption error (callback, validation, or provider error)
+	//    must never be overwritten by drain or cleanup errors.
+	// 2. Buffered independent provider error observed while draining takes
+	//    precedence over steering preemption and cleanup timeout.
+	// 3. Cleanup timeout blocks starting an overlapping M2.
+	// 4. Recorded Runner/receipt failure (steer.Err).
+	if *err != nil && !isPurePreemptionError(*err) {
+		return
+	}
+	if cycle.drainErr != nil {
+		*err = cycle.drainErr
+		return
+	}
 	if cycle.cleanupErr != nil {
 		*err = cycle.cleanupErr
 		return
@@ -449,8 +487,8 @@ func (p *streamingResponseProcessor) stopForInterruptedResponse(
 	if !p.cycle.control.Interrupted() {
 		return false
 	}
-	if response != nil && response.Error != nil && !p.isSteeringCancellation(response.Error) {
-		*p.err = fmt.Errorf("model response: %s", response.Error.Message)
+	if response != nil && response.Error != nil && !isSteeringCancellation(p.cycle, response.Error) {
+		*p.err = newModelResponseError(response)
 	}
 	return true
 }
@@ -526,6 +564,13 @@ func channelResponseSeq(
 					return
 				}
 				if !yield(resp) {
+					if cycle != nil {
+						if cycle.control.EndInterrupted() {
+							cycle.cancel(steer.ErrPreempted)
+						} else {
+							cycle.cancel(errLocalModelStop)
+						}
+					}
 					drainInterruptedChannel(ctx, cycle, responseChan)
 					return
 				}
@@ -536,9 +581,11 @@ func channelResponseSeq(
 
 // drainInterruptedChannel stops forwarding and drains a channel-based model's
 // responseChan until the producer closes it, bounded by runCtx and
-// channelCleanupTimeout, so M2 never overlaps M1's cleanup. If the producer
-// ignores cancellation and fails to close in time, cycle.cleanupErr records a
-// failure instead of launching an overlapping M2.
+// channelCleanupTimeout, so M2 never overlaps M1's cleanup. While draining, it
+// preserves the first independent provider ResponseError frame so buffered
+// upstream failures are never masked by preemption. If the producer ignores
+// cancellation and fails to close in time, cycle.cleanupErr records a failure
+// instead of launching an overlapping M2.
 func drainInterruptedChannel(
 	ctx context.Context,
 	cycle *modelCycle,
@@ -559,9 +606,14 @@ func drainInterruptedChannel(
 	defer timer.Stop()
 	for {
 		select {
-		case _, ok := <-responseChan:
+		case resp, ok := <-responseChan:
 			if !ok {
 				return
+			}
+			if resp != nil && resp.Error != nil && cycle != nil && cycle.drainErr == nil {
+				if !isSteeringCancellation(cycle, resp.Error) {
+					cycle.drainErr = newModelResponseError(resp)
+				}
 			}
 		case <-runCtx.Done():
 			return
@@ -594,6 +646,7 @@ func (f *Flow) handleRunStepError(
 		return
 	}
 	var errorEvent *event.Event
+	var modelErr *modelResponseError
 	if _, ok := agent.AsStopError(err); ok {
 		errorEvent = event.NewErrorEvent(
 			invocation.InvocationID,
@@ -604,6 +657,22 @@ func (f *Flow) handleRunStepError(
 		log.ErrorfContext(
 			ctx,
 			"Flow step stopped for agent %s: %v",
+			invocation.AgentName,
+			err,
+		)
+	} else if errors.As(err, &modelErr) && modelErr.respErr != nil {
+		errorEvent = event.NewErrorEvent(
+			invocation.InvocationID,
+			invocation.AgentName,
+			modelErr.respErr.Type,
+			modelErr.respErr.Message,
+		)
+		if cloned := (&model.Response{Error: modelErr.respErr}).Clone(); cloned != nil && cloned.Error != nil {
+			errorEvent.Response.Error = cloned.Error
+		}
+		log.ErrorfContext(
+			ctx,
+			"Flow step failed for agent %s: %v",
 			invocation.AgentName,
 			err,
 		)
@@ -628,20 +697,46 @@ func (f *Flow) handleRunStepError(
 // isSteeringCancellation checks whether a provider ResponseError can be
 // attributed to our steering preemption rather than an independent API error,
 // callback cancellation, or timeout.
-func (p *streamingResponseProcessor) isSteeringCancellation(
+func isSteeringCancellation(
+	cycle *modelCycle,
 	err *model.ResponseError,
 ) bool {
-	if p.cycle == nil || !p.cycle.preempted() {
+	if cycle == nil || !cycle.preempted() || err == nil {
+		return false
+	}
+	if (err.Code != nil && strings.TrimSpace(*err.Code) != "") ||
+		(err.Param != nil && strings.TrimSpace(*err.Param) != "") {
 		return false
 	}
 	if err.Type == model.ErrorTypeCancelled {
 		return !strings.Contains(err.Message, context.DeadlineExceeded.Error())
 	}
-	if err.Type != model.ErrorTypeStreamError && err.Type != model.ErrorTypeAPIError {
+	if err.Type == model.ErrorTypeStreamError {
+		return err.Message == context.Canceled.Error() ||
+			strings.HasSuffix(err.Message, ": "+context.Canceled.Error())
+	}
+	if err.Type == model.ErrorTypeAPIError {
+		return err.Message == context.Canceled.Error() ||
+			isHTTPTransportCancelMessage(err.Message)
+	}
+	return false
+}
+
+// isHTTPTransportCancelMessage matches Go net/http url.Error cancellation
+// messages (for example, `Post "https://...": context canceled`) produced when
+// non-streaming adapters surface client cancellation as ErrorTypeAPIError,
+// without misclassifying arbitrary upstream API errors that happen to end with
+// `: context canceled`.
+func isHTTPTransportCancelMessage(msg string) bool {
+	if !strings.HasSuffix(msg, `": `+context.Canceled.Error()) {
 		return false
 	}
-	return err.Message == context.Canceled.Error() ||
-		strings.HasSuffix(err.Message, ": "+context.Canceled.Error())
+	for _, prefix := range []string{`Post "`, `Get "`, `Put "`, `Delete "`, `Patch "`, `Head "`} {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // snapshotFlowLastEvent returns a Flow-owned event snapshot so Flow's loop

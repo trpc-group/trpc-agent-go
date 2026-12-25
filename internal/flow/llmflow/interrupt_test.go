@@ -163,8 +163,14 @@ func TestInterruptDoesNotHideUnrelatedResponseErrorOrCallbackTimeout(t *testing.
 		defer cycle.control.End()
 		require.True(t, q.Enqueue(model.NewUserMessage("Q2")))
 
+		code := "quota_exceeded"
+		param := "max_tokens"
 		for _, responseError := range []*model.ResponseError{
 			{Type: model.ErrorTypeAPIError, Message: "database failed (context canceled)"},
+			{Type: model.ErrorTypeAPIError, Message: "quota exhausted: context canceled"},
+			{Type: model.ErrorTypeAPIError, Message: `Post "https://api.example.com/v1": context canceled`, Code: &code},
+			{Type: model.ErrorTypeAPIError, Message: "quota exhausted: context canceled", Param: &param},
+			{Type: model.ErrorTypeStreamError, Message: "stream: context canceled", Code: &code},
 			{Type: model.ErrorTypeCancelled, Message: context.DeadlineExceeded.Error()},
 			{Type: model.ErrorTypeFlowError, Message: context.Canceled.Error()},
 		} {
@@ -177,6 +183,8 @@ func TestInterruptDoesNotHideUnrelatedResponseErrorOrCallbackTimeout(t *testing.
 		for _, cancelError := range []*model.ResponseError{
 			{Type: model.ErrorTypeStreamError, Message: "stream: context canceled"},
 			{Type: model.ErrorTypeStreamError, Message: context.Canceled.Error()},
+			{Type: model.ErrorTypeAPIError, Message: context.Canceled.Error()},
+			{Type: model.ErrorTypeAPIError, Message: `Post "https://api.example.com/v1/chat/completions": context canceled`},
 			{Type: model.ErrorTypeCancelled, Message: context.Canceled.Error()},
 		} {
 			var result error
@@ -184,6 +192,57 @@ func TestInterruptDoesNotHideUnrelatedResponseErrorOrCallbackTimeout(t *testing.
 			require.True(t, p.stopForInterruptedResponse(&model.Response{Error: cancelError}))
 			require.NoError(t, result)
 		}
+	})
+
+	t.Run("both select paths preserve original ResponseError fields", func(t *testing.T) {
+		code, param := "quota_exceeded", "max_tokens"
+		original := &model.ResponseError{
+			Type:    model.ErrorTypeAPIError,
+			Message: "quota exhausted: context canceled",
+			Code:    &code,
+			Param:   &param,
+		}
+		var count, exact [2]int
+		for i := 0; i < 64; i++ {
+			root := context.Background()
+			inv := agent.NewInvocation()
+			q := steer.NewQueue()
+			steer.Attach(inv, q)
+			steer.EnableInterrupt(inv)
+			mc, c, err := beginModelCycle(root, inv)
+			require.NoError(t, err)
+			stream := make(chan *model.Response, 1)
+			stream <- &model.Response{ID: "first", Done: true, Error: original}
+			close(stream)
+			require.True(t, q.Enqueue(model.NewUserMessage("Q2")))
+			require.ErrorIs(t, mc.Err(), context.Canceled)
+			route := 0
+			p := streamingResponseProcessor{cycle: c, err: &err}
+			channelResponseSeq(mc, inv, stream)(func(frame *model.Response) bool {
+				route = 1
+				require.True(t, p.stopForInterruptedResponse(frame))
+				return false
+			})
+			count[route]++
+			events := make(chan *event.Event, 2)
+			finishModelCycle(root, inv, events, c, &err)
+			require.ErrorContains(t, err, original.Message)
+			require.Empty(t, events)
+			flow := &Flow{}
+			flow.handleRunStepError(root, inv, events, err)
+			require.Len(t, events, 1)
+			got := (<-events).Error
+			if got != nil &&
+				got.Message == original.Message &&
+				got.Type == original.Type &&
+				got.Code != nil && *got.Code == code &&
+				got.Param != nil && *got.Param == param {
+				exact[route]++
+			}
+		}
+		require.Positive(t, count[0])
+		require.Positive(t, count[1])
+		require.Equal(t, count, exact)
 	})
 
 	t.Run("callback timeout before steer is preserved", func(t *testing.T) {
