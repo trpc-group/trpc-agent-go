@@ -219,6 +219,13 @@ func (a *ralphLoopAgent) SupportsInvocationSkillLoads() bool {
 	return ok && support.SupportsInvocationSkillLoads()
 }
 
+func (a *ralphLoopAgent) InterruptOnUserMessageEnabled() bool {
+	if a == nil || a.inner == nil {
+		return false
+	}
+	return steer.AgentEnablesInterrupt(a.inner)
+}
+
 func (a *ralphLoopAgent) Run(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -336,6 +343,7 @@ func (a *ralphLoopAgent) newInnerInvocation(
 	if tracker := receipt.FromInvocation(base); tracker != nil {
 		receipt.AttachBorrowed(inner, tracker)
 	}
+	steer.CopyInitialInputVerifier(base, inner)
 	return inner
 }
 

@@ -55,6 +55,22 @@ func queueFor(inv *agent.Invocation) *Queue {
 	return q
 }
 
+// InterruptModeSupport is optionally implemented by agents (and outer
+// wrappers) that enable active steering so Runner can activate fail-closed
+// persistence rules before persisting initial turn inputs.
+type InterruptModeSupport interface {
+	InterruptOnUserMessageEnabled() bool
+}
+
+// AgentEnablesInterrupt reports whether ag declares active steering enabled.
+func AgentEnablesInterrupt(ag agent.Agent) bool {
+	if ag == nil {
+		return false
+	}
+	support, ok := ag.(InterruptModeSupport)
+	return ok && support.InterruptOnUserMessageEnabled()
+}
+
 // EnableInterrupt activates model-cycle interruption on an attached queue.
 func EnableInterrupt(inv *agent.Invocation) {
 	q := queueFor(inv)

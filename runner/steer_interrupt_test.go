@@ -1975,14 +1975,12 @@ func TestRunner_InterruptMissingHistoryAndRewrites(t *testing.T) {
 		}
 	})
 
-	t.Run("missing initial turn input blocks Q2 across normal, rewriter, and seeded history", func(t *testing.T) {
+	t.Run("missing initial turn input fails synchronously across normal, rewriter, and seeded history", func(t *testing.T) {
 		for _, kind := range []string{"normal", "rewriter_first_skipped", "seeded_tail_skipped"} {
 			kind := kind
 			t.Run(kind, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				var r Runner
-				var enqueued atomic.Bool
 				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
 					if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 {
 						text := c.Event.Choices[0].Message.Content
@@ -1996,15 +1994,10 @@ func TestRunner_InterruptMissingHistoryAndRewrites(t *testing.T) {
 				}))
 				m := &interruptTestModel{generate: func(modelCtx context.Context, n int) model.Seq[*model.Response] {
 					return func(yield func(*model.Response) bool) {
-						if n == 1 {
-							yield(interruptPartial("old", "hi"))
-							<-modelCtx.Done()
-							return
-						}
 						yield(interruptFinal("new", "should-not-run"))
 					}
 				}}
-				r = NewRunner("init-check-"+kind, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc))
+				r := NewRunner("init-check-"+kind, llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true)), WithSessionService(svc))
 				defer r.Close()
 				runOpts := []agent.RunOption{agent.WithRequestID("req")}
 				switch kind {
@@ -2020,20 +2013,9 @@ func TestRunner_InterruptMissingHistoryAndRewrites(t *testing.T) {
 					}))
 				}
 				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"), runOpts...)
-				require.NoError(t, err)
-				events := interruptRead(t, ctx, ch, func(e *event.Event) {
-					if e.Response != nil && e.IsPartial && enqueued.CompareAndSwap(false, true) {
-						require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
-					}
-				})
-				require.Len(t, m.snapshot(), 1, "M2 must not run when initial turn input was skipped")
-				var consumed int
-				for _, e := range events {
-					if _, ok := e.Extensions[steer.ExtensionKeyQueuedUserMessage]; ok {
-						consumed++
-					}
-				}
-				require.Equal(t, 0, consumed)
+				require.Error(t, err)
+				require.Nil(t, ch)
+				require.Empty(t, m.snapshot(), "model must not run when initial turn input was skipped")
 			})
 		}
 	})
@@ -2654,4 +2636,247 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 			}
 		})
 	}
+}
+
+type opaqueInterruptWrapper struct {
+	inner agent.Agent
+}
+
+func (w opaqueInterruptWrapper) Info() agent.Info         { return w.inner.Info() }
+func (w opaqueInterruptWrapper) Tools() []tool.Tool       { return w.inner.Tools() }
+func (w opaqueInterruptWrapper) SubAgents() []agent.Agent { return w.inner.SubAgents() }
+func (w opaqueInterruptWrapper) FindSubAgent(name string) agent.Agent {
+	return w.inner.FindSubAgent(name)
+}
+func (w opaqueInterruptWrapper) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	return w.inner.Run(ctx, inv)
+}
+
+type pickFirstCandidateSelector struct{}
+
+func (pickFirstCandidateSelector) Select(_ context.Context, req *CandidateSelectRequest) (int, error) {
+	return req.Attempts[0].Index, nil
+}
+
+func TestRunner_InterruptInitialTurnGuardAndResumeOrdering(t *testing.T) {
+	t.Run("initial Q1 plugin error or panic blocks persistence and execution", func(t *testing.T) {
+		for _, panicPlugin := range []bool{false, true} {
+			panicPlugin := panicPlugin
+			t.Run(fmt.Sprintf("panic=%t", panicPlugin), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				var workCalls atomic.Int32
+				work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+					workCalls.Add(1)
+					return "ok", nil
+				}, function.WithName("work"))
+				p := &testPlugin{name: "reject-q1", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.IsUserMessage() && len(e.Choices) > 0 && e.Choices[0].Message.Content == "secret-Q1" {
+							if panicPlugin {
+								panic("redaction panic on initial input")
+							}
+							return nil, errors.New("redaction rejected initial input")
+						}
+						return e, nil
+					})
+				}}
+				svc := sessioninmemory.NewSessionService()
+				defer svc.Close()
+				m := &interruptTestModel{generate: func(_ context.Context, _ int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						yield(interruptFinal("ans", "should-not-run"))
+					}
+				}}
+				a := llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithTools([]tool.Tool{work}))
+				r := NewRunner("init-plugin", a, WithSessionService(svc), WithPlugins(p))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("secret-Q1"))
+				require.Error(t, err)
+				require.Nil(t, ch)
+				require.Zero(t, workCalls.Load())
+				require.Empty(t, m.snapshot())
+				s, err := svc.GetSession(ctx, session.Key{AppName: "init-plugin", UserID: "u", SessionID: "s"})
+				require.NoError(t, err)
+				for _, e := range s.Events {
+					if e.Response != nil && len(e.Choices) > 0 {
+						require.NotEqual(t, "secret-Q1", e.Choices[0].Message.Content, "rejected Q1 must never be persisted")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("hook skipping or mutating Q1 role fails before inference even without Q2", func(t *testing.T) {
+		for _, mode := range []string{"skip", "mutateRole"} {
+			mode := mode
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q1" {
+						if mode == "skip" {
+							return nil
+						}
+						cloned := c.Event.Clone()
+						cloned.ID = c.Event.ID
+						cloned.Choices[0].Message.Role = model.RoleAssistant
+						c.Event = cloned
+					}
+					return next()
+				}))
+				defer svc.Close()
+				seed, err := svc.CreateSession(ctx, session.Key{AppName: "init-hook", UserID: "u", SessionID: "s"}, session.StateMap{})
+				require.NoError(t, err)
+				require.NoError(t, svc.AppendEvent(ctx, seed, event.NewResponseEvent("prev", "user", &model.Response{
+					Choices: []model.Choice{{Message: model.NewUserMessage("earlier")}},
+				})))
+				var workCalls atomic.Int32
+				work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+					workCalls.Add(1)
+					return "ok", nil
+				}, function.WithName("work"))
+				m := &interruptTestModel{generate: func(_ context.Context, _ int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						yield(interruptFinal("ans", "should-not-run"))
+					}
+				}}
+				a := llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithTools([]tool.Tool{work}))
+				r := NewRunner("init-hook", a, WithSessionService(svc))
+				defer r.Close()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("Q1"))
+				require.Error(t, err)
+				require.Nil(t, ch)
+				require.Zero(t, workCalls.Load())
+				require.Empty(t, m.snapshot())
+			})
+		}
+	})
+
+	t.Run("opaque wrapper verifies initial input before ordinary tool resume across plain, ralph, and candidates", func(t *testing.T) {
+		kinds := []string{
+			"plain",
+			"ralph",
+			"candidates",
+			"parallel",
+			"ralph-parallel",
+			"empty-resume",
+			"rewrite",
+			"inactive",
+		}
+		for _, kind := range kinds {
+			kind := kind
+			t.Run(kind, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if c.Event.IsUserMessage() && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Content == "Q1" {
+						return nil
+					}
+					return next()
+				}))
+				defer svc.Close()
+				key := session.Key{AppName: "opaque-gate", UserID: "u", SessionID: "s"}
+				seed, err := svc.CreateSession(ctx, key, session.StateMap{})
+				require.NoError(t, err)
+				require.NoError(t, svc.AppendEvent(ctx, seed, event.NewResponseEvent("prev", "user", &model.Response{
+					Choices: []model.Choice{{Message: model.NewUserMessage("seed")}},
+				})))
+				if kind != "rewrite" {
+					pending := event.NewResponseEvent("prev", "a", &model.Response{
+						ID:   "pending-call",
+						Done: true,
+						Choices: []model.Choice{{Message: model.Message{
+							Role: model.RoleAssistant,
+							ToolCalls: []model.ToolCall{{
+								ID:       "call-1",
+								Type:     "function",
+								Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+							}},
+						}}},
+					})
+					require.NoError(t, svc.AppendEvent(ctx, seed, pending))
+				}
+
+				var workCalls atomic.Int32
+				work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+					workCalls.Add(1)
+					return "resumed-ok", nil
+				}, function.WithName("work"))
+				m := &interruptTestModel{generate: func(_ context.Context, _ int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						yield(interruptFinal("ans", "DONE"))
+					}
+				}}
+				inner := llmagent.New(
+					"a",
+					llmagent.WithModel(interruptIterModel{m}),
+					llmagent.WithInterruptOnUserMessage(kind != "inactive"),
+					llmagent.WithTools([]tool.Tool{work}),
+				)
+				opts := []Option{WithSessionService(svc)}
+				switch kind {
+				case "ralph":
+					opts = append(opts, WithRalphLoop(RalphLoopConfig{MaxIterations: 1, CompletionPromise: "DONE"}))
+				case "candidates":
+					opts = append(opts, WithCandidateSelector(pickFirstCandidateSelector{}, WithCandidateAttempts(2)))
+				case "parallel":
+					opts = append(opts, WithCandidateSelector(pickFirstCandidateSelector{}, WithCandidateAttempts(2), WithCandidateAttemptParallelEnabled(true)))
+				case "ralph-parallel":
+					opts = append(opts,
+						WithCandidateSelector(pickFirstCandidateSelector{}, WithCandidateAttempts(2), WithCandidateAttemptParallelEnabled(true)),
+						WithRalphLoop(RalphLoopConfig{MaxIterations: 1, CompletionPromise: "DONE"}),
+					)
+				}
+				r := NewRunner("opaque-gate", opaqueInterruptWrapper{inner: inner}, opts...)
+				defer r.Close()
+
+				msg := model.NewUserMessage("Q1")
+				runOpts := []agent.RunOption{agent.WithResume(true)}
+				if kind == "empty-resume" {
+					msg = model.Message{}
+				}
+				if kind == "rewrite" {
+					runOpts = []agent.RunOption{agent.WithUserMessageRewriter(func(context.Context, *agent.UserMessageRewriteArgs) ([]model.Message, error) {
+						return []model.Message{model.NewUserMessage("first"), model.NewUserMessage("second")}, nil
+					})}
+				}
+				ch, runErr := r.Run(ctx, "u", "s", msg, runOpts...)
+				var errs []string
+				if runErr != nil {
+					errs = append(errs, runErr.Error())
+				} else {
+					events := interruptRead(t, ctx, ch, nil)
+					for _, e := range events {
+						if e.Response != nil && e.Error != nil {
+							errs = append(errs, e.Error.Message)
+						}
+					}
+				}
+
+				switch kind {
+				case "empty-resume", "inactive":
+					require.EqualValues(t, 1, workCalls.Load())
+					require.NotEmpty(t, m.snapshot())
+					require.Empty(t, errs)
+				case "rewrite":
+					require.Empty(t, errs)
+					require.NotEmpty(t, m.snapshot())
+					actual, getErr := svc.GetSession(ctx, key)
+					require.NoError(t, getErr)
+					var users []string
+					for _, e := range actual.Events {
+						if e.IsUserMessage() {
+							users = append(users, e.Choices[0].Message.Content)
+						}
+					}
+					require.Equal(t, []string{"seed", "first", "second"}, users)
+				default:
+					require.Zero(t, workCalls.Load(), "missing Q1 must stop before resumed tool execution")
+					require.Empty(t, m.snapshot(), "missing Q1 must stop before any model call")
+					require.Contains(t, strings.Join(errs, "/"), "initial turn input missing")
+				}
+			})
+		}
+	})
 }

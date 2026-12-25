@@ -206,8 +206,8 @@ func New(
 // Run executes the flow in a loop until completion.
 func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *event.Event, error) {
 	eventChan := make(chan *event.Event, f.channelBufferSize) // Configurable buffered channel for events.
-	if f.interruptOnUserMessage {
-		steer.EnableInterrupt(invocation)
+	if err := f.prepareActiveSteering(invocation); err != nil {
+		return nil, err
 	}
 
 	// A child flow may inherit a parent's tool context, but must never inherit

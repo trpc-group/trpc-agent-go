@@ -94,6 +94,18 @@ func contextWithRunLifetime(lifetime, values context.Context) context.Context {
 	}
 }
 
+func (f *Flow) prepareActiveSteering(inv *agent.Invocation) error {
+	if !f.interruptOnUserMessage {
+		return nil
+	}
+	steer.EnableInterrupt(inv)
+	if err := steer.VerifyInitialInputs(inv); err != nil {
+		steer.Fail(inv, err)
+		return err
+	}
+	return nil
+}
+
 func emitAndWaitForSteer(
 	ctx context.Context,
 	inv *agent.Invocation,

@@ -719,8 +719,7 @@ func (r *runner) Run(
 		return nil, err
 	}
 
-	queuedUserMessages := steer.NewQueue()
-	steer.Attach(invocation, queuedUserMessages)
+	queuedUserMessages := r.attachRunSteering(invocation, ag)
 	eventReceipts := receipt.NewTracker()
 	receipt.Attach(invocation, eventReceipts)
 	persistedEvents := &eventPersistenceDeduper{}
@@ -1045,8 +1044,9 @@ func (r *runner) appendMessagesAsSessionEvents(
 			&model.Response{Done: false, Choices: []model.Choice{{Index: 0, Message: current}}},
 		)
 		agent.InjectIntoEvent(invocation, evt)
-		evt = r.applyEventPlugins(ctx, invocation, evt)
-		if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+		var err error
+		evt, err = r.appendInitialTurnEvent(ctx, sess, invocation, evt, current.Role, pending.currentTurn)
+		if err != nil {
 			return err
 		}
 		if pending.seededHistory {
@@ -1054,7 +1054,6 @@ func (r *runner) appendMessagesAsSessionEvents(
 		}
 		if pending.currentTurn {
 			messageorigin.MarkCurrentTurn(invocation, evt.ID)
-			recordRequiredInitialEvent(invocation, sess, evt.ID)
 		}
 	}
 	return nil
@@ -1082,12 +1081,53 @@ func (r *runner) appendIncomingMessage(
 		&model.Response{Done: false, Choices: []model.Choice{{Index: 0, Message: message}}},
 	)
 	agent.InjectIntoEvent(invocation, evt)
-	evt = r.applyEventPlugins(ctx, invocation, evt)
-	if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
-		return err
+	_, err := r.appendInitialTurnEvent(ctx, sess, invocation, evt, message.Role, true)
+	return err
+}
+
+func (r *runner) appendInitialTurnEvent(
+	ctx context.Context,
+	sess *session.Session,
+	invocation *agent.Invocation,
+	evt *event.Event,
+	expectedRole model.Role,
+	required bool,
+) (*event.Event, error) {
+	if !steer.Enabled(invocation) {
+		evt = r.applyEventPlugins(ctx, invocation, evt)
+		if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+			return nil, err
+		}
+		if required {
+			recordRequiredInitialEvent(invocation, sess, evt, expectedRole)
+		}
+		return evt, nil
 	}
-	recordRequiredInitialEvent(invocation, sess, evt.ID)
-	return nil
+	var err error
+	evt, err = r.applyEventPluginsStrict(ctx, invocation, evt)
+	if err != nil {
+		return nil, err
+	}
+	if required {
+		if err := validateInitialTurnEventAfterPlugins(sess, evt, expectedRole); err != nil {
+			return nil, err
+		}
+	}
+	probe := hook.NewAppendAttemptProbe(sess, evt)
+	probedCtx := hook.WithAppendAttemptProbe(ctx, probe)
+	if err := r.sessionService.AppendEvent(probedCtx, sess, evt); err != nil {
+		return nil, err
+	}
+	if required {
+		if probe.Observed() && !probe.EnteredFinal() {
+			return nil, fmt.Errorf("required initial turn input skipped by session hook: %s", evt.ID)
+		}
+		recordRequiredInitialEvent(invocation, sess, evt, expectedRole)
+		if err := verifyRequiredInitialEvents(invocation); err != nil {
+			return nil, err
+		}
+	}
+	return evt, nil
 }
 
 func (r *runner) Cancel(requestID string) bool {

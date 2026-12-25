@@ -32,21 +32,89 @@ const (
 )
 
 type requiredInitialEvent struct {
-	sess    *session.Session
-	eventID string
+	sess         *session.Session
+	eventID      string
+	expectedRole model.Role
+	requestID    string
+	invocationID string
+}
+
+func (r *runner) attachRunSteering(
+	invocation *agent.Invocation,
+	ag agent.Agent,
+) *steer.Queue {
+	queuedUserMessages := steer.NewQueue()
+	steer.Attach(invocation, queuedUserMessages)
+	if steer.AgentEnablesInterrupt(ag) {
+		steer.EnableInterrupt(invocation)
+	}
+	steer.AttachInitialInputVerifier(invocation, func() error {
+		return verifyRequiredInitialEvents(invocation)
+	})
+	return queuedUserMessages
 }
 
 func recordRequiredInitialEvent(
 	inv *agent.Invocation,
 	sess *session.Session,
-	eventID string,
+	evt *event.Event,
+	expectedRole model.Role,
 ) {
-	if inv == nil || sess == nil || eventID == "" {
+	if inv == nil || sess == nil || evt == nil || evt.ID == "" {
 		return
 	}
 	existing, _ := agent.GetStateValue[[]requiredInitialEvent](inv, stateKeyRequiredInitialEvents)
-	updated := append(existing, requiredInitialEvent{sess: sess, eventID: eventID})
+	updated := append(existing, requiredInitialEvent{
+		sess:         sess,
+		eventID:      evt.ID,
+		expectedRole: expectedRole,
+		requestID:    evt.RequestID,
+		invocationID: evt.InvocationID,
+	})
 	inv.SetState(stateKeyRequiredInitialEvents, updated)
+}
+
+func validateInitialTurnEventAfterPlugins(
+	sess *session.Session,
+	evt *event.Event,
+	expectedRole model.Role,
+) error {
+	if evt == nil || evt.ID == "" {
+		return fmt.Errorf("required initial turn input missing event ID after plugin")
+	}
+	if !eventRequiresSessionHistory(evt) {
+		return fmt.Errorf("plugin stripped required initial turn content: %s", evt.ID)
+	}
+	if expectedRole != "" {
+		if len(evt.Choices) == 0 {
+			return fmt.Errorf("plugin stripped choices for initial turn input: %s", evt.ID)
+		}
+		role := evt.Choices[0].Message.Role
+		if role == "" {
+			role = evt.Choices[0].Delta.Role
+		}
+		if role != expectedRole {
+			return fmt.Errorf("plugin changed initial turn input %s role from %q to %q", evt.ID, expectedRole, role)
+		}
+	}
+	if sessionHasEventID(sess, evt.ID) {
+		return fmt.Errorf("initial turn input event ID collides with existing session event: %s", evt.ID)
+	}
+	return nil
+}
+
+func sessionHasEventID(sess *session.Session, eventID string) bool {
+	if sess == nil || eventID == "" {
+		return false
+	}
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	for i := len(sess.Events) - 1; i >= 0; i-- {
+		if sess.Events[i].ID == eventID {
+			return true
+		}
+	}
+	return false
 }
 
 func clearRequiredInitialEvents(inv *agent.Invocation) {
@@ -63,7 +131,7 @@ func verifyRequiredInitialEvents(inv *agent.Invocation) error {
 	}
 	lastIndexBySess := make(map[*session.Session]int)
 	for _, req := range required {
-		idx, found := findVerifiedSessionEventIndex(req.sess, req.eventID)
+		idx, found := findVerifiedSessionEventIndex(req)
 		if !found {
 			return fmt.Errorf("required initial turn input missing from session: %s", req.eventID)
 		}
@@ -75,17 +143,36 @@ func verifyRequiredInitialEvents(inv *agent.Invocation) error {
 	return nil
 }
 
-func findVerifiedSessionEventIndex(sess *session.Session, eventID string) (int, bool) {
-	if sess == nil || eventID == "" {
+func findVerifiedSessionEventIndex(req requiredInitialEvent) (int, bool) {
+	if req.sess == nil || req.eventID == "" {
 		return -1, false
 	}
-	sess.EventMu.RLock()
-	defer sess.EventMu.RUnlock()
-	for i := len(sess.Events) - 1; i >= 0; i-- {
-		evt := &sess.Events[i]
-		if evt.ID == eventID && evt.Response != nil && !evt.IsPartial && evt.IsValidContent() {
-			return i, true
+	req.sess.EventMu.RLock()
+	defer req.sess.EventMu.RUnlock()
+	for i := len(req.sess.Events) - 1; i >= 0; i-- {
+		evt := &req.sess.Events[i]
+		if evt.ID != req.eventID || evt.Response == nil || evt.IsPartial || !evt.IsValidContent() {
+			continue
 		}
+		if req.requestID != "" && evt.RequestID != req.requestID {
+			continue
+		}
+		if req.invocationID != "" && evt.InvocationID != req.invocationID {
+			continue
+		}
+		if req.expectedRole != "" {
+			if len(evt.Choices) == 0 {
+				continue
+			}
+			role := evt.Choices[0].Message.Role
+			if role == "" {
+				role = evt.Choices[0].Delta.Role
+			}
+			if role != req.expectedRole {
+				continue
+			}
+		}
+		return i, true
 	}
 	return -1, false
 }
@@ -187,7 +274,13 @@ func (r *runner) persistSteeredAssistantEvent(
 	if !persisted && !alreadyPersisted {
 		return fmt.Errorf("interrupted assistant event was not persisted: %s", originalID)
 	}
-	if _, ok := findVerifiedSessionEventIndex(persistSession, evt.ID); !ok {
+	if _, ok := findVerifiedSessionEventIndex(requiredInitialEvent{
+		sess:         persistSession,
+		eventID:      evt.ID,
+		expectedRole: model.RoleAssistant,
+		requestID:    evt.RequestID,
+		invocationID: evt.InvocationID,
+	}); !ok {
 		return fmt.Errorf("interrupted assistant event missing from session: %s", evt.ID)
 	}
 	recordPersistedAssistantOnAccumulator(acc, evt, true)

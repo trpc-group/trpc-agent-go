@@ -26,6 +26,13 @@ const StateKeyQueuedUserMessages = "__queued_user_messages__"
 // the queue but must not close it (see AttachBorrowed and Close).
 const stateKeyBorrowed = "__queued_user_messages_borrowed__"
 
+// stateKeyInitialInputVerifier holds a read-only verifier checking that
+// required initial turn inputs are present in session history. It is NOT
+// inherited automatically by Invocation.Clone so child sub-agents never
+// receive root turn checks, and is explicitly forwarded only to framework-owned
+// main-path invocations (such as Ralph iterations and candidate attempts).
+const stateKeyInitialInputVerifier = "__steer_initial_input_verifier__"
+
 const (
 	// ExtensionKeyQueuedUserMessage marks events emitted when queued user
 	// messages are consumed at a safe boundary.
@@ -239,7 +246,45 @@ func Clear(inv *agent.Invocation) {
 	if inv == nil {
 		return
 	}
+	borrowed := isBorrowed(inv)
 	Close(inv)
 	inv.DeleteState(StateKeyQueuedUserMessages)
 	inv.DeleteState(stateKeyBorrowed)
+	if !borrowed {
+		inv.DeleteState(stateKeyInitialInputVerifier)
+	}
+}
+
+// AttachInitialInputVerifier binds a read-only initial-turn history verifier
+// onto inv.
+func AttachInitialInputVerifier(inv *agent.Invocation, verifier func() error) {
+	if inv == nil || verifier == nil {
+		return
+	}
+	inv.SetState(stateKeyInitialInputVerifier, verifier)
+}
+
+// CopyInitialInputVerifier forwards only the read-only initial-turn verifier
+// from src to dst without copying queue ownership or write capabilities.
+func CopyInitialInputVerifier(src, dst *agent.Invocation) {
+	if src == nil || dst == nil {
+		return
+	}
+	verifier, ok := agent.GetStateValue[func() error](src, stateKeyInitialInputVerifier)
+	if ok && verifier != nil {
+		dst.SetState(stateKeyInitialInputVerifier, verifier)
+	}
+}
+
+// VerifyInitialInputs runs any read-only initial-turn history verifier bound to
+// inv. It returns nil when no verifier is attached.
+func VerifyInitialInputs(inv *agent.Invocation) error {
+	if inv == nil {
+		return nil
+	}
+	verifier, ok := agent.GetStateValue[func() error](inv, stateKeyInitialInputVerifier)
+	if !ok || verifier == nil {
+		return nil
+	}
+	return verifier()
 }

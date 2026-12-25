@@ -161,6 +161,13 @@ func (a *LLMAgent) SupportsInvocationSkillLoads() bool {
 	return a != nil
 }
 
+// InterruptOnUserMessageEnabled reports whether active steering is enabled on
+// this agent so Runner can apply fail-closed persistence to initial turn
+// inputs before invoking Run.
+func (a *LLMAgent) InterruptOnUserMessageEnabled() bool {
+	return a != nil && a.option.interruptOnUserMessage
+}
+
 var _ agent.InvocationSkillLoadSupport = (*LLMAgent)(nil)
 
 // InvocationCodeExecutor returns the effective code executor for the
