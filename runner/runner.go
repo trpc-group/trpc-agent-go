@@ -1628,9 +1628,7 @@ func (r *runner) processSingleAgentEvent(
 		loop.invocation,
 		routeEvent,
 	)
-	if shouldPersistInterruptedAssistant(loop) {
-		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
-	}
+	interruptedDelta := cloneInterruptedAssistantDelta(loop, agentEvent)
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
@@ -1703,6 +1701,7 @@ func (r *runner) processSingleAgentEvent(
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {
+		r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, persistSession, persisted)
 		return nil
 	}
 
@@ -1736,6 +1735,7 @@ func (r *runner) processSingleAgentEvent(
 		return fmt.Errorf("emit event to output channel: %w", err)
 	}
 	loop.emittedEventCount++
+	r.recordDeliveredInterruptedAssistantDelta(loop, interruptedDelta, persistSession, persisted)
 	finishRunnerLatencySpan(emitSpan, emitStarted, nil)
 
 	return nil
@@ -1914,6 +1914,37 @@ func (r *runner) recordRunEvent(loop *eventLoopContext) {
 	defer handle.mu.Unlock()
 	handle.status.LastEventAt = time.Now()
 	handle.status.EventCount++
+}
+
+// OnEvent or the output consumer may edit a partial text delta in place
+// before cancellation builds the interrupted assistant message.
+func cloneInterruptedAssistantDelta(loop *eventLoopContext, e *event.Event) *event.Event {
+	if !shouldPersistInterruptedAssistant(loop) ||
+		e == nil ||
+		e.Response == nil ||
+		!e.Response.IsPartial ||
+		e.Response.IsToolCallResponse() ||
+		e.Response.IsToolResultResponse() ||
+		!interruptedAssistantHasTextDelta(e.Response) {
+		return nil
+	}
+	out := *e
+	rsp := *e.Response
+	rsp.Choices = cloneChoices(e.Response.Choices)
+	out.Response = &rsp
+	return &out
+}
+
+func (r *runner) recordDeliveredInterruptedAssistantDelta(
+	loop *eventLoopContext,
+	delta *event.Event,
+	persistSession *session.Session,
+	persisted bool,
+) {
+	if persisted || delta == nil {
+		return
+	}
+	r.recordInterruptedAssistantDelta(loop, delta, persistSession)
 }
 
 // OnEvent may rewrite a terminal error in place while the flow, agent
