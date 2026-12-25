@@ -25,6 +25,13 @@ type sessionRecoveryError struct{ error }
 
 func (e *sessionRecoveryError) Unwrap() error { return e.error }
 
+// sessionValidationRequiredError records a session 404 whose multiple outgoing
+// writes prevent proving that the current operation never ran. The current call
+// is not replayed; a later independent operation must validate the session.
+type sessionValidationRequiredError struct{ error }
+
+func (e *sessionValidationRequiredError) Unwrap() error { return e.error }
+
 func (m *mcpSessionManager) reconnectEnabled() bool {
 	return m.sessionReconnectConfig != nil && m.sessionReconnectConfig.EnableAutoReconnect
 }
@@ -55,11 +62,17 @@ func (m *mcpSessionManager) traceSessionRequest(ctx context.Context) (context.Co
 	if id == "" {
 		return ctx, nil
 	}
-	evidence := &sessionHTTPTrace{sessionID: id}
+	evidence := newSessionHTTPTrace(id)
 	return httptrace.WithClientTrace(ctx, evidence.trace()), evidence
 }
 
-func (m *mcpSessionManager) sessionRequestError(ctx context.Context, evidence *sessionHTTPTrace, err error, prefix string) error {
+func (m *mcpSessionManager) sessionRequestError(
+	ctx context.Context,
+	evidence *sessionHTTPTrace,
+	err error,
+	prefix string,
+	allowMultipleWrites bool,
+) error {
 	if !m.reconnectEnabled() {
 		return err
 	}
@@ -69,21 +82,39 @@ func (m *mcpSessionManager) sessionRequestError(ctx context.Context, evidence *s
 		}
 		return err
 	}
-	if evidence != nil && evidence.rejectedSession(err, prefix) {
+	if evidence == nil {
+		return err
+	}
+	switch evidence.rejection(err, prefix) {
+	case sessionHTTPConfirmedRejection:
 		return &sessionRecoveryError{err}
+	case sessionHTTPAmbiguousRejection:
+		if allowMultipleWrites {
+			return &sessionRecoveryError{err}
+		}
+		return &sessionValidationRequiredError{err}
 	}
 	return err
 }
 
 // sessionHTTPTrace belongs to one SDK operation, not to the recovery loop.
-// Missing, changed, or duplicate session headers and multiple writes fail closed.
-// Absence of trace events never proves that an opaque handler did not dispatch.
+// Every write must carry the current session ID exactly once. Only one write
+// authorizes immediate replay; multiple writes remain ambiguous because redirects,
+// transport retries, and custom handlers cannot be distinguished safely here.
 type sessionHTTPTrace struct {
-	mu           sync.Mutex
-	sessionID    string
-	headerID     string
-	writes       int
-	headerFields int
+	mu            sync.Mutex
+	sessionID     string
+	writes        int
+	sessionValid  bool
+	currentID     string
+	currentFields int
+}
+
+func newSessionHTTPTrace(sessionID string) *sessionHTTPTrace {
+	return &sessionHTTPTrace{
+		sessionID:    sessionID,
+		sessionValid: true,
+	}
 }
 
 func (e *sessionHTTPTrace) trace() *httptrace.ClientTrace {
@@ -94,31 +125,52 @@ func (e *sessionHTTPTrace) trace() *httptrace.ClientTrace {
 			}
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			e.headerFields++
-			if len(values) == 1 {
-				e.headerID = values[0]
+			e.currentFields++
+			if len(values) == 1 && values[0] == e.sessionID {
+				e.currentID = values[0]
+				return
 			}
+			e.currentID = ""
 		},
 		WroteHeaders: func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
+			if e.currentFields != 1 || e.currentID != e.sessionID {
+				e.sessionValid = false
+			}
 			e.writes++
+			e.currentID = ""
+			e.currentFields = 0
 		},
 	}
 }
 
-func (e *sessionHTTPTrace) rejectedSession(err error, prefix string) bool {
+type sessionHTTPRejection int
+
+const (
+	sessionHTTPNoRejection sessionHTTPRejection = iota
+	sessionHTTPConfirmedRejection
+	sessionHTTPAmbiguousRejection
+)
+
+func (e *sessionHTTPTrace) rejection(err error, prefix string) sessionHTTPRejection {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.sessionID == "" || e.headerID != e.sessionID || e.headerFields != 1 || e.writes != 1 {
-		return false
+	if e.sessionID == "" || !e.sessionValid || e.writes == 0 {
+		return sessionHTTPNoRejection
 	}
 	status := errors.Unwrap(err)
 	// SDK v0.0.21 legacy non-SSE status errors wrap this sentinel directly.
 	// Handler errors instead unwrap to multiple causes, including when their
 	// text is identical after a successful execution. Text alone is not proof.
 	// An unknown SDK wrapper fails closed until its provenance is reviewed.
-	return status != nil && errors.Unwrap(status) == mcp.ErrHTTPRequestFailed &&
-		status.Error() == "HTTP request failed: status code 404" &&
-		err.Error() == prefix+status.Error()
+	if status == nil || errors.Unwrap(status) != mcp.ErrHTTPRequestFailed ||
+		status.Error() != "HTTP request failed: status code 404" ||
+		err.Error() != prefix+status.Error() {
+		return sessionHTTPNoRejection
+	}
+	if e.writes == 1 {
+		return sessionHTTPConfirmedRejection
+	}
+	return sessionHTTPAmbiguousRejection
 }

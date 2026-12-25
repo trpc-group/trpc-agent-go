@@ -1568,8 +1568,8 @@ func TestSessionManager_Close_Error(t *testing.T) {
 	})
 }
 
-// TestSessionManager_DoRecreateSession tests doRecreateSession error cases
-func TestSessionManager_DoRecreateSession(t *testing.T) {
+// TestSessionManager_RecreateSession tests recreateSession error cases
+func TestSessionManager_RecreateSession(t *testing.T) {
 	t.Run("recreate session with createClient error", func(t *testing.T) {
 		config := ConnectionConfig{
 			Transport: "invalid-transport",
@@ -1584,7 +1584,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		_, err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.recreateSession(ctx, 0)
 		if err == nil {
 			t.Error("Expected error when createClient fails")
 		}
@@ -1604,7 +1604,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		_, err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.recreateSession(ctx, 0)
 		// Will fail because we can't create a real client, but exercises the path
 		_ = err
 	})
@@ -1625,7 +1625,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		_, err := manager.doRecreateSession(ctx, 0)
+		_, err := manager.recreateSession(ctx, 0)
 		// Should continue even if close fails
 		_ = err
 	})
@@ -1677,7 +1677,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.initialized = true
 		manager.mu.Unlock()
 
-		// Simulate doRecreateSession: close fails, then createClient succeeds,
+		// Simulate recreateSession: close fails, then createClient succeeds,
 		// but initialize fails and close also fails
 		manager.mu.Lock()
 		manager.client = &stubConnector{
@@ -1713,7 +1713,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.initialized = true
 		manager.mu.Unlock()
 
-		// Simulate doRecreateSession: close fails, but new client succeeds
+		// Simulate recreateSession: close fails, but new client succeeds
 		manager.mu.Lock()
 		manager.client = &stubConnector{}
 		manager.connected = false
@@ -1747,7 +1747,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.initialized = true
 		manager.mu.Unlock()
 
-		// Simulate doRecreateSession success path:
+		// Simulate recreateSession success path:
 		// 1. Close old client (succeeds)
 		// 2. Create new client (we'll set it directly)
 		// 3. Initialize succeeds
@@ -1758,7 +1758,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.mu.Unlock()
 
 		ctx := context.Background()
-		// Test initialize which is called by doRecreateSession
+		// Test initialize which is called by recreateSession
 		err := manager.initialize(ctx)
 		if err != nil {
 			t.Errorf("Expected no error, got: %v", err)
@@ -1786,7 +1786,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.initialized = true
 		manager.mu.Unlock()
 
-		// Simulate doRecreateSession: close fails, but new client succeeds
+		// Simulate recreateSession: close fails, but new client succeeds
 		manager.mu.Lock()
 		manager.client = &stubConnector{} // New client
 		manager.connected = false
@@ -1819,7 +1819,7 @@ func TestSessionManager_DoRecreateSession(t *testing.T) {
 		manager.initialized = true
 		manager.mu.Unlock()
 
-		// Simulate doRecreateSession: close fails, then createClient succeeds,
+		// Simulate recreateSession: close fails, then createClient succeeds,
 		// but initialize fails and close also fails
 		manager.mu.Lock()
 		manager.client = &stubConnector{

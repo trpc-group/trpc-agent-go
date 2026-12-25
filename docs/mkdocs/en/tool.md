@@ -1163,10 +1163,11 @@ timeout disables termination; it is disabled by default. Only Streamable HTTP
 clients implementing the SDK's `SessionClient` with a nonempty session ID are
 eligible. Stateless/no-session clients, STDIO, SSE, and clients without this
 capability receive local cleanup only. Failed initialization session cleanup
-remains owned by the SDK. When cleanup is enabled, a delayed failure from an
-older client reuses a healthy replacement established by another reconnect
-instead of retiring it again. Reuse retries do not consume configured reconnect
-attempts; each operation permits at most that same number of additional reuse
+remains owned by the SDK. Across all transports, a delayed failure from an
+older client reuses an initialized replacement established by another reconnect
+unless the SDK reports it disconnected, independently of whether cleanup is
+enabled. Reuse retries do not consume configured reconnect attempts; each
+operation permits at most that same number of additional reuse
 retries.
 
 Termination uses the client's existing HTTP headers, before-request hook,
@@ -1329,17 +1330,49 @@ toolSet := mcp.NewMCPToolSet(
 ```
 
 For Streamable HTTP (including `streamable_http`), `tools/call` and `tools/list`
-can recover a confirmed expired session: a single outgoing request must carry
-the current nonempty `Mcp-Session-Id`, and the SDK must report an actual HTTP 404
-through its known status error structure. The rejected request has not executed;
-a new client initializes without the old ID and retries within the configured
-bound. Every retry is classified separately: a 404 followed by response loss stops
-immediately. Local nil or disconnected clients can also recover before dispatch.
-After an initialization failure, only the current caller's cancellation ends
-recovery early. A shared initialization failure, including another caller's
-cancellation or an initialization-attempt timeout, consumes an attempt; a live
-caller can continue within its remaining configured budget. If attempts are exhausted, the error
-retains both the operation failure and the final initialization failure.
+can immediately recover a confirmed expired session when the failing SDK
+operation wrote a single HTTP request carrying the current nonempty
+`Mcp-Session-Id` and the SDK reported an actual HTTP 404 through its known status
+error structure. The rejected request has not executed; a new client initializes
+without the old ID and retries within the configured bound. Every retry is
+classified separately: a 404 followed by response loss stops immediately. Local
+nil or disconnected clients can also recover before dispatch.
+
+An operation that produces multiple HTTP writes cannot prove that the tool did
+not execute. This includes same-origin 307/308 redirects such as `/mcp`
+redirecting to `/mcp/`, `net/http` retries permitted by headers such as
+`Idempotency-Key`, and retries performed by a custom HTTP handler. The current
+call is never replayed; it returns an uncertainty error where applicable and
+marks that client generation for validation. A later independent call first
+performs a read-only `tools/list` probe. A 404 on that probe reinitializes the
+session before the later call runs, while a successful probe reuses the healthy
+session. No enclosing ACP session needs to be recreated.
+
+Validation and the tool call use one reconnection budget. Concurrent calls
+perform their own read-only probes with their own contexts; client replacement
+is serialized. Across STDIO, SSE, and Streamable HTTP, an initialized newer client
+is reused unless the SDK reports it disconnected, even when session termination
+is disabled. Validation state updates do not wait for unrelated probes or tool
+calls. A later `tools/list` validates
+the session itself without sending a separate probe. Initialization failures
+consume an attempt, and caller cancellation stops recovery. If attempts are
+exhausted, the error retains both the operation failure and the final
+initialization failure.
+
+When validation is not pending, a multi-write `tools/list` 404 also returns an
+error and marks the current generation, including when listing is the first
+operation after session expiry. `ToolSet.Init(ctx)` returns the error;
+`ToolSet.Tools(ctx)` logs the refresh failure and returns its cached tools.
+A later independent listing validates the session itself and may recover it.
+Successful initialization resets the validation mark. If a retry on the new
+generation receives another multi-write 404, it stops and marks that generation
+for a later independent validation, even if reconnection attempts remain.
+Each generation needs its own recovery evidence; the retry budget is an upper
+bound, not permission to replace a session after an ambiguous rejection.
+
+While validation is pending, a probe timeout or any error that does not confirm
+session rejection is returned before dispatching the new tool call. The marker
+remains pending until validation succeeds or the client is retired.
 
 EOF, resets, broken pipes, lost responses, HTTP 500, stateless 404, tool names,
 and business errors mentioning session keywords do not trigger replacement or
@@ -1368,15 +1401,18 @@ client replacement.
 SDK v0.0.21 does not synchronize legacy SSE stream closure with `GetState()`.
 Consequently, later calls may continue to fail on a closed SSE transport without
 automatic recovery. Fixing SDK connection-state reporting is deferred; this
-ToolSet does not infer disconnection from error text. Shared recovery still uses
-the leader's context; a live waiter with no remaining attempts can fail with the
-shared initialization error.
+ToolSet does not infer disconnection from error text.
 
 Classification relies on SDK v0.0.21 legacy non-SSE HTTP status wrapper structure
-and per-operation HTTP traces. Missing, changed, or duplicate session headers,
-missing traces, multiple HTTP writes, unknown wrappers, and handler-generated
-status-like errors fail closed. Custom handlers must faithfully return responses.
-User headers, hooks, handler/factory options, and cleanup settings remain intact.
+and per-operation HTTP traces. Every request written by the operation must carry
+the current session ID exactly once; missing, changed, duplicate, or unobservable
+session headers, unknown error wrappers, and handler-generated status-like errors
+fail closed. The classifier uses write-count and session-header evidence rather
+than redirect headers, so HTTP/1.1 and HTTP/2 behave the same. A multi-write 404
+is never interpreted as proof of a redirect or of non-execution. Probes use the
+configured request timeout and do not share results or cancellation between
+callers. Custom handlers must faithfully return responses. User headers, hooks,
+handler/factory options, and cleanup settings remain intact.
 Explicit SDK retries, handlers, and application/model retries are independent
 and can still execute a tool more than once.
 
