@@ -2487,3 +2487,171 @@ func TestRunner_InterruptChannelCleanupSerializesGenerations(t *testing.T) {
 		})
 	}
 }
+
+func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
+	modes := []string{
+		"deadlineOnly",
+		"policyDenied",
+		"joinedError",
+		"policyJoin",
+		"cancel",
+		"privateLive",
+		"privateEarlier",
+		"privateWrapped",
+		"policyTextWrap",
+		"doubleDeadline",
+		"nestedAppend",
+		"twiceOnFallback",
+		"lateReentryAfterRevoke",
+	}
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			outer, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			var attempts atomic.Int32
+			var workCalls atomic.Int32
+			denied := errors.New("policy denied")
+			var svc session.Service
+			var savedCtx context.Context
+			var savedSess *session.Session
+			var savedEvt *event.Event
+			svc = sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if !c.Event.IsToolResultResponse() {
+					return next()
+				}
+				n := attempts.Add(1)
+				if n > 1 {
+					if mode == "twiceOnFallback" {
+						if err := next(); err != nil {
+							return err
+						}
+					}
+					return next()
+				}
+				if mode == "nestedAppend" {
+					if err := svc.AppendEvent(c.Context, c.Session, c.Event); err != nil {
+						return err
+					}
+				}
+				if mode == "lateReentryAfterRevoke" {
+					savedCtx = c.Context
+					savedSess = c.Session
+					savedEvt = c.Event
+				}
+				if mode == "privateLive" {
+					op, cancelOp := context.WithTimeout(context.Background(), 5*time.Millisecond)
+					defer cancelOp()
+					<-op.Done()
+					require.NoError(t, c.Context.Err(), "Run must still be live on independent timeout")
+					return op.Err()
+				}
+				if mode == "privateEarlier" || mode == "privateWrapped" {
+					op, cancelOp := context.WithTimeout(context.Background(), 5*time.Millisecond)
+					defer cancelOp()
+					<-op.Done()
+					localErr := op.Err()
+					require.NoError(t, c.Context.Err(), "Run must still be live when independent timeout fires")
+					<-c.Context.Done()
+					time.Sleep(35 * time.Millisecond)
+					if mode == "privateWrapped" {
+						return fmt.Errorf("independent hook RPC budget: %w", localErr)
+					}
+					return localErr
+				}
+				<-c.Context.Done()
+				time.Sleep(35 * time.Millisecond)
+				switch mode {
+				case "policyDenied":
+					return denied
+				case "joinedError":
+					return errors.Join(c.Context.Err(), denied)
+				case "policyJoin":
+					return errors.Join(fmt.Errorf("RPC timeout: %w", c.Context.Err()), denied)
+				case "cancel":
+					return context.Canceled
+				case "policyTextWrap":
+					return fmt.Errorf("policy denied: %w", c.Context.Err())
+				case "doubleDeadline":
+					return errors.Join(c.Context.Err(), context.DeadlineExceeded)
+				default:
+					return c.Context.Err()
+				}
+			}))
+			defer svc.Close()
+
+			done := make(chan struct{})
+			cb := agent.NewCallbacks()
+			cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+				close(done)
+				return nil, nil
+			})
+			work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+				workCalls.Add(1)
+				return "ok", nil
+			}, function.WithName("work"))
+			m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						resp := interruptFinal("batch", "")
+						resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+							ID:       "id-work",
+							Type:     "function",
+							Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+						}}
+						yield(resp)
+						return
+					}
+					yield(interruptFinal("answer", "done"))
+				}
+			}}
+			a := llmagent.New(
+				"a",
+				llmagent.WithModel(interruptIterModel{m}),
+				llmagent.WithAgentCallbacks(cb),
+				llmagent.WithInterruptOnUserMessage(true),
+				llmagent.WithTools([]tool.Tool{work}),
+			)
+			r := NewRunner("deadline-contract", a, WithSessionService(svc))
+			defer r.Close()
+
+			runCtx, cancelRun := context.WithTimeout(outer, 160*time.Millisecond)
+			defer cancelRun()
+			ch, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			interruptRead(t, outer, ch, nil)
+			select {
+			case <-done:
+			case <-outer.Done():
+				t.Fatal("AfterAgent did not return")
+			}
+
+			if mode == "lateReentryAfterRevoke" {
+				require.NotNil(t, savedCtx)
+				lateErr := svc.AppendEvent(savedCtx, savedSess, savedEvt)
+				require.ErrorIs(t, lateErr, sessionhook.ErrAppendAttemptRevoked)
+			}
+
+			s, err := svc.GetSession(outer, session.Key{AppName: "deadline-contract", UserID: "u", SessionID: "s"})
+			require.NoError(t, err)
+			var ids []string
+			for _, e := range s.Events {
+				if e.IsToolResultResponse() {
+					ids = append(ids, e.ID+"/"+e.Choices[0].Message.ToolID)
+				}
+			}
+			require.EqualValues(t, 1, workCalls.Load())
+			require.Len(t, m.snapshot(), 1)
+			switch mode {
+			case "policyDenied", "joinedError", "policyJoin", "cancel", "privateLive":
+				require.EqualValues(t, 1, attempts.Load())
+				require.Empty(t, ids, "non-deadline or live-run rejection must not be retried")
+			case "nestedAppend":
+				require.EqualValues(t, 2, attempts.Load())
+				require.Len(t, ids, 1, "nested same-event append must not trigger duplicate fallback")
+			default:
+				require.Len(t, ids, 1, "logical tool result must be stored exactly once")
+			}
+		})
+	}
+}

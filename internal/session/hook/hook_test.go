@@ -431,4 +431,126 @@ func TestAppendAttemptProbe(t *testing.T) {
 			require.Equal(t, 1, winners, "exactly one of final entry or fallback revoke must win")
 		}
 	})
+
+	t.Run("same-event nested reentry before revoke blocks revoke and deduplicates final", func(t *testing.T) {
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		var finalCalls atomic.Int32
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				nestedCtx := &session.AppendEventContext{
+					Context: c.Context,
+					Session: c.Session,
+					Event:   c.Event,
+					Key:     c.Key,
+				}
+				require.NoError(t, RunAppendEventHooks(nil, nestedCtx, func(*session.AppendEventContext, func() error) error {
+					finalCalls.Add(1)
+					return nil
+				}))
+				return context.DeadlineExceeded
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualValues(t, 1, finalCalls.Load())
+		require.True(t, probe.EnteredFinal())
+		require.False(t, probe.TryRevokeAfterAbort())
+	})
+
+	t.Run("late same-context reentry after revoke is rejected", func(t *testing.T) {
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		var savedCtx context.Context
+		var finalCalls atomic.Int32
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, _ func() error) error {
+				savedCtx = c.Context
+				return context.DeadlineExceeded
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, probe.TryRevokeAfterAbort())
+		// Re-entering RunAppendEventHooks with original context and same event (or clone with same ID) must fail.
+		cloned := evt.Clone()
+		cloned.ID = evt.ID
+		reentry := &session.AppendEventContext{
+			Context: savedCtx,
+			Session: sess,
+			Event:   cloned,
+			Key:     session.Key{AppName: sess.AppName, UserID: sess.UserID, SessionID: sess.ID},
+		}
+		require.ErrorIs(t, RunAppendEventHooks(nil, reentry, func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		}), ErrAppendAttemptRevoked)
+		require.Zero(t, finalCalls.Load())
+		// Different event on the same saved context remains independent.
+		other := &session.AppendEventContext{
+			Context: savedCtx,
+			Session: sess,
+			Event:   event.New("inv", "other"),
+			Key:     reentry.Key,
+		}
+		require.NoError(t, RunAppendEventHooks(nil, other, func(*session.AppendEventContext, func() error) error {
+			finalCalls.Add(1)
+			return nil
+		}))
+		require.EqualValues(t, 1, finalCalls.Load())
+	})
+
+	t.Run("concurrent revoke vs same-ID cloned reentry allows at most one winner", func(t *testing.T) {
+		for i := 0; i < 128; i++ {
+			sess := session.NewSession("app", "user", "sess")
+			evt := event.New("inv", "agent")
+			probe := NewAppendAttemptProbe(sess, evt)
+			baseArg := makeCtx(sess, evt, probe)
+			var delayedNext func() error
+			var writes atomic.Int32
+			store := func(*session.AppendEventContext, func() error) error {
+				writes.Add(1)
+				return nil
+			}
+			require.ErrorIs(t, RunAppendEventHooks([]session.AppendEventHook{
+				func(_ *session.AppendEventContext, next func() error) error {
+					delayedNext = next
+					return context.DeadlineExceeded
+				},
+			}, baseArg, store), context.DeadlineExceeded)
+
+			cloned := evt.Clone()
+			cloned.ID = evt.ID
+			reentryArg := *baseArg
+			reentryArg.Event = cloned
+
+			start := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				<-start
+				done <- RunAppendEventHooks(nil, &reentryArg, store)
+			}()
+			close(start)
+			revoked := probe.TryRevokeAfterAbort()
+			reentryErr := <-done
+			if revoked {
+				require.ErrorIs(t, reentryErr, ErrAppendAttemptRevoked)
+				require.Zero(t, writes.Load())
+			} else {
+				require.NoError(t, reentryErr)
+				require.EqualValues(t, 1, writes.Load())
+			}
+			require.ErrorIs(t, delayedNext(), ErrAppendAttemptRevoked)
+
+			otherArg := *baseArg
+			otherArg.Event = event.New("inv", "other")
+			require.NoError(t, RunAppendEventHooks(nil, &otherArg, store))
+		}
+	})
 }

@@ -336,6 +336,8 @@ func (r *runner) persistActiveFallbackEvent(
 		runnerLatencySpanPersistEvent,
 		runnerEventAttrs(evt)...,
 	)
+	fallbackProbe := sessionhook.NewAppendAttemptProbe(persistSession, evt)
+	appendCtx = sessionhook.WithAppendAttemptProbe(appendCtx, fallbackProbe)
 	appendErr = r.sessionService.AppendEvent(appendCtx, persistSession, evt)
 	finishRunnerLatencySpan(appendSpan, appendStarted, appendErr)
 	returned = true
@@ -414,12 +416,41 @@ func restoreFallbackEventMetadata(
 	}
 }
 
+// isPureDeadlineError reports whether err is a non-empty error tree whose
+// leaves are exclusively context.DeadlineExceeded. Business errors,
+// context.Canceled, and errors.Join trees containing any independent error
+// return false so active steering never retries non-deadline rejections.
+func isPureDeadlineError(err error) bool {
+	if err == context.DeadlineExceeded {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		hasChild := false
+		for _, child := range multi.Unwrap() {
+			if child == nil {
+				continue
+			}
+			hasChild = true
+			if !isPureDeadlineError(child) {
+				return false
+			}
+		}
+		return hasChild
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureDeadlineError(wrapped)
+	}
+	return false
+}
+
 // appendEventWithSteerProbe invokes SessionService.AppendEvent. In active
 // steering mode it attaches a single-use B2 AppendAttemptProbe bound to
 // (persistSession, persistEvent) so failures report retryable=true ONLY when
-// the Run deadline actually expired AND the public hook chain exited cleanly
-// without entering final storage (with late next() revoked). Any missing probe
-// or entered final degrades safely to retryable=false (B1).
+// the Run deadline has expired, the returned error chain is purely
+// context.DeadlineExceeded, AND the public hook chain exited cleanly without
+// entering final storage or re-entering on the same event (with late next()
+// and same-context re-entry revoked). Any missing probe, entered final,
+// re-entry, or non-deadline error degrades safely to retryable=false (B1).
 func (r *runner) appendEventWithSteerProbe(
 	ctx context.Context,
 	appendCtx context.Context,
@@ -438,7 +469,7 @@ func (r *runner) appendEventWithSteerProbe(
 		return false, nil
 	}
 	runExpired := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	if runExpired && probe.TryRevokeAfterAbort() {
+	if runExpired && isPureDeadlineError(err) && probe.TryRevokeAfterAbort() {
 		return true, err
 	}
 	return false, err

@@ -13,7 +13,7 @@ package hook
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"sync"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -21,7 +21,7 @@ import (
 
 // ErrAppendAttemptRevoked indicates that ownership of a single AppendEvent
 // attempt was revoked after the hook chain exited without entering final
-// storage, blocking any late or repeated hook next() invocation.
+// storage, blocking any late hook next() or same-context re-entry invocation.
 var ErrAppendAttemptRevoked = errors.New("append event attempt revoked")
 
 const (
@@ -31,16 +31,20 @@ const (
 )
 
 // AppendAttemptProbe observes one specific AppendEvent call passing through
-// RunAppendEventHooks and arbitrates final-storage entry against fallback
-// revocation via lock-free CAS transitions.
+// RunAppendEventHooks and arbitrates final-storage entry, same-event re-entry,
+// and fallback revocation under one mutex. The mutex guards only state
+// transitions; user hooks and storage I/O always execute outside the lock.
 type AppendAttemptProbe struct {
-	targetSess *session.Session
-	targetEvt  *event.Event
-	targetKey  session.Key
+	targetSess    *session.Session
+	targetEvt     *event.Event
+	targetKey     session.Key
+	targetEventID string
 
-	observed atomic.Bool
-	hookDone atomic.Bool
-	state    atomic.Uint32 // attemptPending -> attemptEntered | attemptRevoked
+	mu        sync.Mutex
+	observed  bool
+	hookDone  bool
+	reentered bool
+	state     uint32 // attemptPending -> attemptEntered | attemptRevoked
 }
 
 type appendAttemptProbeKey struct{}
@@ -58,10 +62,15 @@ func NewAppendAttemptProbe(
 			SessionID: sess.ID,
 		}
 	}
+	var eventID string
+	if evt != nil {
+		eventID = evt.ID
+	}
 	return &AppendAttemptProbe{
-		targetSess: sess,
-		targetEvt:  evt,
-		targetKey:  key,
+		targetSess:    sess,
+		targetEvt:     evt,
+		targetKey:     key,
+		targetEventID: eventID,
 	}
 }
 
@@ -76,43 +85,92 @@ func WithAppendAttemptProbe(
 	return context.WithValue(ctx, appendAttemptProbeKey{}, probe)
 }
 
-func bindAppendAttemptProbe(ctx *session.AppendEventContext) *AppendAttemptProbe {
+func bindAppendAttemptProbe(
+	ctx *session.AppendEventContext,
+) (probe *AppendAttemptProbe, primary bool, err error) {
 	if ctx == nil || ctx.Context == nil {
-		return nil
+		return nil, false, nil
 	}
-	probe, _ := ctx.Context.Value(appendAttemptProbeKey{}).(*AppendAttemptProbe)
-	if probe == nil {
-		return nil
+	p, _ := ctx.Context.Value(appendAttemptProbeKey{}).(*AppendAttemptProbe)
+	if p == nil || ctx.Key != p.targetKey {
+		return nil, false, nil
 	}
-	if ctx.Session != probe.targetSess || ctx.Event != probe.targetEvt || ctx.Key != probe.targetKey {
-		return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.observed {
+		if ctx.Session != p.targetSess || ctx.Event != p.targetEvt {
+			return nil, false, nil
+		}
+		if p.state == attemptRevoked {
+			return nil, false, ErrAppendAttemptRevoked
+		}
+		p.observed = true
+		return p, true, nil
 	}
-	if !probe.observed.CompareAndSwap(false, true) {
-		return nil
+	if ctx.Event == nil ||
+		(ctx.Event != p.targetEvt && (p.targetEventID == "" || ctx.Event.ID != p.targetEventID)) {
+		return nil, false, nil
 	}
-	return probe
+	if p.state == attemptRevoked {
+		return nil, false, ErrAppendAttemptRevoked
+	}
+	p.reentered = true
+	return p, false, nil
+}
+
+func (p *AppendAttemptProbe) markHookDone() {
+	p.mu.Lock()
+	p.hookDone = true
+	p.mu.Unlock()
+}
+
+func (p *AppendAttemptProbe) tryEnterFinal() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != attemptPending {
+		return false
+	}
+	p.state = attemptEntered
+	return true
 }
 
 // TryRevokeAfterAbort atomically revokes final-storage entry once the primary
-// hook chain has returned without entering final. It returns true only when
-// the call definitely passed through RunAppendEventHooks, returned cleanly,
-// and never entered final; otherwise callers must degrade to B1 (no retry).
+// hook chain has returned without entering final or re-entering on the same
+// logical event. It returns true only when the call definitely passed through
+// RunAppendEventHooks, returned cleanly, never entered final, and saw no
+// alternate same-event write path; otherwise callers must degrade to B1.
 func (p *AppendAttemptProbe) TryRevokeAfterAbort() bool {
-	if p == nil || !p.observed.Load() || !p.hookDone.Load() {
+	if p == nil {
 		return false
 	}
-	return p.state.CompareAndSwap(attemptPending, attemptRevoked)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.observed || !p.hookDone || p.reentered || p.state != attemptPending {
+		return false
+	}
+	p.state = attemptRevoked
+	return true
 }
 
-// EnteredFinal reports whether the primary attempt entered final storage.
+// EnteredFinal reports whether the probed attempt entered final storage.
 func (p *AppendAttemptProbe) EnteredFinal() bool {
-	return p != nil && p.state.Load() == attemptEntered
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state == attemptEntered
 }
 
 // Observed reports whether the primary attempt entered RunAppendEventHooks
 // with a matching target session and event.
 func (p *AppendAttemptProbe) Observed() bool {
-	return p != nil && p.observed.Load()
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.observed
 }
 
 // RunAppendEventHooks executes AppendEvent hooks chain.
@@ -124,9 +182,12 @@ func RunAppendEventHooks(
 ) error {
 	// Capture any attempt probe from initial ctx.Context before user hooks can
 	// replace ctx.Context, ctx.Session, or ctx.Event.
-	probe := bindAppendAttemptProbe(ctx)
-	if probe != nil {
-		defer probe.hookDone.Store(true)
+	probe, primary, bindErr := bindAppendAttemptProbe(ctx)
+	if bindErr != nil {
+		return bindErr
+	}
+	if primary {
+		defer probe.markHookDone()
 	}
 
 	// Wrap final as a hook that ignores next (it's the terminal)
@@ -136,7 +197,7 @@ func RunAppendEventHooks(
 		if probe != nil {
 			origFinal := final
 			final = func(c *session.AppendEventContext, next func() error) error {
-				if !probe.state.CompareAndSwap(attemptPending, attemptEntered) {
+				if !probe.tryEnterFinal() {
 					return ErrAppendAttemptRevoked
 				}
 				return origFinal(c, next)
