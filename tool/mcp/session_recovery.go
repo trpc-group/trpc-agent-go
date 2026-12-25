@@ -44,7 +44,7 @@ func isToolCallBusinessError(err error) bool {
 // traceSessionRequest runs under m.mu.RLock. It observes headers after user
 // hooks without replacing handlers, options, or the caller's HTTP trace.
 func (m *mcpSessionManager) traceSessionRequest(ctx context.Context) (context.Context, *sessionHTTPTrace) {
-	if !m.reconnectEnabled() || !m.isStreamable() {
+	if (!m.reconnectEnabled() && m.catalog == nil) || !m.isStreamable() {
 		return ctx, nil
 	}
 	session, ok := m.client.(mcp.SessionClient)
@@ -60,17 +60,20 @@ func (m *mcpSessionManager) traceSessionRequest(ctx context.Context) (context.Co
 }
 
 func (m *mcpSessionManager) sessionRequestError(ctx context.Context, evidence *sessionHTTPTrace, err error, prefix string) error {
-	if !m.reconnectEnabled() {
-		return err
-	}
+	reconnectEnabled := m.reconnectEnabled()
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if !errors.Is(err, ctxErr) {
+		if reconnectEnabled && !errors.Is(err, ctxErr) {
 			return errors.Join(err, ctxErr)
 		}
 		return err
 	}
 	if evidence != nil && evidence.rejectedSession(err, prefix) {
-		return &sessionRecoveryError{err}
+		if m.catalog != nil {
+			m.catalog.discard()
+		}
+		if reconnectEnabled {
+			return &sessionRecoveryError{err}
+		}
 	}
 	return err
 }

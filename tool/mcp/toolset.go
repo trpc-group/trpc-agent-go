@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	"trpc.group/trpc-go/trpc-agent-go/internal/mcpcatalog"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -76,6 +77,9 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	// Create session manager
 	sessionManager := newMCPSessionManager(cfg.connectionConfig, cfg.mcpOptions, cfg.sessionReconnectConfig)
 	sessionManager.sessionTerminationTimeout = cfg.sessionTerminationTimeout
+	if cfg.catalogScope != nil {
+		sessionManager.catalogMaxAge = cfg.catalogMaxAge
+	}
 
 	toolSet := &ToolSet{
 		config:         cfg,
@@ -87,11 +91,16 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	return toolSet
 }
 
-// Init establishes the MCP session and preloads tools by calling
-// Initialize and ListTools once. It returns any initialization error so
-// callers can fail fast during startup.
+// Init establishes the MCP session and loads the complete tool catalog.
+// It returns any initialization error so callers can fail fast during startup.
 func (ts *ToolSet) Init(ctx context.Context) error {
-	if err := ts.listTools(ctx); err != nil {
+	var err error
+	if ts.config.catalogScope == nil {
+		err = ts.listTools(ctx)
+	} else {
+		_, err = ts.fetchTools(ctx, ts.config.catalogScope(ctx), true)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to initialize MCP tool set %q: %w", ts.name, err)
 	}
 	return nil
@@ -99,6 +108,14 @@ func (ts *ToolSet) Init(ctx context.Context) error {
 
 // Tools implements the ToolSet interface.
 func (ts *ToolSet) Tools(ctx context.Context) []tool.Tool {
+	if scope := ts.config.catalogScope; scope != nil {
+		tools, err := ts.fetchTools(ctx, scope(ctx), false)
+		if err != nil {
+			log.ErrorContext(ctx, "Failed to refresh tools", err)
+		}
+		return tools
+	}
+
 	if err := ts.listTools(ctx); err != nil {
 		log.ErrorContext(ctx, "Failed to refresh tools", err)
 		// Return cached tools if refresh fails.
@@ -148,19 +165,42 @@ func (ts *ToolSet) Description() string {
 
 // listTools connects to the MCP server and refreshes the tool list.
 func (ts *ToolSet) listTools(ctx context.Context) error {
+	tools, err := ts.fetchTools(ctx, "", true)
+	if err != nil {
+		return err
+	}
+
+	ts.mu.Lock()
+	ts.tools = tools
+	ts.mu.Unlock()
+
+	log.DebugContext(ctx, "Successfully refreshed MCP tools", "count", len(tools))
+	return nil
+}
+
+func (ts *ToolSet) fetchTools(ctx context.Context, scope string, force bool) ([]tool.Tool, error) {
 	log.DebugContext(ctx, "Refreshing MCP tools")
 
 	// Ensure connection.
 	if !ts.sessionManager.isConnected() {
 		if err := ts.sessionManager.connect(ctx); err != nil {
-			return fmt.Errorf("failed to connect to MCP server: %w", err)
+			return nil, fmt.Errorf("failed to connect to MCP server: %w", err)
 		}
 	}
 
 	// List tools from MCP server.
-	mcpTools, err := ts.sessionManager.listTools(ctx)
+	var mcpTools []mcp.Tool
+	var err error
+	if scope == "" {
+		mcpTools, err = ts.sessionManager.listTools(ctx)
+	} else {
+		mcpTools, err = ts.sessionManager.readCatalog(ctx, scope, force)
+	}
 	if err != nil {
-		return fmt.Errorf("failed to list tools from MCP server: %w", err)
+		err = fmt.Errorf("failed to list tools from MCP server: %w", err)
+		if mcpTools == nil {
+			return nil, err
+		}
 	}
 
 	log.DebugContext(ctx, "Retrieved tools from MCP server", "count", len(mcpTools))
@@ -177,13 +217,7 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 		tools = tool.FilterTools(ctx, tools, ts.config.toolFilterFunc)
 	}
 
-	// Update tools atomically.
-	ts.mu.Lock()
-	ts.tools = tools
-	ts.mu.Unlock()
-
-	log.DebugContext(ctx, "Successfully refreshed MCP tools", "count", len(tools))
-	return nil
+	return tools, err
 }
 
 // mcpSessionManager manages the MCP client connection and session.
@@ -198,6 +232,8 @@ type mcpSessionManager struct {
 	connected                 bool
 	initialized               bool
 	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
+	catalogMaxAge             time.Duration
+	catalog                   *toolCatalogCache
 	// Tests may set this before concurrent use to observe shared-flight registration.
 	// A nil override preserves singleflight's synchronous execution and ownership.
 	reconnectDo func(string, func() (any, error)) (any, error, bool)
@@ -338,6 +374,15 @@ func (m *mcpSessionManager) initialize(ctx context.Context) error {
 	initCtx, cancel := m.createTimeoutContext(ctx, "initialize")
 	defer cancel()
 	initReq := &mcp.InitializeRequest{}
+	var catalog *toolCatalogCache
+	transport, _ := validateTransport(m.config.Transport)
+	if m.catalogMaxAge > 0 && transport == transportStreamable {
+		catalog = &toolCatalogCache{}
+		m.client.RegisterNotificationHandler("notifications/tools/list_changed", func(*mcp.JSONRPCNotification) error {
+			catalog.invalidate()
+			return nil
+		})
+	}
 	initResp, err := m.client.Initialize(initCtx, initReq)
 	if err != nil {
 		if m.sessionReconnectConfig != nil && m.sessionReconnectConfig.EnableAutoReconnect {
@@ -346,6 +391,9 @@ func (m *mcpSessionManager) initialize(ctx context.Context) error {
 			}
 		}
 		return fmt.Errorf("failed to initialize MCP session: %w", err)
+	}
+	if catalog != nil && initResp.Capabilities.Tools != nil && initResp.Capabilities.Tools.ListChanged {
+		m.catalog = catalog
 	}
 
 	log.DebugContext(ctx, "MCP session initialized",
@@ -359,6 +407,10 @@ func (m *mcpSessionManager) initialize(ctx context.Context) error {
 
 // listTools retrieves the list of available tools from the MCP server.
 func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
+	return m.readCatalog(ctx, "", true)
+}
+
+func (m *mcpSessionManager) readCatalog(ctx context.Context, scope string, force bool) ([]mcp.Tool, error) {
 	var result []mcp.Tool
 
 	// Execute with session reconnection support
@@ -370,24 +422,65 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 		if m.client == nil || (m.reconnectEnabled() && m.client.GetState() == mcp.StateDisconnected) {
 			return generation, &sessionRecoveryError{errors.New("transport is closed")}
 		}
+		if err := ctx.Err(); err != nil {
+			return generation, err
+		}
+
+		catalog := m.catalog
+		if catalog != nil && m.client.GetState() == mcp.StateDisconnected {
+			catalog.discard()
+			catalog = nil
+		}
+		var version catalogVersion
+		if catalog != nil && scope != "" {
+			if !force {
+				if tools, ok := catalog.lookup(scope, m.catalogMaxAge, false); ok {
+					result = tools
+					return generation, nil
+				}
+			}
+			version = catalog.beginRefresh()
+		}
 
 		log.DebugContext(ctx, "Listing tools from MCP server")
 
 		listCtx, cancel := m.createTimeoutContext(ctx, "listTools")
 		defer cancel()
-		listReq := &mcp.ListToolsRequest{}
-		listCtx, evidence := m.traceSessionRequest(listCtx)
-		listResp, listErr := m.client.ListTools(listCtx, listReq)
+		tools, listErr := mcpcatalog.List(listCtx, sessionToolLister{manager: m})
 		if listErr != nil {
-			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: "))
+			if catalog != nil && scope != "" && listCtx.Err() == nil {
+				if !isTemporaryCatalogError(listErr) {
+					catalog.discardScope(scope, version)
+				} else if !force {
+					result, _ = catalog.lookup(scope, m.catalogMaxAge, true)
+				}
+			}
+			return generation, fmt.Errorf("failed to list tools: %w", listErr)
+		}
+		if catalog != nil && scope != "" {
+			catalog.store(scope, version, tools)
 		}
 
-		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
-		result = listResp.Tools
+		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(tools))
+		result = tools
 		return generation, nil
 	})
 
 	return result, operationErr
+}
+
+type sessionToolLister struct {
+	manager *mcpSessionManager
+}
+
+// ListTools traces one page at a time while the session read lock is held.
+func (l sessionToolLister) ListTools(ctx context.Context, req *mcp.ListToolsRequest) (*mcp.ListToolsResult, error) {
+	ctx, evidence := l.manager.traceSessionRequest(ctx)
+	result, err := l.manager.client.ListTools(ctx, req)
+	if err != nil {
+		return nil, l.manager.sessionRequestError(ctx, evidence, err, "list tools request failed: ")
+	}
+	return result, nil
 }
 
 // callTool executes a tool call on the MCP server.
@@ -475,6 +568,7 @@ func (m *mcpSessionManager) closeClient(ctx context.Context) error {
 func (m *mcpSessionManager) close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.catalog = nil
 
 	if !m.connected || m.client == nil {
 		return nil
@@ -658,6 +752,7 @@ func (m *mcpSessionManager) doRecreateSession(ctx context.Context, failedGenerat
 		m.clientGeneration != failedGeneration && m.client != nil && m.connected && m.initialized {
 		return true, nil
 	}
+	m.catalog = nil
 
 	log.DebugContext(ctx, "Recreating MCP session")
 
