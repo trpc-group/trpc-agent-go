@@ -934,6 +934,30 @@ func transferMessage(target string) model.Message {
 	}}}
 }
 
+// replacingRunner keeps running the evaluation callbacks after overriding
+// the root's response. The runner emits the override after the chain returns.
+type replacingRunner struct {
+	runner.Runner
+}
+
+func (r replacingRunner) Run(ctx context.Context, userID, sessionID string, msg model.Message, opts ...agent.RunOption) (<-chan *event.Event, error) {
+	replace := func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+		if args.Invocation.AgentName != "root" {
+			return nil, nil
+		}
+		return &agent.AfterAgentResult{CustomResponse: makeFinalEvent("approved").Response}, nil
+	}
+	opts = append(opts, func(o *agent.RunOptions) {
+		for _, manager := range o.Plugins {
+			if callbacks := manager.AgentCallbacks(); callbacks != nil {
+				agent.WithContinueOnResponse(true)(callbacks)
+				callbacks.AfterAgent = append([]agent.AfterAgentCallbackStructured{replace}, callbacks.AfterAgent...)
+			}
+		}
+	})
+	return r.Runner.Run(ctx, userID, sessionID, msg, opts...)
+}
+
 func TestInference_TransferFinalResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -954,6 +978,8 @@ func TestInference_TransferFinalResponse(t *testing.T) {
 		{name: "root replaces reply", replace: "root", want: "approved"},
 		{name: "filtered root summary", messagesOnly: true, replace: "root"},
 		{name: "filtered child revision", messagesOnly: true, replace: "sales"},
+		{name: "runner replaces reply", replace: "runner", want: "approved"},
+		{name: "filtered runner replacement", messagesOnly: true, replace: "runner"},
 		{name: "parallel branch", parallel: true},
 		{name: "pending approval", deferred: true},
 	} {
@@ -1000,6 +1026,9 @@ func TestInference_TransferFinalResponse(t *testing.T) {
 				llmagent.WithSubAgents([]agent.Agent{target}),
 				llmagent.WithEndInvocationAfterTransfer(!tc.resume))
 			r := runner.NewRunner("evaluation-transfer", root)
+			if tc.replace == "runner" {
+				r = replacingRunner{r}
+			}
 			t.Cleanup(func() { require.NoError(t, r.Close()) })
 			msg := model.NewUserMessage("pricing")
 			got, _, err := inferenceInvocation(context.Background(), r, "s", &evalset.SessionInput{UserID: "u"},

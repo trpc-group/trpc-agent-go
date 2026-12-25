@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -345,8 +346,9 @@ type finalReply struct {
 
 // transferReplies observes one run. Parallel branches can finish concurrently.
 type transferReplies struct {
-	pending   sync.Map // source invocation -> transferReply
-	confirmed sync.Map // root invocation ID -> transferReply
+	lastResponse atomic.Pointer[event.Event]
+	pending      sync.Map // source invocation -> transferReply
+	confirmed    sync.Map // root invocation ID -> transferReply
 }
 
 type transferReply struct {
@@ -358,6 +360,14 @@ func (*transferReplies) Name() string { return "evaluation-transfer-replies" }
 
 func (p *transferReplies) Register(r *plugin.Registry) {
 	r.AfterAgent(p.afterAgent)
+	// OnEvent sees any replacement emitted after the AfterAgent callbacks
+	// return, before stream filtering can hide it from evaluation.
+	r.OnEvent(func(_ context.Context, _ *agent.Invocation, evt *event.Event) (*event.Event, error) {
+		if evt.Response != nil && !evt.IsRunnerCompletion() {
+			p.lastResponse.Store(evt)
+		}
+		return evt, nil
+	})
 }
 
 func (p *transferReplies) afterAgent(ctx context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
@@ -399,7 +409,7 @@ func (p *transferReplies) finalResponse(rootID string, visible map[string]finalR
 	// If the runner filtered the final event, an earlier draft from the
 	// same invocation must not stand in for it.
 	final := visible[reply.owner]
-	if final.event != reply.event || final.message.Role != model.RoleAssistant {
+	if p.lastResponse.Load() != reply.event || final.event != reply.event || final.message.Role != model.RoleAssistant {
 		return nil
 	}
 	if strings.TrimSpace(final.message.Content) == "" && len(final.message.ContentParts) == 0 {
