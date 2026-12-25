@@ -26,6 +26,7 @@ func TestAdd(t *testing.T) {
 			CacheReadTokens:     3,
 		},
 		CompletionTokensDetails: model.CompletionTokensDetails{ReasoningTokens: 4},
+		PromptCacheAccounting:   model.PromptCacheAccountingExclusive,
 		TimingInfo:              &model.TimingInfo{},
 	}
 	got := Add(nil, src)
@@ -39,6 +40,7 @@ func TestAdd(t *testing.T) {
 			CacheReadTokens:     3,
 		},
 		CompletionTokensDetails: model.CompletionTokensDetails{ReasoningTokens: 4},
+		PromptCacheAccounting:   model.PromptCacheAccountingExclusive,
 	}, got)
 	require.NotSame(t, src, got)
 	require.NotSame(t, src.TimingInfo, got.TimingInfo)
@@ -48,6 +50,19 @@ func TestAdd(t *testing.T) {
 	require.Equal(t, 14, got.CompletionTokens)
 	require.Equal(t, 23, got.TotalTokens)
 	require.Same(t, got, Add(got, &model.Usage{TimingInfo: &model.TimingInfo{}}))
+}
+
+func TestAddIgnoresConcurrentTimingUpdates(t *testing.T) {
+	src := &model.Usage{TotalTokens: 5, TimingInfo: &model.TimingInfo{}}
+	done := make(chan struct{})
+	go func() {
+		src.TimingInfo.ReasoningDuration = 1
+		close(done)
+	}()
+	got := Add(nil, src)
+	<-done
+	require.Equal(t, 5, got.TotalTokens)
+	require.Nil(t, got.TimingInfo)
 }
 
 func TestClone(t *testing.T) {

@@ -21,9 +21,7 @@ func Add(dst, src *model.Usage) *model.Usage {
 		return dst
 	}
 	if dst == nil {
-		dst = Clone(src)
-		dst.TimingInfo = nil
-		return dst
+		dst = &model.Usage{PromptCacheAccounting: src.PromptCacheAccounting}
 	}
 	dst.TimingInfo = nil
 	dst.PromptTokens += src.PromptTokens
