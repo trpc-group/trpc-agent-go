@@ -66,14 +66,16 @@ recovery contract.
   `RoleTool.ContentParts`. Text-only outputs keep their string format.
   A tool can return an authorized client video for the same model to inspect.
 - Streaming text, refusal, and reasoning deltas are previews. The adapter
-  collects messages, tool calls, and reasoning items from
+  collects output items, including unknown types, from
   `response.output_item.done` events in arrival order. A valid
   `response.completed` releases the result. Only then can Runner execute tools.
 - A missing item does not block a completed call. If A has a done event and
   B has only an argument delta, only A runs, even when the terminal output
   lists both, is empty, or is omitted. Output indices can have gaps.
-  The adapter skips a streamed `function_call` if its `call_id` is missing,
-  `null`, or a non-string value. Each retained item must pass validation.
+  The adapter skips done items when `type`, `id`, `call_id`, and `name`
+  are all empty or absent. It also skips a streamed `function_call` if
+  its `call_id` is missing, `null`, or a non-string value.
+  Each retained item must pass validation.
   A blank or duplicate call ID still fails the whole turn.
   An unregistered tool gets a missing-tool result under its original
   `call_id`. A namespace that collides with a literal tool name is ambiguous.
@@ -90,12 +92,13 @@ recovery contract.
   Read failures and EOF before a terminal event are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-The adapter supports `message`, `reasoning`, `function_call`,
-[tool search](#tool-search) calls and outputs, and the four
-[native video items](#completion-and-replay). Unknown item types in
-`response.output_item.done` events or non-streaming output fail explicitly.
-Other hosted tools, background execution, approval interactions,
-`conversation`, `previous_response_id` and provider compaction remain unsupported.
+The adapter handles `message`, `reasoning`, `function_call`,
+[web search](#web-search), [tool search](#tool-search) and the four
+[native video items](#completion-and-replay). It also
+[retains unknown output items](#replaying-provider-records) for native replay.
+Other hosted tool integrations, background execution, approval interactions,
+`conversation`, `previous_response_id` and provider compaction are outside this
+contract. Unsupported Chat-specific parameters fail validation.
 
 ## Audio input
 
@@ -256,6 +259,62 @@ must be under 512 MiB per request. The provider also limits decoded audio.
 Keep calls paired with their outputs when trimming history. If the reference
 was removed, attach it again before requesting new reads.
 
+## Web search
+
+Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
+provider search the web. The zero value declares only `{"type":"web_search"}`.
+The provider executes the search. It requires no local tool registration,
+callback, or `function_call_output`. [Tool search](#tool-search) discovers
+local tools and can be enabled independently on the same model.
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+        SearchContextSize: "low",
+    }),
+)
+```
+
+- `Filters` accepts `AllowedDomains` and `BlockedDomains`. Omit the URL scheme.
+  `UserLocation` supplies an approximate location. Leave `ExternalWebAccess`
+  nil for the provider default, or pass a pointer to false for cache-only search.
+- `WebSearch.ExtraFields` supplies additional JSON keys on the tool itself.
+  `WithExtraFields` sets request fields. For example, use
+  `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
+  to require a web search for that request. A model-level choice applies to
+  each ordinary step. The provider validates values such as `SearchContextSize`.
+- A cache-safe summary fork keeps the parent's tool declarations for prefix
+  caching and sets `tool_choice` to `"none"` to override forced searches.
+  If the summarizer drops tools to fit its input budget, the adapter also
+  omits hosted tools. Standalone summaries, including retries after context
+  overflow, and tool-free finalization omit top-level `tools`. If replayed
+  history still declares tools, the adapter sends `tool_choice: "none"`.
+- Disabling calls still leaves the retained declarations in the model input.
+  The summarizer estimates request tools before the adapter adds hosted tools.
+  Their token cost varies by model and endpoint. If needed, lower
+  `summary.WithRequestInputTokenBudget` to leave room for that cost.
+- The provider may use search queries derived from the conversation. Local
+  function permissions and callbacks do not intercept hosted searches.
+  Select a model without web search for runs that must not offer it.
+
+Streaming and non-streaming completions retain the ordered `web_search_call`
+items and `url_citation` annotations in `Message.ProviderData.Payload`.
+The adapter preserves the provider's search status, including `searching`
+or `in_progress` in a completed response. It replays the search items and
+citations with the original reasoning and answer even when a later
+request no longer offers web search. Use a root framework version whose
+Responses history reader recognizes `web_search_call` before deploying the adapter.
+
+The [chat example](../../../../examples/openairesponses/chat/main.go) decodes
+the payload as the SDK's output item array. Display citations as prominent,
+clickable links in the corresponding text. Their offsets refer to the original
+text, so avoid applying them to a rewritten answer. To also request the sources
+consulted during a search, set
+`responses.WithExtraFields(map[string]any{"include": []string{"web_search_call.action.sources"}})`.
+These sources can include pages the answer did not cite.
+See the [OpenAI web search guide](https://developers.openai.com/api/docs/guides/tools-web-search).
+
 ## Choosing a subset of tools
 
 If an agent has both `lookup_invoice` and `submit_expense`, a read-only step
@@ -313,8 +372,11 @@ callbacks := model.NewCallbacks().RegisterBeforeModel(
   starts a new choice without fields from the previous type. Combining the
   exact key and subpaths at the same level fails before HTTP. Model defaults
   must be valid even when a request overrides them.
-- During framework-enforced call-limit finalization, the adapter omits
-  tool declarations and tool choice, including model defaults.
+- During call-limit finalization, the adapter removes top-level tools and
+  overrides any forced choice. It keeps the original history. If
+  `additional_tools`, `tool_search_output`, or a `configuration_update`
+  with `tools.add` or `tools.replace` supplies tools, the adapter sets
+  `tool_choice` to `"none"` for this request. Otherwise it omits that field.
 
 ## Tool search
 
@@ -808,8 +870,52 @@ These three cases have different contracts:
   Decoded failures such as `error` and `response.failed` stop the stream,
   as do decoded events missing `type` and stream read errors. EOF before
   a terminal event is an error.
-- Unknown output item types and message content types in done events or
-  non-streaming output cause an error.
+- Unrecognized top-level output items are preserved automatically. The
+  adapter still validates message content, reasoning, function calls and
+  tool search items. Unknown content parts inside a message still fail.
+
+### Replaying provider records
+
+If a provider returns a `vendor_lookup_call` followed by an answer, the
+adapter keeps both items in order in `Message.ProviderData`. The next
+Responses request includes both items in `input`. No option or local tool
+registration is needed. Only the answer contributes to visible text.
+
+This applies even if the SDK has no type for the record. The adapter preserves
+its JSON without interpreting its status, arguments or execution fields.
+A response containing only such items can finish with no visible text.
+
+The adapter does not run local tools or grant approval based on an unknown
+item. If a provider returns a `computer_call_output` with
+`acknowledged_safety_checks`, the adapter replays the check IDs without
+verifying who acknowledged them. The receiving endpoint may treat those
+IDs as confirmation from your application.
+
+Automatic replay assumes you trust both the provider that supplied the record
+and the receiving endpoint. If your application handles approvals or other
+client actions, you can inspect `Message.ProviderData.Payload` in an
+[`AfterModel` callback](#native-history-and-ownership) before the framework
+saves the response.
+
+In a stream, each record needs its own `response.output_item.done` event.
+If only the answer has a done event and `vendor_lookup_call` appears only in
+the `output` of `response.completed`, the next request replays just the answer.
+For gateways that send records only in the final response, use non-streaming
+mode so the adapter reads the full `output` array.
+
+The adapter also replays an `item_reference` such as
+`{"type":"item_reference","id":"msg_saved"}` in its original position.
+The adapter leaves resolution to the receiving endpoint.
+
+Each retained item needs one lowercase `type` key with a nonblank string
+value. Duplicate keys or case variants of that top-level field are rejected
+so projection and replay agree on the item type. The adapter rejects
+`function_call_output` and `mcp_approval_response` in model output because
+the application supplies local function results and approval decisions.
+If the next endpoint rejects a replayed record, its error is returned to the
+caller. Other protocols keep their own conversion checks. Older readers may
+reject newer history. Consider session retention and the receiving endpoint
+when records contain sensitive data or large results.
 
 ## Native history and ownership
 
@@ -1175,6 +1281,10 @@ reports the HTTP status without exposing the raw response body.
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.
 Colon prefixes and backslash escapes are rejected. Managed model, input, tool,
 storage, and continuation fields stay protected.
+
+For example, setting `"tool_choice": "none"` for one request overrides a
+model default of `"tool_choice.type": "web_search"` without changing the
+declared tools. See [tool choice precedence](#choosing-a-subset-of-tools).
 
 The exact field `include` is additive, unlike other extra fields where a
 request value replaces a model value. A missing value, nil, or an empty list

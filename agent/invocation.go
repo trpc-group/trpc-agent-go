@@ -499,6 +499,8 @@ func WithUserMessageRewriter(rewriter UserMessageRewriter) RunOption {
 // When enabled, flows like llmflow may inspect the existing Session history
 // and resume unfinished work (for example, executing pending tool calls)
 // before issuing a new model call.
+// AgentTool child runs do not inherit this option. Each child starts a new
+// task with its own input.
 func WithResume(enabled bool) RunOption {
 	return func(opts *RunOptions) {
 		opts.Resume = enabled
@@ -1196,7 +1198,7 @@ type RunOptions struct {
 	// session context before making a new model call. When true, flows may
 	// inspect the latest session events (for example, assistant messages with
 	// pending tool calls) and complete unfinished work prior to issuing a new
-	// LLM request.
+	// LLM request. AgentTool clears this field for its child invocations.
 	Resume bool
 
 	// PersistInterruptedAssistant controls whether Runner persists already

@@ -200,7 +200,7 @@ func readSavedActions(msg model.Message, producer model.Info) ([]nativeItem, err
 	if err := providerdata.ValidateMessage(msg, producer); err != nil {
 		return nil, err
 	}
-	items, err := responseshistory.ReadCompletedWithActions(msg.ProviderData.Payload)
+	items, err := readOutputItems(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func pendingClientActions(response *model.Response, info model.Info) ([]nativeIt
 }
 
 func clientActionItems(data *model.ProviderData) ([]nativeItem, error) {
-	items, err := responseshistory.ReadCompletedWithActions(data.Payload)
+	items, err := readOutputItems(data.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items: %w", err)
 	}

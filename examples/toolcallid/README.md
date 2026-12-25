@@ -15,6 +15,11 @@ If the Chat Completions provider omits a tool call ID or returns an empty
 string, the OpenAI adapter assigns a fresh ID with the `auto_call_` prefix
 when the call is complete. Streaming deltas may still have empty IDs.
 
+The native Gemini adapter also fills in missing or empty function call IDs.
+It generates a 38-character ID with the `gemini_call_` prefix and a random
+suffix so separate processes can share a session. Always return the ID
+from the tool call event unchanged.
+
 In this example, the `toolcallid` plugin rewrites both provider-supplied and
 adapter-generated IDs in `AfterModel`. The tool execution context, tool call
 event, and tool result event all use the ID assigned by the plugin.

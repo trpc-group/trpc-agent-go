@@ -22,7 +22,6 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
-	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -391,7 +390,7 @@ func isNilTool(t tool.Tool) bool {
 	return isNilToolValue(t) || isNilToolValue(itool.ResolveSemantic(t))
 }
 
-func isNilToolValue(t tool.Tool) bool {
+func isNilToolValue(t any) bool {
 	value := reflect.ValueOf(t)
 	return !value.IsValid() || (value.Kind() == reflect.Pointer && value.IsNil())
 }
@@ -579,7 +578,7 @@ func scanToolSearchHistory(messages []model.Message) toolSearchHistory {
 		if msg.ProviderData == nil || msg.ProviderData.Protocol != responseProvider {
 			continue
 		}
-		items, err := responseshistory.ReadCompletedWithActions(msg.ProviderData.Payload)
+		items, err := readOutputItems(msg.ProviderData.Payload)
 		if err != nil {
 			continue
 		}
@@ -647,7 +646,7 @@ func resolveActionBindings(request *model.Request, message model.Message) ([]pro
 	if request == nil || message.ProviderData == nil || message.ProviderData.Protocol != responseProvider {
 		return nil, nil
 	}
-	items, err := responseshistory.ReadCompletedWithActions(message.ProviderData.Payload)
+	items, err := readOutputItems(message.ProviderData.Payload)
 	if err != nil {
 		return nil, err
 	}

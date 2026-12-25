@@ -311,6 +311,81 @@ func TestToolChoiceContract(t *testing.T) {
 	require.Zero(t, calls.Load())
 }
 
+func TestRequestToolChoiceReplacesModelChoice(t *testing.T) {
+	dottedWeb := map[string]any{"tool_choice.type": "web_search"}
+	dottedFunction := map[string]any{"tool_choice.type": "function", "tool_choice.name": "calculator"}
+	allowedWeb := map[string]any{"tool_choice": map[string]any{
+		"type": "allowed_tools", "mode": "auto",
+		"tools": []map[string]any{{"type": "web_search"}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		model   map[string]any
+		request map[string]any
+		want    string
+	}{
+		{
+			name:    "none cancels dotted web search",
+			model:   dottedWeb,
+			request: map[string]any{"tool_choice": "none"},
+			want:    `"none"`,
+		},
+		{
+			name:    "web search replaces dotted function",
+			model:   dottedFunction,
+			request: map[string]any{"tool_choice": map[string]any{"type": "web_search"}},
+			want:    `{"type":"web_search"}`,
+		},
+		{
+			name:    "dotted web search replaces function",
+			model:   map[string]any{"tool_choice": map[string]any{"type": "function", "name": "calculator"}},
+			request: dottedWeb,
+			want:    `{"type":"web_search"}`,
+		},
+		{
+			name:    "dotted web search drops the model function name",
+			model:   dottedFunction,
+			request: dottedWeb,
+			want:    `{"type":"web_search"}`,
+		},
+		{
+			name:    "web search drops allowed tools mode and references",
+			model:   allowedWeb,
+			request: dottedWeb,
+			want:    `{"type":"web_search"}`,
+		},
+		{
+			name:    "allowed tools replaces forced web search",
+			model:   dottedWeb,
+			request: allowedWeb,
+			want:    `{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search"}]}`,
+		},
+		{
+			name:    "mode override keeps the web search reference",
+			model:   allowedWeb,
+			request: map[string]any{"tool_choice.mode": "required"},
+			want:    `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}`,
+		},
+		{
+			name:    "unrelated request fields preserve dotted defaults",
+			model:   dottedFunction,
+			request: map[string]any{"reasoning.summary": "auto"},
+			want:    `{"type":"function","name":"calculator"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &model.Request{
+				Messages:    []model.Message{model.NewUserMessage("hi")},
+				Tools:       map[string]tool.Tool{"calculator": stubTool{name: "calculator"}},
+				ExtraFields: tc.request,
+			}
+			got := captureRequest(t, req, WithHostedTools(WebSearch{}), WithExtraFields(tc.model))
+			requireJSONField(t, tc.want, got.body["tool_choice"])
+			require.Len(t, got.body["tools"], 2)
+		})
+	}
+}
+
 func TestContentPartsMapToInputContent(t *testing.T) {
 	text := "part"
 	data := func(prefix, raw string) string {
@@ -554,8 +629,8 @@ func TestNonStreamErrorsAreTerminalResponses(t *testing.T) {
 			wantType: model.ErrorTypeAPIError},
 		{name: "queued", body: `{"id":"r","status":"queued","output":[]}`,
 			wantMsg: "responses request did not complete: status queued", wantType: model.ErrorTypeAPIError},
-		{name: "unsupported output", body: `{"id":"r","status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed"}]}`,
-			wantMsg: `unsupported native item type "web_search_call"`, wantType: model.ErrorTypeAPIError},
+		{name: "output without type", body: `{"id":"r","status":"completed","output":[{"id":"ct","status":"completed"}]}`,
+			wantMsg: `output item has an empty type`, wantType: model.ErrorTypeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -625,10 +700,10 @@ func TestStreamProtocolViolationsAreTerminalErrors(t *testing.T) {
 		{name: "completed with another status", events: []string{
 			`{"type":"response.completed","response":{"id":"r","status":"incomplete","output":[]}}`,
 		}, want: "responses request was incomplete"},
-		{name: "unsupported done item", events: []string{
-			`{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws","status":"completed"}}`,
+		{name: "missing type in done item", events: []string{
+			`{"type":"response.output_item.done","output_index":0,"item":{"id":"ct","status":"completed"}}`,
 			emptyCompletedEvent,
-		}, want: `unsupported native item type "web_search_call"`},
+		}, want: `output item has an empty type`},
 		{name: "event without type", events: []string{`{"delta":"x"}`}, want: "stream event has no type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

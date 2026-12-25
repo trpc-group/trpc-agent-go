@@ -11,7 +11,6 @@ package responses
 import (
 	"fmt"
 
-	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -22,12 +21,12 @@ func reconcileProjectedTools(request *model.Request, before, after *model.Provid
 	var oldItems []nativeItem
 	var err error
 	if before != nil {
-		oldItems, err = responseshistory.ReadCompletedWithActions(before.Payload)
+		oldItems, err = readOutputItems(before.Payload)
 		if err != nil {
 			return err
 		}
 	}
-	newItems, err := responseshistory.ReadCompletedWithActions(after.Payload)
+	newItems, err := readOutputItems(after.Payload)
 	if err != nil {
 		return err
 	}
