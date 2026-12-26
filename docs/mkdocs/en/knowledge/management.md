@@ -85,15 +85,23 @@ previously indexed a CSV with a BOM before an unquoted first field, the
 first chunk changes even when the file is unchanged.
 
 - **Source sync disabled (default).** Calling `kb.Load(ctx)` again appends
-  records and keeps the old chunks. To rebuild, configure a vector store
-  with a separate, empty index or collection and pass it to
-  `knowledge.WithVectorStore`. Configure all sources you want to keep and run
-  `kb.Load(ctx)` once. Verify the first field and record counts before
-  switching queries to the new index.
+  records and keeps the old chunks.
 - **Source sync enabled.** The first chunk gets a new ID. After a restart,
-  `AddSource()` can leave both versions in the vector store. Configure **all
-  sources you want to keep** before calling `kb.Load(ctx)` once to remove
-  stale chunks. A full sync also deletes records from unconfigured sources.
+  `AddSource()` can leave both versions in the vector store. A full sync
+  removes stale chunks and records from unconfigured sources. A directory
+  source can skip a file with a warning and still return success. Cleanup
+  can then delete that file's existing chunks.
+
+**For either mode, rebuild in a separate, empty index or collection.**
+Pass the new vector store to `knowledge.WithVectorStore`, configure all
+sources you want to keep and run `kb.Load(ctx)` once. Before switching
+queries, check for skipped-file warnings and verify the first field,
+expected records and counts for each source. If any files were skipped,
+fix the errors and rebuild in an empty index before switching.
+
+If you choose to sync in place, **back up the index first**. Confirm that
+all sources you want to keep are configured and their files are readable
+before running `kb.Load(ctx)`.
 
 ### Mode Comparison
 
