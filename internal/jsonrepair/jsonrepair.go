@@ -348,10 +348,19 @@ func (p *regularParser) parseObjectMemberSeparator(initial *bool) {
 // handleMissingObjectKey repairs a missing object key when possible or sets an error.
 func (p *regularParser) handleMissingObjectKey() {
 	if p.i >= len(p.text) || isObjectKeyTermination(p.text[p.i]) {
-		p.output = stripLastOccurrence(p.output, ',', false)
+		p.removeTrailingComma()
 		return
 	}
 	p.setError("Object key expected", p.i)
+}
+
+// removeTrailingComma preserves whitespace and never searches past the opening
+// delimiter of an empty container for a comma in its parent.
+func (p *regularParser) removeTrailingComma() {
+	i := lastNonWhitespaceIndex(p.output)
+	if i >= 0 && p.output[i] == ',' {
+		p.output = removeAtIndex(p.output, i, 1)
+	}
 }
 
 // isObjectKeyTermination reports whether char terminates an object key.
@@ -427,7 +436,7 @@ func (p *regularParser) parseArray() bool {
 			return true
 		}
 		if !processedValue {
-			p.output = stripLastOccurrence(p.output, ',', false)
+			p.removeTrailingComma()
 			break
 		}
 	}
