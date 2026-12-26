@@ -14,6 +14,7 @@ See also these focused model examples:
 
 - `retry/` for SDK-level retry configuration.
 - `requesty/` for using the OpenAI-compatible Requesty router (`https://router.requesty.ai/v1`).
+- `martllm/` for using the OpenAI-compatible MartLLM API (`https://api.martllm.com/v1`).
 - `switch/` for runtime model switching.
 - `selector/` for per-LLM-call model selection with `runner.Run`.
 - `failover/` for primary/backup model failover before the first non-error chunk.
