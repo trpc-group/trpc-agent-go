@@ -72,20 +72,28 @@ With sync mode enabled, the following operations trigger sync validation:
 | `RemoveSource()` | Delete sync: Precisely delete all documents for specified Source, update cache state |
 | `AddSource()` | Incremental sync: Detect and load document changes in new Source, update cache state (no orphan cleanup triggered) |
 
-**Upgrading a CSV index with source sync enabled**
-
-If you previously indexed a CSV with a UTF-8 byte order mark (BOM) before an
-unquoted first field, the reader now drops the BOM. This changes the first
-chunk's ID even when the file is unchanged. After a restart, `AddSource()`
-can leave both versions in the vector store. Configure **all sources you want
-to keep** before calling `kb.Load(ctx)` once to remove stale chunks. A full
-sync also deletes records from unconfigured sources.
-
 **Sync Mode Behavior**:
 
 1. **Pre-load Preparation**: Refresh document info cache, establish sync state tracking
 2. **Intelligent Incremental Processing**: Detect document changes, only process new or modified documents
 3. **Post-load Cleanup**: Automatically delete orphan documents no longer belonging to any configured Source
+
+### Upgrading an existing CSV index
+
+The CSV reader now ignores a leading UTF-8 byte order mark (BOM). If you
+previously indexed a CSV with a BOM before an unquoted first field, the
+first chunk changes even when the file is unchanged.
+
+- **Source sync disabled (default).** Calling `kb.Load(ctx)` again appends
+  records and keeps the old chunks. To rebuild, configure a vector store
+  with a separate, empty index or collection and pass it to
+  `knowledge.WithVectorStore`. Configure all sources you want to keep and run
+  `kb.Load(ctx)` once. Verify the first field and record counts before
+  switching queries to the new index.
+- **Source sync enabled.** The first chunk gets a new ID. After a restart,
+  `AddSource()` can leave both versions in the vector store. Configure **all
+  sources you want to keep** before calling `kb.Load(ctx)` once to remove
+  stale chunks. A full sync also deletes records from unconfigured sources.
 
 ### Mode Comparison
 
