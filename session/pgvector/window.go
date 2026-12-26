@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	sessionwindow "trpc.group/trpc-go/trpc-agent-go/session/internal/window"
 )
 
 var _ session.WindowService = (*Service)(nil)
@@ -335,50 +336,5 @@ func eventAllowedInWindow(
 func extractWindowEventText(
 	evt *event.Event,
 ) (string, model.Role, bool) {
-	if evt == nil || evt.Response == nil || evt.Response.IsPartial ||
-		len(evt.Response.Choices) == 0 {
-		return "", "", false
-	}
-
-	msg := evt.Response.Choices[0].Message
-	if len(msg.ToolCalls) > 0 {
-		return "", "", false
-	}
-
-	role := msg.Role
-	if role == "" {
-		role = model.RoleAssistant
-	}
-	if msg.ToolID != "" || role == model.RoleTool {
-		role = model.RoleTool
-	}
-	if role != model.RoleUser && role != model.RoleAssistant && role != model.RoleTool {
-		return "", "", false
-	}
-
-	text := strings.TrimSpace(msg.Content)
-	if text == "" && len(msg.ContentParts) > 0 {
-		var parts []string
-		for _, part := range msg.ContentParts {
-			if part.Text == nil {
-				continue
-			}
-			partText := strings.TrimSpace(*part.Text)
-			if partText == "" {
-				continue
-			}
-			parts = append(parts, partText)
-		}
-		text = strings.TrimSpace(strings.Join(parts, "\n"))
-	}
-	if text == "" {
-		return "", "", false
-	}
-	if role == model.RoleTool {
-		toolName := strings.TrimSpace(msg.ToolName)
-		if toolName != "" {
-			text = toolName + ": " + text
-		}
-	}
-	return text, role, true
+	return sessionwindow.ExtractEventText(evt)
 }
