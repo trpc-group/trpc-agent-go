@@ -83,11 +83,17 @@ func main() {
 // does not hang the example.
 const requestTimeout = 2 * time.Minute
 
-// runWithTimeout runs one demonstration with its own deadline.
+// runWithTimeout runs one demonstration with its own deadline. The OpenAI
+// model drops its error when the context expires and just closes the
+// response channel, so a demo can return nil after a timeout; report the
+// deadline in that case instead of treating the demo as a success.
 func runWithTimeout(llm *openai.Model, demo func(context.Context, *openai.Model) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	return demo(ctx, llm)
+	if err := demo(ctx, llm); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // nonStreamingExample demonstrates non-streaming usage against MartLLM.
