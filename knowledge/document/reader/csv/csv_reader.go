@@ -39,6 +39,7 @@ func init() {
 }
 
 // Reader reads CSV documents and applies chunking strategies.
+// It ignores a UTF-8 byte order mark at the start of the input.
 type Reader struct {
 	chunk            bool
 	chunkingStrategy chunking.Strategy
@@ -183,6 +184,7 @@ func (r *Reader) ReadFromURL(urlStr string) ([]*document.Document, error) {
 
 // csvToText converts CSV records to one normalized text line per record.
 func (r *Reader) csvToText(csvContent string) (string, error) {
+	csvContent = strings.TrimPrefix(csvContent, "\uFEFF")
 	csvReader := csv.NewReader(strings.NewReader(csvContent))
 	csvReader.FieldsPerRecord = -1
 	records, err := csvReader.ReadAll()
