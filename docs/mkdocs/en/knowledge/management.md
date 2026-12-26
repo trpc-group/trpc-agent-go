@@ -72,6 +72,14 @@ With sync mode enabled, the following operations trigger sync validation:
 | `RemoveSource()` | Delete sync: Precisely delete all documents for specified Source, update cache state |
 | `AddSource()` | Incremental sync: Detect and load document changes in new Source, update cache state (no orphan cleanup triggered) |
 
+**Upgrading a CSV index with source sync enabled**
+
+If you previously indexed a CSV with a UTF-8 byte order mark (BOM) before an
+unquoted first field, the reader now drops the BOM. This changes the first
+chunk's ID even when the file is unchanged. After a restart, `AddSource()`
+can leave both versions in the vector store. Configure **all sources you want
+to keep** before calling `kb.Load(ctx)` once to remove stale chunks. A full
+sync also deletes records from unconfigured sources.
 
 **Sync Mode Behavior**:
 
