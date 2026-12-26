@@ -101,7 +101,10 @@ fix the errors and rebuild in an empty index before switching.
 
 If you choose to sync in place, **back up the index first**. Confirm that
 all sources you want to keep are configured and their files are readable
-before running `kb.Load(ctx)`.
+before running `kb.Load(ctx)`. Even if the load succeeds, check for
+skipped-file warnings and verify the first field, expected records and
+record counts for each source. If the load fails, any files were skipped
+or the data doesn't match, restore the backup before retrying.
 
 ### Mode Comparison
 
