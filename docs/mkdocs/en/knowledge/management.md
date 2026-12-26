@@ -99,12 +99,22 @@ queries, check for skipped-file warnings and verify the first field,
 expected records and counts for each source. If any files were skipped,
 fix the errors and rebuild in an empty index before switching.
 
-If you choose to sync in place, **back up the index first**. Confirm that
-all sources you want to keep are configured and their files are readable
-before running `kb.Load(ctx)`. Even if the load succeeds, check for
-skipped-file warnings and verify the first field, expected records and
-record counts for each source. If the load fails, any files were skipped
-or the data doesn't match, restore the backup before retrying.
+If you choose to **sync in place**, follow these steps.
+
+1. Pass `knowledge.WithEnableSourceSync(true)` to `knowledge.New`. By
+   default, `kb.Load(ctx)` appends new chunks without removing old ones.
+   Confirm that all sources you want to keep are configured and their
+   files are readable.
+2. **Pause all other writes to the index before backing it up.** Keep
+   them paused through validation and any restore. The `kb.Load` lock
+   cannot block other instances or direct writes to the vector store.
+   Restoring the backup can discard later writes. If you cannot pause
+   all other writers, capture their writes throughout this period and
+   replay them after any restore.
+3. Back up the index, then run `kb.Load(ctx)`. Even if the load succeeds,
+   check for skipped-file warnings and verify the first field, expected
+   records and record counts for each source. If the load fails, any files
+   were skipped or the data doesn't match, restore the backup before retrying.
 
 ### Mode Comparison
 
