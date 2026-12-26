@@ -56,8 +56,10 @@ llm := openai.New("deepseek/deepseek-v4.1-flash",
 )
 ```
 
-Alternatively, you can rely on the OpenAI SDK environment variables instead of
-the explicit options:
+In your own code, you can rely on the OpenAI SDK environment variables instead
+of the explicit options in the snippet above. This example program itself always
+reads `MARTLLM_API_KEY` and the `-base-url` flag, so it still needs
+`MARTLLM_API_KEY` set:
 
 ```bash
 export OPENAI_API_KEY="$MARTLLM_API_KEY"

@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
+	"unicode/utf8"
 
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
@@ -56,19 +58,36 @@ func main() {
 		openai.WithAPIKey(apiKey),
 	)
 
-	ctx := context.Background()
+	failed := false
 
 	fmt.Println("🔄 === Non-streaming Example ===")
-	if err := nonStreamingExample(ctx, llm); err != nil {
+	if err := runWithTimeout(llm, nonStreamingExample); err != nil {
 		log.Printf("❌ Non-streaming example failed: %v", err)
+		failed = true
 	}
 
 	fmt.Println("\n🌊 === Streaming Example ===")
-	if err := streamingExample(ctx, llm); err != nil {
+	if err := runWithTimeout(llm, streamingExample); err != nil {
 		log.Printf("❌ Streaming example failed: %v", err)
+		failed = true
 	}
 
+	if failed {
+		fmt.Println("⚠️ === Demo Failed ===")
+		os.Exit(1)
+	}
 	fmt.Println("🎉 === Demo Complete ===")
+}
+
+// requestTimeout bounds each demonstration, so a request that never answers
+// does not hang the example.
+const requestTimeout = 2 * time.Minute
+
+// runWithTimeout runs one demonstration with its own deadline.
+func runWithTimeout(llm *openai.Model, demo func(context.Context, *openai.Model) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	return demo(ctx, llm)
 }
 
 // nonStreamingExample demonstrates non-streaming usage against MartLLM.
@@ -163,7 +182,7 @@ func streamingExample(ctx context.Context, llm *openai.Model) error {
 		}
 
 		if response.Done {
-			fmt.Printf("\n\n✅ Streaming completed. Full content length: %d characters\n", len(fullContent))
+			fmt.Printf("\n\n✅ Streaming completed. Full content length: %d characters\n", utf8.RuneCountInString(fullContent))
 			break
 		}
 	}
