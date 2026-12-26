@@ -21,9 +21,11 @@ func Add(dst, src *model.Usage) *model.Usage {
 		return dst
 	}
 	if dst == nil {
-		dst = Clone(src)
-		dst.TimingInfo = nil
-		return dst
+		// Telemetry may still update the shared timing during a later model call.
+		// Copy the token data without dereferencing TimingInfo.
+		copied := *src
+		copied.TimingInfo = nil
+		return &copied
 	}
 	dst.TimingInfo = nil
 	dst.PromptTokens += src.PromptTokens
