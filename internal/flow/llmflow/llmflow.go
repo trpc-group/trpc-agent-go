@@ -1221,7 +1221,8 @@ func (p *streamingResponseProcessor) process(
 ) bool {
 	p.recordResponseStats(response)
 	traceDetails := latencyTraceResponseDetails(response)
-	responseCtx := p.ctx
+	streamCtx := p.ctx
+	responseCtx := streamCtx
 	var responseSpan oteltrace.Span
 	responseStarted := false
 	if traceDetails {
@@ -1235,6 +1236,7 @@ func (p *streamingResponseProcessor) process(
 	}
 	responseErr := error(nil)
 	defer func() {
+		p.ctx = restoreLatencyParent(p.ctx, streamCtx, responseSpan)
 		finishLatencySpan(responseSpan, responseStarted, responseErr)
 	}()
 	p.ctx = responseCtx
@@ -1591,6 +1593,7 @@ func (f *Flow) handleAfterModelCallbacks(
 			err,
 		)
 	}
+	parentCtx := ctx
 	ctx, span, started := startLatencySpan(
 		ctx,
 		invocation,
@@ -1614,7 +1617,7 @@ func (f *Flow) handleAfterModelCallbacks(
 		response,
 	)
 	return f.handleAfterModelCallbackResult(
-		ctx,
+		restoreLatencyParent(ctx, parentCtx, span),
 		eventInvocation,
 		eventChan,
 		customResp,
@@ -3302,7 +3305,7 @@ func (f *Flow) runBeforeModelCallbacks(
 	invocation *agent.Invocation,
 	llmRequest *model.Request,
 	callModel model.Model,
-) (context.Context, *model.Response, error) {
+) (nextCtx context.Context, resp *model.Response, err error) {
 	capability, ok := callModel.(disabledToolPreserver)
 	preserveTools := ok && capability.PreservesToolsWhenDisabled()
 	ctx = enforceCallLimitFinalizationToolFree(
@@ -3311,15 +3314,15 @@ func (f *Flow) runBeforeModelCallbacks(
 		llmRequest,
 		preserveTools,
 	)
+	parentCtx := ctx
 	ctx, span, started := startLatencySpan(
 		ctx,
 		invocation,
 		latencySpanBeforeModel,
 		latencyRequestAttrs(llmRequest)...,
 	)
-	var err error
-	var resp *model.Response
 	defer func() {
+		nextCtx = restoreLatencyParent(nextCtx, parentCtx, span)
 		if started {
 			span.SetAttributes(
 				attribute.Bool("llmflow.callback.custom_response", resp != nil),
