@@ -366,10 +366,13 @@ Notes:
   generic `workspace_exec` tool surface disabled. In this mode,
   `exec_command` only supports foreground non-interactive commands;
   `write_stdin` and `kill_session` are unavailable.
-  When attaching images to model requests, OpenClaw only reads `MEDIA:` and
-  `MEDIA_DIR:` references inside the command's workspace. Both the configured
-  workspace path and its resolved path are accepted. A direct symbolic link
-  to an image must also point inside the workspace. Skipped files do not
+  For `MEDIA:` and `MEDIA_DIR:`, use an absolute path inside the command's
+  workspace. Both the configured workspace path and its resolved path work.
+  Relative symlinks must stay inside the workspace. On Linux and macOS, the
+  last path component can also be an absolute symlink to an image or directory
+  in the workspace. Absolute symlinks in parent directories and chains of
+  absolute symlinks are unsupported. Use the resolved path in those cases.
+  Directory scans skip symlinked subdirectories. Skipped references do not
   count toward the image limit. If the workspace is unavailable, the model
   still receives the tool result without images.
 - Sandbox decision table:

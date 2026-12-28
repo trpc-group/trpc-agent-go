@@ -138,7 +138,7 @@ func toolResultImageMessages(
 type toolResultImageLoader struct {
 	root          *os.Root
 	canonicalRoot string
-	seen          map[string]struct{}
+	seen          map[string]os.FileInfo
 	images        []toolResultImage
 }
 
@@ -147,7 +147,7 @@ func loadToolResultImages(result any) []toolResultImage {
 	if !ok {
 		return nil
 	}
-	loader := toolResultImageLoader{seen: make(map[string]struct{})}
+	loader := toolResultImageLoader{seen: make(map[string]os.FileInfo)}
 	if dir, sandbox := octool.SandboxExecRoot(result); sandbox {
 		if dir == "" {
 			return nil
@@ -194,10 +194,27 @@ func loadToolResultImages(result any) []toolResultImage {
 	return loader.images
 }
 
-// Strip only the workspace prefix. Root must resolve symlinks before ".."
-// and reject any traversal outside the workspace.
+// Remove redundant separators and "." inside a path. Keep the leading root
+// and any final directory requirement. Only os.Root may resolve "..".
+func compactSandboxMediaPath(path string) string {
+	const sep = string(filepath.Separator)
+	if !strings.Contains(path, sep+sep) && !strings.Contains(path, sep+"."+sep) {
+		return path
+	}
+	parts := strings.Split(path, sep)
+	kept := parts[:0]
+	for i, part := range parts {
+		if i > 0 && i < len(parts)-1 && (part == "" || part == ".") {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, sep)
+}
+
 func (l *toolResultImageLoader) workspacePath(path string) string {
 	const sep = string(filepath.Separator)
+	path = compactSandboxMediaPath(path)
 	for _, dir := range []string{l.root.Name(), l.canonicalRoot} {
 		if dir == "" {
 			continue
@@ -209,7 +226,6 @@ func (l *toolResultImageLoader) workspacePath(path string) string {
 		if !ok {
 			continue
 		}
-		rel = strings.TrimLeft(rel, sep)
 		if rel == "" || strings.HasSuffix(rel, sep) {
 			rel += "."
 		}
@@ -230,7 +246,10 @@ func (l *toolResultImageLoader) stat(path string) (string, os.FileInfo) {
 
 	// Root.Stat rejects absolute links. Translate an in-workspace target
 	// back to a relative name, then let the same root check it again.
-	link := sandboxMediaLink(l.root, path)
+	// A trailing slash is represented as "/.". Look up the link itself,
+	// but still require its target to be a directory.
+	name, dirOnly := strings.CutSuffix(path, string(filepath.Separator)+".")
+	link := sandboxMediaLink(l.root, name)
 	if !filepath.IsAbs(link) {
 		return "", nil
 	}
@@ -239,6 +258,9 @@ func (l *toolResultImageLoader) stat(path string) (string, os.FileInfo) {
 		return "", nil
 	}
 	info, _ = l.root.Stat(target)
+	if dirOnly && (info == nil || !info.IsDir()) {
+		return "", nil
+	}
 	return target, info
 }
 
@@ -261,8 +283,8 @@ func (l *toolResultImageLoader) readImage(
 	}
 	defer file.Close()
 	// A command can replace the entry between Stat and OpenFile.
-	info, err = file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxToolResultImageBytes+1))
@@ -288,14 +310,24 @@ func parseToolResultMediaPayload(
 	return payload, true
 }
 
-func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
-	// Equivalent spellings such as "./a.png" share a slot. A parent
-	// component can change the target when it follows a symlink.
-	key := path
-	if !strings.Contains(path, "..") {
-		key = filepath.Clean(path)
+// Equivalent paths may include ".." after a symlink. Compare file identity
+// after rooted lookup while keeping explicitly different attachment names.
+func (l *toolResultImageLoader) alreadyAttached(
+	path string, info os.FileInfo,
+) bool {
+	if l.root == nil || info == nil {
+		return false
 	}
-	if _, ok := l.seen[key]; ok {
+	for prev, file := range l.seen {
+		if os.SameFile(info, file) && filepath.Base(path) == filepath.Base(prev) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
+	if _, ok := l.seen[path]; ok {
 		return
 	}
 	format, image := toolResultImageFormat(path)
@@ -312,7 +344,7 @@ func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
 			return
 		}
 	}
-	if !image {
+	if !image || l.alreadyAttached(path, info) {
 		return
 	}
 
@@ -320,7 +352,7 @@ func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
 	// Host tools keep their existing candidate limit. Rejected sandbox
 	// entries must not displace readable images later in the directory.
 	if ok || l.root == nil {
-		l.seen[key] = struct{}{}
+		l.seen[path] = info
 	}
 	if ok {
 		l.images = append(l.images, toolResultImage{

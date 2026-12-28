@@ -147,22 +147,24 @@ func TestSandboxToolResultImageLinks(t *testing.T) {
 		root := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "sub/deeper"), 0o700))
 		require.NoError(t, os.Symlink("sub/deeper", filepath.Join(root, "redirect")))
-		writeTestFile(t, root, "frame.png", []byte("wrong"))
+		top := writeTestFile(t, root, "frame.png", []byte("top"))
 		writeTestFile(t, root, "sub/frame.png", []byte("target"))
 
 		// Keep ".." intact so the filesystem resolves redirect first.
 		rel := "redirect/../frame.png"
-		abs := root + "/" + rel
+		abs := root + "/.//" + rel
 		absolute := filepath.Join(root, "absolute.png")
 		relative := filepath.Join(root, "relative.png")
 		require.NoError(t, os.Symlink(abs, absolute))
 		require.NoError(t, os.Symlink(rel, relative))
 		in := mediaTestSandbox{root: root, output: "MEDIA: " + absolute +
-			"\nMEDIA: " + relative + "\nMEDIA: " + uploads.HostRef(abs)}.run(t)
+			"\nMEDIA: " + relative + "\nMEDIA: " + uploads.HostRef(abs) +
+			"\nMEDIA: " + top}.run(t)
 		require.Equal(t, []toolResultImage{
 			{Name: "absolute.png", Format: "png", Data: []byte("target")},
 			{Name: "relative.png", Format: "png", Data: []byte("target")},
 			{Name: "frame.png", Format: "png", Data: []byte("target")},
+			{Name: "frame.png", Format: "png", Data: []byte("top")},
 		}, loadToolResultImages(in.Result))
 	})
 
@@ -232,6 +234,65 @@ func TestSandboxToolResultImageLinks(t *testing.T) {
 		require.Equal(t, got, loadToolResultImages(in.Result))
 	})
 
+	t.Run("equivalent workspace prefixes", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "workspace")
+		writeTestFile(t, root, "first.png", []byte("first"))
+		writeTestFile(t, root, "second.png", []byte("second"))
+		writeTestFile(t, parent, "workspace-other/third.png", []byte("other"))
+		in := mediaTestSandbox{root: root, output: "MEDIA: " +
+			parent + "/./workspace/first.png\nMEDIA: " +
+			parent + "//workspace/second.png\nMEDIA: " +
+			parent + "/./workspace-other/third.png"}.run(t)
+		require.Equal(t, []toolResultImage{
+			{Name: "first.png", Format: "png", Data: []byte("first")},
+			{Name: "second.png", Format: "png", Data: []byte("second")},
+		}, loadToolResultImages(in.Result))
+	})
+
+	t.Run("equivalent parent paths share one slot", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o700))
+		want := []string{"a.png", "b.png", "c.png", "d.png", "e.png", "f.png"}
+		output := "MEDIA: " + root + "/sub/../a.png"
+		for _, name := range want {
+			output += "\nMEDIA: " + writeTestFile(t, root, name, []byte(name))
+		}
+		in := mediaTestSandbox{root: root, output: output}.run(t)
+		var names []string
+		for _, image := range loadToolResultImages(in.Result) {
+			names = append(names, image.Name)
+		}
+		require.Equal(t, want, names)
+	})
+
+	t.Run("absolute directory link with trailing separator", func(t *testing.T) {
+		root := t.TempDir()
+		file := writeTestFile(t, root, "frames/a.png", []byte("inside"))
+		link := filepath.Join(root, "album")
+		require.NoError(t, os.Symlink(filepath.Dir(file), link))
+		for _, suffix := range []string{"", "/", "/."} {
+			output := "MEDIA_DIR: " + link + suffix
+			in := mediaTestSandbox{root: root, output: output}.run(t)
+			require.Equal(t, []toolResultImage{
+				{Name: "a.png", Format: "png", Data: []byte("inside")},
+			}, loadToolResultImages(in.Result), "suffix %q", suffix)
+		}
+	})
+
+	t.Run("trailing separator still requires a workspace directory", func(t *testing.T) {
+		root := t.TempDir()
+		file := writeTestFile(t, root, "image.png", []byte("inside"))
+		outside := writeTestImage(t, "outside.png")
+		other := filepath.Join(root, "other")
+		link := filepath.Join(root, "file.png")
+		require.NoError(t, os.Symlink(filepath.Dir(outside), other))
+		require.NoError(t, os.Symlink(file, link))
+		in := mediaTestSandbox{root: root, output: "MEDIA_DIR: " + other +
+			"/\nMEDIA: " + link + "/\nMEDIA: " + file + "/"}.run(t)
+		require.Empty(t, loadToolResultImages(in.Result))
+	})
+
 	t.Run("unresolvable references keep the default receipt", func(t *testing.T) {
 		root := t.TempDir()
 		other := writeTestImage(t, "other.png")
@@ -267,9 +328,14 @@ func TestSandboxImageReadRechecksFileAfterLookup(t *testing.T) {
 	require.NotNil(t, info)
 
 	// Simulate the command replacing the file between lookup and open.
+	require.NoError(t, os.Rename(file, file+".old"))
+	writeTestFile(t, dir, "frame.png", []byte("replacement"))
+	_, ok := loader.readImage(name, info)
+	require.False(t, ok)
+
 	require.NoError(t, os.Remove(file))
 	require.NoError(t, os.Symlink(writeTestImage(t, "other.png"), file))
-	_, ok := loader.readImage(name, info)
+	_, ok = loader.readImage(name, info)
 	require.False(t, ok)
 
 	require.NoError(t, os.Remove(file))
