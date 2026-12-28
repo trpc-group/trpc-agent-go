@@ -310,8 +310,8 @@ func TestRunnerVideoCallLimitFinalization(t *testing.T) {
 			require.Len(t, requests, 3)
 			require.Equal(t, []string{"video_read:client"}, toolSummary(t, requests[1]["tools"]))
 			last := requests[2]
-			require.NotContains(t, last, "tools")
-			require.NotContains(t, last, "tool_choice")
+			require.JSONEq(t, string(requests[1]["tools"]), string(last["tools"]))
+			require.JSONEq(t, `"none"`, string(last["tool_choice"]))
 			require.NotContains(t, last, "parallel_tool_calls")
 			input := conversationItems(t, last["input"])
 			require.Equal(t, []string{"message:user", "reasoning", "video_metadata_call",
@@ -343,12 +343,84 @@ func TestRunnerVideoAtToolIterationLimit(t *testing.T) {
 	require.Empty(t, reader.calls)
 	requests := server.requests()
 	require.Len(t, requests, 2)
-	require.NotContains(t, requests[1], "tools")
+	require.Equal(t, []string{"function:render", "video_read:client"}, toolSummary(t, requests[0]["tools"]))
+	require.JSONEq(t, string(requests[0]["tools"]), string(requests[1]["tools"]))
+	require.JSONEq(t, `"none"`, string(requests[1]["tool_choice"]))
 	input := conversationItems(t, requests[1]["input"])
 	require.Equal(t, []string{"message:user", "function_call", "function_call_output", "message:user", "message:user"}, inputTypes(input))
 	require.Equal(t, "render1", input[2].CallID)
 	require.Contains(t, string(input[2].Output), "v1")
 	require.JSONEq(t, `[{"type":"input_video_reference","execution":"client","video_id":"v1"}]`, string(input[3].Content))
+}
+
+func TestRunnerHostedVideoFinalizesBeforeFirstRead(t *testing.T) {
+	server, srv := newSearchServer(t, messageOutput("answer", "not inspected"))
+	m := newSearchModel(srv, responses.WithHostedTools(responses.WebSearch{}))
+	a := llmagent.New("watch", llmagent.WithModel(m), llmagent.WithMaxLLMCalls(1),
+		llmagent.WithLLMCallLimitFinalization(""))
+	r := runner.NewRunner("watch", a)
+	defer r.Close()
+	user := model.NewUserMessage("inspect")
+	user.AddVideoFileID("file-demo")
+	events, failures := runSearch(t, r, user)
+	require.Empty(t, failures)
+	require.Equal(t, "not inspected", finalText(events))
+	requests := server.requests()
+	require.Len(t, requests, 1)
+	require.Equal(t, []string{"video_read:server", "web_search"}, toolSummary(t, requests[0]["tools"]))
+	require.JSONEq(t, `"none"`, string(requests[0]["tool_choice"]))
+	require.Contains(t, string(requests[0]["input"]), "file-demo")
+}
+
+func TestRunnerVideoFinalizationRejectsNewCalls(t *testing.T) {
+	for _, tc := range []struct{ name, output, want string }{
+		{"read", videoRead, "no matching client video reference"},
+		{"search", clientSearchRound, "tools are disabled"},
+		{"function", `[{"type":"function_call","call_id":"c","name":"weather","arguments":"{}"}]`, "tool calls are disabled"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				server, srv := newSearchServer(t, tc.output)
+				reader := &renderReader{}
+				executions := &searchExecutions{}
+				searches := 0
+				m := newSearchModel(srv, responses.WithClientVideoRead(reader),
+					responses.WithClientToolSearch(func(context.Context, *responses.ToolSearchRequest) ([]responses.ToolSearchEntry, error) {
+						searches++
+						return nil, nil
+					}))
+				callbacks := model.NewCallbacks().RegisterBeforeModel(
+					func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+						// The callback may restrict declarations but cannot force a call.
+						delete(args.Request.Tools, "unused")
+						args.Request.ExtraFields = map[string]any{"tool_choice": "required"}
+						return nil, nil
+					})
+				a := llmagent.New("review", llmagent.WithModel(m),
+					llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+					llmagent.WithTools([]tool.Tool{
+						executions.tool("weather", "Current weather.", "weather"),
+						executions.tool("unused", "Removed by the callback.", "unused"),
+					}),
+					llmagent.WithMaxLLMCalls(1),
+					llmagent.WithLLMCallLimitFinalization(""), llmagent.WithModelCallbacks(callbacks))
+				r := runner.NewRunner("review", a)
+				defer r.Close()
+				user := model.NewUserMessage("inspect")
+				user.AddVideoAssetID("v1")
+				_, failures := runSearch(t, r, user)
+				require.Contains(t, fmt.Sprint(failures), tc.want)
+				require.Empty(t, reader.calls)
+				require.Empty(t, executions.executed())
+				require.Zero(t, searches)
+				requests := server.requests()
+				require.Len(t, requests, 1)
+				require.JSONEq(t, `"none"`, string(requests[0]["tool_choice"]))
+				require.Equal(t, []string{"function:weather", "tool_search:client", "video_read:client"},
+					toolSummary(t, requests[0]["tools"]))
+			})
+		}
+	}
 }
 
 func TestRunnerAudioUserAndStructuredToolResult(t *testing.T) {

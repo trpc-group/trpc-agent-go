@@ -99,8 +99,8 @@ func readOutputItem(raw json.RawMessage) (nativeItem, error) {
 	return nativeItem{Type: typ, Raw: raw}, nil
 }
 
-// historyDeclaresTools checks the validated input only when removing top-level
-// tools. Keep provider records intact and disable their use for this request.
+// historyDeclaresTools checks whether the validated input supplies tools
+// even when the request has no top-level declarations.
 func historyDeclaresTools(messages []model.Message) bool {
 	for _, msg := range messages {
 		if msg.ProviderData == nil {

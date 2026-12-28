@@ -486,8 +486,8 @@ agent := llmagent.New(
 |--------|------|
 | `llmagent.WithMaxLLMCalls(n)` | 限制每次调用的 LLM 调用次数上限。当 `n > 0` 时生效，`n <= 0` 时不限制（默认）。 |
 | `llmagent.WithMaxToolIterations(n)` | 限制每次调用的工具迭代次数上限。当 `n > 0` 时生效，`n <= 0` 时不限制（默认）。 |
-| `llmagent.WithLLMCallLimitFinalization(instruction)` | 将 `WithMaxLLMCalls` 允许的最后一次调用用于不带工具的最终回复。 |
-| `llmagent.WithToolIterationLimitFinalization(instruction)` | 在 `WithMaxToolIterations` 允许的最后一轮完全由框架执行的工具调用之后请求一次不带工具的最终回复，前提是当前 invocation 和 LLM 调用预算仍允许下一次调用。 |
+| `llmagent.WithLLMCallLimitFinalization(instruction)` | 将 `WithMaxLLMCalls` 允许的最后一次调用用于生成最终回复，禁止再调用工具。 |
+| `llmagent.WithToolIterationLimitFinalization(instruction)` | 在 `WithMaxToolIterations` 允许的最后一轮完全由框架执行的工具调用之后请求最终回复，禁止再调用工具。当前运行和 LLM 调用预算必须允许下一次调用。 |
 
 **使用示例：**
 
@@ -500,7 +500,7 @@ agent := llmagent.New(
   llmagent.WithMaxLLMCalls(10),
   // 限制最多进行 5 轮工具调用迭代。
   llmagent.WithMaxToolIterations(5),
-  // 选择在两类上限处生成不带工具的收尾回复。
+  // 在两类上限处要求模型给出最终回复，禁止继续调用工具。
   // 空字符串表示使用框架默认 instruction。
   llmagent.WithLLMCallLimitFinalization(""),
   llmagent.WithToolIterationLimitFinalization(""),
@@ -517,7 +517,7 @@ agent := llmagent.New(
 - 工具迭代上限收尾要求达到上限的这一轮中所有工具调用都由框架执行。如果其中任何调用是 external tool，或被 `WithToolExecutionFilter` 延后给调用方执行，该回复仍会计入 `MaxToolIterations`，但当前运行会沿用 caller-executed tool 的既有生命周期并直接结束，不再发起收尾调用。调用方后续继续执行时会创建新的 invocation，并使用独立的限制计数。
 - `MaxLLMCalls` 始终是严格的外层硬预算，收尾调用也计入其中。因此组合使用工具上限收尾和 `WithMaxLLMCalls` 时，需要预留一次 LLM 调用。
 - 最后一次模型请求会在消息尾部追加一条临时 user instruction，而不会修改已有 system prompt。`BeforeModel` callback 可以看到该消息，但它不会作为真实 user event 发送或持久化。
-- 默认情况下，收尾期间框架会在 `BeforeModel` callback 前移除工具及强制工具选择字段，并在 callback 后再次清理。如果模型仍然返回工具调用，框架会拒绝该调用且不会执行工具。对于已验证支持 `tool_choice: "none"` 的 OpenAI 兼容端点，可通过 [模型配置](model.md#preserving-tools-during-call-limit-finalization) 保留工具定义并禁用调用，争取复用缓存。
+- 收尾时禁止执行新工具。当前模型决定 `BeforeModel` 回调能否看到工具定义。OpenAI Responses 默认保留定义并使用 `tool_choice: "none"` 禁用调用。Chat Completions 默认移除定义，兼容端点可通过[模型配置](model.md#preserving-tools-during-call-limit-finalization)选择保留。
 - 如果两个收尾策略在同一次 LLM 调用上同时满足条件，优先使用 LLM 上限对应的 instruction。
 - 两个限制相互独立，可以单独使用或组合使用。
 - 这些限制是每次调用级别的，不同的 `runner.Run()` 调用会各自独立计数。

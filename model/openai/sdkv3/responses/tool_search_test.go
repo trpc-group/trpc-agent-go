@@ -130,13 +130,18 @@ func TestToolSearchDisabledKeepsRequestsUnchanged(t *testing.T) {
 	searchWithHistory := captureRequest(t, &model.Request{Messages: append(user, history)}, WithHostedToolSearch())
 	requireJSONField(t, `[{"type":"tool_search"}]`, searchWithHistory.body["tools"])
 
-	m := New("gpt-5", WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
+	client := WithClientToolSearch(func(context.Context, *ToolSearchRequest) ([]ToolSearchEntry, error) {
 		return nil, nil
-	}))
+	})
 	ctx := imodelrequest.WithToolsDisabled(context.Background())
-	params, _, err := m.buildParams(ctx, &model.Request{Messages: user, Tools: marked})
-	require.NoError(t, err)
-	require.Empty(t, params.Tools, "a tool-free final response also disables client search")
+	req := &model.Request{Messages: user, Tools: marked}
+	for _, opt := range []Option{client, WithHostedToolSearch()} {
+		normal := captureRequest(t, req, opt).body
+		final := captureRequestWithContext(ctx, t, req, opt).body
+		require.NotEmpty(t, normal["tools"])
+		require.Equal(t, normal["tools"], final["tools"])
+		require.Equal(t, "none", final["tool_choice"])
+	}
 }
 
 func TestHostedToolSearchDeclaresDeferredToolsAndNamespaces(t *testing.T) {

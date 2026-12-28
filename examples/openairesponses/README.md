@@ -174,6 +174,12 @@ and client `video_read`. The model can read the clip only after
 keep both tools and send the requested frames and audio. The hosted
 `-file-id` mode runs without local tools.
 
+The example caps each run at ten model calls with `WithMaxLLMCalls(10)`.
+For client video, allow a call for each round of metadata or segment
+requests. To reserve the last call for an answer, add
+`llmagent.WithLLMCallLimitFinalization("")` to the agent options. That
+call keeps the tool declarations and cannot read another segment.
+
 The [example reader](media/clip.go) uses `ffprobe` and `ffmpeg` from `PATH`
 only for `-video`. Use a trusted, short, unrotated MP4 with timestamps
 starting at zero. The demo accepts clips up to 30 seconds, 64 MiB and

@@ -50,7 +50,8 @@ func TestClientVideoDeclarationBeforeFirstReference(t *testing.T) {
 	requireJSONField(t, `[{"type":"video_read","execution":"client"}]`, first["tools"])
 	require.Equal(t, plain["input"], first["input"])
 	final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req, reader).body
-	require.NotContains(t, final, "tools")
+	require.Equal(t, first["tools"], final["tools"])
+	require.Equal(t, "none", final["tool_choice"])
 }
 
 func TestClientVideoKeepsToolSearchDeclarationsStable(t *testing.T) {
@@ -68,6 +69,9 @@ func TestClientVideoKeepsToolSearchDeclarationsStable(t *testing.T) {
 	requireJSONField(t, `{"type":"web_search"}`, before[2])
 	req.Messages = append(req.Messages, videoRequest().Messages...)
 	require.Equal(t, before, captureRequest(t, req, opts...).body["tools"])
+	final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req, opts...).body
+	require.Equal(t, before, final["tools"])
+	require.Equal(t, "none", final["tool_choice"])
 }
 
 func TestVideoReferenceWire(t *testing.T) {
@@ -169,11 +173,34 @@ func TestServerVideoRejectsClientHandoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), tc.opt)
-			_, err := m.GenerateContent(t.Context(), &model.Request{Messages: []model.Message{user}, Tools: tc.tools})
-			require.ErrorContains(t, err, "client handoff")
+			for _, ctx := range []context.Context{t.Context(), modelrequest.WithToolsDisabled(t.Context())} {
+				_, err := m.GenerateContent(ctx, &model.Request{Messages: []model.Message{user}, Tools: tc.tools})
+				require.ErrorContains(t, err, "client handoff")
+			}
 		})
 	}
 	require.Zero(t, hits.Load())
+}
+
+func TestVideoSummaryKeepsOnlyRequiredDeclarationsAfterBudgetCut(t *testing.T) {
+	opts := []Option{WithClientVideoRead(&testVideoReader{}), WithHostedTools(WebSearch{})}
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("summarize")}}
+	dropped := modelrequest.WithSummaryGeneration(t.Context(), false)
+	got := captureRequestWithContext(dropped, t, req, opts...).body
+	require.NotContains(t, got, "tools")
+	require.NotContains(t, got, "tool_choice")
+
+	// A summary can lose its tool prefix while retaining video in the input.
+	req.Messages[0].AddVideoAssetID("v1")
+	got = captureRequestWithContext(dropped, t, req, opts...).body
+	requireJSONField(t, `[{"type":"video_read","execution":"client"}]`, got["tools"])
+	require.Equal(t, "none", got["tool_choice"])
+
+	fork := modelrequest.WithSummaryGeneration(t.Context(), true)
+	full := captureRequestWithContext(fork, t, req, opts...).body
+	require.Equal(t, captureRequest(t, req, opts...).body["tools"], full["tools"])
+	require.Equal(t, "none", full["tool_choice"])
+	require.Equal(t, got["input"], full["input"])
 }
 
 func TestToolVideoBatchStaysOnOriginalTurn(t *testing.T) {
@@ -277,7 +304,8 @@ func TestVideoReferencesWithoutReadsWhenToolsDisabled(t *testing.T) {
 		regular := captureRequest(t, req, WithClientVideoRead(&testVideoReader{})).body
 		final := captureRequestWithContext(ctx, t, req).body
 		require.Equal(t, regular["input"], final["input"])
-		require.NotContains(t, final, "tools")
+		require.Equal(t, regular["tools"], final["tools"])
+		require.Equal(t, "none", final["tool_choice"])
 		_, plan, err := New("gpt-5").buildParams(ctx, req)
 		require.NoError(t, err)
 		_, err = projectRequestResponse(decodeResponse(t, `{"status":"completed","output":[`+tc.call+`]}`), "gpt-5", plan)

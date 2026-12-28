@@ -175,7 +175,8 @@ func TestClientVideoFinalizationReplaysMetadataWithoutAuthorizingReads(t *testin
 	req := videoRequest()
 	req.Messages = append(req.Messages, videoResponse(metadataCall).Choices[0].Message)
 	unanswered := captureRequestWithContext(ctx, t, req).body
-	require.NotContains(t, unanswered, "tools")
+	requireJSONField(t, `[{"type":"video_read","execution":"client"}]`, unanswered["tools"])
+	require.Equal(t, "none", unanswered["tool_choice"])
 	requireJSONField(t, metadataCall, unanswered["input"].([]any)[1])
 
 	// A duration question can be answered from metadata alone.
@@ -199,7 +200,8 @@ func TestClientVideoFinalizationReplaysMetadataWithoutAuthorizingReads(t *testin
 	require.NoError(t, err)
 	req.Messages[len(req.Messages)-1].AddVideoAssetID("new-clip")
 	final := captureRequestWithContext(ctx, t, req).body
-	require.NotContains(t, final, "tools")
+	require.Equal(t, unanswered["tools"], final["tools"])
+	require.Equal(t, "none", final["tool_choice"])
 	input := final["input"].([]any)
 	requireJSONField(t, `{"type":"message","role":"user","content":[
 		{"type":"input_video_reference","execution":"client","video_id":"new-clip"}]}`, input[len(input)-1])
@@ -269,7 +271,8 @@ func TestHostedVideoReadReplay(t *testing.T) {
 			input := captureRequest(t, req).body["input"].([]any)
 			require.JSONEq(t, original, string(msg.ProviderData.Payload))
 			final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req).body
-			require.NotContains(t, final, "tools")
+			requireJSONField(t, `[{"type":"video_read","execution":"server"}]`, final["tools"])
+			require.Equal(t, "none", final["tool_choice"])
 			require.Equal(t, input, final["input"])
 			if !tc.replay {
 				require.Len(t, input, 2)

@@ -20,7 +20,6 @@ import (
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/responses"
-	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -269,9 +268,6 @@ func (p *toolPlan) searchExecutionKey(fn wireFunction) (string, error) {
 func (m *Model) planTools(ctx context.Context, request *model.Request) (*toolPlan, error) {
 	if m.toolSearch.mode == toolSearchClient && m.toolSearch.handler == nil {
 		return nil, errors.New("openai/responses: client tool search requires a handler")
-	}
-	if imodelrequest.ToolsDisabled(ctx) {
-		return &toolPlan{}, nil
 	}
 	if m.toolSearch.mode == toolSearchDisabled {
 		return plainToolPlan(request)

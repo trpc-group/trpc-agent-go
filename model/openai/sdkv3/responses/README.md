@@ -141,6 +141,14 @@ does not fetch or upload videos. For hosted reads, upload the file with
 organization must enable the [video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding).
 The adapter has no model allowlist.
 
+Send at most one `input_video_reference` per `AssetID` or `FileID` in each
+request, including retained history. If a user selects the same clip again,
+name the selection in the follow-up and reuse the existing reference. If
+the earlier reference has left the context, attach it again. Applications
+can inspect `BeforeModelArgs.Request.Messages` in a `BeforeModel` callback
+to make this decision on the current request. The adapter preserves user
+attachments as supplied. Use a new ID for a new cut.
+
 ### Application-managed video
 
 ```go
@@ -152,7 +160,7 @@ msg.AddVideoAssetID("render-v1")
 
 Register the model with `LLMAgent` and pass `msg` to `Runner.Run` as usual.
 With a non-nil reader, the adapter declares `video_read` in client mode
-from the first request with tools enabled, even on a text-only turn.
+from the first model request, even on a text-only turn.
 This keeps the tool list stable when a later message introduces an asset.
 A `FileID` selects server mode instead. Without a reader or a video
 reference, the adapter omits the video tool.
@@ -245,11 +253,13 @@ and its matching result if the interval, sampling parameters or media needed
 for replay are missing. It keeps the file reference, complete reads and
 diagnostic strings. The model can request another read of the file.
 
-When `LLMAgent` disables tools for a final answer at the model or tool
-iteration limit, the adapter keeps video references and available results
-in the input, even for videos the model never read. It omits `video_read`
-and rejects new reads. To inspect a new render, allow a model call with
-tools enabled before finalization.
+Budget for each client round trip. For example, requesting metadata,
+requesting a segment and answering from that segment take three model
+calls when performed separately. Generating or revising the clip can
+require more calls. The [finalization request](#call-limit-finalization)
+keeps `video_read`, the video references and any results already obtained.
+It cannot request another read. A clip returned just before finalization
+may still be unread.
 
 During recovery, `ProjectProviderDataWithRequest` can identify interrupted
 functions before the full history is available. The adapter checks video
@@ -291,10 +301,11 @@ llm := responses.New("gpt-5.4",
   each ordinary step. The provider validates values such as `SearchContextSize`.
 - A cache-safe summary fork keeps the parent's tool declarations for prefix
   caching and sets `tool_choice` to `"none"` to override forced searches.
-  If the summarizer drops tools to fit its input budget, the adapter also
-  omits hosted tools. Standalone summaries, including retries after context
-  overflow, and tool-free finalization omit top-level `tools`. If replayed
-  history still declares tools, the adapter sends `tool_choice: "none"`.
+  Standalone summaries, retries after context overflow and forks that drop
+  tools to fit the input budget omit optional declarations, including web
+  search. A video reference still needs its matching `video_read` declaration.
+  Any remaining tools, including those in history, are disabled with
+  `tool_choice: "none"`.
 - Disabling calls still leaves the retained declarations in the model input.
   The summarizer estimates request tools before the adapter adds hosted tools.
   Their token cost varies by model and endpoint. If needed, lower
@@ -377,11 +388,24 @@ callbacks := model.NewCallbacks().RegisterBeforeModel(
   starts a new choice without fields from the previous type. Combining the
   exact key and subpaths at the same level fails before HTTP. Model defaults
   must be valid even when a request overrides them.
-- During call-limit finalization, the adapter removes top-level tools and
-  overrides any forced choice. It keeps the original history. If
-  `additional_tools`, `tool_search_output`, or a `configuration_update`
-  with `tools.add` or `tools.replace` supplies tools, the adapter sets
-  `tool_choice` to `"none"` for this request. Otherwise it omits that field.
+
+### Call-limit finalization
+
+Enable finalization on the agent with `llmagent.WithLLMCallLimitFinalization`
+or `llmagent.WithToolIterationLimitFinalization` and a positive matching
+limit. Setting a limit alone keeps the existing hard stop. The final call
+counts toward `WithMaxLLMCalls`.
+
+Responses retains the tools selected for the final request, including
+functions, tool search, video reads and web search. `BeforeModel` callbacks
+still see the request tools. The adapter overrides forced choices with
+`tool_choice: "none"` and rejects new local calls. No additional model option
+is needed. A model wrapper must forward `PreservesToolsWhenDisabled() bool`
+to keep request tools visible to the flow.
+
+If only replayed items such as `additional_tools`, `tool_search_output` or
+`configuration_update` supply tools, the adapter still sends `"none"`.
+If neither the request nor its history declares tools, it omits `tool_choice`.
 
 ## Tool search
 

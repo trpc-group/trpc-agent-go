@@ -80,6 +80,12 @@ func (m *Model) Info() model.Info {
 	return model.Info{Name: m.name, ProviderDataProtocol: responseProvider}
 }
 
+// PreservesToolsWhenDisabled tells the flow to keep tool declarations during
+// call-limit finalization. The adapter disables calls with tool_choice=none.
+func (m *Model) PreservesToolsWhenDisabled() bool {
+	return true
+}
+
 // SupportsProviderHistory reports whether the adapter can replay native
 // history produced using protocol. The target service determines whether it
 // can use the replayed data.
@@ -141,18 +147,15 @@ func (m *Model) GenerateContent(
 	if err := validateRequest(request); err != nil {
 		return nil, err
 	}
-	// A hosted-only fork can have an empty request.Tools even when preserving
-	// the parent prefix. Use the summarizer's decision before planning tools.
-	preserveTools, summary := modelrequest.SummaryToolsFromContext(ctx)
-	if summary && !preserveTools {
+	// Summary requests cannot call tools, even when keeping a parent prefix.
+	if _, summary := modelrequest.SummaryToolsFromContext(ctx); summary {
 		ctx = modelrequest.WithToolsDisabled(ctx)
 	}
 	params, tools, err := m.buildParams(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	disabled := modelrequest.ToolsDisabled(ctx) || (summary && len(params.Tools) == 0)
-	reqOpts := m.requestOptions(request, disabled, summary)
+	reqOpts := m.requestOptions(request, params.Tools, modelrequest.ToolsDisabled(ctx))
 	paramsToEncode := params
 	// History is already validated by buildParams. Keep synchronous encoding
 	// errors for the remaining fields without serializing that history again.
@@ -218,7 +221,7 @@ func (m *Model) handleNonStreaming(
 	emit(projected)
 }
 
-func (m *Model) requestOptions(request *model.Request, disabled, summary bool) []option.RequestOption {
+func (m *Model) requestOptions(request *model.Request, tools []responses.ToolUnionParam, disabled bool) []option.RequestOption {
 	var opts []option.RequestOption
 	// A complete request choice is already in the typed parameters. Do not
 	// allow model-level JSON paths to patch it after serialization.
@@ -241,19 +244,21 @@ func (m *Model) requestOptions(request *model.Request, disabled, summary bool) [
 	for key, value := range request.Headers {
 		opts = append(opts, option.WithHeader(key, value))
 	}
-	// Apply these controls last so SDK options and extra fields cannot
-	// force a tool call during finalization or summary generation.
-	if disabled {
-		opts = append(opts, option.WithJSONDel("tools"), option.WithJSONDel("parallel_tool_calls"))
+	if !disabled {
+		return opts
+	}
+	// Restore only this request's declarations after SDK options and extra
+	// fields. Replayed items can also supply tools without a top-level list.
+	opts = append(opts, option.WithJSONDel("parallel_tool_calls"))
+	if len(tools) == 0 {
+		opts = append(opts, option.WithJSONDel("tools"))
 		if !historyDeclaresTools(request.Messages) {
 			return append(opts, option.WithJSONDel(extraFieldToolChoice))
 		}
+	} else {
+		opts = append(opts, option.WithJSONSet("tools", tools))
 	}
-	if disabled || summary {
-		// History and cache-safe forks can still supply tool definitions.
-		opts = append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
-	}
-	return opts
+	return append(opts, option.WithJSONSet(extraFieldToolChoice, "none"))
 }
 
 // Skip disabled tool controls before encoding and avoid applying typed

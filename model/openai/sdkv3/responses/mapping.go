@@ -112,12 +112,27 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	plan, err := m.planTools(ctx, request)
-	if err != nil {
-		return responses.ResponseNewParams{}, nil, err
+	// Finalization keeps the normal tool selection. A summary can explicitly
+	// drop optional tools to fit its budget, including model-level tools.
+	preserve, summary := modelrequest.SummaryToolsFromContext(ctx)
+	keepTools := !summary || preserve
+	var plan *toolPlan
+	if keepTools {
+		plan, err = m.planTools(ctx, request)
+		if err != nil {
+			return responses.ResponseNewParams{}, nil, err
+		}
+	} else {
+		plan = &toolPlan{videos: &videoSources{}}
 	}
-	if err := m.planVideo(ctx, plan, calls.sources); err != nil {
-		return responses.ResponseNewParams{}, nil, err
+	// A retained video reference always requires a matching declaration.
+	if keepTools || calls.sources.execution != "" {
+		if err := m.planVideo(ctx, plan, calls.sources); err != nil {
+			return responses.ResponseNewParams{}, nil, err
+		}
+	}
+	if keepTools {
+		plan.params = append(plan.params, m.hostedTools.params...)
 	}
 	params, err := m.buildRequestParams(ctx, request, items, plan)
 	if err != nil {
@@ -163,13 +178,12 @@ func (m *Model) buildRequestParams(
 		}
 		params.Text.Format = format
 	}
-	// A tool-free finalization must also suppress model-level declarations
-	// and forced choices, which are absent from request.Tools.
+	if len(plan.params) > 0 {
+		params.Tools = plan.params
+	}
+	// The final SDK options override any forced choice on a disabled call.
 	if modelrequest.ToolsDisabled(ctx) {
 		return params, nil
-	}
-	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
-		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err

@@ -70,11 +70,12 @@ func WithBaseURL(url string) Option {
 	}
 }
 
-// WithClientVideoRead declares the client video tool from the first request
-// with tools enabled, even before a video is attached. An explicit FileID
+// WithClientVideoRead declares the client video tool from the first model
+// request, even before a video is attached. An explicit FileID
 // selects hosted reads instead. Client reads require store=false and a
 // matching model.Video.AssetID in the request. The reader must authorize
-// each access. The last reader wins. Passing nil disables client reads.
+// each access. Call-limit finalization retains the declaration but prevents
+// new reads. The last reader wins. Passing nil disables client reads.
 func WithClientVideoRead(reader video.Reader) Option {
 	if isNilToolValue(reader) {
 		reader = nil

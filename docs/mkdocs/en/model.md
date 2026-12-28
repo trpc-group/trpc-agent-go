@@ -73,10 +73,13 @@ When the agent reaches the limit and enters finalization, it asks the model for
 an answer based on the results so far. If the model still returns a tool call,
 the framework rejects it.
 
-- By default, the final request omits tool definitions (`tools`).
-- With this option enabled, the final request builds `tools` as usual and sends
-  `tool_choice: "none"`. Keeping the definitions can help reuse the prompt cache
-  from earlier requests.
+- **Responses API** keeps the tools selected for the final request and sends
+  `tool_choice: "none"` by default. No extra model option is needed. This
+  also applies when only history declares tools. Without declarations in
+  either place, the adapter omits `tool_choice`.
+- **Chat Completions** omits tool definitions (`tools`) by default. The
+  `openai.WithPreserveToolsWhenDisabled(true)` option below keeps them
+  and sends `tool_choice: "none"` to help reuse the prompt cache.
 
 Verify that your model and endpoint honor `tool_choice: "none"` before enabling
 the option.
@@ -2449,7 +2452,7 @@ msg.AddVideoAssetID("render-v1")
 ```
 
 With a non-nil reader, `WithClientVideoRead` declares `video_read` in client
-mode from the first request with tools enabled, even before a user or tool
+mode from the first model request, even before a user or tool
 provides a video. This keeps the tool list stable when a video arrives.
 Each read requires a matching structured `AssetID` in the request and
 authorization by the reader. A `FileID` selects hosted reads instead.
@@ -2470,11 +2473,20 @@ message. If you send a new message instead, the adapter forwards unanswered
 client video calls without retrying them or adding results. The provider
 may reject this history. Client tool search still requires a matching result.
 
+Attach each `AssetID` or `FileID` only once per request, including retained
+history. For example, after attaching cuts A and B, ask to shorten cut A
+by name. Attach A again if its reference has left the context. Applications
+can inspect `args.Request.Messages` in a `BeforeModel` callback and edit
+a copy for this request based on the user's selection. The adapter preserves
+user attachments as supplied. Use a new ID for a new cut.
+
 With `llmagent.WithLLMCallLimitFinalization` or
 `llmagent.WithToolIterationLimitFinalization`, the finalization request
-keeps video references and available results, even for videos the model
-never read. Tools are disabled for this request. Allow a model call with
-tools enabled to inspect new renders before finalization.
+keeps the `video_read` declaration, references and available results.
+It sets `tool_choice: "none"` to prevent new reads. In client mode, separate
+requests for metadata, a segment and a final answer use three model calls.
+Generating and revising the clip can require more calls. Finalization counts
+toward `MaxLLMCalls`. A clip returned just before the final call may be unread.
 
 A render tool can return a versioned reference when the asset is ready
 and authorized.
@@ -2617,11 +2629,11 @@ shows how to read them with `-web-search`. Web search does not produce local
 Use a root module that recognizes `web_search_call` for both new and saved messages.
 
 A cache-safe summary fork keeps tool definitions for prefix caching and sets
-`tool_choice` to `"none"`, overriding any forced search. If the fork drops tools
-to fit the input budget, the adapter also omits hosted tools. Standalone summaries
-and retries after a context overflow omit top-level tools. If the replayed
-history still declares tools, these requests and call-limit finalization
-send `tool_choice: "none"` while preserving the history.
+`tool_choice` to `"none"`, overriding any forced search. Standalone summaries,
+retries after a context overflow and forks that drop tools to fit the budget
+omit optional tools such as web search. A retained video reference requires
+its matching `video_read` declaration. If the request or its history still
+declares tools, the adapter sends `tool_choice: "none"`.
 
 The [summary input budget](session/summary.md) excludes hosted tools added by the
 adapter. Retained definitions can consume context even with `tool_choice: "none"`.

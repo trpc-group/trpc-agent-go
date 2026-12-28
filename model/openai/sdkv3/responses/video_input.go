@@ -175,16 +175,13 @@ func (m *Model) checkClientVideoStore() error {
 }
 
 func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSources) error {
-	if modelrequest.ToolsDisabled(ctx) {
-		// Keep all references in input but authorize no new reads. A nil source
-		// set would skip reference checks during response projection.
-		plan.videos = &videoSources{}
-		if sources.execution == executionClient {
-			return m.checkClientVideoStore()
-		}
-		return nil
-	}
 	plan.videos = sources
+	disabled := modelrequest.ToolsDisabled(ctx)
+	if disabled {
+		// Keep the declaration but authorize no new reads. A nil source set
+		// would skip reference checks during response projection.
+		plan.videos = &videoSources{}
+	}
 	// Declare the capability without adding any authorized video sources.
 	execution := sources.execution
 	switch execution {
@@ -194,7 +191,12 @@ func (m *Model) planVideo(ctx context.Context, plan *toolPlan, sources *videoSou
 		}
 		execution = executionClient
 	case executionClient:
-		if err := m.checkClientVideo(ctx); err != nil {
+		if disabled {
+			// Replaying client video history needs no active reader.
+			if err := m.checkClientVideoStore(); err != nil {
+				return err
+			}
+		} else if err := m.checkClientVideo(ctx); err != nil {
 			return err
 		}
 	case executionServer:

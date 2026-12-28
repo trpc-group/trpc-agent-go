@@ -541,8 +541,8 @@ To prevent Agents from entering infinite loops or consuming excessive resources,
 |---------------|-------------|
 | `llmagent.WithMaxLLMCalls(n)` | Limits the maximum number of LLM calls per invocation. Takes effect when `n > 0`; no limit when `n <= 0` (default). |
 | `llmagent.WithMaxToolIterations(n)` | Limits the maximum number of tool-call iterations per invocation. Takes effect when `n > 0`; no limit when `n <= 0` (default). |
-| `llmagent.WithLLMCallLimitFinalization(instruction)` | Uses the last call allowed by `WithMaxLLMCalls` for a tool-free final response. |
-| `llmagent.WithToolIterationLimitFinalization(instruction)` | Requests a tool-free final response after the last fully framework-executed iteration allowed by `WithMaxToolIterations`, if the current invocation and LLM-call budget permit another call. |
+| `llmagent.WithLLMCallLimitFinalization(instruction)` | Uses the last call allowed by `WithMaxLLMCalls` for a final response with tool calls disabled. |
+| `llmagent.WithToolIterationLimitFinalization(instruction)` | Requests a final response with tool calls disabled after the last fully framework-executed iteration allowed by `WithMaxToolIterations`, if the current invocation and LLM-call budget permit another call. |
 
 **Usage Example:**
 
@@ -555,7 +555,7 @@ agent := llmagent.New(
   llmagent.WithMaxLLMCalls(10),
   // Limit to at most 5 tool-call iterations.
   llmagent.WithMaxToolIterations(5),
-  // Opt in to graceful, tool-free final responses at both limits.
+  // Request final answers with tool calls disabled at both limits.
   // An empty string selects the framework's default instruction.
   llmagent.WithLLMCallLimitFinalization(""),
   llmagent.WithToolIterationLimitFinalization(""),
@@ -572,7 +572,7 @@ agent := llmagent.New(
 - Tool-limit finalization requires every tool call in the limit-reaching iteration to be framework-executed. If any call is external or deferred by `WithToolExecutionFilter`, the response still counts toward `MaxToolIterations`, but the current run follows the existing caller-executed lifecycle and ends without a finalization call. A later caller continuation is a new invocation with independent limits.
 - `MaxLLMCalls` remains a strict outer budget. Finalization calls count toward it, so reserve an LLM call when combining tool-limit finalization with `WithMaxLLMCalls`.
 - For the final model request, the instruction is appended as a transient tail user message without changing the existing system prompt. It is visible to before-model callbacks but is not emitted or persisted as a user event.
-- By default, finalization removes tools and forced tool-choice fields before before-model callbacks and scrubs them again after callbacks. Verified OpenAI-compatible endpoints can instead retain tool definitions with `tool_choice: "none"`; see [model configuration](model.md#preserving-tools-during-call-limit-finalization). If a tool call is still produced, the framework rejects it without executing the tool.
+- Finalization prevents new tool calls. The selected model determines whether `BeforeModel` callbacks see tool definitions. OpenAI Responses keeps them by default and sends `tool_choice: "none"`. Chat Completions removes them by default. See [model configuration](model.md#preserving-tools-during-call-limit-finalization) to retain them on compatible endpoints.
 - If both finalization policies become eligible on the same LLM call, the LLM-limit instruction takes precedence.
 - Both limits are independent and can be used separately or together.
 - These limits are per-invocation; different `runner.Run()` calls maintain independent counts.
