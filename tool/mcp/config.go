@@ -87,7 +87,8 @@ type ConnectionConfig struct {
 
 // SessionReconnectConfig configures bounded recovery of confirmed stateful HTTP
 // session rejection and locally unavailable clients before request dispatch.
-// Ambiguous operation failures do not authorize replay or session replacement.
+// Ambiguous operation failures do not authorize replay or immediate replacement;
+// they may require validation by a later independent operation.
 type SessionReconnectConfig struct {
 	// EnableAutoReconnect enables session recovery for operations safe to retry.
 	// The zero value disables recovery.
@@ -167,25 +168,38 @@ func WithSessionTermination(timeout time.Duration) ToolSetOption {
 }
 
 // WithSessionReconnect enables bounded session recovery; maxAttempts is clamped
-// to 1-10. Recovery is disabled by default. For Streamable HTTP (including
-// streamable_http), tools/call and tools/list may retry after a confirmed HTTP
-// 404 on a single request carrying the current nonempty session ID. Local nil
-// or disconnected clients can be restored before dispatch.
-// A failed shared initialization consumes an attempt; a caller whose context
-// remains live can continue within its remaining recovery budget.
+// to 1-10, and recovery is disabled by default. Streamable HTTP tools/call and
+// tools/list may retry after a confirmed HTTP 404 on one outgoing request
+// carrying the current nonempty session ID. Local nil or disconnected clients
+// can also be restored before dispatch.
 //
-// EOF, resets, response loss, and business/session keyword errors do not trigger
-// replacement or replay, including on SSE and STDIO. A failed tool may have
-// executed; inspect remote effects before deciding to invoke it again.
-// Result-decoding failures report execution uncertainty and retain SDK causes.
-// A later independent call can restore a locally disconnected client or recover
-// its own confirmed session rejection; it does not retry the failed invocation.
-// SDK v0.0.21 does not synchronize SSE stream closure with GetState, so later
-// SSE calls may remain unable to recover until the SDK provides that evidence.
-// Classification depends on SDK v0.0.21 legacy HTTP status error structure and
-// outgoing HTTP traces. Missing evidence fails closed. Custom HTTP handlers must
-// faithfully report responses; handlers, SDK retries, and application/model
-// retries remain independently configured and can execute a tool more than once.
+// A multi-write 404, including one after a 307/308 redirect or handler retry,
+// does not authorize replay of a tool call. It marks that client generation for
+// validation. A later independent tool call first sends a read-only tools/list
+// probe; only a confirmed 404 on that probe authorizes session replacement.
+// A later tools/list performs validation itself without an extra probe.
+// Without a pending validation mark, a multi-write tools/list 404 also returns
+// an error and marks the generation, including when invoked by Init or Tools.
+// Tools retains its cached tools on refresh failure. Successful initialization
+// resets the mark; a multi-write 404 on a new generation requires another
+// independent validation even when reconnection attempts remain.
+// Concurrent calls own their probes and contexts; replacement is serialized.
+// Recovery on all transports reuses an initialized newer client unless the SDK
+// reports it disconnected, independently of session termination settings.
+// Validation updates do not wait for unrelated RPCs.
+// Validation and the tool call use the same reconnection budget. Failed
+// initialization consumes an attempt, and caller cancellation stops recovery.
+//
+// EOF, resets, response loss, HTTP 500, and business/session keyword errors do
+// not authorize replacement or replay, including on SSE and STDIO. Potentially
+// dispatched tool failures retain SDK causes and report execution uncertainty;
+// inspect remote effects before invoking the tool again. SDK v0.0.21 does not
+// synchronize SSE stream closure with GetState, which limits later SSE recovery.
+// Classification relies on SDK v0.0.21 legacy HTTP status errors and HTTP traces.
+// Every written request must carry the current session ID exactly once; missing,
+// changed, duplicate, or unobservable headers fail closed. Custom HTTP handlers
+// must faithfully report responses. Independently configured SDK, handler, and
+// application/model retries can still execute a tool more than once.
 func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Clamp to valid range
