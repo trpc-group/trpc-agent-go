@@ -1935,7 +1935,7 @@ func (r *runner) processSingleAgentEvent(
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
 
 	// Append qualifying events to session and trigger summarization.
-	persisted, shouldForwardEvent, receiptPayload := r.persistAgentEventForLoop(
+	persisted, confirmed, shouldForwardEvent, receiptPayload := r.persistAgentEventForLoop(
 		ctx,
 		loop,
 		persistSession,
@@ -1943,7 +1943,8 @@ func (r *runner) processSingleAgentEvent(
 		steerReceipt,
 		shouldForwardEvent,
 	)
-	if deferStateFallbackCapture && steer.Err(loop.invocation) == nil {
+	if deferStateFallbackCapture && steer.Err(loop.invocation) == nil &&
+		(!r.shouldPersistEvent(agentEvent) || confirmed) {
 		r.captureCompletionFallback(loop, agentEvent)
 	}
 	if !excludeRootCompletion {

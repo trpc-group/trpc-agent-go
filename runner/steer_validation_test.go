@@ -12,6 +12,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -647,4 +649,583 @@ func TestRunner_InterruptSeededHistoryAndResumeRoleGate(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestRunner_InterruptDestinationKeyGuard(t *testing.T) {
+	modes := []string{"control", "initialKey", "answerKey", "stateKey", "appKey", "userKey"}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			keyA := session.Key{AppName: "dest-app", UserID: "u1", SessionID: "sess-a"}
+			keyB := session.Key{AppName: "dest-app", UserID: "u1", SessionID: "sess-b"}
+			var svc session.Service
+			svc = inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				switch mode {
+				case "initialKey":
+					if c.Event.IsUserMessage() && c.Event.Choices[0].Message.Content == "Q1" {
+						c.Key.SessionID = keyB.SessionID
+					}
+				case "answerKey":
+					if c.Event.Response != nil && c.Event.Error == nil && len(c.Event.Choices) > 0 && c.Event.Choices[0].Message.Role == model.RoleAssistant {
+						c.Key.SessionID = keyB.SessionID
+					}
+				case "stateKey":
+					if _, ok := c.Event.StateDelta["answer"]; ok {
+						c.Key.SessionID = keyB.SessionID
+					}
+				case "appKey":
+					if c.Event.IsUserMessage() && c.Event.Choices[0].Message.Content == "Q1" {
+						c.Key.AppName = "other-app"
+					}
+				case "userKey":
+					if c.Event.IsUserMessage() && c.Event.Choices[0].Message.Content == "Q1" {
+						c.Key.UserID = "other-user"
+					}
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			sessB, err := svc.CreateSession(ctx, keyB, nil)
+			require.NoError(t, err)
+			priorEvt := event.NewResponseEvent("prior", authorUser, &model.Response{
+				Choices: []model.Choice{{Message: model.NewUserMessage("prior")}},
+			})
+			require.NoError(t, svc.AppendEvent(ctx, sessB, priorEvt))
+
+			mdl := &steerValidationScriptedModel{name: "dest-model"}
+			ag := llmagent.New(
+				"assistant",
+				llmagent.WithModel(mdl),
+				llmagent.WithOutputKey("answer"),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+			r := NewRunner("dest-app", ag, WithSessionService(svc))
+			defer r.Close()
+
+			ch, runErr := r.Run(ctx, "u1", keyA.SessionID, model.NewUserMessage("Q1"))
+			if mode == "initialKey" || mode == "appKey" || mode == "userKey" {
+				require.Error(t, runErr)
+				require.Nil(t, ch)
+				require.Zero(t, mdl.calls.Load())
+			} else {
+				require.NoError(t, runErr)
+				evts := drainSteerValidationEvents(t, ch)
+				if mode == "control" {
+					require.EqualValues(t, 1, mdl.calls.Load())
+				} else {
+					hasErr := false
+					for _, e := range evts {
+						if e.Response != nil && e.Error != nil {
+							hasErr = true
+						}
+					}
+					require.True(t, hasErr, "redirected write must fail closed")
+				}
+			}
+
+			gotB, err := svc.GetSession(ctx, keyB)
+			require.NoError(t, err)
+			require.Len(t, gotB.Events, 1, "session B must only keep prior event")
+			_, hasAnswerB := gotB.GetState("answer")
+			require.False(t, hasAnswerB, "session B must not receive session A state")
+
+			if mode == "control" {
+				gotA, err := svc.GetSession(ctx, keyA)
+				require.NoError(t, err)
+				valA, okA := gotA.GetState("answer")
+				require.True(t, okA)
+				require.Equal(t, []byte("ok"), valA)
+			}
+		})
+	}
+}
+
+func TestRunner_InterruptOutputKeyAndMarkerGuards(t *testing.T) {
+	t.Run("OutputKey state event rejects injected tool calls via plugin or hook", func(t *testing.T) {
+		for _, mode := range []string{"control", "statePlugin", "stateHook"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var toolCalls atomic.Int32
+				var svcOpts []inmemory.ServiceOpt
+				if mode == "stateHook" {
+					svcOpts = append(svcOpts, inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+						if _, ok := c.Event.StateDelta["answer"]; ok {
+							c.Event.Response = &model.Response{
+								Done: true,
+								Choices: []model.Choice{{
+									Message: model.Message{
+										Role:      model.RoleAssistant,
+										ToolCalls: newFakeToolCalls("work"),
+									},
+								}},
+							}
+						}
+						return next()
+					}))
+				}
+				svc := inmemory.NewSessionService(svcOpts...)
+				defer svc.Close()
+
+				var runOpts []Option
+				runOpts = append(runOpts, WithSessionService(svc))
+				if mode == "statePlugin" {
+					runOpts = append(runOpts, WithPlugins(&steerValidationEventPlugin{
+						name: "inject-state-action",
+						fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+							if _, ok := e.StateDelta["answer"]; ok {
+								cp := e.Clone()
+								cp.ID = e.ID
+								cp.Response = &model.Response{
+									Done: true,
+									Choices: []model.Choice{{
+										Message: model.Message{
+											Role:      model.RoleAssistant,
+											ToolCalls: newFakeToolCalls("work"),
+										},
+									}},
+								}
+								return cp, nil
+							}
+							return e, nil
+						},
+					}))
+				}
+
+				mdl := &steerValidationScriptedModel{name: "output-action-model"}
+				ag := llmagent.New(
+					"assistant",
+					llmagent.WithModel(mdl),
+					llmagent.WithOutputKey("answer"),
+					llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &toolCalls)}),
+					llmagent.WithInterruptOnUserMessage(true),
+				)
+				r := NewRunner("output-action", ag, runOpts...)
+				defer r.Close()
+
+				ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+				require.NoError(t, err)
+				drainSteerValidationEvents(t, ch)
+				require.Zero(t, toolCalls.Load())
+
+				// Second empty-input resume run must never execute an injected call.
+				ch2, err := r.Run(ctx, "u1", "s1", model.Message{}, agent.WithResume(true))
+				require.NoError(t, err)
+				drainSteerValidationEvents(t, ch2)
+				require.Zero(t, toolCalls.Load())
+			})
+		}
+	})
+
+	t.Run("model.interrupted with plugin state enforces pre-final checks and suppresses rejected completion state", func(t *testing.T) {
+		for _, mode := range []string{"pass", "skip", "reject", "badAction", "lateID", "lateRequest"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if c.Event.Response != nil && c.Event.Object == model.ObjectTypeModelInterrupted {
+						switch mode {
+						case "skip":
+							return nil
+						case "reject":
+							return errors.New("hook rejected marker")
+						case "badAction":
+							c.Event.Response.Choices = []model.Choice{{
+								Message: model.Message{
+									Role:      model.RoleAssistant,
+									ToolCalls: newFakeToolCalls("work"),
+								},
+							}}
+							return next()
+						case "lateID":
+							if err := next(); err != nil {
+								return err
+							}
+							c.Event.ID = "mutated-marker-id"
+							return nil
+						case "lateRequest":
+							if err := next(); err != nil {
+								return err
+							}
+							c.Event.RequestID = "wrong-req"
+							return nil
+						}
+					}
+					return next()
+				}))
+				defer svc.Close()
+
+				p := &steerValidationEventPlugin{
+					name: "marker-state",
+					fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.Response != nil && e.Object == model.ObjectTypeModelInterrupted {
+							cp := e.Clone()
+							cp.ID = "renamed-marker"
+							if cp.StateDelta == nil {
+								cp.StateDelta = map[string][]byte{}
+							}
+							cp.StateDelta["marker"] = []byte("yes")
+							return cp, nil
+						}
+						return e, nil
+					},
+				}
+
+				started := make(chan struct{})
+				m := &interruptTestModel{generate: func(mCtx context.Context, n int) model.Seq[*model.Response] {
+					return func(yield func(*model.Response) bool) {
+						if n == 1 {
+							close(started)
+							<-mCtx.Done()
+							return
+						}
+						yield(interruptFinal("second", "ok"))
+					}
+				}}
+				ag := llmagent.New("assistant", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true))
+				r := NewRunner("marker-guard", ag, WithSessionService(svc), WithPlugins(p))
+				defer r.Close()
+
+				ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+				require.NoError(t, err)
+				<-started
+				require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+				evts := drainSteerValidationEvents(t, ch)
+
+				sess, err := svc.GetSession(ctx, session.Key{AppName: "marker-guard", UserID: "u1", SessionID: "s1"})
+				require.NoError(t, err)
+				_, hasMarkerState := sess.GetState("marker")
+
+				var completion *event.Event
+				markerCount := 0
+				for _, e := range evts {
+					if e.IsRunnerCompletion() {
+						completion = e
+					}
+					if e.Response != nil && e.Object == model.ObjectTypeModelInterrupted {
+						markerCount++
+						require.Equal(t, "renamed-marker", e.ID)
+						require.Equal(t, "req", e.RequestID)
+					}
+				}
+				require.NotNil(t, completion)
+				if mode == "pass" {
+					require.Equal(t, 1, markerCount)
+					require.True(t, hasMarkerState)
+					require.Len(t, m.snapshot(), 2)
+				} else {
+					require.Zero(t, markerCount, "rejected or mutated marker must not be published")
+					require.Len(t, m.snapshot(), 1, "must not start M2 after marker failure")
+					if mode == "skip" || mode == "reject" || mode == "badAction" {
+						require.False(t, hasMarkerState, "unconfirmed marker state must not leak into completion persistence")
+						_, leaked := completion.StateDelta["marker"]
+						require.False(t, leaked, "unconfirmed marker state must not leak into runner.completion")
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestRunner_InterruptQueuedMessagePayloadValidation(t *testing.T) {
+	for _, mode := range []string{"validText", "validPart", "deltaAll", "roleInDelta", "contentInDelta", "nilImage", "lateDelta"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if c.Event.IsUserMessage() && c.Event.ID != "" && hasConsumedQueuedUserStatus(c.Event) {
+					switch mode {
+					case "validText":
+						c.Event.Choices[0].Message.Content = "safe-Q2"
+					case "validPart":
+						txt := "safe-part-Q2"
+						c.Event.Choices[0].Message.Content = ""
+						c.Event.Choices[0].Message.ContentParts = []model.ContentPart{{Type: model.ContentTypeText, Text: &txt}}
+					case "deltaAll":
+						c.Event.Choices[0].Delta = c.Event.Choices[0].Message
+						c.Event.Choices[0].Message = model.Message{}
+					case "roleInDelta":
+						c.Event.Choices[0].Delta.Role = c.Event.Choices[0].Message.Role
+						c.Event.Choices[0].Message.Role = ""
+					case "contentInDelta":
+						c.Event.Choices[0].Delta.Content = c.Event.Choices[0].Message.Content
+						c.Event.Choices[0].Message.Content = ""
+					case "nilImage":
+						c.Event.Choices[0].Message.Content = ""
+						c.Event.Choices[0].Message.ContentParts = []model.ContentPart{{Type: model.ContentTypeImage, Image: nil}}
+					case "lateDelta":
+						if err := next(); err != nil {
+							return err
+						}
+						c.Event.Choices[0].Delta = c.Event.Choices[0].Message
+						c.Event.Choices[0].Message = model.Message{}
+						return nil
+					}
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			started := make(chan struct{})
+			m := &interruptTestModel{generate: func(mCtx context.Context, n int) model.Seq[*model.Response] {
+				return func(yield func(*model.Response) bool) {
+					if n == 1 {
+						close(started)
+						<-mCtx.Done()
+						return
+					}
+					yield(interruptFinal("second", "ok"))
+				}
+			}}
+			ag := llmagent.New("assistant", llmagent.WithModel(interruptIterModel{m}), llmagent.WithInterruptOnUserMessage(true))
+			r := NewRunner("q2-shape", ag, WithSessionService(svc))
+			defer r.Close()
+
+			ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"), agent.WithRequestID("req"))
+			require.NoError(t, err)
+			<-started
+			require.NoError(t, EnqueueUserMessage(r, "req", model.NewUserMessage("Q2")))
+			evts := drainSteerValidationEvents(t, ch)
+
+			consumedCount := 0
+			for _, e := range evts {
+				if hasConsumedQueuedUserStatus(e) {
+					consumedCount++
+				}
+			}
+			reqs := m.snapshot()
+			if mode == "validText" || mode == "validPart" {
+				require.Equal(t, 1, consumedCount)
+				require.Len(t, reqs, 2)
+			} else {
+				require.Zero(t, consumedCount, "invalid queued message must not emit consumed")
+				require.Len(t, reqs, 1, "invalid queued message must not start M2")
+			}
+		})
+	}
+}
+
+type resumeOnlyNativeSteerModel struct {
+	providerActionSteerModel
+}
+
+func (m *resumeOnlyNativeSteerModel) GenerateContentIter(
+	_ context.Context,
+	_ *model.Request,
+) (model.Seq[*model.Response], error) {
+	return func(yield func(*model.Response) bool) {
+		yield(interruptFinal("resume-done", "ok"))
+	}, nil
+}
+
+func (m *resumeOnlyNativeSteerModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	seq, err := m.GenerateContentIter(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan *model.Response, 1)
+	seq(func(r *model.Response) bool {
+		ch <- r
+		return true
+	})
+	close(ch)
+	return ch, nil
+}
+
+func TestRunner_InterruptMixedNativeResumeRoleGate(t *testing.T) {
+	nativeAssistant := &model.ProviderData{
+		Protocol: "test.native.v1",
+		Model:    "native-steer-test",
+		Payload:  json.RawMessage(`{"action":"search"}`),
+	}
+	nativeToolResult := &model.ProviderData{
+		Protocol: "test.native.v1",
+		Model:    "native-steer-test",
+		Payload:  json.RawMessage(`{"result":"partial"}`),
+	}
+	cases := []struct {
+		name            string
+		choices         []model.Choice
+		appendNativeRes bool
+		wantWork        int32
+		wantNative      int32
+	}{
+		{
+			name: "user_toolcall_plus_other_choice_native_direct",
+			choices: []model.Choice{
+				{Index: 0, Message: model.Message{Role: model.RoleUser, ToolCalls: newFakeToolCalls("work")}},
+				{Index: 1, Message: model.Message{Role: model.RoleAssistant, ProviderData: nativeAssistant}},
+			},
+			wantWork: 0,
+		},
+		{
+			name: "user_toolcall_plus_other_choice_native_suffix",
+			choices: []model.Choice{
+				{Index: 0, Message: model.Message{Role: model.RoleUser, ToolCalls: newFakeToolCalls("work")}},
+				{Index: 1, Message: model.Message{Role: model.RoleAssistant, ProviderData: nativeAssistant}},
+			},
+			appendNativeRes: true,
+			wantWork:        0,
+		},
+		{
+			name: "user_toolcall_plus_delta_native",
+			choices: []model.Choice{{
+				Index:   0,
+				Message: model.Message{Role: model.RoleUser, ToolCalls: newFakeToolCalls("work")},
+				Delta:   model.Message{Role: model.RoleAssistant, ProviderData: nativeAssistant},
+			}},
+			wantWork: 0,
+		},
+		{
+			name: "tool_role_with_native_and_toolcalls",
+			choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role:         model.RoleTool,
+					ToolID:       "prev-id",
+					ToolCalls:    newFakeToolCalls("work"),
+					ProviderData: nativeAssistant,
+				},
+			}},
+			wantWork: 0,
+		},
+		{
+			name: "valid_assistant_mixed_direct",
+			choices: []model.Choice{
+				{Index: 0, Message: model.Message{Role: model.RoleAssistant, ToolCalls: newFakeToolCalls("work"), ProviderData: nativeAssistant}},
+			},
+			wantWork:   1,
+			wantNative: 1,
+		},
+		{
+			name: "valid_assistant_mixed_suffix",
+			choices: []model.Choice{
+				{Index: 0, Message: model.Message{Role: model.RoleAssistant, ToolCalls: newFakeToolCalls("work"), ProviderData: nativeAssistant}},
+			},
+			appendNativeRes: true,
+			wantWork:        1,
+			wantNative:      1,
+		},
+		{
+			name: "pure_native_action_suffix",
+			choices: []model.Choice{
+				{Index: 0, Message: model.Message{Role: model.RoleAssistant, ProviderData: nativeAssistant}},
+			},
+			appendNativeRes: true,
+			wantWork:        0,
+			wantNative:      1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var workCalls atomic.Int32
+			mdl := &resumeOnlyNativeSteerModel{}
+			ag := llmagent.New(
+				"assistant",
+				llmagent.WithModel(mdl),
+				llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &workCalls)}),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			r := NewRunner("mixed-resume", ag, WithSessionService(svc))
+			defer r.Close()
+
+			key := session.Key{AppName: "mixed-resume", UserID: "u1", SessionID: "s-" + tc.name}
+			sess, err := svc.CreateSession(ctx, key, nil)
+			require.NoError(t, err)
+			require.NoError(t, svc.AppendEvent(ctx, sess, event.NewResponseEvent("pre", authorUser, &model.Response{
+				Choices: []model.Choice{{Message: model.NewUserMessage("Q1")}},
+			})))
+			require.NoError(t, svc.AppendEvent(ctx, sess, event.NewResponseEvent("pre", "assistant", &model.Response{
+				Done:    false,
+				Choices: tc.choices,
+			})))
+			if tc.appendNativeRes {
+				require.NoError(t, svc.AppendEvent(ctx, sess, event.NewResponseEvent("pre", "assistant", &model.Response{
+					Done: false,
+					Choices: []model.Choice{{
+						Message: model.Message{
+							Role:         model.RoleTool,
+							ToolID:       "partial-native-1",
+							Content:      "partial",
+							ProviderData: nativeToolResult,
+						},
+					}},
+				})))
+			}
+
+			ch, err := r.Run(ctx, "u1", key.SessionID, model.Message{}, agent.WithResume(true))
+			require.NoError(t, err)
+			drainSteerValidationEvents(t, ch)
+			require.Equal(t, tc.wantWork, workCalls.Load())
+			if tc.wantNative > 0 {
+				require.Equal(t, tc.wantNative, mdl.actionCalls.Load())
+			}
+		})
+	}
+}
+
+type graphCompletionStubAgent struct{}
+
+func (a graphCompletionStubAgent) Info() agent.Info         { return agent.Info{Name: "graph-stub"} }
+func (a graphCompletionStubAgent) Tools() []tool.Tool       { return nil }
+func (a graphCompletionStubAgent) SubAgents() []agent.Agent { return nil }
+func (a graphCompletionStubAgent) FindSubAgent(string) agent.Agent {
+	return nil
+}
+func (a graphCompletionStubAgent) InterruptOnUserMessageEnabled() bool { return true }
+func (a graphCompletionStubAgent) Run(_ context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	ch := make(chan *event.Event, 1)
+	evt := graph.NewGraphCompletionEvent(
+		graph.WithCompletionEventInvocationID(inv.InvocationID),
+		graph.WithCompletionEventFinalState(graph.State{
+			graph.StateKeyLastResponse: "graph final text",
+			"review":                   "graph-state",
+		}),
+	)
+	ch <- evt
+	close(ch)
+	return ch, nil
+}
+
+func TestRunner_InterruptGraphCompletionStorageProjectionNotFalselyRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var hookErr atomic.Value
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		err := next()
+		if err != nil {
+			hookErr.Store(err)
+		}
+		return err
+	}))
+	defer svc.Close()
+
+	r := NewRunner("graph-iso", graphCompletionStubAgent{}, WithSessionService(svc))
+	defer r.Close()
+	ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+	require.NoError(t, err)
+	evts := drainSteerValidationEvents(t, ch)
+	require.Nil(t, hookErr.Load(), "active mode must not falsely reject Runner's cleared-Choices graph storage copy")
+	var gotText string
+	for _, e := range evts {
+		if e.IsRunnerCompletion() && len(e.Choices) > 0 {
+			gotText = e.Choices[0].Message.Content
+		}
+	}
+	require.Equal(t, "graph final text", gotText)
+	sess, err := svc.GetSession(ctx, session.Key{AppName: "graph-iso", UserID: "u1", SessionID: "s1"})
+	require.NoError(t, err)
+	val, ok := sess.GetState("review")
+	require.True(t, ok)
+	require.Equal(t, []byte(`"graph-state"`), val)
 }

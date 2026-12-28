@@ -423,7 +423,7 @@ func (r *runner) claimSteeredEvent(
 		id:                         evt.ID,
 		originalRequiresCompletion: evt.RequiresCompletion,
 		needsPersistence:           r.shouldPersistEvent(evt),
-		needsHistory:               eventRequiresSessionHistory(evt),
+		needsHistory:               eventRequiresSessionHistoryForSteer(evt),
 		expectedStateKeys:          receipt.RequiredStateKeys(loop.invocation, evt.ID),
 		claimed:                    receipt.Claim(loop.invocation, evt.ID),
 	}
@@ -434,6 +434,15 @@ func (r *runner) claimSteeredEvent(
 
 func eventRequiresSessionHistory(evt *event.Event) bool {
 	return evt != nil && evt.Response != nil && !evt.IsPartial && evt.IsValidContent()
+}
+
+// eventRequiresSessionHistoryForSteer excludes graph completion events because
+// Runner persists only their filtered StateDelta with Response.Choices cleared.
+func eventRequiresSessionHistoryForSteer(evt *event.Event) bool {
+	if isGraphCompletionEvent(evt) {
+		return false
+	}
+	return eventRequiresSessionHistory(evt)
 }
 
 func snapshotEventExpectations(sr *steerEventReceipt, evt *event.Event) {
@@ -774,6 +783,21 @@ func hasConsumedQueuedUserStatus(evt *event.Event) bool {
 	return meta.Status == steer.QueuedUserMessageStatusConsumed
 }
 
+func validateQueuedUserMessageEvent(
+	evt *event.Event,
+	eventID string,
+	stage string,
+) error {
+	if evt == nil || evt.Response == nil || evt.IsPartial || len(evt.Choices) == 0 {
+		return fmt.Errorf("%s corrupted queued user message structure for event: %s", stage, eventID)
+	}
+	msg := evt.Choices[0].Message
+	if msg.Role != model.RoleUser || !model.HasPayload(msg) || !queuedUserMessageContentPartsSupported(msg.ContentParts) {
+		return fmt.Errorf("%s corrupted queued user message payload for event: %s", stage, eventID)
+	}
+	return nil
+}
+
 func newSteerEventPreFinalValidator(
 	targetSession *session.Session,
 	publicID string,
@@ -795,16 +819,24 @@ func newSteerEventPreFinalValidator(
 		if expectedInvID != "" && c.Event.InvocationID != expectedInvID {
 			return fmt.Errorf("session hook altered %s invocation ID for %s", kind, publicID)
 		}
+		if sr.isModelInterrupted {
+			return sr.validateModelInterruptedEvent(c.Event, publicID, "session hook")
+		}
+		if err := sr.validateEventHistoryShape(c.Event, "session hook"); err != nil {
+			return err
+		}
 		if sr.needsHistory {
-			if err := sr.validateEventHistoryShape(c.Event, "session hook"); err != nil {
-				return err
-			}
 			if err := validatePublicEventIDBeforeAppend(targetSession, publicID, kind); err != nil {
 				return err
 			}
 		}
-		if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(c.Event) {
-			return fmt.Errorf("session hook corrupted queued user message status before storage: %s", publicID)
+		if sr.isQueuedUserMessage {
+			if !hasConsumedQueuedUserStatus(c.Event) {
+				return fmt.Errorf("session hook corrupted queued user message status before storage: %s", publicID)
+			}
+			if err := validateQueuedUserMessageEvent(c.Event, publicID, "session hook"); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -834,7 +866,8 @@ func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 	if sr.isModelInterrupted {
 		return sr.validateModelInterruptedAfterPlugins(evt)
 	}
-	if sr.needsHistory {
+	if sr.needsHistory || len(sr.expectedStateKeys) > 0 || sr.needsPersistence ||
+		(evt.Response == nil || !evt.IsPartial) {
 		if err := sr.validateEventHistoryShape(evt, "plugin"); err != nil {
 			return err
 		}
@@ -845,6 +878,9 @@ func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 		}
 	}
 	if sr.isQueuedUserMessage {
+		if err := validateQueuedUserMessageEvent(evt, sr.id, "plugin"); err != nil {
+			return err
+		}
 		if evt.Extensions == nil {
 			evt.Extensions = make(map[string]json.RawMessage)
 		}
@@ -859,15 +895,32 @@ func (sr *steerEventReceipt) validateAfterPlugins(evt *event.Event) error {
 }
 
 func (sr *steerEventReceipt) validateModelInterruptedAfterPlugins(evt *event.Event) error {
-	if evt.ID == "" ||
+	if evt.ID == "" {
+		return fmt.Errorf("plugin corrupted model.interrupted control event: %s", sr.id)
+	}
+	return sr.validateModelInterruptedEvent(evt, evt.ID, "plugin")
+}
+
+func (sr *steerEventReceipt) validateModelInterruptedEvent(
+	evt *event.Event,
+	expectedPublicID string,
+	stage string,
+) error {
+	if evt == nil ||
+		evt.ID == "" ||
+		(expectedPublicID != "" && evt.ID != expectedPublicID) ||
 		evt.Response == nil ||
 		evt.Object != model.ObjectTypeModelInterrupted ||
 		evt.Done ||
 		evt.IsPartial ||
 		len(evt.Choices) > 0 ||
 		evt.Error != nil {
-		return fmt.Errorf("plugin corrupted model.interrupted control event: %s", sr.id)
+		return fmt.Errorf("%s corrupted model.interrupted control event: %s", stage, sr.id)
 	}
+	if _, exists := evt.Extensions[providerActionSourceExtKey]; exists {
+		return fmt.Errorf("%s injected provider action source on model.interrupted: %s", stage, sr.id)
+	}
+	allowBackfill := stage == "plugin"
 	for _, field := range []struct {
 		got      *string
 		original string
@@ -880,21 +933,26 @@ func (sr *steerEventReceipt) validateModelInterruptedAfterPlugins(evt *event.Eve
 		{&evt.FilterKey, sr.originalFilterKey, "filter_key"},
 		{&evt.Response.ID, sr.originalResponseID, "response_id"},
 	} {
-		if err := enforceCorrelationField(field.got, field.original, field.name, sr.id); err != nil {
+		if err := enforceCorrelationField(field.got, field.original, field.name, sr.id, stage, allowBackfill); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func enforceCorrelationField(got *string, original, name, eventID string) error {
-	if *got == "" {
+func enforceCorrelationField(
+	got *string,
+	original, name, eventID, stage string,
+	allowBackfill bool,
+) error {
+	if allowBackfill && *got == "" {
 		*got = original
 		return nil
 	}
 	if *got != original {
 		return fmt.Errorf(
-			"plugin altered model.interrupted %s for event %s from %q to %q",
+			"%s altered model.interrupted %s for event %s from %q to %q",
+			stage,
 			name,
 			eventID,
 			original,
@@ -1107,6 +1165,65 @@ func (sr *steerEventReceipt) forwardable(
 	return allowed && valid
 }
 
+func (r *runner) buildSteerPersistHooks(
+	targetSession *session.Session,
+	agentEvent *event.Event,
+	steerReceipt *steerEventReceipt,
+	publicID string,
+	expectedReqID string,
+	expectedInvID string,
+	verifiedPayload *any,
+) (
+	preAppendCheck func() error,
+	preFinalValidator func(*session.AppendEventContext) error,
+	postVerify func() error,
+) {
+	if steerReceipt == nil {
+		return nil, nil, nil
+	}
+	willPersist := r.shouldPersistEvent(agentEvent)
+	if willPersist {
+		// If plugins added persistable state (e.g. StateDelta on
+		// model.interrupted), enforce final storage entry so skipped hooks
+		// cannot masquerade as confirmed writes.
+		steerReceipt.needsPersistence = true
+	}
+	if steerReceipt.needsHistory {
+		preAppendCheck = func() error {
+			return validatePublicEventIDBeforeAppend(targetSession, publicID, "required history event")
+		}
+	}
+	if willPersist || steerReceipt.needsHistory || steerReceipt.isQueuedUserMessage ||
+		len(steerReceipt.expectedStateKeys) > 0 || steerReceipt.isModelInterrupted {
+		preFinalValidator = newSteerEventPreFinalValidator(
+			targetSession,
+			publicID,
+			expectedReqID,
+			expectedInvID,
+			steerReceipt,
+			"required event",
+		)
+	}
+	if len(steerReceipt.expectedStateKeys) > 0 || steerReceipt.needsHistory ||
+		steerReceipt.isQueuedUserMessage || steerReceipt.isModelInterrupted {
+		postVerify = func() error {
+			payload, err := steerReceipt.verifyPersistedAndOutgoing(
+				targetSession,
+				agentEvent,
+				publicID,
+				expectedReqID,
+				expectedInvID,
+			)
+			if err != nil {
+				return err
+			}
+			*verifiedPayload = payload
+			return nil
+		}
+	}
+	return preAppendCheck, preFinalValidator, postVerify
+}
+
 func (r *runner) persistAgentEventForLoop(
 	ctx context.Context,
 	loop *eventLoopContext,
@@ -1114,11 +1231,11 @@ func (r *runner) persistAgentEventForLoop(
 	agentEvent *event.Event,
 	steerReceipt *steerEventReceipt,
 	shouldForward bool,
-) (bool, bool, any) {
+) (bool, bool, bool, any) {
 	if steerReceipt != nil && steerReceipt.isQueuedUserMessage && !loop.verifiedInitialInputs {
 		if err := verifyRequiredInitialEvents(loop.invocation); err != nil {
 			steer.Fail(loop.invocation, err)
-			return false, false, nil
+			return false, false, false, nil
 		}
 		loop.verifiedInitialInputs = true
 	}
@@ -1133,43 +1250,16 @@ func (r *runner) persistAgentEventForLoop(
 	expectedReqID := agentEvent.RequestID
 	expectedInvID := agentEvent.InvocationID
 
-	var preAppendCheck func() error
-	var preFinalValidator func(*session.AppendEventContext) error
-	var postVerify func() error
 	var verifiedPayload any
-	if steerReceipt != nil {
-		if steerReceipt.needsHistory {
-			preAppendCheck = func() error {
-				return validatePublicEventIDBeforeAppend(targetSession, publicID, "required history event")
-			}
-		}
-		if steerReceipt.needsHistory || steerReceipt.isQueuedUserMessage {
-			preFinalValidator = newSteerEventPreFinalValidator(
-				targetSession,
-				publicID,
-				expectedReqID,
-				expectedInvID,
-				steerReceipt,
-				"required history event",
-			)
-		}
-		if len(steerReceipt.expectedStateKeys) > 0 || steerReceipt.needsHistory || steerReceipt.isQueuedUserMessage {
-			postVerify = func() error {
-				payload, err := steerReceipt.verifyPersistedAndOutgoing(
-					targetSession,
-					agentEvent,
-					publicID,
-					expectedReqID,
-					expectedInvID,
-				)
-				if err != nil {
-					return err
-				}
-				verifiedPayload = payload
-				return nil
-			}
-		}
-	}
+	preAppendCheck, preFinalValidator, postVerify := r.buildSteerPersistHooks(
+		targetSession,
+		agentEvent,
+		steerReceipt,
+		publicID,
+		expectedReqID,
+		expectedInvID,
+		&verifiedPayload,
+	)
 
 	persisted, alreadyPersisted, persistErr := r.handleEventPersistenceOnceWithVerify(
 		steerReceipt.persistenceContext(ctx, publicID, preAppendCheck, preFinalValidator),
@@ -1180,21 +1270,22 @@ func (r *runner) persistAgentEventForLoop(
 		loop.persistenceDeduper(),
 		postVerify,
 	)
+	confirmed := persisted || alreadyPersisted
 	forward := steerReceipt.forwardable(
 		shouldForward,
-		persisted || alreadyPersisted,
+		confirmed,
 		persistErr,
 	)
 	if steerReceipt == nil || steer.Err(loop.invocation) != nil {
-		return persisted, forward, nil
+		return persisted, confirmed, forward, nil
 	}
 	if alreadyPersisted && postVerify != nil {
 		if err := postVerify(); err != nil {
 			steer.Fail(loop.invocation, err)
-			return persisted, false, nil
+			return persisted, false, false, nil
 		}
 	}
-	return persisted, forward, verifiedPayload
+	return persisted, confirmed, forward, verifiedPayload
 }
 
 func (sr *steerEventReceipt) verifyPersistedAndOutgoing(
@@ -1217,7 +1308,7 @@ func (sr *steerEventReceipt) verifyPersistedAndOutgoing(
 			return nil, err
 		}
 	}
-	if sr.needsHistory || sr.isQueuedUserMessage {
+	if sr.needsHistory || sr.isQueuedUserMessage || sr.isModelInterrupted {
 		if err := sr.validateOutgoingEvent(outgoingEvent, publicID); err != nil {
 			return nil, err
 		}
@@ -1229,6 +1320,9 @@ func (sr *steerEventReceipt) validateOutgoingEvent(
 	outgoingEvent *event.Event,
 	publicID string,
 ) error {
+	if sr.isModelInterrupted {
+		return sr.validateModelInterruptedEvent(outgoingEvent, publicID, "outgoing")
+	}
 	if outgoingEvent == nil || outgoingEvent.ID != publicID {
 		gotID := ""
 		if outgoingEvent != nil {
@@ -1236,8 +1330,13 @@ func (sr *steerEventReceipt) validateOutgoingEvent(
 		}
 		return fmt.Errorf("outgoing event ID changed from %q to %q before publish", publicID, gotID)
 	}
-	if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(outgoingEvent) {
-		return fmt.Errorf("outgoing queued user message status corrupted before publish: %s", publicID)
+	if sr.isQueuedUserMessage {
+		if !hasConsumedQueuedUserStatus(outgoingEvent) {
+			return fmt.Errorf("outgoing queued user message status corrupted before publish: %s", publicID)
+		}
+		if err := validateQueuedUserMessageEvent(outgoingEvent, publicID, "outgoing"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1304,8 +1403,13 @@ func (sr *steerEventReceipt) verifyStoredHistory(
 	if matched == nil {
 		return nil, fmt.Errorf("required history event missing from session after append: %s", publicID)
 	}
-	if sr.isQueuedUserMessage && !hasConsumedQueuedUserStatus(matched) {
-		return nil, fmt.Errorf("stored queued user message has invalid status: %s", publicID)
+	if sr.isQueuedUserMessage {
+		if !hasConsumedQueuedUserStatus(matched) {
+			return nil, fmt.Errorf("stored queued user message has invalid status: %s", publicID)
+		}
+		if err := validateQueuedUserMessageEvent(matched, publicID, "session"); err != nil {
+			return nil, err
+		}
 	}
 	if err := sr.validateEventHistoryShape(matched, "session"); err != nil {
 		return nil, err
@@ -1337,7 +1441,12 @@ func (r *runner) capturePrePersistCompletionState(
 		loop.graphCompletionSeen = true
 		loop.finalStateDelta, loop.finalChoices = r.captureGraphCompletion(agentEvent)
 	}
-	if steerReceipt != nil && len(steerReceipt.expectedStateKeys) > 0 {
+	if steerReceipt != nil &&
+		(len(steerReceipt.expectedStateKeys) > 0 ||
+			(r.shouldPersistEvent(agentEvent) && !shouldSuppressGraphCompletionEvent(loop, agentEvent))) {
+		if agentEvent != nil && agentEvent.IsTerminalError() {
+			r.captureRoutedCompletionError(loop, agentEvent)
+		}
 		return true
 	}
 	r.captureCompletionFallback(loop, agentEvent)

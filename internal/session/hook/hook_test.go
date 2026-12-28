@@ -531,4 +531,39 @@ func TestAppendAttemptProbe(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("destination triple mismatch on Key or Session is blocked before storage", func(t *testing.T) {
+		for _, mode := range []string{"key-session", "key-app", "key-user", "session-id"} {
+			t.Run(mode, func(t *testing.T) {
+				sess := session.NewSession("app", "user", "sess-a")
+				evt := event.New("inv", "agent")
+				probe := NewAppendAttemptProbe(sess, evt)
+				var finalCalls atomic.Int32
+				err := RunAppendEventHooks([]session.AppendEventHook{
+					func(c *session.AppendEventContext, next func() error) error {
+						switch mode {
+						case "key-session":
+							c.Key.SessionID = "sess-b"
+						case "key-app":
+							c.Key.AppName = "other-app"
+						case "key-user":
+							c.Key.UserID = "other-user"
+						case "session-id":
+							cloned := c.Session.Clone()
+							cloned.ID = "sess-b"
+							c.Session = cloned
+						}
+						return next()
+					},
+				}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+					finalCalls.Add(1)
+					return nil
+				})
+				require.ErrorContains(t, err, "destination changed before storage")
+				require.False(t, probe.EnteredFinal())
+				require.ErrorContains(t, probe.ValidationErr(), "destination changed before storage")
+				require.Zero(t, finalCalls.Load())
+			})
+		}
+	})
 }

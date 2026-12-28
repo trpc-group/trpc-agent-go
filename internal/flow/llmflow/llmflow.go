@@ -523,19 +523,22 @@ func pendingToolCallResponseForMode(
 	if len(events) == 0 {
 		return nil
 	}
+	var candidate *model.Response
 	last := events[len(events)-1]
-	if last.Response != nil && !last.IsPartial && last.IsValidContent() &&
-		last.Response.IsToolCallResponse() {
-		if activeSteering && !providerdata.ResponseHasData(last.Response) &&
-			(len(last.Choices) == 0 || last.Choices[0].Message.Role != model.RoleAssistant) {
-			return nil
-		}
-		return last.Response
+	switch {
+	case last.Response != nil && !last.IsPartial && last.IsValidContent() &&
+		last.Response.IsToolCallResponse():
+		candidate = last.Response
+	case isProviderActionResponse(last.Response) && nativeResumeEventMatches(invocation, &last):
+		candidate = last.Response
+	default:
+		candidate = pendingProviderActionBeforeNativeResults(invocation, events)
 	}
-	if isProviderActionResponse(last.Response) && nativeResumeEventMatches(invocation, &last) {
-		return last.Response
+	if activeSteering && candidate != nil && candidate.IsToolCallResponse() &&
+		(len(candidate.Choices) == 0 || candidate.Choices[0].Message.Role != model.RoleAssistant) {
+		return nil
 	}
-	return pendingProviderActionBeforeNativeResults(invocation, events)
+	return candidate
 }
 
 // pendingProviderActionBeforeNativeResults recovers an unanswered provider

@@ -149,6 +149,28 @@ func (p *AppendAttemptProbe) validateBeforeFinal(
 	}
 	validator := p.preFinalValidator
 	p.mu.Unlock()
+	if p.targetSess != nil {
+		if c == nil || c.Session == nil {
+			err := fmt.Errorf("append event missing target session before storage")
+			p.recordValidationErr(err)
+			return err
+		}
+		sessKey := session.Key{
+			AppName:   c.Session.AppName,
+			UserID:    c.Session.UserID,
+			SessionID: c.Session.ID,
+		}
+		if c.Key != p.targetKey || sessKey != p.targetKey {
+			err := fmt.Errorf(
+				"append event destination changed before storage: expected %v, got key=%v session=%v",
+				p.targetKey,
+				c.Key,
+				sessKey,
+			)
+			p.recordValidationErr(err)
+			return err
+		}
+	}
 	for _, key := range p.requiredStateKeys {
 		if c == nil || c.Event == nil {
 			err := fmt.Errorf("required state key missing before storage: %s", key)

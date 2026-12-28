@@ -481,7 +481,7 @@ func TestRunner_InterruptDeduperSettledAfterReadbackAndInterleaving(t *testing.T
 				applied, ok := r.applyPluginsForLoopEvent(ctx, loop, evt, sr, false, false, false)
 				require.True(t, ok)
 
-				persisted, forward, _ := r.persistAgentEventForLoop(ctx, loop, sess, applied, sr, true)
+				persisted, _, forward, _ := r.persistAgentEventForLoop(ctx, loop, sess, applied, sr, true)
 				if mode == "normal-then-fallback" {
 					require.True(t, persisted)
 					require.True(t, forward)
@@ -595,7 +595,7 @@ func TestRunner_InterruptDeduperSettledAfterReadbackAndInterleaving(t *testing.T
 
 				primaryDone := make(chan bool, 1)
 				go func() {
-					persisted, _, _ := r.persistAgentEventForLoop(ctx, loop, sess, applied, sr, true)
+					persisted, _, _, _ := r.persistAgentEventForLoop(ctx, loop, sess, applied, sr, true)
 					primaryDone <- persisted
 				}()
 
