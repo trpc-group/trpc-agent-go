@@ -32,6 +32,7 @@ func responsesHistory(payload string) model.Message {
 
 func TestProjectMessageProjectsURLCitations(t *testing.T) {
 	const raw = `[
+		{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"private","sources":[{"type":"url","url":"https://example.com/uncited"}]}},
 		{"type":"message","id":"m1","status":"completed","role":"assistant","content":[
 			{"type":"output_text","text":"See the ","annotations":[{"type":"url_citation","url":"https://example.com/a","title":"First","start_index":0,"end_index":3}]},
 			{"type":"output_text","text":"sources.","annotations":[{"type":"url_citation","url":"https://example.com/a","title":"Duplicate","start_index":8,"end_index":15},{"type":"url_citation","url":"https://example.com/b?q=1","title":"Second","start_index":8,"end_index":15}]}
@@ -300,4 +301,30 @@ func TestProjectorTracksClientResultsAcrossNativeRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, include)
 	require.NoError(t, projection.Finish())
+}
+
+func TestNativeMalformedArgumentsAreNotInventedForAnotherProtocol(t *testing.T) {
+	for _, tc := range []struct{ args, id string }{
+		{"", "item-id"}, {"{", ""}, {"[]", "item-id"}, {"null", ""},
+	} {
+		args := tc.args
+		call := map[string]string{
+			"type": "function_call", "call_id": "call", "name": "lookup", "arguments": args,
+		}
+		if tc.id != "" {
+			call["id"] = tc.id
+		}
+		raw, err := json.Marshal([]map[string]string{call})
+		require.NoError(t, err)
+		message := responsesHistory(string(raw))
+		message.ToolCalls = []model.ToolCall{{ID: "call", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(args)}}}
+		items, err := ReadCompleted(message.ProviderData.Payload)
+		require.NoError(t, err)
+		original, err := items[0].FunctionArguments()
+		require.NoError(t, err)
+		require.Equal(t, args, original)
+		_, _, err = new(Projector).ProjectMessage(message)
+		require.EqualError(t, err, `item 0: function_call "call" has invalid JSON arguments`)
+		require.Equal(t, args, string(message.ToolCalls[0].Function.Arguments))
+	}
 }

@@ -41,8 +41,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
-// searchServer is a scripted Responses endpoint. Each request receives the
-// next output array, as JSON or as an SSE stream when the request streams.
+// searchServer serves the next scripted output as JSON or SSE for each
+// POST to /responses.
 type searchServer struct {
 	t       *testing.T
 	mu      sync.Mutex
@@ -64,6 +64,10 @@ func (s *searchServer) script(outputs ...string) {
 }
 
 func (s *searchServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+		http.NotFound(w, r)
+		return
+	}
 	body := mustReadJSONBody(s.t, r)
 	s.mu.Lock()
 	index := len(s.bodies)
@@ -84,9 +88,8 @@ func (s *searchServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := fmt.Sprintf(`{"id":"resp_%d","object":"response","status":"completed","model":"gpt-5","output":%s}`, index, compact.String())
 	if string(body["stream"]) == "true" {
-		writeSSE(w,
-			fmt.Sprintf(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_%d","status":"in_progress","output":[]}}`, index),
-			`{"type":"response.completed","sequence_number":1,"response":`+resp+`}`)
+		writeSSE(w, fmt.Sprintf(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_%d","status":"in_progress","output":[]}}`, index))
+		writeCompletedStream(w, resp)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -320,6 +323,31 @@ const clientSearchRound = `[
 
 const loadedBillingCall = `[
   {"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","namespace":"billing","name":"lookup","arguments":"{\"id\":\"inv-7\"}"}]`
+
+func TestSearchServerIgnoresUnrelatedRequests(t *testing.T) {
+	output := messageOutput("first", "done")
+	server := &searchServer{t: t, outputs: []string{output}}
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/", nil),
+		httptest.NewRequest(http.MethodHead, "/responses", nil),
+		httptest.NewRequest(http.MethodPost, "/other", strings.NewReader("{}")),
+	} {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "%s %s", req.Method, req.URL.Path)
+	}
+	require.Empty(t, server.requests())
+
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader("{}")))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, server.requests(), 1)
+	var resp struct {
+		Output json.RawMessage `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.JSONEq(t, output, string(resp.Output))
+}
 
 func TestRunnerToolSearchAfterModelEditsNamespacedCall(t *testing.T) {
 	for _, nameMode := range []tool.ToolSetToolNameMode{tool.ToolSetToolNameModeQualified, tool.ToolSetToolNameModeOriginal} {
@@ -1306,7 +1334,7 @@ func TestRunnerUnavailableClientSearchDoesNotBlockStreamedFunction(t *testing.T)
 		wantError  bool
 	}{
 		{name: "staged mixed", stream: true, staged: true, hasCall: true, hasTool: true},
-		{name: "terminal-only mixed", stream: true, hasCall: true, hasTool: true},
+		{name: "mixed with repeated output", stream: true, hasCall: true, hasTool: true},
 		{name: "configured staged", stream: true, staged: true, hasCall: true, hasTool: true, configured: true},
 		{name: "search only", stream: true, hasTool: true, wantError: true},
 		{name: "mixed without a registered function", stream: true, hasCall: true, wantError: true},
@@ -1333,14 +1361,14 @@ func TestRunnerUnavailableClientSearchDoesNotBlockStreamedFunction(t *testing.T)
 					}
 					resp := `{"id":"r1","status":"completed","output":[` + items + `]}`
 					if tt.stream {
-						writeSSE(w, `{"type":"response.completed","response":`+resp+`}`)
+						writeCompletedStream(w, resp)
 					} else {
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = io.WriteString(w, resp)
 					}
 				case 2, 3:
 					replayed <- body["input"]
-					writeSSE(w, fmt.Sprintf(`{"type":"response.completed","response":{"id":"r%d","status":"completed","output":%s}}`,
+					writeCompletedStream(w, fmt.Sprintf(`{"id":"r%d","status":"completed","output":%s}`,
 						n, messageOutput(fmt.Sprintf("msg_%d", n), "done")))
 				default:
 					http.Error(w, "unexpected model request", http.StatusBadRequest)

@@ -1075,9 +1075,14 @@ func TestStreamingToolSearchProjection(t *testing.T) {
 	stream := func(t *testing.T, m *Model, output string) *model.Response {
 		var compact bytes.Buffer
 		require.NoError(t, json.Compact(&compact, []byte(output)))
+		var items []json.RawMessage
+		require.NoError(t, json.Unmarshal(compact.Bytes(), &items))
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeSSE(w, `{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`,
-				`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+compact.String()+`}}`)
+			writeSSE(w, `{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`)
+			for _, item := range items {
+				writeSSE(w, `{"type":"response.output_item.done","item":`+string(item)+`}`)
+			}
+			writeSSE(w, `{"type":"response.completed","response":{"id":"r","status":"completed","output":`+compact.String()+`}}`)
 		}))
 		defer srv.Close()
 		m.client = New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0))).client

@@ -843,6 +843,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		messages,
 		messageStart,
 		summaryText,
+		summaryCutoff,
 		p.SessionSummaryInjectionMode == SessionSummaryInjectionUser,
 	)
 	return len(messages) == 0, view
@@ -854,6 +855,7 @@ func modelVisibleHistoryView(
 	appended []model.Message,
 	messageStart int,
 	previousSummary string,
+	cutoff summaryHistoryCutoff,
 	previousSummaryInItems bool,
 ) *summaryview.View {
 	if invocation == nil || invocation.Session == nil || len(history.items) == 0 {
@@ -888,6 +890,7 @@ func modelVisibleHistoryView(
 		Items:                  items,
 		PreviousSummary:        previousSummary,
 		PreviousSummaryInItems: summaryMergedIntoItems,
+		PreviousBoundary:       summaryview.Boundary{EventID: cutoff.lastEventID, Timestamp: cutoff.at},
 	}
 }
 
@@ -1944,11 +1947,17 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 			}
 			if userEvt, ok := coveredUsers[key]; ok &&
 				(role == model.RoleAssistant || role == model.RoleTool) {
+				before := len(history.items)
 				appendEvent(
 					userEvt,
 					summaryview.Boundary{},
 					mergeNextUser,
 				)
+				// Only a standalone restored user is disposable for summary
+				// recovery. A merge may also carry unsummarized content.
+				if len(history.items) == before+1 && history.items[before].Message.Role == model.RoleUser {
+					history.items[before].CoveredUserAnchor = true
+				}
 				mergeNextUser = false
 			}
 		}
@@ -2028,6 +2037,7 @@ func mergeLastProjectedUser(
 	}
 	last.ContentParts = append(last.ContentParts, next.ContentParts...)
 	item := &history.items[lastIndex]
+	item.CoveredUserAnchor = false
 	item.Message = *last
 	item.EffectiveEvent = effectiveEventForMessage(
 		item.EffectiveEvent,
@@ -2099,6 +2109,7 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 			current = &cloned
 			continue
 		}
+		current.CoveredUserAnchor = false
 		if msg.Content != "" {
 			if current.Message.Content == "" {
 				current.Message.Content = msg.Content

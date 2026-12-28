@@ -52,13 +52,27 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 		{"unsupported content", `[{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"other"}]}]`, "unsupported content type"},
 		{"missing call id", `[{"type":"function_call","id":"item","name":"f","arguments":"{}"}]`, "empty call_id"},
 		{"missing function name", `[{"type":"function_call","call_id":"c","arguments":"{}"}]`, "empty name"},
-		{"non-object arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":"[]"}]`, "invalid JSON arguments"},
+		{"non-string arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":[]}]`, "arguments must be a string"},
+		{"null arguments", `[{"type":"function_call","call_id":"c","name":"f","arguments":null}]`, "arguments must be a string"},
+		{"missing arguments", `[{"type":"function_call","call_id":"c","name":"f"}]`, "arguments must be a string"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items, err := ReadCompleted(json.RawMessage(tc.input))
 			require.ErrorContains(t, err, tc.want)
 			require.Nil(t, items)
 		})
+	}
+}
+
+func TestReadWebSearchInCompletedResponse(t *testing.T) {
+	for _, status := range []string{"", "completed", "failed", "incomplete", "searching", "in_progress", "vendor_status"} {
+		raw := `{"type":"web_search_call","id":"ws","status":"` + status + `","action":{"type":"open_page","url":"https://example.org"}}`
+		items, err := ReadCompleted(json.RawMessage("[" + raw + "]"))
+		require.NoError(t, err, "status %q", status)
+		require.Len(t, items, 1)
+		require.Equal(t, WebSearchCall, items[0].Type)
+		require.Equal(t, status, items[0].Status)
+		require.Equal(t, raw, string(items[0].Raw))
 	}
 }
 

@@ -101,6 +101,9 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if strings.TrimSpace(m.name) == "" {
 		return responses.ResponseNewParams{}, nil, fmt.Errorf("openai/responses: model name cannot be empty")
 	}
+	if m.hostedTools.err != nil {
+		return responses.ResponseNewParams{}, nil, m.hostedTools.err
+	}
 	if err := validateExtraFields(m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -149,9 +152,6 @@ func (m *Model) buildRequestParams(
 	if request.ReasoningEffort != nil && strings.TrimSpace(*request.ReasoningEffort) != "" {
 		params.Reasoning.Effort = officialReasoningEfforts[*request.ReasoningEffort]
 	}
-	if len(plan.params) > 0 {
-		params.Tools = plan.params
-	}
 	if request.StructuredOutput != nil {
 		format, ok := convertStructuredOutput(request.StructuredOutput)
 		if !ok {
@@ -159,8 +159,13 @@ func (m *Model) buildRequestParams(
 		}
 		params.Text.Format = format
 	}
+	// A tool-free finalization must also suppress model-level declarations
+	// and forced choices, which are absent from request.Tools.
 	if modelrequest.ToolsDisabled(ctx) {
 		return params, nil
+	}
+	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
+		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err
@@ -293,6 +298,12 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		}
 	case map[string]any:
 		typ, _ := value["type"].(string)
+		if typ == "web_search" && len(value) == 1 {
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfHostedTool: &responses.ToolChoiceTypesParam{Type: "web_search"},
+			}
+			return nil
+		}
 		if typ == "allowed_tools" {
 			allowed, err := allowedToolsParam(value)
 			if err != nil {
@@ -433,7 +444,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 	if err := providerdata.ValidateMessage(msg, info); err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data at message %d: %w", messageIndex, err)
 	}
-	native, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+	native, err := readOutputItems(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
@@ -458,11 +469,9 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 				return nil, fmt.Errorf("openai/responses: encode reasoning item: %w", err)
 			}
 		}
-		var input responses.ResponseInputItemUnion
-		if err := json.Unmarshal(rawItem, &input); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode provider data item: %w", err)
-		}
-		items = append(items, input.ToParam())
+		// Preserve provider fields and numeric precision without requiring the
+		// input union in this SDK version to recognize the output type.
+		items = append(items, param.Override[responses.ResponseInputItemUnionParam](rawItem))
 	}
 	return items, nil
 }
@@ -977,7 +986,7 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 			raw = string(encoded)
 		}
 		encoded := json.RawMessage(raw)
-		native, err := responseshistory.ReadCompletedItem(encoded)
+		native, err := readOutputItem(encoded)
 		if err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}

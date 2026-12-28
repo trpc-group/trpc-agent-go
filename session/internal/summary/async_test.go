@@ -21,6 +21,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytrigger"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -245,6 +246,108 @@ func TestAsyncSummaryWorker_Stop(t *testing.T) {
 			worker.Stop()
 			worker.Stop()
 		})
+	})
+}
+
+func TestEnqueueJobNormalizationUsesOrdinarySyncFallback(t *testing.T) {
+	sess := &session.Session{ID: "session", AppName: "app", UserID: "user"}
+	inv := agent.NewInvocation()
+	inv.Session, inv.AgentName, inv.Branch = sess, "agent", "agent"
+	msg := model.NewUserMessage("approved")
+	summaryview.AttachProjection(inv, &summaryview.View{
+		SessionID: sess.ID, FilterKey: sess.AppName, ContentRequestLength: 1,
+		Items: []summaryview.Item{{Message: msg}},
+	})
+	summaryview.Finalize(inv, &model.Request{Messages: []model.Message{msg}}, 100)
+	ordinary := summaryview.ContextForAsyncSummary(context.Background(), inv)
+	summaryview.RetainAfterNormalization(inv)
+	asyncOnly := summaryview.ContextForAsyncSummary(context.Background(), inv)
+	require.False(t, summaryview.IsNormalizationAsyncOnly(ordinary))
+	require.True(t, summaryview.IsNormalizationAsyncOnly(asyncOnly))
+
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		queueFull bool
+		wantSync  bool
+	}{
+		{"async-only-full", asyncOnly, true, true},
+		{"ordinary-full", ordinary, true, true},
+		{"async-only-admitted", asyncOnly, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testErr := errors.New("summary ran on the caller")
+			var calls int
+			config := AsyncSummaryConfig{
+				Summarizer: &mockSummarizer{},
+				CreateSummaryFunc: func(ctx context.Context, _ *session.Session, _ string, _ bool) error {
+					view, ok := summaryview.FromContext(ctx)
+					require.True(t, ok)
+					require.Equal(t, tc.name != "async-only-full", view.Bound)
+					require.Equal(t, !tc.queueFull, summaryview.IsNormalizationAsyncOnly(ctx))
+					calls++
+					return testErr
+				},
+			}
+			worker := NewAsyncSummaryWorker(config)
+			// Keep the consumer stopped so queue capacity is deterministic.
+			queue := make(chan *summaryJob, 1)
+			worker.started, worker.jobChans = true, []chan *summaryJob{queue}
+			var older *summaryJob
+			if tc.queueFull {
+				older = &summaryJob{session: sess}
+				queue <- older
+			}
+
+			err := worker.EnqueueJob(tc.ctx, sess, sess.AppName, false)
+			if tc.wantSync {
+				require.ErrorIs(t, err, testErr)
+				require.Equal(t, 1, calls)
+			} else {
+				require.NoError(t, err)
+				require.Zero(t, calls)
+			}
+			require.Len(t, queue, 1)
+			job := <-queue
+			if tc.queueFull {
+				require.Same(t, older, job, "the existing job must not be replaced")
+				return
+			}
+			require.True(t, summaryview.IsNormalizationAsyncOnly(job.ctx))
+			require.ErrorIs(t, worker.runJob(job), testErr, "the async worker can still use the view")
+			require.Equal(t, 1, calls)
+		})
+	}
+
+	t.Run("no worker uses ordinary full-session fallback", func(t *testing.T) {
+		var targets []string
+		err := CreateSessionSummaryWithCascade(asyncOnly, sess, sess.AppName, false,
+			NewSummaryDispatchPolicy([]string{}, true),
+			func(ctx context.Context, _ *session.Session, target string, _ bool) error {
+				targets = append(targets, target)
+				view, ok := summaryview.FromContext(ctx)
+				require.True(t, ok)
+				require.False(t, view.Bound)
+				require.False(t, summaryview.IsNormalizationAsyncOnly(ctx))
+				return nil
+			})
+		require.NoError(t, err)
+		require.Equal(t, []string{session.SummaryFilterKeyAllContents}, targets)
+	})
+	t.Run("full-session-only dispatch keeps ordinary view", func(t *testing.T) {
+		worker := NewAsyncSummaryWorker(AsyncSummaryConfig{
+			Summarizer:            &mockSummarizer{},
+			SummaryDispatchPolicy: NewSummaryDispatchPolicy([]string{}, true),
+		})
+		queue := make(chan *summaryJob, 1)
+		worker.started, worker.jobChans = true, []chan *summaryJob{queue}
+		require.NoError(t, worker.EnqueueJob(asyncOnly, sess, sess.AppName, false))
+		require.Len(t, queue, 1)
+		ctx := (<-queue).ctx
+		view, ok := summaryview.FromContext(ctx)
+		require.True(t, ok)
+		require.False(t, view.Bound)
+		require.False(t, summaryview.IsNormalizationAsyncOnly(ctx))
 	})
 }
 
