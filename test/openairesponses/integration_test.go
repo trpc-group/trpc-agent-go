@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/failover"
@@ -672,18 +673,25 @@ func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {
 
 func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 	const detail = `{"message":"bad input","type":"invalid_request_error","param":"input","code":503}`
+	const typed = `{"type":"error","error":` + detail + `}`
 	for _, tc := range []struct {
 		name       string
 		errorFrame string
+		wantType   string
 	}{
 		{name: "eof"},
 		{name: "disconnect"},
 		{name: "failed"},
 		{name: "incomplete"},
 		{name: "cancelled"},
-		{name: "untyped_error", errorFrame: `{"error":` + detail + `}`},
-		{name: "typed_error", errorFrame: `{"type":"error","error":` + detail + `}`},
-		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`},
+		{name: "untyped_error", errorFrame: `{"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{name: "typed_error", errorFrame: typed, wantType: "invalid_request_error"},
+		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{
+			name:       "reserved_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeStopAgentError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -713,10 +721,14 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
 				llmagent.WithTools([]tool.Tool{integrationCalculator(&toolCalls)}),
 			)
-			r := runner.NewRunner("native", a, runner.WithSessionService(svc))
+			r := runner.NewRunner("native", a, runner.WithSessionService(svc), runner.WithExecutionTraceEnabled(true))
 			defer r.Close()
 			var got *model.ResponseError
+			var status trace.TraceStatus
 			for _, evt := range runIntegration(t, r, ctx, "calculate") {
+				if evt.IsRunnerCompletion() && evt.ExecutionTrace != nil {
+					status = evt.ExecutionTrace.Status
+				}
 				if evt.Error != nil {
 					require.Nil(t, got, "expected only one error")
 					got = evt.Error
@@ -724,9 +736,10 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 			}
 			require.NotNil(t, got)
 			if tc.errorFrame != "" {
+				require.Equal(t, trace.TraceStatusFailed, status)
 				code, param := "503", "input"
 				require.Equal(t, &model.ResponseError{
-					Message: "bad input", Type: "invalid_request_error", Code: &code, Param: &param,
+					Message: "bad input", Type: tc.wantType, Code: &code, Param: &param,
 				}, got)
 			}
 			require.Zero(t, toolCalls.Load())

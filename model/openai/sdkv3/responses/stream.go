@@ -129,8 +129,9 @@ func needsNestedStreamError(event *responses.ResponseStreamEventUnion) bool {
 		event.Message == "" && event.Code == "" && event.Param == ""
 }
 
-// Some endpoints send the HTTP error envelope as a stream frame, with or
-// without type "error". Bound both decoding work and exposed provider text.
+// Some endpoints send HTTP error envelopes with or without type "error".
+// The SDK has already decoded the full event. The 16 KiB limit only bounds
+// the second decode and the nested error details exposed to callers.
 func streamEnvelopeError(data []byte, eventType string) *model.Response {
 	const maxEnvelopeBytes = 16 << 10
 	fallback := errMissingStreamEventType
@@ -165,11 +166,9 @@ func streamEnvelopeError(data []byte, eventType string) *model.Response {
 		return apiErrorResponse(fallback)
 	}
 	result := apiErrorResponse(errors.New(firstNonEmpty(message, streamErrorFallback)))
+	result.Error.Type = providerErrorType(kind)
 	result.Error.Code = strPtr(code)
 	result.Error.Param = strPtr(param)
-	if kind != "" {
-		result.Error.Type = kind
-	}
 	return result
 }
 

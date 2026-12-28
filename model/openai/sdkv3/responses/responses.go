@@ -295,17 +295,9 @@ func apiErrorResponse(err error) *model.Response {
 			// Use the SDK's status summary, not the raw response body.
 			respErr.Message = apiErr.Error()
 		}
-		if apiErr.Type != "" {
-			respErr.Type = apiErr.Type
-		}
-		if apiErr.Code != "" {
-			code := apiErr.Code
-			respErr.Code = &code
-		}
-		if apiErr.Param != "" {
-			param := apiErr.Param
-			respErr.Param = &param
-		}
+		respErr.Type = providerErrorType(apiErr.Type)
+		respErr.Code = strPtr(apiErr.Code)
+		respErr.Param = strPtr(apiErr.Param)
 	}
 	return &model.Response{
 		Object:    model.ObjectTypeError,
@@ -313,6 +305,14 @@ func apiErrorResponse(err error) *model.Response {
 		Timestamp: time.Now(),
 		Done:      true,
 	}
+}
+
+// The runner reserves agent.ErrorTypeStopAgentError for intentional stops.
+func providerErrorType(kind string) string {
+	if kind == "" || kind == "stop_agent_error" {
+		return model.ErrorTypeAPIError
+	}
+	return kind
 }
 
 func responseAPIError(resp *responses.Response) *model.Response {
