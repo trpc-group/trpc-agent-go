@@ -42,6 +42,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
+	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	runnerlog "trpc.group/trpc-go/trpc-agent-go/log"
 	memoryinmemory "trpc.group/trpc-go/trpc-agent-go/memory/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -2015,6 +2016,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		replace      string
 		unfinished   bool
 		empty        bool
+		partial      bool
+		restore      bool
+		maskError    bool
 		clearChoices bool
 		rewriteID    bool
 		parallel     bool
@@ -2039,6 +2043,11 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		{name: "cleared root revision", replace: "root", clearChoices: true},
 		{name: "cleared unfinished revision", replace: "sales", clearChoices: true, unfinished: true},
 		{name: "empty target revision", targetOption: emptyRevision},
+		{name: "plugin fills empty revision", replace: "sales", empty: true, restore: true, want: "restored"},
+		{name: "partial target revision", replace: "sales", partial: true},
+		{name: "partial intermediate revision", nested: true, replace: "manager", partial: true},
+		{name: "partial root revision", replace: "root", partial: true},
+		{name: "plugin masks terminal error", replace: "sales", maskError: true},
 		{name: "visible revision after empty reply", targetOption: emptyRevision, replace: "sales", want: "approved"},
 		{name: "empty intermediate summary", nested: true, replace: "manager", empty: true},
 		{name: "empty root summary", replace: "root", empty: true, messagesOnly: true},
@@ -2047,15 +2056,21 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var original *event.Event
+			var maskedError bool
 			hooks := &testPlugin{name: "review", reg: func(r *plugin.Registry) {
 				r.AfterAgent(func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
 					if args.Invocation.AgentName != tc.replace {
 						return nil, nil
 					}
+					if tc.maskError {
+						return nil, errors.New("target failed")
+					}
 					revision := response(model.NewAssistantMessage("approved"))
 					revision.Object = "" // Filtered in messages-only mode.
-					revision.Done = !tc.unfinished
+					revision.Done = !tc.unfinished && !tc.partial
+					revision.IsPartial = tc.partial
 					if tc.empty {
+						revision.ID = "empty-revision"
 						revision.Choices = nil
 					}
 					return &agent.AfterAgentResult{CustomResponse: revision}, nil
@@ -2064,6 +2079,13 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 					if e.IsRunnerCompletion() {
 						original = e
 						return e, event.SetExtension(e, "test", true)
+					}
+					if tc.maskError && e.IsTerminalError() {
+						maskedError = true
+						return event.NewResponseEvent(e.InvocationID, e.Author, &model.Response{Object: model.ObjectTypeStateUpdate}), nil
+					}
+					if tc.restore && e.Response != nil && e.Response.ID == "empty-revision" {
+						return event.NewResponseEvent(e.InvocationID, e.Author, response(model.NewAssistantMessage("restored"))), nil
 					}
 					// Plugins may return a different pointer for the same reply.
 					copied := *e
@@ -2134,6 +2156,7 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 				}
 			}
 			require.True(t, sawQuote)
+			require.Equal(t, tc.maskError, maskedError)
 			require.NotNil(t, completion)
 			require.NotNil(t, original)
 			require.Equal(t, original.ID, completion.ID)
@@ -8390,7 +8413,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 		invocation:       inv,
 		processedEventCh: make(chan *event.Event, 2),
 		streamFilter:     graph.NewStreamModeFilter(false, nil),
-		transferReplyIDs: make(map[string]string),
+		transferReplies:  make(map[string]itransfer.Reply),
 	}
 
 	childEvent := event.NewResponseEvent(
@@ -8415,7 +8438,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 	))
 	require.Empty(t, loop.fallbackChoices)
 	require.Empty(t, loop.fallbackResponseID)
-	require.Empty(t, loop.transferReplyIDs)
+	require.Empty(t, loop.transferReplies)
 	emittedChild := <-loop.processedEventCh
 	require.Nil(t, emittedChild.ParentMetadata)
 

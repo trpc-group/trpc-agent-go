@@ -9,5 +9,5 @@
 // Package afteragent defines invocation state shared by callbacks and transfer handling.
 package afteragent
 
-// EmptyReplacement marks an explicit custom response without choices.
-const EmptyReplacement = "internal.afteragent.empty_replacement"
+// PendingReplacement identifies an empty or partial custom response before OnEvent runs.
+const PendingReplacement = "internal.afteragent.pending_replacement"

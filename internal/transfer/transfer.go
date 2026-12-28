@@ -17,6 +17,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 type transferMessageContextKey struct{}
@@ -28,18 +29,16 @@ const (
 
 // A handoff links only invocations that ended by transferring control.
 type handoff struct {
-	targetID string
-	next     *handoff
+	targetID    string
+	replacement *model.Response
+	next        *handoff
 }
 
 // RecordHandoff links the source to the completed target and any further transfers.
 func RecordHandoff(source, target *agent.Invocation) {
-	if _, empty := target.GetState(afteragent.EmptyReplacement); empty {
-		source.DeleteState(handoffKey)
-		return
-	}
+	replacement, _ := agent.GetStateValue[*model.Response](target, afteragent.PendingReplacement)
 	next, _ := agent.GetStateValue[*handoff](target, handoffKey)
-	source.SetState(handoffKey, &handoff{targetID: target.InvocationID, next: next})
+	source.SetState(handoffKey, &handoff{targetID: target.InvocationID, replacement: replacement, next: next})
 }
 
 // PropagateSwarmHandoff links the swarm to its starting member only when
@@ -50,17 +49,29 @@ func PropagateSwarmHandoff(root, member *agent.Invocation) {
 	}
 }
 
+// Reply links a delivered event ID to its original response when OnEvent
+// completed an empty or partial response.
+type Reply struct {
+	EventID  string
+	Original *model.Response
+}
+
 // FinalResponseEventID follows completed transfers until an agent supplied its
 // own reply. An empty entry means that reply superseded the target but was
 // filtered or incomplete.
-func FinalResponseEventID(source *agent.Invocation, replies map[string]string) string {
-	if _, empty := source.GetState(afteragent.EmptyReplacement); empty {
+func FinalResponseEventID(source *agent.Invocation, replies map[string]Reply) string {
+	if _, pending := source.GetState(afteragent.PendingReplacement); pending {
 		return ""
 	}
 	link, _ := agent.GetStateValue[*handoff](source, handoffKey)
 	for ; link != nil; link = link.next {
-		if id, ok := replies[link.targetID]; ok {
-			return id
+		reply, ok := replies[link.targetID]
+		// Only the replacement itself can supersede the draft, even if OnEvent returns a new event.
+		if link.replacement != nil && reply.Original != link.replacement {
+			return ""
+		}
+		if ok {
+			return reply.EventID
 		}
 	}
 	return ""

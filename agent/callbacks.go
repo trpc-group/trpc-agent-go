@@ -430,13 +430,12 @@ func (c *Callbacks) RunAfterAgent(
 		}
 	}
 
-	// An explicit empty replacement is indistinguishable from a trailing
-	// control event once converted to an event stream.
-	if args != nil && acc.CustomResponse != nil {
-		if len(acc.CustomResponse.Choices) == 0 {
-			args.Invocation.SetState(afteragent.EmptyReplacement, true)
+	// Distinguish explicit replacements from ordinary control events and stream chunks.
+	if args != nil && firstErr == nil && acc.CustomResponse != nil {
+		if acc.CustomResponse.IsPartial || len(acc.CustomResponse.Choices) == 0 {
+			args.Invocation.SetState(afteragent.PendingReplacement, acc.CustomResponse)
 		} else {
-			args.Invocation.DeleteState(afteragent.EmptyReplacement)
+			args.Invocation.DeleteState(afteragent.PendingReplacement)
 		}
 	}
 	return c.finalizeAfterAgentResult(acc, hasResult, firstErr)

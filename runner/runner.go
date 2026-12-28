@@ -1351,7 +1351,7 @@ type eventLoopContext struct {
 	visibleCompletionResponseIDs       map[string]struct{}
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
-	transferReplyIDs                   map[string]string
+	transferReplies                    map[string]itransfer.Reply
 	transferFailed                     bool
 	sawTerminalError                   bool
 	streamFilter                       graph.StreamModeFilter
@@ -1624,8 +1624,18 @@ func (r *runner) processSingleAgentEvent(
 	}
 	dynamicWorkflowChild := isDynamicWorkflowChildEvent(agentEvent)
 	routeEvent := sessionroute.SnapshotEventIdentity(agentEvent)
-	// Snapshot before OnEvent can clear a replacement's choices in place.
-	hadReply := loop.transferReplyIDs != nil && isTransferReply(agentEvent)
+	// OnEvent can fill or clear a replacement in place, or mask a terminal error.
+	var original *model.Response
+	var hadReply bool
+	if loop.transferReplies != nil && !dynamicWorkflowChild {
+		if agentEvent.IsTerminalError() {
+			loop.transferFailed = true
+		}
+		if raw := agentEvent.Response; raw != nil && (raw.IsPartial || len(raw.Choices) == 0) {
+			original = raw
+		}
+		hadReply = isTransferReply(agentEvent)
+	}
 	persistSession, routedEvent := sessionroute.RouteEvent(
 		loop.invocation,
 		routeEvent,
@@ -1675,9 +1685,9 @@ func (r *runner) processSingleAgentEvent(
 	// A transfer target may deliver its reply from an isolated session.
 	if !dynamicWorkflowChild {
 		if hadReply && !isTransferReply(agentEvent) {
-			loop.transferReplyIDs[routeEvent.InvocationID] = ""
+			loop.transferReplies[routeEvent.InvocationID] = itransfer.Reply{}
 		}
-		loop.recordTransferReply(routeEvent.InvocationID, agentEvent, shouldForwardEvent)
+		loop.recordTransferReply(routeEvent.InvocationID, original, agentEvent, shouldForwardEvent)
 	}
 
 	// Append qualifying events to session and trigger summarization.
@@ -3121,7 +3131,9 @@ func isTransferReply(evt *event.Event) bool {
 
 // Use the original invocation to identify the agent and the post-plugin
 // event ID to identify the reply the caller actually received.
-func (loop *eventLoopContext) recordTransferReply(invocationID string, evt *event.Event, visible bool) {
+func (loop *eventLoopContext) recordTransferReply(
+	invocationID string, original *model.Response, evt *event.Event, visible bool,
+) {
 	if evt.IsError() {
 		loop.transferFailed = true
 		return
@@ -3130,14 +3142,14 @@ func (loop *eventLoopContext) recordTransferReply(invocationID string, evt *even
 		return
 	}
 	if evt.Object == model.ObjectTypeTransfer {
-		if loop.transferReplyIDs == nil {
-			loop.transferReplyIDs = make(map[string]string)
+		if loop.transferReplies == nil {
+			loop.transferReplies = make(map[string]itransfer.Reply)
 		}
 		// A new transfer supersedes earlier replies from its source.
-		delete(loop.transferReplyIDs, invocationID)
+		delete(loop.transferReplies, invocationID)
 		return
 	}
-	if loop.transferReplyIDs == nil || !isTransferReply(evt) {
+	if loop.transferReplies == nil || !isTransferReply(evt) {
 		return
 	}
 	msg := evt.Choices[0].Message
@@ -3147,21 +3159,21 @@ func (loop *eventLoopContext) recordTransferReply(invocationID string, evt *even
 		(strings.TrimSpace(msg.Content) != "" || len(msg.ContentParts) > 0) {
 		id = evt.ID
 	}
-	loop.transferReplyIDs[invocationID] = id
+	loop.transferReplies[invocationID] = itransfer.Reply{EventID: id, Original: original}
 }
 
 func (loop *eventLoopContext) transferReplyID(ctx context.Context, completion *event.Event) string {
-	if loop.transferReplyIDs == nil || loop.transferFailed || loop.finalError != nil || ctx.Err() != nil {
+	if loop.transferReplies == nil || loop.transferFailed || loop.finalError != nil || ctx.Err() != nil {
 		return ""
 	}
 	if completion.RunOutcome != nil || completion.IsError() || completion.IsFinalResponse() ||
 		(completion.ExecutionTrace != nil && completion.ExecutionTrace.Status != trace.TraceStatusCompleted) {
 		return ""
 	}
-	if _, replaced := loop.transferReplyIDs[loop.invocation.InvocationID]; replaced {
+	if _, replaced := loop.transferReplies[loop.invocation.InvocationID]; replaced {
 		return ""
 	}
-	return itransfer.FinalResponseEventID(loop.invocation, loop.transferReplyIDs)
+	return itransfer.FinalResponseEventID(loop.invocation, loop.transferReplies)
 }
 
 // emitRunnerCompletion creates and emits the final runner completion event,
