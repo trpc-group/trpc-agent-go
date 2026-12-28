@@ -765,3 +765,35 @@ func TestUnsupportedFilesystemHasNoFallback(t *testing.T) {
 	assert.Equal(t, connect.CodeUnimplemented, connect.CodeOf(err))
 	assert.EqualValues(t, 2, calls.Load())
 }
+
+func TestWriteEarlyOKWithPipeEOFOnCancel(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, 2, r.ProtoMajor)
+		select {
+		case <-started:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	c, err := NewClient(server.URL, server.Client(), nil)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	err = c.Write(ctx, "/file", func(readCtx context.Context) io.Reader {
+		// Closing the writer on cancellation releases Read with EOF.
+		context.AfterFunc(readCtx, func() { _ = pw.Close() })
+		return readFunc(func(p []byte) (int, error) {
+			close(started)
+			return pr.Read(p)
+		})
+	})
+	require.NoError(t, ctx.Err())
+	require.ErrorContains(t, err, "incomplete upload")
+}

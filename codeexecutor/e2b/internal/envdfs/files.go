@@ -148,9 +148,12 @@ func downloadSize(resp *http.Response, limit int64) (size, expected int64, err e
 // A transport may still be reading the request after an early response.
 // Close can race with Read and may be called by both Write and the transport.
 type uploadBody struct {
-	mu     sync.Mutex
-	reader io.Reader
-	cancel context.CancelFunc
+	mu       sync.Mutex
+	reader   io.Reader
+	cancel   context.CancelFunc
+	footer   *bytes.Reader
+	readDone <-chan struct{}
+	complete bool
 }
 
 func (s *uploadBody) Read(p []byte) (int, error) {
@@ -159,7 +162,17 @@ func (s *uploadBody) Read(p []byte) (int, error) {
 	if s.reader == nil {
 		return 0, io.ErrClosedPipe
 	}
-	return s.reader.Read(p)
+	n, err := s.reader.Read(p)
+	// Cancellation can release a blocked source with EOF and let MultiReader
+	// consume the footer in this same read. Only record completion before cancellation.
+	if s.footer.Len() == 0 {
+		select {
+		case <-s.readDone:
+		default:
+			s.complete = true
+		}
+	}
+	return n, err
 }
 
 func (s *uploadBody) Close() error {
@@ -216,8 +229,10 @@ func (c *Client) Write(ctx context.Context, path string, source func(context.Con
 	}
 	footer := bytes.NewReader(framing.Bytes())
 	body := &uploadBody{
-		reader: io.MultiReader(bytes.NewReader(prefix), content, footer),
-		cancel: stopRead,
+		reader:   io.MultiReader(bytes.NewReader(prefix), content, footer),
+		cancel:   stopRead,
+		footer:   footer,
+		readDone: readCtx.Done(),
 	}
 	req, err := c.fileRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
@@ -234,9 +249,8 @@ func (c *Client) Write(ctx context.Context, path string, source func(context.Con
 	if resp.StatusCode != http.StatusOK {
 		return operationError(ctx, "write", responseError(resp))
 	}
-	// MultiReader reaches the footer only after the source returns EOF.
-	// Close has stopped all reads, so the remaining length is stable.
-	if footer.Len() != 0 {
+	// Close waits for active reads, so the completion flag is now stable.
+	if !body.complete {
 		return operationError(ctx, "write", errors.New("server acknowledged an incomplete upload"))
 	}
 	// Bound even a malformed success body. The endpoint acknowledges the write
