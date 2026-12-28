@@ -671,8 +671,21 @@ func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {
 }
 
 func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
-	for _, terminal := range []string{"eof", "disconnect", "failed", "incomplete", "cancelled"} {
-		t.Run(terminal, func(t *testing.T) {
+	const detail = `{"message":"bad input","type":"invalid_request_error","param":"input","code":503}`
+	for _, tc := range []struct {
+		name       string
+		errorFrame string
+	}{
+		{name: "eof"},
+		{name: "disconnect"},
+		{name: "failed"},
+		{name: "incomplete"},
+		{name: "cancelled"},
+		{name: "untyped_error", errorFrame: `{"error":` + detail + `}`},
+		{name: "typed_error", errorFrame: `{"type":"error","error":` + detail + `}`},
+		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var toolCalls atomic.Int32
@@ -681,13 +694,15 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					`{"type":"response.created","response":{"id":"uncommitted","status":"in_progress"}}`,
 					`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_uncommitted","call_id":"uncommitted","status":"completed","name":"calculator","arguments":"{\"a\":1}"}}`,
 				)
-				switch terminal {
-				case "eof":
-				case "disconnect":
+				switch {
+				case tc.errorFrame != "":
+					writeSSE(w, "PING", tc.errorFrame,
+						`{"type":"response.completed","response":{"id":"uncommitted","status":"completed","output":[]}}`)
+				case tc.name == "disconnect":
 					// net/http closes the real chunked stream without its terminating chunk.
 					panic(http.ErrAbortHandler)
-				default:
-					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, terminal, terminal))
+				case tc.name != "eof":
+					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, tc.name, tc.name))
 				}
 			}))
 			defer srv.Close()
@@ -700,11 +715,20 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 			)
 			r := runner.NewRunner("native", a, runner.WithSessionService(svc))
 			defer r.Close()
-			var sawError bool
+			var got *model.ResponseError
 			for _, evt := range runIntegration(t, r, ctx, "calculate") {
-				sawError = sawError || evt.Error != nil
+				if evt.Error != nil {
+					require.Nil(t, got, "expected only one error")
+					got = evt.Error
+				}
 			}
-			require.True(t, sawError)
+			require.NotNil(t, got)
+			if tc.errorFrame != "" {
+				code, param := "503", "input"
+				require.Equal(t, &model.ResponseError{
+					Message: "bad input", Type: "invalid_request_error", Code: &code, Param: &param,
+				}, got)
+			}
 			require.Zero(t, toolCalls.Load())
 			sess, err := svc.GetSession(ctx, session.Key{AppName: "native", UserID: "user", SessionID: "session"})
 			require.NoError(t, err)
@@ -713,6 +737,7 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					require.Empty(t, choice.Message.ToolCalls)
 					require.Empty(t, choice.Delta.ToolCalls)
 					require.Nil(t, choice.Message.ProviderData)
+					require.Nil(t, choice.Delta.ProviderData)
 				}
 			}
 		})

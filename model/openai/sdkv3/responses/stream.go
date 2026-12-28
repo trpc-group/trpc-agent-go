@@ -109,7 +109,7 @@ func normalizeStreamError(event *responses.ResponseStreamEventUnion) {
 	if !strings.HasPrefix(event.Response.JSON.Status.Raw(), `"`) {
 		event.Response.Status = ""
 	}
-	if !strings.HasPrefix(event.JSON.Message.Raw(), `"`) {
+	if !strings.HasPrefix(event.JSON.Message.Raw(), `"`) || strings.TrimSpace(event.Message) == "" {
 		event.Message = ""
 	}
 	if !strings.HasPrefix(event.JSON.Param.Raw(), `"`) {
@@ -152,6 +152,9 @@ func streamEnvelopeError(data []byte, eventType string) *model.Response {
 	// Read exact field names independently so a malformed field cannot hide the others.
 	detail, _ := envelope["error"].(map[string]any)
 	message, _ := detail["message"].(string)
+	if strings.TrimSpace(message) == "" {
+		message = ""
+	}
 	kind, _ := detail["type"].(string)
 	param, _ := detail["param"].(string)
 	code, _ := detail["code"].(string)

@@ -1149,9 +1149,10 @@ For `type: "error"`, a nonempty string `response.status` takes precedence.
 If any top-level `message`, `code`, or `param` is usable, the adapter uses
 only those top-level fields. Otherwise it reads `message`, `type`, `code`, and
 `param` from the nested error object, as it does for an untyped frame.
-At either level, field names are case-sensitive. Each field accepts a nonempty
-string. A numeric `code` also retains its exact text, so `503` becomes `"503"`.
-Other values are ignored independently.
+At either level, field names are case-sensitive. A whitespace-only `message`
+counts as missing. Nonblank messages keep their original whitespace. The other
+fields accept nonempty strings. A numeric `code` also retains its exact text,
+so `503` becomes `"503"`. Other values are ignored independently.
 
 Nested error handling is limited to frames up to 16 KiB. For larger frames or
 when the nested object has no usable `message`, `type`, or `code`, the adapter
