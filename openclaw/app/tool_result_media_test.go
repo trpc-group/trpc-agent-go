@@ -143,6 +143,60 @@ func TestSandboxToolResultImageLinks(t *testing.T) {
 		require.Equal(t, []byte("inside"), got[0].Data)
 	})
 
+	t.Run("resolve links before parent components", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "sub/deeper"), 0o700))
+		require.NoError(t, os.Symlink("sub/deeper", filepath.Join(root, "redirect")))
+		writeTestFile(t, root, "frame.png", []byte("wrong"))
+		writeTestFile(t, root, "sub/frame.png", []byte("target"))
+
+		// Keep ".." intact so the filesystem resolves redirect first.
+		rel := "redirect/../frame.png"
+		abs := root + "/" + rel
+		absolute := filepath.Join(root, "absolute.png")
+		relative := filepath.Join(root, "relative.png")
+		require.NoError(t, os.Symlink(abs, absolute))
+		require.NoError(t, os.Symlink(rel, relative))
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + absolute +
+			"\nMEDIA: " + relative + "\nMEDIA: " + uploads.HostRef(abs)}.run(t)
+		require.Equal(t, []toolResultImage{
+			{Name: "absolute.png", Format: "png", Data: []byte("target")},
+			{Name: "relative.png", Format: "png", Data: []byte("target")},
+			{Name: "frame.png", Format: "png", Data: []byte("target")},
+		}, loadToolResultImages(in.Result))
+	})
+
+	t.Run("directory traversal retains the resolved parent", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "sub/deeper"), 0o700))
+		require.NoError(t, os.Symlink("sub/deeper", filepath.Join(root, "redirect")))
+		writeTestFile(t, root, "frames/a.jpg", []byte("wrong"))
+		writeTestFile(t, root, "sub/frames/a.jpg", []byte("target"))
+		other := writeTestFile(t, root, "other.jpg", []byte("linked"))
+		require.NoError(t, os.Symlink(other, filepath.Join(root, "sub/frames/b.jpg")))
+		dir := filepath.Join(root, "album")
+		require.NoError(t, os.Symlink(root+"/redirect/../frames", dir))
+		in := mediaTestSandbox{root: root, output: "MEDIA_DIR: " + dir}.run(t)
+		require.Equal(t, []toolResultImage{
+			{Name: "a.jpg", Format: "jpg", Data: []byte("target")},
+			{Name: "b.jpg", Format: "jpg", Data: []byte("linked")},
+		}, loadToolResultImages(in.Result))
+	})
+
+	t.Run("parent outside the workspace has no fallback", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "workspace")
+		writeTestFile(t, parent, "frame.png", []byte("outside"))
+		writeTestFile(t, root, "frame.png", []byte("wrong"))
+		require.NoError(t, os.Symlink(".", filepath.Join(root, "redirect")))
+		link := filepath.Join(root, "absolute.png")
+		require.NoError(t, os.Symlink(root+"/redirect/../frame.png", link))
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + link +
+			"\nMEDIA: " + root + "/redirect/../frame.png" +
+			"\nMEDIA_DIR: " + root + "/redirect/../"}.run(t)
+		require.Empty(t, loadToolResultImages(in.Result))
+	})
+
 	t.Run("directory entries resolve inside the same root", func(t *testing.T) {
 		root := t.TempDir()
 		inside := writeTestFile(t, root, "src/frame.jpg", []byte("frame"))
@@ -172,7 +226,8 @@ func TestSandboxToolResultImageLinks(t *testing.T) {
 		require.Equal(t, []byte("frame"), got[0].Data)
 
 		both := "MEDIA: " + filepath.Join(alias, "frame.jpg") +
-			"\nMEDIA_DIR: " + uploads.HostRef(root)
+			"\nMEDIA: " + root + "/./frame.jpg" +
+			"\nMEDIA_DIR: " + uploads.HostRef(root+"/")
 		in = mediaTestSandbox{root: alias, output: both}.run(t)
 		require.Equal(t, got, loadToolResultImages(in.Result))
 	})

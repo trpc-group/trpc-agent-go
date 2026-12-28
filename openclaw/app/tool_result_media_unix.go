@@ -4,7 +4,7 @@
 // Tencent is pleased to support the open source community by making
 // trpc-agent-go available.
 //
-// Copyright (C) 2025 Tencent.  All rights reserved.
+// Copyright (C) 2026 Tencent.  All rights reserved.
 //
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
@@ -23,13 +23,15 @@ const sandboxMediaOpenFlags = os.O_RDONLY | unix.O_NONBLOCK
 // Go 1.24 lacks Root.Readlink. Resolve only the parent through the pinned
 // workspace, then read the final link without following it.
 func sandboxMediaLink(root *os.Root, name string) string {
-	dir, err := root.OpenFile(filepath.Dir(name), os.O_RDONLY|unix.O_DIRECTORY, 0)
+	// Split keeps parent components intact, unlike filepath.Dir.
+	parent, base := filepath.Split(name)
+	dir, err := root.OpenFile(parent+".", os.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return ""
 	}
 	defer dir.Close()
 	var buf [unix.PathMax]byte
-	n, err := unix.Readlinkat(int(dir.Fd()), filepath.Base(name), buf[:])
+	n, err := unix.Readlinkat(int(dir.Fd()), base, buf[:])
 	if err != nil || n == len(buf) {
 		return ""
 	}

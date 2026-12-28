@@ -182,6 +182,8 @@ func loadToolResultImages(result any) []toolResultImage {
 				if path == "" {
 					continue
 				}
+			} else {
+				path = filepath.Clean(path)
 			}
 			loader.addPath(path, true)
 			if len(loader.seen) >= maxToolResultImages {
@@ -192,17 +194,26 @@ func loadToolResultImages(result any) []toolResultImage {
 	return loader.images
 }
 
-// workspacePath accepts either spelling of the workspace and returns only
-// names that can be opened relative to the original root.
+// Strip only the workspace prefix. Root must resolve symlinks before ".."
+// and reject any traversal outside the workspace.
 func (l *toolResultImageLoader) workspacePath(path string) string {
+	const sep = string(filepath.Separator)
 	for _, dir := range []string{l.root.Name(), l.canonicalRoot} {
 		if dir == "" {
 			continue
 		}
-		rel, err := filepath.Rel(dir, path)
-		if err == nil && filepath.IsLocal(rel) {
-			return rel
+		if path == dir {
+			return "."
 		}
+		rel, ok := strings.CutPrefix(path, strings.TrimSuffix(dir, sep)+sep)
+		if !ok {
+			continue
+		}
+		rel = strings.TrimLeft(rel, sep)
+		if rel == "" || strings.HasSuffix(rel, sep) {
+			rel += "."
+		}
+		return rel
 	}
 	return ""
 }
@@ -278,7 +289,13 @@ func parseToolResultMediaPayload(
 }
 
 func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
-	if _, ok := l.seen[path]; ok {
+	// Equivalent spellings such as "./a.png" share a slot. A parent
+	// component can change the target when it follows a symlink.
+	key := path
+	if !strings.Contains(path, "..") {
+		key = filepath.Clean(path)
+	}
+	if _, ok := l.seen[key]; ok {
 		return
 	}
 	format, image := toolResultImageFormat(path)
@@ -303,7 +320,7 @@ func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
 	// Host tools keep their existing candidate limit. Rejected sandbox
 	// entries must not displace readable images later in the directory.
 	if ok || l.root == nil {
-		l.seen[path] = struct{}{}
+		l.seen[key] = struct{}{}
 	}
 	if ok {
 		l.images = append(l.images, toolResultImage{
@@ -314,23 +331,39 @@ func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
 	}
 }
 
-func (l *toolResultImageLoader) addDir(dir string) {
-	var entries []os.DirEntry
-	var err error
-	if l.root != nil {
-		entries, err = fs.ReadDir(l.root.FS(), filepath.ToSlash(dir))
-	} else {
-		entries, err = os.ReadDir(dir)
+func (l *toolResultImageLoader) readDir(dir string) ([]os.DirEntry, error) {
+	if l.root == nil {
+		return os.ReadDir(dir)
 	}
+	if name := filepath.ToSlash(dir); fs.ValidPath(name) {
+		return fs.ReadDir(l.root.FS(), name)
+	}
+	// fs.FS rejects "..". Let the workspace resolve the directory first.
+	sub, err := l.root.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer sub.Close()
+	return fs.ReadDir(sub.FS(), ".")
+}
+
+func (l *toolResultImageLoader) addDir(dir string) {
+	entries, err := l.readDir(dir)
 	if err != nil {
 		return
+	}
+	// filepath.Join would collapse parent components before the next lookup.
+	const sep = string(filepath.Separator)
+	prefix := strings.TrimSuffix(dir, sep) + sep
+	if dir == "." {
+		prefix = ""
 	}
 	for _, entry := range entries {
 		if len(l.seen) >= maxToolResultImages {
 			return
 		}
 		// Do not descend into symlinked directories during a recursive walk.
-		l.addPath(filepath.Join(dir, entry.Name()), entry.IsDir())
+		l.addPath(prefix+entry.Name(), entry.IsDir())
 	}
 }
 
@@ -378,16 +411,7 @@ func toolResultPathFromLine(line string) (string, bool) {
 func resolveToolResultPath(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.Trim(trimmed, "`\"'")
-	if trimmed == "" {
-		return "", false
-	}
-	if path, ok := uploads.PathFromHostRef(trimmed); ok {
-		return filepath.Clean(path), true
-	}
-	if filepath.IsAbs(trimmed) {
-		return filepath.Clean(trimmed), true
-	}
-	return "", false
+	return uploads.PathFromHostRef(trimmed)
 }
 
 func toolResultImageFormat(path string) (string, bool) {
