@@ -103,24 +103,34 @@ func (m *Model) handleStreaming(
 
 const streamErrorFallback = "responses stream did not complete"
 
-// The SDK coerces non-string values into strings, including raw objects.
-// Check the original JSON before using a field or letting it mask a nested error.
 func normalizeStreamError(event *responses.ResponseStreamEventUnion) {
-	if !strings.HasPrefix(event.Response.JSON.Status.Raw(), `"`) {
-		event.Response.Status = ""
+	resp := &event.Response
+	resp.Status = errorString(resp.JSON.Status, resp.Status)
+	if resp.Status != "" {
+		detail := &resp.Error
+		detail.Message = errorString(detail.JSON.Message, detail.Message)
+		detail.Code = errorCode(detail.JSON.Code, detail.Code)
+		return
 	}
-	if !strings.HasPrefix(event.JSON.Message.Raw(), `"`) || strings.TrimSpace(event.Message) == "" {
-		event.Message = ""
+	event.Message = errorString(event.JSON.Message, event.Message)
+	event.Code = errorCode(event.JSON.Code, event.Code)
+	event.Param = errorString(event.JSON.Param, event.Param)
+}
+
+// The SDK coerces non-string values into strings, including raw objects.
+func errorString[T ~string](field respjson.Field, value T) T {
+	if !strings.HasPrefix(field.Raw(), `"`) || strings.TrimSpace(string(value)) == "" {
+		return ""
 	}
-	if !strings.HasPrefix(event.JSON.Param.Raw(), `"`) {
-		event.Param = ""
-	}
-	raw := event.JSON.Code.Raw()
+	return value
+}
+
+func errorCode[T ~string](field respjson.Field, value T) T {
+	raw := field.Raw()
 	if len(raw) > 0 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') {
-		event.Code = raw
-	} else if !strings.HasPrefix(raw, `"`) {
-		event.Code = ""
+		return T(raw)
 	}
+	return errorString(field, value)
 }
 
 // Never mix a gateway's normalized diagnostics with its raw details.
@@ -152,13 +162,15 @@ func streamEnvelopeError(data []byte, eventType string) *model.Response {
 	}
 	// Read exact field names independently so a malformed field cannot hide the others.
 	detail, _ := envelope["error"].(map[string]any)
-	message, _ := detail["message"].(string)
-	if strings.TrimSpace(message) == "" {
-		message = ""
+	text := func(key string) string {
+		s, _ := detail[key].(string)
+		if strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return s
 	}
-	kind, _ := detail["type"].(string)
-	param, _ := detail["param"].(string)
-	code, _ := detail["code"].(string)
+	message, kind := text("message"), text("type")
+	code := text("code")
 	if n, ok := detail["code"].(json.Number); ok {
 		code = n.String()
 	}
@@ -168,7 +180,7 @@ func streamEnvelopeError(data []byte, eventType string) *model.Response {
 	result := apiErrorResponse(errors.New(firstNonEmpty(message, streamErrorFallback)))
 	result.Error.Type = providerErrorType(kind)
 	result.Error.Code = strPtr(code)
-	result.Error.Param = strPtr(param)
+	result.Error.Param = strPtr(text("param"))
 	return result
 }
 

@@ -1149,14 +1149,16 @@ these for intentional stops and agent callback failures. The adapter maps both
 to `api_error` and keeps the other diagnostics.
 
 Both `{"error":{...}}` and `{"type":"error","error":{...}}` stop the stream.
-For `type: "error"`, a nonempty string `response.status` takes precedence.
-If any top-level `message`, `code`, or `param` is usable, the adapter uses
-only those top-level fields. Otherwise it reads `message`, `type`, `code`, and
-`param` from the nested error object, as it does for an untyped frame.
-At either level, field names are case-sensitive. A whitespace-only `message`
-counts as missing. Nonblank messages keep their original whitespace. The other
-fields accept nonempty strings. A numeric `code` also retains its exact text,
-so `503` becomes `"503"`. Other values are ignored independently.
+For `type: "error"`, a nonblank string `response.status` takes precedence.
+The adapter then uses `response.error.message` and `response.error.code`,
+falling back to a status-specific message when needed. Without a usable status,
+any usable top-level `message`, `code`, or `param` takes precedence over the
+entire nested error. Otherwise the adapter reads `message`, `type`, `code`, and
+`param` from `error`, as it does for an untyped frame.
+
+These fields are case-sensitive. Whitespace-only strings count as missing.
+Nonblank strings keep their original whitespace. A numeric `code` retains its
+exact text, so `1.20e+3` becomes `"1.20e+3"`. Other values are ignored independently.
 
 Nested error handling is limited to frames up to 16 KiB. For larger frames or
 when the nested object has no usable `message`, `type`, or `code`, the adapter
