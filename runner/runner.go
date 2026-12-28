@@ -2223,8 +2223,18 @@ func (r *runner) applyEventPluginsWithLatencySpan(
 	e *event.Event,
 	traceDetails bool,
 ) *event.Event {
+	updated, _ := r.applyEventPluginsWithLatencySpanResult(ctx, invocation, e, traceDetails)
+	return updated
+}
+
+func (r *runner) applyEventPluginsWithLatencySpanResult(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	e *event.Event,
+	traceDetails bool,
+) (*event.Event, error) {
 	if !traceDetails {
-		return r.applyEventPluginsNoSpan(ctx, invocation, e)
+		return r.applyEventPluginsNoSpanResult(ctx, invocation, e)
 	}
 	ctx, span, started := startRunnerLatencySpan(
 		ctx,
@@ -2236,38 +2246,51 @@ func (r *runner) applyEventPluginsWithLatencySpan(
 	defer func() {
 		finishRunnerLatencySpan(span, started, err)
 	}()
-	return r.applyEventPluginsNoSpan(ctx, invocation, e)
+	updated, pluginErr := r.applyEventPluginsNoSpanResult(ctx, invocation, e)
+	err = pluginErr
+	return updated, pluginErr
 }
 
 func (r *runner) applyEventPluginsNoSpan(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	e *event.Event,
-) (result *event.Event) {
+) *event.Event {
+	updated, _ := r.applyEventPluginsNoSpanResult(ctx, invocation, e)
+	return updated
+}
+
+func (r *runner) applyEventPluginsNoSpanResult(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	e *event.Event,
+) (result *event.Event, pluginErr error) {
 	if e == nil {
-		return nil
+		return nil, nil
 	}
 	if invocation == nil || invocation.Plugins == nil {
-		return e
+		return e, nil
 	}
 	defer func() {
 		if v := recover(); v != nil {
 			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
-			steer.Fail(invocation, fmt.Errorf("event plugin panicked: %v", v))
+			pluginErr = fmt.Errorf("event plugin panicked: %v", v)
+			steer.Fail(invocation, pluginErr)
 			result = e
 		}
 	}()
 	updated, err := invocation.Plugins.OnEvent(ctx, invocation, e)
 	if err != nil {
 		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", err)
-		steer.Fail(invocation, fmt.Errorf("event plugin: %w", err))
-		return e
+		pluginErr = fmt.Errorf("event plugin: %w", err)
+		steer.Fail(invocation, pluginErr)
+		return e, pluginErr
 	}
 	if updated == nil {
-		return e
+		return e, nil
 	}
 	backfillEventMetadata(updated, e)
-	return updated
+	return updated, nil
 }
 
 func (r *runner) applyAfterRunPlugins(
@@ -2793,12 +2816,14 @@ func (r *runner) persistInterruptedAssistant(ctx context.Context, loop *eventLoo
 		if interruptedEvent == nil {
 			continue
 		}
-		interruptedEvent = r.applyEventPlugins(
+		var pluginErr error
+		interruptedEvent, pluginErr = r.applyEventPluginsWithLatencySpanResult(
 			persistCtx,
 			loop.invocation,
 			interruptedEvent,
+			true,
 		)
-		if interruptedEvent == nil {
+		if interruptedEvent == nil || (pluginErr != nil && steer.Enabled(loop.invocation)) {
 			continue
 		}
 		if interruptedEvent.Response != nil &&

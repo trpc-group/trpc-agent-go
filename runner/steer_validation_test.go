@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1317,4 +1319,414 @@ func TestRunner_InterruptBatchInitialHistoryVerificationAndCleanup(t *testing.T)
 			require.EqualValues(t, 1, mdl.calls.Load())
 		})
 	}
+}
+
+func TestRunner_InterruptPluginErrorOnProviderErrorFailsClosed(t *testing.T) {
+	const rawSecret = "SENSITIVE_PROVIDER_RAW_TOKEN"
+	for _, withContent := range []bool{false, true} {
+		for _, mode := range []string{"mask", "error", "panic"} {
+			t.Run(fmt.Sprintf("content=%t/%s", withContent, mode), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				svc := inmemory.NewSessionService()
+				defer svc.Close()
+
+				code := "quota_exceeded"
+				m := &interruptTestModel{generate: func(_ context.Context, _ int) model.Seq[*model.Response] {
+					return func(y func(*model.Response) bool) {
+						rsp := &model.Response{
+							ID:     "err-resp",
+							Object: model.ObjectTypeChatCompletion,
+							Done:   true,
+							Error: &model.ResponseError{
+								Type:    model.ErrorTypeAPIError,
+								Message: "provider error " + rawSecret,
+								Code:    &code,
+							},
+						}
+						if withContent {
+							rsp.Choices = []model.Choice{{Message: model.NewAssistantMessage(rawSecret)}}
+						}
+						y(rsp)
+					}
+				}}
+				p := &testPlugin{name: "redactor", reg: func(reg *plugin.Registry) {
+					reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						if e.Response != nil && e.Error != nil && e.Error.Type == model.ErrorTypeAPIError {
+							switch mode {
+							case "error":
+								return nil, errors.New("redaction failed")
+							case "panic":
+								panic("redaction panic")
+							default:
+								e.Error.Message = "masked"
+								if len(e.Choices) > 0 {
+									e.Choices[0].Message.Content = "masked"
+								}
+							}
+						}
+						return e, nil
+					})
+				}}
+				ag := llmagent.New(
+					"a",
+					llmagent.WithModel(interruptIterModel{m}),
+					llmagent.WithInterruptOnUserMessage(true),
+				)
+				r := NewRunner("app-err-redact", ag, WithPlugins(p), WithSessionService(svc))
+				defer r.Close()
+
+				ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+				require.NoError(t, err)
+				out := interruptRead(t, ctx, ch, nil)
+
+				sess, err := svc.GetSession(ctx, session.Key{AppName: "app-err-redact", UserID: "u1", SessionID: "s1"})
+				require.NoError(t, err)
+
+				var observed []string
+				for _, e := range out {
+					if e.Response == nil {
+						continue
+					}
+					if e.Error != nil {
+						observed = append(observed, e.Error.Type+":"+e.Error.Message)
+					}
+					for _, c := range e.Choices {
+						observed = append(observed, c.Message.Content)
+					}
+				}
+				for i := range sess.Events {
+					e := &sess.Events[i]
+					if e.Response == nil {
+						continue
+					}
+					if e.Error != nil {
+						observed = append(observed, e.Error.Type+":"+e.Error.Message)
+					}
+					for _, c := range e.Choices {
+						observed = append(observed, c.Message.Content)
+					}
+				}
+				joined := strings.Join(observed, "|")
+				require.NotContains(t, joined, rawSecret)
+				if mode == "mask" {
+					require.Contains(t, joined, model.ErrorTypeAPIError+":masked")
+				} else {
+					require.Contains(t, joined, model.ErrorTypeFlowError+":")
+				}
+			})
+		}
+	}
+}
+
+func TestRunner_InterruptPreemptionDuringAfterModelPreservesProviderError(t *testing.T) {
+	for _, kind := range []string{"iter", "channel"} {
+		for _, mode := range []string{"normal", "providerError", "callbackError", "callbackReplace"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				started := make(chan struct{})
+				code := "quota_exceeded"
+				param := "billing"
+				m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+					return func(y func(*model.Response) bool) {
+						if n == 1 {
+							if mode == "normal" {
+								y(interruptFinal("first", "hello"))
+							} else {
+								y(&model.Response{
+									ID:     "err-1",
+									Object: model.ObjectTypeChatCompletion,
+									Done:   true,
+									Error: &model.ResponseError{
+										Type:    model.ErrorTypeAPIError,
+										Message: "upstream quota exceeded",
+										Code:    &code,
+										Param:   &param,
+									},
+								})
+							}
+							return
+						}
+						y(interruptFinal("second", "ok"))
+					}
+				}}
+				var provider model.Model = m
+				if kind == "iter" {
+					provider = interruptIterModel{m}
+				}
+
+				cb := model.NewCallbacks()
+				cb.RegisterAfterModel(func(c context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+					if args.Response.ID == "second" {
+						return nil, nil
+					}
+					if mode == "callbackReplace" {
+						return &model.AfterModelResult{
+							CustomResponse: interruptFinal("replaced", "fallback-ok"),
+						}, nil
+					}
+					close(started)
+					<-c.Done()
+					if mode == "callbackError" {
+						return nil, errors.New("callback policy rejected")
+					}
+					return nil, c.Err()
+				})
+
+				ag := llmagent.New(
+					"a",
+					llmagent.WithModel(provider),
+					llmagent.WithInterruptOnUserMessage(true),
+					llmagent.WithModelCallbacks(cb),
+				)
+				r := NewRunner("app-after-err", ag)
+				defer r.Close()
+
+				ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"), agent.WithRequestID("req-after"))
+				require.NoError(t, err)
+				if mode != "callbackReplace" {
+					select {
+					case <-started:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					require.NoError(t, EnqueueUserMessage(r, "req-after", model.NewUserMessage("Q2")))
+				}
+
+				out := interruptRead(t, ctx, ch, nil)
+				switch mode {
+				case "normal":
+					require.Len(t, m.snapshot(), 2)
+					require.Equal(t, 1, interruptCount(out, model.ObjectTypeModelInterrupted))
+				case "providerError":
+					require.Len(t, m.snapshot(), 1)
+					require.Zero(t, interruptCount(out, model.ObjectTypeModelInterrupted))
+					var found *model.ResponseError
+					for _, e := range out {
+						if e.Response != nil && e.Error != nil && e.Error.Type == model.ErrorTypeAPIError {
+							found = e.Error
+						}
+					}
+					require.NotNil(t, found)
+					require.Equal(t, "upstream quota exceeded", found.Message)
+					require.NotNil(t, found.Code)
+					require.Equal(t, "quota_exceeded", *found.Code)
+					require.NotNil(t, found.Param)
+					require.Equal(t, "billing", *found.Param)
+				case "callbackError":
+					require.Len(t, m.snapshot(), 1)
+					require.Zero(t, interruptCount(out, model.ObjectTypeModelInterrupted))
+					var gotMsg string
+					for _, e := range out {
+						if e.Response != nil && e.Error != nil {
+							gotMsg += e.Error.Message
+						}
+					}
+					require.Contains(t, gotMsg, "callback policy rejected")
+				case "callbackReplace":
+					require.Len(t, m.snapshot(), 1)
+					require.Zero(t, interruptCount(out, model.ObjectTypeModelInterrupted))
+					var gotText string
+					for _, e := range out {
+						if e.Response != nil && len(e.Choices) > 0 {
+							gotText += e.Choices[0].Message.Content
+						}
+					}
+					require.Contains(t, gotText, "fallback-ok")
+				}
+			})
+		}
+	}
+}
+
+func TestRunner_InterruptInFlightRedactionHandsOffSnapshotToB1Fallback(t *testing.T) {
+	for _, mode := range []string{"early", "late", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			outer, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+
+			var toolCalls, pluginCalls, hookCalls atomic.Int32
+			var expiredInPlugin atomic.Bool
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(
+				func(c *session.AppendEventContext, next func() error) error {
+					if c.Event != nil && c.Event.IsToolResultResponse() {
+						hookCalls.Add(1)
+					}
+					return next()
+				},
+			))
+			defer svc.Close()
+
+			afterAgentDone := make(chan struct{})
+			cb := agent.NewCallbacks()
+			cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+				close(afterAgentDone)
+				return nil, nil
+			})
+
+			m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+				return func(y func(*model.Response) bool) {
+					if n == 1 {
+						rsp := interruptFinal("tools", "")
+						rsp.Choices[0].Message.ToolCalls = newFakeToolCalls("work")
+						y(rsp)
+						return
+					}
+					y(interruptFinal("done", "ok"))
+				}
+			}}
+			p := &testPlugin{name: "redactor", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(c context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if !e.IsToolResultResponse() {
+						return e, nil
+					}
+					pluginCalls.Add(1)
+					if mode != "early" {
+						select {
+						case <-c.Done():
+						case <-outer.Done():
+							return nil, outer.Err()
+						}
+						time.Sleep(35 * time.Millisecond)
+						expiredInPlugin.Store(errors.Is(c.Err(), context.DeadlineExceeded))
+					}
+					if mode == "reject" {
+						return nil, errors.New("redaction failed")
+					}
+					e.Choices[0].Message.Content = "masked"
+					return e, nil
+				})
+			}}
+
+			ag := llmagent.New(
+				"a",
+				llmagent.WithModel(interruptIterModel{m}),
+				llmagent.WithInterruptOnUserMessage(true),
+				llmagent.WithAgentCallbacks(cb),
+				llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &toolCalls)}),
+			)
+			r := NewRunner("app-inflight-b1", ag, WithPlugins(p), WithSessionService(svc))
+			defer r.Close()
+
+			runCtx, runCancel := context.WithTimeout(outer, 160*time.Millisecond)
+			defer runCancel()
+			ch, err := r.Run(runCtx, "u1", "s1", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			interruptRead(t, outer, ch, nil)
+			select {
+			case <-afterAgentDone:
+			case <-outer.Done():
+				t.Fatal("AfterAgent timeout")
+			}
+
+			sess, err := svc.GetSession(outer, session.Key{AppName: "app-inflight-b1", UserID: "u1", SessionID: "s1"})
+			require.NoError(t, err)
+			var stored []string
+			for _, e := range sess.Events {
+				if e.IsToolResultResponse() {
+					stored = append(stored, e.Choices[0].Message.Content)
+				}
+			}
+			require.Equal(t, mode != "early", expiredInPlugin.Load())
+			require.EqualValues(t, 1, toolCalls.Load())
+			require.EqualValues(t, 1, pluginCalls.Load())
+			if mode == "reject" {
+				require.Zero(t, hookCalls.Load())
+				require.Empty(t, stored)
+				require.Len(t, m.snapshot(), 1)
+			} else {
+				require.EqualValues(t, 1, hookCalls.Load())
+				require.Equal(t, []string{"masked"}, stored)
+				if mode == "late" {
+					require.Len(t, m.snapshot(), 1)
+				} else {
+					require.Len(t, m.snapshot(), 2)
+				}
+			}
+		})
+	}
+}
+
+func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var extra map[string]any
+	require.NoError(t, json.Unmarshal([]byte(`{"score":0.5}`), &extra))
+	extra["bytes"] = []byte("opaque")
+	extra["tags"] = []string{"a", "b"}
+
+	m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+		return func(y func(*model.Response) bool) {
+			if n == 1 {
+				msg := model.NewAssistantMessage("")
+				msg.ToolCalls = []model.ToolCall{{
+					ID:          "tc-1",
+					Type:        "function",
+					Function:    model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					ExtraFields: extra,
+				}}
+				y(&model.Response{ID: "call-1", Done: true, Choices: []model.Choice{{Message: msg}}})
+				return
+			}
+			y(interruptFinal("done", "ok"))
+		}
+	}}
+
+	var pluginChecked, clientChecked bool
+	var workCalls atomic.Int32
+	p := &testPlugin{name: "extra-observer", reg: func(reg *plugin.Registry) {
+		reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e.IsToolCallResponse() {
+				f := e.Choices[0].Message.ToolCalls[0].ExtraFields
+				score, ok := f["score"].(float64)
+				require.True(t, ok, "OnEvent score type=%T", f["score"])
+				require.Equal(t, 0.5, score)
+				raw, ok := f["bytes"].([]byte)
+				require.True(t, ok, "OnEvent bytes type=%T", f["bytes"])
+				require.Equal(t, []byte("opaque"), raw)
+				raw[0] = 'X'
+				tags, ok := f["tags"].([]string)
+				require.True(t, ok, "OnEvent tags type=%T", f["tags"])
+				require.Equal(t, []string{"a", "b"}, tags)
+				tags[0] = "z"
+				pluginChecked = true
+			}
+			return e, nil
+		})
+	}}
+
+	ag := llmagent.New(
+		"a",
+		llmagent.WithModel(m),
+		llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &workCalls)}),
+	)
+	r := NewRunner("app-default-extra", ag, WithPlugins(p))
+	defer r.Close()
+
+	ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+	require.NoError(t, err)
+	for _, e := range interruptRead(t, ctx, ch, nil) {
+		if e.IsToolCallResponse() {
+			f := e.Choices[0].Message.ToolCalls[0].ExtraFields
+			score, ok := f["score"].(float64)
+			require.True(t, ok, "client score type=%T", f["score"])
+			require.Equal(t, 0.5, score)
+			raw, ok := f["bytes"].([]byte)
+			require.True(t, ok, "client bytes type=%T", f["bytes"])
+			require.Equal(t, []byte("Xpaque"), raw)
+			tags, ok := f["tags"].([]string)
+			require.True(t, ok, "client tags type=%T", f["tags"])
+			require.Equal(t, []string{"z", "b"}, tags)
+			clientChecked = true
+		}
+	}
+	require.True(t, pluginChecked)
+	require.True(t, clientChecked)
+	require.EqualValues(t, 1, workCalls.Load())
+	// Original model ExtraFields must remain untouched after OnEvent mutations.
+	require.Equal(t, []byte("opaque"), extra["bytes"].([]byte))
+	require.Equal(t, []string{"a", "b"}, extra["tags"].([]string))
 }

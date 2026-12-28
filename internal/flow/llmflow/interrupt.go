@@ -494,6 +494,34 @@ func (p *streamingResponseProcessor) stopForInterruptedResponse(
 	return true
 }
 
+func (p *streamingResponseProcessor) capturePreCallbackModelError(
+	response *model.Response,
+) error {
+	if p.cycle == nil || response == nil || response.Error == nil {
+		return nil
+	}
+	if isSteeringCancellation(p.cycle, response.Error) {
+		return nil
+	}
+	return newModelResponseError(response)
+}
+
+func (p *streamingResponseProcessor) resolveAfterModelCallbackError(
+	cbErr error,
+	preCallbackModelErr error,
+) error {
+	if preCallbackModelErr == nil || p.cycle == nil || !p.cycle.preempted() {
+		return cbErr
+	}
+	if p.cycle.runCtx != nil && p.cycle.runCtx.Err() != nil {
+		return cbErr
+	}
+	if !isPurePreemptionError(cbErr) {
+		return cbErr
+	}
+	return preCallbackModelErr
+}
+
 func (p *streamingResponseProcessor) acceptModelResponse(
 	response *model.Response,
 ) bool {

@@ -10,9 +10,8 @@
 package model
 
 import (
+	"reflect"
 	"time"
-
-	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 )
 
 // Error type constants for ResponseError.Type field.
@@ -355,10 +354,230 @@ func cloneToolCalls(toolCalls []ToolCall) []ToolCall {
 			idx := *tc.Index
 			tcCopy.Index = &idx
 		}
-		tcCopy.ExtraFields = jsonmap.Clone(tc.ExtraFields)
+		tcCopy.ExtraFields = cloneExtraFields(tc.ExtraFields)
 		cloned[i] = tcCopy
 	}
 	return cloned
+}
+
+type extraFieldVisitKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int
+}
+
+// cloneExtraFields deep-copies a ToolCall.ExtraFields map while preserving
+// existing Go dynamic types (such as float64, []byte, []string, and typed
+// nested containers) so default-mode plugins and clients observe identical
+// types after Response.Clone().
+func cloneExtraFields(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	return cloneExtraFieldsMap(src, nil)
+}
+
+func cloneExtraFieldsMap(
+	src map[string]any,
+	seen map[extraFieldVisitKey]reflect.Value,
+) map[string]any {
+	if src == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(src)
+	key := extraFieldVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+	if seen != nil {
+		if existing, ok := seen[key]; ok {
+			return existing.Interface().(map[string]any)
+		}
+	}
+	cloned := make(map[string]any, len(src))
+	if seen == nil {
+		seen = map[extraFieldVisitKey]reflect.Value{key: reflect.ValueOf(cloned)}
+	} else {
+		seen[key] = reflect.ValueOf(cloned)
+	}
+	for k, v := range src {
+		cloned[k] = cloneExtraFieldValue(v, seen)
+	}
+	return cloned
+}
+
+func cloneExtraFieldValue(
+	v any,
+	seen map[extraFieldVisitKey]reflect.Value,
+) any {
+	if v == nil {
+		return nil
+	}
+	switch typed := v.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128:
+		return typed
+	case []byte:
+		return cloneBytes(typed)
+	case []string:
+		if typed == nil {
+			return nil
+		}
+		return append([]string{}, typed...)
+	case map[string]any:
+		return cloneExtraFieldsMap(typed, seen)
+	case []any:
+		return cloneAnySlice(typed, seen)
+	default:
+		return cloneReflectValue(reflect.ValueOf(v), seen).Interface()
+	}
+}
+
+func cloneAnySlice(
+	src []any,
+	seen map[extraFieldVisitKey]reflect.Value,
+) []any {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []any{}
+	}
+	rv := reflect.ValueOf(src)
+	key := extraFieldVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: len(src)}
+	if seen != nil {
+		if existing, ok := seen[key]; ok {
+			return existing.Interface().([]any)
+		}
+	}
+	cloned := make([]any, len(src))
+	if seen == nil {
+		seen = map[extraFieldVisitKey]reflect.Value{key: reflect.ValueOf(cloned)}
+	} else {
+		seen[key] = reflect.ValueOf(cloned)
+	}
+	for i, item := range src {
+		cloned[i] = cloneExtraFieldValue(item, seen)
+	}
+	return cloned
+}
+
+func cloneReflectValue(
+	v reflect.Value,
+	seen map[extraFieldVisitKey]reflect.Value,
+) reflect.Value {
+	if !v.IsValid() {
+		return v
+	}
+	switch v.Kind() {
+	case reflect.Slice:
+		return cloneReflectSlice(v, seen)
+	case reflect.Array:
+		dst := reflect.New(v.Type()).Elem()
+		for i := 0; i < v.Len(); i++ {
+			dst.Index(i).Set(cloneReflectValue(v.Index(i), seen))
+		}
+		return dst
+	case reflect.Map:
+		return cloneReflectMap(v, seen)
+	case reflect.Pointer:
+		return cloneReflectPointer(v, seen)
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		return cloneReflectValue(v.Elem(), seen)
+	case reflect.Struct:
+		dst := reflect.New(v.Type()).Elem()
+		dst.Set(v)
+		for i := 0; i < v.NumField(); i++ {
+			if dst.Field(i).CanSet() {
+				dst.Field(i).Set(cloneReflectValue(v.Field(i), seen))
+			}
+		}
+		return dst
+	default:
+		return v
+	}
+}
+
+func cloneReflectSlice(
+	v reflect.Value,
+	seen map[extraFieldVisitKey]reflect.Value,
+) reflect.Value {
+	if v.IsNil() {
+		return v
+	}
+	if v.Len() == 0 {
+		return reflect.MakeSlice(v.Type(), 0, 0)
+	}
+	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type(), length: v.Len()}
+	if seen != nil {
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+	}
+	dst := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+	if seen == nil {
+		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
+	} else {
+		seen[key] = dst
+	}
+	for i := 0; i < v.Len(); i++ {
+		dst.Index(i).Set(cloneReflectValue(v.Index(i), seen))
+	}
+	return dst
+}
+
+func cloneReflectMap(
+	v reflect.Value,
+	seen map[extraFieldVisitKey]reflect.Value,
+) reflect.Value {
+	if v.IsNil() {
+		return v
+	}
+	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type()}
+	if seen != nil {
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+	}
+	dst := reflect.MakeMapWithSize(v.Type(), v.Len())
+	if seen == nil {
+		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
+	} else {
+		seen[key] = dst
+	}
+	iter := v.MapRange()
+	for iter.Next() {
+		dst.SetMapIndex(
+			cloneReflectValue(iter.Key(), seen),
+			cloneReflectValue(iter.Value(), seen),
+		)
+	}
+	return dst
+}
+
+func cloneReflectPointer(
+	v reflect.Value,
+	seen map[extraFieldVisitKey]reflect.Value,
+) reflect.Value {
+	if v.IsNil() {
+		return v
+	}
+	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type()}
+	if seen != nil {
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+	}
+	dst := reflect.New(v.Type().Elem())
+	if seen == nil {
+		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
+	} else {
+		seen[key] = dst
+	}
+	dst.Elem().Set(cloneReflectValue(v.Elem(), seen))
+	return dst
 }
 
 func cloneStringPtr(s *string) *string {

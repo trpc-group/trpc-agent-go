@@ -1468,3 +1468,108 @@ func TestResponseCloneDeepCopiesToolCallsAndContentParts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"choices":[]`)
 }
+
+func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
+	type customMeta struct {
+		Label  string
+		Values []int
+		ts     time.Time // unexported field should be copied without panicking
+	}
+	now := time.Unix(1700000000, 0).UTC()
+	sharedArr := []string{"x", "y", "z"}
+	ptrMeta := &customMeta{Label: "orig", Values: []int{1, 2}, ts: now}
+	cyclic := map[string]any{"name": "cycle"}
+	cyclic["self"] = cyclic
+
+	var unmarshaled map[string]any
+	require.NoError(t, json.Unmarshal([]byte(`{"score":0.5}`), &unmarshaled))
+	unmarshaled["bytes"] = []byte("opaque")
+	unmarshaled["emptyBytes"] = []byte{}
+	unmarshaled["nilBytes"] = []byte(nil)
+	unmarshaled["tags"] = []string{"a", "b"}
+	unmarshaled["jsonNum"] = json.Number("42")
+	unmarshaled["nums"] = []int{10, 20}
+	unmarshaled["emptyA"] = make([]int, 0)
+	unmarshaled["emptyB"] = make([]int, 0)
+	unmarshaled["sub1"] = sharedArr[:1]
+	unmarshaled["sub2"] = sharedArr[:2]
+	unmarshaled["nested"] = map[string]any{"list": []any{map[string]any{"k": "v"}}}
+	unmarshaled["meta"] = ptrMeta
+	unmarshaled["cyclic"] = cyclic
+
+	rsp := &Response{
+		ID:   "call-extra",
+		Done: true,
+		Choices: []Choice{{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:          "tc-1",
+					Type:        "function",
+					Function:    FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					ExtraFields: unmarshaled,
+				}},
+			},
+		}},
+	}
+
+	cloned := rsp.Clone()
+	require.NotNil(t, cloned)
+	got := cloned.Choices[0].Message.ToolCalls[0].ExtraFields
+	orig := rsp.Choices[0].Message.ToolCalls[0].ExtraFields
+
+	score, ok := got["score"].(float64)
+	require.True(t, ok, "score must remain float64, got %T", got["score"])
+	assert.Equal(t, 0.5, score)
+
+	rawBytes, ok := got["bytes"].([]byte)
+	require.True(t, ok, "bytes must remain []byte, got %T", got["bytes"])
+	assert.Equal(t, []byte("opaque"), rawBytes)
+	rawBytes[0] = 'X'
+	assert.Equal(t, []byte("opaque"), orig["bytes"].([]byte))
+
+	emptyBytes, ok := got["emptyBytes"].([]byte)
+	require.True(t, ok)
+	assert.NotNil(t, emptyBytes)
+	assert.Empty(t, emptyBytes)
+	assert.Nil(t, got["nilBytes"])
+
+	tags, ok := got["tags"].([]string)
+	require.True(t, ok, "tags must remain []string, got %T", got["tags"])
+	assert.Equal(t, []string{"a", "b"}, tags)
+	tags[0] = "changed"
+	assert.Equal(t, []string{"a", "b"}, orig["tags"].([]string))
+
+	jsonNum, ok := got["jsonNum"].(json.Number)
+	require.True(t, ok, "json.Number must remain json.Number, got %T", got["jsonNum"])
+	assert.Equal(t, json.Number("42"), jsonNum)
+
+	nums, ok := got["nums"].([]int)
+	require.True(t, ok, "nums must remain []int, got %T", got["nums"])
+	nums[0] = 99
+	assert.Equal(t, []int{10, 20}, orig["nums"].([]int))
+
+	assert.Len(t, got["sub1"].([]string), 1)
+	assert.Len(t, got["sub2"].([]string), 2)
+	assert.NotNil(t, got["emptyA"].([]int))
+	assert.NotNil(t, got["emptyB"].([]int))
+
+	gotNested := got["nested"].(map[string]any)["list"].([]any)[0].(map[string]any)
+	gotNested["k"] = "mutated"
+	assert.Equal(t, "v", orig["nested"].(map[string]any)["list"].([]any)[0].(map[string]any)["k"])
+
+	gotMeta, ok := got["meta"].(*customMeta)
+	require.True(t, ok)
+	require.NotSame(t, ptrMeta, gotMeta)
+	gotMeta.Label = "mutated"
+	gotMeta.Values[0] = 99
+	assert.Equal(t, "orig", ptrMeta.Label)
+	assert.Equal(t, []int{1, 2}, ptrMeta.Values)
+	assert.Equal(t, now, gotMeta.ts)
+
+	gotCyclic, ok := got["cyclic"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "cycle", gotCyclic["name"])
+	gotCyclic["name"] = "changed"
+	assert.Equal(t, "cycle", cyclic["name"])
+}

@@ -1281,6 +1281,7 @@ func (p *streamingResponseProcessor) process(
 	if hasAfterCallbacks {
 		nativeSnapshot = providerdata.SnapshotResponse(response)
 	}
+	preCallbackModelErr := p.capturePreCallbackModelError(response)
 	updatedCtx, customResp, cbErr := p.flow.handleAfterModelCallbacks(
 		p.ctx,
 		eventInvocation,
@@ -1291,6 +1292,7 @@ func (p *streamingResponseProcessor) process(
 		traceDetails,
 	)
 	if cbErr != nil {
+		cbErr = p.resolveAfterModelCallbackError(cbErr, preCallbackModelErr)
 		*p.err = cbErr
 		responseErr = cbErr
 		return false

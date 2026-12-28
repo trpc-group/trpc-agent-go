@@ -223,8 +223,19 @@ func (r *runner) applyPluginsForLoopEvent(
 	toolResultRoundIncomplete bool,
 	traceDetails bool,
 ) (*event.Event, bool) {
-	if steerReceipt == nil || !steerReceipt.needsPersistence {
+	if steerReceipt == nil {
 		agentEvent = r.applyEventPluginsWithLatencySpan(ctx, loop.invocation, agentEvent, traceDetails)
+		if agentEvent == nil {
+			return nil, false
+		}
+		restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
+		return agentEvent, true
+	}
+	if !steerReceipt.needsPersistence {
+		agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
+		if callErr != nil {
+			return nil, false
+		}
 		if !steerReceipt.accept(agentEvent) {
 			return nil, false
 		}
@@ -258,19 +269,40 @@ func (r *runner) applyPluginsForLoopEvent(
 		}
 	}()
 
-	agentEvent = r.applyEventPluginsWithLatencySpan(ctx, loop.invocation, agentEvent, traceDetails)
-	if !steerReceipt.accept(agentEvent) {
-		failErr := steer.Err(loop.invocation)
-		if failErr == nil {
-			failErr = fmt.Errorf("event rejected by plugin: %s", steerReceipt.id)
+	agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
+	if callErr != nil {
+		deduper.finishPlugin(steerReceipt.id, rec, nil, callErr)
+		finished = true
+		return nil, false
+	}
+	if agentEvent == nil {
+		err := fmt.Errorf("required event filtered by plugin: %s", steerReceipt.id)
+		if steerReceipt.required {
+			steer.Fail(loop.invocation, err)
 		}
-		deduper.finishPlugin(steerReceipt.id, rec, nil, failErr)
+		deduper.finishPlugin(steerReceipt.id, rec, nil, err)
+		finished = true
+		return nil, false
+	}
+	if err := steerReceipt.validateAfterPlugins(agentEvent); err != nil {
+		steer.Fail(loop.invocation, err)
+		deduper.finishPlugin(steerReceipt.id, rec, nil, err)
 		finished = true
 		return nil, false
 	}
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
+	// Publish the validated plugin snapshot before checking steer.Err so a Run
+	// expiry while OnEvent is in flight still allows the B1 first-write
+	// fallback (before any AppendEvent call) to persist the redacted result
+	// without re-running plugins.
 	deduper.finishPlugin(steerReceipt.id, rec, agentEvent, nil)
 	finished = true
+	if steer.Err(loop.invocation) != nil {
+		if agentEvent.Response != nil && agentEvent.Error != nil {
+			return agentEvent, true
+		}
+		return nil, false
+	}
 	return agentEvent, true
 }
 
