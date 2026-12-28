@@ -1483,6 +1483,29 @@ func cloneModelMessage(msg model.Message) model.Message {
 	return cloned.Choices[0].Message
 }
 
+func (r *runner) applySteerPluginFailureOutcome(
+	loop *eventLoopContext,
+	completionEvent *event.Event,
+) {
+	if loop == nil ||
+		!steer.Enabled(loop.invocation) ||
+		!loop.steerPluginRejected ||
+		loop.sawTerminalError ||
+		loop.finalError != nil {
+		return
+	}
+	genericErr := &model.ResponseError{
+		Type:    model.ErrorTypeFlowError,
+		Message: "event processing failed",
+	}
+	loop.finalError = genericErr
+	if completionEvent != nil &&
+		completionEvent.Response != nil &&
+		completionEvent.Response.Error == nil {
+		completionEvent.Response.Error = cloneResponseError(genericErr)
+	}
+}
+
 func (r *runner) capturePrePersistCompletionState(
 	loop *eventLoopContext,
 	agentEvent *event.Event,

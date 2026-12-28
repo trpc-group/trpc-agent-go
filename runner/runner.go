@@ -1508,6 +1508,7 @@ type eventLoopContext struct {
 	sharedPersistedEvents              *eventPersistenceDeduper
 	verifiedInitialInputs              bool
 	sawTerminalError                   bool
+	steerPluginRejected                bool
 	streamFilter                       graph.StreamModeFilter
 	interruptedAssistants              map[string]*interruptedAssistantAccumulator
 	interruptedAssistantSequence       int64
@@ -3569,6 +3570,7 @@ func (r *runner) emitRunnerCompletion(ctx context.Context, loop *eventLoopContex
 		loop.invocation,
 		runnerCompletionEvent,
 	)
+	r.applySteerPluginFailureOutcome(loop, runnerCompletionEvent)
 
 	propagateFallbackState := shouldPropagateFallbackState(
 		loop.finalError,

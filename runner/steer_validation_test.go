@@ -1657,6 +1657,8 @@ func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"score":0.5}`), &extra))
 	extra["bytes"] = []byte("opaque")
 	extra["tags"] = []string{"a", "b"}
+	extra["emptyTags"] = []string{}
+	extra["nilTags"] = []string(nil)
 
 	m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
 		return func(y func(*model.Response) bool) {
@@ -1692,6 +1694,13 @@ func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
 				require.True(t, ok, "OnEvent tags type=%T", f["tags"])
 				require.Equal(t, []string{"a", "b"}, tags)
 				tags[0] = "z"
+				emptyTags, ok := f["emptyTags"].([]string)
+				require.True(t, ok, "OnEvent emptyTags type=%T", f["emptyTags"])
+				require.NotNil(t, emptyTags)
+				require.Empty(t, emptyTags)
+				nilTags, ok := f["nilTags"].([]string)
+				require.True(t, ok, "OnEvent nilTags type=%T", f["nilTags"])
+				require.Nil(t, nilTags)
 				pluginChecked = true
 			}
 			return e, nil
@@ -1720,6 +1729,13 @@ func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
 			tags, ok := f["tags"].([]string)
 			require.True(t, ok, "client tags type=%T", f["tags"])
 			require.Equal(t, []string{"z", "b"}, tags)
+			emptyTags, ok := f["emptyTags"].([]string)
+			require.True(t, ok, "client emptyTags type=%T", f["emptyTags"])
+			require.NotNil(t, emptyTags)
+			require.Empty(t, emptyTags)
+			nilTags, ok := f["nilTags"].([]string)
+			require.True(t, ok, "client nilTags type=%T", f["nilTags"])
+			require.Nil(t, nilTags)
 			clientChecked = true
 		}
 	}
@@ -1729,4 +1745,160 @@ func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
 	// Original model ExtraFields must remain untouched after OnEvent mutations.
 	require.Equal(t, []byte("opaque"), extra["bytes"].([]byte))
 	require.Equal(t, []string{"a", "b"}, extra["tags"].([]string))
+}
+
+type directErrSteerValidationModel struct {
+	*steerValidationScriptedModel
+	directErr error
+}
+
+func (m *directErrSteerValidationModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	if m.directErr != nil {
+		m.calls.Add(1)
+		return nil, m.directErr
+	}
+	return m.steerValidationScriptedModel.GenerateContent(ctx, req)
+}
+
+func TestRunner_InterruptPluginRejectingFinalErrorReportsFailedOutcome(t *testing.T) {
+	const rawSecret = "RAW_FINAL_ERR_SECRET"
+	const pluginErrText = "redactor unavailable"
+
+	for _, mode := range []string{
+		"directPass",
+		"directReject",
+		"rejectAPIOnly",
+		"rejectAllErrors",
+		"rejectAnswerAndErrors",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+
+			scripted := &steerValidationScriptedModel{
+				name: "outcome-model",
+				onRequest: func(_ int32, _ *model.Request) *model.Response {
+					if mode == "rejectAnswerAndErrors" {
+						return interruptFinal("r1", rawSecret)
+					}
+					return &model.Response{
+						ID:     "r1",
+						Done:   true,
+						Object: model.ObjectTypeChatCompletion,
+						Error: &model.ResponseError{
+							Type:    model.ErrorTypeAPIError,
+							Message: rawSecret,
+						},
+					}
+				},
+			}
+			mdl := &directErrSteerValidationModel{steerValidationScriptedModel: scripted}
+			if mode == "directPass" || mode == "directReject" {
+				mdl.directErr = errors.New("provider " + rawSecret)
+			}
+
+			var completionPluginErrors int
+			p := &testPlugin{name: "redact", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.Response == nil {
+						return e, nil
+					}
+					if e.IsRunnerCompletion() {
+						if e.Error != nil {
+							completionPluginErrors++
+						}
+						return e, nil
+					}
+					if mode == "directPass" {
+						return e, nil
+					}
+					reject := (e.Error != nil && (mode != "rejectAPIOnly" || e.Error.Type == model.ErrorTypeAPIError)) ||
+						(mode == "rejectAnswerAndErrors" && e.Response.ID == "r1")
+					if reject {
+						return nil, errors.New(pluginErrText)
+					}
+					return e, nil
+				})
+			}}
+
+			ag := llmagent.New(
+				"a",
+				llmagent.WithModel(mdl),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+			r := NewRunner(
+				"app-plugin-outcome",
+				ag,
+				WithPlugins(p),
+				WithExecutionTraceEnabled(true),
+				WithSessionService(svc),
+			)
+			defer r.Close()
+
+			ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			out := interruptRead(t, ctx, ch, nil)
+
+			var errorsSeen []string
+			var emittedText []string
+			var traceStatus string
+			var completions int
+			for _, e := range out {
+				if e.Response == nil {
+					continue
+				}
+				if e.Error != nil {
+					errorsSeen = append(errorsSeen, e.Error.Type+"/"+e.Error.Message)
+				}
+				for _, c := range e.Choices {
+					if c.Message.Content != "" {
+						emittedText = append(emittedText, c.Message.Content)
+					}
+				}
+				if e.IsRunnerCompletion() {
+					completions++
+					if e.ExecutionTrace != nil {
+						traceStatus = string(e.ExecutionTrace.Status)
+					}
+				}
+			}
+
+			sess, err := svc.GetSession(ctx, session.Key{AppName: "app-plugin-outcome", UserID: "u1", SessionID: "s1"})
+			require.NoError(t, err)
+			var stored []string
+			for _, e := range sess.Events {
+				if e.Response == nil {
+					continue
+				}
+				if e.Error != nil {
+					stored = append(stored, e.Error.Type+"/"+e.Error.Message)
+				}
+				for _, c := range e.Choices {
+					if c.Message.Content != "" {
+						stored = append(stored, c.Message.Content)
+					}
+				}
+			}
+
+			require.Equal(t, 1, completions)
+			require.EqualValues(t, 1, scripted.calls.Load())
+			require.Len(t, errorsSeen, 1, "caller must receive exactly one failure signal: %v", errorsSeen)
+			require.Equal(t, "failed", traceStatus)
+			require.Zero(t, completionPluginErrors, "generic failure must not be fed back through the failing OnEvent plugin")
+
+			combined := strings.Join(append(emittedText, append(errorsSeen, stored...)...), "|")
+			if mode != "directPass" {
+				require.NotContains(t, combined, rawSecret)
+			}
+			if mode == "directReject" || mode == "rejectAllErrors" || mode == "rejectAnswerAndErrors" {
+				require.NotContains(t, combined, pluginErrText)
+				require.Equal(t, []string{model.ErrorTypeFlowError + "/event processing failed"}, errorsSeen)
+			}
+		})
+	}
 }

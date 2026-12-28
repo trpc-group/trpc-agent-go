@@ -420,7 +420,7 @@ func cloneExtraFieldValue(
 		return cloneBytes(typed)
 	case []string:
 		if typed == nil {
-			return nil
+			return typed
 		}
 		return append([]string{}, typed...)
 	case map[string]any:

@@ -234,6 +234,7 @@ func (r *runner) applyPluginsForLoopEvent(
 	if !steerReceipt.needsPersistence {
 		agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
 		if callErr != nil {
+			loop.steerPluginRejected = true
 			return nil, false
 		}
 		if !steerReceipt.accept(agentEvent) {
@@ -247,6 +248,7 @@ func (r *runner) applyPluginsForLoopEvent(
 	rec, owner, cachedSnap, pluginErr := deduper.claimPlugin(ctx, steerReceipt.id)
 	if !owner {
 		if pluginErr != nil {
+			loop.steerPluginRejected = true
 			steer.Fail(loop.invocation, pluginErr)
 			return nil, false
 		}
@@ -271,6 +273,7 @@ func (r *runner) applyPluginsForLoopEvent(
 
 	agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
 	if callErr != nil {
+		loop.steerPluginRejected = true
 		deduper.finishPlugin(steerReceipt.id, rec, nil, callErr)
 		finished = true
 		return nil, false

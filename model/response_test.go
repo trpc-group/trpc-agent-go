@@ -1487,6 +1487,11 @@ func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
 	unmarshaled["emptyBytes"] = []byte{}
 	unmarshaled["nilBytes"] = []byte(nil)
 	unmarshaled["tags"] = []string{"a", "b"}
+	unmarshaled["emptyTags"] = []string{}
+	unmarshaled["nilTags"] = []string(nil)
+	unmarshaled["nilMap"] = map[string]any(nil)
+	unmarshaled["nilAny"] = []any(nil)
+	unmarshaled["nilNums"] = []int(nil)
 	unmarshaled["jsonNum"] = json.Number("42")
 	unmarshaled["nums"] = []int{10, 20}
 	unmarshaled["emptyA"] = make([]int, 0)
@@ -1532,13 +1537,33 @@ func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
 	require.True(t, ok)
 	assert.NotNil(t, emptyBytes)
 	assert.Empty(t, emptyBytes)
-	assert.Nil(t, got["nilBytes"])
+	nilBytes, ok := got["nilBytes"].([]byte)
+	require.True(t, ok, "nilBytes must remain typed []byte, got %T", got["nilBytes"])
+	assert.Nil(t, nilBytes)
 
 	tags, ok := got["tags"].([]string)
 	require.True(t, ok, "tags must remain []string, got %T", got["tags"])
 	assert.Equal(t, []string{"a", "b"}, tags)
 	tags[0] = "changed"
 	assert.Equal(t, []string{"a", "b"}, orig["tags"].([]string))
+
+	emptyTags, ok := got["emptyTags"].([]string)
+	require.True(t, ok, "emptyTags must remain []string, got %T", got["emptyTags"])
+	assert.NotNil(t, emptyTags)
+	assert.Empty(t, emptyTags)
+	nilTags, ok := got["nilTags"].([]string)
+	require.True(t, ok, "nilTags must remain typed []string, got %T", got["nilTags"])
+	assert.Nil(t, nilTags)
+
+	nilMap, ok := got["nilMap"].(map[string]any)
+	require.True(t, ok, "nilMap must remain typed map[string]any, got %T", got["nilMap"])
+	assert.Nil(t, nilMap)
+	nilAny, ok := got["nilAny"].([]any)
+	require.True(t, ok, "nilAny must remain typed []any, got %T", got["nilAny"])
+	assert.Nil(t, nilAny)
+	nilNums, ok := got["nilNums"].([]int)
+	require.True(t, ok, "nilNums must remain typed []int, got %T", got["nilNums"])
+	assert.Nil(t, nilNums)
 
 	jsonNum, ok := got["jsonNum"].(json.Number)
 	require.True(t, ok, "json.Number must remain json.Number, got %T", got["jsonNum"])
