@@ -119,11 +119,16 @@ handler, websocket callback, or stream consumer that already knows the active
 
 [中文说明](README.zh-CN.md)
 
-The root example above keeps the default **queued mode** (`WithInterruptOnUserMessage(false)`).
-The subdirectories below cover both **active steering** (`llmagent.WithInterruptOnUserMessage(true)`)
-and default queued mode side-by-side against a real OpenAI-compatible provider:
+The root example uses **queued mode** by default. The examples below compare
+it with **active steering** (`llmagent.WithInterruptOnUserMessage(true)`)
+using an OpenAI-compatible provider.
 
-| Scenario | Directory & Command | Mode | Trigger Timing | Expected Behavior & Verified Invariants |
+`Q1` is the initial request and `Q2` through `Q4` are follow-up messages.
+`M1` and `M2` are successive model calls. `R1` is the first answer. See the
+[steering guide](../../docs/mkdocs/en/steering.md) for event ordering and
+tool execution rules.
+
+| Scenario | Directory & Command | Mode | Trigger Timing | Expected Result |
 | --- | --- | --- | --- | --- |
 | Queued safe boundary (basic) | `.` (`go run .`) | Queued | While tool runs | Queued message is consumed only after the tool round completes; single Run. |
 | Preflight rebuild | [preflight](preflight/README.md) (`go run . -check`) | Active | During model selection (`WithModelSelector`) before `BeginModel` | Rebuilds request before `callLLM`: 1 real LLM call carries `Q1 + Q2`, `0` `model.interrupted`, does not consume `MaxLLMCalls`. |

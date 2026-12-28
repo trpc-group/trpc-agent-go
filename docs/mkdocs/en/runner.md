@@ -563,24 +563,15 @@ r := runner.NewRunner("app", ag)
 // While r.Run is active, call runner.EnqueueUserMessage(r, requestID, message).
 ```
 
-- Disabled by default (preserving queued mode above).
-- When enabled: input arriving during preparation triggers a preflight rebuild
-  before `callLLM` (without consuming `MaxLLMCalls` or emitting
-  `model.interrupted`); input arriving before a model response is committed
-  cancels only that model sub-context, emits a single non-final
-  `model.interrupted` marker, and re-requests the model within the same Run.
-- Once Flow accepts a complete tool-call batch or provider-native action
-  response, the whole batch finishes and persists before queued input is
-  consumed.
-- `runner.WithPersistInterruptedAssistant(true)` (or its per-run override) also
-  persists the accumulated post-plugin assistant text draft with reason
-  `"user_input"`.
-- Even when no user message is enqueued, active mode fails closed on required
-  history persistence failures or `OnEvent` errors/panics on required events
-  instead of continuing silently or falling back to unredacted payloads.
+Queued mode remains the default. With active steering enabled, timing determines how new input takes effect.
 
-See [Mid-Run Steering Design & Guide](steering.md) and `examples/steer/` for
-the full design, concurrency boundaries, scenario matrix, and runnable examples.
+- During preparation, Flow rebuilds the request without using an extra `MaxLLMCalls` slot or emitting `model.interrupted`.
+- During generation, before the response is committed, Flow cancels only the current model call. If the Run can continue, the client receives `model.interrupted` and the model generates a new response with the additional input in the same Run.
+- Once Flow accepts a tool batch or provider-native action, it waits for the batch to finish and the results to be saved before consuming new input.
+
+`runner.WithPersistInterruptedAssistant(true)` saves the assistant draft after plugin processing with reason `user_input`. Even without new input, active mode stops inference if a required event fails processing or storage. Check `Error` and `RunOutcome` on `runner.completion`.
+
+See the [steering guide](steering.md), [tool results after a timeout](steering.md#tool-result-timeout), and [runnable examples](steering.md#steering-examples).
 
 #### Receive a Result Event for Each Tool Call
 

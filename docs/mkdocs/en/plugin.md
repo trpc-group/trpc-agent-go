@@ -341,14 +341,18 @@ Some “after” hooks can override:
 - In default mode, if an `OnEvent` hook returns an error or panics, Runner logs
   the failure and continues with the original event (including the existing
   default deadline-fallback behavior).
-- When active steering (`llmagent.WithInterruptOnUserMessage(true)`) is enabled
-  on a Runner-managed `LLMAgent`, `OnEvent` errors or panics on required events
-  (initial inputs, model, tool, queued user, interrupted drafts,
-  `model.interrupted`, `WithOutputKey` state updates, and active-mode first-write
-  deadline fallback) **fail closed** even when no user message is enqueued:
-  inference stops and Runner never falls back to persisting the unredacted
-  original event. For Run-deadline persistence semantics and extension
-  boundaries, see the [Steering guide](steering.md).
+- With `llmagent.WithInterruptOnUserMessage(true)` on a Runner-managed
+  `LLMAgent`, an `OnEvent` error or panic on a required event stops further
+  inference, even without queued input. Runner never falls back to saving the
+  unredacted original. This also applies when saving completed tool results
+  after the Run deadline.
+
+If a plugin rejects the last error and the caller has received no terminal
+error, Runner reports a generic failure on `runner.completion`. If a plugin
+processing a normal event only returns `ctx.Err()` because the whole Run was
+cancelled or timed out, Runner preserves that outcome. See
+[required events and errors](steering.md#steering-errors) and
+[tool results after a timeout](steering.md#tool-result-timeout).
 
 ### Concurrency (important)
 
@@ -394,18 +398,21 @@ the appropriate time in the caller.
   Rewriting a terminal model error as a user-facing reply in `OnEvent`
   leaves the original error intact. The LLM flow stops without consuming
   queued follow-ups or calling the model again.
-  Under active steering (`llmagent.WithInterruptOnUserMessage(true)`), plugins
-  may redact display fields (such as text `Content` or tool `Arguments`), but
-  must not strip required history payloads, alter any `Choice` role, inject or
-  alter tool calls/results (`ID`/type/name/order), inject or mutate native
-  `ProviderData` or its source extension (editing `ProviderData.Payload`
-  belongs in `AfterModel` before commit), remove mandatory `WithOutputKey`
-  state keys, clear or collide a public event ID with an existing session
-  event, or alter correlation fields on `model.interrupted` (including forging
-  an originally empty field)—all of which fail closed. If a plugin strips the
-  `consumed` extension from an otherwise valid queued user message, Runner
-  restores that control marker automatically, whereas mutating it to a
-  conflicting status (such as `pending`) or invalid JSON fails closed.
+
+In active mode, `OnEvent` can redact text `Content` or tool `Arguments` for
+display. Tools still receive the arguments that Flow accepted. Follow these
+rules to keep history usable for the next model call.
+
+- Preserve required message content, the role of each `Choice`, and the state
+  keys required by `WithOutputKey`.
+- Keep the number, IDs, types, names, and order of tool calls and results.
+  Do not add or modify native `ProviderData` or its source extension. Edit
+  `ProviderData.Payload` in `AfterModel` before the response is committed.
+- Keep public event IDs nonempty and unique in the session. Preserve all
+  correlation fields on `model.interrupted`, including empty fields.
+- If a plugin removes the `consumed` marker from an otherwise valid queued user
+  message, Runner restores it. A conflicting status such as `pending` or
+  invalid JSON causes Runner to reject the event and stop inference.
 
 ### Runner completion hooks
 

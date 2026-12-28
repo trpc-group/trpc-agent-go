@@ -527,6 +527,8 @@ tool(result B)
 
 可运行示例：`examples/steer/`
 
+<a id="active-steering"></a>
+
 #### 用新输入打断模型生成（主动 Steering）
 
 如果希望在**准备请求阶段**或**模型生成尚未提交阶段**立即响应新输入，可以在 Runner 管理的非 Graph `LLMAgent` 上显式开启主动模式：
@@ -541,13 +543,15 @@ r := runner.NewRunner("app", ag)
 // r.Run 活跃期间，调用 runner.EnqueueUserMessage(r, requestID, message)。
 ```
 
-- 默认关闭（保持上述排队模式）。
-- 开启后：准备期收到的新输入会在登记模型调用前直接重建请求（不占 `MaxLLMCalls`、不发 `model.interrupted`）；生成期收到的新输入会取消本次模型子上下文、发出非最终事件 `model.interrupted`，并在同一 Run 内带着更正重新请求模型。
-- 一旦 Flow 接受完整的工具调用批次或 Provider 原生操作，整批仍会按原规则执行并持久化全部结果后才消费新输入。
-- `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项）同样适用于主动中断，会以 `reason: "user_input"` 将经 `OnEvent` 插件处理后的助手文本草稿持久化到 Session。
-- 即使本次 Run 从未调用 `EnqueueUserMessage`，开启主动模式后关键历史持久化失败或关键事件上的 `OnEvent` 报错/panic 也会按 fail-closed 停止继续推理，不会静默继续或回退写入未脱敏原文。
+默认使用排队模式。开启主动模式后，新输入何时生效取决于框架是否已经接受模型响应。
 
-完整设计、并发边界、场景汇总表与示例说明见 [运行中插话（Steering）设计与使用指南](steering.md) 及 `examples/steer/`。
+- 准备请求期间收到新输入时，框架重新构建请求，不额外消耗 `MaxLLMCalls` 额度，也不发送 `model.interrupted`。
+- 模型生成期间、响应提交前收到新输入时，框架只取消当前模型调用。若 Run 仍能继续，客户端会收到 `model.interrupted`，模型在同一次 Run 中带着新输入重新生成。
+- 接受整批工具调用或模型提供方的原生操作后，框架先完成该批次并保存结果，再处理新输入。
+
+`runner.WithPersistInterruptedAssistant(true)` 可保存插件处理后的助手草稿，中断原因记为 `user_input`。即使没有插话，主动模式也会在关键事件处理或保存失败时停止后续推理。客户端应检查 `runner.completion` 上的 `Error` 和 `RunOutcome`。
+
+详见[插话指南](steering.md)、[超时后的工具结果保存规则](steering.md#tool-result-timeout)和[运行示例](steering.md#steering-examples)。
 
 #### 逐个接收工具结果事件
 

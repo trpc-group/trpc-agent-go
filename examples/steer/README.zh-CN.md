@@ -2,9 +2,9 @@
 
 [English Version](README.md)
 
-本目录包含 `tRPC-Agent-Go` 非 Graph `LLMAgent` 在单次 Run 中运行中插话（Steering）的可运行示例，同时覆盖**默认排队模式**与**主动模式**（`llmagent.WithInterruptOnUserMessage(true)`）。
+这些示例演示如何在 Runner 管理的非 Graph `LLMAgent` 中追加或更正指令。根目录示例使用默认排队模式。各子目录演示主动插话（`llmagent.WithInterruptOnUserMessage(true)`）以及与排队模式的区别。
 
-详细设计、并发规则与完整验收矩阵请见 [Steering 设计文档](../../docs/mkdocs/zh/steering.md)。
+下表中，`Q1` 是最初的用户请求，`Q2`、`Q3` 和 `Q4` 是后续消息。`M1` 和 `M2` 表示先后两次模型调用，`R1` 是第一次调用的回答。参见[插话指南](../../docs/mkdocs/zh/steering.md)了解事件顺序和工具执行规则。
 
 ## 环境准备
 
@@ -14,7 +14,7 @@
 
 ## 场景汇总表
 
-| 场景 | 目录与运行命令 | 模式 | 插话触发时机 | 预期行为与校验不变量 |
+| 场景 | 目录与运行命令 | 模式 | 插话触发时机 | 预期结果 |
 | --- | --- | --- | --- | --- |
 | 默认排队安全边界（基础示例） | `.` (`go run .`) | 排队模式 | 工具执行期间 | 插话先入队，等本轮工具结束后消费，全程沿用同一 Run。 |
 | 准备期复查重建 | [preflight](preflight/README.md) (`go run . -check`) | 主动模式 | `WithModelSelector` 选模型阶段（登记 `BeginModel` 前） | 登记前复查发现 `Q2`，放弃旧请求并重建：第 1 次真实模型请求即包含 `Q1 + Q2`，`0` 次 `model.interrupted`，不占用 `MaxLLMCalls`。 |
@@ -45,7 +45,7 @@ bash examples/steer/smoke.sh --env-file /path/to/provider.sh --repeat 3 --timeou
 
 - 脚本仅在子 shell 中加载 `--env-file`，通过 `-model` 显式使用其中的 `MODEL_NAME`（为空时回退 `OPENAI_MODEL`），统一编译一次各自动化示例后按轮次运行全部 16 项配置。
 - 输出日志与 `summary.json` 保存在临时目录（或 `--output-dir`），日志中的 `OPENAI_API_KEY` 与 `OPENAI_BASE_URL` 会自动脱敏。
-- 未命中目标阶段、模型未按要求发起工具批次、供应商报错或不变量失败均直接判 FAIL，不做静默跳过或 mock 替代。
+- 未命中目标阶段、模型未按要求发起工具批次、供应商报错或结果不符合预期时，脚本会报告失败。
 - 离线单元测试（不访问外部模型）：
   ```bash
   (cd examples && go test -race ./steer/...)

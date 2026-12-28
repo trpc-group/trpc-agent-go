@@ -1,45 +1,40 @@
 # 运行中插话（Steering）设计与使用指南
 
-> 适用范围：Runner 管理的非 Graph `LLMAgent`（覆盖流式与非流式调用、channel 与迭代器两类模型接口）。**排队模式**是默认行为，**主动模式**通过 `llmagent.WithInterruptOnUserMessage(true)` 显式开启。
+用户可以在一次 Run 中途追加要求或更正指令。默认情况下，新消息排队等到下一轮。若要让模型在生成期间就响应更正，请在 Runner 管理的非 Graph `LLMAgent` 上设置 `llmagent.WithInterruptOnUserMessage(true)`。流式和非流式调用均适用，支持 channel 和迭代器两类模型接口。
+
+[接入代码](#enable-steering) · [错误处理](#steering-errors) · [超时后如何保存工具结果](#tool-result-timeout) · [场景与示例](#steering-examples)
 
 ---
 
 ## 1. 用户要求“不要调用工具 B”，何时生效？
 
-设任务为 T，工具 A 和工具 B 可以独立执行。用户在同一次 Run 中先后发出两条指令：
+用户先要求“用工具 A 和 B 完成任务”，随后又说“只用 A，别调用 B”。如果 A 正在执行，B 还在排队，此时能跳过 B 吗？
 
-| 输入 | 用户指令 |
-| --- | --- |
-| 初始指令 | 使用工具 A 和工具 B 完成任务 T。 |
-| 运行中插话 | 只使用工具 A 完成任务 T，不要调用工具 B。 |
+**如果框架已接受一次响应中的整批调用 `[A, B]`，插话就不能阻止 B 执行。** 两项调用仍遵循既有的权限和审批规则。下一次模型请求会带上整批结果和用户的更正。若模型最初只请求 A，则更正可以影响它下一轮是否选择 B。
 
-模型一次提出两个调用，记为 `[A₁, B₁]`。**如果 A₁ 正在执行，B₁ 还在排队，此时收到插话，能否保留 A₁ 的结果并跳过 B₁？**
+两种模式都保留已完成的工作、原来的 `requestID`、根 `invocationID`、Session、事件流和剩余调用额度。
 
-**不会跳过 B₁。** 一旦框架接受了 `[A₁, B₁]`，两项都按原有规则处理。插话立即入队，等整批工具结果提交后，框架在下一轮把更正和两项结果一起交给模型。即使 B₁ 仍在排队，普通插话也不会阻止它产生副作用。
+- **排队模式（默认）**在每轮开始时取出新消息。取完后才到达的更正要等下一轮。
+- **主动模式**在调用模型前再次检查队列。生成期间，只要框架还没有接受响应，新消息就能中断当前调用。
 
-**Steering** 允许用户在同一 Run 内追加或修正指令。框架保留已有的执行结果，沿用原来的 `requestID`、根 `invocationID`、Session、事件流和剩余调用限额继续任务。两种模式在请求准备期间和模型生成期间处理插话的方式不同：
+下文用三个时刻解释插话何时生效。
 
-- **排队模式（默认）**：在每轮开始时取出插话。取完后才到达的更正要等下一轮。当前请求照常发出，生成和工具执行按原规则继续。
-- **主动模式（`llmagent.WithInterruptOnUserMessage(true)`）**：在调用模型前复查队列；生成期间允许因插话中断本次尚未提交的模型调用。一旦接受完整工具请求（或原生操作请求），就与排队模式一样，等整批结果提交后再消费插话。
+1. 准备好输入后，框架检查队列并**登记调用**，记录本次调用的取消函数。这一步发生在调用计数和模型回调之前。
+2. 执行完 `AfterModel` 回调、参数修复和校验后，框架**提交响应**，随后才发布完整响应。如果响应请求工具或模型提供方的原生操作，此时就接受整批请求。
+3. 框架**保存整批结果**，确认每个调用都有对应的结果后，才进入下一轮。即使客户端逐条收到结果，也要等整批处理完成。
 
-理解边界需要区分三个时刻：
-
-1. **登记模型调用**：Flow 在准备好输入后、进入模型调用计数和回调之前，在队列锁内检查状态并登记本次调用的周期标识与取消函数。
-2. **提交模型响应**：Flow 在 `AfterModel` 回调、参数修复与校验完成之后、发布完整响应之前，原子决定采用该响应。对于含工具调用或原生操作的响应，这一步即**接受工具请求**，本批要处理的调用随之锁定。
-3. **整批工具结果提交**：本批所有工具（或原生操作）执行完成且配对结果已持久化，下一次模型请求能够完整读到各调用及其配对结果。应用可以通过逐条模式分批收到事件，但框架不会在整批完成前发起下一次模型请求。
-
-下表用 `U` 表示用户的更正，用 `M₁`、`M₂` 表示先后两次模型调用。`M₁` 可以请求工具，也可以直接返回一份不含工具调用的完整回答 `R₁`。假设只有这一次插话，消息有效且未撤回，调用额度充足，Run 未被取消、未超时，也没有其他强制终止条件：
+下表用 `U` 表示用户的更正，用 `M₁`、`M₂` 表示先后两次模型调用。`M₁` 可以请求工具，也可以直接返回一份不含工具调用的完整回答 `R₁`。假设只有这一次插话，消息有效且未撤回，调用额度充足，Run 未被取消、未超时，也没有其他强制终止条件。
 
 | 尝试提交插话 `U` 的时刻 | 主动模式如何处理 | 哪次调用带上 `U` | 模型看到的相关输入 |
 | --- | --- | --- | --- |
 | 轮首取消息之前 | 按顺序取出 `U`，准备请求 | `M₁` | 原始指令、`U` |
 | 已取完消息，正在准备请求，尚未登记 `M₁` | 登记前复查发现 `U`，跳过旧请求，回到轮首取出 `U` 后重建 | `M₁` | 原始指令、`U` |
 | 已登记 `M₁`，正在发送或等待首包 | 标记 `M₁` 失效并取消子上下文，退出后重新请求 | `M₂` | 原始指令、`U` |
-| `M₁` 仍在生成，尚未接受 `[A₁, B₁]` | 放弃旧生成，发出 `model.interrupted`，带更正重新请求 | `M₂` | 原始指令、`U`，不含旧批次调用与结果 |
-| 已接受 `[A₁, B₁]`，两项都未开始 | 两项按原计划处理 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
-| `A₁` 正在执行或已返回，`B₁` 还在排队 | 继续处理 `B₁`，等待本批结束 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
-| `A₁`、`B₁` 都已开始 | 等待本批结束 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
-| `M₁` 已返回普通回答 `R₁`，Flow 尚未提交 `R₁` | 让 `M₁` 失效，带更正重新请求 | `M₂` | 原始指令、`U`，不含 `R₁` |
+| `M₁` 仍在生成，尚未接受 `[A, B]` | 放弃旧生成，发出 `model.interrupted`，带更正重新请求 | `M₂` | 原始指令、`U`，不含旧批次调用与结果 |
+| 已接受 `[A, B]`，两项都未开始 | 两项按原计划处理 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
+| `A` 正在执行或已返回，`B` 还在排队 | 继续处理 `B`，等待本批结束 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
+| `A`、`B` 都已开始 | 等待本批结束 | `M₂` | 原始指令、原批次调用和两项结果、`U` |
+| `M₁` 已返回普通回答 `R₁`，框架尚未提交 `R₁` | 让 `M₁` 失效，带更正重新请求 | `M₂` | 原始指令、`U`，不含 `R₁` |
 | `R₁` 已提交，`U` 在关闭接收前入队 | 保留 `R₁`，在同一 Run 内补一轮 | `M₂` | 原始指令、`R₁`、`U` |
 | `R₁` 已提交，接收入口已关闭，客户端尚未收到 `runner.completion` | 拒绝 `U`，返回 `runner.ErrRunNotFound` | 无 | 本次 Run 不再请求模型 |
 
@@ -50,7 +45,7 @@
 
 ## 2. 一条插话如何走到模型？
 
-一次 Run 可以多次调用模型。下图展示其中一轮的核心路径。虚线表示主动模式可以提前重建请求的两处位置；工具阶段随时可以入队，但整批结果提交后才在下一轮消费：
+一次 Run 可以多次调用模型。下图的虚线表示主动模式下新消息可以改变当前请求的两个时机。执行工具时仍可入队，框架会在整批结果保存后处理新消息。
 
 ```mermaid
 flowchart TD
@@ -73,7 +68,7 @@ flowchart TD
 
 ### 3.1 轮首已经取过消息，为什么还要复查？
 
-从轮首取出队列到进入 `callLLM` 之间，Flow 还要执行选模型（`ModelSelector`）、整理历史与上下文压缩。假设轮首队列为空，用户在准备期间提交了更正 `U`：
+每轮取出排队消息后，框架的执行流程（Flow）还要选择模型、整理历史，必要时压缩上下文。若用户在此时提交更正 `U`，两种模式的请求顺序如下。
 
 ```text
 默认排队模式    取队列 → 准备期间 U 入队 → M₁ 只收到原始指令 → 若有下一轮，M₂ 才收到 U
@@ -82,24 +77,25 @@ flowchart TD
 
 复查时只在队列锁内检查是否存在待处理消息，真正取走消息发生在回到轮首之后。由于放弃旧请求发生在模型调用计数（`MaxLLMCalls`）之前，**重建不会消耗调用额度，也不会发送 `model.interrupted`**，已记录的历史不重复追加，已完成的工具也不重复执行。
 
-### 3.2 复查与登记如何避免竞争窗口？
+### 3.2 如果复查时恰好有新消息到达呢？
 
-登记（`steer.BeginModel`）与插话入队（`Queue.Enqueue`）共用同一把队列锁，而网络发送与取消调用都在锁外进行：
+登记调用和入队共用同一把锁。只有两种先后顺序。
 
-1. **`U` 先入队**：登记复查返回 `BeginPending`，跳过发送并回到轮首取出 `U` 后重建。
-2. **`M₁` 先登记**：队列为空时安装本次调用的 `Cycle` 再解锁。此后只要 `U` 在决策提交前到达，就在锁内标记 `M₁` 失效并在锁外取消其子上下文（原因固定为 `steer.ErrPreempted`）。取消可能赶在真正发出网络请求前生效（准入前拦截），也可能在请求发出后生效；两种情况都会等旧调用退出后由 `M₂` 带上 `U`。
-3. **队列已关闭或已有致命失败**：登记返回 `BeginClosed` 或 `BeginFailed`，Flow 立即停止，不会发生空转死循环。
+- 如果 `U` 先入队，框架会在登记前发现它，带上 `U` 重建请求。
+- 如果 `M₁` 先登记，提交响应前到达的 `U` 会中断 `M₁`。取消可能发生在网络请求发出之前，也可能发生在发送之后。等旧调用退出后，框架才发起带有 `U` 的 `M₂`。
 
-### 3.3 连续重建与发送前饥饿
+队列已关闭或发生致命错误时，框架停止登记调用。
 
-每次准备结束都会复查队列。如果连续多次在准备期间不断有新插话到达：
+### 3.3 连续插话会一直推迟模型调用吗？
+
+有可能。每次准备结束都会复查队列。能否通过调用额度限制等待时间，取决于新消息到达的时机。
 
 | 连续插话发生在哪里 | 可能出现的结果 | `MaxLLMCalls` 能限制什么 |
 | --- | --- | --- |
 | 取完输入后、登记调用前 | 持续重建，模型一直未发出请求 | 跳过发生在计数前，无法限制重建次数 |
 | 已进入调用并计数，响应尚未提交 | 请求反复中断，始终没有完整回答 | 配置上限后可限制已计数的调用次数，不保证得到回答 |
 
-框架不内置连续重建次数上限，也不引入静默防抖等待计时器；每次重建前都会检查 Run 是否已取消或到期，沿用原截止时间（不延长截止时间）。如业务需限制总等待时长，应为 Run 设置上下文截止时间或 `agent.WithMaxRunDuration`。
+框架不限制连续重建次数，也不会主动等待用户停止输入。每次重建都沿用原截止时间，并检查 Run 是否已经取消或到期。需要限制总时长时，设置 Run 的上下文截止时间或 `agent.WithMaxRunDuration`。
 
 ---
 
@@ -107,58 +103,57 @@ flowchart TD
 
 ### 4.1 插话最晚何时还能阻止原批次执行？
 
-**以 Flow 提交完整模型响应为界。** 即使模型已返回完整的 `[A₁, B₁]`，只要 Flow 仍在执行 `AfterModel` 回调、参数修复或校验，插话仍能阻止原批次执行：
+**以 Flow 提交完整模型响应为界。** 即使模型已返回完整的 `[A, B]`，只要 Flow 仍在执行 `AfterModel` 回调、参数修复或校验，插话仍能阻止原批次执行。
 
 | `U` 入队时的状态 | 主动模式如何处理 |
 | --- | --- |
 | 尚未收到首个响应（含非流式请求等待中） | 取消 `M₁` 的子上下文，唤醒等待中的调用，无需等待首包 |
-| 已输出部分文本片段 | 停止转发旧片段，结算/清空旧草稿并发出 1 次 `model.interrupted`，新回答另起一段 |
-| 仅收到元数据/用量等非终态响应 | 不关闭中断窗口，仍可中断当前生成 |
-| `A₁` 参数完整，`B₁` 参数仍在流式传输中 | 丢弃本次生成的半截参数，不单独执行 `A₁` |
-| 完整的 `[A₁, B₁]` 或原生操作已返回，但 Flow 尚未提交 | 拒绝提交，不发布完整工具请求，不派发 `A₁`、`B₁` 或原生操作 |
-| Flow 已接受 `[A₁, B₁]` 或原生操作 | 保留该批次，按原规则执行全批并持久化结果后再消费 `U` |
+| 已输出部分文本片段 | 停止转发旧片段，按配置保存或丢弃草稿，再发出一次 `model.interrupted`，新回答另起一段 |
+| 仅收到元数据或用量等非终态响应 | 仍可中断当前生成 |
+| `A` 参数完整，`B` 参数仍在流式传输中 | 丢弃本次生成的半截参数，不单独执行 `A` |
+| 完整的 `[A, B]` 或原生操作已返回，但 Flow 尚未提交 | 拒绝提交，不发布完整工具请求，不派发 `A`、`B` 或原生操作 |
+| Flow 已接受 `[A, B]` 或原生操作 | 保留该批次，按原规则执行全批并持久化结果后再消费 `U` |
 
 ### 4.2 从 `U` 入队到 `M₂` 发出的执行链路
 
-1. **锁内失效**：`EnqueueUserMessage` 与 `Cycle.Accept()` 共用队列锁。若入队抢先，则在锁内将 `M₁` 标记为 `interrupted`，确保迟到的完整响应无法再触发工具。
-2. **局部取消与 Channel 清理**：在锁外用专属原因 `steer.ErrPreempted` 取消 `M₁` 的子上下文，Run 自身上下文与事件流保持存活。模型与回调必须配合 `ctx.Done()` 协作退出；对于基于 channel 的 `model.Model`，无论在 `ctx.Done()` 还是消费端提前停止时，Flow 都会在有界清理时限（最长 5 秒或剩余 Run 时限）内排空直至 channel 关闭。若模型未配合关闭导致清理超时，Flow 会直接报错退出，**绝不并发启动重叠的 `M₂`**。
-3. **归因校验与中断标记**：退出后确认 `Cycle.Interrupted()`、Run 未取消/未到限额/未发生独立真实错误，且错误链属于纯插话取消（仅包含 `nil`、`context.Canceled`、`steer.ErrPreempted` 及其 `%w` 包装；含任意独立错误的 `errors.Join` 多错误链会保留原错误而非继续）后，发出 1 次非最终事件 `model.interrupted`（`Done=false`，无 `Choices` 与 `Error`，携带旧响应 ID），并等待 Runner 确认处理（若开启草稿保存，会在此处先将经插件处理后的助手文本草稿以 `reason: "user_input"` 持久化并清空累积器）。
-4. **带着更正发起 `M₂`**：Flow 回到轮首按 FIFO 顺序取出待处理消息，逐条发出 `role=user` 消费事件并等待 Runner 持久化回执，从实际落盘的记录回读有效消息更新 `invocation.Message`，确认本轮必需初始输入与历史完整后复用原 `requestID` 与剩余额度发起 `M₂`。
+1. `EnqueueUserMessage` 与 `Cycle.Accept()` 共用队列锁。若入队抢先，则在锁内将 `M₁` 标记为 `interrupted`，确保迟到的完整响应无法再触发工具。
+2. Flow 在锁外取消 `M₁` 的子上下文，取消原因为 `steer.ErrPreempted`。Run 和事件流保持有效。模型和回调应在收到 `ctx.Done()` 后及时退出。对于 channel 模型，取消或提前停止读取后，Flow 会排空响应通道，最多等待 5 秒，且不超过 Run 的剩余时间。通道未及时关闭时，Flow 报错退出，避免两次模型调用重叠。
+3. 如果旧调用仅因插话取消，且 Run 仍可继续，Flow 发出一次 `model.interrupted`，等待 Runner 确认。若同时发生了独立的模型或回调错误，Flow 会保留该错误并停止。第 7 节说明了中断标记和草稿保存的关系。
+4. Flow 按入队顺序取出消息，逐条发送带 `consumed` 标记的用户事件。Runner 确认消息已写入当前会话后，Flow 使用确认过的消息更新 `invocation.Message`，沿用原 `requestID` 和剩余额度发起 `M₂`。
+
 
 ---
 
 ## 5. 多工具调用与整批边界
 
-### 5.1 同一响应多工具 vs 分两轮决定
+### 5.1 一次请求两个工具和分两轮请求有什么区别？
 
 ```text
 同一响应，串行执行
-M₁ 返回 [A₁, B₁] → 执行 A₁（U 入队）→ 执行 B₁ → M₂ 收到 A₁ 结果、B₁ 结果、U
+M₁ 返回 [A, B] → 执行 A（U 入队）→ 执行 B → M₂ 收到 A 结果、B 结果、U
 
 分两轮决定
-M₁ 返回 [A₁]     → 执行 A₁（U 入队）→ M₂ 收到 A₁ 结果、U → 模型决定不再请求 B₁
+M₁ 返回 [A]     → 执行 A（U 入队）→ M₂ 收到 A 结果、U → 模型决定不再请求 B
 ```
 
-在流式输出中，同一条响应里的工具调用片段在整条流结束、适配器组装完整响应前均标记为 `IsPartial=true`，工具处理器不会提前执行 `A₁`。因此在流尚未完成、Flow 尚未提交前插话，主动模式可以整批拦下 `[A₁, B₁]`。
+在流式输出中，同一条响应里的工具调用片段在整条流结束、适配器组装完整响应前均标记为 `IsPartial=true`，工具处理器不会提前执行 `A`。因此在流尚未完成、Flow 尚未提交前插话，主动模式可以整批拦下 `[A, B]`。
 
 ### 5.2 四种工具执行与结果发布模式
 
-并行执行由 `llmagent.WithEnableParallelTools(true)` 开启，逐条结果事件由 `agent.WithToolResultEventPerCallEnabled(true)` 开启，两者默认关闭且彼此独立：
+并行执行由 `llmagent.WithEnableParallelTools(true)` 开启，逐条结果事件由 `agent.WithToolResultEventPerCallEnabled(true)` 开启，两者默认关闭且彼此独立。
 
 | 执行与结果配置 | 执行器行为 | 应用收到的 `tool.response` 事件 |
 | --- | --- | --- |
-| 串行、合并（默认） | 依次执行 `A₁`、`B₁`，暂存后合并 | `B₁` 结束后 1 个事件，含 `A₁`、`B₁` 两项结果 |
-| 串行、逐条 | `A₁` 完成后发事件并等待持久化回执，再执行 `B₁` | 先 `A₁` 后 `B₁`，共 2 个事件 |
-| 并行、合并 | 并发调度，等全部结束后按原调用位置合并 | 两项完成后 1 个事件，含 `A₁`、`B₁` 两项结果 |
-| 并行、逐条 | 按完成顺序逐条发送并等待回执，等全部任务结束 | 若 `B₁` 先完成，则先 `B₁` 后 `A₁`，共 2 个事件 |
+| 串行、合并（默认） | 依次执行 `A`、`B`，暂存后合并 | `B` 结束后 1 个事件，含 `A`、`B` 两项结果 |
+| 串行、逐条 | `A` 完成后发事件并等待持久化回执，再执行 `B` | 先 `A` 后 `B`，共 2 个事件 |
+| 并行、合并 | 并发调度，等全部结束后按原调用位置合并 | 两项完成后 1 个事件，含 `A`、`B` 两项结果 |
+| 并行、逐条 | 按完成顺序逐条发送并等待回执，等全部任务结束 | 若 `B` 先完成，则先 `B` 后 `A`，共 2 个事件 |
 
-**四种配置均等本批所有工具结果提交后，才进入下一轮消费插话并发起 `M₂`。** 即便并行逐条模式下应用先看到 `B₁`，提供给模型的历史仍会按原始调用顺序恢复为 `A₁`、`B₁`。
+**无论采用哪种配置，框架都会等整批工具结果保存后，再处理插话并发起 `M₂`。** 即便并行逐条模式下应用先看到 `B`，提供给模型的历史仍会按原始调用顺序恢复为 `A`、`B`。
 
 ### 5.3 为什么等整批结果提交后再消费插话？
 
-- **四种配置语义一致**：复用既有调度、审批、并发限额、结果配对与轮次状态收尾，不因开启逐条事件改变工具是否执行。
-- **避免补充型消息误伤相关变更**：“最后用表格汇总”和“不要调用 B”共用同一入队接口；无条件跳过后续工具容易让一组关联修改只完成一半。
-- **与主流 Agent Loop 约定一致**：普通 Steering 不撤销已接纳的工具批次；确需拦截高风险副作用操作时应使用工具审批或权限控制。
+“最后用表格汇总”和“不要调用 B”通过同一个接口入队。框架在收到新输入时无法判断哪些操作应该停止。如果每次插话都跳过排队中的工具，一组关联修改可能只完成一半。因此，四种配置都沿用原有的审批和调度规则，保证模型能读到每项调用的结果。
 
 ---
 
@@ -166,137 +161,199 @@ M₁ 返回 [A₁]     → 执行 A₁（U 入队）→ M₂ 收到 A₁ 结果�
 
 ### 6.1 末轮补发与原子关闭
 
-当 `M₁` 返回不含工具调用的完整回答 `R₁` 且 Flow 已提交 `R₁` 后，**排队模式与主动模式遵循完全相同的末轮规则**：
+Flow 提交普通回答 `R₁` 后，两种模式都通过 `CloseIfEmpty` 尝试关闭空队列。入队与关闭共用同一把锁。
 
-1. Flow 在主循环收尾调用 `steer.CloseIfEmpty(invocation)`。`Enqueue` 与 `CloseIfEmpty` 共用同一把队列锁：
-   - **`Enqueue` 先完成**：`CloseIfEmpty()` 发现队列非空返回 `false`，队列保持开放；Flow 进入下一轮，保留 `R₁` 并带上 `U` 在同一 Run 内发起 `M₂`（不发 `model.interrupted`）：
-     ```text
-     R₁ → 用户消息 U（consumed）→ R₂ → runner.completion
-     ```
-   - **`CloseIfEmpty` 先完成**：队列标记 `closed=true`，随后到达的 `EnqueueUserMessage` 立即返回 `runner.ErrRunNotFound`，即便此时 `RunStatus` 仍可查到该 Run 或 `runner.completion` 尚未到达客户端。
-2. 若末轮补发等待期间唯一的补充 `U` 被撤回，Flow 在下一轮取队列为空时会再次调用 `CloseIfEmpty()` 并直接结束，不额外发起空模型调用。
-3. 遇到取消、超时、`EndInvocation`（包括 `function.WithSkipSummarization(true)` 触发的显式终止）、终止错误（`IsTerminalError()`）或额度耗尽时，不再补发；在 `function.WithSkipSummarization(true)` 场景下，工具执行期间已被队列接受的插话可能没有机会再被消费。
-4. **Ralph 循环边界（`runner.WithRalphLoop`）**：仅 Ralph 主 Agent 借用根队列与回执跟踪器（关闭权归根 Runner）。一旦某轮 `verifyIteration` 验证通过，Ralph 会直接结束，不对验证通过后这一收尾窗口内到达的插话承诺额外补跑一轮。
+- **追问先入队**时，队列保持开放。框架保留 `R₁`，在同一次 Run 内继续回答 `U`，不发出 `model.interrupted`。如果唯一的追问在取出前被撤回，框架再次检查空队列并结束，不额外调用模型。
+- **队列先关闭**时，`EnqueueUserMessage` 返回 `runner.ErrRunNotFound`。此时 `RunStatus` 可能仍能查到该 Run，客户端也可能尚未收到 `runner.completion`。
+
+取消、超时、终止错误、额度耗尽或 `EndInvocation` 都可能让尚未取出的消息留在队列中。例如，设置 `function.WithSkipSummarization(true)` 后，工具结束时可能直接终止 Run。
+
+使用 `runner.WithRalphLoop` 时，Ralph 主 Agent 与根 Runner 共享队列。验证通过后，Ralph 会结束循环，此时到达的插话可能不会再触发下一轮。
 
 ### 6.2 收到 `ErrRunNotFound` 后如何在同一 Session 启动新 Run？
 
-**不要在收到 `ErrRunNotFound` 或仅收到 `runner.completion` 时立刻并发启动同 Session 的新 Run。** Runner 发出 `runner.completion` 前后仍可能执行 `AfterAgent` 回调或尾部任务；并发启动会导致两个 `requestID` 同时读写同一 Session。
+**不要在收到 `ErrRunNotFound` 或仅收到 `runner.completion` 时立刻并发启动同 Session 的新 Run。** Runner 发出 `runner.completion` 前后仍可能执行 `AfterAgent` 回调或尾部任务。并发启动会导致两个 `requestID` 同时读写同一 Session。
 
-推荐做法：
+收到 `ErrRunNotFound` 后，先判断用户的新要求是否仍有意义。
 
-1. 若 `U` 仍需执行（如补充要求），先在调用方暂存 `U`；若 `U` 仅用于阻止旧 Run 某个动作，则提示用户“未赶上本次执行”。
-2. 由读取旧 Run 的协程一直消费到 `for ev := range events` 自然退出（事件通道关闭），确认旧 Run 正常结束且已注销。
-3. 在同一会话串行调度锁内取出待发消息，以新的 `requestID` 启动下一次 `r.Run(...)`。
+1. 如果 `U` 仍需执行，暂存这条消息。如果用户只想阻止旧 Run 中的某个动作，应提示用户这条更正未赶上本次执行。
+2. 让原有的事件读取协程继续读取，直到事件通道关闭。此时 Runner 已注销旧 Run。
+3. 确保同一 Session 的 Run 串行执行。用新的 `requestID` 调用 `r.Run(...)`，传入暂存的消息。
 
 ---
 
 ## 7. API、事件流与草稿持久化
 
+<a id="enable-steering"></a>
+
 ### 7.1 开启方式与调用入口
+
+为每次 Run 分配一个唯一的 `requestID`，让处理用户输入的代码和读取事件的代码共用它。下面的代码开启主动模式，调用方持续读取事件直到通道关闭。
 
 ```go
 ag := llmagent.New(
     "assistant",
     llmagent.WithModel(modelInstance),
-    llmagent.WithInterruptOnUserMessage(true), // 默认 false（排队模式）
+    llmagent.WithInterruptOnUserMessage(true),
 )
-r := runner.NewRunner(
-    "app",
-    ag,
-    // 可选：保留被中断时已展示的助手文本草稿（默认 false，丢弃残缺草稿）
-    // runner.WithPersistInterruptedAssistant(true),
-)
+r := runner.NewRunner("app", ag)
 defer r.Close()
 
-events, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("使用工具 A 和 B 完成任务 T"), agent.WithRequestID(requestID))
-// 在 Run 活跃期间，由另一协程或事件处理逻辑调用：
-err = runner.EnqueueUserMessage(r, requestID, model.NewUserMessage("只使用工具 A，不要调用工具 B"))
+events, err := r.Run(ctx, userID, sessionID,
+    model.NewUserMessage("使用工具 A 和 B 完成任务"),
+    agent.WithRequestID(requestID),
+)
+if err != nil {
+    return err
+}
+for ev := range events {
+    if ev.Response != nil && ev.Error != nil {
+        log.Printf("运行出错 %s", ev.Error.Message)
+    }
+    // 根据下表处理文本、插话和结束事件。
+}
+```
+
+Run 进行期间，在同一进程的另一个请求处理函数中调用下面的代码。使用同一个 `r` 和 `requestID`。
+
+```go
+return runner.EnqueueUserMessage(r, requestID,
+    model.NewUserMessage("只使用工具 A，不要调用工具 B"),
+)
 ```
 
 ### 7.2 客户端观察到的关键信号
 
-| 观察到的信号 | 含义 |
+| 信号 | 客户端可以确认什么 |
 | --- | --- |
-| `runner.EnqueueUserMessage` 返回 `nil` | 消息已进入内存队列（此时不可向用户宣称已阻止工具执行） |
-| `model.interrupted`（`Done=false`，无 `Choices`/`Error`） | 本次未提交的模型生成已因插话中止；客户端应封闭旧草稿展示并另起新段；该标记之后不再出现旧响应增量。开启 `agent.WithStreamMode(agent.StreamModeMessages)` 时同样会按序转发 |
-| 带 `trpc_agent.steer.queued_user_message`（`status: "consumed"`）的用户事件 | Flow 已取走该消息；主动模式下客户端收到该事件时，对应用户消息已写入当前可用会话（能否进入后续模型请求仍受终止条件、调用额度、显式裁剪与回调影响） |
-| `runner.completion` | 整次 Run 结束（成功路径全程仅有一次，勿把单条模型 `Done=true` 当作 Run 结束） |
+| `EnqueueUserMessage` 返回 `nil` | 消息已进入内存队列。此时还无法确定模型是否会收到消息，或某个工具是否会执行。 |
+| `model.interrupted` | 当前生成被插话打断。结束旧草稿的展示，为后续回答另起一段。该事件的 `Done=false`，没有 `Choices` 或 `Error`。已有响应 ID 时沿用该 ID。 |
+| 用户事件带有 `trpc_agent.steer.queued_user_message`，其中 `status` 为 `"consumed"` | 框架已取出消息。主动模式下，此时可以在当前会话中读到该消息。终止条件、调用额度、历史裁剪和回调仍会影响下一次模型请求。 |
+| `runner.completion` | 本次 Run 结束。检查事件的 `Error` 和 `RunOutcome` 以判断结果。单次模型响应的 `Done=true` 只表示该次响应结束。 |
 
-典型中断纠偏事件序列：
+一次典型的流式插话会产生以下事件。
 
 ```text
-旧回答片段 → model.interrupted → 用户消息 consumed → 新调用 A₂ → A₂ 结果 → 最终回答 → runner.completion
+旧回答片段 → model.interrupted → 用户消息 consumed → 新回答 → runner.completion
 ```
 
-当启用 `runner.WithPersistInterruptedAssistant(true)`（或单次 Run 选项 `agent.WithPersistInterruptedAssistant(true)`）时，Runner 会在处理 `model.interrupted` 时将**经 `OnEvent` 插件处理后的助手文本草稿**（避免写入脱敏前原文，独立于客户端 `StreamMode` 展示过滤，与显式取消路径一致）以 `reason: "user_input"` 持久化到 Session 并清空对应累积器，且**不会**在 `model.interrupted` 之前向客户端重复发送伪造的 `Done=true` 助手完成事件。残缺工具参数永不写入可执行历史。
+`agent.WithStreamMode(agent.StreamModeMessages)` 会按序转发 `model.interrupted`。此后不会再收到旧响应的增量。
 
-!!! note "主动模式在无插话时同样执行 fail-closed 持久化护栏"
-    只要开启 `llmagent.WithInterruptOnUserMessage(true)`，**即使本次 Run 从未调用 `EnqueueUserMessage`**，必需事件（含本轮必需初始输入、模型响应、工具结果、中断草稿、`model.interrupted` 与 `WithOutputKey` 状态更新）的持久化失败、`OnEvent` 插件报错/panic、或插件/Hook 跳过或破坏必要载荷与动作身份都会立即 fail-closed 停止继续推理，不会带着残缺历史静默继续。对于 `LLMAgent` 及透传 `InterruptOnUserMessageEnabled() bool` 的内置包装层（如 Ralph 与候选选择器），Runner 在持久化初始输入前即启用主动模式；自定义外层包装若未透传该方法，则无法前置保护初始写入，但仍会在进入恢复执行前执行只读核验。多条 `WithMessages` 导入按逐条 `AppendEvent` 写入、不提供跨事件事务：若导入中途失败，调用方应先修复或重建会话历史再调用 `WithResume(true)`。
+### 7.3 是否保留被打断的回答？
 
-!!! note "主动模式下的 Run 到期与工具结果保存语义"
-    主动插话不会取消已接受的工具批次。Run 本身超时后，不会再启动下一次模型调用。对于已经完成的工具结果，如果框架能确认尚未调用会话存储，并能确保只有一条路径执行首次写入，会在有限时间内尝试保存（保留合法插件脱敏，插件失败不回退原文）。调用过存储后，框架不会因超时再次写入同一结果。历史中没有结果时，工具仍可能已执行，调用方在后续 `WithResume(true)` 前需核对非幂等工具的外部效果。
+默认丢弃未完成的草稿。启用 `runner.WithPersistInterruptedAssistant(true)`，或为单次 Run 设置 `agent.WithPersistInterruptedAssistant(true)`，Runner 会在处理 `model.interrupted` 时将 `OnEvent` 处理后的助手文本以 `reason: "user_input"` 保存到 Session，供后续请求使用。
+
+客户端的显示过滤不会影响草稿保存。Runner 会清空旧草稿，不会额外向客户端发送一条 `Done=true` 的助手回复。未完成的工具参数不会写入可执行历史。
+
+<a id="steering-errors"></a>
+
+### 7.4 插件报错或保存失败时会怎样？
+
+主动模式下，**即使用户没有插话**，框架也会检查当前轮次的初始输入、已消费的用户消息、完整模型响应、工具结果、中断草稿、`model.interrupted` 和 `WithOutputKey` 状态更新。关键事件处理失败或必需的历史、状态未能保存时，框架停止后续推理。`OnEvent` 失败时，Runner 不会改用未经脱敏的原文。
+
+- 如果插件报错或发生 panic，导致最后一条错误事件无法送达，且此前没有可见的终态错误，Runner 会在 `runner.completion` 上报告通用的 `flow_error`。启用执行轨迹时，状态为 `failed`。
+- 如果整个 Run 已取消或到期，插件处理普通事件时仅返回当前 `ctx.Err()` 或其包装，Runner 保留原来的取消或超时结果，轨迹为 `incomplete`。如果错误链还包含独立故障，或插件拒绝的事件本身带有错误，仍会报告失败。
+
+使用 `WithMessages` 导入多条消息时，每条消息单独写入。中途失败不会自动回滚之前的写入。调用 `WithResume(true)` 前，请先核对并修复会话历史。
+
+<a id="tool-result-timeout"></a>
+
+### 7.5 工具已完成，Run 超时后还会保存结果吗？
+
+**判断依据是 Runner 是否已为这条结果调用过 `SessionService.AppendEvent`。** Run 到期后不会发起新的模型调用。主动模式按下表处理已完成的工具结果。
+
+| Run 到期时的情况 | Runner 的行为 |
+| --- | --- |
+| 结果还在队列里，尚未调用 `AppendEvent` | 如果能确认没有其他路径会写入这条结果，Runner 会在有限时间内尝试保存一次。 |
+| `OnEvent` 仍在处理结果，尚未调用 `AppendEvent` | 在剩余的保存时间内等待插件。插件成功且结果通过校验时，复用处理后的内容，按上一行的条件尝试保存。不会再次运行插件或回退到原文。 |
+| 已调用 `AppendEvent`，即使存储 Hook 还没调用 `next()`，或写入返回超时 | 不再为这条结果调用 `AppendEvent`。 |
+
+例如，支付工具可能已成功扣款，但在保存结果时 Run 超时。**会话中缺少结果，不能证明工具没有执行。** 恢复任务前，请先核对外部系统的实际状态，避免重复扣款。
 
 ---
 
 ## 8. 撤回、显式取消与连续插话
 
-- **清空待消费队列**：`runner.CancelQueuedUserMessages(r, requestID)` 清空尚未被取走的消息，返回 `true` 仅表示找到了队列。
-  - **旧生成已失效且唯一更正未取走**：原任务仍欠回答，Flow 沿用原有历史重新生成一次。
-  - **工具批次执行中且更正未取走**：本批照常完成，下一轮保留工具结果、不含已撤回消息。
-  - **普通回答已提交且唯一补充未取走**：复查空队列后直接结束，不多发空请求。
-  - **更正已被取走（`consumed`）**：历史不受影响，继续按该更正处理。
-- **停止整项任务**：调用 `ManagedRunner.Cancel(requestID)`。主动插话仅取消当前模型调用，不取消整个 Run。
-- **连续多条插话**：按入队顺序逐条保留（包括相同文本，不去重）。在同一次取队列前到达的多条消息会一并交给下一次请求，同一旧调用最多发一次 `model.interrupted`。已计数的模型调用在被中断后不退还 `MaxLLMCalls` 额度。
+`runner.CancelQueuedUserMessages(r, requestID)` 会清空所有尚未被取走的消息。返回 `true` 只表示找到了队列。撤回最后一条更正时，后续行为取决于执行进度。
+
+| 撤回时机 | 后续行为 |
+| --- | --- |
+| 旧生成已被打断，尚无完整回答 | 使用原有历史重新生成回答。 |
+| 工具批次正在执行 | 继续处理整批工具，保留结果，下一轮不包含已撤回消息。 |
+| 普通回答已提交，唯一的追问仍在排队 | 保留该回答并结束，无需再调用模型。 |
+| 消息已被取走 | 已消费的消息保留在历史中。如需修正，请再发送一条消息。 |
+
+如需停止整个 Run，调用 `ManagedRunner.Cancel(requestID)`。插话只会中断尚未提交的模型调用。
+
+连续入队的消息按到达顺序保留，重复文本也会保留。框架会一起取出当时正在排队的所有消息。每次被打断的模型调用最多发出一次 `model.interrupted`，已经计入 `MaxLLMCalls` 的调用不会退还额度。
 
 ---
 
-## 9. Go 内部实现与并发契约
+## 9. 实现中的并发与持久化
 
-实现将队列协调、事件回执与持久化去重解耦为三层清晰职责：
+### 9.1 入队与模型调用如何协调？
 
-1. **队列与周期协调（`internal/state/steer`）**：用同一把队列锁保护 FIFO 消息列表、关闭标志 `closed`、当前活跃模型周期 `Cycle` 与首个致命错误 `err`，确定入队与下列三个动作的唯一先后顺序（取消、回调、工具与 I/O 均在锁外执行）：
+`internal/state/steer` 用同一把锁确定入队与下列操作的先后顺序。取消、回调、工具调用和存储操作都在锁外执行。
 
-| 与入队竞争的动作 | 入队在先 | 该动作在先 |
+| 与入队竞争的操作 | 消息先入队 | 操作先完成 |
 | --- | --- | --- |
-| 登记本次模型调用（`BeginModel`） | 返回 `BeginPending`，回到轮首重建请求 | 安装 `Cycle` 并解锁；后续入队在提交前到达则标记失效并取消其子上下文 |
-| 提交完整决策（`Cycle.Accept`） | 返回 `false`，丢弃旧响应，不触发工具或原生操作 | 锁定 `accepted=true`，完整保留普通回答、工具批次与原生操作 |
-| 正常末轮收尾（`CloseIfEmpty`） | 保持队列开放，进入补发轮次 | 置 `closed=true`，拒绝迟到入队并返回 `ErrRunNotFound` |
+| 登记模型调用 `BeginModel` | 返回 `BeginPending`，取出消息后重建请求 | 登记当前调用，之后的插话仍可在提交前中断它 |
+| 提交响应 `Cycle.Accept` | 丢弃旧响应，不派发旧工具请求 | 保留回答或接受整批工具、原生操作 |
+| 关闭空队列 `CloseIfEmpty` | 队列保持开放，进入下一轮 | 拒绝新消息，返回 `runner.ErrRunNotFound` |
 
-2. **两阶段回执与必要写入确认（`internal/state/receipt`）**：主动模式下，Flow 对关键事件（轮首启动、消费用户消息、已提交非增量模型响应、`model.interrupted`、工具与原生操作结果、`WithOutputKey` 状态事件）在发送前锁定原始事件 ID 并等待带错误结果的回执：
-   - **先结算后转发，不因慢客户端误超时**：事件在通道排队期间不启动处理超时，Runner 认领（`Claim`）事件后开始计时，并在插件、持久化与必要核验完成后、写外部输出通道前结算回执；Run 取消、截止时间或 `Tracker.Close` 均可及时中止阻塞发送。
-   - **执行快照隔离与合法脱敏**：Flow 对外发布的非增量事件使用深拷贝副本，确保合法脱敏插件修改展示文本或工具参数不会污染本次已接受工具的实际入参；消费 Q2 时使用经确认的实际用户 `Message` 更新下一轮输入，中断草稿按插件处理后的可展示文本累积。
-   - **身份与动作守卫**：核对必要历史载荷、各 `Choice` 角色、工具/原生动作身份、控制事件关联字段与必写状态键；内置存储后端在进入最终写入前核对当次路由目标与事件约束，第三方服务按可观测结果核对，不承诺存储回滚或远端强一致落盘。
-3. **到期首次写入兜底与扩展边界（Runner 共享去重器）**：
-   - **单飞插件与 B1 首次写入**：默认模式保留原有兜底兼容；主动模式下，同一逻辑事件的 `OnEvent` 最多执行一次并复用已验证快照，插件报错/panic 严格 fail-closed。Run 到期且工具已完成时，仅当框架确知普通路径尚未调用 `AppendEvent`（如发送前超时、清理后、或慢客户端排队未被消费）且通过共享去重器独占首次写入权时，才在独立有限预算内尝试一次首次写入；一旦调用过 `AppendEvent`，任何超时或失败均不再自动重入。
-   - **调用隔离**：`RalphLoop` 借用根队列与回执跟踪器；普通 `AgentTool` 子调用与父主动模式完全隔离。
-   - **扩展边界**：进程内 `Plugin` 与 `AppendEventHook` 属于可信扩展，框架保证合法脱敏生效并对错误、跳过写入和同步校验拒绝做到 fail-closed，但不为脱离传入 Context 的独立副写或返回后长期持有并篡改共享对象的行为提供进程内沙箱。
-4. **原生操作、错误保留与双槽回调桥**：决策提交条件覆盖普通终态响应、错误、工具调用及 `providerdata.ResponseRequestsActions(response)`。模型子上下文通过 `context.WithCancelCause` 与 `steer.ErrPreempted` 归因，拒绝吞掉 `errors.Join` 中的独立错误；Channel 模型被中断或回调提前终止时先取消再有界排空并保留独立错误帧；`BeforeModel` 与 `AfterModel` 使用独立双槽回调重绑，确保回调切换 Context 仍可响应插话取消。
+### 9.2 什么时候可以开始下一轮？
+
+主动模式下，Flow 在发送关键事件前登记事件 ID，并等待 Runner 确认处理结果。`internal/state/receipt` 从 Runner 取到事件时开始计算处理超时。Runner 完成插件处理、必要的写入和校验后，先确认结果，再向客户端转发。客户端读取慢不会占用这次处理的超时额度，Run 自身的截止时间仍然有效。
+
+Flow 保留已接受的工具参数，插件修改展示用的副本不会改变工具实际收到的参数。下一轮使用会话中已确认的用户消息，包括插件做出的有效脱敏。正常处理和超时保存共享同一条结果的处理记录，避免重复执行 `OnEvent` 或重复调用存储。详见第 7.5 节。
+
+### 9.3 模型、包装层和存储需要配合什么？
+
+- **模型和回调要响应取消**，包括 `BeforeModel` 和 `AfterModel` 替换上下文的情况。框架将插话产生的取消与独立模型错误分开处理。例如，模型已返回配额错误，随后插话取消了 `AfterModel`，原有错误仍会保留。
+- **自定义包装层应转发 `InterruptOnUserMessageEnabled() bool`**，让 Runner 在写入初始输入前识别主动模式。否则初始写入沿用默认行为，恢复工具执行前仍会核对历史。Ralph 主 Agent 共用根 Run 的队列和回执，普通 `AgentTool` 子调用使用独立的执行状态。
+- **内置存储**在写入前检查目标会话、必要内容、工具调用与结果的对应关系及必写状态键。第三方存储只能按可观察到的结果核验。框架信任进程内插件和 Hook，无法回滚它们自行发起的写入，也无法防止它们在返回后修改保留的对象。事件处理确认不保证远端存储已持久落盘。
 
 ---
 
-## 10. Steering 场景汇总表
+<a id="steering-examples"></a>
 
-下表汇总所有 Steering 场景的触发时机、两种模式行为差异、关键信号、自动化测试与可运行真实模型示例：
+## 10. 场景速查与示例
 
-| # | 场景分类 | 触发时机 / 前置条件 | 排队模式（默认） | 主动模式（`WithInterruptOnUserMessage(true)`） | 关键可观测信号 | 自动化测试 / 真实示例 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | 准备期复查重建 | 轮首取队列后、登记 `M₁` 前（如 `WithModelSelector`）入队 `U` | 发出不含 `U` 的旧 `M₁`，下一轮 `M₂` 才带 `U` | 登记前发现 `U`，放弃旧准备并重建，首次请求 `M₁` 直接带 `Q1 + U` | `0` 次 `model.interrupted`，不消耗 `MaxLLMCalls`，`U` 仅追加 1 次 | `TestRunner_SteerAcceptance_PreflightRebuildAndStarvation`；`examples/steer/preflight` |
-| 2 | 登记与入队并发竞争 | `BeginModel` 与 `EnqueueUserMessage` 并发执行 | 沿用轮次边界 | 要么 `BeginPending` 重建，要么 `BeginReady` 后立刻触发 `ErrPreempted` | 永不出现“`U` 已入队而 `M₁` 阻塞未取消” | `TestBeginModelAndEnqueueRace` |
-| 3 | 连续准备期重建与取消/超时 | 连续 8 次在准备期入队（`MaxLLMCalls=2`）；或持续入队期间触发取消/超时 | 逐轮排队 | 前 8 次均未调用模型，第 9 次一次带上 8 条；取消/到期立即停止重建，模型调用 `0` 次 | 8 条按 FIFO 各出现 1 次；不延长 Run 截止时间 | `TestRunner_SteerAcceptance_PreflightRebuildAndStarvation`；`TestInterruptFlowPreflightConsecutiveRebuildsAndCancel` |
-| 4 | 首包前中断（流式/非流式） | `M₁` 已发出请求、尚未收到首包（覆盖 channel 与 iter 模型） | 等待 `M₁` 自然返回后再补发 `M₂` | 立即取消 `M₁` 子上下文，退出后由 `M₂` 带 `Q1 + U` 请求 | `1` 次 `model.interrupted`，同一 `requestID`，`1` 次 `runner.completion` | `TestRunner_InterruptUserMessage`；`TestRunner_SteerAcceptance_ActiveVsQueuedBlockingModel`；`examples/steer/before_response` |
-| 5 | 流式文本中断（丢弃草稿） | 收到部分助手文本增量后入队 `U`（默认 `WithPersistInterruptedAssistant(false)`） | 等待 `M₁` 自然完成 `R₁`，再补发 `M₂` | 取消 `M₁`，丢弃旧草稿，`M₂` 只带 `Q1 + U` | `1` 次 `model.interrupted`，标记后无旧响应 ID | `TestRunner_InterruptUserMessage`；`examples/steer/stream` |
-| 6 | 流式文本中断（保留草稿） | 同上，开启 `WithPersistInterruptedAssistant(true)` | 同上 | 取消 `M₁`，以 `reason: "user_input"` 持久化旧草稿到 Session 并清空累积器，`M₂` 可见旧草稿 | 客户端流为 `delta → model.interrupted → consumed → 新回答`，无伪造 `Done=true` 泄漏；多次中断草稿隔离 | `TestRunner_InterruptUserMessage`；`TestRunner_InterruptPartialAccumulatorIsolation`；`examples/steer/stream -persist-partial` |
-| 7 | 元数据/用量响应后中断 | 收到 `Done=false` 非工具非原生操作元数据响应后入队 `U` | 等待 `M₁` 完成 | 元数据不关闭中断窗口，仍可取消 `M₁` 并带着 `U` 发起 `M₂` | `1` 次 `model.interrupted`，回执等待不受模型取消打断 | `TestRunner_InterruptMetadataReceipt`；`TestInterruptFlowResumesAtInputBoundary` |
-| 8 | 工具参数流式中断 | `A₁` 参数到齐、`B₁` 参数半截时入队 `U`，随后 `M₁` 发出迟到完整 `[A₁, B₁]` | 执行原 `[A₁, B₁]` | 丢弃残缺参数与迟到批次，`A₁`/`B₁` 均执行 `0` 次，`M₂` 无旧调用/结果 | `1` 次 `model.interrupted`，工具执行 `0` 次 | `TestRunner_SteerAcceptance_AdjacentToolAdmissionBoundary` |
-| 9 | 工具提交前中断（`[A₁, B₁]` → `A₂`） | 完整 `[A₁, B₁]` 已返回但仍在 `AfterModel`/校验阶段（未提交）时入队“只调 A，不调 B” | 接受并执行 `[A₁, B₁]` | 拒绝提交 `[A₁, B₁]`，`A₁`/`B₁` 执行 `0` 次，`M₂` 重新决策只执行 `A₂` | `1` 次 `model.interrupted`，`A₁=0, B₁=0, A₂=1` | `TestRunner_SteerAcceptance_AdjacentToolAdmissionBoundary`；`examples/steer/tool_batch -before-admission` |
-| 10 | 工具提交后保护（四类执行配置） | Flow 已接受 `[A₁, B₁, C₁]` 后（未开始、执行 `A₁`/`B₁`、逐条收到 `A₁` 事件、并行等并发名额、`B₁` 先于 `A₁` 完成）入队 `U` | 整批执行完并持久化后再消费 `U` | 同样整批执行完并持久化后再消费 `U`（串行/并行 × 合并/逐条全部一致） | `0` 次 `model.interrupted`，各工具执行 `1` 次，模型输入按 `[A, B, C]` 原序配对且先于 `U` | `TestRunner_SteerAcceptance_ToolExecutionMatrix`；`examples/steer/tool_batch` |
-| 11 | 分两轮工具决策 | `M₁` 只提出 `A₁`，`A₁` 执行中入队“不要调用 B” | `M₂` 收到 `A₁` 结果与 `U`，可不再提出 `B₁` | 与排队模式一致 | `0` 次 `model.interrupted`，历史不含 `B₁` | `TestRunner_SteerAcceptance_TwoRoundAndApprovalAndWithdrawal` |
-| 12 | Provider 原生操作边界 | `Done=false` 且含 `ProviderData` 的原生操作响应（提交前 vs 提交后入队 `U`） | 提交后照常完成原生操作 | 提交前入队则原生操作执行 `0` 次；提交后入队则保护原生操作完成并持久化后再消费 `U` | 前者 `1` 次 `model.interrupted`；后者 `0` 次且结果先于 `U` | `TestRunner_SteerAcceptance_ProviderNativeActions` |
-| 13 | 工具审批等待期插话 | 工具在 `BeforeTool`/审批中等待人工确认时入队 `U` | 审批继续等待，插话排队 | 审批继续等待，插话不代答审批；审批拒绝后 `M₂` 收到拒绝结果与 `U` | `0` 次 `model.interrupted`，工具函数未越权执行 | `TestRunner_SteerAcceptance_TwoRoundAndApprovalAndWithdrawal` |
-| 14 | 普通回答提交后补发 | `R₁` 已提交、队列关闭前入队 `U` | 保留 `R₁`，同一 Run 内发起 `M₂`（`Q1 → R₁ → U`） | 与排队模式一致 | `0` 次 `model.interrupted`，`1` 次 `runner.completion` | `TestRunner_SteerAcceptance_FinalResponseAndCloseBoundary`；`examples/steer/stream -interrupt=false` |
-| 15 | 队列已关闭与 `ErrRunNotFound` | 队列已关闭但 `runner.completion` 尚未发出（`RunStatus` 仍存在）时入队 `U`；及与 `CloseIfEmpty` 并发 | 返回 `runner.ErrRunNotFound`；并发仅允许“补发”或“拒绝”二选一 | 与排队模式一致；等旧事件通道关闭后再启动新 Run 可读到 `AfterAgent` 尾部事件 | 拒绝时不消费 `U`、不发 `M₂`；`1` 次 `runner.completion` | `TestRunner_SteerAcceptance_FinalResponseAndCloseBoundary`；`examples/steer/chat` |
-| 16 | 四类撤回时机 | 分别在（a）旧生成失效后、（b）工具批次中、（c）`R₁` 提交后、（d）消费后调用 `CancelQueuedUserMessages` | （b）保留工具结果无 `U`；（c）不发多余请求；（d）不删历史 | （a）仍按原 `Q1` 重新生成；（b）（c）（d）与排队模式一致 | （a）`M₂` 仅含 `Q1`；（c）总调用 `1` 次 | `TestRunner_SteerAcceptance_TwoRoundAndApprovalAndWithdrawal`；`examples/steer/multi_input -withdraw` |
-| 17 | 连续多条与重复插话 | 旧调用退出前连续入队 3 条（含重复文本），或工具期入队 `Q2..Q4` | 按 FIFO 全量保留不去重 | 同一次旧调用仅发 `1` 次 `model.interrupted`，3 条按 FIFO 全量进入 `M₂` | `1` 次中断标记（工具期 `0` 次），顺序与条数严格一致 | `TestRunner_SteerAcceptance_MultiInputAndDuplicates`；`examples/steer/multi_input` |
-| 18 | 显式取消、超时与预算上限 | 主动插话期间发生 `ManagedRunner.Cancel`、Run 截止时间到期、`MaxLLMCalls` 耗尽或 `EndInvocation` | 立即终止 Run | 整体终止优先于插话继续，不复活已终止 Run，不发多余请求 | 提供方观察到 `context.Canceled`，`1` 次 `runner.completion` | `TestRunner_InterruptUserMessageTerminalConditions`；`examples/steer/cancel` |
-| 19 | 真实错误、持久化失败与到期首写兜底 | 真实模型/回调错误、`errors.Join`、排空期缓冲错误、回调取消链、插件/Hook 报错/panic/跳过写入/动作篡改/脱敏、`WithOutputKey` 状态缺失、慢客户端排队到期、调用 `AppendEvent` 后超时 | 按原错误与默认回退路径处理 | 独立错误与 `errors.Join` 绝不误吞；必要历史与状态校验 fail-closed；执行快照与脱敏隔离；慢客户端排队与发送前到期允许独占一次首次写入（不重入插件、不回退原文），一旦调用过 `AppendEvent` 后超时不再重试 | 客户端可观测完整错误，不带着残缺历史发起 `M₂`，协作生产者快速退出，慢客户端不误超时，已调用存储不重复写入 | `TestRunner_InterruptUserMessagePersistenceFailures`；`TestRunner_InterruptToolSnapshotIsolation`；`TestRunner_InterruptB1PersistenceArbitration`；`TestRunner_InterruptDeadlineRetryContract`；`TestRunner_InterruptActiveFallbackPluginSafety`；`TestRunner_InterruptDeadlineTrackerHandoffEndToEnd`；`TestRunner_InterruptBufferedChannelErrorsAndEarlyCallbackCancel`；`TestRunner_InterruptPreemptionErrorCauses`；`TestRunner_InterruptCallbackContextBridging`；`TestRunner_InterruptChannelCleanupSerializesGenerations` |
-| 20 | `StreamModeMessages`、父子 `AgentTool` 隔离与 Ralph 借用 | 订阅 `agent.WithStreamMode(agent.StreamModeMessages)`；父开启主动模式调用 `AgentTool` 子 Agent；Ralph 循环借用队列与回执跟踪器 | 仅转发消息类事件；子调用与借用者互不干扰 | `StreamModeMessages` 按序转发 `chunk → model.interrupted → completion → runner.completion`；按调用者 `InvocationID` 在 `appender.Invoke` 隔离父子 `AgentTool`（子模型完整看到配对结果）并保留 Ralph 超时补写权限；子 Flow 不继承父周期 | 事件顺序严格一致，父子 `AgentTool` 8 组合与 Ralph 4 组合全通过，子 Flow 不窃取父周期 | `TestRunner_InterruptMessagesStreamOrdering`；`TestRunner_InterruptNestedAgentToolIsolation`；`TestRunner_InterruptRalphReceiptsAndSteer`；`TestRunner_InterruptRalphDeadlineReplacementIdentity`；`TestBorrowedQueueLeavesCloseOpenWhenActive`；`TestInterruptCycleNotInheritedByChildFlow` |
+下表假设 Run 仍可继续，除非场景本身涉及停止或失败。工具的权限、审批和执行规则在两种模式下都有效。
+
+| 场景 | 排队模式（默认） | 主动模式 |
+| --- | --- | --- |
+| 1. 准备请求时收到消息 | 下一轮处理 | 重建当前请求，不消耗额外调用额度 |
+| 2. 入队和登记调用同时发生 | 下一轮处理 | 按锁内顺序重建请求或中断已登记的调用 |
+| 3. 准备期间连续收到消息 | 每轮开始时取消息 | 可能多次重建，沿用原截止时间 |
+| 4. 等待首个响应时收到消息 | 等当前调用结束 | 取消当前调用，流式与非流式均适用 |
+| 5. 已输出部分文本，默认草稿设置 | 等回答完成 | 发出 `model.interrupted`，丢弃草稿 |
+| 6. 已开启保存中断草稿 | 等回答完成 | 保存经插件处理的助手文本 |
+| 7. 只收到非终态元数据或用量 | 等当前调用结束 | 仍可中断 |
+| 8. 工具参数尚未全部生成 | 等完整工具请求 | 丢弃未提交的整批调用 |
+| 9. `AfterModel` 正在检查完整的工具请求 | 按原规则处理 | 提交前仍可丢弃整批调用并重新规划 |
+| 10. 已接受整批工具 | 等整批完成 | 同样等待，串行、并行、合并和逐条返回均适用 |
+| 11. 两次模型调用分别决定是否使用工具 A 和 B | 第二次决策可使用更正 | 同样可在第二次决策前处理更正 |
+| 12. 模型请求原生操作 | 按原规则处理 | 接受前可中断，接受后等操作结果保存 |
+| 13. 工具等待审批 | 继续等待审批 | 插话不能代替审批，拒绝结果也会交给模型 |
+| 14. 普通回答已提交，队列仍开放 | 保留回答并追加一轮 | 同样处理，不发中断标记 |
+| 15. 队列已关闭 | 返回 `ErrRunNotFound` | 同样返回错误，等事件通道关闭后再开始新 Run |
+| 16. 撤回排队消息 | 清空尚未取走的消息 | 若旧生成已被打断，仍需重新生成回答 |
+| 17. 连续输入或重复文本 | 按入队顺序保留 | 同样保留，一次生成最多中断一次 |
+| 18. 取消、超时或调用额度耗尽 | 不再为插话追加调用 | 同样停止，插话不延长 Run |
+| 19. 关键事件处理失败或保存超时 | 沿用默认错误处理 | 停止后续推理，工具结果按第 7.5 节处理 |
+| 20. 消息流过滤与嵌套调用 | 按配置转发消息 | 消息流保留中断标记，父子调用的队列规则见第 9.3 节 |
+
+配置 `OPENAI_API_KEY` 后，在仓库的 `examples/steer` 目录运行以下示例。使用兼容端点时可设置 `OPENAI_BASE_URL` 和 `OPENAI_MODEL`。
+
+```bash
+go run ./preflight -check
+go run ./before_response -check
+go run ./stream -check -persist-partial
+go run ./tool_batch -check -before-admission
+go run ./tool_batch -check -calls=3 -parallel -per-call
+go run ./multi_input -check -calls=1 -withdraw
+go run ./cancel -check
+```
+
+对比两条 `tool_batch` 命令。第一条在框架接受工具请求前插话，模型可以重新选择工具。第二条在工具执行期间插话，三项结果都会先于新消息进入下一轮。运行 `go run ./chat` 可以交互式体验插话。
