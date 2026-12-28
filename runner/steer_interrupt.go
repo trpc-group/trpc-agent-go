@@ -70,15 +70,88 @@ func recordRequiredInitialEvent(
 	inv.SetState(stateKeyRequiredInitialEvents, updated)
 }
 
+type sessionEventIDIndex struct {
+	sess      *session.Session
+	ids       map[string]struct{}
+	syncedLen int
+}
+
+func newSessionEventIDIndex(sess *session.Session) *sessionEventIDIndex {
+	return &sessionEventIDIndex{sess: sess}
+}
+
+func (idx *sessionEventIDIndex) contains(sess *session.Session, eventID string) bool {
+	if idx == nil || sess == nil || eventID == "" || idx.sess != sess {
+		return sessionHasEventID(sess, eventID)
+	}
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	if idx.ids == nil || len(sess.Events) < idx.syncedLen {
+		idx.ids = make(map[string]struct{}, len(sess.Events))
+		idx.syncedLen = 0
+	}
+	for i := idx.syncedLen; i < len(sess.Events); i++ {
+		if id := sess.Events[i].ID; id != "" {
+			idx.ids[id] = struct{}{}
+		}
+	}
+	idx.syncedLen = len(sess.Events)
+	_, ok := idx.ids[eventID]
+	return ok
+}
+
+func shouldTrackInitialTurnEvents(invocation *agent.Invocation, ag agent.Agent) bool {
+	if steer.Enabled(invocation) {
+		return true
+	}
+	if ag == nil && invocation != nil {
+		ag = invocation.Agent
+	}
+	for {
+		switch wrapped := ag.(type) {
+		case *ralphLoopAgent:
+			if wrapped == nil {
+				return false
+			}
+			ag = wrapped.inner
+		case *candidateSelectorAgent:
+			if wrapped == nil {
+				return false
+			}
+			ag = wrapped.inner
+		default:
+			if ag == nil {
+				return false
+			}
+			// Agents that explicitly implement InterruptModeSupport and report
+			// false will never enable root-level active steering on this
+			// invocation, so default-mode runs skip initial-turn verification.
+			if support, known := ag.(steer.InterruptModeSupport); known {
+				return support.InterruptOnUserMessageEnabled()
+			}
+			return true
+		}
+	}
+}
+
 func validatePublicEventIDBeforeAppend(
 	sess *session.Session,
+	publicID string,
+	kind string,
+) error {
+	return validatePublicEventIDBeforeAppendWithIndex(sess, nil, publicID, kind)
+}
+
+func validatePublicEventIDBeforeAppendWithIndex(
+	sess *session.Session,
+	idIndex *sessionEventIDIndex,
 	publicID string,
 	kind string,
 ) error {
 	if publicID == "" {
 		return fmt.Errorf("%s missing public event ID", kind)
 	}
-	if sessionHasEventID(sess, publicID) {
+	if idIndex.contains(sess, publicID) {
 		return fmt.Errorf("%s public event ID collides with existing session event: %s", kind, publicID)
 	}
 	return nil
@@ -89,6 +162,15 @@ func validateInitialTurnEventAfterPlugins(
 	evt *event.Event,
 	expected eventHistoryExpectation,
 ) error {
+	return validateInitialTurnEventAfterPluginsWithIndex(sess, nil, evt, expected)
+}
+
+func validateInitialTurnEventAfterPluginsWithIndex(
+	sess *session.Session,
+	idIndex *sessionEventIDIndex,
+	evt *event.Event,
+	expected eventHistoryExpectation,
+) error {
 	if evt == nil || evt.ID == "" {
 		return fmt.Errorf("required initial turn input missing event ID after plugin")
 	}
@@ -96,7 +178,7 @@ func validateInitialTurnEventAfterPlugins(
 		return err
 	}
 	if expected.needsHistory {
-		if err := validatePublicEventIDBeforeAppend(sess, evt.ID, "initial turn input"); err != nil {
+		if err := validatePublicEventIDBeforeAppendWithIndex(sess, idIndex, evt.ID, "initial turn input"); err != nil {
 			return err
 		}
 	}
@@ -105,6 +187,17 @@ func validateInitialTurnEventAfterPlugins(
 
 func newInitialEventPreFinalValidator(
 	sess *session.Session,
+	publicID string,
+	requestID string,
+	invocationID string,
+	expected eventHistoryExpectation,
+) func(*session.AppendEventContext) error {
+	return newInitialEventPreFinalValidatorWithIndex(sess, nil, publicID, requestID, invocationID, expected)
+}
+
+func newInitialEventPreFinalValidatorWithIndex(
+	sess *session.Session,
+	idIndex *sessionEventIDIndex,
 	publicID string,
 	requestID string,
 	invocationID string,
@@ -127,7 +220,7 @@ func newInitialEventPreFinalValidator(
 			return err
 		}
 		if expected.needsHistory {
-			return validatePublicEventIDBeforeAppend(sess, publicID, "initial turn input")
+			return validatePublicEventIDBeforeAppendWithIndex(sess, idIndex, publicID, "initial turn input")
 		}
 		return nil
 	}

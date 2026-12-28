@@ -308,3 +308,81 @@ func TestPersistFunctionResponseAfterDeadline_DirectActiveFallbackAndStrictPlugi
 		}
 	})
 }
+
+type steerAfterToolMessagesPlugin struct {
+	name string
+	fn   func(context.Context, *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error)
+}
+
+func (p *steerAfterToolMessagesPlugin) Name() string { return p.name }
+
+func (p *steerAfterToolMessagesPlugin) Register(r *plugin.Registry) {
+	r.AfterToolMessages(p.fn)
+}
+
+func TestParallelPerCallDeadlineFallbackHelpers(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	makeResult := func(id string) toolResult {
+		ev := event.NewResponseEvent("inv-p", "agent", &model.Response{
+			ID:   "r-" + id,
+			Done: true,
+			Choices: []model.Choice{{
+				Message: model.NewToolMessage(id, "tool", "out-"+id),
+			}},
+		})
+		ev.ID = "ev-" + id
+		return toolResult{index: 0, event: ev, toolName: "tool"}
+	}
+
+	inv := agent.NewInvocation(agent.WithInvocationID("inv-p"))
+	steer.Attach(inv, steer.NewQueue())
+	// Non-active mode returns false.
+	require.False(t, shouldPersistParallelPerCallResultAfterDeadline(ctx, inv, context.DeadlineExceeded, makeResult("a")))
+
+	steer.EnableInterrupt(inv)
+	require.False(t, shouldPersistParallelPerCallResultAfterDeadline(ctx, inv, context.DeadlineExceeded, toolResult{unstarted: true, event: makeResult("u").event}))
+	require.False(t, shouldPersistParallelPerCallResultAfterDeadline(ctx, inv, errors.New("other"), makeResult("o")))
+	require.False(t, shouldPersistParallelPerCallResultAfterDeadline(context.Background(), inv, context.DeadlineExceeded, makeResult("live")))
+	require.True(t, shouldPersistParallelPerCallResultAfterDeadline(ctx, inv, context.DeadlineExceeded, makeResult("dl")))
+	require.True(t, shouldPersistParallelPerCallResultAfterDeadline(ctx, inv, receipt.ErrTrackerClosed, makeResult("closed")))
+
+	proc := NewFunctionCallResponseProcessor(true, nil)
+
+	// 1. AfterToolMessages rejection stops persistence (fail-closed).
+	var appenderCalled atomic.Int32
+	pmReject, err := plugin.NewManager(&steerAfterToolMessagesPlugin{
+		name: "reject-after-tool",
+		fn: func(context.Context, *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+			return nil, errors.New("after-tool rejected")
+		},
+	})
+	require.NoError(t, err)
+	invReject := agent.NewInvocation(agent.WithInvocationID("inv-rej"), agent.WithInvocationPlugins(pmReject))
+	steer.Attach(invReject, steer.NewQueue())
+	steer.EnableInterrupt(invReject)
+	appender.Attach(invReject, func(context.Context, *event.Event) error {
+		appenderCalled.Add(1)
+		return nil
+	})
+	proc.persistParallelPerCallResultAfterDeadline(ctx, invReject, &model.Request{}, &model.Response{}, makeResult("rej"))
+	require.Zero(t, appenderCalled.Load())
+
+	// 2. Normal active fallback invokes retained appender (including error log path).
+	var persisted []*event.Event
+	invOK := agent.NewInvocation(agent.WithInvocationID("inv-ok"))
+	steer.Attach(invOK, steer.NewQueue())
+	steer.EnableInterrupt(invOK)
+	appender.Attach(invOK, func(_ context.Context, e *event.Event) error {
+		persisted = append(persisted, e)
+		if e.ID == "ev-fail" {
+			return errors.New("storage down")
+		}
+		return nil
+	})
+	proc.persistParallelPerCallResultAfterDeadline(ctx, invOK, &model.Request{}, &model.Response{}, makeResult("ok"))
+	proc.persistParallelPerCallResultAfterDeadline(ctx, invOK, &model.Request{}, &model.Response{}, makeResult("fail"))
+	require.Len(t, persisted, 2)
+	require.True(t, toolresultround.IsIncomplete(persisted[0]))
+}

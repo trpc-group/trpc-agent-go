@@ -11,16 +11,28 @@ package steer
 
 import (
 	"context"
-	"errors"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
+type preemptedError struct{}
+
+func (*preemptedError) Error() string {
+	return "model generation interrupted by queued user message"
+}
+
+func (*preemptedError) Unwrap() error {
+	return context.Canceled
+}
+
 // ErrPreempted is the cancellation cause applied to an active model cycle's
-// context when queued user input wins response admission.
-var ErrPreempted = errors.New("model generation interrupted by queued user message")
+// context when queued user input wins response admission. It unwraps to
+// context.Canceled so net/http transports and model SDKs that inspect
+// errors.Is(err, context.Canceled) recognize preemption as cancellation rather
+// than a retryable transport failure.
+var ErrPreempted error = &preemptedError{}
 
 // BeginStatus describes the outcome of registering a model call against the
 // invocation's steering queue.

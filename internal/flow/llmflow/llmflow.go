@@ -3652,6 +3652,9 @@ func (f *Flow) postprocessWithLatencySpans(
 ) {
 	if !traceDetails {
 		for _, processor := range f.responseProcessors {
+			if steer.Err(invocation) != nil {
+				return
+			}
 			processor.ProcessResponse(
 				ctx,
 				invocation,
@@ -3685,6 +3688,9 @@ func (f *Flow) postprocessWithLatencySpans(
 
 	// Run response processors - they send events directly to the channel.
 	for _, processor := range f.responseProcessors {
+		if steer.Err(invocation) != nil {
+			return
+		}
 		stageCtx, stageSpan, stageStarted := startLatencySpan(
 			ctx,
 			invocation,

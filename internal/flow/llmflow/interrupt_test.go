@@ -14,6 +14,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
+	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -914,7 +918,11 @@ func TestInterruptHelpersUnitCoverage(t *testing.T) {
 	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Message: "context canceled"}))
 	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Message: "context deadline exceeded"}))
 	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeStreamError, Message: "read: context canceled"}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeStreamError, Message: `Post "http://127.0.0.1:11434/api/chat": ` + steer.ErrPreempted.Error()}))
 	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: `Post "https://example.com/v1": context canceled`}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: `Post "http://127.0.0.1:11434/api/chat": ` + steer.ErrPreempted.Error()}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "ollama chat failed: " + steer.ErrPreempted.Error()}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: steer.ErrPreempted.Error()}))
 	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "upstream: context canceled"}))
 	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeFlowError, Message: "context canceled"}))
 
@@ -941,4 +949,219 @@ func TestInterruptHelpersUnitCoverage(t *testing.T) {
 	close(chErr)
 	drainInterruptedChannel(runCtx3, cycle3, chErr)
 	require.ErrorContains(t, cycle3.drainErr, "real err")
+}
+
+func TestActiveSteering_RealHTTPTransportCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		streaming bool
+		errType   string
+	}{
+		{name: "non_streaming_api_error", streaming: false, errType: model.ErrorTypeAPIError},
+		{name: "streaming_stream_error", streaming: true, errType: model.ErrorTypeStreamError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reqNum atomic.Int32
+			req1Started := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := reqNum.Add(1)
+				if n == 1 {
+					if tc.streaming {
+						w.Header().Set("Content-Type", "text/plain")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("chunk1\n"))
+						if fl, ok := w.(http.Flusher); ok {
+							fl.Flush()
+						}
+					}
+					close(req1Started)
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("steered-ok"))
+			}))
+			defer srv.Close()
+
+			var firstHTTPErr atomic.Value
+			client := srv.Client()
+			mdl := &channelOnlyInterruptModel{
+				generate: func(ctx context.Context, _ *model.Request) (<-chan *model.Response, error) {
+					// Buffered channel mirrors Ollama/Anthropic/Gemini adapters where
+					// sendErrorResponse can still enqueue an error frame after cancel.
+					ch := make(chan *model.Response, 4)
+					go func() {
+						defer close(ch)
+						httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/chat", nil)
+						if err != nil {
+							ch <- &model.Response{Error: &model.ResponseError{Type: tc.errType, Message: err.Error()}, Done: true}
+							return
+						}
+						resp, err := client.Do(httpReq)
+						if err != nil {
+							firstHTTPErr.CompareAndSwap(nil, err)
+							ch <- &model.Response{
+								ID:    "http-resp-1",
+								Error: &model.ResponseError{Type: tc.errType, Message: err.Error()},
+								Done:  true,
+							}
+							return
+						}
+						defer resp.Body.Close()
+						if tc.streaming && reqNum.Load() == 1 {
+							ch <- &model.Response{
+								ID:        "http-resp-1",
+								Object:    model.ObjectTypeChatCompletionChunk,
+								IsPartial: true,
+								Choices:   []model.Choice{{Delta: model.NewAssistantMessage("partial")}},
+							}
+							_, err = io.ReadAll(resp.Body)
+							if err != nil {
+								firstHTTPErr.CompareAndSwap(nil, err)
+								ch <- &model.Response{
+									ID:    "http-resp-1",
+									Error: &model.ResponseError{Type: tc.errType, Message: err.Error()},
+									Done:  true,
+								}
+								return
+							}
+						}
+						body, err := io.ReadAll(resp.Body)
+						if err != nil {
+							firstHTTPErr.CompareAndSwap(nil, err)
+							ch <- &model.Response{
+								ID:    "http-resp-1",
+								Error: &model.ResponseError{Type: tc.errType, Message: err.Error()},
+								Done:  true,
+							}
+							return
+						}
+						ch <- &model.Response{
+							ID:      "http-resp-2",
+							Object:  model.ObjectTypeChatCompletion,
+							Done:    true,
+							Choices: []model.Choice{{Message: model.NewAssistantMessage(string(body))}},
+						}
+					}()
+					return ch, nil
+				},
+			}
+
+			inv := agent.NewInvocation(agent.WithInvocationID("inv-http-" + tc.name))
+			inv.AgentName = "http-agent"
+			inv.Model = mdl
+			q := steer.NewQueue()
+			steer.Attach(inv, q)
+			receipt.Attach(inv, receipt.NewTracker())
+			steer.EnableInterrupt(inv)
+
+			f := New(
+				[]flow.RequestProcessor{&seedMessagesRequestProcessor{messages: []model.Message{model.NewUserMessage("Q1")}}},
+				nil,
+				Options{InterruptOnUserMessage: true},
+			)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out := make(chan *event.Event, 16)
+			doneAck := make(chan struct{})
+			var interruptedCount atomic.Int32
+			go func() {
+				defer close(doneAck)
+				for evt := range out {
+					if evt.Object == model.ObjectTypeModelInterrupted {
+						interruptedCount.Add(1)
+					}
+					receipt.Acknowledge(inv, evt.ID, nil)
+				}
+			}()
+
+			go func() {
+				<-req1Started
+				q.Enqueue(model.NewUserMessage("Q2"))
+			}()
+
+			// Step 1 must convert real net/http ErrPreempted cancellation to errQueuedInput.
+			_, step1Err := f.runOneStep(ctx, inv, out)
+			require.ErrorIs(t, step1Err, errQueuedInput)
+
+			rawErr, ok := firstHTTPErr.Load().(error)
+			require.True(t, ok, "expected real net/http cancellation error")
+			require.ErrorIs(t, rawErr, context.Canceled)
+			require.ErrorIs(t, rawErr, steer.ErrPreempted)
+
+			// Drain queued message and run step 2 cleanly.
+			require.Len(t, q.Drain(), 1)
+			lastEvt, step2Err := f.runOneStep(ctx, inv, out)
+			require.NoError(t, step2Err)
+			require.NotNil(t, lastEvt)
+			require.Equal(t, "steered-ok", lastEvt.Choices[0].Message.Content)
+
+			close(out)
+			<-doneAck
+			require.EqualValues(t, 1, interruptedCount.Load())
+			require.EqualValues(t, 2, reqNum.Load())
+		})
+	}
+}
+
+type fnResponseProcessor func(context.Context, *agent.Invocation, *model.Request, *model.Response, chan<- *event.Event)
+
+func (fn fnResponseProcessor) ProcessResponse(
+	ctx context.Context,
+	inv *agent.Invocation,
+	req *model.Request,
+	rsp *model.Response,
+	ch chan<- *event.Event,
+) {
+	fn(ctx, inv, req, rsp, ch)
+}
+
+func TestPostprocessStopsAfterSteerFailure(t *testing.T) {
+	for _, traceDetails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trace=%t", traceDetails), func(t *testing.T) {
+			var secondCalled atomic.Int32
+			f := New(nil, []flow.ResponseProcessor{
+				fnResponseProcessor(func(_ context.Context, inv *agent.Invocation, _ *model.Request, _ *model.Response, _ chan<- *event.Event) {
+					steer.Fail(inv, errors.New("tool persist failed"))
+				}),
+				fnResponseProcessor(func(_ context.Context, _ *agent.Invocation, _ *model.Request, _ *model.Response, _ chan<- *event.Event) {
+					secondCalled.Add(1)
+				}),
+			}, Options{InterruptOnUserMessage: true})
+			inv := agent.NewInvocation(agent.WithInvocationID("inv-stop"))
+			steer.Attach(inv, steer.NewQueue())
+			steer.EnableInterrupt(inv)
+			f.postprocessWithLatencySpans(
+				context.Background(),
+				inv,
+				&model.Request{},
+				&model.Response{Done: true},
+				make(chan *event.Event, 1),
+				traceDetails,
+			)
+			require.Zero(t, secondCalled.Load())
+		})
+	}
+}
+
+func TestBeginModelCycle_CallLimitFinalizationLock(t *testing.T) {
+	inv := agent.NewInvocation(agent.WithInvocationID("inv-limit"))
+	inv.MaxLLMCalls = 1
+	inst := ""
+	calllimit.Configure(inv, &inst, nil)
+	q := steer.NewQueue()
+	steer.Attach(inv, q)
+	steer.EnableInterrupt(inv)
+
+	ctx, cycle, err := beginModelCycle(context.Background(), inv)
+	require.NoError(t, err)
+	require.NotNil(t, cycle)
+	defer cycle.runCleanups()
+	defer cycle.control.End()
+
+	// Enqueue during locked finalization must NOT cancel modelCtx.
+	require.True(t, q.Enqueue(model.NewUserMessage("late")))
+	require.NoError(t, ctx.Err())
+	require.False(t, cycle.preempted())
+	require.True(t, cycle.control.Accept())
 }

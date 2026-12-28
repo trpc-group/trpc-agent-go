@@ -206,6 +206,20 @@ func beginModelCycle(
 	control, status, failErr := steer.BeginModel(inv, cancel)
 	switch status {
 	case steer.BeginReady:
+		if _, finalizing := calllimit.PreviewForLLM(inv, inv.MaxLLMCalls); finalizing {
+			// A call-limit finalization call is a bounded terminal summary
+			// step and must not be preempted once started. Commit the cycle
+			// before calling the model; if queued input raced in first,
+			// consume it before spending the finalization call budget.
+			if !control.Accept() {
+				control.End()
+				cancel(nil)
+				if err := steer.Err(inv); err != nil {
+					return ctx, nil, err
+				}
+				return ctx, nil, errQueuedInput
+			}
+		}
 		cycle := &modelCycle{
 			control:      control,
 			cancel:       cancel,
@@ -741,23 +755,33 @@ func isSteeringCancellation(
 		return !strings.Contains(err.Message, context.DeadlineExceeded.Error())
 	}
 	if err.Type == model.ErrorTypeStreamError {
-		return err.Message == context.Canceled.Error() ||
-			strings.HasSuffix(err.Message, ": "+context.Canceled.Error())
+		return isCancelErrorMessage(err.Message)
 	}
 	if err.Type == model.ErrorTypeAPIError {
 		return err.Message == context.Canceled.Error() ||
+			err.Message == steer.ErrPreempted.Error() ||
+			strings.HasSuffix(err.Message, ": "+steer.ErrPreempted.Error()) ||
 			isHTTPTransportCancelMessage(err.Message)
 	}
 	return false
 }
 
+func isCancelErrorMessage(msg string) bool {
+	return msg == context.Canceled.Error() ||
+		msg == steer.ErrPreempted.Error() ||
+		strings.HasSuffix(msg, ": "+context.Canceled.Error()) ||
+		strings.HasSuffix(msg, ": "+steer.ErrPreempted.Error())
+}
+
 // isHTTPTransportCancelMessage matches Go net/http url.Error cancellation
-// messages (for example, `Post "https://...": context canceled`) produced when
-// non-streaming adapters surface client cancellation as ErrorTypeAPIError,
-// without misclassifying arbitrary upstream API errors that happen to end with
-// `: context canceled`.
+// messages (for example, `Post "https://...": context canceled` or
+// `Post "https://...": model generation interrupted by queued user message`)
+// produced when non-streaming adapters surface client cancellation as
+// ErrorTypeAPIError, without misclassifying arbitrary upstream API errors that
+// happen to end with `: context canceled`.
 func isHTTPTransportCancelMessage(msg string) bool {
-	if !strings.HasSuffix(msg, `": `+context.Canceled.Error()) {
+	if !strings.HasSuffix(msg, `": `+context.Canceled.Error()) &&
+		!strings.HasSuffix(msg, `": `+steer.ErrPreempted.Error()) {
 		return false
 	}
 	for _, prefix := range []string{`Post "`, `Get "`, `Put "`, `Delete "`, `Patch "`, `Head "`} {

@@ -294,6 +294,11 @@ func (a testInterruptSupportAgent) InterruptOnUserMessageEnabled() bool { return
 type testNoInterruptAgent struct{ agent.Agent }
 
 func TestInitialInputVerifierAndAgentSupportAndCloneEdgeCases(t *testing.T) {
+	// ErrPreempted unwraps to context.Canceled for net/http and SDK compatibility.
+	require.ErrorIs(t, ErrPreempted, ErrPreempted)
+	require.ErrorIs(t, ErrPreempted, context.Canceled)
+	require.Equal(t, "model generation interrupted by queued user message", ErrPreempted.Error())
+
 	// AgentEnablesInterrupt
 	require.False(t, AgentEnablesInterrupt(nil))
 	require.False(t, AgentEnablesInterrupt(testNoInterruptAgent{}))

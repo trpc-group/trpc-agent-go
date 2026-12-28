@@ -283,7 +283,7 @@ For example, a payment tool may charge a customer before the Run times out while
 
 To stop the entire Run, call `ManagedRunner.Cancel(requestID)`. Steering only interrupts an uncommitted model call.
 
-Messages retain their arrival order, including duplicate text. Flow takes all pending messages together at the next opportunity. Each interrupted call emits at most one `model.interrupted`. Calls already counted against `MaxLLMCalls` stay counted.
+Messages retain their arrival order, including duplicate text. Flow takes all pending messages together at the next opportunity. Each interrupted call emits at most one `model.interrupted`. Calls already counted against `MaxLLMCalls` stay counted. When call-limit finalization (`WithLLMCallLimitFinalization` or `WithToolIterationLimitFinalization`) is active, queued input arriving before the bounded finalization call starts is consumed first; once that finalization call starts, it cannot be interrupted by later queued input so the Run finishes with a clean final answer instead of a cancellation error.
 
 ---
 
@@ -308,7 +308,7 @@ Flow keeps the accepted tool arguments separate from the copy a plugin can redac
 ### 9.3 What do extensions need to do?
 
 - **Models and callbacks** must respond to cancellation, including when `BeforeModel` or `AfterModel` supplies a replacement context. Flow preserves independent provider errors. For example, if the model reports a quota error and steering then cancels `AfterModel`, the quota error still applies.
-- **Agent wrappers** should forward `InterruptOnUserMessageEnabled() bool` so Runner can detect active mode before saving initial inputs. Otherwise the initial writes use default behavior. Flow still verifies history before resuming tools. The Ralph lead agent shares the root queue and receipts. Ordinary `AgentTool` sub-calls have independent execution state.
+- **Agent wrappers** should forward `InterruptOnUserMessageEnabled() bool` so Runner can detect active mode before saving initial inputs. Otherwise the initial writes use default behavior. Flow still verifies history before resuming tools. The Ralph lead agent shares the root queue and receipts. Ordinary `AgentTool` sub-calls have independent execution state. Multi-attempt Best-of-N candidate selection (`WithCandidateSelector`) is bypassed when active steering is enabled (matching `ExecutionTraceEnabled` and checkpoint resume), delegating directly to the inner agent so queued messages are not silently dropped.
 - **Plugins and storage hooks** run as trusted extensions. Built-in services check the destination session, required content, call/result pairing, and required state keys before writing. Runner can only verify observable results for third-party services. It cannot roll back writes made independently by hooks or prevent mutation of retained objects after a hook returns. An acknowledgment does not guarantee remote durability.
 
 ---

@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -1476,11 +1477,11 @@ func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
 	type customMeta struct {
 		Label  string
 		Values []int
-		ts     time.Time // unexported field should be copied without panicking
+		TS     time.Time
 	}
 	now := time.Unix(1700000000, 0).UTC()
 	sharedArr := []string{"x", "y", "z"}
-	ptrMeta := &customMeta{Label: "orig", Values: []int{1, 2}, ts: now}
+	ptrMeta := &customMeta{Label: "orig", Values: []int{1, 2}, TS: now}
 	cyclic := map[string]any{"name": "cycle"}
 	cyclic["self"] = cyclic
 
@@ -1593,7 +1594,7 @@ func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
 	gotMeta.Values[0] = 99
 	assert.Equal(t, "orig", ptrMeta.Label)
 	assert.Equal(t, []int{1, 2}, ptrMeta.Values)
-	assert.Equal(t, now, gotMeta.ts)
+	assert.Equal(t, now, gotMeta.TS)
 
 	gotCyclic, ok := got["cyclic"].(map[string]any)
 	require.True(t, ok)
@@ -1706,4 +1707,131 @@ func TestResponse_CloneExtraFieldsReflectAndCallbackRebind(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, afterRebound)
 	require.Equal(t, "after", resA.Context.Value(key{}))
+
+	// Time values/pointers and opaque structs containing unexported fields or sync.Mutex.
+	type lockedState struct {
+		mu    sync.Mutex
+		Label string
+	}
+	lockedPtr := &lockedState{Label: "keep-ref"}
+	type privateHolder struct {
+		Exported string
+		hidden   *int
+	}
+	hiddenVal := 7
+	privVal := privateHolder{Exported: "v", hidden: &hiddenVal}
+	privArr := [1]privateHolder{privVal}
+	nowTime := time.Unix(1700000001, 0).UTC()
+	nowPtr := nowTime
+	var nilTimePtr *time.Time
+
+	rspSafe := &Response{
+		ID:   "opaque-safe",
+		Done: true,
+		Choices: []Choice{{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:       "tc-safe",
+					Type:     "function",
+					Function: FunctionDefinitionParam{Name: "f", Arguments: []byte(`{}`)},
+					ExtraFields: map[string]any{
+						"timeVal":    nowTime,
+						"timePtr":    &nowPtr,
+						"nilTimePtr": nilTimePtr,
+						"lockedPtr":  lockedPtr,
+						"privVal":    privVal,
+						"privArr":    privArr,
+					},
+				}},
+			},
+		}},
+	}
+	clonedSafe := rspSafe.Clone()
+	gotSafe := clonedSafe.Choices[0].Message.ToolCalls[0].ExtraFields
+	assert.Equal(t, nowTime, gotSafe["timeVal"])
+	gotTimePtr, ok := gotSafe["timePtr"].(*time.Time)
+	require.True(t, ok)
+	assert.NotSame(t, &nowPtr, gotTimePtr)
+	assert.Equal(t, nowTime, *gotTimePtr)
+	gotNilTimePtr, ok := gotSafe["nilTimePtr"].(*time.Time)
+	require.True(t, ok)
+	assert.Nil(t, gotNilTimePtr)
+	// Struct pointer with sync.Mutex must be preserved by reference (never value-copied).
+	gotLockedPtr, ok := gotSafe["lockedPtr"].(*lockedState)
+	require.True(t, ok)
+	assert.Same(t, lockedPtr, gotLockedPtr)
+	// Opaque struct value and array with unexported fields are preserved as-is.
+	assert.Equal(t, privVal, gotSafe["privVal"])
+	assert.Equal(t, privArr, gotSafe["privArr"])
+}
+
+func BenchmarkResponse_Clone(b *testing.B) {
+	plain := &Response{
+		ID:      "resp-plain",
+		Object:  ObjectTypeChatCompletion,
+		Done:    true,
+		Choices: []Choice{{Message: NewAssistantMessage("hello world response text")}},
+	}
+	jsonExtra := &Response{
+		ID:     "resp-json",
+		Object: ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []Choice{{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:       "call-1",
+					Type:     "function",
+					Function: FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{"city":"shenzhen"}`)},
+					ExtraFields: map[string]any{
+						"score":  0.95,
+						"tags":   []string{"a", "b"},
+						"nested": map[string]any{"k": "v", "ids": []any{1.0, 2.0}},
+					},
+				}},
+			},
+		}},
+	}
+	type exportedMeta struct {
+		Label  string
+		Values []int
+		TS     time.Time
+	}
+	reflectExtra := &Response{
+		ID:     "resp-reflect",
+		Object: ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []Choice{{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:       "call-2",
+					Type:     "function",
+					Function: FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{"city":"shenzhen"}`)},
+					ExtraFields: map[string]any{
+						"meta": &exportedMeta{Label: "m", Values: []int{1, 2, 3}, TS: time.Unix(1700000000, 0).UTC()},
+						"dict": map[string]string{"a": "1", "b": "2"},
+					},
+				}},
+			},
+		}},
+	}
+
+	cases := []struct {
+		name string
+		rsp  *Response
+	}{
+		{name: "plain_text", rsp: plain},
+		{name: "tool_call_json_extra", rsp: jsonExtra},
+		{name: "tool_call_reflect_extra", rsp: reflectExtra},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = tc.rsp.Clone()
+			}
+		})
+	}
 }

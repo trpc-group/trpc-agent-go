@@ -15,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
 func TestSteerDeduperAndFallbackUnitEdgeCases(t *testing.T) {
@@ -373,4 +377,680 @@ func TestSteerValidationHelpersUnitEdgeCases(t *testing.T) {
 
 	// Avoid unused time import if needed.
 	_ = time.Second
+}
+
+type unitScriptModel struct {
+	name     string
+	calls    atomic.Int32
+	generate func(ctx context.Context, call int, req *model.Request) (<-chan *model.Response, error)
+}
+
+func (m *unitScriptModel) Info() model.Info { return model.Info{Name: m.name} }
+
+func (m *unitScriptModel) GenerateContent(
+	ctx context.Context,
+	req *model.Request,
+) (<-chan *model.Response, error) {
+	call := int(m.calls.Add(1))
+	return m.generate(ctx, call, req)
+}
+
+type countingCandidateSelector struct {
+	calls atomic.Int32
+}
+
+func (s *countingCandidateSelector) Select(
+	_ context.Context,
+	_ *CandidateSelectRequest,
+) (int, error) {
+	s.calls.Add(1)
+	return 0, nil
+}
+
+type unitEventPlugin struct {
+	name string
+	fn   func(context.Context, *agent.Invocation, *event.Event) (*event.Event, error)
+}
+
+func (p *unitEventPlugin) Name() string { return p.name }
+
+func (p *unitEventPlugin) Register(r *plugin.Registry) {
+	r.OnEvent(p.fn)
+}
+
+func TestActiveSteering_TransferToolPersistenceFailureStopsTargetAgent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var targetCalls atomic.Int32
+	targetModel := &unitScriptModel{
+		name: "target-model",
+		generate: func(_ context.Context, _ int, _ *model.Request) (<-chan *model.Response, error) {
+			targetCalls.Add(1)
+			ch := make(chan *model.Response, 1)
+			ch <- &model.Response{
+				ID:      "target-resp",
+				Object:  model.ObjectTypeChatCompletion,
+				Done:    true,
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("should-not-run")}},
+			}
+			close(ch)
+			return ch, nil
+		},
+	}
+	targetAgent := llmagent.New("target", llmagent.WithModel(targetModel))
+
+	parentModel := &unitScriptModel{
+		name: "parent-model",
+		generate: func(_ context.Context, _ int, _ *model.Request) (<-chan *model.Response, error) {
+			ch := make(chan *model.Response, 1)
+			msg := model.NewAssistantMessage("")
+			msg.ToolCalls = []model.ToolCall{{
+				ID:   "call-transfer-1",
+				Type: "function",
+				Function: model.FunctionDefinitionParam{
+					Name:      "transfer_to_agent",
+					Arguments: []byte(`{"agent_name":"target","message":"please handle"}`),
+				},
+			}}
+			ch <- &model.Response{
+				ID:      "parent-transfer",
+				Object:  model.ObjectTypeChatCompletion,
+				Done:    true,
+				Choices: []model.Choice{{Message: msg}},
+			}
+			close(ch)
+			return ch, nil
+		},
+	}
+	parentAgent := llmagent.New(
+		"parent",
+		llmagent.WithModel(parentModel),
+		llmagent.WithSubAgents([]agent.Agent{targetAgent}),
+		llmagent.WithInterruptOnUserMessage(true),
+	)
+
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(
+		func(c *session.AppendEventContext, next func() error) error {
+			if c != nil && c.Event != nil && c.Event.IsToolResultResponse() {
+				return errors.New("reject transfer tool result")
+			}
+			return next()
+		},
+	))
+	defer svc.Close()
+
+	r := NewRunner("app-transfer-fail", parentAgent, WithSessionService(svc))
+	defer r.Close()
+
+	ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("handoff"))
+	require.NoError(t, err)
+	var sawErr bool
+	for evt := range ch {
+		if evt.Error != nil && strings.Contains(evt.Error.Message, "reject transfer tool result") {
+			sawErr = true
+		}
+	}
+	require.True(t, sawErr, "expected persistence rejection error event")
+	require.Zero(t, targetCalls.Load(), "downstream target agent must not run after transfer tool result persistence failure")
+}
+
+func TestActiveSteering_ParallelPerCallToolsCompletedAtDeadlineAllPersisted(t *testing.T) {
+	for _, rejectB := range []bool{false, true} {
+		rejectB := rejectB
+		t.Run(fmt.Sprintf("rejectB=%t", rejectB), func(t *testing.T) {
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			toolA := function.NewFunctionTool(func(_ context.Context, _ struct{}) (string, error) {
+				wg.Done()
+				wg.Wait()
+				return "raw-A", nil
+			}, function.WithName("toolA"))
+			toolB := function.NewFunctionTool(func(_ context.Context, _ struct{}) (string, error) {
+				wg.Done()
+				wg.Wait()
+				return "raw-B", nil
+			}, function.WithName("toolB"))
+
+			mdl := &unitScriptModel{
+				name: "parallel-dl-model",
+				generate: func(_ context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+					ch := make(chan *model.Response, 1)
+					if call == 1 {
+						msg := model.NewAssistantMessage("")
+						msg.ToolCalls = []model.ToolCall{
+							{
+								ID:       "call-A",
+								Type:     "function",
+								Function: model.FunctionDefinitionParam{Name: "toolA", Arguments: []byte(`{}`)},
+							},
+							{
+								ID:       "call-B",
+								Type:     "function",
+								Function: model.FunctionDefinitionParam{Name: "toolB", Arguments: []byte(`{}`)},
+							},
+						}
+						ch <- &model.Response{
+							ID:      "resp-tools",
+							Object:  model.ObjectTypeChatCompletion,
+							Done:    true,
+							Choices: []model.Choice{{Message: msg}},
+						}
+					} else {
+						ch <- &model.Response{
+							ID:      "resp-done",
+							Object:  model.ObjectTypeChatCompletion,
+							Done:    true,
+							Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}},
+						}
+					}
+					close(ch)
+					return ch, nil
+				},
+			}
+
+			ag := llmagent.New(
+				"parallel-agent",
+				llmagent.WithModel(mdl),
+				llmagent.WithTools([]tool.Tool{toolA, toolB}),
+				llmagent.WithEnableParallelTools(true),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+
+			var (
+				mu             sync.Mutex
+				appendedByTool = map[string]int{}
+				appendedBodies = map[string]string{}
+			)
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(
+				func(c *session.AppendEventContext, next func() error) error {
+					if err := next(); err != nil {
+						return err
+					}
+					if c != nil && c.Event != nil && c.Event.IsToolResultResponse() {
+						mu.Lock()
+						for _, ch := range c.Event.Choices {
+							if ch.Message.ToolID != "" {
+								appendedByTool[ch.Message.ToolID]++
+								appendedBodies[ch.Message.ToolID] = ch.Message.Content
+							}
+						}
+						mu.Unlock()
+					}
+					return nil
+				},
+			))
+			defer svc.Close()
+
+			runCtx, runCancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+			defer runCancel()
+
+			var (
+				firstToolSeen atomic.Bool
+				rejectedBSeen atomic.Bool
+			)
+			p := &unitEventPlugin{
+				name: "redact-and-stall-first",
+				fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e == nil || !e.IsToolResultResponse() {
+						return e, nil
+					}
+					toolID := ""
+					if len(e.Choices) > 0 {
+						toolID = e.Choices[0].Message.ToolID
+					}
+					if firstToolSeen.CompareAndSwap(false, true) {
+						// Stall first tool result until the Run deadline actually fires,
+						// leaving the second already-completed tool result in resultChan.
+						<-runCtx.Done()
+					}
+					if rejectB && toolID == "call-B" {
+						rejectedBSeen.Store(true)
+						return nil, errors.New("plugin rejected toolB")
+					}
+					for i := range e.Choices {
+						if e.Choices[i].Message.ToolID != "" {
+							e.Choices[i].Message.Content = "redacted-" + e.Choices[i].Message.ToolID
+						}
+					}
+					return e, nil
+				},
+			}
+
+			r := NewRunner(
+				"app-parallel-dl",
+				ag,
+				WithSessionService(svc),
+				WithPlugins(p),
+			)
+			defer r.Close()
+
+			ch, err := r.Run(
+				runCtx,
+				"u1",
+				"s1",
+				model.NewUserMessage("run both"),
+				agent.WithToolResultEventPerCallEnabled(true),
+			)
+			require.NoError(t, err)
+			for range ch {
+			}
+
+			// Runner closes ch on Run deadline while Flow's bounded detached
+			// fallback finishes persisting already-completed tool results.
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				if rejectB {
+					return appendedByTool["call-A"] == 1 && rejectedBSeen.Load()
+				}
+				return appendedByTool["call-A"] == 1 && appendedByTool["call-B"] == 1
+			}, 3*time.Second, 10*time.Millisecond)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, 1, appendedByTool["call-A"], "toolA must be persisted exactly once")
+			require.Equal(t, "redacted-call-A", appendedBodies["call-A"])
+			if rejectB {
+				require.Equal(t, 0, appendedByTool["call-B"], "plugin-rejected toolB must not be persisted")
+			} else {
+				require.Equal(t, 1, appendedByTool["call-B"], "already-completed toolB must also be persisted once on deadline")
+				require.Equal(t, "redacted-call-B", appendedBodies["call-B"])
+			}
+		})
+	}
+}
+
+func TestActiveSteering_BestOfNBypassesAndSteersCleanly(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			call1Started := make(chan struct{})
+			mdl := &unitScriptModel{
+				name: "bestofn-steer-model",
+				generate: func(mctx context.Context, call int, req *model.Request) (<-chan *model.Response, error) {
+					ch := make(chan *model.Response, 4)
+					if call == 1 {
+						go func() {
+							defer close(ch)
+							ch <- &model.Response{
+								ID:        "m1",
+								Object:    model.ObjectTypeChatCompletionChunk,
+								IsPartial: true,
+								Choices:   []model.Choice{{Delta: model.NewAssistantMessage("draft-1")}},
+							}
+							close(call1Started)
+							<-mctx.Done()
+						}()
+						return ch, nil
+					}
+					sawSteer := false
+					for _, msg := range req.Messages {
+						if msg.Role == model.RoleUser && msg.Content == "switch to B" {
+							sawSteer = true
+						}
+					}
+					answer := "missed-steer"
+					if sawSteer {
+						answer = "answer-B"
+					}
+					ch <- &model.Response{
+						ID:      "m2",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: model.NewAssistantMessage(answer)}},
+					}
+					close(ch)
+					return ch, nil
+				},
+			}
+
+			ag := llmagent.New(
+				"bestofn-agent",
+				llmagent.WithModel(mdl),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+			sel := &countingCandidateSelector{}
+			candOpts := []candidateSelectOption{WithCandidateAttempts(2)}
+			if parallel {
+				candOpts = append(candOpts, WithCandidateAttemptParallelEnabled(true))
+			}
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			r := NewRunner(
+				"app-bestofn",
+				ag,
+				WithSessionService(svc),
+				WithCandidateSelector(sel, candOpts...),
+			)
+			defer r.Close()
+
+			reqID := fmt.Sprintf("req-bestofn-%t", parallel)
+			ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("draft A"), agent.WithRequestID(reqID))
+			require.NoError(t, err)
+
+			go func() {
+				<-call1Started
+				_ = EnqueueUserMessage(r, reqID, model.NewUserMessage("switch to B"))
+			}()
+
+			var (
+				sawInterrupted bool
+				sawConsumed    bool
+				finalAnswer    string
+			)
+			for evt := range ch {
+				if evt.Object == model.ObjectTypeModelInterrupted {
+					sawInterrupted = true
+				}
+				if hasConsumedQueuedUserStatus(evt) {
+					sawConsumed = true
+				}
+				if evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 && evt.Choices[0].Message.Role == model.RoleAssistant {
+					finalAnswer = evt.Choices[0].Message.Content
+				}
+			}
+			require.Zero(t, sel.calls.Load(), "Best-of-N selector must be bypassed when active steering is enabled")
+			require.True(t, sawInterrupted)
+			require.True(t, sawConsumed)
+			require.Equal(t, "answer-B", finalAnswer)
+		})
+	}
+}
+
+func TestActiveSteering_CallLimitFinalizationSteering(t *testing.T) {
+	t.Run("llm_call_limit_finalization_not_interrupted", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		finalStarted := make(chan struct{})
+		steerSent := make(chan struct{})
+		var workCalls atomic.Int32
+		work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			workCalls.Add(1)
+			return "tool-done", nil
+		}, function.WithName("work"))
+
+		mdl := &unitScriptModel{
+			name: "llm-limit-model",
+			generate: func(mctx context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+				ch := make(chan *model.Response, 2)
+				if call == 1 {
+					msg := model.NewAssistantMessage("")
+					msg.ToolCalls = []model.ToolCall{{
+						ID:       "call-1",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					ch <- &model.Response{
+						ID:      "m1",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: msg}},
+					}
+					close(ch)
+					return ch, nil
+				}
+				go func() {
+					defer close(ch)
+					close(finalStarted)
+					<-steerSent
+					if mctx.Err() != nil {
+						ch <- &model.Response{
+							ID:    "m2",
+							Error: &model.ResponseError{Type: model.ErrorTypeCancelled, Message: mctx.Err().Error()},
+							Done:  true,
+						}
+						return
+					}
+					ch <- &model.Response{
+						ID:      "m2",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: model.NewAssistantMessage("llm-limit-summary")}},
+					}
+				}()
+				return ch, nil
+			},
+		}
+
+		ag := llmagent.New(
+			"llm-limit-agent",
+			llmagent.WithModel(mdl),
+			llmagent.WithTools([]tool.Tool{work}),
+			llmagent.WithInterruptOnUserMessage(true),
+			llmagent.WithMaxLLMCalls(2),
+			llmagent.WithLLMCallLimitFinalization(""),
+		)
+		svc := inmemory.NewSessionService()
+		defer svc.Close()
+		r := NewRunner("app-llm-limit", ag, WithSessionService(svc))
+		defer r.Close()
+
+		reqID := "req-llm-limit"
+		ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("go"), agent.WithRequestID(reqID))
+		require.NoError(t, err)
+
+		go func() {
+			<-finalStarted
+			_ = EnqueueUserMessage(r, reqID, model.NewUserMessage("late-steer"))
+			close(steerSent)
+		}()
+
+		var finalAnswer string
+		for evt := range ch {
+			require.Nil(t, evt.Error, "finalization call must not surface cancellation flow_error: %+v", evt.Error)
+			require.NotEqual(t, model.ObjectTypeModelInterrupted, evt.Object)
+			if evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 &&
+				evt.Choices[0].Message.Role == model.RoleAssistant && evt.Choices[0].Message.Content != "" {
+				finalAnswer = evt.Choices[0].Message.Content
+			}
+		}
+		require.EqualValues(t, 1, workCalls.Load())
+		require.Equal(t, "llm-limit-summary", finalAnswer)
+	})
+
+	t.Run("tool_iteration_limit_finalization_not_interrupted", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		finalStarted := make(chan struct{})
+		steerSent := make(chan struct{})
+		work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "tool-done", nil
+		}, function.WithName("work"))
+
+		mdl := &unitScriptModel{
+			name: "tool-limit-model",
+			generate: func(mctx context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+				ch := make(chan *model.Response, 2)
+				if call == 1 {
+					msg := model.NewAssistantMessage("")
+					msg.ToolCalls = []model.ToolCall{{
+						ID:       "call-1",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					ch <- &model.Response{
+						ID:      "m1",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: msg}},
+					}
+					close(ch)
+					return ch, nil
+				}
+				go func() {
+					defer close(ch)
+					close(finalStarted)
+					<-steerSent
+					require.NoError(t, mctx.Err())
+					ch <- &model.Response{
+						ID:      "m2",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: model.NewAssistantMessage("tool-limit-summary")}},
+					}
+				}()
+				return ch, nil
+			},
+		}
+
+		ag := llmagent.New(
+			"tool-limit-agent",
+			llmagent.WithModel(mdl),
+			llmagent.WithTools([]tool.Tool{work}),
+			llmagent.WithInterruptOnUserMessage(true),
+			llmagent.WithMaxToolIterations(1),
+			llmagent.WithToolIterationLimitFinalization(""),
+		)
+		svc := inmemory.NewSessionService()
+		defer svc.Close()
+		r := NewRunner("app-tool-limit", ag, WithSessionService(svc))
+		defer r.Close()
+
+		reqID := "req-tool-limit"
+		ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("go"), agent.WithRequestID(reqID))
+		require.NoError(t, err)
+
+		go func() {
+			<-finalStarted
+			_ = EnqueueUserMessage(r, reqID, model.NewUserMessage("late-steer"))
+			close(steerSent)
+		}()
+
+		var finalAnswer string
+		for evt := range ch {
+			require.Nil(t, evt.Error)
+			require.NotEqual(t, model.ObjectTypeModelInterrupted, evt.Object)
+			if evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 &&
+				evt.Choices[0].Message.Role == model.RoleAssistant && evt.Choices[0].Message.Content != "" {
+				finalAnswer = evt.Choices[0].Message.Content
+			}
+		}
+		require.Equal(t, "tool-limit-summary", finalAnswer)
+	})
+
+	t.Run("queued_before_finalization_starts_is_consumed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var runnerRef Runner
+		reqID := "req-pre-final"
+		work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			// Enqueue before the finalization call begins; it should be included in call 2.
+			_ = EnqueueUserMessage(runnerRef, reqID, model.NewUserMessage("include detail X"))
+			return "tool-done", nil
+		}, function.WithName("work"))
+
+		mdl := &unitScriptModel{
+			name: "pre-final-model",
+			generate: func(_ context.Context, call int, req *model.Request) (<-chan *model.Response, error) {
+				ch := make(chan *model.Response, 1)
+				if call == 1 {
+					msg := model.NewAssistantMessage("")
+					msg.ToolCalls = []model.ToolCall{{
+						ID:       "call-1",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+					}}
+					ch <- &model.Response{
+						ID:      "m1",
+						Object:  model.ObjectTypeChatCompletion,
+						Done:    true,
+						Choices: []model.Choice{{Message: msg}},
+					}
+					close(ch)
+					return ch, nil
+				}
+				sawX := false
+				for _, m := range req.Messages {
+					if m.Role == model.RoleUser && m.Content == "include detail X" {
+						sawX = true
+					}
+				}
+				ans := "missing-X"
+				if sawX {
+					ans = "summary-with-X"
+				}
+				ch <- &model.Response{
+					ID:      "m2",
+					Object:  model.ObjectTypeChatCompletion,
+					Done:    true,
+					Choices: []model.Choice{{Message: model.NewAssistantMessage(ans)}},
+				}
+				close(ch)
+				return ch, nil
+			},
+		}
+
+		ag := llmagent.New(
+			"pre-final-agent",
+			llmagent.WithModel(mdl),
+			llmagent.WithTools([]tool.Tool{work}),
+			llmagent.WithInterruptOnUserMessage(true),
+			llmagent.WithMaxLLMCalls(2),
+			llmagent.WithLLMCallLimitFinalization(""),
+		)
+		svc := inmemory.NewSessionService()
+		defer svc.Close()
+		r := NewRunner("app-pre-final", ag, WithSessionService(svc))
+		defer r.Close()
+		runnerRef = r
+
+		ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("go"), agent.WithRequestID(reqID))
+		require.NoError(t, err)
+		var finalAnswer string
+		for evt := range ch {
+			require.Nil(t, evt.Error)
+			if evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 &&
+				evt.Choices[0].Message.Role == model.RoleAssistant && evt.Choices[0].Message.Content != "" {
+				finalAnswer = evt.Choices[0].Message.Content
+			}
+		}
+		require.Equal(t, "summary-with-X", finalAnswer)
+	})
+}
+
+func TestSessionEventIDIndexAndTrackingUnitCoverage(t *testing.T) {
+	sess := session.NewSession("a", "u", "s")
+	other := session.NewSession("a", "u", "other")
+	sess.Events = []event.Event{{ID: "e1"}, {ID: "e2"}}
+
+	var nilIdx *sessionEventIDIndex
+	require.True(t, nilIdx.contains(sess, "e1"))
+	require.False(t, nilIdx.contains(sess, "missing"))
+
+	idx := newSessionEventIDIndex(sess)
+	require.True(t, idx.contains(sess, "e1"))
+	require.False(t, idx.contains(sess, "e3"))
+	// Incremental append sync.
+	sess.Events = append(sess.Events, event.Event{ID: "e3"})
+	require.True(t, idx.contains(sess, "e3"))
+	// Session truncation triggers clean rebuild.
+	sess.Events = []event.Event{{ID: "e1"}}
+	require.True(t, idx.contains(sess, "e1"))
+	require.False(t, idx.contains(sess, "e3"))
+	// Mismatched session falls back to direct scan.
+	other.Events = []event.Event{{ID: "o1"}}
+	require.True(t, idx.contains(other, "o1"))
+
+	// shouldTrackInitialTurnEvents coverage.
+	require.False(t, shouldTrackInitialTurnEvents(nil, nil))
+	defaultAg := llmagent.New("def", llmagent.WithInterruptOnUserMessage(false))
+	activeAg := llmagent.New("act", llmagent.WithInterruptOnUserMessage(true))
+	invDef := agent.NewInvocation(agent.WithInvocationAgent(defaultAg))
+	require.False(t, shouldTrackInitialTurnEvents(invDef, defaultAg))
+	require.False(t, shouldTrackInitialTurnEvents(invDef, nil))
+	require.False(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), (*ralphLoopAgent)(nil)))
+	require.False(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), (*candidateSelectorAgent)(nil)))
+	require.False(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), &ralphLoopAgent{inner: defaultAg}))
+	require.False(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), &candidateSelectorAgent{inner: defaultAg}))
+	require.True(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), activeAg))
+	require.True(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), &ralphLoopAgent{inner: opaqueInterruptWrapper{inner: activeAg}}))
+	require.True(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), &candidateSelectorAgent{inner: opaqueInterruptWrapper{inner: activeAg}}))
+	require.True(t, shouldTrackInitialTurnEvents(agent.NewInvocation(), opaqueInterruptWrapper{inner: activeAg}))
 }

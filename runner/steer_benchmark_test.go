@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"testing"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -116,6 +117,58 @@ func BenchmarkRunner_ActiveSteeringOverhead(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					ch, err := r.Run(ctx, "user", fmt.Sprintf("sess-%d", i), input)
+					if err != nil {
+						b.Fatal(err)
+					}
+					for range ch {
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkRunner_WithMessagesHistoryScaling verifies linear O(n) scaling when
+// importing large caller-supplied histories via agent.WithMessages across both
+// default mode and active steering mode.
+func BenchmarkRunner_WithMessagesHistoryScaling(b *testing.B) {
+	for _, size := range []int{1000, 5000, 10000} {
+		msgs := make([]model.Message, size)
+		for i := 0; i < size; i++ {
+			if i%2 == 0 {
+				msgs[i] = model.NewUserMessage(fmt.Sprintf("user-%d", i))
+			} else {
+				msgs[i] = model.NewAssistantMessage(fmt.Sprintf("assistant-%d", i))
+			}
+		}
+		for _, active := range []bool{false, true} {
+			b.Run(fmt.Sprintf("n=%d/active=%t", size, active), func(b *testing.B) {
+				mdl := &benchSteerModel{streamDeltas: 0, withTool: false}
+				svc := inmemory.NewSessionService()
+				defer svc.Close()
+				r := NewRunner(
+					"bench-hist",
+					llmagent.New(
+						"agent",
+						llmagent.WithModel(mdl),
+						llmagent.WithInterruptOnUserMessage(active),
+					),
+					WithSessionService(svc),
+				)
+				defer r.Close()
+				ctx := context.Background()
+				input := model.NewUserMessage("latest")
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					ch, err := r.Run(
+						ctx,
+						"user",
+						fmt.Sprintf("hist-%d", i),
+						input,
+						agent.WithMessages(msgs),
+					)
 					if err != nil {
 						b.Fatal(err)
 					}

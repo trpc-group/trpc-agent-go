@@ -1031,6 +1031,10 @@ func (r *runner) appendMessagesAsSessionEvents(
 	ag agent.Agent,
 	messages []pendingSessionMessage,
 ) error {
+	var idIndex *sessionEventIDIndex
+	if shouldTrackInitialTurnEvents(invocation, ag) {
+		idIndex = newSessionEventIDIndex(sess)
+	}
 	for _, pending := range messages {
 		msg := pending.message
 		author := ag.Info().Name
@@ -1045,7 +1049,16 @@ func (r *runner) appendMessagesAsSessionEvents(
 		)
 		agent.InjectIntoEvent(invocation, evt)
 		var err error
-		evt, err = r.appendInitialTurnEvent(ctx, sess, invocation, evt, pending.currentTurn, pending.seededHistory)
+		evt, err = r.appendInitialTurnEventWithIndex(
+			ctx,
+			sess,
+			invocation,
+			ag,
+			evt,
+			pending.currentTurn,
+			pending.seededHistory,
+			idIndex,
+		)
 		if err != nil {
 			return err
 		}
@@ -1065,6 +1078,7 @@ func (r *runner) appendIncomingMessage(
 	ctx context.Context,
 	sess *session.Session,
 	invocation *agent.Invocation,
+	ag agent.Agent,
 	message model.Message,
 	ro agent.RunOptions,
 	historySeeded bool,
@@ -1081,25 +1095,34 @@ func (r *runner) appendIncomingMessage(
 		&model.Response{Done: false, Choices: []model.Choice{{Index: 0, Message: message}}},
 	)
 	agent.InjectIntoEvent(invocation, evt)
-	_, err := r.appendInitialTurnEvent(ctx, sess, invocation, evt, true, false)
+	_, err := r.appendInitialTurnEventWithIndex(ctx, sess, invocation, ag, evt, true, false, nil)
 	return err
 }
 
-func (r *runner) appendInitialTurnEvent(
+func (r *runner) appendInitialTurnEventWithIndex(
 	ctx context.Context,
 	sess *session.Session,
 	invocation *agent.Invocation,
+	ag agent.Agent,
 	evt *event.Event,
 	required bool,
 	seededHistory bool,
+	idIndex *sessionEventIDIndex,
 ) (*event.Event, error) {
+	if !shouldTrackInitialTurnEvents(invocation, ag) {
+		evt = r.applyEventPlugins(ctx, invocation, evt)
+		if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
+			return nil, err
+		}
+		return evt, nil
+	}
 	trackInitial := required || seededHistory
 	rawNeedsHistory := required || eventRequiresSessionHistory(evt)
 	expected := snapshotEventHistoryExpectation(evt, rawNeedsHistory)
 	if !steer.Enabled(invocation) {
-		return r.appendInitialTurnEventDefault(ctx, sess, invocation, evt, trackInitial, expected)
+		return r.appendInitialTurnEventDefault(ctx, sess, invocation, evt, trackInitial, expected, idIndex)
 	}
-	return r.appendInitialTurnEventActive(ctx, sess, invocation, evt, trackInitial, expected)
+	return r.appendInitialTurnEventActive(ctx, sess, invocation, evt, trackInitial, expected, idIndex)
 }
 
 func (r *runner) appendInitialTurnEventDefault(
@@ -1109,6 +1132,7 @@ func (r *runner) appendInitialTurnEventDefault(
 	evt *event.Event,
 	trackInitial bool,
 	expected eventHistoryExpectation,
+	idIndex *sessionEventIDIndex,
 ) (*event.Event, error) {
 	evt = r.applyEventPlugins(ctx, invocation, evt)
 	var preErr error
@@ -1119,7 +1143,7 @@ func (r *runner) appendInitialTurnEventDefault(
 		invID = evt.InvocationID
 	}
 	if trackInitial {
-		preErr = validateInitialTurnEventAfterPlugins(sess, evt, expected)
+		preErr = validateInitialTurnEventAfterPluginsWithIndex(sess, idIndex, evt, expected)
 	}
 	if err := r.sessionService.AppendEvent(ctx, sess, evt); err != nil {
 		return nil, err
@@ -1144,6 +1168,7 @@ func (r *runner) appendInitialTurnEventActive(
 	evt *event.Event,
 	trackInitial bool,
 	expected eventHistoryExpectation,
+	idIndex *sessionEventIDIndex,
 ) (*event.Event, error) {
 	originalID := ""
 	if evt != nil {
@@ -1161,14 +1186,15 @@ func (r *runner) appendInitialTurnEventActive(
 	reqID := evt.RequestID
 	invID := evt.InvocationID
 	if trackInitial {
-		if err := validateInitialTurnEventAfterPlugins(sess, evt, expected); err != nil {
+		if err := validateInitialTurnEventAfterPluginsWithIndex(sess, idIndex, evt, expected); err != nil {
 			return nil, err
 		}
 	}
 	probe := hook.NewAppendAttemptProbe(sess, evt)
 	if trackInitial {
-		probe.SetPreFinalValidator(newInitialEventPreFinalValidator(
+		probe.SetPreFinalValidator(newInitialEventPreFinalValidatorWithIndex(
 			sess,
+			idIndex,
 			publicID,
 			reqID,
 			invID,
@@ -4609,7 +4635,7 @@ func (r *runner) persistCurrentTurnMessages(
 			ro,
 		)
 		if err == nil {
-			err = r.appendIncomingMessage(ctx, sess, invocation, message, ro, historySeeded)
+			err = r.appendIncomingMessage(ctx, sess, invocation, ag, message, ro, historySeeded)
 		}
 	case sess.GetEventCount() == 0:
 		initialMessages := mergeCurrentTurnMessagesIntoSeed(

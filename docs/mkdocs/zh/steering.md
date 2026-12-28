@@ -285,7 +285,7 @@ return runner.EnqueueUserMessage(r, requestID,
 
 如需停止整个 Run，调用 `ManagedRunner.Cancel(requestID)`。插话只会中断尚未提交的模型调用。
 
-连续入队的消息按到达顺序保留，重复文本也会保留。框架会一起取出当时正在排队的所有消息。每次被打断的模型调用最多发出一次 `model.interrupted`，已经计入 `MaxLLMCalls` 的调用不会退还额度。
+连续入队的消息按到达顺序保留，重复文本也会保留。框架会一起取出当时正在排队的所有消息。每次被打断的模型调用最多发出一次 `model.interrupted`，已经计入 `MaxLLMCalls` 的调用不会退还额度。若启用了调用额度收束（`WithLLMCallLimitFinalization` 或 `WithToolIterationLimitFinalization`），收束调用开始前到达的插话会先被消费并并入最终提示；一旦进入受限收束调用，该次调用将锁定为不可抢占，避免把最后的总结回答误打断为取消错误。
 
 ---
 
@@ -310,7 +310,7 @@ Flow 保留已接受的工具参数，插件修改展示用的副本不会改变
 ### 9.3 模型、包装层和存储需要配合什么？
 
 - **模型和回调要响应取消**，包括 `BeforeModel` 和 `AfterModel` 替换上下文的情况。框架将插话产生的取消与独立模型错误分开处理。例如，模型已返回配额错误，随后插话取消了 `AfterModel`，原有错误仍会保留。
-- **自定义包装层应转发 `InterruptOnUserMessageEnabled() bool`**，让 Runner 在写入初始输入前识别主动模式。否则初始写入沿用默认行为，恢复工具执行前仍会核对历史。Ralph 主 Agent 共用根 Run 的队列和回执，普通 `AgentTool` 子调用使用独立的执行状态。
+- **自定义包装层应转发 `InterruptOnUserMessageEnabled() bool`**，让 Runner 在写入初始输入前识别主动模式。否则初始写入沿用默认行为，恢复工具执行前仍会核对历史。Ralph 主 Agent 共用根 Run 的队列和回执，普通 `AgentTool` 子调用使用独立的执行状态。启用主动插话时，多候选 Best-of-N 选择（`WithCandidateSelector`）会按既有约定自动旁路（与 `ExecutionTraceEnabled` 和检查点恢复一致），直接执行内部 Agent，避免候选调用期间插话被静默丢弃。
 - **内置存储**在写入前检查目标会话、必要内容、工具调用与结果的对应关系及必写状态键。第三方存储只能按可观察到的结果核验。框架信任进程内插件和 Hook，无法回滚它们自行发起的写入，也无法防止它们在返回后修改保留的对象。事件处理确认不保证远端存储已持久落盘。
 
 ---

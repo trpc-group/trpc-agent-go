@@ -248,6 +248,14 @@ type Response struct {
 }
 
 // Clone creates a deep copy of the response.
+//
+// For ToolCall.ExtraFields, Clone deep-copies JSON-compatible values (booleans,
+// numbers, strings, []any, map[string]any), []byte, []string, time.Time,
+// *time.Time, typed slices/arrays/maps, and structs or pointers whose fields
+// are all exported (preserving original Go dynamic types and cyclic container
+// references). Opaque structs (and pointers to structs) that contain unexported
+// fields or synchronization primitives (such as sync.Mutex) are preserved as-is
+// rather than shallow-copied.
 func (rsp *Response) Clone() *Response {
 	if rsp == nil {
 		return nil
@@ -366,10 +374,14 @@ type extraFieldVisitKey struct {
 	length int
 }
 
+var timeType = reflect.TypeOf(time.Time{})
+
 // cloneExtraFields deep-copies a ToolCall.ExtraFields map while preserving
 // existing Go dynamic types (such as float64, []byte, []string, and typed
 // nested containers) so default-mode plugins and clients observe identical
-// types after Response.Clone().
+// types after Response.Clone(). Structs containing unexported fields or
+// synchronization primitives (except immutable time.Time) are returned as-is
+// instead of shallow-copied.
 func cloneExtraFields(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
@@ -423,6 +435,14 @@ func cloneExtraFieldValue(
 			return typed
 		}
 		return append([]string{}, typed...)
+	case time.Time:
+		return typed
+	case *time.Time:
+		if typed == nil {
+			return typed
+		}
+		cp := *typed
+		return &cp
 	case map[string]any:
 		return cloneExtraFieldsMap(typed, seen)
 	case []any:
@@ -472,6 +492,9 @@ func cloneReflectValue(
 	case reflect.Slice:
 		return cloneReflectSlice(v, seen)
 	case reflect.Array:
+		if !isDeepCloneableValueType(v.Type()) {
+			return v
+		}
 		dst := reflect.New(v.Type()).Elem()
 		for i := 0; i < v.Len(); i++ {
 			dst.Index(i).Set(cloneReflectValue(v.Index(i), seen))
@@ -487,16 +510,40 @@ func cloneReflectValue(
 		}
 		return cloneReflectValue(v.Elem(), seen)
 	case reflect.Struct:
+		if v.Type() == timeType || !isDeepCloneableStructType(v.Type()) {
+			return v
+		}
 		dst := reflect.New(v.Type()).Elem()
-		dst.Set(v)
 		for i := 0; i < v.NumField(); i++ {
-			if dst.Field(i).CanSet() {
-				dst.Field(i).Set(cloneReflectValue(v.Field(i), seen))
-			}
+			dst.Field(i).Set(cloneReflectValue(v.Field(i), seen))
 		}
 		return dst
 	default:
 		return v
+	}
+}
+
+func isDeepCloneableStructType(t reflect.Type) bool {
+	if t == timeType {
+		return true
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() || !isDeepCloneableValueType(f.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDeepCloneableValueType(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Struct:
+		return isDeepCloneableStructType(t)
+	case reflect.Array:
+		return isDeepCloneableValueType(t.Elem())
+	default:
+		return true
 	}
 }
 
@@ -562,6 +609,9 @@ func cloneReflectPointer(
 	seen map[extraFieldVisitKey]reflect.Value,
 ) reflect.Value {
 	if v.IsNil() {
+		return v
+	}
+	if !isDeepCloneableValueType(v.Type().Elem()) {
 		return v
 	}
 	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type()}

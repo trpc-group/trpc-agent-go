@@ -1342,6 +1342,20 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 			if result.event != nil {
 				stateResults[result.index] =
 					cloneToolResultForStateFinalization(result)
+				if shouldPersistParallelPerCallResultAfterDeadline(
+					ctx,
+					invocation,
+					processingErr,
+					result,
+				) {
+					p.persistParallelPerCallResultAfterDeadline(
+						ctx,
+						invocation,
+						req,
+						llmResponse,
+						result,
+					)
+				}
 			}
 			continue
 		}
@@ -1417,6 +1431,68 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 		nil,
 	)
 	return lastEvent, nil
+}
+
+func shouldPersistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	processingErr error,
+	result toolResult,
+) bool {
+	if result.unstarted || result.event == nil {
+		return false
+	}
+	if !steer.Enabled(invocation) && !appender.IsActiveFallback(ctx, invocation) {
+		return false
+	}
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		(errors.Is(processingErr, context.DeadlineExceeded) ||
+			errors.Is(processingErr, receipt.ErrTrackerClosed))
+}
+
+func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	llmResponse *model.Response,
+	result toolResult,
+) {
+	toolEvent := result.event
+	toolEvent.StateDelta = nil
+	clearSkipSummarization(toolEvent)
+	hookCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		funcRespDeadlinePersistenceTimeout,
+	)
+	defer cancel()
+	if err := p.applyAfterToolMessagesHooks(
+		hookCtx,
+		invocation,
+		req,
+		llmResponse,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"AfterToolMessages failed during parallel deadline fallback: %v",
+			err,
+		)
+		return
+	}
+	toolresultround.Mark(toolEvent, true)
+	toolEvent.RequiresCompletion = true
+	persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
+	if err := persistFunctionResponseAfterDeadline(
+		persistCtx,
+		invocation,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"Persist parallel tool response after deadline failed: %v",
+			err,
+		)
+	}
 }
 
 func cloneToolResultForStateFinalization(result toolResult) toolResult {

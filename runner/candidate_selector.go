@@ -439,6 +439,9 @@ func (a *candidateSelectorAgent) bypassReason(
 	if runOptionsResumeCheckpoint(invocation.RunOptions) {
 		return "runtime state resumes a graph checkpoint"
 	}
+	if steer.Enabled(invocation) || steer.AgentEnablesInterrupt(a.inner) {
+		return "active steering is enabled"
+	}
 	return ""
 }
 
