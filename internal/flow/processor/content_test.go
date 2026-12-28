@@ -1499,7 +1499,7 @@ func TestMaxHistoryRunsCountsAttachmentsAcrossAgentReplies(t *testing.T) {
 	callA, callB := toolTranscriptTestCall("a", ""), toolTranscriptTestCall("b", "")
 	receiptA := model.NewToolMessage("a", "lookup", "first")
 	receiptB := model.NewToolMessage("b", "lookup", "second")
-	image := model.Message{Role: model.RoleUser}
+	image := model.NewUserMessage("For context: camera view")
 	image.AddImageURL("https://example.test/a.png", "")
 	first := toolTranscriptTestEvent("req", "inv", receiptA, model.ObjectTypeToolResponse)
 	first.Choices = append(first.Choices, model.Choice{Message: image})
@@ -1522,6 +1522,11 @@ func TestMaxHistoryRunsCountsAttachmentsAcrossAgentReplies(t *testing.T) {
 	require.Equal(t, model.RoleUser, got[3].Role)
 	require.Contains(t, got[3].Content, "child reply")
 	require.Equal(t, []model.Message{callB, receiptB}, got[4:])
+
+	// The caption shares the agent context prefix. Dropping its receipt
+	// and image must still leave the child reply and the second round.
+	small := NewContentRequestProcessor(WithMaxHistoryRuns(3))
+	require.Equal(t, got[3:], small.getIncrementMessages(inv, time.Time{}))
 }
 
 func TestContentRequestProcessor_ProcessRequest_WithMaxHistoryRuns(t *testing.T) {

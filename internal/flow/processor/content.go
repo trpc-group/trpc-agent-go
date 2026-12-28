@@ -2093,8 +2093,10 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 	for i := range history.items {
 		item := history.items[i]
 		msg := item.Message
+		// A tool attachment can share the context prefix with an agent reply.
 		if msg.Role != model.RoleUser ||
-			!strings.HasPrefix(msg.Content, contextPrefix) {
+			!strings.HasPrefix(msg.Content, contextPrefix) ||
+			toolResultUserStart(history, i) >= 0 {
 			appendCurrent()
 			merged.messages = append(merged.messages, msg)
 			merged.items = append(merged.items, item)
