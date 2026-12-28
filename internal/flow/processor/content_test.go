@@ -1495,6 +1495,35 @@ func TestMaxHistoryRunsKeepsAttachmentsWithCurrentRequestReceipts(t *testing.T) 
 	}
 }
 
+func TestMaxHistoryRunsCountsAttachmentsAcrossAgentReplies(t *testing.T) {
+	callA, callB := toolTranscriptTestCall("a", ""), toolTranscriptTestCall("b", "")
+	receiptA := model.NewToolMessage("a", "lookup", "first")
+	receiptB := model.NewToolMessage("b", "lookup", "second")
+	image := model.Message{Role: model.RoleUser}
+	image.AddImageURL("https://example.test/a.png", "")
+	first := toolTranscriptTestEvent("req", "inv", receiptA, model.ObjectTypeToolResponse)
+	first.Choices = append(first.Choices, model.Choice{Message: image})
+	reply := toolTranscriptTestEvent("req", "child", model.NewAssistantMessage("child reply"), "")
+	reply.Author = "child-agent"
+	events := timedTestEvents(time.Now(),
+		toolTranscriptTestEvent("req", "inv", model.NewUserMessage("prompt"), ""),
+		toolTranscriptTestEvent("req", "inv", callA, ""), first,
+		reply,
+		toolTranscriptTestEvent("req", "inv", callB, ""),
+		toolTranscriptTestEvent("req", "inv", receiptB, model.ObjectTypeToolResponse),
+	)
+
+	// Both call/receipt pairs and the child reply fit in five slots.
+	p := NewContentRequestProcessor(WithMaxHistoryRuns(5))
+	inv := testInvocation(events, "inv", "req", model.Message{})
+	got := p.getIncrementMessages(inv, time.Time{})
+	require.Len(t, got, 6)
+	require.Equal(t, []model.Message{callA, receiptA, image}, got[:3])
+	require.Equal(t, model.RoleUser, got[3].Role)
+	require.Contains(t, got[3].Content, "child reply")
+	require.Equal(t, []model.Message{callB, receiptB}, got[4:])
+}
+
 func TestContentRequestProcessor_ProcessRequest_WithMaxHistoryRuns(t *testing.T) {
 	baseTime := time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC)
 

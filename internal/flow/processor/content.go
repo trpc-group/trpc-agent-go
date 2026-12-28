@@ -2714,9 +2714,14 @@ func historyWindow(history projectedHistory, inv *agent.Invocation, maxRuns int)
 		if history.messages[i].Role != model.RoleUser {
 			continue
 		}
-		first := toolResultUserStart(history, i)
-		if first < 0 || isPreviousToolTranscriptEvent(history.items[i].EffectiveEvent, inv) {
+		if len(history.items) != len(history.messages) ||
+			isPreviousToolTranscriptEvent(history.items[i].EffectiveEvent, inv) {
 			break
+		}
+		first := toolResultUserStart(history, i)
+		if first < 0 {
+			// Another agent's reply can be user context within the same request.
+			continue
 		}
 		if i == len(history.messages)-1 {
 			end = first
