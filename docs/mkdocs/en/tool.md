@@ -274,12 +274,14 @@ The OpenAI Chat Completions, OpenAI Responses and Anthropic adapters send
 explicit `true` and `false` values. A nil pointer keeps the adapter default.
 Responses sends `false`, including for tools loaded by Tool Search. The other
 two adapters omit the field. Endpoint support varies.
+Changing a tool's description through a profile preserves its `Strict` setting.
 
 The application owns the schema and the arguments accepted by the tool.
 The framework does not convert optional fields or enforce the schema locally.
 For eligible tools with `Strict: true`, ToolPipe leaves the input schema
 unchanged and omits the optional `result_filter` argument. It still truncates
-oversized results according to `WithMaxOutputBytes`.
+oversized results according to `WithMaxOutputBytes`. ToolPipe preserves the
+tool's permission checks, metadata and concurrency settings.
 
 The edit runs on a copy whenever a declaration is read. Keep it deterministic
 and safe for concurrent calls. Changes to `Name` are ignored. ToolSet edits

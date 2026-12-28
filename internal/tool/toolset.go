@@ -129,6 +129,7 @@ type declarationWrapper interface {
 }
 
 // ApplyDeclarations overlays model-facing declarations onto matching tools.
+// An overlay that omits Strict inherits the tool's existing setting.
 func ApplyDeclarations(base []tool.Tool, declarations []tool.Declaration) []tool.Tool {
 	if len(base) == 0 || len(declarations) == 0 {
 		return base
@@ -146,13 +147,23 @@ func ApplyDeclarations(base []tool.Tool, declarations []tool.Declaration) []tool
 	out := make([]tool.Tool, len(base))
 	for i, candidate := range base {
 		out[i] = candidate
-		name := toolName(candidate)
-		if name == "" {
+		if candidate == nil {
 			continue
 		}
-		declaration, ok := declarationByName[name]
+		original := candidate.Declaration()
+		if original == nil {
+			continue
+		}
+		declaration, ok := declarationByName[original.Name]
 		if !ok {
 			continue
+		}
+		if declaration.Strict == nil {
+			declaration.Strict = original.Strict
+		}
+		if declaration.Strict != nil {
+			strict := *declaration.Strict
+			declaration.Strict = &strict
 		}
 		out[i] = wrapDeclarationTool(candidate, declaration)
 	}
@@ -289,17 +300,6 @@ func isReallyStreamable(t tool.Tool) bool {
 	}
 	_, ok := candidate.(tool.StreamableTool)
 	return ok
-}
-
-func toolName(tl tool.Tool) string {
-	if tl == nil {
-		return ""
-	}
-	decl := tl.Declaration()
-	if decl == nil {
-		return ""
-	}
-	return decl.Name
 }
 
 // Declaration returns the tool declaration with the configured model-facing

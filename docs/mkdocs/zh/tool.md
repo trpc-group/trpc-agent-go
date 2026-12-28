@@ -259,11 +259,13 @@ func configure(original tool.Tool, billingTools tool.ToolSet) (tool.Tool, tool.T
 OpenAI Chat Completions、OpenAI Responses 和 Anthropic 适配器都会发送显式设置的
 `true` 或 `false`。未设置时沿用原有默认行为，Responses 发送 `false`，包括通过
 Tool Search 加载的工具，另外两个适配器省略该字段。具体支持情况取决于模型端点。
+通过 Profile 修改工具描述时，工具原有的 `Strict` 设置会保留。
 
 请确保 Schema 符合目标端点的要求，且工具能处理相应的入参。框架不会自动改写可选字段，
 也不会在本地强制校验参数。对符合 ToolPipe 处理条件且设置了 `Strict: true` 的工具，
 ToolPipe 会保留原有输入 Schema，不添加可选参数 `result_filter`。
 结果超过 `WithMaxOutputBytes` 设置的上限时，ToolPipe 仍会截断输出。
+ToolPipe 会保留工具自身的权限检查、元数据和并发设置。
 
 每次读取声明时，编辑函数都会拿到一份副本。请确保它可以并发调用，且对同样的输入返回一致的结果。
 对 `Name` 的修改会被忽略。ToolSet 刷新后，新成员也会在 Agent 添加名称前缀之前应用同一份配置。

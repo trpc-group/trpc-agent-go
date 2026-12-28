@@ -360,6 +360,31 @@ func TestApplyDeclarationsOverlaysMatchingTools(t *testing.T) {
 	require.Nil(t, ApplyDeclarations(nil, declarations))
 }
 
+func TestApplyDeclarationsPreservesStrict(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name                 string
+		base, override, want *bool
+	}{
+		{"unset", nil, nil, nil},
+		{"inherit true", &on, nil, &on},
+		{"inherit false", &off, nil, &off},
+		{"enable", &off, &on, &on},
+		{"disable", &on, &off, &off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &fakeTool{decl: &tool.Declaration{Name: "lookup", Strict: tc.base}}
+			patch := tool.Declaration{Name: "lookup", Description: "edited", Strict: tc.override}
+			got := ApplyDeclarations([]tool.Tool{base}, []tool.Declaration{patch})[0].Declaration()
+			require.Equal(t, "edited", got.Description)
+			require.Equal(t, tc.want, got.Strict)
+			if tc.want != nil {
+				require.NotSame(t, tc.want, got.Strict)
+			}
+		})
+	}
+}
+
 func TestApplyDeclarationsPreservesCallableAndStreamableCapabilities(t *testing.T) {
 	ctx := context.Background()
 	callableBase := &callableOnlyTool{

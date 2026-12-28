@@ -18,15 +18,13 @@ import (
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// declaredCallableTool is a request-local tool wrapper that returns
-// an augmented Declaration while delegating Call and optional interfaces
-// (SkipSummarization) to the original.
-// It is NOT a persistent wrapper — it only lives within one
-// BeforeModel callback's Request.Tools replacement. The original
-// tool object is never mutated.
+// declaredCallableTool changes the model-facing declaration for one request.
+// Policy checks follow the same framework wrappers as the execution path,
+// including any description override applied before ToolPipe.
 //
 // IMPORTANT: This wrapper does NOT implement StreamableTool. If the
 // inner tool is streamable, use declaredStreamableCallableTool instead.
@@ -106,6 +104,30 @@ func (t *declaredCallableTool) Declaration() *tool.Declaration {
 // Original preserves tool identity through this declaration wrapper.
 func (t *declaredCallableTool) Original() tool.Tool {
 	return t.inner
+}
+
+// ToolMetadata preserves the original tool's execution properties.
+func (t *declaredCallableTool) ToolMetadata() tool.ToolMetadata {
+	return tool.MetadataOf(itool.ResolveSemantic(t.inner))
+}
+
+// IsConcurrencySafe prefers an explicit concurrency decision over metadata.
+func (t *declaredCallableTool) IsConcurrencySafe() bool {
+	original := itool.ResolveSemantic(t.inner)
+	if aware, ok := original.(tool.ConcurrencyAware); ok {
+		return aware.IsConcurrencySafe()
+	}
+	return tool.MetadataOf(original).ConcurrencySafe
+}
+
+// CheckPermission delegates tool-owned checks with the model-facing request.
+func (t *declaredCallableTool) CheckPermission(
+	ctx context.Context, req *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	if checker, ok := itool.ResolveSemantic(t.inner).(tool.PermissionChecker); ok {
+		return checker.CheckPermission(ctx, req)
+	}
+	return tool.AllowPermission(), nil
 }
 
 // ShouldDefer preserves the immediate tool's loading policy, including an

@@ -21,6 +21,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/extension"
+	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -270,6 +271,71 @@ func TestToolPipePreservesStrictDeclarations(t *testing.T) {
 	require.Len(t, req.Messages, 1)
 	require.Contains(t, req.Messages[0].Content, "loose")
 	require.NotContains(t, req.Messages[0].Content, "strict")
+}
+
+type pipeMetadataTool struct{ mockTool }
+
+func (*pipeMetadataTool) ToolMetadata() tool.ToolMetadata {
+	return tool.ToolMetadata{Destructive: true, ConcurrencySafe: true}
+}
+
+type pipePolicyTool struct{ pipeMetadataTool }
+
+func (*pipePolicyTool) IsConcurrencySafe() bool { return false }
+
+func (*pipePolicyTool) CheckPermission(
+	_ context.Context, req *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	return tool.DenyPermission(req.ToolCallID), nil
+}
+
+func TestToolPipePreservesToolPolicy(t *testing.T) {
+	ctx := context.Background()
+	tp := New(WithToolNames("lookup"))
+	for _, strict := range []bool{true, false} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			original := &pipePolicyTool{pipeMetadataTool{pipeTestTool("lookup")}}
+			original.decl.Strict = &strict
+			original.decl.OutputSchema = &tool.Schema{Type: "string"}
+			// A profile can replace the description before ToolPipe runs.
+			patch := *original.decl
+			patch.Description = "edited"
+			patch.Strict = nil
+			member := itool.ApplyDeclarations([]tool.Tool{original}, []tool.Declaration{patch})[0]
+			req := &model.Request{Tools: map[string]tool.Tool{"lookup": member}}
+			_, err := tp.beforeModel(ctx, &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			wrapped := req.Tools["lookup"]
+			require.NotSame(t, member, wrapped)
+			require.Equal(t, &strict, wrapped.Declaration().Strict)
+			_, filtered := wrapped.Declaration().InputSchema.Properties["result_filter"]
+			require.Equal(t, !strict, filtered)
+
+			target := itool.ResolveSemantic(wrapped)
+			require.Equal(t, original.ToolMetadata(), tool.MetadataOf(target))
+			aware, ok := target.(tool.ConcurrencyAware)
+			require.True(t, ok)
+			require.False(t, aware.IsConcurrencySafe(), "the explicit decision takes precedence over metadata")
+			checker, ok := target.(tool.PermissionChecker)
+			require.True(t, ok)
+			decision, err := checker.CheckPermission(ctx, &tool.PermissionRequest{Tool: wrapped, ToolCallID: "call_1"})
+			require.NoError(t, err)
+			require.Equal(t, tool.DenyPermission("call_1"), decision)
+		})
+	}
+}
+
+func TestToolPipeMetadataOnlyTool(t *testing.T) {
+	original := &pipeMetadataTool{pipeTestTool("lookup")}
+	wrapped := newDeclaredCallableTool(original, original.decl)
+	aware, ok := wrapped.(tool.ConcurrencyAware)
+	require.True(t, ok)
+	require.True(t, aware.IsConcurrencySafe())
+	checker, ok := wrapped.(tool.PermissionChecker)
+	require.True(t, ok)
+	decision, err := checker.CheckPermission(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, tool.AllowPermission(), decision)
 }
 
 func TestToolPipeStrictOutputLimit(t *testing.T) {
