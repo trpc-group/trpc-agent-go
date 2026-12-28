@@ -141,9 +141,13 @@ provider's `call_id`). Each `Function.Arguments` holds just the new bytes,
 which can be incomplete JSON. A tool preview index counts announced functions.
 Completed calls may arrive in a different order or omit unfinished previews.
 
-Previews require a matching `response.output_item.added` event with a valid
-`call_id`. Without it, the adapter skips the fragments even if a later
-`response.output_item.done` supplies a valid call.
+Previews require a matching `response.output_item.added` event whose
+`function_call` item has nonblank JSON strings for both `call_id` and `name`.
+The adapter skips the preview if a top-level name refers only to a Tool Search
+execution key or if a namespaced name is ambiguous. An unregistered name
+alone does not prevent a preview. A later `response.output_item.done` can
+still supply a complete call but cannot recover skipped fragments.
+
 If the added item omits `item.id`, a later argument fragment or completion
 can supply it for the same `output_index`. If the added event omits
 `output_index`, later events can still match by item ID. An index first seen
