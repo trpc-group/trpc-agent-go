@@ -373,6 +373,44 @@ func TestToolResultNativeAfterToolReplacementContinuesAfterSQLiteReopen(t *testi
 	assertToolResultNativeOutputs(t, <-rt.requests, map[string]string{"call_tool": `{"a":1}`}, map[string]string{"call_tool": "9"})
 }
 
+func TestNativeToolResultsStayTogetherWithChatAttachments(t *testing.T) {
+	callbacks := tool.NewCallbacks().RegisterToolResultMessages(
+		func(_ context.Context, in *tool.ToolResultMessagesInput) (any, error) {
+			receipt := in.DefaultToolMessage.(model.Message)
+			image := model.Message{Role: model.RoleUser, ToolID: in.ToolCallID}
+			image.AddImageURL(toolImageURL, "")
+			return []model.Message{receipt, image}, nil
+		},
+	)
+	for _, perCall := range []bool{false, true} {
+		for _, limit := range []int{0, 1, 2} {
+			t.Run(fmt.Sprintf("per_call_%t_limit_%d", perCall, limit), func(t *testing.T) {
+				rt := newToolResultNativeTransport(toolResultNativeMultiOutput)
+				var calls atomic.Int32
+				a := llmagent.New("native",
+					llmagent.WithModel(toolResultNativeModel(rt)),
+					llmagent.WithTools([]tool.Tool{integrationCalculator(&calls)}),
+					llmagent.WithToolCallbacks(callbacks),
+					llmagent.WithEnableParallelTools(true),
+					llmagent.WithMaxHistoryRuns(limit),
+				)
+				r := runner.NewRunner("native", a)
+				t.Cleanup(func() { _ = r.Close() })
+				events := runToolResultNative(t, r, "calculate both",
+					agent.WithToolResultEventPerCallEnabled(perCall))
+				require.Empty(t, toolResultNativeErrors(events))
+				require.Len(t, rt.requests, 2)
+				<-rt.requests
+				input := <-rt.requests
+				assertToolResultNativeOutputs(t, input,
+					map[string]string{"call_a": `{"a":1}`, "call_b": `{"a":2}`},
+					map[string]string{"call_a": "2", "call_b": "3"})
+				require.NotContains(t, string(input), toolImageURL)
+			})
+		}
+	}
+}
+
 func TestToolResultNativeAfterToolMessagesRewriteAndParallelPanicContinueAfterSQLiteReopen(t *testing.T) {
 	rt := newToolResultNativeTransport(toolResultNativeMultiOutput)
 	m := toolResultNativeModel(rt)

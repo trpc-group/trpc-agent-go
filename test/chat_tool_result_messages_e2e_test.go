@@ -68,6 +68,9 @@ func TestChatToolResultMessagesImageContinuation(t *testing.T) {
 		{name: "single", imageIDs: []string{"first"}},
 		{name: "parallel", imageIDs: []string{"first", "second"}},
 		{name: "parallel per-call events", imageIDs: []string{"first", "second"}, perCall: true},
+		{name: "empty receipt before image", imageIDs: []string{"empty", "second"}, perCall: true},
+		{name: "empty receipt after image", imageIDs: []string{"first", "empty"}, perCall: true},
+		{name: "empty receipt in aggregate", imageIDs: []string{"first", "empty"}},
 		{name: "bounded single", imageIDs: []string{"first"}, maxHistory: 3},
 		{name: "bounded parallel", imageIDs: []string{"first", "second"}, maxHistory: 4},
 		{name: "bounded per-call events", imageIDs: []string{"first", "second"}, perCall: true, maxHistory: 4},
@@ -90,8 +93,12 @@ func TestChatToolResultMessagesImageContinuation(t *testing.T) {
 			}, function.WithName("read_image"), function.WithDescription("Read a test image by ID."))
 			callbacks := tool.NewCallbacks().RegisterToolResultMessages(
 				func(_ context.Context, in *tool.ToolResultMessagesInput) (any, error) {
+					receipt := in.DefaultToolMessage.(model.Message)
 					userMessage := model.Message{Role: model.RoleUser}
 					switch in.Result {
+					case "empty":
+						receipt.Content = ""
+						return receipt, nil
 					case "first":
 						userMessage.ToolID = in.ToolCallID
 						userMessage.AddImageData(imageBytes.Bytes(), "", "png")
@@ -100,7 +107,7 @@ func TestChatToolResultMessagesImageContinuation(t *testing.T) {
 					default:
 						return nil, fmt.Errorf("unexpected tool result: %v", in.Result)
 					}
-					return []model.Message{in.DefaultToolMessage.(model.Message), userMessage}, nil
+					return []model.Message{receipt, userMessage}, nil
 				},
 			)
 			databasePath := filepath.Join(t.TempDir(), "chat.db")
@@ -234,17 +241,24 @@ func assertChatToolResultImageRound(
 	require.Equal(t, "assistant", call.Role)
 	require.Len(t, call.ToolCalls, len(ids))
 	round := messages[callIndex+1:]
-	require.GreaterOrEqual(t, len(round), 2*len(ids), "missing tool results or attached images")
+	require.GreaterOrEqual(t, len(round), len(ids), "missing tool results")
+	imageIndex := len(ids)
 	for index, id := range ids {
 		callID := "call_" + id
 		require.Equal(t, callID, call.ToolCalls[index].ID)
 		require.Equal(t, "tool", round[index].Role)
 		require.Equal(t, callID, round[index].ToolCallID)
+		if id == "empty" {
+			require.JSONEq(t, `""`, string(round[index].Content))
+			continue
+		}
 		var text string
 		require.NoError(t, json.Unmarshal(round[index].Content, &text))
 		require.Equal(t, strconv.Quote(id), text)
 
-		image := round[len(ids)+index]
+		require.Less(t, imageIndex, len(round), "missing attached image")
+		image := round[imageIndex]
+		imageIndex++
 		require.Equal(t, "user", image.Role)
 		require.Empty(t, image.ToolCallID)
 		var parts []struct {
@@ -258,7 +272,7 @@ func assertChatToolResultImageRound(
 		require.Equal(t, "image_url", parts[0].Type)
 		require.Equal(t, expectedImages[id], parts[0].ImageURL.URL)
 	}
-	for _, msg := range round[2*len(ids):] {
+	for _, msg := range round[imageIndex:] {
 		require.NotContains(t, string(msg.Content), `"image_url"`, "image must not be sent twice")
 	}
 	return callIndex
