@@ -25,11 +25,12 @@ type toolCallPreviews struct {
 }
 
 type toolCallPreview struct {
-	itemID string
-	callID string
-	name   string
-	index  int
-	closed bool
+	itemID         string
+	callID         string
+	name           string
+	index          int
+	hasOutputIndex bool
+	closed         bool
 }
 
 func newToolCallPreviews() *toolCallPreviews {
@@ -61,7 +62,13 @@ func (p *toolCallPreviews) add(event *responses.ResponseStreamEventUnion, tools 
 	}
 	// output_index also counts reasoning and messages. ToolCall.Index counts
 	// only functions, in the order in which they were announced.
-	call := &toolCallPreview{itemID: item.ID, callID: item.CallID, name: name, index: p.next}
+	call := &toolCallPreview{
+		itemID:         item.ID,
+		callID:         item.CallID,
+		name:           name,
+		index:          p.next,
+		hasOutputIndex: indexed,
+	}
 	p.next++
 	if item.ID != "" {
 		p.byID[item.ID] = call
@@ -77,21 +84,29 @@ func (p *toolCallPreviews) lookup(event *responses.ResponseStreamEventUnion, ite
 	if p == nil {
 		return nil
 	}
-	var call *toolCallPreview
+	call := p.byID[itemID]
 	if event.JSON.OutputIndex.Valid() {
-		call = p.byIndex[event.OutputIndex]
-	} else {
-		call = p.byID[itemID]
+		// An ID-only announcement can match by ID without claiming a
+		// later index that another call may announce.
+		if bound := p.byIndex[event.OutputIndex]; bound != nil {
+			call = bound
+		} else if call != nil && call.hasOutputIndex {
+			return nil
+		}
 	}
 	if call == nil || call.closed {
 		return nil
 	}
-	if itemID != "" && call.itemID != itemID {
-		if call.itemID != "" || p.byID[itemID] != nil {
+	if event.Type == eventResponseOutputItemDone {
+		if event.Item.Type != "" && event.Item.Type != outputTypeFunctionCall {
 			return nil
 		}
-		if event.Type == eventResponseOutputItemDone && (event.Item.Type != outputTypeFunctionCall ||
-			(event.Item.CallID != "" && event.Item.CallID != call.callID)) {
+		if event.Item.CallID != "" && event.Item.CallID != call.callID {
+			return nil
+		}
+	}
+	if itemID != "" && call.itemID != itemID {
+		if call.itemID != "" || p.byID[itemID] != nil {
 			return nil
 		}
 		call.itemID = itemID

@@ -145,8 +145,12 @@ Previews require a matching `response.output_item.added` event with a valid
 `call_id`. Without it, the adapter skips the fragments even if a later
 `response.output_item.done` supplies a valid call.
 If the added item omits `item.id`, a later argument fragment or completion
-can supply it for the same `output_index`. The adapter skips unmatched fragments
-and conflicting IDs. Previews never supply arguments for execution or history.
+can supply it for the same `output_index`. If the added event omits
+`output_index`, later events can still match by item ID. An index first seen
+on a fragment or completion cannot identify subsequent fragments on its own.
+The adapter skips unmatched fragments and conflicting IDs. A completion with
+a conflicting item type or `call_id` leaves the preview open.
+Previews never supply arguments for execution or history.
 Use the completed `Message.ToolCalls` for the final arguments.
 For live AG-UI `TOOL_CALL_ARGS` events, also enable
 `agui.WithToolCallDeltaStreamingEnabled(true)` on the server.

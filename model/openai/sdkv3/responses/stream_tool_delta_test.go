@@ -111,6 +111,69 @@ func TestStreamToolArgumentPreviewsFirstItemIDAtCompletion(t *testing.T) {
 	require.Equal(t, "call_a", got[1].Choices[0].Message.ToolCalls[0].ID)
 }
 
+func TestStreamToolArgumentPreviewsIgnoreConflictingDone(t *testing.T) {
+	for _, tc := range []struct{ name, item string }{
+		{"different type", `{"type":"reasoning","id":"fc_a","summary":[]}`},
+		{"different call without item ID", `{"type":"function_call","call_id":"call_b","name":"count","arguments":"{}"}`},
+		{"different call with same item ID", `{"type":"function_call","id":"fc_a","call_id":"call_b","name":"count","arguments":"{}"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup"}}`,
+				`{"type":"response.output_item.done","output_index":0,"item":` + tc.item + `}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{}"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","arguments":"{}"}}`,
+				emptyCompletedEvent,
+			}
+			baseline := collectStream(t, events...)
+			require.Len(t, baseline, 1)
+			require.Nil(t, baseline[0].Error)
+
+			got := collectStreamWithOptions(t, []Option{WithShowToolCallDelta(true)}, events...)
+			require.Len(t, got, 2)
+			calls := got[0].Choices[0].Delta.ToolCalls
+			require.Len(t, calls, 1)
+			require.Equal(t, "call_a", calls[0].ID)
+			require.Equal(t, "{}", string(calls[0].Function.Arguments))
+			require.Nil(t, got[1].Error)
+			require.Equal(t, baseline[0].Choices[0].Message, got[1].Choices[0].Message)
+		})
+	}
+}
+
+func TestStreamToolArgumentPreviewsMatchLateIndexByItemID(t *testing.T) {
+	events := []string{
+		`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup"}}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"item_id":"fc_a","delta":"{}"}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"delta":"unmatched"}`,
+		`{"type":"response.output_item.done","output_index":4,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","arguments":"{}"}}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"late"}`,
+		// Only an added event can claim the index for subsequent fragments.
+		`{"type":"response.output_item.added","output_index":4,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"count"}}`,
+		`{"type":"response.function_call_arguments.delta","output_index":9,"item_id":"fc_b","delta":"conflict"}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"delta":"{}"}`,
+		`{"type":"response.output_item.done","output_index":4,"item":{"type":"function_call","call_id":"call_b","name":"count","arguments":"{}"}}`,
+		`{"type":"response.function_call_arguments.delta","output_index":4,"delta":"late"}`,
+		emptyCompletedEvent,
+	}
+	baseline := collectStream(t, events...)
+	require.Len(t, baseline, 1)
+	require.Nil(t, baseline[0].Error)
+	require.Len(t, baseline[0].Choices[0].Message.ToolCalls, 2)
+
+	got := collectStreamWithOptions(t, []Option{WithShowToolCallDelta(true)}, events...)
+	require.Len(t, got, 3)
+	for i, id := range []string{"call_a", "call_b"} {
+		calls := got[i].Choices[0].Delta.ToolCalls
+		require.Len(t, calls, 1)
+		require.Equal(t, id, calls[0].ID)
+		require.Equal(t, "{}", string(calls[0].Function.Arguments))
+		require.Equal(t, intPtr(i), calls[0].Index)
+	}
+	require.Nil(t, got[2].Error)
+	require.Equal(t, baseline[0].Choices[0].Message, got[2].Choices[0].Message)
+}
+
 func TestStreamToolArgumentPreviewsIgnoreUnmatchedFragments(t *testing.T) {
 	got := collectStreamWithOptions(t, []Option{WithShowToolCallDelta(true)},
 		`{"type":"response.function_call_arguments.delta","item_id":"unknown","output_index":0,"delta":"unknown"}`,
