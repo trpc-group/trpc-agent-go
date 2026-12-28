@@ -1020,6 +1020,49 @@ type indexLimitError struct{ error }
 
 func (indexLimitError) SQLState() string { return "54000" }
 
+func TestAppendEvent_ReuseParallelResultsAfterReturn(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncPersist=%t", queued), func(t *testing.T) {
+			part := "gamma"
+			third := model.NewToolMessage("c", "third", "")
+			third.ContentParts = []model.ContentPart{{Text: &part}}
+			evt := &event.Event{ID: "tools", Response: &model.Response{Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "first", "")},
+				{Message: model.NewToolMessage("b", "second", "beta")},
+				{Message: third},
+			}}}
+			payload, err := json.Marshal(evt)
+			require.NoError(t, err)
+
+			emb := &mockEmbedder{embedding: []float64{1, 2}}
+			s, mock, _ := newTestService(t, emb)
+			if queued {
+				s.opts.enableAsyncPersist = true
+				s.opts.asyncPersisterNum = 1
+				s.startAsyncPersistWorker()
+			}
+			const want = "second: beta\nthird: gamma"
+			expectEventInsert(mock).
+				WithArgs("app", "user", "sess", payload, utcTimeArg{}, utcTimeArg{}, nil).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
+			mock.ExpectCommit()
+			mock.ExpectExec("UPDATE session_events SET").
+				WithArgs(want, "tool", "[1,2]", "app", "user", "sess", testEventRowID).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectClose()
+
+			sess := session.NewSession("app", "user", "sess")
+			err = s.AppendEvent(context.Background(), sess, evt)
+			evt.Choices[1].Message.Content = "replacement"
+			part = "replacement"
+			require.NoError(t, s.Close())
+			require.NoError(t, err)
+			require.Equal(t, want, emb.lastText)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestAppendEvent_IndexUsesOriginalToolResult(t *testing.T) {
 	const first = "first: alpha"
 	const combined = first + "\nsecond: beta"

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -883,6 +884,9 @@ func (s *Service) UpdateSessionState(
 
 // AppendEvent appends an event to a session, then
 // asynchronously generates and stores the embedding.
+// For parallel tool results, asynchronous persistence or indexing
+// snapshots the result text before returning. An IndexTextBuilder
+// may therefore receive a copy of the event.
 // With synchronous persistence, it returns an error if the stored
 // session was created after a nonzero sess.CreatedAt.
 func (s *Service) AppendEvent(
@@ -930,6 +934,11 @@ func (s *Service) appendEventInternal(
 	opts ...session.Option,
 ) (retErr error) {
 	sess.UpdateUserSession(e, opts...)
+
+	// Both the persistence queue and the indexer can outlive AppendEvent.
+	if (s.opts.enableAsyncPersist || !s.opts.syncIndexing) && hasParallelToolResults(e) {
+		e = snapshotToolResultText(e)
+	}
 
 	if s.opts.enableAsyncPersist {
 		defer func() {
@@ -1082,6 +1091,26 @@ func (s *Service) Close() error {
 func shouldPersistEvent(evt *event.Event) bool {
 	return evt != nil && evt.Response != nil &&
 		!evt.IsPartial && evt.IsValidContent()
+}
+
+// Copy the text read by the indexer without duplicating media payloads.
+// Copying choices alone still shares the text pointers in ContentParts.
+func snapshotToolResultText(evt *event.Event) *event.Event {
+	snapshot := *evt
+	resp := *evt.Response
+	resp.Choices = slices.Clone(resp.Choices)
+	for i := range resp.Choices {
+		msg := &resp.Choices[i].Message
+		msg.ContentParts = slices.Clone(msg.ContentParts)
+		for j, part := range msg.ContentParts {
+			if part.Text != nil {
+				text := *part.Text
+				msg.ContentParts[j].Text = &text
+			}
+		}
+	}
+	snapshot.Response = &resp
+	return &snapshot
 }
 
 func hasParallelToolResults(evt *event.Event) bool {
