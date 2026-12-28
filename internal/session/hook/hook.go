@@ -20,34 +20,26 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
-// ErrAppendAttemptRevoked indicates that ownership of a single AppendEvent
-// attempt was revoked after the hook chain exited without entering final
-// storage, blocking any late hook next() or same-context re-entry invocation.
-var ErrAppendAttemptRevoked = errors.New("append event attempt revoked")
-
-const (
-	attemptPending uint32 = iota
-	attemptEntered
-	attemptRevoked
-)
+// ErrAppendAttemptAlreadyEntered indicates that a single probed AppendEvent
+// attempt already entered final storage and may not enter a second time.
+var ErrAppendAttemptAlreadyEntered = errors.New("append event attempt already entered final storage")
 
 // AppendAttemptProbe observes one specific AppendEvent call passing through
-// RunAppendEventHooks and arbitrates final-storage entry, same-event re-entry,
-// and fallback revocation under one mutex. The mutex guards only state
-// transitions; user hooks and storage I/O always execute outside the lock.
+// RunAppendEventHooks. It records whether the primary attempt entered final
+// storage, enforces single entry into final storage within that attempt, and
+// retains the first pre-final validation rejection even if an outer hook
+// swallows or replaces the returned error. The mutex guards only state
+// transitions; user hooks, validators, and storage I/O run outside the lock.
 type AppendAttemptProbe struct {
 	targetSess        *session.Session
 	targetEvt         *event.Event
 	targetKey         session.Key
-	targetEventID     string
 	requiredStateKeys []string
 	preFinalValidator func(*session.AppendEventContext) error
 
 	mu            sync.Mutex
 	observed      bool
-	hookDone      bool
-	reentered     bool
-	state         uint32 // attemptPending -> attemptEntered | attemptRevoked
+	enteredFinal  bool
 	validationErr error
 }
 
@@ -66,15 +58,10 @@ func NewAppendAttemptProbe(
 			SessionID: sess.ID,
 		}
 	}
-	var eventID string
-	if evt != nil {
-		eventID = evt.ID
-	}
 	return &AppendAttemptProbe{
-		targetSess:    sess,
-		targetEvt:     evt,
-		targetKey:     key,
-		targetEventID: eventID,
+		targetSess: sess,
+		targetEvt:  evt,
+		targetKey:  key,
 	}
 }
 
@@ -91,35 +78,21 @@ func WithAppendAttemptProbe(
 
 func bindAppendAttemptProbe(
 	ctx *session.AppendEventContext,
-) (probe *AppendAttemptProbe, primary bool, err error) {
+) *AppendAttemptProbe {
 	if ctx == nil || ctx.Context == nil {
-		return nil, false, nil
+		return nil
 	}
 	p, _ := ctx.Context.Value(appendAttemptProbeKey{}).(*AppendAttemptProbe)
 	if p == nil || ctx.Key != p.targetKey {
-		return nil, false, nil
+		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.observed {
-		if ctx.Session != p.targetSess || ctx.Event != p.targetEvt {
-			return nil, false, nil
-		}
-		if p.state == attemptRevoked {
-			return nil, false, ErrAppendAttemptRevoked
-		}
-		p.observed = true
-		return p, true, nil
+	if p.observed || ctx.Session != p.targetSess || ctx.Event != p.targetEvt {
+		return nil
 	}
-	if ctx.Event == nil ||
-		(ctx.Event != p.targetEvt && (p.targetEventID == "" || ctx.Event.ID != p.targetEventID)) {
-		return nil, false, nil
-	}
-	if p.state == attemptRevoked {
-		return nil, false, ErrAppendAttemptRevoked
-	}
-	p.reentered = true
-	return p, false, nil
+	p.observed = true
+	return p
 }
 
 // SetRequiredStateKeys configures explicit mandatory StateDelta keys that must
@@ -133,8 +106,8 @@ func (p *AppendAttemptProbe) SetRequiredStateKeys(keys ...string) {
 
 // SetPreFinalValidator configures a domain-agnostic validation callback invoked
 // immediately before final storage entry (prior to tryEnterFinal). A non-nil
-// error is recorded on ValidationErr and prevents final storage without marking
-// the attempt entered.
+// error is recorded on ValidationErr as a sticky rejection and prevents final
+// storage without marking the attempt entered.
 func (p *AppendAttemptProbe) SetPreFinalValidator(
 	fn func(*session.AppendEventContext) error,
 ) {
@@ -148,7 +121,7 @@ func (p *AppendAttemptProbe) SetPreFinalValidator(
 
 // ValidationErr returns the pre-final validation failure recorded on this
 // probe, if any. Callers check this alongside EnteredFinal so outer hooks that
-// swallow next() errors cannot turn a rejected write into success.
+// swallow or replace next() errors cannot turn a rejected write into success.
 func (p *AppendAttemptProbe) ValidationErr() error {
 	if p == nil {
 		return nil
@@ -165,9 +138,14 @@ func (p *AppendAttemptProbe) validateBeforeFinal(
 		return nil
 	}
 	p.mu.Lock()
-	if p.state == attemptRevoked {
+	if p.validationErr != nil {
+		err := p.validationErr
 		p.mu.Unlock()
-		return ErrAppendAttemptRevoked
+		return err
+	}
+	if p.enteredFinal {
+		p.mu.Unlock()
+		return ErrAppendAttemptAlreadyEntered
 	}
 	validator := p.preFinalValidator
 	p.mu.Unlock()
@@ -200,38 +178,17 @@ func (p *AppendAttemptProbe) recordValidationErr(err error) {
 	p.mu.Unlock()
 }
 
-func (p *AppendAttemptProbe) markHookDone() {
-	p.mu.Lock()
-	p.hookDone = true
-	p.mu.Unlock()
-}
-
-func (p *AppendAttemptProbe) tryEnterFinal() bool {
+func (p *AppendAttemptProbe) tryEnterFinal() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.state != attemptPending {
-		return false
+	if p.validationErr != nil {
+		return p.validationErr
 	}
-	p.state = attemptEntered
-	return true
-}
-
-// TryRevokeAfterAbort atomically revokes final-storage entry once the primary
-// hook chain has returned without entering final or re-entering on the same
-// logical event. It returns true only when the call definitely passed through
-// RunAppendEventHooks, returned cleanly, never entered final, and saw no
-// alternate same-event write path; otherwise callers must degrade to B1.
-func (p *AppendAttemptProbe) TryRevokeAfterAbort() bool {
-	if p == nil {
-		return false
+	if p.enteredFinal {
+		return ErrAppendAttemptAlreadyEntered
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.observed || !p.hookDone || p.reentered || p.state != attemptPending {
-		return false
-	}
-	p.state = attemptRevoked
-	return true
+	p.enteredFinal = true
+	return nil
 }
 
 // EnteredFinal reports whether the probed attempt entered final storage.
@@ -241,7 +198,7 @@ func (p *AppendAttemptProbe) EnteredFinal() bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.state == attemptEntered
+	return p.enteredFinal
 }
 
 // Observed reports whether the primary attempt entered RunAppendEventHooks
@@ -264,13 +221,7 @@ func RunAppendEventHooks(
 ) error {
 	// Capture any attempt probe from initial ctx.Context before user hooks can
 	// replace ctx.Context, ctx.Session, or ctx.Event.
-	probe, primary, bindErr := bindAppendAttemptProbe(ctx)
-	if bindErr != nil {
-		return bindErr
-	}
-	if primary {
-		defer probe.markHookDone()
-	}
+	probe := bindAppendAttemptProbe(ctx)
 
 	// Wrap final as a hook that ignores next (it's the terminal)
 	allHooks := make([]session.AppendEventHook, 0, len(hooks)+1)
@@ -282,8 +233,8 @@ func RunAppendEventHooks(
 				if err := probe.validateBeforeFinal(c); err != nil {
 					return err
 				}
-				if !probe.tryEnterFinal() {
-					return ErrAppendAttemptRevoked
+				if err := probe.tryEnterFinal(); err != nil {
+					return err
 				}
 				return origFinal(c, next)
 			}

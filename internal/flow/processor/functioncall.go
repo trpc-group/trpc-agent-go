@@ -870,9 +870,9 @@ func persistFunctionResponseAfterDeadline(
 		parentMetadata = &metadata
 	}
 	// In active steering mode, Runner's retained appender coordinates single-
-	// flight OnEvent plugin execution, snapshot reuse, and B2 probe dedup in
-	// one place. Hand it the pre-plugin event directly without re-running
-	// plugins eagerly.
+	// flight OnEvent plugin execution, snapshot reuse, and B1 first-write
+	// dedup in one place. Hand it the pre-plugin event directly without
+	// re-running plugins eagerly.
 	if appender.IsActiveFallback(ctx, invocation) {
 		activeCtx := appender.WithDedupeKey(persistCtx, originalID, originalID)
 		attached, err := appender.Invoke(activeCtx, invocation, functionResponseEvent)

@@ -869,6 +869,90 @@ func TestRunner_InterruptRalphDeadlineReplacementIdentity(t *testing.T) {
 }
 
 func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
+	t.Run("after_append_entered_no_reentry", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+		var hookCalls atomic.Int32
+		firstEntered := make(chan struct{})
+		var onceFirst sync.Once
+		svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if c.Event.IsToolResultResponse() {
+				if hookCalls.Add(1) == 1 {
+					onceFirst.Do(func() { close(firstEntered) })
+					<-c.Context.Done()
+					return c.Context.Err()
+				}
+			}
+			return next()
+		}))
+		agentFinished := make(chan struct{})
+		callbacks := agent.NewCallbacks()
+		callbacks.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+			close(agentFinished)
+			return nil, nil
+		})
+		var replacements atomic.Int32
+		p := &testPlugin{name: "replace-tool-result", reg: func(reg *plugin.Registry) {
+			reg.OnEvent(func(_ context.Context, _ *agent.Invocation, evt *event.Event) (*event.Event, error) {
+				if evt.IsToolResultResponse() {
+					evt = evt.Clone()
+					evt.Choices[0].Message.Content = "redacted"
+					replacements.Add(1)
+				}
+				return evt, nil
+			})
+		}}
+		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			return "result", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(context.Context, int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				resp := interruptFinal("batch", "")
+				resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+					ID:       "A",
+					Type:     "function",
+					Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+				}}
+				yield(resp)
+			}
+		}}
+		opts := []Option{WithSessionService(svc), WithPlugins(p)}
+		if withRalph {
+			opts = append(opts, WithRalphLoop(RalphLoopConfig{
+				MaxIterations:     1,
+				CompletionPromise: "DONE",
+			}))
+		}
+		r := NewRunner(
+			"replacement",
+			llmagent.New("agent", llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(callbacks)),
+			opts...,
+		)
+		defer r.Close()
+		ch, err := r.Run(runCtx, "user", "session", model.NewUserMessage("Q1"))
+		require.NoError(t, err)
+		select {
+		case <-firstEntered:
+		case <-ctx.Done():
+			t.Fatal("normal append was not reached")
+		}
+		close(runCtx.done)
+		interruptRead(t, ctx, ch, nil)
+		select {
+		case <-agentFinished:
+		case <-ctx.Done():
+			t.Fatal("agent did not finish")
+		}
+		require.EqualValues(t, 1, replacements.Load(), "plugin must run once")
+		require.EqualValues(t, 1, hookCalls.Load(), "B1 must not re-enter AppendEvent after first call failed")
+		sess, err := svc.GetSession(ctx, session.Key{AppName: "replacement", UserID: "user", SessionID: "session"})
+		require.NoError(t, err)
+		for _, evt := range sess.Events {
+			require.False(t, evt.IsToolResultResponse())
+		}
+	})
+
 	for _, clone := range []bool{false, true} {
 		for _, afterCleanup := range []bool{false, true} {
 			clone, afterCleanup := clone, afterCleanup
@@ -877,19 +961,12 @@ func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
 				defer cancel()
 				runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
 				var hookCalls atomic.Int32
-				firstEntered := make(chan struct{})
-				allowFallbackAppend := make(chan struct{})
-				var onceFirst sync.Once
+				toolEntered := make(chan struct{})
+				allowToolReturn := make(chan struct{})
+				var onceTool sync.Once
 				svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
 					if c.Event.IsToolResultResponse() {
-						if hookCalls.Add(1) == 1 {
-							onceFirst.Do(func() { close(firstEntered) })
-							<-c.Context.Done()
-							return c.Context.Err()
-						}
-						if afterCleanup {
-							<-allowFallbackAppend
-						}
+						hookCalls.Add(1)
 					}
 					return next()
 				}))
@@ -901,11 +978,13 @@ func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
 				})
 				var replacements atomic.Int32
 				ids := make(chan string, 2)
-				var capturedInv *agent.Invocation
+				var capturedInv atomic.Pointer[agent.Invocation]
 				p := &testPlugin{name: "replace-tool-result", reg: func(reg *plugin.Registry) {
 					reg.OnEvent(func(_ context.Context, inv *agent.Invocation, evt *event.Event) (*event.Event, error) {
+						if evt.Response != nil && evt.Response.IsToolCallResponse() {
+							capturedInv.CompareAndSwap(nil, inv)
+						}
 						if evt.IsToolResultResponse() {
-							capturedInv = inv
 							if clone {
 								evt = evt.Clone()
 							}
@@ -916,7 +995,12 @@ func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
 						return evt, nil
 					})
 				}}
-				tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+				tl := function.NewFunctionTool(func(toolCtx context.Context, _ struct{}) (string, error) {
+					onceTool.Do(func() { close(toolEntered) })
+					<-toolCtx.Done()
+					if afterCleanup {
+						<-allowToolReturn
+					}
 					return "result", nil
 				}, function.WithName("work"))
 				m := &interruptTestModel{generate: func(context.Context, int) model.Seq[*model.Response] {
@@ -949,26 +1033,27 @@ func runDeadlineReplacementIdentityTest(t *testing.T, withRalph bool) {
 				ch, err := r.Run(runCtx, "user", "session", model.NewUserMessage("Q1"))
 				require.NoError(t, err)
 				select {
-				case <-firstEntered:
+				case <-toolEntered:
 				case <-ctx.Done():
-					t.Fatal("normal append was not reached")
+					t.Fatal("tool was not reached")
 				}
 				close(runCtx.done)
 				events := interruptRead(t, ctx, ch, nil)
 				if afterCleanup {
-					require.NotNil(t, capturedInv)
-					require.False(t, appender.IsAttached(capturedInv), "Runner must clear the appender before fallback resumes")
-					require.False(t, receipt.IsAttached(capturedInv), "Runner must clear receipts before fallback resumes")
-					require.False(t, steer.IsAttached(capturedInv), "Runner must clear the queue before fallback resumes")
-					close(allowFallbackAppend)
+					inv := capturedInv.Load()
+					require.NotNil(t, inv)
+					require.False(t, appender.IsAttached(inv), "Runner must clear the appender before fallback resumes")
+					require.False(t, receipt.IsAttached(inv), "Runner must clear receipts before fallback resumes")
+					require.False(t, steer.IsAttached(inv), "Runner must clear the queue before fallback resumes")
+					close(allowToolReturn)
 				}
 				select {
 				case <-agentFinished:
 				case <-ctx.Done():
 					t.Fatal("detached fallback did not finish")
 				}
-				require.EqualValues(t, 1, replacements.Load(), "fallback must reuse post-plugin snapshot without re-running plugin")
-				require.EqualValues(t, 2, hookCalls.Load(), "aborted first hook attempt plus one fallback write")
+				require.EqualValues(t, 1, replacements.Load(), "first-write fallback must run plugin exactly once")
+				require.EqualValues(t, 1, hookCalls.Load(), "first-write fallback must invoke storage exactly once")
 				firstID := <-ids
 				require.Equal(t, 1, interruptCount(events, model.ObjectTypeRunnerCompletion))
 				sess, err := svc.GetSession(ctx, session.Key{AppName: "replacement", UserID: "user", SessionID: "session"})
@@ -1008,12 +1093,24 @@ func (s *customThirdPartySessionService) AppendEvent(
 	return s.Service.AppendEvent(ctx, sess, evt, opts...)
 }
 
-func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
+type queuedObserverAgent struct {
+	*llmagent.LLMAgent
+	source <-chan *event.Event
+}
+
+func (a *queuedObserverAgent) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	ch, err := a.LLMAgent.Run(ctx, inv)
+	a.source = ch
+	return ch, err
+}
+
+func TestRunner_InterruptB1PersistenceArbitration(t *testing.T) {
 	makeAgentAndRun := func(
 		t *testing.T,
 		runCtx context.Context,
 		svc session.Service,
 		p plugin.Plugin,
+		waitToolDeadline bool,
 	) (<-chan *event.Event, Runner, <-chan struct{}) {
 		t.Helper()
 		agentFinished := make(chan struct{})
@@ -1022,7 +1119,10 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 			close(agentFinished)
 			return nil, nil
 		})
-		tl := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		tl := function.NewFunctionTool(func(toolCtx context.Context, _ struct{}) (string, error) {
+			if waitToolDeadline {
+				<-toolCtx.Done()
+			}
 			return "original-result", nil
 		}, function.WithName("work"))
 		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
@@ -1045,7 +1145,7 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 			opts = append(opts, WithPlugins(p))
 		}
 		r := NewRunner(
-			"b2-test",
+			"b1-test",
 			llmagent.New("a", llmagent.WithModel(interruptIterModel{m}), llmagent.WithTools([]tool.Tool{tl}), llmagent.WithInterruptOnUserMessage(true), llmagent.WithAgentCallbacks(cb)),
 			opts...,
 		)
@@ -1056,7 +1156,7 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 
 	countStoredToolResults := func(t *testing.T, svc session.Service) []event.Event {
 		t.Helper()
-		sess, err := svc.GetSession(context.Background(), session.Key{AppName: "b2-test", UserID: "u", SessionID: "s"})
+		sess, err := svc.GetSession(context.Background(), session.Key{AppName: "b1-test", UserID: "u", SessionID: "s"})
 		require.NoError(t, err)
 		var out []event.Event
 		for _, evt := range sess.Events {
@@ -1067,13 +1167,94 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 		return out
 	}
 
+	t.Run("pre_emit_tool_returns_after_deadline_persists_once", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runCtx, runCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer runCancel()
+		var hookCalls atomic.Int32
+		svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if c.Event.IsToolResultResponse() {
+				hookCalls.Add(1)
+			}
+			return next()
+		}))
+		defer svc.Close()
+		ch, r, agentFinished := makeAgentAndRun(t, runCtx, svc, nil, true)
+		defer r.Close()
+		interruptRead(t, ctx, ch, nil)
+		<-agentFinished
+		stored := countStoredToolResults(t, svc)
+		require.Len(t, stored, 1)
+		require.Equal(t, "A", stored[0].Choices[0].Message.ToolID)
+		require.EqualValues(t, 1, hookCalls.Load())
+	})
+
+	t.Run("queued_slow_client_blocks_runner_until_deadline_persists_once", func(t *testing.T) {
+		outer, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		svc := sessioninmemory.NewSessionService()
+		defer svc.Close()
+		var calls atomic.Int32
+		work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			calls.Add(1)
+			return "ok", nil
+		}, function.WithName("work"))
+		m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+			return func(yield func(*model.Response) bool) {
+				if n != 1 {
+					yield(interruptFinal("end", "ok"))
+					return
+				}
+				p := interruptPartial("batch", "a")
+				p.Object = model.ObjectTypeChatCompletionChunk
+				if !yield(p) {
+					return
+				}
+				resp := interruptFinal("batch", "")
+				resp.Object = model.ObjectTypeChatCompletion
+				resp.Choices[0].Message.ToolCalls = []model.ToolCall{{
+					ID:       "A",
+					Type:     "function",
+					Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+				}}
+				yield(resp)
+			}
+		}}
+		obs := &queuedObserverAgent{
+			LLMAgent: llmagent.New(
+				"a",
+				llmagent.WithModel(interruptIterModel{m}),
+				llmagent.WithChannelBufferSize(1),
+				llmagent.WithTools([]tool.Tool{work}),
+				llmagent.WithInterruptOnUserMessage(true),
+			),
+		}
+		r := NewRunner("b1-test", obs, WithSessionService(svc))
+		defer r.Close()
+		runCtx, runCancel := context.WithTimeout(outer, 200*time.Millisecond)
+		defer runCancel()
+		out, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"), agent.WithStreamMode(agent.StreamModeMessages))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return len(out) == 1 && obs.source != nil && len(obs.source) == 1 && calls.Load() == 1
+		}, 160*time.Millisecond, time.Millisecond)
+		<-runCtx.Done()
+		require.ErrorIs(t, runCtx.Err(), context.DeadlineExceeded)
+		interruptRead(t, outer, out, nil)
+		require.Eventually(t, func() bool {
+			return len(countStoredToolResults(t, svc)) == 1
+		}, time.Second, 5*time.Millisecond, "queued completed tool result must be saved once via B1 first-write fallback")
+		require.EqualValues(t, 1, calls.Load())
+		require.Len(t, m.snapshot(), 1)
+	})
+
 	for _, scenario := range []string{
-		"hook_aborted_retries_once",
+		"before_next_after_append_no_retry",
 		"written_then_run_deadline_no_duplicate",
 		"written_then_service_timeout_live_run_no_duplicate",
 		"hook_clones_session_writes_then_timeout_no_duplicate",
 		"hook_replaces_context_writes_then_timeout_no_duplicate",
-		"late_next_blocked_after_fallback_takeover",
 	} {
 		scenario := scenario
 		t.Run(scenario, func(t *testing.T) {
@@ -1081,8 +1262,6 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 			defer cancel()
 			runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
 			var hookCalls atomic.Int32
-			var savedNext func() error
-			var savedNextMu sync.Mutex
 			entered := make(chan struct{})
 			var once sync.Once
 			svc := sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
@@ -1094,7 +1273,7 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 					return next()
 				}
 				switch scenario {
-				case "hook_aborted_retries_once":
+				case "before_next_after_append_no_retry":
 					once.Do(func() { close(entered) })
 					<-c.Context.Done()
 					return c.Context.Err()
@@ -1119,13 +1298,6 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 					once.Do(func() { close(entered) })
 					<-origCtx.Done()
 					return origCtx.Err()
-				case "late_next_blocked_after_fallback_takeover":
-					savedNextMu.Lock()
-					savedNext = next
-					savedNextMu.Unlock()
-					once.Do(func() { close(entered) })
-					<-c.Context.Done()
-					return c.Context.Err()
 				}
 				return next()
 			}))
@@ -1134,7 +1306,7 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 			if scenario == "written_then_service_timeout_live_run_no_duplicate" {
 				execCtx = ctx
 			}
-			ch, r, agentFinished := makeAgentAndRun(t, execCtx, svc, nil)
+			ch, r, agentFinished := makeAgentAndRun(t, execCtx, svc, nil, false)
 			defer r.Close()
 
 			if scenario != "written_then_service_timeout_live_run_no_duplicate" {
@@ -1152,26 +1324,18 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 				t.Fatal("agent did not finish")
 			}
 
-			if scenario == "late_next_blocked_after_fallback_takeover" {
-				savedNextMu.Lock()
-				lateFn := savedNext
-				savedNextMu.Unlock()
-				require.NotNil(t, lateFn)
-				require.ErrorIs(t, lateFn(), sessionhook.ErrAppendAttemptRevoked)
-			}
-
+			require.EqualValues(t, 1, hookCalls.Load(), "B1 must never invoke AppendEvent a second time")
 			stored := countStoredToolResults(t, svc)
-			require.Len(t, stored, 1, "exactly one tool result must exist in storage")
-			require.Equal(t, "A", stored[0].Choices[0].Message.ToolID)
-			if scenario == "hook_aborted_retries_once" || scenario == "late_next_blocked_after_fallback_takeover" {
-				require.EqualValues(t, 2, hookCalls.Load())
+			if scenario == "before_next_after_append_no_retry" {
+				require.Empty(t, stored, "aborted AppendEvent must not be retried under B1")
 			} else {
-				require.EqualValues(t, 1, hookCalls.Load(), "must not retry once final storage entered or run stayed live")
+				require.Len(t, stored, 1, "exactly one tool result must exist in storage")
+				require.Equal(t, "A", stored[0].Choices[0].Message.ToolID)
 			}
 		})
 	}
 
-	t.Run("third-party SessionService bypassing RunAppendEventHooks degrades to B1 without blind retry", func(t *testing.T) {
+	t.Run("third-party SessionService bypassing RunAppendEventHooks never blindly retries", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		runCtx := interruptDeadlineContext{Context: context.Background(), done: make(chan struct{})}
@@ -1182,11 +1346,10 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 			onTool: func(appendCtx context.Context, sess *session.Session, evt *event.Event) error {
 				close(entered)
 				<-appendCtx.Done()
-				// Bypass RunAppendEventHooks so no B2 probe is observed.
 				return appendCtx.Err()
 			},
 		}
-		ch, r, agentFinished := makeAgentAndRun(t, runCtx, svc, nil)
+		ch, r, agentFinished := makeAgentAndRun(t, runCtx, svc, nil, false)
 		defer r.Close()
 		select {
 		case <-entered:
@@ -1196,7 +1359,7 @@ func TestRunner_InterruptB2PersistenceArbitration(t *testing.T) {
 		close(runCtx.done)
 		interruptRead(t, ctx, ch, nil)
 		<-agentFinished
-		require.EqualValues(t, 1, svc.toolAppends.Load(), "unknown third-party timeout must degrade to B1 and not blindly retry")
+		require.EqualValues(t, 1, svc.toolAppends.Load(), "unknown third-party timeout must not blindly retry")
 	})
 }
 
@@ -2476,16 +2639,13 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 		"deadlineOnly",
 		"policyDenied",
 		"joinedError",
-		"policyJoin",
 		"cancel",
 		"privateLive",
 		"privateEarlier",
-		"privateWrapped",
-		"policyTextWrap",
-		"doubleDeadline",
+		"maskDeadline",
 		"nestedAppend",
-		"twiceOnFallback",
-		"lateReentryAfterRevoke",
+		"twiceOnFirstWriteFallback",
+		"explicitCancelPreEmit",
 	}
 	for _, mode := range modes {
 		mode := mode
@@ -2494,33 +2654,40 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 			defer stop()
 			var attempts atomic.Int32
 			var workCalls atomic.Int32
+			var duplicateErr atomic.Value
 			denied := errors.New("policy denied")
 			var svc session.Service
-			var savedCtx context.Context
-			var savedSess *session.Session
-			var savedEvt *event.Event
 			svc = sessioninmemory.NewSessionService(sessioninmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
 				if !c.Event.IsToolResultResponse() {
 					return next()
 				}
 				n := attempts.Add(1)
-				if n > 1 {
-					if mode == "twiceOnFallback" {
-						if err := next(); err != nil {
-							return err
-						}
-					}
+				if mode == "nestedAppend" && n > 1 {
 					return next()
+				}
+				if mode == "twiceOnFirstWriteFallback" {
+					require.NoError(t, next())
+					if err := next(); err != nil {
+						duplicateErr.Store(err)
+					}
+					return nil
+				}
+				if mode == "maskDeadline" {
+					mutated := c.Event.Clone()
+					mutated.ID = c.Event.ID
+					mutated.Choices[0].Message.ToolID = "wrong-tool-id"
+					c.Event = mutated
+					valErr := next()
+					require.Error(t, valErr)
+					<-c.Context.Done()
+					time.Sleep(35 * time.Millisecond)
+					// Outer hook masks pre-final rejection with pure Run deadline.
+					return c.Context.Err()
 				}
 				if mode == "nestedAppend" {
 					if err := svc.AppendEvent(c.Context, c.Session, c.Event); err != nil {
 						return err
 					}
-				}
-				if mode == "lateReentryAfterRevoke" {
-					savedCtx = c.Context
-					savedSess = c.Session
-					savedEvt = c.Event
 				}
 				if mode == "privateLive" {
 					op, cancelOp := context.WithTimeout(context.Background(), 5*time.Millisecond)
@@ -2529,7 +2696,7 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 					require.NoError(t, c.Context.Err(), "Run must still be live on independent timeout")
 					return op.Err()
 				}
-				if mode == "privateEarlier" || mode == "privateWrapped" {
+				if mode == "privateEarlier" {
 					op, cancelOp := context.WithTimeout(context.Background(), 5*time.Millisecond)
 					defer cancelOp()
 					<-op.Done()
@@ -2537,9 +2704,6 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 					require.NoError(t, c.Context.Err(), "Run must still be live when independent timeout fires")
 					<-c.Context.Done()
 					time.Sleep(35 * time.Millisecond)
-					if mode == "privateWrapped" {
-						return fmt.Errorf("independent hook RPC budget: %w", localErr)
-					}
 					return localErr
 				}
 				<-c.Context.Done()
@@ -2549,14 +2713,8 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 					return denied
 				case "joinedError":
 					return errors.Join(c.Context.Err(), denied)
-				case "policyJoin":
-					return errors.Join(fmt.Errorf("RPC timeout: %w", c.Context.Err()), denied)
 				case "cancel":
 					return context.Canceled
-				case "policyTextWrap":
-					return fmt.Errorf("policy denied: %w", c.Context.Err())
-				case "doubleDeadline":
-					return errors.Join(c.Context.Err(), context.DeadlineExceeded)
 				default:
 					return c.Context.Err()
 				}
@@ -2569,8 +2727,11 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 				close(done)
 				return nil, nil
 			})
-			work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			work := function.NewFunctionTool(func(toolCtx context.Context, _ struct{}) (string, error) {
 				workCalls.Add(1)
+				if mode == "twiceOnFirstWriteFallback" || mode == "explicitCancelPreEmit" {
+					<-toolCtx.Done()
+				}
 				return "ok", nil
 			}, function.WithName("work"))
 			m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
@@ -2598,7 +2759,17 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 			r := NewRunner("deadline-contract", a, WithSessionService(svc))
 			defer r.Close()
 
-			runCtx, cancelRun := context.WithTimeout(outer, 160*time.Millisecond)
+			var runCtx context.Context
+			var cancelRun context.CancelFunc
+			if mode == "explicitCancelPreEmit" {
+				runCtx, cancelRun = context.WithCancel(outer)
+				go func() {
+					time.Sleep(40 * time.Millisecond)
+					cancelRun()
+				}()
+			} else {
+				runCtx, cancelRun = context.WithTimeout(outer, 160*time.Millisecond)
+			}
 			defer cancelRun()
 			ch, err := r.Run(runCtx, "u", "s", model.NewUserMessage("Q1"))
 			require.NoError(t, err)
@@ -2607,12 +2778,6 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 			case <-done:
 			case <-outer.Done():
 				t.Fatal("AfterAgent did not return")
-			}
-
-			if mode == "lateReentryAfterRevoke" {
-				require.NotNil(t, savedCtx)
-				lateErr := svc.AppendEvent(savedCtx, savedSess, savedEvt)
-				require.ErrorIs(t, lateErr, sessionhook.ErrAppendAttemptRevoked)
 			}
 
 			s, err := svc.GetSession(outer, session.Key{AppName: "deadline-contract", UserID: "u", SessionID: "s"})
@@ -2626,14 +2791,20 @@ func TestRunner_InterruptDeadlineRetryContract(t *testing.T) {
 			require.EqualValues(t, 1, workCalls.Load())
 			require.Len(t, m.snapshot(), 1)
 			switch mode {
-			case "policyDenied", "joinedError", "policyJoin", "cancel", "privateLive":
-				require.EqualValues(t, 1, attempts.Load())
-				require.Empty(t, ids, "non-deadline or live-run rejection must not be retried")
+			case "explicitCancelPreEmit":
+				require.Zero(t, attempts.Load())
+				require.Empty(t, ids, "explicit cancellation must not trigger deadline fallback")
 			case "nestedAppend":
 				require.EqualValues(t, 2, attempts.Load())
 				require.Len(t, ids, 1, "nested same-event append must not trigger duplicate fallback")
+			case "twiceOnFirstWriteFallback":
+				require.EqualValues(t, 1, attempts.Load())
+				require.Len(t, ids, 1, "single-entry probe must block duplicate next() on first-write fallback")
+				gotErr, _ := duplicateErr.Load().(error)
+				require.ErrorIs(t, gotErr, sessionhook.ErrAppendAttemptAlreadyEntered)
 			default:
-				require.Len(t, ids, 1, "logical tool result must be stored exactly once")
+				require.EqualValues(t, 1, attempts.Load(), "B1 must never invoke AppendEvent a second time after first call")
+				require.Empty(t, ids, "aborted or rejected AppendEvent must not be retried under B1")
 			}
 		})
 	}

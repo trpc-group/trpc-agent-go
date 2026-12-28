@@ -2236,11 +2236,13 @@ func cloneStringMap(src map[string]string) map[string]string {
 // overlapping model call).
 //
 // This option does not cancel the enclosing Run. Once enabled, even when no
-// user message is enqueued, required history persistence failures, OnEvent
-// plugin errors or panics on required events (including OutputKey state
-// updates and active deadline fallback), or stripped/corrupted required
-// history stop further inference instead of silently continuing or falling
-// back to unredacted payloads.
+// user message is enqueued, required persistence failures, OnEvent plugin
+// errors or panics on required events (including OutputKey state updates and
+// active-mode deadline fallback), or invalid required history stop further
+// inference instead of silently continuing or falling back to unredacted
+// payloads. When the enclosing Run expires after a tool completes, active
+// fallback attempts one bounded first write only if storage has not yet been
+// called; once AppendEvent has been called, it is not retried on timeout.
 func WithInterruptOnUserMessage(enabled bool) Option {
 	return func(opts *Options) {
 		opts.interruptOnUserMessage = enabled

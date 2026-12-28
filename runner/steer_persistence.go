@@ -301,16 +301,17 @@ func (r *runner) applyEventPluginsStrict(
 	return updated, nil
 }
 
-// persistActiveFallbackEvent handles active-steering deadline fallback
-// persistence using Runner's shared per-Run deduper. It enforces:
+// persistActiveFallbackEvent handles active-steering deadline first-write
+// fallback persistence using Runner's shared per-Run deduper (B1). It enforces:
 //  1. Settled-outcome short-circuiting before claiming plugin snapshots so
 //     confirmed successes return nil and terminal failures stay terminal.
 //  2. Pre-plugin expectation freezing, single-flight plugin ownership, and
 //     post-plugin snapshot validation (never persisting unredacted or corrupted
 //     payloads even when plugins mutate rawEvent in place).
-//  3. B2/B1 persistence arbitration plus pre-append ID collision check,
-//     pre-final hook validation, and post-append readback before settling the
-//     deduper as persisted.
+//  3. Exclusive first-write ownership via the shared deduper (no second
+//     AppendEvent call once primary persistence has invoked storage), plus
+//     pre-append ID collision check, pre-final hook validation, and post-append
+//     readback before settling the deduper as persisted.
 func (r *runner) persistActiveFallbackEvent(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -458,6 +459,13 @@ func (r *runner) executeActiveFallbackAppend(
 	appendCtx = sessionhook.WithAppendAttemptProbe(appendCtx, fallbackProbe)
 	appendErr = r.sessionService.AppendEvent(appendCtx, persistSession, evt)
 	finishRunnerLatencySpan(appendSpan, appendStarted, appendErr)
+	if valErr := fallbackProbe.ValidationErr(); valErr != nil {
+		if appendErr != nil && !errors.Is(appendErr, valErr) {
+			appendErr = errors.Join(valErr, appendErr)
+		} else {
+			appendErr = valErr
+		}
+	}
 	if appendErr == nil {
 		appendErr = verifyFallbackAppendOutcome(
 			fallbackProbe,
@@ -578,33 +586,6 @@ func restoreFallbackEventMetadata(
 	}
 }
 
-// isPureDeadlineError reports whether err is a non-empty error tree whose
-// leaves are exclusively context.DeadlineExceeded. Business errors,
-// context.Canceled, and errors.Join trees containing any independent error
-// return false so active steering never retries non-deadline rejections.
-func isPureDeadlineError(err error) bool {
-	if err == context.DeadlineExceeded {
-		return true
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		hasChild := false
-		for _, child := range multi.Unwrap() {
-			if child == nil {
-				continue
-			}
-			hasChild = true
-			if !isPureDeadlineError(child) {
-				return false
-			}
-		}
-		return hasChild
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return isPureDeadlineError(wrapped)
-	}
-	return false
-}
-
 type steerPersistPolicyKey struct{}
 
 type steerPersistPolicy struct {
@@ -641,14 +622,11 @@ func steerPersistPolicyFromContext(ctx context.Context) steerPersistPolicy {
 	return p
 }
 
-// appendEventWithSteerProbe invokes SessionService.AppendEvent. In active
-// steering mode it attaches a single-use B2 AppendAttemptProbe bound to
-// (persistSession, persistEvent) so failures report retryable=true ONLY when
-// the Run deadline has expired, the returned error chain is purely
-// context.DeadlineExceeded, AND the public hook chain exited cleanly without
-// entering final storage or re-entering on the same event (with late next()
-// and same-context re-entry revoked). Any missing probe, entered final,
-// re-entry, or non-deadline error degrades safely to retryable=false (B1).
+// appendEventWithSteerProbe invokes SessionService.AppendEvent. Under active
+// steering (B1), once AppendEvent has been called, any failure or timeout is
+// terminal (retryable=false) so the framework never invokes storage a second
+// time for the same logical event. Pre-final validation rejections recorded by
+// the hook probe always take precedence over outer errors or timeouts.
 func (r *runner) appendEventWithSteerProbe(
 	ctx context.Context,
 	appendCtx context.Context,
@@ -675,18 +653,17 @@ func (r *runner) appendEventWithSteerProbe(
 	}
 	probedCtx := sessionhook.WithAppendAttemptProbe(appendCtx, probe)
 	err = r.sessionService.AppendEvent(probedCtx, persistSession, persistEvent)
-	if err == nil {
-		if valErr := probe.ValidationErr(); valErr != nil {
-			return false, valErr
+	if valErr := probe.ValidationErr(); valErr != nil {
+		if err != nil && !errors.Is(err, valErr) {
+			return false, errors.Join(valErr, err)
 		}
-		if policy.requireFinalEntry && probe.Observed() && !probe.EnteredFinal() {
-			return false, fmt.Errorf("required event skipped by session hook: %s", persistEvent.ID)
-		}
-		return false, nil
+		return false, valErr
 	}
-	runExpired := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	if runExpired && isPureDeadlineError(err) && probe.TryRevokeAfterAbort() {
-		return true, err
+	if err != nil {
+		return false, err
 	}
-	return false, err
+	if policy.requireFinalEntry && probe.Observed() && !probe.EnteredFinal() {
+		return false, fmt.Errorf("required event skipped by session hook: %s", persistEvent.ID)
+	}
+	return false, nil
 }

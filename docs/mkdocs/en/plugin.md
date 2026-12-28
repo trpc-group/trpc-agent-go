@@ -343,13 +343,12 @@ Some “after” hooks can override:
   default deadline-fallback behavior).
 - When active steering (`llmagent.WithInterruptOnUserMessage(true)`) is enabled
   on a Runner-managed `LLMAgent`, `OnEvent` errors or panics on required events
-  (initial/seeded inputs, model, tool, queued user, interrupted drafts,
-  `model.interrupted`, `WithOutputKey` state updates, and active-mode deadline
-  fallback persistence) **fail closed** even when no user message is enqueued:
+  (initial inputs, model, tool, queued user, interrupted drafts,
+  `model.interrupted`, `WithOutputKey` state updates, and active-mode first-write
+  deadline fallback) **fail closed** even when no user message is enqueued:
   inference stops and Runner never falls back to persisting the unredacted
-  original event. For the active-mode Run-deadline fallback retry contract
-  (Scheme A `%w` vs `errors.Join` examples) and `AppendEventHook` boundaries,
-  see the [Steering guide](steering.md).
+  original event. For Run-deadline persistence semantics and extension
+  boundaries, see the [Steering guide](steering.md).
 
 ### Concurrency (important)
 

@@ -364,7 +364,7 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 
 - agent/model/tool 回调返回 error 会让本次运行失败（错误返回给调用方）。
 - 默认模式下，`OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件（包括超时兜底持久化时的默认回退行为）。
-- 当 Runner 管理的 `LLMAgent` 开启主动插话（`llmagent.WithInterruptOnUserMessage(true)`）时，即使本次 Run 未入队任何插话，关键事件（含本轮必需初始输入、`WithMessages` 导入历史、模型/工具/消费用户消息/中断草稿/`model.interrupted`/`WithOutputKey` 状态事件及主动模式超时兜底持久化）上的 `OnEvent` 返回 error 或 panic 都会采用 **fail-closed** 策略：停止继续推理并让本次运行失败，不会回退写入未经插件处理的原始事件内容。关于主动模式 Run 到期补写的“方案 A”（`%w` 与 `errors.Join` 区分纯到期与独立业务错误）及 `AppendEventHook` 契约示例，详见 [运行中插话指南（Steering）](steering.md)。
+- 当 Runner 管理的 `LLMAgent` 开启主动插话（`llmagent.WithInterruptOnUserMessage(true)`）时，即使本次 Run 未入队任何插话，关键事件（含本轮必需初始输入、模型/工具/消费用户消息/中断草稿/`model.interrupted`/`WithOutputKey` 状态事件及主动模式到期首次写入兜底）上的 `OnEvent` 返回 error 或 panic 都会采用 **fail-closed** 策略：停止继续推理并让本次运行失败，不会回退写入未经插件处理的原始事件内容。关于主动模式的到期保存语义与扩展边界，详见 [运行中插话指南（Steering）](steering.md)。
 
 ### 并发（很重要）
 
