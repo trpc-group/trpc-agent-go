@@ -25,6 +25,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/runoutcome"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -1898,6 +1899,132 @@ func TestRunner_InterruptPluginRejectingFinalErrorReportsFailedOutcome(t *testin
 			if mode == "directReject" || mode == "rejectAllErrors" || mode == "rejectAnswerAndErrors" {
 				require.NotContains(t, combined, pluginErrText)
 				require.Equal(t, []string{model.ErrorTypeFlowError + "/event processing failed"}, errorsSeen)
+			}
+		})
+	}
+}
+
+func TestRunner_InterruptPluginCancelVsFailureAttribution(t *testing.T) {
+	for _, mode := range []string{
+		"managed",
+		"explicit",
+		"timeout",
+		"wrapped",
+		"local",
+		"independent",
+		"joined",
+		"errorEventOnCancel",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			parent, stop := context.WithTimeout(context.Background(), 4*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancelCause(parent)
+			defer cancel(nil)
+
+			entered := make(chan struct{})
+			mdl := &steerValidationScriptedModel{
+				name: "stop-attr",
+				onRequest: func(_ int32, _ *model.Request) *model.Response {
+					if mode == "errorEventOnCancel" {
+						return &model.Response{
+							ID:     "answer",
+							Done:   true,
+							Object: model.ObjectTypeChatCompletion,
+							Error: &model.ResponseError{
+								Type:    model.ErrorTypeAPIError,
+								Message: "RAW_ERR_ON_CANCEL",
+							},
+						}
+					}
+					return interruptFinal("answer", "ok")
+				},
+			}
+			p := &testPlugin{name: "observer", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(c context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.Response == nil || e.IsRunnerCompletion() {
+						return e, nil
+					}
+					if e.Response.ID != "answer" && e.Error == nil {
+						return e, nil
+					}
+					if e.Response.ID == "answer" {
+						close(entered)
+						if mode == "local" {
+							return nil, context.Canceled
+						}
+						<-c.Done()
+						switch mode {
+						case "independent":
+							return nil, errors.New("independent plugin error")
+						case "joined":
+							return nil, errors.Join(c.Err(), errors.New("independent joined error"))
+						case "wrapped":
+							return nil, fmt.Errorf("layer2: %w", fmt.Errorf("layer1: %w", c.Err()))
+						default:
+							return nil, c.Err()
+						}
+					}
+					// Reject any follow-up FlowError when testing failure attribution.
+					return nil, errors.New("reject follow-up")
+				})
+			}}
+
+			ag := llmagent.New(
+				"a",
+				llmagent.WithModel(mdl),
+				llmagent.WithInterruptOnUserMessage(true),
+			)
+			r := NewRunner("app-stop-attr", ag, WithPlugins(p), WithExecutionTraceEnabled(true))
+			defer r.Close()
+
+			opts := []agent.RunOption{agent.WithRequestID("req-stop")}
+			if mode == "timeout" {
+				opts = append(opts, agent.WithMaxRunDuration(150*time.Millisecond))
+			}
+			ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("hi"), opts...)
+			require.NoError(t, err)
+			select {
+			case <-entered:
+			case <-parent.Done():
+				t.Fatal("plugin never observed answer event")
+			}
+
+			switch mode {
+			case "managed", "wrapped", "independent", "joined", "errorEventOnCancel":
+				require.True(t, r.(ManagedRunner).Cancel("req-stop"))
+			case "explicit":
+				cancel(runoutcome.ErrExplicitCancel)
+			}
+
+			var signals []string
+			var final *event.Event
+			for e := range ch {
+				if e.IsRunnerCompletion() {
+					require.Nil(t, final)
+					final = e
+				}
+				if e.Response != nil && e.Error != nil {
+					signals = append(signals, e.Error.Type+"/"+e.Error.Message)
+				}
+			}
+			require.NotNil(t, final)
+			require.NotNil(t, final.ExecutionTrace)
+
+			switch mode {
+			case "managed", "explicit", "timeout", "wrapped":
+				require.Empty(t, signals)
+				require.Equal(t, "incomplete", string(final.ExecutionTrace.Status))
+				if mode == "explicit" {
+					require.NotNil(t, final.RunOutcome)
+					require.Equal(t, event.RunOutcomeStatusCancelled, final.RunOutcome.Status)
+				}
+				if mode == "timeout" {
+					require.NotNil(t, final.RunOutcome)
+					require.Equal(t, event.RunOutcomeStatusTimedOut, final.RunOutcome.Status)
+				}
+			default:
+				require.Equal(t, []string{model.ErrorTypeFlowError + "/event processing failed"}, signals)
+				require.Equal(t, "failed", string(final.ExecutionTrace.Status))
 			}
 		})
 	}

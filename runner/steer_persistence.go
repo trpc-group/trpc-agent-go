@@ -234,7 +234,7 @@ func (r *runner) applyPluginsForLoopEvent(
 	if !steerReceipt.needsPersistence {
 		agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
 		if callErr != nil {
-			loop.steerPluginRejected = true
+			recordSteerPluginRejection(ctx, loop, agentEvent, callErr)
 			return nil, false
 		}
 		if !steerReceipt.accept(agentEvent) {
@@ -248,7 +248,7 @@ func (r *runner) applyPluginsForLoopEvent(
 	rec, owner, cachedSnap, pluginErr := deduper.claimPlugin(ctx, steerReceipt.id)
 	if !owner {
 		if pluginErr != nil {
-			loop.steerPluginRejected = true
+			recordSteerPluginRejection(ctx, loop, agentEvent, pluginErr)
 			steer.Fail(loop.invocation, pluginErr)
 			return nil, false
 		}
@@ -273,7 +273,7 @@ func (r *runner) applyPluginsForLoopEvent(
 
 	agentEvent, callErr := r.applyEventPluginsWithLatencySpanResult(ctx, loop.invocation, agentEvent, traceDetails)
 	if callErr != nil {
-		loop.steerPluginRejected = true
+		recordSteerPluginRejection(ctx, loop, agentEvent, callErr)
 		deduper.finishPlugin(steerReceipt.id, rec, nil, callErr)
 		finished = true
 		return nil, false
@@ -701,4 +701,51 @@ func (r *runner) appendEventWithSteerProbe(
 		return false, fmt.Errorf("required event skipped by session hook: %s", persistEvent.ID)
 	}
 	return false, nil
+}
+
+// recordSteerPluginRejection marks that an active-mode OnEvent rejection
+// requires a generic completion failure signal if no visible terminal error is
+// emitted before the run closes. A normal event whose plugin only echoes the
+// ending Run context's cancellation or deadline keeps the Run's cancel/timeout
+// outcome ("incomplete") instead of reporting a synthetic plugin failure.
+func recordSteerPluginRejection(
+	ctx context.Context,
+	loop *eventLoopContext,
+	evt *event.Event,
+	err error,
+) {
+	if loop == nil {
+		return
+	}
+	hasEventError := evt != nil && evt.Response != nil && evt.Error != nil
+	if !hasEventError && ctx != nil && isPureRunContextError(err, ctx.Err()) {
+		return
+	}
+	loop.steerPluginRejected = true
+}
+
+func isPureRunContextError(err, runCtxErr error) bool {
+	if err == nil || runCtxErr == nil {
+		return false
+	}
+	if err == runCtxErr {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		hasChild := false
+		for _, child := range multi.Unwrap() {
+			if child == nil {
+				continue
+			}
+			hasChild = true
+			if !isPureRunContextError(child, runCtxErr) {
+				return false
+			}
+		}
+		return hasChild
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureRunContextError(wrapped, runCtxErr)
+	}
+	return false
 }
