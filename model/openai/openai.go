@@ -1214,6 +1214,35 @@ func (m *Model) shouldBackfillReasoningContent(
 		(msg.Content != "" || len(msg.ContentParts) > 0 || len(msg.ToolCalls) > 0)
 }
 
+// convertToolMessageContent returns the content for a Chat Completions tool
+// message. Chat Completions tool messages accept text only. Text parts are
+// appended to Content in their original order, and unsupported parts are
+// dropped and reported in dropped.
+func convertToolMessageContent(msg model.Message) (string, []string) {
+	if len(msg.ContentParts) == 0 {
+		return msg.Content, nil
+	}
+	var content strings.Builder
+	content.WriteString(msg.Content)
+	var dropped []string
+	for _, part := range msg.ContentParts {
+		if part.Type == model.ContentTypeText && part.Text != nil &&
+			part.ContentRef == nil {
+			content.WriteString(*part.Text)
+			continue
+		}
+		label := string(part.Type)
+		if label == "" {
+			label = "unknown"
+		}
+		if part.ContentRef != nil {
+			label += "(content_ref)"
+		}
+		dropped = append(dropped, label)
+	}
+	return content.String(), dropped
+}
+
 // convertMessages converts our Message format to OpenAI's format.
 func (m *Model) convertMessages(messages []model.Message) []openai.ChatCompletionMessageParamUnion {
 	result := make([]openai.ChatCompletionMessageParamUnion, len(messages))
@@ -1255,10 +1284,17 @@ func (m *Model) convertMessages(messages []model.Message) []openai.ChatCompletio
 				OfAssistant: assistantMsg,
 			}
 		case model.RoleTool:
+			content, dropped := convertToolMessageContent(msg)
+			if len(dropped) > 0 {
+				log.Warnf(
+					"Chat Completions tool message only supports text; dropping %v from tool %q (tool_call_id %q)",
+					dropped, msg.ToolName, msg.ToolID,
+				)
+			}
 			result[i] = openai.ChatCompletionMessageParamUnion{
 				OfTool: &openai.ChatCompletionToolMessageParam{
 					Content: openai.ChatCompletionToolMessageParamContentUnion{
-						OfString: openai.String(msg.Content),
+						OfString: openai.String(content),
 					},
 					ToolCallID: msg.ToolID,
 				},

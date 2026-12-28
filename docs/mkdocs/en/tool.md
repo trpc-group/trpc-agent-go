@@ -527,9 +527,10 @@ resume.
 The [Responses API](https://developers.openai.com/api/docs/guides/function-calling#formatting-results)
 supports images in tool results; the adapter version and model provider must
 also support this capability. For Chat Completions, return text-only tool
-results. Mixed text and image results produce an empty tool response in the
-default flow: neither the text nor the image reaches the model, and no user
-message is injected automatically.
+results. Chat Completions tool messages accept text only. If a result mixes
+text with non-text parts, the text parts are sent in their original order and
+other parts are dropped with a warning; non-text parts never reach the model,
+and no user message is injected automatically.
 
 The following tool returns text and an image by ID. The application supplies
 `loadPNG`, which returns raw PNG bytes.
