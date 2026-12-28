@@ -11,3 +11,6 @@ package afteragent
 
 // PendingReplacement identifies an empty or partial custom response before OnEvent runs.
 const PendingReplacement = "internal.afteragent.pending_replacement"
+
+// DeliveryFailed marks an AfterAgent replacement that could not be sent.
+const DeliveryFailed = "internal.afteragent.delivery_failed"

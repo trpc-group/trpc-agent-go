@@ -31,14 +31,18 @@ const (
 type handoff struct {
 	targetID    string
 	replacement *model.Response
+	failed      bool
 	next        *handoff
 }
 
 // RecordHandoff links the source to the completed target and any further transfers.
 func RecordHandoff(source, target *agent.Invocation) {
+	_, failed := target.GetState(afteragent.DeliveryFailed)
 	replacement, _ := agent.GetStateValue[*model.Response](target, afteragent.PendingReplacement)
 	next, _ := agent.GetStateValue[*handoff](target, handoffKey)
-	source.SetState(handoffKey, &handoff{targetID: target.InvocationID, replacement: replacement, next: next})
+	source.SetState(handoffKey, &handoff{
+		targetID: target.InvocationID, replacement: replacement, failed: failed, next: next,
+	})
 }
 
 // PropagateSwarmHandoff links the swarm to its starting member only when
@@ -60,6 +64,9 @@ type Reply struct {
 // own reply. An empty entry means that reply superseded the target but was
 // filtered or incomplete.
 func FinalResponseEventID(source *agent.Invocation, replies map[string]Reply) string {
+	if _, failed := source.GetState(afteragent.DeliveryFailed); failed {
+		return ""
+	}
 	if _, pending := source.GetState(afteragent.PendingReplacement); pending {
 		return ""
 	}
@@ -67,7 +74,7 @@ func FinalResponseEventID(source *agent.Invocation, replies map[string]Reply) st
 	for ; link != nil; link = link.next {
 		reply, ok := replies[link.targetID]
 		// Only the replacement itself can supersede the draft, even if OnEvent returns a new event.
-		if link.replacement != nil && reply.Original != link.replacement {
+		if link.failed || (link.replacement != nil && reply.Original != link.replacement) {
 			return ""
 		}
 		if ok {

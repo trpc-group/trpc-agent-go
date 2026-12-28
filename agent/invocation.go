@@ -27,6 +27,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageoriginkey"
 	"trpc.group/trpc-go/trpc-agent-go/internal/structuredoutput"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
@@ -2102,7 +2103,14 @@ func EmitEvent(ctx context.Context, inv *Invocation, ch chan<- *event.Event,
 		e.Branch,
 		agentName,
 	)
-	return event.EmitEvent(ctx, ch, e)
+	err := event.EmitEvent(ctx, ch, e)
+	if err != nil && e.Response != nil {
+		// A callback context can expire while the outer run is still live.
+		if selected, ok := GetStateValue[afterAgentSelection](inv, afterAgentSelectionKey); ok && selected.response == e.Response {
+			inv.SetState(afteragent.DeliveryFailed, true)
+		}
+	}
+	return err
 }
 
 // GetAppendEventNoticeKey get append event notice key.

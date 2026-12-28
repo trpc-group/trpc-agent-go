@@ -2019,6 +2019,8 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		partial      bool
 		restore      bool
 		maskError    bool
+		editTransfer bool
+		failDelivery bool
 		clearChoices bool
 		rewriteID    bool
 		parallel     bool
@@ -2030,6 +2032,8 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		{name: "output key", targetOption: llmagent.WithOutputKey("price"), want: "quote"},
 		{name: "planner", targetOption: llmagent.WithPlanner(builtin.New(builtin.Options{})), want: "quote"},
 		{name: "chained transfer", nested: true, want: "quote"},
+		{name: "rewritten transfer notice", editTransfer: true, want: "quote"},
+		{name: "rewritten chained notices", editTransfer: true, nested: true, messagesOnly: true, want: "quote"},
 		{name: "intermediate summary", nested: true, replace: "manager", want: "approved"},
 		{name: "target revision", replace: "sales", want: "approved"},
 		{name: "rewritten target revision", replace: "sales", rewriteID: true, want: "approved"},
@@ -2048,6 +2052,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		{name: "partial intermediate revision", nested: true, replace: "manager", partial: true},
 		{name: "partial root revision", replace: "root", partial: true},
 		{name: "plugin masks terminal error", replace: "sales", maskError: true},
+		{name: "undelivered target revision", replace: "sales", failDelivery: true},
+		{name: "undelivered intermediate revision", nested: true, replace: "manager", failDelivery: true},
+		{name: "undelivered root revision", replace: "root", failDelivery: true},
 		{name: "visible revision after empty reply", targetOption: emptyRevision, replace: "sales", want: "approved"},
 		{name: "empty intermediate summary", nested: true, replace: "manager", empty: true},
 		{name: "empty root summary", replace: "root", empty: true, messagesOnly: true},
@@ -2058,7 +2065,7 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 			var original *event.Event
 			var maskedError bool
 			hooks := &testPlugin{name: "review", reg: func(r *plugin.Registry) {
-				r.AfterAgent(func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+				r.AfterAgent(func(ctx context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
 					if args.Invocation.AgentName != tc.replace {
 						return nil, nil
 					}
@@ -2066,6 +2073,11 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 						return nil, errors.New("target failed")
 					}
 					revision := response(model.NewAssistantMessage("approved"))
+					if tc.failDelivery {
+						expired, cancel := context.WithCancel(ctx)
+						cancel()
+						return &agent.AfterAgentResult{Context: expired, CustomResponse: revision}, nil
+					}
 					revision.Object = "" // Filtered in messages-only mode.
 					revision.Done = !tc.unfinished && !tc.partial
 					revision.IsPartial = tc.partial
@@ -2079,6 +2091,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 					if e.IsRunnerCompletion() {
 						original = e
 						return e, event.SetExtension(e, "test", true)
+					}
+					if tc.editTransfer && e.Response != nil && e.Object == model.ObjectTypeTransfer {
+						return event.NewResponseEvent(e.InvocationID, e.Author, &model.Response{Object: model.ObjectTypeStateUpdate}), nil
 					}
 					if tc.maskError && e.IsTerminalError() {
 						maskedError = true
