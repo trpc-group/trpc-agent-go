@@ -50,3 +50,15 @@ bash examples/steer/smoke.sh --env-file /path/to/provider.sh --repeat 3 --timeou
   ```bash
   (cd examples && go test -race ./steer/...)
   ```
+
+## 排队模式 vs 主动模式 A/B 性能对比脚本
+
+在仓库根目录执行 7 类场景的交替 A/B 延迟与浪费开销对比（覆盖 `stream_long`、`before_nonstream`、`before_stream`、`preflight_rebuild`、`tool_before_admission`、`tool_after_admission`、`no_steer_baseline`）：
+
+```bash
+bash examples/steer/benchmark.sh --env-file /path/to/provider.sh --rounds 3 --warmup 1 --timeout 120s
+```
+
+- 脚本先做预热，随后在奇偶轮调换排队/主动运行顺序以抵消服务波动，固定 `temperature=0`，对日志中的凭据自动脱敏，并在输出目录生成 Markdown 汇总表（`report.md`）和 JSON 结果（`results.json`）。
+- 可通过 `--scenarios stream_long,preflight_rebuild` 指定子集运行。
+- 实测参考数据及本地确定性框架微基准见[插话指南第 11 节](../../docs/mkdocs/zh/steering.md#steering-performance)。

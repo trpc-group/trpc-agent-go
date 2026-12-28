@@ -2,7 +2,7 @@
 
 Users can add or correct instructions during a Run. By default, new messages wait for the next round. To respond during generation, set `llmagent.WithInterruptOnUserMessage(true)` on a Runner-managed non-graph `LLMAgent`. This works with streaming and non-streaming requests and with channel-based and iterator-based models.
 
-[Enable steering](#enable-steering) · [Handle errors](#steering-errors) · [Save tool results after a timeout](#tool-result-timeout) · [Scenarios and examples](#steering-examples)
+[Enable steering](#enable-steering) · [Handle errors](#steering-errors) · [Save tool results after a timeout](#tool-result-timeout) · [Scenarios and examples](#steering-examples) · [Performance comparison](#steering-performance)
 
 ---
 
@@ -355,3 +355,51 @@ go run ./cancel -check
 ```
 
 Compare the two `tool_batch` commands. The first sends a correction before acceptance so the model can revise its plan. The second sends it while tools run, so all three results precede the new input in the next round. Try `go run ./chat` for interactive steering.
+
+---
+
+<a id="steering-performance"></a>
+
+## 11. Performance and latency: queued vs active mode
+
+Performance splits cleanly into two layers: **user-perceived correction latency and avoided work on a real LLM**, and **steady-state framework overhead measured locally without network jitter**.
+
+### 11.1 Real-provider A/B comparison
+
+The measurements below were collected with `examples/steer/benchmark.sh --rounds 3 --warmup 1` against one OpenAI-compatible real model. After 1 warmup run, each scenario ran 3 **alternating A/B rounds** (swapping queued/active order on odd and even rounds) with `temperature=0`, `max_tokens=4096`, and a fresh session per run. Values are medians across 3 rounds.
+
+| Scenario | Mode | Enqueue → Consumed | Enqueue → New TTFT | Total Run | Wasted Output After Enqueue | Model Reqs | Tools Run | Last Prompt Tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stream_long` (80-item list stream, steer on 1st delta) | Queued / Active | `2,061 ms` / **`0 ms`** | `4,227 ms` / **`2,871 ms`** (-32%) | `15,781 ms` / **`11,235 ms`** | `2,133 B` / **`0 B`** | `2` / `2` | `0` / `0` | `576` / **`79`** (-86%) |
+| `before_nonstream` (steer right after HTTP send, non-streaming) | Queued / Active | `11,540 ms` / **`0 ms`** | `19,846 ms` / **`3,898 ms`** (**5.1× faster**) | `19,890 ms` / **`3,966 ms`** (**5.0× faster**) | `2,082 B` / **`0 B`** | `2` / `2` | `0` / `0` | `574` / **`79`** (-86%) |
+| `before_stream` (steer right after HTTP send, streaming) | Queued / Active | `10,992 ms` / **`0 ms`** | `15,917 ms` / **`3,364 ms`** (**4.7× faster**) | `16,163 ms` / **`3,517 ms`** (**4.6× faster**) | `2,074 B` / **`0 B`** | `2` / `2` | `0` / `0` | `577` / **`79`** (-86%) |
+| `preflight_rebuild` (steer during model selection) | Queued / Active | `10,005 ms` / **`0 ms`** | `12,494 ms` / **`2,432 ms`** (**5.1× faster**) | `12,594 ms` / **`2,527 ms`** (**5.0× faster**) | `2,119 B` / **`0 B`** | **`2` / `1`** (-50%) | `0` / `0` | `583` / **`91`** (-84%) |
+| `tool_before_admission` (steer in `AfterModel` before `[A, B]` commit) | Queued / Active | `601 ms` / **`0 ms`** | `3,178 ms` / `4,334 ms` | `5,264 ms` / `5,266 ms` | `0 B` / `0 B` | `2` / `3` (replan) | **`2 (A, B)` / `1 (A only)`** | `383` / `581` |
+| `tool_after_admission` (steer while accepted parallel `[A, B]` runs) | Queued / Active | `300 ms` / `301 ms` | `6,293 ms` / `3,902 ms` | `7,920 ms` / `5,215 ms` | `0 B` / `0 B` | `2` / `2` | `2` / `2` | `323` / `323` |
+| `no_steer_baseline` (normal single turn, no steering) | Queued / Active | — | — | `4,645 ms` / `3,231 ms` | `0 B` / `0 B` | `1` / `1` | `0` / `0` | `48` / `48` |
+
+Key takeaways:
+
+- **Interruptible windows (`stream_long`, `before_nonstream`, `before_stream`, `preflight_rebuild`)**: Active mode consumes `Q2` in milliseconds instead of waiting for `M₁` to finish generating thousands of discarded bytes. Total run time drops **78%–80%** for pre-response and preflight corrections, and with default draft discarding, `M₂` no longer carries the verbose `R₁`, shrinking final prompt tokens by **84%–86%**.
+- **Pre-admission tool replanning (`tool_before_admission`)**: Active mode prevents unwanted tool `B` from running (`B=0`) at the cost of one replanning round-trip (`3` vs `2` model requests). When skipped tools are slow or carry side effects, active mode wins on both latency and safety.
+- **Protected windows and no-steer baseline (`tool_after_admission`, `no_steer_baseline`)**: Both modes wait identically for accepted tool batches (`300 ms` vs `301 ms`), and total latency differences fall within provider variance.
+- **Billing note**: When a client cancels an in-flight HTTP request, providers usually omit trailing `usage` for the cancelled stream and may still bill tokens generated prior to disconnect. `Wasted Output After Enqueue` and `Last Prompt Tokens` measure avoided client-side generation and downstream prompt savings. Absolute timings vary by model speed and network conditions; reproduce on your own provider with `bash examples/steer/benchmark.sh --env-file /path/to/provider.sh --rounds 3`.
+
+### 11.2 Local deterministic framework overhead
+
+To isolate framework cost from network jitter, the benchmarks below run locally with an in-memory session service and scripted model (Linux amd64, `GOMAXPROCS=4`, median of 3 runs):
+
+| Local Benchmark | Queued (default) | Active | Overhead |
+| --- | ---: | ---: | ---: |
+| `BenchmarkRunner_ActiveSteeringOverhead/single_turn_20_chunks` (no steering) | `0.170 ms/op` (`127.5 KB`, `1,196 allocs`) | `0.212 ms/op` (`147.3 KB`, `1,487 allocs`) | **`+43 µs/op`** |
+| `BenchmarkRunner_ActiveSteeringOverhead/tool_round_20_chunks` (no steering) | `0.308 ms/op` (`239.8 KB`, `1,908 allocs`) | `0.392 ms/op` (`271.6 KB`, `2,349 allocs`) | **`+84 µs/op`** |
+| `BenchmarkInterruptStream/chunks=1000` | `1.29 ms/op` (`1.64 MB`, `15,504 allocs`) | `1.91 ms/op` (`1.75 MB`, `19,521 allocs`) | `+0.62 µs/chunk` |
+| `BenchmarkInterruptStream/chunks=4000` | `7.56 ms/op` (`6.56 MB`, `63,508 allocs`) | `9.04 ms/op` (`7.01 MB`, `79,525 allocs`) | `+0.37 µs/chunk` (`O(1)` context depth) |
+| Seeded initial history import (`1,200` messages) | `31.2 ms` | `34.1 ms` | `+2.9 ms` (`~1.09×`) |
+
+Compared to typical 1–10 s LLM round-trips, the tens-of-microseconds steady-state overhead of enabling active steering is negligible. Reproduce locally without API keys:
+
+```bash
+go test -run '^$' -bench '^BenchmarkRunner_ActiveSteeringOverhead$' -benchmem -count=3 ./runner
+go test -run '^$' -bench '^BenchmarkInterruptStream$' -benchmem -count=3 ./internal/flow/llmflow
+```

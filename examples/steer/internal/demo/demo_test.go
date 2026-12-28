@@ -35,8 +35,8 @@ func TestModelSelectionAndValidation(t *testing.T) {
 	if err != nil || c.model != "existing" {
 		t.Fatalf("config: %+v %v", c, err)
 	}
-	c, err = parse([]string{"-model", "explicit", "-calls", "2", "-per-call", "-before-admission"})
-	if err != nil || c.model != "explicit" || c.calls != 2 || !c.perCall || !c.beforeAdmission {
+	c, err = parse([]string{"-model", "explicit", "-calls", "2", "-per-call", "-before-admission", "-no-steer", "-bench-prompt", "-temperature", "0"})
+	if err != nil || c.model != "explicit" || c.calls != 2 || !c.perCall || !c.beforeAdmission || !c.noSteer || !c.benchPrompt || c.temperature != 0 {
 		t.Fatalf("config: %+v %v", c, err)
 	}
 	for _, args := range [][]string{{"-calls", "0"}, {"-calls", "4"}, {"-timeout", "0s"}} {

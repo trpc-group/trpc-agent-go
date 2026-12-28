@@ -171,3 +171,22 @@ bash examples/steer/smoke.sh --env-file /path/to/provider.sh --repeat 3 --timeou
   ```bash
   (cd examples && go test -race ./steer/...)
   ```
+
+### Queued vs Active A/B Performance Benchmark
+
+Run the alternating A/B latency and wasted-work benchmark across 7 scenarios
+(`stream_long`, `before_nonstream`, `before_stream`, `preflight_rebuild`,
+`tool_before_admission`, `tool_after_admission`, `no_steer_baseline`):
+
+```bash
+bash examples/steer/benchmark.sh --env-file /path/to/provider.sh --rounds 3 --warmup 1 --timeout 120s
+```
+
+- Odd/even rounds swap queued vs active execution order to reduce provider load
+  drift, pin `temperature=0`, and report median `(min-max)` across rounds in
+  both Markdown (`report.md`) and JSON (`results.json`) with credentials
+  redacted.
+- Pass `--scenarios stream_long,preflight_rebuild` to benchmark a subset.
+- See Section 11 of the [steering guide](../../docs/mkdocs/en/steering.md#steering-performance)
+  for sample real-provider measurements and local deterministic framework
+  benchmarks.

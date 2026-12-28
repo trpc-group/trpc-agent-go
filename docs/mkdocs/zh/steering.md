@@ -2,7 +2,7 @@
 
 用户可以在一次 Run 中途追加要求或更正指令。默认情况下，新消息排队等到下一轮。若要让模型在生成期间就响应更正，请在 Runner 管理的非 Graph `LLMAgent` 上设置 `llmagent.WithInterruptOnUserMessage(true)`。流式和非流式调用均适用，支持 channel 和迭代器两类模型接口。
 
-[接入代码](#enable-steering) · [错误处理](#steering-errors) · [超时后如何保存工具结果](#tool-result-timeout) · [场景与示例](#steering-examples)
+[接入代码](#enable-steering) · [错误处理](#steering-errors) · [超时后如何保存工具结果](#tool-result-timeout) · [场景与示例](#steering-examples) · [性能对比](#steering-performance)
 
 ---
 
@@ -357,3 +357,51 @@ go run ./cancel -check
 ```
 
 对比两条 `tool_batch` 命令。第一条在框架接受工具请求前插话，模型可以重新选择工具。第二条在工具执行期间插话，三项结果都会先于新消息进入下一轮。运行 `go run ./chat` 可以交互式体验插话。
+
+---
+
+<a id="steering-performance"></a>
+
+## 11. 性能与延迟对比：排队模式 vs 主动模式
+
+开启主动模式后，性能表现分为两层：**真实模型场景下的纠偏响应与浪费开销**，以及**剥离网络波动后的框架本地开销**。
+
+### 11.1 真实模型场景 A/B 对比
+
+以下数据使用仓库内的 `examples/steer/benchmark.sh --rounds 3 --warmup 1` 在同一 OpenAI 兼容真实模型上实测得出。每类场景执行 1 次预热后进行 3 轮**交替配对**（奇偶轮调换排队/主动顺序），固定 `temperature=0`、`max_tokens=4096`，每次运行使用独立会话，下表取 3 轮中位数。
+
+| 场景 | 模式 | 入队→消费 | 入队→新回答首字 | 整次 Run 耗时 | 入队后无效输出 | 模型调用 | 工具执行 | 末轮输入 Token |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stream_long`（80 条长清单流式生成，首段触发 `Q2`） | 排队 / 主动 | `2,061 ms` / **`0 ms`** | `4,227 ms` / **`2,871 ms`**（-32%） | `15,781 ms` / **`11,235 ms`** | `2,133 B` / **`0 B`** | `2` / `2` | `0` / `0` | `576` / **`79`**（-86%） |
+| `before_nonstream`（非流式首包前触发 `Q2`） | 排队 / 主动 | `11,540 ms` / **`0 ms`** | `19,846 ms` / **`3,898 ms`**（**5.1× 提速**） | `19,890 ms` / **`3,966 ms`**（**5.0× 提速**） | `2,082 B` / **`0 B`** | `2` / `2` | `0` / `0` | `574` / **`79`**（-86%） |
+| `before_stream`（流式首包前触发 `Q2`） | 排队 / 主动 | `10,992 ms` / **`0 ms`** | `15,917 ms` / **`3,364 ms`**（**4.7× 提速**） | `16,163 ms` / **`3,517 ms`**（**4.6× 提速**） | `2,074 B` / **`0 B`** | `2` / `2` | `0` / `0` | `577` / **`79`**（-86%） |
+| `preflight_rebuild`（选模型准备期触发 `Q2`） | 排队 / 主动 | `10,005 ms` / **`0 ms`** | `12,494 ms` / **`2,432 ms`**（**5.1× 提速**） | `12,594 ms` / **`2,527 ms`**（**5.0× 提速**） | `2,119 B` / **`0 B`** | **`2` / `1`**（-50%） | `0` / `0` | `583` / **`91`**（-84%） |
+| `tool_before_admission`（`AfterModel` 接受 `[A, B]` 前改只要 `A`） | 排队 / 主动 | `601 ms` / **`0 ms`** | `3,178 ms` / `4,334 ms` | `5,264 ms` / `5,266 ms` | `0 B` / `0 B` | `2` / `3`（重规划） | **`2 (A, B)` / `1 (仅 A)`** | `383` / `581` |
+| `tool_after_admission`（已接受并行 `[A, B]` 执行期间插话） | 排队 / 主动 | `300 ms` / `301 ms` | `6,293 ms` / `3,902 ms` | `7,920 ms` / `5,215 ms` | `0 B` / `0 B` | `2` / `2` | `2` / `2` | `323` / `323` |
+| `no_steer_baseline`（全程不插话单轮基线） | 排队 / 主动 | — | — | `4,645 ms` / `3,231 ms` | `0 B` / `0 B` | `1` / `1` | `0` / `0` | `48` / `48` |
+
+观察要点：
+
+- **可打断窗口（长流式、首包前流式/非流式、准备期）**：主动模式在毫秒内消费 `Q2`，避免等待 `M₁` 输出完数千字节无效正文；非流式/首包前/准备期总耗时降低 **78%–80%**，且在默认丢弃草稿时，`M₂` 不再携带冗长旧回答，末轮输入 Token 减少 **84%–86%**。
+- **工具提交前重规划（`tool_before_admission`）**：主动模式成功阻断多余工具 `B`（`B=0`），代价是多一次模型重规划往返；当工具本身耗时较长或具有副作用时，主动模式在时延与安全性上同时占优。
+- **不可打断窗口与无插话基线（`tool_after_admission`、`no_steer_baseline`）**：两类模式均等待已接受工具批次完成（300 ms vs 301 ms），耗时波动主要来自远端模型延迟，主动模式无明显额外退化。
+- **计费说明**：客户端取消在途请求后，旧响应通常不返回末尾 `usage`，服务商可能仍按断流前已生成内容计费；表中“入队后无效输出”和“末轮输入 Token”分别衡量客户端实际省下的无效生成与下一轮上下文缩减。绝对耗时受模型速度与网络环境影响，可用 `bash examples/steer/benchmark.sh --env-file /path/to/provider.sh --rounds 3` 在自有模型上复测。
+
+### 11.2 本地确定性框架开销（无网络抖动）
+
+为精确量化框架自身开销，以下在本地内存 Session 和模拟模型上运行 `go test -bench`（Linux amd64，`GOMAXPROCS=4`，3 次运行中位数）：
+
+| 本地基准项 | 排队模式（默认） | 主动模式 | 增量开销 |
+| --- | ---: | ---: | ---: |
+| `BenchmarkRunner_ActiveSteeringOverhead/single_turn_20_chunks`（无插话单轮） | `0.170 ms/op`（`127.5 KB`，`1,196 allocs`） | `0.212 ms/op`（`147.3 KB`，`1,487 allocs`） | **`+43 µs/op`** |
+| `BenchmarkRunner_ActiveSteeringOverhead/tool_round_20_chunks`（无插话工具轮） | `0.308 ms/op`（`239.8 KB`，`1,908 allocs`） | `0.392 ms/op`（`271.6 KB`，`2,349 allocs`） | **`+84 µs/op`** |
+| `BenchmarkInterruptStream/chunks=1000`（流式 1,000 分片） | `1.29 ms/op`（`1.64 MB`，`15,504 allocs`） | `1.91 ms/op`（`1.75 MB`，`19,521 allocs`） | `+0.62 µs/chunk` |
+| `BenchmarkInterruptStream/chunks=4000`（流式 4,000 分片） | `7.56 ms/op`（`6.56 MB`，`63,508 allocs`） | `9.04 ms/op`（`7.01 MB`，`79,525 allocs`） | `+0.37 µs/chunk`（`O(1)` 上下文深度） |
+| 初始历史同步导入（`1,200` 条预置消息） | `31.2 ms` | `34.1 ms` | `+2.9 ms`（约 `1.09×`） |
+
+在典型 1–10 秒级 LLM 调用面前，开启主动模式带来的数十微秒级框架开销可忽略不计。复现命令：
+
+```bash
+go test -run '^$' -bench '^BenchmarkRunner_ActiveSteeringOverhead$' -benchmem -count=3 ./runner
+go test -run '^$' -bench '^BenchmarkInterruptStream$' -benchmem -count=3 ./internal/flow/llmflow
+```

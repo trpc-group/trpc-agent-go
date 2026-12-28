@@ -50,6 +50,9 @@ type config struct {
 	beforeAdmission bool
 	withdraw        bool
 	interrupt       bool
+	noSteer         bool
+	benchPrompt     bool
+	temperature     float64
 	calls           int
 	timeout         time.Duration
 }
@@ -72,6 +75,15 @@ type runObservation struct {
 	finalAnswer        bool
 	interruptedAfter   time.Duration
 	consumedAfter      time.Duration
+	newTTFTAfter       time.Duration
+	doneAfter          time.Duration
+	wastedBytes        int
+	wastedChunks       int
+	seenStreamDelta    map[string]bool
+	promptTokens       int
+	completionTokens   int
+	totalTokens        int
+	lastPromptTokens   int
 	interruptedText    strings.Builder
 }
 
@@ -96,6 +108,9 @@ func parse(args []string) (config, error) {
 	fs.BoolVar(&c.beforeAdmission, "before-admission", false, "Interrupt a [A, B] tool batch in AfterModel before admission so only A runs in M2")
 	fs.BoolVar(&c.withdraw, "withdraw", false, "Withdraw an earlier pending message before enqueueing Q2..Q4")
 	fs.BoolVar(&c.interrupt, "interrupt", true, "Enable active steering via WithInterruptOnUserMessage")
+	fs.BoolVar(&c.noSteer, "no-steer", false, "Run the scenario without enqueueing any follow-up steering input")
+	fs.BoolVar(&c.benchPrompt, "bench-prompt", false, "Use identical long initial prompts for both queued and active modes")
+	fs.Float64Var(&c.temperature, "temperature", -1, "Optional model temperature (>= 0 to set)")
 	fs.IntVar(&c.calls, "calls", 3, "Number of calls in the accepted tool batch: 1, 2, or 3")
 	fs.DurationVar(&c.timeout, "timeout", 120*time.Second, "Maximum scenario duration")
 	if err := fs.Parse(args); err != nil {
@@ -191,11 +206,14 @@ func (d *demo) enqueueMessages(messages ...string) {
 }
 
 func (d *demo) enqueueDefault() {
+	if d.config.noSteer {
+		return
+	}
 	switch {
 	case d.scenario == "multi_input":
 		d.enqueueMessages(updatePrompt, "Q3: Mention automated tests.", "Q4: Answer in English.")
 	case d.scenario == "tool_batch" && d.config.beforeAdmission:
-		d.enqueueMessages("Q2: Only use job A. Do NOT call work for job B. Call work once for job A and summarize briefly.")
+		d.enqueueMessages("Q2: Only use job A. Do NOT call work for job B. If job A has not run yet, call work once for job A; otherwise summarize job A briefly without calling any more tools.")
 	case d.scenario == "preflight":
 		d.enqueueMessages("Q2: Answer in one short sentence and include the word PREFLIGHT.")
 	default:
@@ -265,16 +283,25 @@ func (d *demo) buildSpec() scenarioSpec {
 		function.WithDescription("Complete a local job. job must be A, B, or C."),
 	)
 	switch {
-	case d.scenario == "preflight":
-		spec.question = "Q1: Briefly describe software release readiness."
-		spec.instruction = "Follow every user instruction carefully and reply in one short sentence."
+	case d.config.noSteer && !isTool:
+		spec.question = "Q1: Give a 3-sentence summary of software release testing best practices."
+		spec.instruction = "Answer concisely in 3 short sentences."
 		spec.maxLLMCalls = 2
-	case d.scenario == "stream" && !d.config.interrupt:
+	case d.scenario == "preflight":
+		if d.config.benchPrompt {
+			spec.question = initialPrompt
+			spec.instruction = "Follow the latest user instructions concisely. If a newer user message replaces the task, follow only the newer instruction."
+		} else {
+			spec.question = "Q1: Briefly describe software release readiness."
+			spec.instruction = "Follow every user instruction carefully and reply in one short sentence."
+		}
+		spec.maxLLMCalls = 2
+	case d.scenario == "stream" && !d.config.interrupt && !d.config.benchPrompt:
 		spec.question = "Q1: Give a 2-sentence overview of software release readiness."
 		spec.instruction = "Follow the latest user instructions concisely."
 	case isTool && d.config.beforeAdmission:
 		spec.question = "Q1: Call work for jobs A and B in ONE assistant tool-call batch, then summarize all results."
-		spec.instruction = "When asked for jobs A and B, call work for each requested job in ONE response. If a newer user message tells you to only call job A and not job B, call work ONLY for job A and never call job B."
+		spec.instruction = "When asked for jobs A and B, call work for each requested job in ONE response. If a newer user message tells you to only use job A and not job B: if job A has not been called yet, call work ONLY for job A; if tool results for job A are already in the conversation, do NOT call any tools and reply immediately in one short sentence."
 		spec.tools = []tool.Tool{workTool}
 	case isTool:
 		spec.question = "Q1: Call work for jobs " + requestedJobsText(d.config.calls) + " in ONE assistant tool-call batch, then summarize all results."
@@ -303,7 +330,7 @@ func (d *demo) buildCallbacks(isTool bool) *model.Callbacks {
 		n := len(d.requests)
 		d.mu.Unlock()
 		fmt.Printf("[model] request %d request_id=%s\n", n, d.requestID)
-		if isTool && shouldDisableToolsForRequest(d.config.beforeAdmission, n) {
+		if isTool && shouldDisableToolsForRequest(d.config.beforeAdmission, d.config.interrupt, n) {
 			args.Request.Tools = nil
 		}
 		return nil, nil
@@ -324,8 +351,8 @@ func (d *demo) buildCallbacks(isTool bool) *model.Callbacks {
 	return callbacks
 }
 
-func shouldDisableToolsForRequest(beforeAdmission bool, reqNum int) bool {
-	if beforeAdmission {
+func shouldDisableToolsForRequest(beforeAdmission, interrupt bool, reqNum int) bool {
+	if beforeAdmission && interrupt {
 		return reqNum >= 3
 	}
 	return reqNum > 1
@@ -334,6 +361,14 @@ func shouldDisableToolsForRequest(beforeAdmission bool, reqNum int) bool {
 func (d *demo) buildAgent(spec scenarioSpec) *llmagent.LLMAgent {
 	provider := openai.New(d.config.model, openai.WithHTTPClientOptions(openai.WithHTTPClientTransport(transport{d})))
 	maxTokens := 4096
+	genCfg := model.GenerationConfig{
+		Stream:    d.config.stream,
+		MaxTokens: &maxTokens,
+	}
+	if d.config.temperature >= 0 {
+		temp := d.config.temperature
+		genCfg.Temperature = &temp
+	}
 	agentOpts := []llmagent.Option{
 		llmagent.WithModel(provider),
 		llmagent.WithInstruction(spec.instruction),
@@ -342,10 +377,7 @@ func (d *demo) buildAgent(spec scenarioSpec) *llmagent.LLMAgent {
 		llmagent.WithInterruptOnUserMessage(d.config.interrupt),
 		llmagent.WithEnableParallelTools(d.config.parallel),
 		llmagent.WithMaxLLMCalls(spec.maxLLMCalls),
-		llmagent.WithGenerationConfig(model.GenerationConfig{
-			Stream:    d.config.stream,
-			MaxTokens: &maxTokens,
-		}),
+		llmagent.WithGenerationConfig(genCfg),
 	}
 	if d.scenario == "preflight" {
 		var selectorCalls atomic.Int32
@@ -403,7 +435,9 @@ func run(ctx context.Context, scenario string, c config) error {
 }
 
 func (d *demo) consumeEvents(events <-chan *event.Event) *runObservation {
-	obs := &runObservation{}
+	obs := &runObservation{
+		seenStreamDelta: map[string]bool{},
+	}
 	for evt := range events {
 		d.observeEvent(evt, obs)
 	}
@@ -422,6 +456,9 @@ func (d *demo) observeEvent(evt *event.Event, obs *runObservation) {
 	}
 	if evt.IsRunnerCompletion() {
 		obs.completions++
+		if !d.isQueuedZero() {
+			obs.doneAfter = d.sinceQueued()
+		}
 		fmt.Println("[run] completion")
 		return
 	}
@@ -438,6 +475,15 @@ func (d *demo) observeEvent(evt *event.Event, obs *runObservation) {
 	}
 	if obs.oldID != "" && evt.Response.ID == obs.oldID {
 		d.fail(errors.New("old response appeared after interruption"))
+	}
+	if !evt.IsPartial && evt.Usage != nil &&
+		(evt.Usage.PromptTokens > 0 || evt.Usage.CompletionTokens > 0 || evt.Usage.TotalTokens > 0) {
+		obs.promptTokens += evt.Usage.PromptTokens
+		obs.completionTokens += evt.Usage.CompletionTokens
+		obs.totalTokens += evt.Usage.TotalTokens
+		if evt.Usage.PromptTokens > 0 {
+			obs.lastPromptTokens = evt.Usage.PromptTokens
+		}
 	}
 	if evt.Object == model.ObjectTypeToolResponse {
 		obs.toolResponseEvents++
@@ -472,8 +518,17 @@ func (d *demo) observeChoice(evt *event.Event, choice model.Choice, obs *runObse
 		d.enqueueDefault()
 	}
 	if evt.IsPartial && choice.Delta.Content != "" {
+		obs.seenStreamDelta[evt.Response.ID] = true
 		if obs.markers == 0 {
 			obs.interruptedText.WriteString(choice.Delta.Content)
+		}
+		if !d.isQueuedZero() {
+			if len(obs.consumed) == 0 {
+				obs.wastedBytes += len(choice.Delta.Content)
+				obs.wastedChunks++
+			} else if obs.newTTFTAfter == 0 {
+				obs.newTTFTAfter = d.sinceQueued()
+			}
 		}
 		fmt.Printf("[assistant] delta response_id=%s %s\n", evt.Response.ID, strings.TrimSpace(choice.Delta.Content))
 		if d.scenario == "stream" || d.scenario == "cancel" {
@@ -481,9 +536,23 @@ func (d *demo) observeChoice(evt *event.Event, choice model.Choice, obs *runObse
 		}
 	}
 	if !evt.IsPartial && choice.Message.Role == model.RoleAssistant && choice.Message.Content != "" {
+		if !d.isQueuedZero() && !obs.seenStreamDelta[evt.Response.ID] {
+			if len(obs.consumed) == 0 {
+				obs.wastedBytes += len(choice.Message.Content)
+				obs.wastedChunks++
+			} else if obs.newTTFTAfter == 0 {
+				obs.newTTFTAfter = d.sinceQueued()
+			}
+		}
 		obs.finalAnswer = true
 		fmt.Printf("[assistant] %s\n", choice.Message.Content)
 	}
+}
+
+func (d *demo) isQueuedZero() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.queuedAt.IsZero()
 }
 
 func (d *demo) sinceQueued() time.Duration {
@@ -515,17 +584,34 @@ func (d *demo) finalizeRun(ctx context.Context) error {
 }
 
 func (d *demo) printSummary(started time.Time, obs *runObservation) {
+	toolTotal := 0
+	for _, c := range d.counts {
+		toolTotal += c
+	}
 	summary := map[string]any{
-		"scenario":                d.scenario,
-		"status":                  "PASS",
-		"model_requests":          len(d.requests),
-		"interruptions":           obs.markers,
-		"completions":             obs.completions,
-		"tool_response_events":    obs.toolResponseEvents,
-		"duration_ms":             time.Since(started).Milliseconds(),
-		"checked":                 d.config.check,
-		"enqueue_to_interrupt_ms": obs.interruptedAfter.Milliseconds(),
-		"enqueue_to_consumed_ms":  obs.consumedAfter.Milliseconds(),
+		"scenario":                    d.scenario,
+		"interrupt":                   d.config.interrupt,
+		"stream":                      d.config.stream,
+		"no_steer":                    d.config.noSteer,
+		"status":                      "PASS",
+		"model_requests":              len(d.requests),
+		"interruptions":               obs.markers,
+		"completions":                 obs.completions,
+		"tool_response_events":        obs.toolResponseEvents,
+		"tool_calls_executed":         toolTotal,
+		"tool_counts":                 d.counts,
+		"duration_ms":                 time.Since(started).Milliseconds(),
+		"checked":                     d.config.check,
+		"enqueue_to_interrupt_ms":     obs.interruptedAfter.Milliseconds(),
+		"enqueue_to_consumed_ms":      obs.consumedAfter.Milliseconds(),
+		"enqueue_to_new_ttft_ms":      obs.newTTFTAfter.Milliseconds(),
+		"enqueue_to_done_ms":          obs.doneAfter.Milliseconds(),
+		"wasted_bytes_after_enqueue":  obs.wastedBytes,
+		"wasted_chunks_after_enqueue": obs.wastedChunks,
+		"prompt_tokens":               obs.promptTokens,
+		"completion_tokens":           obs.completionTokens,
+		"total_tokens":                obs.totalTokens,
+		"last_prompt_tokens":          obs.lastPromptTokens,
 	}
 	payload, _ := json.Marshal(summary)
 	fmt.Println(string(payload))
@@ -534,6 +620,18 @@ func (d *demo) printSummary(started time.Time, obs *runObservation) {
 func (d *demo) verify(spec scenarioSpec, obs *runObservation) error {
 	if obs.completions != 1 {
 		return fmt.Errorf("expected one completion, got %d", obs.completions)
+	}
+	if d.config.noSteer {
+		if obs.markers != 0 || len(obs.consumed) != 0 {
+			return fmt.Errorf("no-steer expected 0 interruptions and 0 consumed inputs, got markers=%d consumed=%d", obs.markers, len(obs.consumed))
+		}
+		if !obs.finalAnswer {
+			return errors.New("missing final answer")
+		}
+		if spec.isTool {
+			return d.verifyToolBatchCounts(obs.toolResponseEvents)
+		}
+		return nil
 	}
 	if len(d.enqueued) == 0 || !equalStrings(obs.consumed, d.enqueued) {
 		return fmt.Errorf("queued input was not consumed exactly once in FIFO order: got=%q want=%q", obs.consumed, d.enqueued)
@@ -549,6 +647,9 @@ func (d *demo) verify(spec scenarioSpec, obs *runObservation) error {
 }
 
 func (d *demo) verifyPreflight(spec scenarioSpec, obs *runObservation) error {
+	if !d.config.interrupt {
+		return d.verifyTwoRequestScenario(spec, obs)
+	}
 	if len(d.requests) != 1 {
 		return fmt.Errorf("scenario not covered: preflight expected 1 model request, got %d", len(d.requests))
 	}
@@ -566,6 +667,21 @@ func (d *demo) verifyPreflight(spec scenarioSpec, obs *runObservation) error {
 }
 
 func (d *demo) verifyBeforeAdmission(spec scenarioSpec, obs *runObservation) error {
+	if !d.config.interrupt {
+		if obs.markers != 0 {
+			return fmt.Errorf("queued mode expected 0 interruptions, got %d", obs.markers)
+		}
+		if len(d.requests) < 2 {
+			return fmt.Errorf("scenario not covered: queued before-admission expected at least 2 model requests, got %d", len(d.requests))
+		}
+		if !obs.finalAnswer {
+			return errors.New("missing final answer")
+		}
+		if d.counts["A"] < 1 || d.counts["B"] != 1 {
+			return fmt.Errorf("scenario not covered: queued mode expected jobs A>=1, B=1, got A=%d, B=%d", d.counts["A"], d.counts["B"])
+		}
+		return nil
+	}
 	if obs.markers != 1 {
 		return fmt.Errorf("scenario not covered: expected 1 pre-admission interruption, got %d", obs.markers)
 	}
