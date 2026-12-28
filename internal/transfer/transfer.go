@@ -16,6 +16,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 )
 
 type transferMessageContextKey struct{}
@@ -33,14 +34,29 @@ type handoff struct {
 
 // RecordHandoff links the source to the completed target and any further transfers.
 func RecordHandoff(source, target *agent.Invocation) {
+	if _, empty := target.GetState(afteragent.EmptyReplacement); empty {
+		source.DeleteState(handoffKey)
+		return
+	}
 	next, _ := agent.GetStateValue[*handoff](target, handoffKey)
 	source.SetState(handoffKey, &handoff{targetID: target.InvocationID, next: next})
+}
+
+// PropagateSwarmHandoff links the swarm to its starting member only when
+// that member ended its invocation by transferring control.
+func PropagateSwarmHandoff(root, member *agent.Invocation) {
+	if link, _ := agent.GetStateValue[*handoff](member, handoffKey); link != nil {
+		RecordHandoff(root, member)
+	}
 }
 
 // FinalResponseEventID follows completed transfers until an agent supplied its
 // own reply. An empty entry means that reply superseded the target but was
 // filtered or incomplete.
 func FinalResponseEventID(source *agent.Invocation, replies map[string]string) string {
+	if _, empty := source.GetState(afteragent.EmptyReplacement); empty {
+		return ""
+	}
 	link, _ := agent.GetStateValue[*handoff](source, handoffKey)
 	for ; link != nil; link = link.next {
 		if id, ok := replies[link.targetID]; ok {

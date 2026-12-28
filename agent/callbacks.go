@@ -16,6 +16,7 @@ import (
 	"runtime/debug"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -425,13 +426,18 @@ func (c *Callbacks) RunAfterAgent(
 		}
 
 		if c.processAfterCallbackResult(result, &ctx, &acc, &hasResult) {
-			out := acc
-			if c.continueOnError && firstErr != nil {
-				return &out, firstErr
-			}
-			return &out, nil
+			break
 		}
 	}
 
+	// An explicit empty replacement is indistinguishable from a trailing
+	// control event once converted to an event stream.
+	if args != nil && acc.CustomResponse != nil {
+		if len(acc.CustomResponse.Choices) == 0 {
+			args.Invocation.SetState(afteragent.EmptyReplacement, true)
+		} else {
+			args.Invocation.DeleteState(afteragent.EmptyReplacement)
+		}
+	}
 	return c.finalizeAfterAgentResult(acc, hasResult, firstErr)
 }

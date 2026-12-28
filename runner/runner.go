@@ -1624,6 +1624,8 @@ func (r *runner) processSingleAgentEvent(
 	}
 	dynamicWorkflowChild := isDynamicWorkflowChildEvent(agentEvent)
 	routeEvent := sessionroute.SnapshotEventIdentity(agentEvent)
+	// Snapshot before OnEvent can clear a replacement's choices in place.
+	hadReply := loop.transferReplyIDs != nil && isTransferReply(agentEvent)
 	persistSession, routedEvent := sessionroute.RouteEvent(
 		loop.invocation,
 		routeEvent,
@@ -1670,8 +1672,12 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
-	if !excludeRootCompletion {
-		loop.recordTransferReply(agentEvent, shouldForwardEvent)
+	// A transfer target may deliver its reply from an isolated session.
+	if !dynamicWorkflowChild {
+		if hadReply && !isTransferReply(agentEvent) {
+			loop.transferReplyIDs[routeEvent.InvocationID] = ""
+		}
+		loop.recordTransferReply(routeEvent.InvocationID, agentEvent, shouldForwardEvent)
 	}
 
 	// Append qualifying events to session and trigger summarization.
@@ -3108,14 +3114,19 @@ func shouldPropagateFallbackState(err *model.ResponseError) bool {
 	return err.Type != agent.ErrorTypeStopAgentError
 }
 
-// Track replies after plugins have selected the outgoing events, including
-// replacements hidden by the stream filter. Only allocate on a transfer.
-func (loop *eventLoopContext) recordTransferReply(evt *event.Event, visible bool) {
+func isTransferReply(evt *event.Event) bool {
+	return evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 &&
+		(evt.Choices[0].Message.Role == model.RoleAssistant || evt.IsFinalResponse())
+}
+
+// Use the original invocation to identify the agent and the post-plugin
+// event ID to identify the reply the caller actually received.
+func (loop *eventLoopContext) recordTransferReply(invocationID string, evt *event.Event, visible bool) {
 	if evt.IsError() {
 		loop.transferFailed = true
 		return
 	}
-	if evt.Response == nil || evt.InvocationID == "" {
+	if evt.Response == nil || invocationID == "" {
 		return
 	}
 	if evt.Object == model.ObjectTypeTransfer {
@@ -3123,24 +3134,20 @@ func (loop *eventLoopContext) recordTransferReply(evt *event.Event, visible bool
 			loop.transferReplyIDs = make(map[string]string)
 		}
 		// A new transfer supersedes earlier replies from its source.
-		delete(loop.transferReplyIDs, evt.InvocationID)
+		delete(loop.transferReplyIDs, invocationID)
 		return
 	}
-	if loop.transferReplyIDs == nil || evt.IsPartial || len(evt.Choices) == 0 {
+	if loop.transferReplyIDs == nil || !isTransferReply(evt) {
 		return
 	}
 	msg := evt.Choices[0].Message
-	final := evt.IsFinalResponse()
-	if !final && msg.Role != model.RoleAssistant {
-		return
-	}
 	// Even an unavailable replacement invalidates an earlier reply.
 	id := ""
-	if visible && final && msg.Role == model.RoleAssistant &&
+	if visible && evt.IsFinalResponse() && msg.Role == model.RoleAssistant &&
 		(strings.TrimSpace(msg.Content) != "" || len(msg.ContentParts) > 0) {
 		id = evt.ID
 	}
-	loop.transferReplyIDs[evt.InvocationID] = id
+	loop.transferReplyIDs[invocationID] = id
 }
 
 func (loop *eventLoopContext) transferReplyID(ctx context.Context, completion *event.Event) string {

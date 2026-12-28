@@ -2001,6 +2001,11 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 	transfer := func(target string) model.Message {
 		return toolCallAssistantMessage("transfer_to_agent", fmt.Sprintf(`{"agent_name":%q}`, target))
 	}
+	emptyRevision := llmagent.WithAgentCallbacks(agent.NewCallbacks().RegisterAfterAgent(
+		func(context.Context, *agent.Invocation, error) (*model.Response, error) {
+			return &model.Response{Done: true}, nil
+		},
+	))
 	for _, tc := range []struct {
 		name         string
 		targetOption llmagent.Option
@@ -2009,6 +2014,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		resume       bool
 		replace      string
 		unfinished   bool
+		empty        bool
+		clearChoices bool
+		rewriteID    bool
 		parallel     bool
 		deferred     bool
 		want         string
@@ -2020,11 +2028,20 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		{name: "chained transfer", nested: true, want: "quote"},
 		{name: "intermediate summary", nested: true, replace: "manager", want: "approved"},
 		{name: "target revision", replace: "sales", want: "approved"},
+		{name: "rewritten target revision", replace: "sales", rewriteID: true, want: "approved"},
+		{name: "hidden rewritten revision", replace: "sales", rewriteID: true, messagesOnly: true},
 		{name: "root resumes without an answer", resume: true},
 		{name: "root replaces reply", replace: "root"},
 		{name: "filtered root summary", messagesOnly: true, replace: "root"},
 		{name: "filtered target revision", messagesOnly: true, replace: "sales"},
 		{name: "incomplete target revision", replace: "sales", unfinished: true},
+		{name: "cleared target revision", replace: "sales", clearChoices: true},
+		{name: "cleared root revision", replace: "root", clearChoices: true},
+		{name: "cleared unfinished revision", replace: "sales", clearChoices: true, unfinished: true},
+		{name: "empty target revision", targetOption: emptyRevision},
+		{name: "visible revision after empty reply", targetOption: emptyRevision, replace: "sales", want: "approved"},
+		{name: "empty intermediate summary", nested: true, replace: "manager", empty: true},
+		{name: "empty root summary", replace: "root", empty: true, messagesOnly: true},
 		{name: "parallel branch", parallel: true},
 		{name: "pending approval", deferred: true},
 	} {
@@ -2038,6 +2055,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 					revision := response(model.NewAssistantMessage("approved"))
 					revision.Object = "" // Filtered in messages-only mode.
 					revision.Done = !tc.unfinished
+					if tc.empty {
+						revision.Choices = nil
+					}
 					return &agent.AfterAgentResult{CustomResponse: revision}, nil
 				})
 				r.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
@@ -2047,6 +2067,15 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 					}
 					// Plugins may return a different pointer for the same reply.
 					copied := *e
+					if e.Response != nil && len(e.Choices) > 0 && e.Choices[0].Message.Content == "approved" {
+						if tc.rewriteID {
+							return event.NewResponseEvent("plugin-inv", e.Author, e.Response.Clone()), nil
+						}
+						if tc.clearChoices {
+							copied.Response = e.Response.Clone()
+							copied.Choices = nil
+						}
+					}
 					return &copied, nil
 				})
 			}}
@@ -8361,6 +8390,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 		invocation:       inv,
 		processedEventCh: make(chan *event.Event, 2),
 		streamFilter:     graph.NewStreamModeFilter(false, nil),
+		transferReplyIDs: make(map[string]string),
 	}
 
 	childEvent := event.NewResponseEvent(
@@ -8385,6 +8415,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 	))
 	require.Empty(t, loop.fallbackChoices)
 	require.Empty(t, loop.fallbackResponseID)
+	require.Empty(t, loop.transferReplyIDs)
 	emittedChild := <-loop.processedEventCh
 	require.Nil(t, emittedChild.ParentMetadata)
 
