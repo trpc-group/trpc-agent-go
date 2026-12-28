@@ -239,11 +239,21 @@ reasoning, call order, matching results and `compression` in history.
 The same wrapper and Graph constraints as [client search](#tool-search-boundaries)
 apply. A saved result is replayed without invoking the reader again.
 
+If an `AfterModel` callback replaces a final text answer in
+`Message.ProviderData.Payload` with a client `video_metadata_call` or
+`video_read_call`, also set `args.Response.Done = false` in that callback.
+Editing the payload preserves `Done`. With `Done=true`, LLMAgent skips the reader.
+
 If the reader returns an error, the run stops. To retry the pending calls,
 resume the session with `model.Message{}` and `agent.WithResume(true)` before
 sending a new user message. Reads in a batch can repeat. If A succeeds and B
 fails before the batch returns, neither result has been saved. Check access
 on every attempt.
+
+Resume checks pending calls against session history before `BeforeModel` runs
+again. Keep the matching video reference in the original user message
+(`msg.AddVideoAssetID(id)`) or a saved structured tool result. An `AssetID`
+added only in `BeforeModel` is visible to the current request but missing on retry.
 
 A new top-level user turn with Runner, LLMAgent and the same Responses model
 supersedes the pending turn, even when the new input includes `WithResume(true)`.

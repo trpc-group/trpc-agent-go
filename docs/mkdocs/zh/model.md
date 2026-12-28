@@ -2399,6 +2399,10 @@ msg.AddVideoAssetID("render-v1")
 如果托管读取缺少结果，或只返回了时间戳，会话仍会保留模型答案和原始响应。
 下次请求只略过无法回放的这次读取及其结果。模型仍可通过文件引用重新读取视频。
 
+如果在 `AfterModel` 中修改 `Message.ProviderData.Payload`，把最终文本回答替换为
+客户端的 `video_metadata_call` 或 `video_read_call`，请在同一回调中设置
+`args.Response.Done = false`。只改调用内容会保留 `Done=true`，LLMAgent 会跳过 Reader。
+
 如果 Reader 返回错误，本轮运行会停止。通过 Runner 运行 LLMAgent 时，有两种继续方式。
 
 - **重试本轮**。发送新问题前，用 `model.Message{}` 和 `agent.WithResume(true)`
@@ -2408,6 +2412,10 @@ msg.AddVideoAssetID("render-v1")
   没有结果的客户端视频元数据和读段调用。Session 保留原始记录，视频引用和已有结果
   仍按原有历史策略回放。即使新问题带有 `WithResume(true)`，也不会自动补读旧调用。
   模型仍可按新问题请求读取视频。
+
+如需重试，请在原始用户消息或已保存的工具结果中保留与 `AssetID` 匹配的结构化视频引用。
+恢复时，框架先从会话历史查找引用，再次请求模型时才会执行 `BeforeModel`。
+如果只在 `BeforeModel` 中临时添加引用，重试会在调用 Reader 前失败。
 
 客户端 Tool Search 仍须有匹配结果。直接调用 `GenerateContent` 时，调用方自行维护调用和结果的配对。
 

@@ -2467,6 +2467,11 @@ If a hosted read omits its result or returns timestamps without media,
 the session keeps the answer and the original response. Follow-up requests
 skip only the affected read and its result. The model can read the file again.
 
+If `AfterModel` replaces a final text answer in `Message.ProviderData.Payload`
+with a client `video_metadata_call` or `video_read_call`, also set
+`args.Response.Done = false` in the callback. Editing the payload alone leaves
+`Done=true`, so LLMAgent skips the reader.
+
 If the reader returns an error, the run stops. With Runner and LLMAgent,
 choose how to continue in the same session.
 
@@ -2479,6 +2484,11 @@ choose how to continue in the same session.
   the outgoing request. The session retains the original events. References
   and saved results follow the usual history policy. Even with `WithResume(true)`,
   a new question does not retry those calls. The model can request new reads.
+
+To support retries, keep the matching `AssetID` as a structured video reference
+in the original user message or a saved tool result. Resume checks session
+history before `BeforeModel` runs again. If only `BeforeModel` supplied the
+reference, the retry fails before the reader runs.
 
 Client tool search still requires a matching result. Direct callers of
 `GenerateContent` manage call and result pairing themselves.

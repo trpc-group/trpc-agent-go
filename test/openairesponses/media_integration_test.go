@@ -192,6 +192,56 @@ func TestRunnerVideoFirstAttachedOnFollowUp(t *testing.T) {
 	requireAppendOnlySearchRequests(t, requests)
 }
 
+func TestRunnerAfterModelAddsClientVideoRead(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, clearDone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/clearDone=%t", stream, clearDone), func(t *testing.T) {
+				server, srv := newSearchServer(t, messageOutput("first", "initial"), messageOutput("answer", "done"))
+				reader := &renderReader{}
+				var originalDone bool
+				callbacks := model.NewCallbacks().RegisterAfterModel(func(_ context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+					rsp := args.Response
+					if rsp == nil || rsp.IsPartial || len(rsp.Choices) == 0 {
+						return nil, nil
+					}
+					msg := &rsp.Choices[0].Message
+					if msg.Content != "initial" || msg.ProviderData == nil {
+						return nil, nil
+					}
+					originalDone = rsp.Done
+					msg.ProviderData.Payload = json.RawMessage(videoRead)
+					if clearDone {
+						rsp.Done = false
+					}
+					return nil, nil
+				})
+				a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+					llmagent.WithModelCallbacks(callbacks), llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
+				r := runner.NewRunner("watch", a)
+				defer r.Close()
+				user := model.NewUserMessage("Inspect this clip.")
+				user.AddVideoAssetID("v1")
+				events, failures := runSearch(t, r, user)
+				require.Empty(t, failures)
+				require.True(t, originalDone, "the callback must start from a completed text response")
+				requests := server.requests()
+				if !clearDone {
+					require.Empty(t, reader.calls)
+					require.Len(t, requests, 1)
+					return
+				}
+				require.Equal(t, []string{"read:v1"}, reader.calls)
+				require.Equal(t, "done", finalText(events))
+				require.Len(t, requests, 2)
+				input := conversationItems(t, requests[1]["input"])
+				require.Equal(t, []string{"message:user", "video_read_call", "video_read_call_output"}, inputTypes(input))
+				require.Equal(t, "read", input[1].CallID)
+				require.Equal(t, input[1].CallID, input[2].CallID)
+			})
+		}
+	}
+}
+
 func TestRunnerUserVideoFailureAndResume(t *testing.T) {
 	server, srv := newSearchServer(t, videoRead, messageOutput("answer", "done"))
 	reader := &renderReader{fail: true}
