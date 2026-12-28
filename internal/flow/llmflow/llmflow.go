@@ -1532,6 +1532,9 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 		// so downstream OnEvent plugins cannot mutate tool arguments or exit
 		// decisions before Flow dispatches tools and evaluates loop termination.
 		emittedResponse = response.Clone()
+		if response.Choices == nil {
+			emittedResponse.Choices = nil
+		}
 	}
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,

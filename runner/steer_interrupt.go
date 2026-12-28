@@ -159,7 +159,10 @@ func verifyRequiredInitialEvents(inv *agent.Invocation) error {
 	if !ok || len(required) == 0 {
 		return nil
 	}
-	lastIndexBySess := make(map[*session.Session]int)
+	// Group required entries by session so each session's event slice is
+	// indexed in a single pass instead of scanning backwards per entry.
+	bySession := make(map[*session.Session][]requiredInitialEvent)
+	sessionOrder := make([]*session.Session, 0, 1)
 	for _, req := range required {
 		if req.err != nil {
 			return req.err
@@ -167,16 +170,69 @@ func verifyRequiredInitialEvents(inv *agent.Invocation) error {
 		if !req.expectation.needsHistory {
 			continue
 		}
-		idx, found := findVerifiedSessionEventIndex(req)
+		if _, seen := bySession[req.sess]; !seen {
+			sessionOrder = append(sessionOrder, req.sess)
+		}
+		bySession[req.sess] = append(bySession[req.sess], req)
+	}
+	for _, sess := range sessionOrder {
+		if err := verifySessionInitialEventsBatch(sess, bySession[sess]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifySessionInitialEventsBatch(
+	sess *session.Session,
+	reqs []requiredInitialEvent,
+) error {
+	if sess == nil {
+		return fmt.Errorf("required initial turn input missing from session: %s", reqs[0].eventID)
+	}
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	indexByID := make(map[string][]int, len(sess.Events))
+	for i := range sess.Events {
+		id := sess.Events[i].ID
+		if id != "" {
+			indexByID[id] = append(indexByID[id], i)
+		}
+	}
+	prevIdx := -1
+	for _, req := range reqs {
+		idx, found := findIndexedSessionEvent(sess.Events, indexByID[req.eventID], req)
 		if !found {
 			return fmt.Errorf("required initial turn input missing from session: %s", req.eventID)
 		}
-		if prev, hasPrev := lastIndexBySess[req.sess]; hasPrev && idx <= prev {
+		if prevIdx >= 0 && idx <= prevIdx {
 			return fmt.Errorf("required initial turn input out of order in session: %s", req.eventID)
 		}
-		lastIndexBySess[req.sess] = idx
+		prevIdx = idx
 	}
 	return nil
+}
+
+func findIndexedSessionEvent(
+	events []event.Event,
+	candidates []int,
+	req requiredInitialEvent,
+) (int, bool) {
+	for i := len(candidates) - 1; i >= 0; i-- {
+		idx := candidates[i]
+		evt := &events[idx]
+		if req.requestID != "" && evt.RequestID != req.requestID {
+			continue
+		}
+		if req.invocationID != "" && evt.InvocationID != req.invocationID {
+			continue
+		}
+		if err := req.expectation.validate(evt, req.eventID, "session"); err != nil {
+			continue
+		}
+		return idx, true
+	}
+	return -1, false
 }
 
 func findVerifiedSessionEventIndex(req requiredInitialEvent) (int, bool) {

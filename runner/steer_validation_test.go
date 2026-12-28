@@ -1229,3 +1229,92 @@ func TestRunner_InterruptGraphCompletionStorageProjectionNotFalselyRejected(t *t
 	require.True(t, ok)
 	require.Equal(t, []byte(`"graph-state"`), val)
 }
+
+func TestRunner_InterruptBatchInitialHistoryVerificationAndCleanup(t *testing.T) {
+	for _, mode := range []string{"plain", "seedOnly", "rewriteEmpty", "rewriteExisting", "valid", "inactive"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var appendedCount atomic.Int32
+			tamperPrefix := mode != "valid"
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if err := next(); err != nil {
+					return err
+				}
+				n := appendedCount.Add(1)
+				// On the second append, corrupt the previously stored first
+				// event in place to verify batch-exit re-verification catches
+				// prefix corruption before starting the agent.
+				if tamperPrefix && n == 2 && c.Session != nil {
+					c.Session.EventMu.Lock()
+					if len(c.Session.Events) >= 2 {
+						c.Session.Events[len(c.Session.Events)-2].ID = "corrupted-earlier-id"
+					}
+					c.Session.EventMu.Unlock()
+				}
+				return nil
+			}))
+			defer svc.Close()
+
+			mdl := &steerValidationScriptedModel{name: "batch-init-model"}
+			ag := llmagent.New(
+				"assistant",
+				llmagent.WithModel(mdl),
+				llmagent.WithInterruptOnUserMessage(mode != "inactive"),
+			)
+			r := NewRunner("batch-init", ag, WithSessionService(svc))
+			defer r.Close()
+
+			key := session.Key{AppName: "batch-init", UserID: "u1", SessionID: "s-" + mode}
+			if mode == "rewriteExisting" {
+				sess, err := svc.CreateSession(ctx, key, nil)
+				require.NoError(t, err)
+				require.NoError(t, svc.AppendEvent(ctx, sess, event.NewResponseEvent("pre", authorUser, &model.Response{
+					Choices: []model.Choice{{Message: model.NewUserMessage("prior")}},
+				})))
+				appendedCount.Store(0)
+			}
+
+			var runOpts []agent.RunOption
+			runOpts = append(runOpts, agent.WithRequestID("req-batch"))
+			input := model.NewUserMessage("Q1")
+			switch mode {
+			case "plain", "valid", "inactive":
+				runOpts = append(runOpts, agent.WithMessages([]model.Message{
+					model.NewUserMessage("seed-u1"),
+				}))
+			case "seedOnly":
+				input = model.Message{}
+				runOpts = append(runOpts, agent.WithMessages([]model.Message{
+					model.NewUserMessage("seed-u1"),
+					model.NewAssistantMessage("seed-a1"),
+				}))
+			case "rewriteEmpty", "rewriteExisting":
+				runOpts = append(runOpts, agent.WithUserMessageRewriter(func(_ context.Context, _ *agent.UserMessageRewriteArgs) ([]model.Message, error) {
+					return []model.Message{
+						model.NewUserMessage("Q1a"),
+						model.NewUserMessage("Q1b"),
+					}, nil
+				}))
+			}
+
+			ch, err := r.Run(ctx, "u1", key.SessionID, input, runOpts...)
+			if mode == "valid" || mode == "inactive" {
+				require.NoError(t, err)
+				drainSteerValidationEvents(t, ch)
+				require.EqualValues(t, 1, mdl.calls.Load())
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, ch)
+			require.Zero(t, mdl.calls.Load(), "corrupted prefix must prevent model invocation")
+
+			// Verify requestID was cleaned up on failure and can be reused immediately.
+			tamperPrefix = false
+			ch2, err2 := r.Run(ctx, "u1", "s-fresh-"+mode, model.NewUserMessage("Q-reuse"), agent.WithRequestID("req-batch"))
+			require.NoError(t, err2)
+			drainSteerValidationEvents(t, ch2)
+			require.EqualValues(t, 1, mdl.calls.Load())
+		})
+	}
+}

@@ -254,11 +254,9 @@ func (rsp *Response) Clone() *Response {
 		return nil
 	}
 	clone := *rsp
-	if rsp.Choices != nil {
-		clone.Choices = make([]Choice, len(rsp.Choices))
-		for i, choice := range rsp.Choices {
-			clone.Choices[i] = cloneChoice(choice)
-		}
+	clone.Choices = make([]Choice, len(rsp.Choices))
+	for i, choice := range rsp.Choices {
+		clone.Choices[i] = cloneChoice(choice)
 	}
 	if rsp.Usage != nil {
 		// Copy the whole value, including prompt cache accounting, then deep copy pointers.

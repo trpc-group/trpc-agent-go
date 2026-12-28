@@ -40,11 +40,11 @@ func (c *trackerHandoffDeadlineCtx) Deadline() (time.Time, bool) {
 
 func TestEmitFunctionResponseEventAndWait_TrackerClearHandoff(t *testing.T) {
 	cases := []struct {
-		name           string
-		ctxMode        string // "expired", "canceled", "live"
-		clearPhase     string // "before", "closed", "during"
-		wantFallback   int32
-		wantErrTarget  error
+		name          string
+		ctxMode       string // "expired", "canceled", "live"
+		clearPhase    string // "before", "closed", "during"
+		wantFallback  int32
+		wantErrTarget error
 	}{
 		{
 			name:          "cleared-before-entry-on-deadline",

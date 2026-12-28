@@ -1192,16 +1192,17 @@ func (r *runner) appendInitialTurnEventActive(
 		if evt.ID != publicID {
 			return nil, fmt.Errorf("session hook altered initial turn input ID from %q to %q", publicID, evt.ID)
 		}
-		recordRequiredInitialEvent(invocation, requiredInitialEvent{
+		req := requiredInitialEvent{
 			sess:         sess,
 			eventID:      publicID,
 			requestID:    reqID,
 			invocationID: invID,
 			expectation:  expected,
-		})
-		if err := verifyRequiredInitialEvents(invocation); err != nil {
-			return nil, err
 		}
+		if _, found := findVerifiedSessionEventIndex(req); !found {
+			return nil, fmt.Errorf("required initial turn input missing from session: %s", publicID)
+		}
+		recordRequiredInitialEvent(invocation, req)
 	}
 	return evt, nil
 }
@@ -4568,8 +4569,11 @@ func (r *runner) persistCurrentTurnMessages(
 	persistedCurrentTurnMessages []model.Message,
 	ro agent.RunOptions,
 ) error {
-	if ro.UserMessageRewriter == nil {
-		historySeeded, err := r.seedSessionHistory(
+	var err error
+	switch {
+	case ro.UserMessageRewriter == nil:
+		var historySeeded bool
+		historySeeded, err = r.seedSessionHistory(
 			ctx,
 			sess,
 			invocation,
@@ -4577,26 +4581,32 @@ func (r *runner) persistCurrentTurnMessages(
 			message,
 			ro,
 		)
-		if err != nil {
-			return err
+		if err == nil {
+			err = r.appendIncomingMessage(ctx, sess, invocation, message, ro, historySeeded)
 		}
-		return r.appendIncomingMessage(ctx, sess, invocation, message, ro, historySeeded)
-	}
-	if sess.GetEventCount() == 0 {
+	case sess.GetEventCount() == 0:
 		initialMessages := mergeCurrentTurnMessagesIntoSeed(
 			ro.Messages,
 			message,
 			persistedCurrentTurnMessages,
 		)
-		return r.appendMessagesAsSessionEvents(
+		err = r.appendMessagesAsSessionEvents(
 			ctx,
 			sess,
 			invocation,
 			ag,
 			initialMessages,
 		)
+	default:
+		err = r.appendSessionMessages(ctx, sess, invocation, ag, persistedCurrentTurnMessages)
 	}
-	return r.appendSessionMessages(ctx, sess, invocation, ag, persistedCurrentTurnMessages)
+	if err != nil {
+		return err
+	}
+	if steer.Enabled(invocation) {
+		return verifyRequiredInitialEvents(invocation)
+	}
+	return nil
 }
 
 // shouldAppendUserMessage checks if the incoming user message should be

@@ -10,6 +10,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -1453,4 +1454,17 @@ func TestResponseCloneDeepCopiesToolCallsAndContentParts(t *testing.T) {
 	assert.Empty(t, emptyClone.Choices[0].Message.ContentParts)
 	assert.Nil(t, emptyClone.Choices[0].Delta.ToolCalls)
 	assert.Nil(t, emptyClone.Choices[0].Delta.ContentParts)
+
+	// Cloning a response with nil Choices preserves the historical non-nil
+	// empty outer slice JSON serialization ("choices":[]).
+	noChoices := &Response{
+		Object: ObjectTypeRunnerCompletion,
+		Done:   true,
+	}
+	noChoicesClone := noChoices.Clone()
+	assert.NotNil(t, noChoicesClone.Choices)
+	assert.Empty(t, noChoicesClone.Choices)
+	raw, err := json.Marshal(noChoicesClone)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"choices":[]`)
 }
