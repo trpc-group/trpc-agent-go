@@ -566,4 +566,53 @@ func TestAppendAttemptProbe(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("nil probe helpers and missing session or event before storage", func(t *testing.T) {
+		var nilProbe *AppendAttemptProbe
+		nilProbe.SetRequiredStateKeys("k")
+		nilProbe.SetPreFinalValidator(func(*session.AppendEventContext) error { return nil })
+		require.Nil(t, nilProbe.ValidationErr())
+		require.False(t, nilProbe.EnteredFinal())
+		require.False(t, nilProbe.Observed())
+		require.NoError(t, nilProbe.validateBeforeFinal(nil))
+		require.Nil(t, WithAppendAttemptProbe(nil, NewAppendAttemptProbe(nil, nil)))
+		require.Equal(t, context.Background(), WithAppendAttemptProbe(context.Background(), nil))
+		require.Nil(t, bindAppendAttemptProbe(nil))
+		require.NoError(t, RunAppendEventHooks(nil, nil, nil))
+
+		// Missing target session when targetSess is set.
+		sess := session.NewSession("app", "user", "sess")
+		evt := event.New("inv", "agent")
+		probe := NewAppendAttemptProbe(sess, evt)
+		err := RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				c.Session = nil
+				return next()
+			},
+		}, makeCtx(sess, evt, probe), func(*session.AppendEventContext, func() error) error {
+			t.Fatal("final should not run")
+			return nil
+		})
+		require.ErrorContains(t, err, "missing target session")
+		require.ErrorIs(t, probe.tryEnterFinal(), probe.ValidationErr())
+
+		// Missing event when required state key is set.
+		probe2 := NewAppendAttemptProbe(sess, evt)
+		probe2.SetRequiredStateKeys("req_key")
+		err = RunAppendEventHooks([]session.AppendEventHook{
+			func(c *session.AppendEventContext, next func() error) error {
+				c.Event = nil
+				return next()
+			},
+		}, makeCtx(sess, evt, probe2), func(*session.AppendEventContext, func() error) error {
+			t.Fatal("final should not run")
+			return nil
+		})
+		require.ErrorContains(t, err, "required state key missing")
+
+		// Direct duplicate tryEnterFinal after entered.
+		probe3 := NewAppendAttemptProbe(sess, evt)
+		require.NoError(t, probe3.tryEnterFinal())
+		require.ErrorIs(t, probe3.tryEnterFinal(), ErrAppendAttemptAlreadyEntered)
+	})
 }

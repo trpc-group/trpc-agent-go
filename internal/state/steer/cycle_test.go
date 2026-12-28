@@ -283,3 +283,82 @@ func TestEnqueueClonesMutableMessageFields(t *testing.T) {
 	require.Equal(t, []byte{6, 7}, drained[0].ContentParts[3].Video.Data)
 	require.Equal(t, []byte{8, 9}, drained[0].ContentParts[4].File.Data)
 }
+
+type testInterruptSupportAgent struct {
+	agent.Agent
+	enabled bool
+}
+
+func (a testInterruptSupportAgent) InterruptOnUserMessageEnabled() bool { return a.enabled }
+
+type testNoInterruptAgent struct{ agent.Agent }
+
+func TestInitialInputVerifierAndAgentSupportAndCloneEdgeCases(t *testing.T) {
+	// AgentEnablesInterrupt
+	require.False(t, AgentEnablesInterrupt(nil))
+	require.False(t, AgentEnablesInterrupt(testNoInterruptAgent{}))
+	require.False(t, AgentEnablesInterrupt(testInterruptSupportAgent{enabled: false}))
+	require.True(t, AgentEnablesInterrupt(testInterruptSupportAgent{enabled: true}))
+
+	// EnableInterrupt / Fail / Err / Cycle nil guards
+	EnableInterrupt(nil)
+	EnableInterrupt(agent.NewInvocation())
+	Fail(nil, errors.New("ignored"))
+	Fail(agent.NewInvocation(), nil)
+	require.Nil(t, Err(nil))
+	var nilCycle *Cycle
+	require.True(t, nilCycle.Accept())
+	require.False(t, nilCycle.Interrupted())
+	require.False(t, nilCycle.EndInterrupted())
+	nilCycle.End()
+
+	// InitialInputVerifier lifecycle
+	AttachInitialInputVerifier(nil, func() error { return nil })
+	AttachInitialInputVerifier(agent.NewInvocation(), nil)
+	CopyInitialInputVerifier(nil, agent.NewInvocation())
+	CopyInitialInputVerifier(agent.NewInvocation(), nil)
+	require.NoError(t, VerifyInitialInputs(nil))
+
+	src := agent.NewInvocation()
+	dst := agent.NewInvocation()
+	require.NoError(t, VerifyInitialInputs(src))
+	CopyInitialInputVerifier(src, dst)
+	require.NoError(t, VerifyInitialInputs(dst))
+
+	wantErr := errors.New("corrupted initial history")
+	AttachInitialInputVerifier(src, func() error { return wantErr })
+	require.ErrorIs(t, VerifyInitialInputs(src), wantErr)
+	CopyInitialInputVerifier(src, dst)
+	require.ErrorIs(t, VerifyInitialInputs(dst), wantErr)
+
+	// Full cloneMessage coverage for ContentRef, ToolCalls, and ProviderData.
+	idx := 2
+	args := []byte(`{"a":1}`)
+	payload := []byte(`{"p":true}`)
+	msg := model.Message{
+		Role: model.RoleAssistant,
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeFile, ContentRef: &model.ContentRef{ArtifactRef: "artifact://x@0"}},
+		},
+		ToolCalls: []model.ToolCall{{
+			ID:          "tc-1",
+			Type:        "function",
+			Index:       &idx,
+			Function:    model.FunctionDefinitionParam{Name: "work", Arguments: args},
+			ExtraFields: map[string]any{"k": "v"},
+		}},
+		ProviderData: &model.ProviderData{Protocol: "proto", Model: "m", Payload: payload},
+	}
+	cloned := cloneMessage(msg)
+	args[0] = 'X'
+	idx = 9
+	payload[0] = 'Z'
+	msg.ContentParts[0].ContentRef.ArtifactRef = "mutated"
+	msg.ToolCalls[0].ExtraFields["k"] = "mutated"
+
+	require.Equal(t, "artifact://x@0", cloned.ContentParts[0].ContentRef.ArtifactRef)
+	require.Equal(t, `{"a":1}`, string(cloned.ToolCalls[0].Function.Arguments))
+	require.Equal(t, 2, *cloned.ToolCalls[0].Index)
+	require.Equal(t, "v", cloned.ToolCalls[0].ExtraFields["k"])
+	require.Equal(t, `{"p":true}`, string(cloned.ProviderData.Payload))
+}

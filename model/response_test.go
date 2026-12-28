@@ -10,6 +10,7 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 )
 
 type typedCodedError struct{}
@@ -1597,4 +1600,110 @@ func TestResponse_ClonePreservesExtraFieldsTypesAndIsolation(t *testing.T) {
 	assert.Equal(t, "cycle", gotCyclic["name"])
 	gotCyclic["name"] = "changed"
 	assert.Equal(t, "cycle", cyclic["name"])
+}
+
+func TestResponse_CloneExtraFieldsReflectAndCallbackRebind(t *testing.T) {
+	type node struct {
+		Name string
+		Next *node
+		Any  any
+	}
+	n1 := &node{Name: "n1", Any: "val"}
+	n1.Next = n1
+
+	cyclicAny := make([]any, 1)
+	cyclicAny[0] = cyclicAny
+
+	type strMap map[string]string
+	sm := strMap{"a": "1"}
+	var nilStrMap strMap
+	var nilNode *node
+
+	cyclicPtrSlice := make([]*node, 1)
+	cyclicPtrSlice[0] = n1
+
+	type intArr [2]int
+	arr := intArr{7, 8}
+
+	sharedMap := map[string]string{"x": "y"}
+	sharedSlice := []int{3, 4}
+	extra := map[string]any{
+		"nilVal":      nil,
+		"emptyAny":    []any{},
+		"cyclicAny":   cyclicAny,
+		"arr":         arr,
+		"strMap":      sm,
+		"nilStrMap":   nilStrMap,
+		"sharedMap1":  sharedMap,
+		"sharedMap2":  sharedMap,
+		"sharedSlice": sharedSlice,
+		"sameSlice":   sharedSlice,
+		"emptyTyped":  make([]int, 0),
+		"node":        n1,
+		"nilNode":     nilNode,
+		"nilIface":    node{Name: "plain"},
+		"ptrSlice":    cyclicPtrSlice,
+		"samePtr":     cyclicPtrSlice,
+	}
+	rsp := &Response{
+		ID:   "reflect-clone",
+		Done: true,
+		Choices: []Choice{{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{{
+					ID:          "tc",
+					Type:        "function",
+					Function:    FunctionDefinitionParam{Name: "f", Arguments: []byte(`{}`)},
+					ExtraFields: extra,
+				}},
+			},
+		}},
+	}
+	cloned := rsp.Clone()
+	got := cloned.Choices[0].Message.ToolCalls[0].ExtraFields
+	assert.Nil(t, got["nilVal"])
+	assert.Empty(t, got["emptyAny"].([]any))
+	assert.Equal(t, intArr{7, 8}, got["arr"].(intArr))
+	got["strMap"].(strMap)["a"] = "changed"
+	assert.Equal(t, "1", sm["a"])
+	gotNilMap, ok := got["nilStrMap"].(strMap)
+	require.True(t, ok)
+	assert.Nil(t, gotNilMap)
+	gotNilNode, ok := got["nilNode"].(*node)
+	require.True(t, ok)
+	assert.Nil(t, gotNilNode)
+	gotNode := got["node"].(*node)
+	assert.Same(t, gotNode, gotNode.Next)
+	assert.NotSame(t, n1, gotNode)
+	assert.Equal(t, "n1", gotNode.Name)
+	assert.Nil(t, cloneExtraFields(nil))
+	assert.Nil(t, cloneExtraFieldsMap(nil, nil))
+
+	type key struct{}
+	var beforeRebound, afterRebound bool
+	cbs := NewCallbacks()
+	cbs.RegisterBeforeModel(func(_ context.Context, _ *BeforeModelArgs) (*BeforeModelResult, error) {
+		return &BeforeModelResult{Context: context.Background()}, nil
+	})
+	cbs.RegisterAfterModel(func(_ context.Context, _ *AfterModelArgs) (*AfterModelResult, error) {
+		return &AfterModelResult{Context: context.Background()}, nil
+	})
+	beforeCtx := callbackctx.WithRebinder(context.Background(), func(cbCtx context.Context) context.Context {
+		beforeRebound = true
+		return context.WithValue(cbCtx, key{}, "before")
+	})
+	resB, err := cbs.RunBeforeModel(beforeCtx, &BeforeModelArgs{Request: &Request{}})
+	require.NoError(t, err)
+	require.True(t, beforeRebound)
+	require.Equal(t, "before", resB.Context.Value(key{}))
+
+	afterCtx := callbackctx.WithRebinder(context.Background(), func(cbCtx context.Context) context.Context {
+		afterRebound = true
+		return context.WithValue(cbCtx, key{}, "after")
+	})
+	resA, err := cbs.RunAfterModel(afterCtx, &AfterModelArgs{Request: &Request{}, Response: &Response{}})
+	require.NoError(t, err)
+	require.True(t, afterRebound)
+	require.Equal(t, "after", resA.Context.Value(key{}))
 }

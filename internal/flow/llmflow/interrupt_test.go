@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
@@ -798,4 +799,146 @@ func (m *channelOnlyInterruptModel) GenerateContent(
 ) (<-chan *model.Response, error) {
 	m.calls.Add(1)
 	return m.generate(ctx, req)
+}
+
+func TestInterruptHelpersUnitCoverage(t *testing.T) {
+	// newModelResponseError & Error()
+	require.Nil(t, newModelResponseError(nil))
+	require.Nil(t, newModelResponseError(&model.Response{}))
+	var nilModelErr *modelResponseError
+	require.Equal(t, "", nilModelErr.Error())
+	code := "E1"
+	mErr := newModelResponseError(&model.Response{
+		Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "boom", Code: &code},
+	})
+	require.Equal(t, "boom", mErr.Error())
+
+	// prepareActiveSteering with failing verifier
+	f := New(nil, nil, Options{InterruptOnUserMessage: true})
+	inv := agent.NewInvocation()
+	steer.Attach(inv, steer.NewQueue())
+	verifyErr := errors.New("bad initial history")
+	steer.AttachInitialInputVerifier(inv, func() error { return verifyErr })
+	require.ErrorIs(t, f.prepareActiveSteering(inv), verifyErr)
+	require.ErrorIs(t, steer.Err(inv), verifyErr)
+
+	// emitAndWaitForSteerValue without tracker
+	_, err := emitAndWaitForSteerValue(context.Background(), agent.NewInvocation(), make(chan *event.Event, 1), event.New("i", "a"), time.Second)
+	require.ErrorContains(t, err, "requires a Runner-managed invocation")
+
+	// isPurePreemptionError edge cases
+	require.True(t, isPurePreemptionError(nil))
+	require.True(t, isPurePreemptionError(errors.Join(nil, context.Canceled, steer.ErrPreempted)))
+	require.False(t, isPurePreemptionError(errors.Join(nil, context.Canceled, errors.New("other"))))
+	require.False(t, isPurePreemptionError(fmt.Errorf("wrapped: %w", errors.New("other"))))
+
+	// rebindAfterModel & rebindBeforeModel edge cases
+	var nilCycle *modelCycle
+	require.Nil(t, nilCycle.rebindAfterModel(nil))
+	require.Nil(t, nilCycle.rebindBeforeModel(nil))
+	require.False(t, nilCycle.preempted())
+	require.Equal(t, context.Background(), bridgeBeforeModelContext(context.Background(), context.Background()))
+
+	runCtx, runCancel := context.WithCancelCause(context.Background())
+	defer runCancel(nil)
+	inv2 := agent.NewInvocation()
+	q2 := steer.NewQueue()
+	steer.Attach(inv2, q2)
+	steer.EnableInterrupt(inv2)
+	modelCtx, cycle, err := beginModelCycle(runCtx, inv2)
+	require.NoError(t, err)
+	defer cycle.runCleanups()
+
+	// Same Done channel without rebinder
+	type ctxKey struct{}
+	sameDone := context.WithValue(modelCtx, ctxKey{}, "v1")
+	reboundSame := cycle.rebindAfterModel(sameDone)
+	require.NotNil(t, callbackctx.Rebinder(reboundSame))
+	require.Equal(t, reboundSame, cycle.rebindAfterModel(reboundSame))
+
+	// Distinct Done channel creates afterBridge; rebinding again with same token vs new token
+	cbCtx1, cbCancel1 := context.WithCancel(context.Background())
+	defer cbCancel1()
+	b1 := cycle.rebindAfterModel(cbCtx1)
+	b1Child, b1ChildCancel := context.WithCancel(b1)
+	defer b1ChildCancel()
+	b2 := cycle.rebindAfterModel(b1Child)
+	cbCtx2, cbCancel2 := context.WithCancel(context.Background())
+	defer cbCancel2()
+	b3 := cycle.rebindAfterModel(cbCtx2)
+	require.NotNil(t, b2)
+	require.NotNil(t, b3)
+
+	// Rebinding after modelCtx is already canceled cancels bridged context immediately.
+	cycle.cancel(steer.ErrPreempted)
+	b4 := cycle.rebindAfterModel(context.Background())
+	require.ErrorIs(t, b4.Err(), context.Canceled)
+	b5 := cycle.rebindBeforeModel(context.Background())
+	require.ErrorIs(t, b5.Err(), context.Canceled)
+
+	// capturePreCallbackModelError & resolveAfterModelCallbackError
+	p := &streamingResponseProcessor{cycle: cycle}
+	require.Nil(t, p.capturePreCallbackModelError(nil))
+	require.Nil(t, p.capturePreCallbackModelError(&model.Response{}))
+	require.NoError(t, p.resolveAfterModelCallbackError(nil, nil))
+	indErr := errors.New("callback err")
+	require.ErrorIs(t, p.resolveAfterModelCallbackError(indErr, mErr), indErr)
+	// Preempted cycle
+	q2.Enqueue(model.NewUserMessage("Q2"))
+	require.True(t, cycle.preempted())
+	require.Nil(t, p.capturePreCallbackModelError(&model.Response{
+		Error: &model.ResponseError{Type: model.ErrorTypeCancelled, Message: context.Canceled.Error()},
+	}))
+	require.ErrorIs(t, p.resolveAfterModelCallbackError(context.Canceled, mErr), mErr)
+	// When runCtx is canceled, resolveAfterModelCallbackError keeps cbErr.
+	runCancel(context.Canceled)
+	require.ErrorIs(t, p.resolveAfterModelCallbackError(context.Canceled, mErr), context.Canceled)
+	require.False(t, cycle.preempted())
+
+	// isSteeringCancellation & isHTTPTransportCancelMessage
+	runCtx3, runCancel3 := context.WithCancel(context.Background())
+	defer runCancel3()
+	inv3 := agent.NewInvocation()
+	q3 := steer.NewQueue()
+	steer.Attach(inv3, q3)
+	steer.EnableInterrupt(inv3)
+	_, cycle3, err := beginModelCycle(runCtx3, inv3)
+	require.NoError(t, err)
+	defer cycle3.runCleanups()
+	q3.Enqueue(model.NewUserMessage("Q2"))
+	require.False(t, isSteeringCancellation(nil, nil))
+	require.False(t, isSteeringCancellation(cycle3, nil))
+	nonEmpty := "x"
+	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Code: &nonEmpty}))
+	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Param: &nonEmpty}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Message: "context canceled"}))
+	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeCancelled, Message: "context deadline exceeded"}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeStreamError, Message: "read: context canceled"}))
+	require.True(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: `Post "https://example.com/v1": context canceled`}))
+	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "upstream: context canceled"}))
+	require.False(t, isSteeringCancellation(cycle3, &model.ResponseError{Type: model.ErrorTypeFlowError, Message: "context canceled"}))
+
+	// snapshotFlowLastEvent
+	require.Nil(t, snapshotFlowLastEvent(nil, nil))
+	partial := &model.Response{
+		ID:        "p1",
+		IsPartial: true,
+		Usage:     &model.Usage{TotalTokens: 10},
+		Error:     &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "err"},
+	}
+	snap := snapshotFlowLastEvent(event.New("i", "a"), partial)
+	require.NotNil(t, snap.Response)
+	require.Equal(t, 10, snap.Response.Usage.TotalTokens)
+	require.Equal(t, "err", snap.Response.Error.Message)
+
+	// drainInterruptedChannel when runCtx already canceled vs buffered independent error
+	canceledRunCtx, cancelRun := context.WithCancel(context.Background())
+	cancelRun()
+	drainInterruptedChannel(canceledRunCtx, &modelCycle{runCtx: canceledRunCtx}, make(chan *model.Response))
+
+	chErr := make(chan *model.Response, 1)
+	chErr <- &model.Response{Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Message: "real err", Code: &nonEmpty}}
+	close(chErr)
+	drainInterruptedChannel(runCtx3, cycle3, chErr)
+	require.ErrorContains(t, cycle3.drainErr, "real err")
 }

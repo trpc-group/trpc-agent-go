@@ -11,6 +11,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +23,11 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/plugin"
+	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 )
 
 type trackerHandoffDeadlineCtx struct {
@@ -156,4 +161,150 @@ func TestEmitFunctionResponseEventAndWait_TrackerClearHandoff(t *testing.T) {
 			require.Equal(t, tc.wantFallback, fallbackCalls.Load())
 		})
 	}
+}
+
+type steerTestPlugin struct {
+	name string
+	fn   func(context.Context, *agent.Invocation, *event.Event) (*event.Event, error)
+}
+
+func (p *steerTestPlugin) Name() string { return p.name }
+
+func (p *steerTestPlugin) Register(r *plugin.Registry) {
+	r.OnEvent(p.fn)
+}
+
+func TestOutputResponseProcessor_ActiveSteeringReceipt(t *testing.T) {
+	for _, ackErr := range []error{nil, errors.New("state persist failed")} {
+		name := "ack-ok"
+		if ackErr != nil {
+			name = "ack-fail"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			inv := agent.NewInvocation(agent.WithInvocationID("inv-out"))
+			inv.AgentName = "agent"
+			steer.Attach(inv, steer.NewQueue())
+			steer.EnableInterrupt(inv)
+			tracker := receipt.NewTracker()
+			receipt.Attach(inv, tracker)
+
+			ch := make(chan *event.Event, 2)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				evt := <-ch
+				ok := tracker.Claim(evt.ID)
+				require.True(t, ok)
+				tracker.Acknowledge(evt.ID, ackErr)
+			}()
+
+			p := NewOutputResponseProcessor("result_key", nil)
+			p.ProcessResponse(ctx, inv, &model.Request{}, &model.Response{
+				Done: true,
+				Choices: []model.Choice{{
+					Message: model.NewAssistantMessage("final answer"),
+				}},
+			}, ch)
+			<-done
+			if ackErr != nil {
+				require.ErrorIs(t, steer.Err(inv), ackErr)
+			} else {
+				require.NoError(t, steer.Err(inv))
+			}
+		})
+	}
+}
+
+func TestPersistFunctionResponseAfterDeadline_DirectActiveFallbackAndStrictPlugins(t *testing.T) {
+	ctx := context.Background()
+	require.NoError(t, persistFunctionResponseAfterDeadline(ctx, agent.NewInvocation(), nil))
+
+	makeToolEvt := func(invID string) *event.Event {
+		evt := event.NewResponseEvent(invID, "agent", &model.Response{
+			Object: model.ObjectTypeToolResponse,
+			Done:   true,
+			Choices: []model.Choice{{
+				Message: model.NewToolMessage("call-1", "work", "raw"),
+			}},
+		})
+		evt.ParentMetadata = &event.ParentInvocationMetadata{TriggerName: "parent"}
+		toolresultround.Mark(evt, true)
+		return evt
+	}
+
+	t.Run("active fallback direct append missing session service and session", func(t *testing.T) {
+		inv := agent.NewInvocation(agent.WithInvocationID("inv-no-svc"))
+		inv.AgentName = "agent"
+		activeCtx := appender.WithActiveFallback(ctx, inv)
+		err := persistFunctionResponseAfterDeadline(activeCtx, inv, makeToolEvt(inv.InvocationID))
+		require.ErrorContains(t, err, "session service unavailable")
+
+		svc := inmemory.NewSessionService()
+		defer svc.Close()
+		inv.SessionService = svc
+		err = persistFunctionResponseAfterDeadline(activeCtx, inv, makeToolEvt(inv.InvocationID))
+		require.ErrorContains(t, err, "session unavailable")
+	})
+
+	t.Run("active fallback direct append with strict plugin modes", func(t *testing.T) {
+		for _, mode := range []string{"modify", "nil-passthrough", "error", "panic"} {
+			t.Run(mode, func(t *testing.T) {
+				var appended []*event.Event
+				svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(
+					func(c *session.AppendEventContext, next func() error) error {
+						appended = append(appended, c.Event)
+						return next()
+					},
+				))
+				defer svc.Close()
+				sess, err := svc.CreateSession(ctx, session.Key{AppName: "app", UserID: "u", SessionID: "s-" + mode}, nil)
+				require.NoError(t, err)
+				pm, err := plugin.NewManager(&steerTestPlugin{
+					name: "p",
+					fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+						switch mode {
+						case "modify":
+							e.Choices[0].Message.Content = "masked"
+							return e, nil
+						case "nil-passthrough":
+							return nil, nil
+						case "error":
+							return nil, errors.New("plugin failed")
+						case "panic":
+							panic("plugin boom")
+						}
+						return e, nil
+					},
+				})
+				require.NoError(t, err)
+				inv := agent.NewInvocation(
+					agent.WithInvocationID("inv-"+mode),
+					agent.WithInvocationSession(sess),
+					agent.WithInvocationSessionService(svc),
+					agent.WithInvocationPlugins(pm),
+				)
+				inv.AgentName = "agent"
+				activeCtx := appender.WithActiveFallback(ctx, inv)
+				err = persistFunctionResponseAfterDeadline(activeCtx, inv, makeToolEvt(inv.InvocationID))
+				switch mode {
+				case "modify":
+					require.NoError(t, err)
+					require.Len(t, appended, 1)
+					require.Equal(t, "masked", appended[0].Choices[0].Message.Content)
+				case "nil-passthrough":
+					require.NoError(t, err)
+					require.Len(t, appended, 1)
+					require.Equal(t, "raw", appended[0].Choices[0].Message.Content)
+				case "error":
+					require.ErrorContains(t, err, "plugin failed")
+					require.Empty(t, appended)
+				case "panic":
+					require.ErrorContains(t, err, "event plugin panicked")
+					require.Empty(t, appended)
+				}
+			})
+		}
+	})
 }

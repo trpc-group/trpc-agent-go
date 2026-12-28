@@ -950,7 +950,15 @@ func TestWithToolConcurrencyConfigRejectsDuplicateGroups(t *testing.T) {
 }
 
 func TestWithInterruptOnUserMessageDefaultsAndOverrides(t *testing.T) {
-	require.False(t, New("default").option.interruptOnUserMessage)
-	require.True(t, New("enabled", WithInterruptOnUserMessage(true)).option.interruptOnUserMessage)
-	require.False(t, New("disabled", WithInterruptOnUserMessage(true), WithInterruptOnUserMessage(false)).option.interruptOnUserMessage)
+	var nilAgent *LLMAgent
+	require.False(t, nilAgent.InterruptOnUserMessageEnabled())
+	defaultAgent := New("default")
+	require.False(t, defaultAgent.option.interruptOnUserMessage)
+	require.False(t, defaultAgent.InterruptOnUserMessageEnabled())
+	enabledAgent := New("enabled", WithInterruptOnUserMessage(true))
+	require.True(t, enabledAgent.option.interruptOnUserMessage)
+	require.True(t, enabledAgent.InterruptOnUserMessageEnabled())
+	disabledAgent := New("disabled", WithInterruptOnUserMessage(true), WithInterruptOnUserMessage(false))
+	require.False(t, disabledAgent.option.interruptOnUserMessage)
+	require.False(t, disabledAgent.InterruptOnUserMessageEnabled())
 }

@@ -317,3 +317,57 @@ func TestTracker_CapturedEmitAndWaitAfterClear(t *testing.T) {
 	err = captured.EmitStateAndWait(context.Background(), inv, make(chan *event.Event, 1), evt, time.Second, "answer")
 	require.ErrorIs(t, err, ErrTrackerClosed)
 }
+
+func TestTracker_ZeroValueAndEdgeBranches(t *testing.T) {
+	// Nil receiver guards.
+	var nilTracker *Tracker
+	nilTracker.Close(nil)
+	require.Nil(t, nilTracker.RequiredStateKeys("id"))
+	require.False(t, nilTracker.Claim("id"))
+	require.False(t, nilTracker.Acknowledge("id", nil))
+	require.False(t, nilTracker.AcknowledgeValue("id", nil, nil))
+
+	// Zero-value Tracker (lazy ensureInitLocked), double Close, empty eventID, and duplicate register.
+	var zero Tracker
+	zero.Close(nil)
+	zero.Close(errors.New("second"))
+
+	inv := agent.NewInvocation()
+	var tr Tracker
+	Attach(inv, &tr)
+	evt := event.New(inv.InvocationID, "agent")
+	w, closeCtx, err := tr.register(evt.ID, []string{"k1"})
+	require.NoError(t, err)
+	require.NotNil(t, w)
+	require.NotNil(t, closeCtx)
+	_, _, dupErr := tr.register(evt.ID, nil)
+	require.ErrorContains(t, dupErr, "duplicate pending event receipt")
+
+	// Emit with already-closed closeCtx.
+	closedCtx, cancelClose := context.WithCancelCause(context.Background())
+	cancelClose(ErrTrackerClosed)
+	require.ErrorIs(t, tr.emitWithClose(context.Background(), closedCtx, inv, make(chan *event.Event, 1), evt), ErrTrackerClosed)
+
+	// waitForSettlement with non-positive timeout (live ctx and canceled ctx).
+	res := tr.waitForSettlement(context.Background(), evt.ID, w, 0)
+	require.ErrorContains(t, res.err, "timed out waiting for event receipt")
+
+	w2, _, err := tr.register("evt-2", nil)
+	require.NoError(t, err)
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	res2 := tr.waitForSettlement(cCtx, "evt-2", w2, 0)
+	require.ErrorIs(t, res2.err, context.Canceled)
+
+	// waitForSettlement when ctx.Deadline() <= timeout and w.done closes first.
+	w3, _, err := tr.register("evt-3", nil)
+	require.NoError(t, err)
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), time.Second)
+	defer dlCancel()
+	go func() {
+		tr.AcknowledgeValue("evt-3", "ok", nil)
+	}()
+	res3 := tr.waitForSettlement(dlCtx, "evt-3", w3, 2*time.Second)
+	require.NoError(t, res3.err)
+	require.Equal(t, "ok", res3.value)
+}
