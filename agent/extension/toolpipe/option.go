@@ -59,6 +59,9 @@ func defaultConfig() *config {
 //   - The tool's input schema is not object-compatible
 //   - The tool already has a field named result_filter (or the configured filter field)
 //   - The tool does not implement CallableTool
+//
+// Otherwise eligible tools with Strict set to true keep their input schema
+// and receive only the output limit configured by WithMaxOutputBytes.
 func WithToolNames(names ...string) Option {
 	return func(c *config) {
 		for _, n := range names {
@@ -131,8 +134,8 @@ func WithMaxInputBytes(n int64) Option {
 	}
 }
 
-// WithMaxOutputBytes sets the maximum output size in bytes
-// returned to the model after filtering. Defaults to 64KB.
+// WithMaxOutputBytes limits filtered and unfiltered output for selected tools.
+// It defaults to 64 KiB.
 func WithMaxOutputBytes(n int64) Option {
 	return func(c *config) {
 		if n > 0 {

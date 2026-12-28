@@ -46,17 +46,25 @@ import (
 
 // Context keys for passing state between callbacks.
 type (
-	filterContextKey   struct{} // BeforeTool → AfterTool: filterState
-	augmentedSetCtxKey struct{} // BeforeModel → BeforeTool: map[string]bool
+	filterContextKey struct{} // BeforeTool → AfterTool: filterState
+	toolModesCtxKey  struct{} // BeforeModel → BeforeTool and AfterTool
+)
+
+// Only selected tools have a mode. Both modes limit oversized results.
+type toolMode uint8
+
+const (
+	limitOnly toolMode = iota + 1
+	filterEnabled
 )
 
 // ToolPipe is an agent-scoped extension that wraps selected tools
 // with a result filter capability. It implements extension.Extension.
 //
 // It registers three callbacks:
-//   - BeforeModel: augments allowed tools' schema with result_filter field
-//   - BeforeTool: extracts and strips result_filter from arguments
-//   - AfterTool: applies the filter pipeline to the tool result
+//   - BeforeModel: adds result_filter to eligible non-strict tools
+//   - BeforeTool: extracts result_filter only from augmented tools
+//   - AfterTool: filters results or limits unfiltered output, including strict tools
 type ToolPipe struct {
 	cfg    *config
 	engine *Engine
@@ -88,9 +96,8 @@ func (p *ToolPipe) Register(r *extension.Registry) {
 	r.AfterTool(p.afterTool)
 }
 
-// beforeModel augments allowed tools' schemas with the result_filter field,
-// injects a system prompt fragment, and passes the augmented tool name set
-// to BeforeTool via context.
+// beforeModel records per-request tool modes and advertises only tools
+// whose input schema was augmented.
 func (p *ToolPipe) beforeModel(
 	ctx context.Context,
 	args *model.BeforeModelArgs,
@@ -99,25 +106,19 @@ func (p *ToolPipe) beforeModel(
 		return nil, nil
 	}
 
-	// --- Schema augmentation ---
-	augmentedSet := p.augmentToolSchemas(args.Request)
-
-	// --- System prompt injection (only if not already injected) ---
-	if len(augmentedSet) > 0 && !p.promptInjected(args.Request) {
-		names := sortedKeys(augmentedSet)
-		prompt := p.resolvePrompt(names)
+	modes, augmented := p.prepareTools(args.Request)
+	if len(modes) == 0 {
+		return nil, nil
+	}
+	if len(augmented) > 0 && !p.promptInjected(args.Request) {
+		prompt := p.resolvePrompt(augmented)
 		if prompt != "" {
 			p.injectSystemPrompt(args.Request, prompt)
 		}
 	}
 
-	// Pass augmented set to BeforeTool via context so it knows exactly
-	// which tools were augmented this round — no re-derivation needed.
-	if len(augmentedSet) > 0 {
-		newCtx := context.WithValue(ctx, augmentedSetCtxKey{}, augmentedSet)
-		return &model.BeforeModelResult{Context: newCtx}, nil
-	}
-	return nil, nil
+	ctx = context.WithValue(ctx, toolModesCtxKey{}, modes)
+	return &model.BeforeModelResult{Context: ctx}, nil
 }
 
 // toolpipeMarker is a private marker embedded in the injected prompt
@@ -136,13 +137,13 @@ func (p *ToolPipe) promptInjected(req *model.Request) bool {
 	return false
 }
 
-// augmentToolSchemas adds the result_filter field to eligible tools' schemas.
-// Returns the set of tool names that were actually augmented.
-func (p *ToolPipe) augmentToolSchemas(req *model.Request) map[string]bool {
+// prepareTools returns each selected tool's mode and the names that accept filters.
+func (p *ToolPipe) prepareTools(req *model.Request) (map[string]toolMode, []string) {
 	if len(req.Tools) == 0 {
-		return nil
+		return nil, nil
 	}
-	augmented := make(map[string]bool)
+	modes := make(map[string]toolMode)
+	var augmented []string
 	for name, t := range req.Tools {
 		if !p.shouldWrap(t) {
 			continue
@@ -156,32 +157,35 @@ func (p *ToolPipe) augmentToolSchemas(req *model.Request) map[string]bool {
 		if isFrameworkTool(t) {
 			continue
 		}
-		// Skip if the tool already has a field with the same name as
-		// our filter field — we must not collide with existing schema.
-		if toolHasField(t, p.cfg.filterField) {
+		decl := t.Declaration()
+		if !canAugmentSchema(decl) || toolHasField(decl, p.cfg.filterField) {
 			continue
 		}
-		// Skip if the tool's input schema is not object-compatible.
-		if !canAugmentSchema(t) {
+		if decl.Strict != nil && *decl.Strict {
+			// An optional filter would change the strict input contract.
+			modes[name] = limitOnly
+			if decl.OutputSchema != nil {
+				// Windowing may replace the original result with a ToolResult.
+				view := *decl
+				view.OutputSchema = nil
+				req.Tools[name] = newDeclaredCallableTool(callable, &view)
+			}
 			continue
 		}
 		req.Tools[name] = newDeclaredCallableTool(
 			callable,
-			augmentDeclaration(t.Declaration(), p.cfg.filterField, p.cfg.allowedOps),
+			augmentDeclaration(decl, p.cfg.filterField, p.cfg.allowedOps),
 		)
-		augmented[name] = true
+		modes[name] = filterEnabled
+		augmented = append(augmented, name)
 	}
-	if len(augmented) == 0 {
-		return nil
-	}
-	return augmented
+	return modes, augmented
 }
 
 // toolHasField checks whether a tool's input schema already defines
 // a property with the given name.
-func toolHasField(t tool.Tool, field string) bool {
-	decl := t.Declaration()
-	if decl == nil || decl.InputSchema == nil || decl.InputSchema.Properties == nil {
+func toolHasField(decl *tool.Declaration, field string) bool {
+	if decl.InputSchema == nil {
 		return false
 	}
 	_, exists := decl.InputSchema.Properties[field]
@@ -292,11 +296,6 @@ If input_truncated is true, the filter ran on partial data — refine the filter
 
 // beforeTool extracts the result_filter from arguments, parses it,
 // stores the compiled pipeline in context, and returns cleaned args.
-//
-// Critical design: eligibility is determined SOLELY by whether the tool
-// name is in the augmented set passed from BeforeModel via context.
-// This guarantees consistency: only tools whose schema was actually
-// augmented in this request will have their arguments processed.
 func (p *ToolPipe) beforeTool(
 	ctx context.Context,
 	args *tool.BeforeToolArgs,
@@ -304,11 +303,8 @@ func (p *ToolPipe) beforeTool(
 	if args == nil {
 		return nil, nil
 	}
-	// Only process tools that were actually augmented in this request's
-	// BeforeModel pass. This single check replaces all name/predicate/
-	// native-field re-derivation and guarantees no false positives.
-	augmented, _ := ctx.Value(augmentedSetCtxKey{}).(map[string]bool)
-	if !augmented[args.ToolName] {
+	modes, _ := ctx.Value(toolModesCtxKey{}).(map[string]toolMode)
+	if modes[args.ToolName] != filterEnabled {
 		return nil, nil
 	}
 
@@ -357,10 +353,7 @@ func (p *ToolPipe) beforeTool(
 	}, nil
 }
 
-// afterTool applies the filter pipeline to the tool result.
-// For augmented tools, it also enforces output size protection even
-// when no filter is used — mimicking the "truncated stream" behavior
-// of CLI environments where large output is always windowed.
+// afterTool filters the result or limits unfiltered output for selected tools.
 func (p *ToolPipe) afterTool(
 	ctx context.Context,
 	args *tool.AfterToolArgs,
@@ -374,16 +367,13 @@ func (p *ToolPipe) afterTool(
 		return nil, nil
 	}
 
-	// Check if this tool was augmented (in the augmented set).
-	augmented, _ := ctx.Value(augmentedSetCtxKey{}).(map[string]bool)
-	isAugmented := augmented[args.ToolName]
-
+	modes, _ := ctx.Value(toolModesCtxKey{}).(map[string]toolMode)
+	mode, selected := modes[args.ToolName]
 	state, _ := ctx.Value(filterContextKey{}).(*filterState)
 
-	// Case 1: No filter state — tool was augmented but model didn't use filter.
-	// Apply output size protection so large results don't flood context.
-	if state == nil {
-		if !isAugmented {
+	// Case 1: Strict tools and calls without a filter use the same output window.
+	if mode == limitOnly || state == nil {
+		if !selected {
 			return nil, nil
 		}
 		return p.truncateUnfilteredResult(args.Result)
@@ -499,16 +489,6 @@ type filterState struct {
 	pipeline   *Pipeline
 	filterExpr string
 	parseError string // non-empty if filter parsing failed
-}
-
-// sortedKeys returns sorted keys from a map.
-func sortedKeys(m map[string]bool) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // Compile-time interface check.

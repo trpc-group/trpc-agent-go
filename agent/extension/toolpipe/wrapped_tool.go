@@ -340,12 +340,9 @@ func filterFieldSchema(allowedOps map[OpType]bool) *tool.Schema {
 	}
 }
 
-// canAugmentSchema checks whether a tool's input schema can safely have
-// a property added. Only nil or object-type schemas are safe.
-func canAugmentSchema(t tool.Tool) bool {
-	decl := t.Declaration()
-	// An optional filter property would change a strict input contract.
-	if decl == nil || (decl.Strict != nil && *decl.Strict) {
+// canAugmentSchema checks the schema shape. Strictness is handled separately.
+func canAugmentSchema(decl *tool.Declaration) bool {
+	if decl == nil {
 		return false
 	}
 	schema := decl.InputSchema

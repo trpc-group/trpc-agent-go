@@ -194,11 +194,11 @@ func (m *mockTool) Call(_ context.Context, _ []byte) (any, error) {
 // ctxWithAugmented creates a context that simulates BeforeModel having
 // augmented the given tool names. Used by BeforeTool tests.
 func ctxWithAugmented(names ...string) context.Context {
-	set := make(map[string]bool, len(names))
+	set := make(map[string]toolMode, len(names))
 	for _, n := range names {
-		set[n] = true
+		set[n] = filterEnabled
 	}
-	return context.WithValue(context.Background(), augmentedSetCtxKey{}, set)
+	return context.WithValue(context.Background(), toolModesCtxKey{}, set)
 }
 
 func TestToolPipe_ShouldWrap(t *testing.T) {
@@ -267,6 +267,73 @@ func TestToolPipePreservesStrictDeclarations(t *testing.T) {
 	augmented := req.Tools["loose"].Declaration()
 	require.Contains(t, augmented.InputSchema.Properties, "result_filter")
 	require.Equal(t, &off, augmented.Strict)
+	require.Len(t, req.Messages, 1)
+	require.Contains(t, req.Messages[0].Content, "loose")
+	require.NotContains(t, req.Messages[0].Content, "strict")
+}
+
+func TestToolPipeStrictOutputLimit(t *testing.T) {
+	const limit = 1024
+	on := true
+	for _, tc := range []struct {
+		name  string
+		mixed bool
+	}{
+		{name: "strict only"},
+		{name: "mixed", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := New(WithToolNames("lookup", "other"), WithMaxOutputBytes(limit))
+			lookup := &mockTool{decl: &tool.Declaration{
+				Name: "lookup", Strict: &on,
+				InputSchema: &tool.Schema{Type: "object"},
+			}}
+			req := &model.Request{Tools: map[string]tool.Tool{
+				"lookup": lookup,
+			}}
+			if tc.mixed {
+				lookup.decl.OutputSchema = &tool.Schema{Type: "string"}
+				req.Tools["other"] = &mockTool{decl: &tool.Declaration{Name: "other"}}
+			}
+			bm, err := tp.beforeModel(context.Background(), &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			require.NotNil(t, bm)
+			require.NotNil(t, bm.Context)
+			ctx := bm.Context
+			decl := req.Tools["lookup"].Declaration()
+			require.Equal(t, &on, decl.Strict)
+			require.Equal(t, &tool.Schema{Type: "object"}, decl.InputSchema)
+			require.Nil(t, decl.OutputSchema)
+			if tc.mixed {
+				require.Equal(t, &tool.Schema{Type: "string"}, lookup.decl.OutputSchema)
+			} else {
+				require.Empty(t, req.Messages)
+			}
+			bt, err := tp.beforeTool(ctx, &tool.BeforeToolArgs{
+				ToolName:  "lookup",
+				Arguments: []byte(`{"result_filter":"head -1"}`),
+			})
+			require.NoError(t, err)
+			require.Nil(t, bt)
+
+			args := &tool.AfterToolArgs{ToolName: "lookup", Result: "small"}
+			small, err := tp.afterTool(ctx, args)
+			require.NoError(t, err)
+			require.Nil(t, small)
+
+			large := strings.Repeat("x", 2*limit)
+			args.Result = large
+			result, err := tp.afterTool(ctx, args)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			window, ok := result.CustomResult.(*ToolResult)
+			require.True(t, ok)
+			require.True(t, window.Truncated)
+			require.Equal(t, len(large), window.TotalBytes)
+			require.LessOrEqual(t, len(window.Content), limit)
+			require.Contains(t, window.Content, "bytes omitted")
+		})
+	}
 }
 
 func TestToolPipe_BeforeModel_SkipsNotAllowed(t *testing.T) {
@@ -1908,21 +1975,19 @@ func TestTruncateForPreview_Long(t *testing.T) {
 // --- canAugmentSchema ---
 
 func TestCanAugmentSchema_NilDeclaration(t *testing.T) {
-	inner := &mockTool{decl: nil}
-	assert.False(t, canAugmentSchema(inner))
+	assert.False(t, canAugmentSchema(nil))
 }
 
 func TestCanAugmentSchema_NilSchema(t *testing.T) {
-	inner := &mockTool{decl: &tool.Declaration{Name: "t"}}
-	assert.True(t, canAugmentSchema(inner))
+	assert.True(t, canAugmentSchema(&tool.Declaration{Name: "t"}))
 }
 
 func TestCanAugmentSchema_StringType(t *testing.T) {
-	inner := &mockTool{decl: &tool.Declaration{
+	decl := &tool.Declaration{
 		Name:        "t",
 		InputSchema: &tool.Schema{Type: "string"},
-	}}
-	assert.False(t, canAugmentSchema(inner))
+	}
+	assert.False(t, canAugmentSchema(decl))
 }
 
 // --- copySchema edge cases ---

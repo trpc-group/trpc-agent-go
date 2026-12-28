@@ -277,8 +277,9 @@ two adapters omit the field. Endpoint support varies.
 
 The application owns the schema and the arguments accepted by the tool.
 The framework does not convert optional fields or enforce the schema locally.
-ToolPipe skips tools with `Strict` set to `true` to avoid adding an optional
-filter to their input.
+For eligible tools with `Strict: true`, ToolPipe leaves the input schema
+unchanged and omits the optional `result_filter` argument. It still truncates
+oversized results according to `WithMaxOutputBytes`.
 
 The edit runs on a copy whenever a declaration is read. Keep it deterministic
 and safe for concurrent calls. Changes to `Name` are ignored. ToolSet edits
