@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 func TestReadCompletedPreservesNativeRecords(t *testing.T) {
@@ -104,6 +105,37 @@ func TestReadVideoRequiresConsumerSupport(t *testing.T) {
 	require.Equal(t, call, string(items[0].Raw))
 	require.Equal(t, output, string(items[1].Raw))
 	require.Equal(t, "v1", items[0].VideoID)
+}
+
+func TestWithoutUnansweredVideoCalls(t *testing.T) {
+	const (
+		read      = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","video_id":"v1","future":9007199254740993}`
+		meta      = `{"type":"video_metadata_call","id":"vm","call_id":"m","execution":"client","video_id":"v1"}`
+		hosted    = `{"type":"video_metadata_call","id":"vm2","call_id":"h","execution":"server","file_id":"file1"}`
+		search    = `{"type":"tool_search_call","call_id":"s","execution":"client","arguments":{}}`
+		extension = `{"type":"future_tool","status":17,"content":0,"extra":9007199254740993}`
+		rest      = hosted + "," + search + "," + extension
+		original  = "[" + read + "," + meta + "," + rest + "]"
+	)
+	data := &model.ProviderData{Protocol: Protocol, Model: "producer", Payload: json.RawMessage(original)}
+	none := func(string) bool { return false }
+	require.Same(t, data, WithoutUnansweredVideoCalls(data, func(string) bool { return true }))
+	for _, tc := range []struct{ answered, want string }{
+		{"r", "[" + read + "," + rest + "]"},
+		{"m", "[" + meta + "," + rest + "]"},
+		{"", "[" + rest + "]"},
+	} {
+		got := WithoutUnansweredVideoCalls(data, func(id string) bool { return tc.answered == id })
+		require.NotNil(t, got)
+		require.Equal(t, data.Model, got.Model)
+		require.Equal(t, data.Protocol, got.Protocol)
+		require.Equal(t, tc.want, string(got.Payload))
+		require.Equal(t, original, string(data.Payload))
+	}
+	data.Payload = json.RawMessage("[" + read + "," + meta + "]")
+	require.Nil(t, WithoutUnansweredVideoCalls(data, none))
+	data.Protocol = "another.protocol"
+	require.Same(t, data, WithoutUnansweredVideoCalls(data, none))
 }
 
 func TestReadVideoNormalizesImplicitExecution(t *testing.T) {

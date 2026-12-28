@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
 // IsVideoCall reports whether the item requests metadata or an interval.
@@ -25,6 +27,37 @@ func (item Item) IsVideoCall() bool {
 // IsVideoOutput reports whether the item answers a native video call.
 func (item Item) IsVideoOutput() bool {
 	return item.Type == VideoMetadataOutput || item.Type == VideoReadOutput
+}
+
+// WithoutUnansweredVideoCalls projects an already validated, superseded
+// assistant record for replay. A nil result means no items remain. Keep the
+// original JSON of every other item, including unknown provider extensions.
+func WithoutUnansweredVideoCalls(data *model.ProviderData, answered func(string) bool) *model.ProviderData {
+	var items []json.RawMessage
+	if data == nil || data.Protocol != Protocol || json.Unmarshal(data.Payload, &items) != nil {
+		return data
+	}
+	kept := items[:0]
+	for _, raw := range items {
+		item, err := ReadCompletedActionItem(raw)
+		if err == nil && item.IsVideoCall() && item.Execution == "client" && !answered(item.CallID) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	if len(kept) == len(items) {
+		return data
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(kept)
+	if err != nil {
+		return data
+	}
+	projected := *data
+	projected.Payload = payload
+	return &projected
 }
 
 func (item *Item) validateVideo() error {

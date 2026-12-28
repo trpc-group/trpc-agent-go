@@ -169,14 +169,7 @@ func (item *Item) validate() error {
 	}
 	switch item.Type {
 	case Message:
-		if item.Role != "assistant" {
-			return fmt.Errorf("message item %q has role %q, want assistant", item.ID, item.Role)
-		}
-		for _, content := range item.Content {
-			if content.Type != OutputText && content.Type != Refusal {
-				return fmt.Errorf("message item %q has unsupported content type %q", item.ID, content.Type)
-			}
-		}
+		return item.validateMessage()
 	case FunctionCall:
 		if strings.TrimSpace(item.CallID) == "" {
 			return fmt.Errorf("function_call item %q has an empty call_id", item.ID)
@@ -190,6 +183,18 @@ func (item *Item) validate() error {
 		}
 	case ToolSearchCall, ToolSearchOutput:
 		return item.validateToolSearch()
+	}
+	return nil
+}
+
+func (item *Item) validateMessage() error {
+	if item.Role != "assistant" {
+		return fmt.Errorf("message item %q has role %q, want assistant", item.ID, item.Role)
+	}
+	for _, content := range item.Content {
+		if content.Type != OutputText && content.Type != Refusal {
+			return fmt.Errorf("message item %q has unsupported content type %q", item.ID, content.Type)
+		}
 	}
 	return nil
 }

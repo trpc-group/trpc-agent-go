@@ -2467,11 +2467,21 @@ If a hosted read omits its result or returns timestamps without media,
 the session keeps the answer and the original response. Follow-up requests
 skip only the affected read and its result. The model can read the file again.
 
-If the reader returns an error, the run stops. To retry, resume the session
-with `model.Message{}` and `agent.WithResume(true)` before sending a new
-message. If you send a new message instead, the adapter forwards unanswered
-client video calls without retrying them or adding results. The provider
-may reject this history. Client tool search still requires a matching result.
+If the reader returns an error, the run stops. With Runner and LLMAgent,
+choose how to continue in the same session.
+
+- **Retry the current turn.** Pass `model.Message{}` and `agent.WithResume(true)`
+  before sending a new question. Saved results are reused. If reading A
+  succeeds and B fails in the same batch, neither result may have been saved.
+  The reader must allow repeated reads and check authorization each time.
+- **Ask a new question.** With the same Responses model, LLMAgent omits
+  unanswered client metadata and read calls from superseded turns only in
+  the outgoing request. The session retains the original events. References
+  and saved results follow the usual history policy. Even with `WithResume(true)`,
+  a new question does not retry those calls. The model can request new reads.
+
+Client tool search still requires a matching result. Direct callers of
+`GenerateContent` manage call and result pairing themselves.
 
 Attach each `AssetID` or `FileID` only once per request, including retained
 history. For example, after attaching cuts A and B, ask to shorten cut A

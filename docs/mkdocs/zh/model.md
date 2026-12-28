@@ -2399,10 +2399,17 @@ msg.AddVideoAssetID("render-v1")
 如果托管读取缺少结果，或只返回了时间戳，会话仍会保留模型答案和原始响应。
 下次请求只略过无法回放的这次读取及其结果。模型仍可通过文件引用重新读取视频。
 
-如果 Reader 返回错误，本轮运行会停止。需要重试时，在发送新消息前用
-`model.Message{}` 和 `agent.WithResume(true)` 恢复会话。如果直接发送新消息，
-适配器会保留历史中缺少结果的客户端视频调用，不会自动重试或补造结果。
-服务端可能拒绝这段历史。客户端 Tool Search 仍须有匹配的结果。
+如果 Reader 返回错误，本轮运行会停止。通过 Runner 运行 LLMAgent 时，有两种继续方式。
+
+- **重试本轮**。发送新问题前，用 `model.Message{}` 和 `agent.WithResume(true)`
+  恢复同一会话。已保存的结果可以复用。同批读取 A 和 B 时，如果 A 成功、B 报错，
+  两个结果都可能尚未保存，恢复时会重读 A。Reader 应允许重复读取，每次都要鉴权。
+- **发送新问题**。使用同一 Responses 模型时，框架只在发给模型的历史中略过上轮
+  没有结果的客户端视频元数据和读段调用。Session 保留原始记录，视频引用和已有结果
+  仍按原有历史策略回放。即使新问题带有 `WithResume(true)`，也不会自动补读旧调用。
+  模型仍可按新问题请求读取视频。
+
+客户端 Tool Search 仍须有匹配结果。直接调用 `GenerateContent` 时，调用方自行维护调用和结果的配对。
 
 使用 `llmagent.WithLLMCallLimitFinalization` 或 `llmagent.WithToolIterationLimitFinalization`
 时，收尾请求保留 `video_read` 声明、视频引用和已有结果，并用 `tool_choice: "none"`

@@ -42,12 +42,16 @@ const (
 )
 
 type renderReader struct {
-	calls []string
-	fail  bool
+	calls    []string
+	fail     bool
+	failMeta bool
 }
 
 func (r *renderReader) Metadata(_ context.Context, id string) (video.Metadata, error) {
 	r.calls = append(r.calls, "metadata:"+id)
+	if r.failMeta {
+		return video.Metadata{}, errors.New("metadata unavailable")
+	}
 	return video.Metadata{Duration: 4 * time.Second, Width: 640, Height: 360, SourceFPS: 25, HasAudio: true}, nil
 }
 
@@ -213,30 +217,137 @@ func TestRunnerUserVideoFailureAndResume(t *testing.T) {
 func TestRunnerVideoFailureThenNewUserMessage(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			server, srv := newSearchServer(t, videoRead, messageOutput("next", "new topic"))
+			server, srv := newSearchServer(t, videoMeta, videoRead, messageOutput("next", "new topic"), messageOutput("again", "ok"))
 			reader := &renderReader{fail: true}
 			a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
 				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
-			r := runner.NewRunner("watch", a)
+			svc := openToolResultNativeSQLite(t, filepath.Join(t.TempDir(), "video.db"))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
 			defer r.Close()
 			user := model.NewUserMessage("analyze")
 			user.AddVideoAssetID("v1")
 			_, failures := runSearch(t, r, user)
 			require.Contains(t, fmt.Sprint(failures), "reader unavailable")
-			require.Len(t, server.requests(), 1)
+			require.Len(t, server.requests(), 2)
 
 			events, failures := runSearch(t, r, model.NewUserMessage("change topic"))
 			require.Empty(t, failures)
 			require.Equal(t, "new topic", finalText(events))
-			require.Equal(t, []string{"read:v1"}, reader.calls)
+			_, failures = runSearch(t, r, model.NewUserMessage("another question"))
+			require.Empty(t, failures)
+			require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
 			requests := server.requests()
-			require.Len(t, requests, 2)
-			input := conversationItems(t, requests[1]["input"])
-			require.NotContains(t, inputTypes(input), "video_read_call_output")
-			require.Contains(t, string(input[0].Content), "input_video_reference")
-			require.Equal(t, "video_read_call", input[1].Type)
-			require.Equal(t, "read", input[1].CallID)
-			require.Contains(t, string(input[len(input)-1].Content), "change topic")
+			require.Len(t, requests, 4)
+			for _, request := range requests[2:] {
+				input := conversationItems(t, request["input"])
+				require.NotContains(t, inputTypes(input), "video_read_call")
+				require.NotContains(t, inputTypes(input), "video_read_call_output")
+				require.GreaterOrEqual(t, len(input), 5)
+				require.Equal(t, []string{"message:user", "reasoning", "video_metadata_call", "video_metadata_call_output", "message:user"}, inputTypes(input[:5]))
+				require.Contains(t, string(input[0].Content), "input_video_reference")
+				require.Contains(t, string(input[4].Content), "change topic")
+			}
+			sess, err := svc.GetSession(t.Context(), session.Key{AppName: "watch", UserID: "user", SessionID: "session"})
+			require.NoError(t, err)
+			var saved []string
+			for _, evt := range sess.Events {
+				if evt.Response == nil {
+					continue
+				}
+				for _, choice := range evt.Choices {
+					if data := choice.Message.ProviderData; data != nil {
+						saved = append(saved, string(data.Payload))
+					}
+				}
+			}
+			require.Len(t, saved, 5)
+			require.JSONEq(t, videoRead, saved[2], "request repair must leave the failed call in the session")
+		})
+	}
+}
+
+func TestRunnerVideoMetadataFailureThenNewMessageWithResume(t *testing.T) {
+	server, srv := newSearchServer(t, videoMeta, messageOutput("next", "new topic"))
+	reader := &renderReader{failMeta: true}
+	a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))))
+	r := runner.NewRunner("watch", a)
+	defer r.Close()
+	user := model.NewUserMessage("analyze")
+	user.AddVideoAssetID("v1")
+	_, failures := runSearch(t, r, user)
+	require.Contains(t, fmt.Sprint(failures), "metadata unavailable")
+	reader.failMeta = false
+	events, failures := runSearch(t, r, model.NewUserMessage("change topic"), agent.WithResume(true))
+	require.Empty(t, failures)
+	require.Equal(t, "new topic", finalText(events))
+	require.Equal(t, []string{"metadata:v1"}, reader.calls)
+	requests := server.requests()
+	require.Len(t, requests, 2)
+	input := conversationItems(t, requests[1]["input"])
+	require.Equal(t, []string{"message:user", "reasoning", "message:user"}, inputTypes(input))
+	require.Contains(t, string(requests[1]["input"]), `"encrypted_content":"opaque"`)
+}
+
+func TestRunnerVideoReadIDReusedAfterInterruption(t *testing.T) {
+	// The second read has the same wire ID. Its saved output belongs only
+	// to the new request and cannot make the old call replayable.
+	server, srv := newSearchServer(t, videoRead, videoRead, messageOutput("next", "done"))
+	reader := &renderReader{fail: true}
+	a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))))
+	r := runner.NewRunner("watch", a)
+	defer r.Close()
+	user := model.NewUserMessage("analyze")
+	user.AddVideoAssetID("v1")
+	_, failures := runSearch(t, r, user)
+	require.Contains(t, fmt.Sprint(failures), "reader unavailable")
+	reader.fail = false
+	events, failures := runSearch(t, r, model.NewUserMessage("inspect the previous clip again"))
+	require.Empty(t, failures)
+	require.Equal(t, "done", finalText(events))
+	require.Equal(t, []string{"read:v1", "read:v1"}, reader.calls)
+	requests := server.requests()
+	require.Len(t, requests, 3)
+	require.Equal(t, []string{"message:user", "message:user", "video_read_call", "video_read_call_output"},
+		inputTypes(conversationItems(t, requests[2]["input"])))
+}
+
+func TestRunnerVideoInterruptionPreservesOtherCalls(t *testing.T) {
+	for _, search := range []bool{false, true} {
+		t.Run(fmt.Sprintf("search=%t", search), func(t *testing.T) {
+			output := "[" + videoReadItem + "," + weatherCallItem
+			if search {
+				output += "," + clientSearchItem
+			}
+			server, srv := newSearchServer(t, output+"]", messageOutput("next", "done"))
+			reader := &renderReader{fail: true}
+			searches := 0
+			m := newSearchModel(srv, responses.WithClientVideoRead(reader),
+				responses.WithClientToolSearch(func(context.Context, *responses.ToolSearchRequest) ([]responses.ToolSearchEntry, error) {
+					searches++
+					return nil, nil
+				}))
+			executions := &searchExecutions{}
+			r := runner.NewRunner("search", newSearchAgent(m, executions, false))
+			defer r.Close()
+			user := model.NewUserMessage("inspect and check weather")
+			user.AddVideoAssetID("v1")
+			_, failures := runSearch(t, r, user)
+			require.Contains(t, fmt.Sprint(failures), "reader unavailable")
+			_, failures = runSearch(t, r, model.NewUserMessage("change topic"))
+			require.Equal(t, []string{"read:v1"}, reader.calls)
+			require.Empty(t, executions.executed())
+			require.Zero(t, searches)
+			if search {
+				require.Contains(t, fmt.Sprint(failures), `client tool_search_call "search_1" has no tool_search_output`)
+				require.Len(t, server.requests(), 1)
+				return
+			}
+			require.Empty(t, failures)
+			require.Len(t, server.requests(), 2)
+			input := conversationItems(t, server.requests()[1]["input"])
+			require.Equal(t, []string{"message:user", "function_call", "function_call_output", "message:user"}, inputTypes(input))
+			require.Equal(t, missingInterruptedToolResult, inputToolOutputs(t, input)["weather_1"])
 		})
 	}
 }

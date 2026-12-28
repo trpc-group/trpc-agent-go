@@ -241,10 +241,17 @@ apply. A saved result is replayed without invoking the reader again.
 
 If the reader returns an error, the run stops. To retry the pending calls,
 resume the session with `model.Message{}` and `agent.WithResume(true)` before
-sending a new user message. If you send a new message instead, the adapter
-forwards unanswered client video calls in history without retrying them or
-inventing results. The provider may reject that history. A client tool search
-still requires a matching result, even in the same response as a video call.
+sending a new user message. Reads in a batch can repeat. If A succeeds and B
+fails before the batch returns, neither result has been saved. Check access
+on every attempt.
+
+A new top-level user turn with Runner, LLMAgent and the same Responses model
+supersedes the pending turn, even when the new input includes `WithResume(true)`.
+Only the outgoing history omits unanswered client `video_metadata_call` and
+`video_read_call` items. The original events stay in the session. The model
+can request new reads of retained references. A client tool search still
+requires a matching result, even in the same response as a video call.
+Direct callers of `GenerateContent` manage interrupted history themselves.
 
 A hosted read can omit its result or return timestamps without media.
 The assistant's answer and the full response output remain in the session.
@@ -1221,8 +1228,9 @@ also forward `model.ProviderDataRequestProjector` to resolve registered names.
 An empty explicit resume continues to handle the current pending round as
 described above. If an older incomplete round has already been superseded by a
 later user message, its missing results are repaired in the outgoing request
-without rerunning its calls. Chat, `tool_search`, and other provider actions
-retain their existing behavior. Direct adapter calls and Graph LLM nodes
+without rerunning its calls. [Client video calls](#completion-and-replay)
+without results are omitted. Chat and `tool_search` keep their existing
+behavior. Direct adapter calls and Graph LLM nodes
 continue to validate the history supplied to them.
 
 Session persistence and business side effects are separate operations. A

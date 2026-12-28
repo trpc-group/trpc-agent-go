@@ -14,21 +14,18 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Request-only unknown outputs currently apply to Responses function calls.
-// A matching protocol and model name alone do not define how another adapter
-// represents a missing result.
-const responsesHistoryProtocol = "openai.responses"
-
 type projectNativeCalls func(*model.ProviderData) (model.Message, error)
 
 func responsesHistoryProjector(m model.Model, req *model.Request) projectNativeCalls {
 	projector, ok := m.(model.ProviderDataProjector)
-	if !ok || m.Info().ProviderDataProtocol != responsesHistoryProtocol {
+	if !ok || m.Info().ProviderDataProtocol != responseshistory.Protocol {
 		return nil
 	}
 	if projector, ok := m.(model.ProviderDataRequestProjector); ok && req != nil {
@@ -43,12 +40,13 @@ type nativeToolRoundBinding struct {
 	source  *model.ProviderData
 	display []model.ToolCall
 	native  []model.ToolCall
+	actions bool
 }
 
 type nativeToolRoundBindings map[string]nativeToolRoundBinding
 
 // Bind the last native assistant reply of each superseded invocation if it
-// contains function calls. The detached snapshot uses wire IDs for result
+// contains functions or client actions. The snapshot uses wire IDs for result
 // matching and summary boundaries. Keep the stored display for projection.
 func (p *ContentRequestProcessor) bindNativeToolRounds(
 	inv *agent.Invocation, filter string, events []event.Event, project projectNativeCalls,
@@ -92,10 +90,13 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 			log.Debugf("Interrupted tool history projection failed: stage=bind event_id=%q protocol=%q", evt.ID, msg.ProviderData.Protocol)
 			continue
 		}
-		if len(native.ToolCalls) == 0 {
+		actions := providerdata.ResponseRequestsActions(evt.Response)
+		if len(native.ToolCalls) == 0 && !actions {
 			continue
 		}
-		rounds[evt.ID] = nativeToolRoundBinding{source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls}
+		rounds[evt.ID] = nativeToolRoundBinding{
+			source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls, actions: actions,
+		}
 		msg.ToolCalls = native.ToolCalls
 	}
 	return rounds
@@ -108,7 +109,7 @@ func responsesAssistantMessage(evt *event.Event) *model.Message {
 		return nil
 	}
 	msg := &evt.Choices[0].Message
-	if msg.Role != model.RoleAssistant || msg.ProviderData == nil || msg.ProviderData.Protocol != responsesHistoryProtocol {
+	if msg.Role != model.RoleAssistant || msg.ProviderData == nil || msg.ProviderData.Protocol != responseshistory.Protocol {
 		return nil
 	}
 	return msg
@@ -255,9 +256,8 @@ func uniqueToolCallPositions(messages []model.Message) map[string]int {
 	return callSites
 }
 
-// Add missing outputs only to the selected request history, after windowing and
-// compaction. They must neither evict a real message nor be reported as
-// compacted successful results.
+// Repair only the selected request, after windowing and compaction. Synthetic
+// outputs must not evict real messages or count as compacted results.
 func (history projectedHistory) withInterruptedToolResults(
 	rounds nativeToolRoundBindings,
 ) projectedHistory {
@@ -268,16 +268,41 @@ func (history projectedHistory) withInterruptedToolResults(
 	// output. An existing output anywhere after the call answers it, even
 	// when the content is empty.
 	results := make(map[string]int)
+	type actionResult struct{ source, callID string }
+	nativeResults := make(map[actionResult]bool)
 	for i, msg := range history.messages {
-		if msg.Role == model.RoleTool && msg.ProviderData == nil {
+		if msg.Role != model.RoleTool {
+			continue
+		}
+		if msg.ProviderData == nil {
 			results[msg.ToolID] = i
+		} else {
+			// A later turn may reuse the same call ID. Only unmarked legacy
+			// results can match by ID alone.
+			source, _, _ := event.GetExtension[string](&history.items[i].EffectiveEvent, providerActionSourceExtension)
+			nativeResults[actionResult{source, msg.ToolID}] = true
 		}
 	}
 	var out projectedHistory
 	start := 0
 	for i, item := range history.items {
-		if _, ok := rounds[item.EffectiveEvent.ID]; !ok {
+		round, ok := rounds[item.EffectiveEvent.ID]
+		if !ok {
 			continue
+		}
+		if round.actions {
+			source := ProviderActionSource(&history.items[i].EffectiveEvent)
+			data := responseshistory.WithoutUnansweredVideoCalls(item.Message.ProviderData, func(id string) bool {
+				return nativeResults[actionResult{source, id}] || nativeResults[actionResult{callID: id}]
+			})
+			if data == nil {
+				out.messages = append(out.messages, history.messages[start:i]...)
+				out.items = append(out.items, history.items[start:i]...)
+				start = i + 1
+				continue
+			}
+			history.messages[i].ProviderData = data
+			history.items[i].Message.ProviderData = data
 		}
 		next := i + 1
 		for next < len(history.items) && history.items[next].Message.Role == model.RoleTool {
