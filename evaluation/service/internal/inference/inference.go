@@ -16,8 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -210,22 +208,19 @@ func inferenceInvocationWithUsage(
 	if invocation.UserContent == nil {
 		return nil, nil, nil, fmt.Errorf("invocation user content is nil for eval case invocation %q", invocation.InvocationID)
 	}
-	mergedOpts := make([]agent.RunOption, 0, 2+len(runOptions))
+	mergedOpts := make([]agent.RunOption, 0, 1+len(runOptions))
 	mergedOpts = append(mergedOpts, runOptions...)
 	toolMockEntries, err := selectToolMockEntries(invocation, opts)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	transfers := &transferReplies{}
-	plugins := []plugin.Plugin{transfers}
 	if len(toolMockEntries) > 0 {
 		toolMockPlugin, err := buildToolMockPlugin(toolMockEntries, opts.toolMockRunner)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		plugins = append(plugins, toolMockPlugin)
+		mergedOpts = append(mergedOpts, plugin.WithPlugins(toolMockPlugin))
 	}
-	mergedOpts = append(mergedOpts, plugin.WithPlugins(plugins...))
 	if initialSession.State != nil {
 		mergedOpts = append(mergedOpts, agent.WithRuntimeState(initialSession.State))
 	}
@@ -239,13 +234,17 @@ func inferenceInvocationWithUsage(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("runner run: %w", err)
 	}
+	type finalReply struct {
+		eventID string
+		message *model.Message
+	}
 	// Capture the invocation ID, final response, tool uses, and tool responses.
 	var (
 		invocationID        string
-		completed           bool
-		sawError            bool
 		finalResponse       *model.Message
 		finalByInvID        = make(map[string]finalReply)
+		transferReplyID     string
+		sawError            bool
 		fallbackFinal       *model.Message
 		executionTrace      *trace.Trace
 		inferenceTokenUsage *model.Usage
@@ -262,8 +261,7 @@ func inferenceInvocationWithUsage(
 		}
 		sawError = sawError || event.IsError()
 		if event.IsRunnerCompletion() {
-			completed = event.InvocationID != "" && event.RunOutcome == nil &&
-				(event.ExecutionTrace == nil || event.ExecutionTrace.Status == trace.TraceStatusCompleted)
+			transferReplyID = transferResponseEventID(event)
 			if event.InvocationID != "" {
 				invocationID = event.InvocationID
 			}
@@ -277,7 +275,7 @@ func inferenceInvocationWithUsage(
 			if event.IsRunnerCompletion() {
 				finalResponse = message
 			} else if event.InvocationID != "" {
-				finalByInvID[event.InvocationID] = finalReply{event: event, message: message}
+				finalByInvID[event.InvocationID] = finalReply{event.ID, message}
 			} else {
 				fallbackFinal = message
 			}
@@ -319,9 +317,14 @@ func inferenceInvocationWithUsage(
 	if finalResponse == nil {
 		finalResponse = fallbackFinal
 	}
-	// Preserve the existing response priority, even when a transfer occurred.
-	if finalResponse == nil && completed && !sawError && eventErr == nil && (ctx == nil || ctx.Err() == nil) {
-		finalResponse = transfers.finalResponse(invocationID, finalByInvID)
+	// A transferred reply is only a fallback for an otherwise unanswered run.
+	if finalResponse == nil && transferReplyID != "" && !sawError && eventErr == nil && ctx.Err() == nil {
+		for _, reply := range finalByInvID {
+			if reply.eventID == transferReplyID {
+				finalResponse = reply.message
+				break
+			}
+		}
 	}
 	if inferenceTokenUsage == nil && executionTrace != nil {
 		inferenceTokenUsage = tokenusage.Add(nil, executionTrace.Usage)
@@ -337,85 +340,6 @@ func inferenceInvocationWithUsage(
 		return result, executionTrace, inferenceTokenUsage, eventErr
 	}
 	return result, executionTrace, inferenceTokenUsage, nil
-}
-
-type finalReply struct {
-	event   *event.Event
-	message *model.Message
-}
-
-// transferReplies observes one run. Parallel branches can finish concurrently.
-type transferReplies struct {
-	lastResponse atomic.Pointer[event.Event]
-	pending      sync.Map // source invocation -> transferReply
-	confirmed    sync.Map // root invocation ID -> transferReply
-}
-
-type transferReply struct {
-	owner string
-	event *event.Event
-}
-
-func (*transferReplies) Name() string { return "evaluation-transfer-replies" }
-
-func (p *transferReplies) Register(r *plugin.Registry) {
-	r.AfterAgent(p.afterAgent)
-	// OnEvent sees any replacement emitted after the AfterAgent callbacks
-	// return, before stream filtering can hide it from evaluation.
-	r.OnEvent(func(_ context.Context, _ *agent.Invocation, evt *event.Event) (*event.Event, error) {
-		if evt.Response != nil && !evt.IsRunnerCompletion() {
-			p.lastResponse.Store(evt)
-		}
-		return evt, nil
-	})
-}
-
-func (p *transferReplies) afterAgent(ctx context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
-	inv, last := args.Invocation, args.FullResponseEvent
-	if inv == nil || last == nil || args.Error != nil || ctx.Err() != nil {
-		return nil, nil
-	}
-	// A transfer forwards the same event through each enclosing agent.
-	// A source that resumes or replaces the reply breaks this chain.
-	reply := transferReply{owner: inv.InvocationID, event: last}
-	if child, ok := p.pending.LoadAndDelete(inv); ok && inv.EndInvocation {
-		if candidate := child.(transferReply); candidate.event == last {
-			reply = candidate
-		}
-	}
-	parent := inv.GetParentInvocation()
-	if parent == nil {
-		if reply.owner != inv.InvocationID {
-			p.confirmed.Store(inv.InvocationID, reply)
-		}
-		return nil, nil
-	}
-	// Other sub-agents can inherit transfer metadata. Check the active call
-	// before the parent clears it, excluding sources already stopped by a tool.
-	meta := inv.ParentMetadata
-	if meta != nil && meta.TriggerType == agent.TriggerTypeTransfer &&
-		parent.TransferInfo != nil && parent.TransferInfo.ToolCallID == meta.TriggerID && !parent.EndInvocation {
-		p.pending.Store(parent, reply)
-	}
-	return nil, nil
-}
-
-func (p *transferReplies) finalResponse(rootID string, visible map[string]finalReply) *model.Message {
-	value, ok := p.confirmed.Load(rootID)
-	if !ok {
-		return nil
-	}
-	reply := value.(transferReply)
-	// If the runner filtered the final event, an earlier draft from the
-	// same invocation must not stand in for it.
-	final := visible[reply.owner]
-	if p.lastResponse.Load() != reply.event || final.event != reply.event || final.message.Role != model.RoleAssistant {
-		return nil
-	}
-	if strings.TrimSpace(final.message.Content) == "" && len(final.message.ContentParts) == 0 {
-		return nil
-	}
-	return final.message
 }
 
 func buildToolMockPlugin(entries []*toolmock.Tool, toolMockRunner runner.Runner) (plugin.Plugin, error) {
@@ -441,6 +365,15 @@ func selectToolMockEntries(invocation *evalset.Invocation, opts *options) ([]*to
 	default:
 		return nil, fmt.Errorf("invalid tool mock mode %q", opts.toolMockMode)
 	}
+}
+
+func transferResponseEventID(completion *event.Event) string {
+	if completion.InvocationID == "" || completion.RunOutcome != nil ||
+		(completion.ExecutionTrace != nil && completion.ExecutionTrace.Status != trace.TraceStatusCompleted) {
+		return ""
+	}
+	id, _, _ := event.GetExtension[string](completion, "trpc_agent.final_response_event_id")
+	return id
 }
 
 func eventFinalResponse(evt *event.Event) *model.Message {

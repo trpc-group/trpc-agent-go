@@ -20,7 +20,35 @@ import (
 
 type transferMessageContextKey struct{}
 
-const syntheticCompletionExtensionKey = "trpc_agent.transfer.synthetic_completion"
+const (
+	syntheticCompletionExtensionKey = "trpc_agent.transfer.synthetic_completion"
+	handoffKey                      = "internal.transfer.completed"
+)
+
+// A handoff links only invocations that ended by transferring control.
+type handoff struct {
+	targetID string
+	next     *handoff
+}
+
+// RecordHandoff links the source to the completed target and any further transfers.
+func RecordHandoff(source, target *agent.Invocation) {
+	next, _ := agent.GetStateValue[*handoff](target, handoffKey)
+	source.SetState(handoffKey, &handoff{targetID: target.InvocationID, next: next})
+}
+
+// FinalResponseEventID follows completed transfers until an agent supplied its
+// own reply. An empty entry means that reply superseded the target but was
+// filtered or incomplete.
+func FinalResponseEventID(source *agent.Invocation, replies map[string]string) string {
+	link, _ := agent.GetStateValue[*handoff](source, handoffKey)
+	for ; link != nil; link = link.next {
+		if id, ok := replies[link.targetID]; ok {
+			return id
+		}
+	}
+	return ""
+}
 
 // ContextWithTransferMessage returns a context carrying the raw transfer message.
 func ContextWithTransferMessage(ctx context.Context, message string) context.Context {

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime/debug"
 	"sort"
@@ -46,6 +47,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytrigger"
+	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -1349,6 +1351,8 @@ type eventLoopContext struct {
 	visibleCompletionResponseIDs       map[string]struct{}
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
+	transferReplyIDs                   map[string]string
+	transferFailed                     bool
 	sawTerminalError                   bool
 	streamFilter                       graph.StreamModeFilter
 	interruptedAssistants              map[string]*interruptedAssistantAccumulator
@@ -1666,6 +1670,9 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
+	if !excludeRootCompletion {
+		loop.recordTransferReply(agentEvent, shouldForwardEvent)
+	}
 
 	// Append qualifying events to session and trigger summarization.
 	persisted := r.handleEventPersistenceOnce(
@@ -3101,6 +3108,55 @@ func shouldPropagateFallbackState(err *model.ResponseError) bool {
 	return err.Type != agent.ErrorTypeStopAgentError
 }
 
+// Track replies after plugins have selected the outgoing events, including
+// replacements hidden by the stream filter. Only allocate on a transfer.
+func (loop *eventLoopContext) recordTransferReply(evt *event.Event, visible bool) {
+	if evt.IsError() {
+		loop.transferFailed = true
+		return
+	}
+	if evt.Response == nil || evt.InvocationID == "" {
+		return
+	}
+	if evt.Object == model.ObjectTypeTransfer {
+		if loop.transferReplyIDs == nil {
+			loop.transferReplyIDs = make(map[string]string)
+		}
+		// A new transfer supersedes earlier replies from its source.
+		delete(loop.transferReplyIDs, evt.InvocationID)
+		return
+	}
+	if loop.transferReplyIDs == nil || evt.IsPartial || len(evt.Choices) == 0 {
+		return
+	}
+	msg := evt.Choices[0].Message
+	final := evt.IsFinalResponse()
+	if !final && msg.Role != model.RoleAssistant {
+		return
+	}
+	// Even an unavailable replacement invalidates an earlier reply.
+	id := ""
+	if visible && final && msg.Role == model.RoleAssistant &&
+		(strings.TrimSpace(msg.Content) != "" || len(msg.ContentParts) > 0) {
+		id = evt.ID
+	}
+	loop.transferReplyIDs[evt.InvocationID] = id
+}
+
+func (loop *eventLoopContext) transferReplyID(ctx context.Context, completion *event.Event) string {
+	if loop.transferReplyIDs == nil || loop.transferFailed || loop.finalError != nil || ctx.Err() != nil {
+		return ""
+	}
+	if completion.RunOutcome != nil || completion.IsError() || completion.IsFinalResponse() ||
+		(completion.ExecutionTrace != nil && completion.ExecutionTrace.Status != trace.TraceStatusCompleted) {
+		return ""
+	}
+	if _, replaced := loop.transferReplyIDs[loop.invocation.InvocationID]; replaced {
+		return ""
+	}
+	return itransfer.FinalResponseEventID(loop.invocation, loop.transferReplyIDs)
+}
+
 // emitRunnerCompletion creates and emits the final runner completion event,
 // optionally propagating graph-level completion data.
 func (r *runner) emitRunnerCompletion(ctx context.Context, loop *eventLoopContext) {
@@ -3240,6 +3296,15 @@ func (r *runner) emitRunnerCompletion(ctx context.Context, loop *eventLoopContex
 			log.Errorf("Failed to append runner completion event to session: %v", err)
 		}
 	}()
+
+	// Only the outgoing completion references the reply. Keep the persisted
+	// event and its extensions unchanged.
+	if id := loop.transferReplyID(ctx, runnerCompletionEvent); id != "" {
+		out := *runnerCompletionEvent
+		out.Extensions = maps.Clone(out.Extensions)
+		_ = event.SetExtension(&out, "trpc_agent.final_response_event_id", id)
+		runnerCompletionEvent = &out
+	}
 
 	// Use a context to deliver runner-completion after cancellation without blocking cleanup indefinitely.
 	func() {

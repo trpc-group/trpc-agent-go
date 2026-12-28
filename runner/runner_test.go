@@ -46,6 +46,7 @@ import (
 	memoryinmemory "trpc.group/trpc-go/trpc-agent-go/memory/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/planner/builtin"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -1985,6 +1986,137 @@ func (p *testPlugin) Name() string { return p.name }
 func (p *testPlugin) Register(r *plugin.Registry) {
 	if p.reg != nil {
 		p.reg(r)
+	}
+}
+
+func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
+	const key = "trpc_agent.final_response_event_id"
+	response := func(msg model.Message) *model.Response {
+		return &model.Response{
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: msg}},
+		}
+	}
+	transfer := func(target string) model.Message {
+		return toolCallAssistantMessage("transfer_to_agent", fmt.Sprintf(`{"agent_name":%q}`, target))
+	}
+	for _, tc := range []struct {
+		name         string
+		targetOption llmagent.Option
+		nested       bool
+		messagesOnly bool
+		resume       bool
+		replace      string
+		unfinished   bool
+		parallel     bool
+		deferred     bool
+		want         string
+	}{
+		{name: "transfer", want: "quote"},
+		{name: "messages only", messagesOnly: true, want: "quote"},
+		{name: "output key", targetOption: llmagent.WithOutputKey("price"), want: "quote"},
+		{name: "planner", targetOption: llmagent.WithPlanner(builtin.New(builtin.Options{})), want: "quote"},
+		{name: "chained transfer", nested: true, want: "quote"},
+		{name: "intermediate summary", nested: true, replace: "manager", want: "approved"},
+		{name: "target revision", replace: "sales", want: "approved"},
+		{name: "root resumes without an answer", resume: true},
+		{name: "root replaces reply", replace: "root"},
+		{name: "filtered root summary", messagesOnly: true, replace: "root"},
+		{name: "filtered target revision", messagesOnly: true, replace: "sales"},
+		{name: "incomplete target revision", replace: "sales", unfinished: true},
+		{name: "parallel branch", parallel: true},
+		{name: "pending approval", deferred: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var original *event.Event
+			hooks := &testPlugin{name: "review", reg: func(r *plugin.Registry) {
+				r.AfterAgent(func(_ context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+					if args.Invocation.AgentName != tc.replace {
+						return nil, nil
+					}
+					revision := response(model.NewAssistantMessage("approved"))
+					revision.Object = "" // Filtered in messages-only mode.
+					revision.Done = !tc.unfinished
+					return &agent.AfterAgentResult{CustomResponse: revision}, nil
+				})
+				r.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.IsRunnerCompletion() {
+						original = e
+						return e, event.SetExtension(e, "test", true)
+					}
+					// Plugins may return a different pointer for the same reply.
+					copied := *e
+					return &copied, nil
+				})
+			}}
+			opts := []llmagent.Option{llmagent.WithModel(&sequentialModel{
+				responses: []*model.Response{response(model.NewAssistantMessage("quote"))},
+			})}
+			if tc.targetOption != nil {
+				opts = append(opts, tc.targetOption)
+			}
+			var target agent.Agent = llmagent.New("sales", opts...)
+			if tc.nested {
+				target = llmagent.New("manager", llmagent.WithSubAgents([]agent.Agent{target}),
+					llmagent.WithModel(&sequentialModel{responses: []*model.Response{response(transfer("sales"))}}))
+			}
+			if tc.parallel {
+				target = parallelagent.New("group", parallelagent.WithSubAgents([]agent.Agent{target}))
+			}
+			var runOpts []agent.RunOption
+			if tc.messagesOnly {
+				runOpts = append(runOpts, agent.WithStreamMode(agent.StreamModeMessages))
+			}
+			request := transfer(target.Info().Name)
+			if tc.deferred {
+				request.ToolCalls = append(request.ToolCalls, toolCallAssistantMessage("approve", "{}").ToolCalls[0])
+				runOpts = append(runOpts, agent.WithExternalTools([]tool.Tool{staticTool{name: "approve"}}))
+			}
+			rootModel := &sequentialModel{responses: []*model.Response{response(request)}}
+			rootOpts := []llmagent.Option{llmagent.WithModel(rootModel), llmagent.WithSubAgents([]agent.Agent{target})}
+			if tc.resume {
+				callbacks := model.NewCallbacks()
+				callbacks.RegisterBeforeModel(func(ctx context.Context, _ *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					if len(rootModel.Requests()) > 0 {
+						inv, _ := agent.InvocationFromContext(ctx)
+						inv.EndInvocation = true
+						return &model.BeforeModelResult{CustomResponse: &model.Response{Done: true}}, nil
+					}
+					return nil, nil
+				})
+				rootOpts = append(rootOpts, llmagent.WithEndInvocationAfterTransfer(false), llmagent.WithModelCallbacks(callbacks))
+			}
+			root := llmagent.New("root", rootOpts...)
+			r := NewRunner("app", root, WithPlugins(hooks))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("pricing"), runOpts...)
+			require.NoError(t, err)
+			var completion *event.Event
+			var sawQuote bool
+			answers := make(map[string]string)
+			for e := range events {
+				require.False(t, e.IsError(), "%+v", e.Response)
+				if e.IsRunnerCompletion() {
+					completion = e
+				} else if e.Response != nil && e.IsFinalResponse() && len(e.Choices) > 0 {
+					answers[e.ID] = e.Choices[0].Message.Content
+					sawQuote = sawQuote || answers[e.ID] == "quote"
+				}
+			}
+			require.True(t, sawQuote)
+			require.NotNil(t, completion)
+			require.NotNil(t, original)
+			require.Equal(t, original.ID, completion.ID)
+			require.NotContains(t, original.Extensions, key)
+			require.Contains(t, completion.Extensions, "test")
+			id, ok, err := event.GetExtension[string](completion, key)
+			require.NoError(t, err)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				require.Equal(t, tc.want, answers[id])
+			}
+		})
 	}
 }
 
