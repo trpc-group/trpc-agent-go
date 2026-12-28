@@ -1274,11 +1274,18 @@ func (s *Service) asyncIndexEvent(
 	if text == "" || s.opts.embedder == nil {
 		return
 	}
+	// The caller can reuse the event while the embedding request is in flight.
+	// A custom builder may redact content, so never fall back to raw choices.
+	combined := s.opts.indexTextBuilder == nil && role == model.RoleTool && len(evt.Choices) > 1
+	var fallback model.Message
+	if combined {
+		fallback = snapshotFirstTool(evt.Choices)
+	}
 	emb := s.eventEmbedding(indexCtx, text)
 	if len(emb) == 0 {
 		// A combined result can exceed the embedder's input limit. Preserve
 		// the first result's vector while indexing all keywords in one row.
-		first := s.firstToolText(evt, text, role)
+		first := firstToolText(fallback, text)
 		if first == "" || ctx.Err() != nil {
 			return
 		}
@@ -1290,7 +1297,7 @@ func (s *Service) asyncIndexEvent(
 		}
 	}
 	// Only a combined request can need a fresh write deadline.
-	if s.opts.indexTextBuilder == nil && role == model.RoleTool && len(evt.Choices) > 1 {
+	if combined {
 		indexCtx, cancel = context.WithTimeout(ctx, s.opts.embedTimeout)
 		defer cancel()
 	}
@@ -1302,7 +1309,7 @@ func (s *Service) asyncIndexEvent(
 	// when the vector provider accepts the input.
 	var pgErr interface{ SQLState() string }
 	if errors.As(err, &pgErr) && pgErr.SQLState() == "54000" && strings.Contains(err.Error(), "tsvector") {
-		if first := s.firstToolText(evt, text, role); first != "" {
+		if first := firstToolText(fallback, text); first != "" {
 			log.WarnfContext(ctx, "pgvector session: combined tsvector too large, indexing first result")
 			err = s.updateEventEmbedding(indexCtx, sess, rowID, first, string(role), emb)
 		}
@@ -1315,20 +1322,34 @@ func (s *Service) asyncIndexEvent(
 	}
 }
 
-// A custom builder may redact or suppress content. Never send the raw
-// first choice in place of its output.
-func (s *Service) firstToolText(evt *event.Event, text string, role model.Role) string {
-	if s.opts.indexTextBuilder != nil || role != model.RoleTool || len(evt.Choices) < 2 {
-		return ""
-	}
-	msg := &evt.Choices[0].Message
+// Keep only the original text values. Joining large parts and adding the
+// tool name can wait until the combined embedding or index write fails.
+func snapshotFirstTool(choices []model.Choice) model.Message {
+	msg := &choices[0].Message
 	if message.HistoryTextLen(msg) == 0 {
-		return ""
+		return model.Message{}
 	}
-	if body := message.ToolResultForAttachment(msg, evt.Choices); body != nil && message.HistoryTextLen(body) == 0 {
-		return ""
+	if body := message.ToolResultForAttachment(msg, choices); body != nil && message.HistoryTextLen(body) == 0 {
+		return model.Message{}
 	}
-	first, firstRole := firstToolChoiceText(*msg)
+	first := model.Message{
+		Role: msg.Role, ToolID: msg.ToolID, ToolName: msg.ToolName, Content: msg.Content,
+	}
+	if strings.TrimSpace(msg.Content) != "" {
+		return first
+	}
+	first.ContentParts = make([]model.ContentPart, 0, len(msg.ContentParts))
+	for _, part := range msg.ContentParts {
+		if part.Text != nil {
+			text := *part.Text
+			first.ContentParts = append(first.ContentParts, model.ContentPart{Text: &text})
+		}
+	}
+	return first
+}
+
+func firstToolText(msg model.Message, text string) string {
+	first, firstRole := firstToolChoiceText(msg)
 	if firstRole != model.RoleTool || first == text {
 		return ""
 	}

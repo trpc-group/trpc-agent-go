@@ -940,7 +940,6 @@ func TestAsyncIndexEvent_ParallelToolCustomBuilder(t *testing.T) {
 }
 
 func TestFirstToolText_TrailingWhitespace(t *testing.T) {
-	s := &Service{}
 	// The transcript trims whitespace, so the first input can be as
 	// long as the combined text or longer, yet contain fewer tokens.
 	for _, first := range []string{"alpha  ", "alpha   "} {
@@ -948,9 +947,9 @@ func TestFirstToolText_TrailingWhitespace(t *testing.T) {
 			{Message: model.NewToolMessage("a", "", first)},
 			{Message: model.NewToolMessage("b", "", "b")},
 		}}}
-		text, role := extractEventText(evt)
+		text, _ := extractEventText(evt)
 		require.Equal(t, "alpha\nb", text)
-		require.Equal(t, first, s.firstToolText(evt, text, role))
+		require.Equal(t, first, firstToolText(snapshotFirstTool(evt.Choices), text))
 	}
 }
 
@@ -961,9 +960,11 @@ func TestFirstToolText_BlankContentWithParts(t *testing.T) {
 	evt := &event.Event{Response: &model.Response{Choices: []model.Choice{
 		{Message: first}, {Message: model.NewToolMessage("b", "second", "beta")},
 	}}}
-	text, role := extractEventText(evt)
+	text, _ := extractEventText(evt)
 	require.Equal(t, "first: alpha\nsecond: beta", text)
-	require.Equal(t, "first: alpha", (&Service{}).firstToolText(evt, text, role))
+	fallback := snapshotFirstTool(evt.Choices)
+	part = "replacement"
+	require.Equal(t, "first: alpha", firstToolText(fallback, text))
 }
 
 func TestAsyncIndexEvent_NoFirstChoiceFallback(t *testing.T) {
@@ -1018,6 +1019,75 @@ func TestAsyncIndexEvent_NoFirstChoiceFallback(t *testing.T) {
 type indexLimitError struct{ error }
 
 func (indexLimitError) SQLState() string { return "54000" }
+
+func TestAppendEvent_IndexUsesOriginalToolResult(t *testing.T) {
+	const first = "first: alpha"
+	const combined = first + "\nsecond: beta"
+	a := model.NewToolMessage("a", "first", "alpha")
+	b := model.NewToolMessage("b", "second", "beta")
+	for _, tc := range []struct {
+		name     string
+		messages []model.Message
+		inputs   []string
+		overflow bool
+	}{
+		{"single success", []model.Message{a}, []string{first}, false},
+		{"parallel retry", []model.Message{a, b}, []string{combined, first}, false},
+		{"parallel tsvector overflow", []model.Message{a, b}, []string{combined}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, db := newTestService(t, nil)
+			defer db.Close()
+			evt := &event.Event{ID: "tools", Response: &model.Response{}}
+			for _, msg := range tc.messages {
+				evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			var inputs []string
+			s.opts.embedder = &toolEmbedder{embed: func(_ context.Context, text string) ([]float64, error) {
+				inputs = append(inputs, text)
+				if len(inputs) == 1 {
+					close(started)
+					<-release
+					if len(tc.inputs) > 1 {
+						return nil, assert.AnError
+					}
+				}
+				return []float64{1, 2}, nil
+			}}
+			expectEventInsert(mock).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
+			mock.ExpectCommit()
+			update := func(text string) *sqlmock.ExpectedExec {
+				return mock.ExpectExec("UPDATE session_events SET").
+					WithArgs(text, "tool", "[1,2]", "app", "user", "sess", testEventRowID)
+			}
+			if tc.overflow {
+				limit := indexLimitError{fmt.Errorf("string is too long for tsvector")}
+				update(tc.inputs[0]).WillReturnError(limit)
+				update(first).WillReturnResult(sqlmock.NewResult(0, 1))
+			} else {
+				update(tc.inputs[0]).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			sess := session.NewSession("app", "user", "sess")
+			require.NoError(t, s.AppendEvent(context.Background(), sess, evt))
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("embedding request did not start")
+			}
+			if len(evt.Choices) == 1 {
+				evt.Response = nil
+			} else {
+				evt.Choices[0].Message.Content = "replacement"
+			}
+			close(release)
+			s.indexerWg.Wait()
+			require.Equal(t, tc.inputs, inputs)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
 
 func TestAsyncIndexEvent_ParallelIndexWriteError(t *testing.T) {
 	const first = "first: alpha\n"
