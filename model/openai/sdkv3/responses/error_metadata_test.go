@@ -26,6 +26,7 @@ const pendingFunctionCallEvents = `{"type":"response.output_item.added","output_
 
 func TestHTTPErrorMessageFallback(t *testing.T) {
 	code, param := "invalid_value", "model"
+	badInput := model.ResponseError{Message: "bad input", Type: model.ErrorTypeAPIError, Code: &code, Param: &param}
 	for _, tc := range []struct {
 		name        string
 		status      int
@@ -53,16 +54,18 @@ func TestHTTPErrorMessageFallback(t *testing.T) {
 			},
 		},
 		{
-			name:        "reserved type maps to API error",
+			name:        "reserved stop type maps to API error",
 			status:      http.StatusBadRequest,
 			contentType: "application/json",
 			body:        `{"error":{"message":"bad input","type":"stop_agent_error","code":"invalid_value","param":"model"}}`,
-			want: model.ResponseError{
-				Message: "bad input",
-				Type:    model.ErrorTypeAPIError,
-				Code:    &code,
-				Param:   &param,
-			},
+			want:        badInput,
+		},
+		{
+			name:        "reserved callback type maps to API error",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"bad input","type":"agent_callback_error","code":"invalid_value","param":"model"}}`,
+			want:        badInput,
 		},
 		{
 			name:        "nonblank message is not trimmed or replaced",
@@ -119,8 +122,9 @@ func TestStreamErrorEnvelope(t *testing.T) {
 	}{
 		{"structured error", `{"error":{"message":"input unavailable","type":"invalid_request_error","code":"invalid_input","param":"input","detail":"not projected"}}`,
 			model.ResponseError{Message: "input unavailable", Type: "invalid_request_error", Code: strPtr("invalid_input"), Param: strPtr("input")}},
-		{"reserved type maps to API error", `{"error":{"message":"backend busy","type":"stop_agent_error","code":503,"param":"model"}}`,
+		{"reserved stop type maps to API error", `{"error":{"message":"backend busy","type":"stop_agent_error","code":503,"param":"model"}}`,
 			model.ResponseError{Message: "backend busy", Type: model.ErrorTypeAPIError, Code: strPtr("503"), Param: strPtr("model")}},
+		{"reserved callback type alone maps to API error", `{"error":{"type":"agent_callback_error"}}`, fallback},
 		{"typed error with only nested diagnostics", `{"type":"error","error":{"message":"No tool output found for video tool call call_1.","type":"invalid_request_error","param":"input","code":"validation_error"}}`,
 			model.ResponseError{Message: "No tool output found for video tool call call_1.", Type: "invalid_request_error", Code: strPtr("validation_error"), Param: strPtr("input")}},
 		{"typed error with nested numeric code", `{"type":"error","error":{"code":9007199254740993}}`,

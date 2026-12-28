@@ -1144,8 +1144,9 @@ Missing values remain nil; an error without a message uses a fallback message.
 For an HTTP API error without a nonblank provider message, the fallback
 reports the HTTP status without exposing the raw response body.
 HTTP errors and nested stream errors preserve the provider's error type
-except for `stop_agent_error`, which the runner reserves for intentional stops.
-The adapter reports that type as `api_error` and keeps the other diagnostics.
+except for `stop_agent_error` and `agent_callback_error`. The framework reserves
+these for intentional stops and agent callback failures. The adapter maps both
+to `api_error` and keeps the other diagnostics.
 
 Both `{"error":{...}}` and `{"type":"error","error":{...}}` stop the stream.
 For `type: "error"`, a nonempty string `response.status` takes precedence.

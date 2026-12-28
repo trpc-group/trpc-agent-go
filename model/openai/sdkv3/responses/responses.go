@@ -307,12 +307,14 @@ func apiErrorResponse(err error) *model.Response {
 	}
 }
 
-// The runner reserves agent.ErrorTypeStopAgentError for intentional stops.
+// Keep provider errors distinct from intentional agent stops and callback failures.
 func providerErrorType(kind string) string {
-	if kind == "" || kind == "stop_agent_error" {
+	switch kind {
+	case "", "stop_agent_error", "agent_callback_error":
 		return model.ErrorTypeAPIError
+	default:
+		return kind
 	}
-	return kind
 }
 
 func responseAPIError(resp *responses.Response) *model.Response {

@@ -688,8 +688,13 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 		{name: "typed_error", errorFrame: typed, wantType: "invalid_request_error"},
 		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`, wantType: "invalid_request_error"},
 		{
-			name:       "reserved_type",
+			name:       "reserved_stop_type",
 			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeStopAgentError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
+		{
+			name:       "reserved_callback_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeAgentCallbackError, 1),
 			wantType:   model.ErrorTypeAPIError,
 		},
 	} {
