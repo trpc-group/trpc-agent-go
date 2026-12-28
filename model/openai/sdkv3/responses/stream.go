@@ -86,8 +86,11 @@ func (m *Model) handleStreaming(
 			emit(apiErrorResponse(fmt.Errorf("openai/responses: decode stream event: %w", err)))
 			return
 		}
-		if event.Type == "" {
-			emit(untypedStreamError(data))
+		if event.Type == eventError {
+			normalizeStreamError(&event)
+		}
+		if event.Type == "" || needsNestedStreamError(&event) {
+			emit(streamEnvelopeError(data, event.Type))
 			return
 		}
 		terminal, keepGoing := handleStreamEvent(ctx, m.name, acc, &event, emit)
@@ -107,20 +110,50 @@ func (m *Model) handleStreaming(
 
 const streamErrorFallback = "responses stream did not complete"
 
-// Only the compatibility path re-decodes an untyped frame. Bound both that
-// work and the amount of provider text exposed in the terminal error.
-func untypedStreamError(data []byte) *model.Response {
+// The SDK coerces non-string values into strings, including raw objects.
+// Check the original JSON before using a field or letting it mask a nested error.
+func normalizeStreamError(event *responses.ResponseStreamEventUnion) {
+	if !strings.HasPrefix(event.Response.JSON.Status.Raw(), `"`) {
+		event.Response.Status = ""
+	}
+	if !strings.HasPrefix(event.JSON.Message.Raw(), `"`) {
+		event.Message = ""
+	}
+	if !strings.HasPrefix(event.JSON.Param.Raw(), `"`) {
+		event.Param = ""
+	}
+	raw := event.JSON.Code.Raw()
+	if len(raw) > 0 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') {
+		event.Code = raw
+	} else if !strings.HasPrefix(raw, `"`) {
+		event.Code = ""
+	}
+}
+
+// Never mix a gateway's normalized diagnostics with its raw details.
+func needsNestedStreamError(event *responses.ResponseStreamEventUnion) bool {
+	return event.Type == eventError && event.Response.Status == "" &&
+		event.Message == "" && event.Code == "" && event.Param == ""
+}
+
+// Some endpoints send the HTTP error envelope as a stream frame, with or
+// without type "error". Bound both decoding work and exposed provider text.
+func streamEnvelopeError(data []byte, eventType string) *model.Response {
 	const maxEnvelopeBytes = 16 << 10
+	fallback := errMissingStreamEventType
+	if eventType == eventError {
+		fallback = errors.New(streamErrorFallback)
+	}
 	var envelope map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber() // Preserve the exact text of numeric error codes.
 	if len(data) > maxEnvelopeBytes || decoder.Decode(&envelope) != nil {
-		return apiErrorResponse(errMissingStreamEventType)
+		return apiErrorResponse(fallback)
 	}
-	// A present but unusable discriminator is not an untyped error envelope.
+	// Only an absent discriminator or an exact type "error" is supported.
 	for k := range envelope {
-		if strings.EqualFold(k, "type") {
-			return apiErrorResponse(errMissingStreamEventType)
+		if strings.EqualFold(k, "type") && (eventType == "" || k != "type" || envelope[k] != eventError) {
+			return apiErrorResponse(fallback)
 		}
 	}
 	// Read exact field names independently so a malformed field cannot hide the others.
@@ -133,7 +166,7 @@ func untypedStreamError(data []byte) *model.Response {
 		code = n.String()
 	}
 	if message == "" && kind == "" && code == "" {
-		return apiErrorResponse(errMissingStreamEventType)
+		return apiErrorResponse(fallback)
 	}
 	result := apiErrorResponse(errors.New(firstNonEmpty(message, streamErrorFallback)))
 	result.Error.Code = strPtr(code)

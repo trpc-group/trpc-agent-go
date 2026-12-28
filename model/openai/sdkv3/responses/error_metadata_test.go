@@ -91,13 +91,15 @@ func TestHTTPErrorMessageFallback(t *testing.T) {
 	}
 }
 
-func TestUntypedStreamErrorEnvelope(t *testing.T) {
+func TestStreamErrorEnvelope(t *testing.T) {
 	const (
 		preview   = `{"type":"response.output_text.delta","delta":"partial"}`
 		extension = `{"type":"response.vendor.notice","error":{"message":"vendor notice"}}`
-		completed = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"finished"}]}]}}`
+		callDone  = `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_pending","name":"lookup","arguments":"{}"}}`
+		completed = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`
 	)
 	noType := model.ResponseError{Message: "openai/responses: stream event has no type", Type: model.ErrorTypeAPIError}
+	fallback := model.ResponseError{Message: "responses stream did not complete", Type: model.ErrorTypeAPIError}
 	for _, tc := range []struct {
 		name  string
 		frame string
@@ -105,6 +107,29 @@ func TestUntypedStreamErrorEnvelope(t *testing.T) {
 	}{
 		{"structured error", `{"error":{"message":"input unavailable","type":"invalid_request_error","code":"invalid_input","param":"input","detail":"not projected"}}`,
 			model.ResponseError{Message: "input unavailable", Type: "invalid_request_error", Code: strPtr("invalid_input"), Param: strPtr("input")}},
+		{"typed error with only nested diagnostics", `{"type":"error","error":{"message":"No tool output found for video tool call call_1.","type":"invalid_request_error","param":"input","code":"validation_error"}}`,
+			model.ResponseError{Message: "No tool output found for video tool call call_1.", Type: "invalid_request_error", Code: strPtr("validation_error"), Param: strPtr("input")}},
+		{"typed error with nested numeric code", `{"type":"error","error":{"code":9007199254740993}}`,
+			model.ResponseError{Message: fallback.Message, Type: model.ErrorTypeAPIError, Code: strPtr("9007199254740993")}},
+		{"unusable top-level fields allow nested error", `{"type":"error","message":["private"],"code":{"detail":"private"},"param":false,"error":{"message":"bad input","param":"input"}}`,
+			model.ResponseError{Message: "bad input", Type: model.ErrorTypeAPIError, Param: strPtr("input")}},
+		{"invalid status allows nested error", `{"type":"error","response":{"status":{"detail":"private"}},"error":{"message":"bad input"}}`,
+			model.ResponseError{Message: "bad input", Type: model.ErrorTypeAPIError}},
+		{"response status takes precedence", `{"type":"error","response":{"status":"failed","error":{"message":"request failed"}},"error":{"message":"private detail"}}`,
+			model.ResponseError{Message: "request failed", Type: model.ErrorTypeAPIError}},
+		{"valid top-level message ignores invalid siblings", `{"type":"error","message":"busy","code":false,"param":{"detail":"private"},"error":{"code":"private"}}`,
+			model.ResponseError{Message: "busy", Type: model.ErrorTypeAPIError}},
+		{"top-level numeric code keeps its spelling", `{"type":"error","message":123,"code":1.20e+3,"param":["private"],"error":{"message":"private detail"}}`,
+			model.ResponseError{Message: fallback.Message, Type: model.ErrorTypeAPIError, Code: strPtr("1.20e+3")}},
+		{"typed error with unusable detail", `{"type":"error","error":{"Message":"private detail"}}`, fallback},
+		{"oversized typed error", `{"type":"error","error":{"message":"` + strings.Repeat("x", 16<<10) + `"}}`, fallback},
+		{"large frame keeps top-level message", `{"type":"error","message":"busy","error":{"message":"` + strings.Repeat("x", 16<<10) + `"}}`,
+			model.ResponseError{Message: "busy", Type: model.ErrorTypeAPIError}},
+		{"typed code blocks private nested detail", `{"type":"error","code":"busy","error":{"message":"private detail","param":"private"}}`,
+			model.ResponseError{Message: fallback.Message, Type: model.ErrorTypeAPIError, Code: strPtr("busy")}},
+		{"typed param blocks private nested detail", `{"type":"error","param":"input","error":{"message":"private detail"}}`,
+			model.ResponseError{Message: fallback.Message, Type: model.ErrorTypeAPIError, Param: strPtr("input")}},
+		{"response failure without status", `{"type":"response.failed","error":{"message":"private detail"}}`, fallback},
 		{"numeric code with message", `{"error":{"message":"upstream unavailable","code":503}}`,
 			model.ResponseError{Message: "upstream unavailable", Type: model.ErrorTypeAPIError, Code: strPtr("503")}},
 		{"large numeric code without a message", `{"error":{"code":9007199254740993}}`,
@@ -130,7 +155,7 @@ func TestUntypedStreamErrorEnvelope(t *testing.T) {
 		{"oversized envelope", `{"error":{"message":"` + strings.Repeat("x", 16<<10) + `"}}`, noType},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := collectStream(t, extension, preview, pendingFunctionCallEvents, tc.frame, completed)
+			got := collectStream(t, extension, preview, callDone, tc.frame, completed)
 			require.Len(t, got, 2, "only the preview and the terminal error may be emitted")
 			require.True(t, got[0].IsPartial)
 			require.Equal(t, "partial", got[0].Choices[0].Delta.Content)
