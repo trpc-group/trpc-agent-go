@@ -11,18 +11,133 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/debugrecorder"
+	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/octool"
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/uploads"
 )
+
+type mediaTestSandbox struct {
+	root   string
+	output string
+}
+
+func (s mediaTestSandbox) CreateWorkspace(
+	_ context.Context, id string, _ codeexecutor.WorkspacePolicy,
+) (codeexecutor.Workspace, error) {
+	return codeexecutor.Workspace{ID: id, Path: s.root}, nil
+}
+
+func (mediaTestSandbox) Cleanup(context.Context, codeexecutor.Workspace) error {
+	return nil
+}
+
+func (s mediaTestSandbox) RunProgram(
+	context.Context, codeexecutor.Workspace, codeexecutor.RunProgramSpec,
+) (codeexecutor.RunResult, error) {
+	return codeexecutor.RunResult{Stdout: s.output}, nil
+}
+
+func (s mediaTestSandbox) run(t *testing.T) *tool.ToolResultMessagesInput {
+	t.Helper()
+	engine := codeexecutor.NewEngine(s, nil, s)
+	execTool := octool.NewSandboxExecCommandTool(engine)
+	result, err := execTool.(tool.CallableTool).Call(
+		context.Background(), []byte(`{"command":"render"}`),
+	)
+	require.NoError(t, err)
+	body, err := json.Marshal(result)
+	require.NoError(t, err)
+	receipt := model.NewToolMessage("call", configKeyExecCommand, string(body))
+	return &tool.ToolResultMessagesInput{
+		ToolName:           execTool.Declaration().Name,
+		Declaration:        execTool.Declaration(),
+		Result:             result,
+		DefaultToolMessage: receipt,
+	}
+}
+
+func TestSandboxToolResultImagesStayInWorkspace(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	root := filepath.Join(parent, "session")
+	other := filepath.Join(parent, "session-other")
+	outside := writeTestFile(t, other, "other.png", []byte("other"))
+	inside := writeTestFile(t, root, "frame.png", []byte("frame"))
+	writeTestFile(t, root, "frames/next.jpg", []byte("next"))
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(root, "frames", "link.png")
+		require.NoError(t, os.Symlink(outside, link))
+		require.NoError(t, os.Symlink(
+			filepath.Join("..", "session-other"), filepath.Join(root, "linked-dir"),
+		))
+	}
+
+	sandbox := mediaTestSandbox{root: root, output: "MEDIA: " + outside +
+		"\nMEDIA_DIR: " + other +
+		"\nMEDIA_DIR: " + filepath.Join(root, "linked-dir") +
+		"\nMEDIA: " + uploads.HostRef(inside) +
+		"\nMEDIA_DIR: " + filepath.Join(root, "frames")}
+	in := sandbox.run(t)
+	cfg := codeExecutorOptions{Type: codeExecutorTypeSandbox}
+	cb := toolResultMessagesForExecutor(cfg)
+	got, err := cb(context.Background(), in)
+	require.NoError(t, err)
+	require.IsType(t, []model.Message{}, got)
+	msgs := got.([]model.Message)
+	require.Len(t, msgs, 2)
+	require.Equal(t, in.DefaultToolMessage, msgs[0])
+	require.Len(t, msgs[1].ContentParts, 2)
+	require.Equal(t, []byte("frame"), msgs[1].ContentParts[0].Image.Data)
+	require.Equal(t, []byte("next"), msgs[1].ContentParts[1].Image.Data)
+}
+
+func TestSandboxToolResultImagesRequireWorkspace(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cfg := codeExecutorOptions{Type: codeExecutorTypeSandbox}
+	cb := toolResultMessagesForExecutor(cfg)
+	root := t.TempDir()
+	path := writeTestFile(t, root, "frame.png", []byte("frame"))
+	output := "MEDIA: " + path
+	for _, dir := range []string{"", filepath.Join(root, "missing")} {
+		in := mediaTestSandbox{root: dir, output: output}.run(t)
+		got, err := cb(ctx, in)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+
+	// A callback can return the same JSON without the trusted workspace.
+	in := mediaTestSandbox{root: root, output: output}.run(t)
+	var rewritten map[string]any
+	body := in.DefaultToolMessage.(model.Message).Content
+	require.NoError(t, json.Unmarshal([]byte(body), &rewritten))
+	require.Equal(t, map[string]any{
+		"status": "exited", "output": output, "media_files": []any{path},
+	}, rewritten)
+	in.Result = rewritten
+	got, err := cb(ctx, in)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	in.ToolName = "alias"
+	got, err = cb(ctx, in)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
 
 func TestOpenClawToolResultMessages_AttachesMediaFiles(t *testing.T) {
 	t.Parallel()
@@ -38,7 +153,8 @@ func TestOpenClawToolResultMessages_AttachesMediaFiles(t *testing.T) {
 		Content:  "{}",
 	}
 
-	got, err := openClawToolResultMessages(
+	cb := toolResultMessagesForExecutor(codeExecutorOptions{})
+	got, err := cb(
 		context.Background(),
 		&tool.ToolResultMessagesInput{
 			ToolName:           "exec_command",
@@ -215,7 +331,7 @@ func TestCollectToolResultImagePaths_WalksDirsAndDeduplicates(t *testing.T) {
 	pathB := writeTestFile(t, root, "cover.jpg", []byte("jpg"))
 	writeTestFile(t, root, "notes.txt", []byte("note"))
 
-	got := collectToolResultImagePaths(map[string]any{
+	got := toolResultMediaFS{}.collectToolResultImagePaths(map[string]any{
 		"media_files": []string{
 			uploads.HostRef(pathA),
 			pathA,
@@ -279,7 +395,7 @@ func TestLoadToolResultImages_SkipsMissingAndTrimmedPaths(t *testing.T) {
 	require.Equal(t, "nested.jpg", got[1].Name)
 	require.Equal(t, []byte("jpg"), got[1].Data)
 
-	paths := appendToolResultImagePath(
+	paths := toolResultMediaFS{}.appendToolResultImagePath(
 		nil,
 		map[string]struct{}{},
 		"relative.png",
@@ -287,8 +403,8 @@ func TestLoadToolResultImages_SkipsMissingAndTrimmedPaths(t *testing.T) {
 	require.Nil(t, paths)
 
 	seen := make(map[string]struct{})
-	paths = appendToolResultImagePath(nil, seen, goodPath)
-	paths = appendToolResultImagePath(paths, seen, goodPath)
+	paths = toolResultMediaFS{}.appendToolResultImagePath(nil, seen, goodPath)
+	paths = toolResultMediaFS{}.appendToolResultImagePath(paths, seen, goodPath)
 	require.Equal(t, []string{goodPath}, paths)
 
 	gotPath, ok := resolveToolResultPath(" `" + nestedPath + "` ")
@@ -305,7 +421,7 @@ func TestCollectToolResultImagePaths_StopsAtLimit(t *testing.T) {
 		writeTestFile(t, root, name, []byte("png"))
 	}
 
-	got := collectToolResultImagePaths(map[string]any{
+	got := toolResultMediaFS{}.collectToolResultImagePaths(map[string]any{
 		"media_dirs": []string{root},
 	})
 	require.Len(t, got, maxToolResultImages)

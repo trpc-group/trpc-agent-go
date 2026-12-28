@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/debugrecorder"
+	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/octool"
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/uploads"
 )
 
@@ -54,6 +57,29 @@ type toolResultImage struct {
 	Name   string
 	Data   []byte
 	Format string
+}
+
+func toolResultMessagesForExecutor(
+	cfg codeExecutorOptions,
+) tool.ToolResultMessagesFunc {
+	if !isSandboxCodeExecutor(cfg) {
+		return openClawToolResultMessages
+	}
+	return func(
+		ctx context.Context, in *tool.ToolResultMessagesInput,
+	) (any, error) {
+		// An after-tool callback may replace the result. Without the
+		// executor's workspace, keep the receipt and skip file lookups.
+		if in == nil {
+			return nil, nil
+		}
+		isExec := in.ToolName == configKeyExecCommand ||
+			(in.Declaration != nil && in.Declaration.Name == configKeyExecCommand)
+		if _, ok := octool.SandboxExecRoot(in.Result); isExec && !ok {
+			return nil, nil
+		}
+		return openClawToolResultMessages(ctx, in)
+	}
 }
 
 func openClawToolResultMessages(
@@ -109,28 +135,42 @@ func toolResultImageMessages(
 	return []model.Message{defaultMsg, userMsg}, nil
 }
 
+// The zero value preserves host tool behavior. Sandbox paths are made
+// relative to the executor's workspace before any filesystem operation.
+type toolResultMediaFS struct {
+	root *os.Root
+}
+
 func loadToolResultImages(result any) []toolResultImage {
-	paths := collectToolResultImagePaths(result)
+	var media toolResultMediaFS
+	if dir, sandbox := octool.SandboxExecRoot(result); sandbox {
+		if dir == "" {
+			return nil
+		}
+		dir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return nil
+		}
+		defer root.Close()
+		media.root = root
+	}
+	paths := media.collectToolResultImagePaths(result)
 	if len(paths) == 0 {
 		return nil
 	}
 
 	images := make([]toolResultImage, 0, len(paths))
 	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if info.Size() > maxToolResultImageBytes {
-			continue
-		}
-
 		format, ok := toolResultImageFormat(path)
 		if !ok {
 			continue
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
+		data, ok := media.readImage(path)
+		if !ok {
 			continue
 		}
 		images = append(images, toolResultImage{
@@ -152,7 +192,35 @@ func loadToolResultImages(result any) []toolResultImage {
 	return images
 }
 
-func collectToolResultImagePaths(result any) []string {
+func (media toolResultMediaFS) stat(path string) (os.FileInfo, error) {
+	if media.root != nil {
+		return media.root.Stat(path)
+	}
+	return os.Stat(path)
+}
+
+func (media toolResultMediaFS) readImage(path string) ([]byte, bool) {
+	info, err := media.stat(path)
+	if err != nil || info.IsDir() || info.Size() > maxToolResultImageBytes {
+		return nil, false
+	}
+	if media.root == nil {
+		data, err := os.ReadFile(path)
+		return data, err == nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false
+	}
+	file, err := media.root.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxToolResultImageBytes+1))
+	return data, err == nil && int64(len(data)) <= maxToolResultImageBytes
+}
+
+func (media toolResultMediaFS) collectToolResultImagePaths(result any) []string {
 	payload, ok := parseToolResultMediaPayload(result)
 	if !ok {
 		return nil
@@ -161,19 +229,19 @@ func collectToolResultImagePaths(result any) []string {
 	out := make([]string, 0, maxToolResultImages)
 	seen := make(map[string]struct{})
 	for _, raw := range payload.MediaFiles {
-		out = appendToolResultImagePath(out, seen, raw)
+		out = media.appendToolResultImagePath(out, seen, raw)
 		if len(out) >= maxToolResultImages {
 			return out
 		}
 	}
 	for _, raw := range payload.MediaDirs {
-		out = appendToolResultImagePath(out, seen, raw)
+		out = media.appendToolResultImagePath(out, seen, raw)
 		if len(out) >= maxToolResultImages {
 			return out
 		}
 	}
 	for _, raw := range toolResultOutputPaths(payload.Output) {
-		out = appendToolResultImagePath(out, seen, raw)
+		out = media.appendToolResultImagePath(out, seen, raw)
 		if len(out) >= maxToolResultImages {
 			return out
 		}
@@ -203,7 +271,7 @@ func parseToolResultMediaPayload(
 	return payload, true
 }
 
-func appendToolResultImagePath(
+func (media toolResultMediaFS) appendToolResultImagePath(
 	out []string,
 	seen map[string]struct{},
 	raw string,
@@ -213,7 +281,14 @@ func appendToolResultImagePath(
 		return out
 	}
 
-	info, err := os.Stat(path)
+	if media.root != nil {
+		rel, err := filepath.Rel(media.root.Name(), path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return out
+		}
+		path = rel
+	}
+	info, err := media.stat(path)
 	if err != nil {
 		return out
 	}
@@ -224,15 +299,21 @@ func appendToolResultImagePath(
 		return appendUniqueToolResultPath(out, seen, path)
 	}
 
-	return appendToolResultDirImages(out, seen, path)
+	return media.appendToolResultDirImages(out, seen, path)
 }
 
-func appendToolResultDirImages(
+func (media toolResultMediaFS) appendToolResultDirImages(
 	out []string,
 	seen map[string]struct{},
 	root string,
 ) []string {
-	entries, err := os.ReadDir(root)
+	var entries []os.DirEntry
+	var err error
+	if media.root != nil {
+		entries, err = fs.ReadDir(media.root.FS(), filepath.ToSlash(root))
+	} else {
+		entries, err = os.ReadDir(root)
+	}
 	if err != nil {
 		return out
 	}
@@ -242,7 +323,7 @@ func appendToolResultDirImages(
 		}
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() {
-			out = appendToolResultDirImages(out, seen, path)
+			out = media.appendToolResultDirImages(out, seen, path)
 			continue
 		}
 		if _, ok := toolResultImageFormat(path); !ok {

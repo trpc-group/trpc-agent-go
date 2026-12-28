@@ -366,6 +366,9 @@ Notes:
   generic `workspace_exec` tool surface disabled. In this mode,
   `exec_command` only supports foreground non-interactive commands;
   `write_stdin` and `kill_session` are unavailable.
+  When attaching images to model requests, OpenClaw only reads `MEDIA:` and
+  `MEDIA_DIR:` references inside the command's workspace. If the workspace
+  is unavailable, the model still receives the tool result without images.
 - Sandbox decision table:
 
   | Setting | Fenced code blocks | OpenClaw `exec_command` | Interactive follow-up | Typical reason |

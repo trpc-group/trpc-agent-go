@@ -499,9 +499,10 @@ func (t *sandboxExecTool) Call(ctx context.Context, args []byte) (any, error) {
 	run, err := t.engine.Runner().RunProgram(ctx, ws, spec)
 	output := applyOutputRedactor(redact, run.Stdout+run.Stderr)
 	res := execResult{
-		Status:   "exited",
-		Output:   output,
-		ExitCode: run.ExitCode,
+		Status:      "exited",
+		Output:      output,
+		ExitCode:    run.ExitCode,
+		sandboxRoot: &ws.Path,
 	}
 	if run.TimedOut {
 		res.Status = "timeout"
@@ -511,6 +512,16 @@ func (t *sandboxExecTool) Call(ctx context.Context, args []byte) (any, error) {
 		return res, err
 	}
 	return res, nil
+}
+
+// SandboxExecRoot returns the workspace of a sandbox command result.
+// An empty path with ok set still requires sandbox handling.
+func SandboxExecRoot(result any) (path string, ok bool) {
+	res, ok := result.(execResult)
+	if !ok || res.sandboxRoot == nil {
+		return "", false
+	}
+	return *res.sandboxRoot, true
 }
 
 func (t *sandboxExecTool) outputRedactor(
