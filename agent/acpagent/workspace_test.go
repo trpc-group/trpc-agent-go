@@ -58,7 +58,7 @@ func TestSessionWorkspaceUsesSessionDirectoriesInSharedProcess(t *testing.T) {
 					require.NoError(t, os.WriteFile(filepath.Join(workDir, "shared.txt"), []byte(user), 0o600))
 					invocation := newSessionInvocation(t, service, key)
 					if mode != "workspace" {
-						setPersistedSessionState(t, acpAgent, invocation.Session, acpsdk.SessionId("persisted-"+user))
+						persistRecoveryState(t, acpAgent, invocation, acpsdk.SessionId("persisted-"+user))
 						keys := newACPSessionStateKeys(acpAgent.config.Name)
 						invocation.Session.SetState(keys.workspaceID, []byte(workspace.ID))
 						invocation.Session.SetState(keys.workspaceWorkDir, []byte(workDir))

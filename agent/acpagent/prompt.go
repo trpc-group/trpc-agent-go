@@ -618,8 +618,27 @@ func (a *ACPAgent) runPrompt(
 		terminalErr = err
 		return
 	}
+	if a.connections.metaProvider != nil {
+		// Recheck storage if metadata resolution introduced another callback
+		// after the prompt gate's validation.
+		_, sessionID, err := a.readPersistedSession(ctx, invocation, session.key, session.workspace)
+		if err != nil {
+			terminalErr = err
+			return
+		}
+		if sessionID != session.id {
+			terminalErr = ErrSessionInstanceChanged
+			return
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		terminalErr = err
+		return
+	}
+	// A metadata provider may block while another acquisition retires this
+	// binding. Do not dispatch a prompt on the binding after it is retired.
+	if !a.promptBindingCurrent(session) {
+		terminalErr = errSessionRetired
 		return
 	}
 	promptStarted = true
@@ -754,7 +773,20 @@ func (a *ACPAgent) acquirePromptSession(
 					session.releasePrompt()
 					return nil, err
 				}
-				return session, nil
+				// The invocation can become stale while waiting for the prompt
+				// gate or resolving its workspace. Check storage before dispatch.
+				_, sessionID, err := a.readPersistedSession(ctx, invocation, session.key, session.workspace)
+				if err == nil && (!sameACPSession(session, invocation.Session) || sessionID != session.id) {
+					err = ErrSessionInstanceChanged
+				}
+				if err != nil {
+					session.releasePrompt()
+					return nil, err
+				}
+				// Workspace and storage callbacks can outlive the binding.
+				if a.promptBindingCurrent(session) {
+					return session, nil
+				}
 			}
 			session.releasePrompt()
 			err = errSessionRetired
@@ -762,7 +794,14 @@ func (a *ACPAgent) acquirePromptSession(
 		if !errors.Is(err, errSessionRetired) {
 			return nil, err
 		}
-		next, acquireErr := a.acquireSession(ctx, invocation)
+		// Reacquisition runs asynchronously after Run returned. Use a private
+		// snapshot so acquisition state updates cannot race with Runner reads.
+		recoveryInvocation := &agent.Invocation{
+			InvocationID:   invocation.InvocationID,
+			Session:        invocation.Session.Clone(),
+			SessionService: invocation.SessionService,
+		}
+		next, acquireErr := a.acquireSession(ctx, recoveryInvocation)
 		if acquireErr != nil {
 			return nil, errors.Join(errSessionRetired, acquireErr)
 		}

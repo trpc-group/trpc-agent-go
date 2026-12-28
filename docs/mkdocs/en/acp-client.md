@@ -72,6 +72,15 @@ The name, command, and an absolute workspace prefix directory are required. ACP
 transport failures, unsupported protocol versions, and process startup errors
 are returned by construction or by the first run.
 
+ACPAgent does not support the framework's `session/noop` service. It requires a
+Session Service that retains framework Sessions and ACP mapping state, makes a
+newly created Session immediately available through `GetSession`, and makes
+successful state updates visible to subsequent reads. Runner's default
+`session/inmemory` service meets these requirements. `session/noop` discards
+Sessions and state and always returns nil from `GetSession`; use `session/inmemory`
+or another service that meets these requirements instead. This is a requirement
+of the framework-to-ACP Session mapping, not an ACP protocol capability.
+
 ## Process and session lifecycle
 
 A complete `session.Key` maps one framework Session to one ACP Session. Later
@@ -83,13 +92,17 @@ A failed resume is not retried with load. If neither capability is advertised,
 `Run` returns `ErrSessionRecoveryUnsupported`. `session/new` is used only for a
 framework Session without an existing ACP identity or binding metadata.
 
-Before creating an ACP Session from an invocation without a binding, the adapter
-reloads the framework Session from its Session Service. If the same instance now
-has a persisted ACP identity, the adapter restores that identity. A missing or
-recreated framework Session returns `ErrSessionInstanceChanged`; storage read
-errors and invalid binding metadata also prevent creation. The reload and later
-persistence update remain separate operations; this check does not provide
-atomic protection against deletion and recreation during the update.
+Before creating, restoring, or reusing an ACP Session, the adapter reloads the
+framework Session from its Session Service. An unbound invocation may adopt the
+same instance's persisted ACP identity. A missing or recreated framework Session,
+or a nonempty snapshot identity that differs from storage, returns
+`ErrSessionInstanceChanged`; storage read errors and invalid binding metadata
+also prevent acquisition. After obtaining the prompt gate, the adapter rechecks
+storage and checks that the binding is still current after workspace, storage,
+and prompt metadata callbacks. A stale invocation fails without sending a prompt
+or replacing the stored identity. These checks and later persistence updates
+remain separate operations; they do not provide atomic protection against deletion and recreation
+during an update or after validation.
 
 Recovery failures, including Unknown Session, return the operation and original
 cause. They preserve the ACP Session ID, workspace metadata, and native data,

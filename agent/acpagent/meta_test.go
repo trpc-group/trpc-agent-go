@@ -316,7 +316,7 @@ func TestMetaProviderAndObserverRestoreSession(t *testing.T) {
 			}
 			invocation := newSessionInvocation(t, service, key)
 			sessionID := acpsdk.SessionId("persisted-" + test.name)
-			setPersistedSessionState(t, acpAgent, invocation.Session, sessionID)
+			persistRecoveryState(t, acpAgent, invocation, sessionID)
 
 			binding, err := acpAgent.acquireSession(context.Background(), invocation)
 			require.NoError(t, err)

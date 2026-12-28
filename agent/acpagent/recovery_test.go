@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"
@@ -488,10 +487,10 @@ func TestRecreatedFrameworkSessionRestoresCarriedIdentity(t *testing.T) {
 	require.NoError(t, err)
 	before := loadSessionState(t, service, invocation.Session)
 	newRequests := countHelperRequests(readHelperRequests(t, requestLog), acpsdk.AgentMethodSessionNew)
-	recreated := session.NewSession(key.AppName, key.UserID, key.SessionID,
-		session.WithSessionCreatedAt(invocation.Session.CreatedAt.Add(time.Second)))
-	applySessionState(recreated, before)
+	require.NoError(t, service.DeleteSession(context.Background(), key))
+	recreated := createSessionInNextMillisecond(t, service, key, invocation.Session.CreatedAt)
 	invocation.Session = recreated
+	persistRecoveryState(t, acpAgent, invocation, old.id)
 	current, err := acpAgent.acquireSession(integrationContext(t), invocation)
 	require.NoError(t, err)
 	require.NotSame(t, old, current)
@@ -518,7 +517,7 @@ func TestPersistedIdentityConflictRetainsLocalBinding(t *testing.T) {
 	invocation.Message = model.NewUserMessage("must not be sent")
 	events, err := acpAgent.Run(integrationContext(t), invocation)
 	require.Nil(t, events)
-	require.ErrorContains(t, err, "identity conflicts")
+	require.ErrorIs(t, err, ErrSessionInstanceChanged)
 	require.False(t, old.retired.Load())
 	require.Same(t, old, acpAgent.sessions.lookup(key))
 	require.Equal(t, before, loadSessionState(t, service, invocation.Session))

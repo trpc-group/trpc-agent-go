@@ -47,9 +47,10 @@ var (
 	// fingerprint is missing or differs from the configured process. The call
 	// fails without discarding the identity or creating a replacement Session.
 	ErrSessionLaunchMismatch = errors.New("acpagent: session launch fingerprint does not match")
-	// ErrSessionInstanceChanged indicates that acquisition no longer matches the
-	// stored framework Session instance or joined a concurrent acquisition for a
-	// different instance with the same key. Reload the Session before retrying.
+	// ErrSessionInstanceChanged indicates that acquisition or prompt dispatch no
+	// longer matches the stored framework Session instance or ACP identity, or
+	// joined a concurrent acquisition for a different instance with the same key.
+	// Reload the Session before retrying.
 	// Instance comparisons truncate CreatedAt to milliseconds; instances created
 	// within the same millisecond cannot be distinguished by their timestamps.
 	ErrSessionInstanceChanged = errors.New("acpagent: session instance changed during acquisition")
@@ -219,6 +220,15 @@ func (a *ACPAgent) acquireSession(
 		if err := a.validateSessionWorkspace(invocation.Session, binding, workspace); err != nil {
 			return nil, err
 		}
+		sessionID, err := a.persistedSessionID(invocation.Session)
+		if err != nil {
+			return nil, err
+		}
+		// Each waiter must validate its own snapshot before adopting a shared
+		// acquisition result. Only an unbound snapshot may adopt a new identity.
+		if sessionID != "" && sessionID != binding.id {
+			return nil, ErrSessionInstanceChanged
+		}
 		binding.applySessionState(invocation.Session)
 		return binding, nil
 	}
@@ -334,14 +344,16 @@ func (a *ACPAgent) acquireSessionOnce(
 	if err := a.validateSessionWorkspace(invocation.Session, existing, workspace); err != nil {
 		return nil, err
 	}
-	sessionID, err := a.persistedSessionID(invocation.Session)
+	// Consult storage even when the snapshot or local binding already has an
+	// identity. A deleted or recreated Session must not reuse an old binding.
+	sessionID, err := a.refreshPersistedSessionID(ctx, invocation, key, workspace)
 	if err != nil {
 		return nil, err
 	}
 	if existing != nil {
 		if sameACPSession(existing, invocation.Session) {
-			if sessionID != "" && sessionID != existing.id {
-				return nil, errors.New("acpagent: persisted session identity conflicts with local binding")
+			if sessionID != existing.id {
+				return nil, fmt.Errorf("acpagent: persisted session identity conflicts with local binding: %w", ErrSessionInstanceChanged)
 			}
 			sessionID = existing.id
 		}
@@ -391,9 +403,9 @@ func (a *ACPAgent) acquireSessionOnce(
 		}
 	}
 
-	if sessionID == "" {
-		// An invocation snapshot can predate another acquisition whose local
-		// binding has since been closed. Consult storage before creating an ID.
+	if existing != nil {
+		// Retiring a binding can wait for an active prompt or remote close.
+		// Revalidate after that wait before restoring or creating a Session.
 		sessionID, err = a.refreshPersistedSessionID(ctx, invocation, key, workspace)
 		if err != nil {
 			return nil, err
@@ -545,20 +557,7 @@ func (a *ACPAgent) refreshPersistedSessionID(
 	key session.Key,
 	workspace SessionWorkspace,
 ) (acpsdk.SessionId, error) {
-	current, err := invocation.SessionService.GetSession(ctx, key)
-	if err != nil {
-		return "", fmt.Errorf("acpagent: read current session before acquisition: %w", err)
-	}
-	if current == nil || !sameSessionCreatedAt(current.CreatedAt, invocation.Session.CreatedAt) {
-		return "", ErrSessionInstanceChanged
-	}
-	if err := a.validateRecoveryWorkspace(current); err != nil {
-		return "", err
-	}
-	if err := a.validateSessionWorkspace(current, nil, workspace); err != nil {
-		return "", err
-	}
-	sessionID, err := a.persistedSessionID(current)
+	current, sessionID, err := a.readPersistedSession(ctx, invocation, key, workspace)
 	if err != nil || sessionID == "" {
 		return sessionID, err
 	}
@@ -570,6 +569,41 @@ func (a *ACPAgent) refreshPersistedSessionID(
 		keys.workspaceID: nil, keys.workspaceWorkDir: nil,
 	}))
 	return sessionID, nil
+}
+
+// readPersistedSession validates storage without mutating the invocation. Prompt
+// execution must not write its snapshot while Runner reads that snapshot.
+func (a *ACPAgent) readPersistedSession(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	key session.Key,
+	workspace SessionWorkspace,
+) (*session.Session, acpsdk.SessionId, error) {
+	current, err := invocation.SessionService.GetSession(ctx, key)
+	if err != nil {
+		return nil, "", fmt.Errorf("acpagent: read current session binding: %w", err)
+	}
+	if current == nil || !sameSessionCreatedAt(current.CreatedAt, invocation.Session.CreatedAt) {
+		return nil, "", ErrSessionInstanceChanged
+	}
+	if err := a.validateRecoveryWorkspace(current); err != nil {
+		return nil, "", err
+	}
+	if err := a.validateSessionWorkspace(current, nil, workspace); err != nil {
+		return nil, "", err
+	}
+	sessionID, err := a.persistedSessionID(current)
+	if err != nil {
+		return nil, "", err
+	}
+	snapshotID, err := a.persistedSessionID(invocation.Session)
+	if err != nil {
+		return nil, "", err
+	}
+	if snapshotID != "" && snapshotID != sessionID {
+		return nil, "", ErrSessionInstanceChanged
+	}
+	return current, sessionID, nil
 }
 
 func (a *ACPAgent) restoreACPSession(

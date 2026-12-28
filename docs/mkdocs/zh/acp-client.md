@@ -68,6 +68,13 @@ for event := range events {
 name、command 和绝对工作区目录前缀为必填项。ACP 传输错误、不支持的协议版本和进程启动错误
 会在构造阶段或首次运行时返回。
 
+ACPAgent 不支持框架的 `session/noop` 服务。Session Service 必须保存框架 Session
+及 ACP 映射状态，创建成功后能立即通过 `GetSession` 读回该 Session，状态更新成功后
+后续读取能看到更新结果。Runner 默认的 `session/inmemory` 满足这些要求。
+`session/noop` 不保存 Session 和状态，`GetSession` 始终返回 nil；请使用
+`session/inmemory` 或其他满足上述要求的服务。这是框架 Session 与 ACP Session
+映射的接入前提，不是 ACP 协议能力。
+
 ## 进程与 Session 生命周期
 
 一个完整的 `session.Key` 对应一个 ACP Session。后续 Prompt 通常复用该 ACP Session，
@@ -80,11 +87,13 @@ resume，否则选择 `session/load`。resume 失败不降级到 load；两者�
 `ErrSessionRecoveryUnsupported`。只有没有既有 ACP 身份或绑定元数据的框架 Session
 才能执行 `session/new`。
 
-当调用方快照没有绑定、准备创建 ACP Session 时，适配器会先从 Session Service
-重新读取框架 Session。如果同一实例已持久化 ACP 身份，则恢复该身份。框架 Session
-已删除或重建时返回 `ErrSessionInstanceChanged`；读取失败或绑定元数据无效时也不会
-创建新的 ACP Session。重新读取与后续持久化更新仍是独立操作；该检查不能原子保护
-更新期间发生的 Session 删除重建。
+创建、恢复或复用 ACP Session 前，适配器都会从 Session Service 重新读取框架
+Session。空绑定快照可以接续同一实例已保存的 ACP 身份；框架 Session 已删除或重建，
+或快照中的非空 ACP 身份与存储不一致时，返回 `ErrSessionInstanceChanged`。读取失败或
+绑定元数据无效时也会拒绝获取。取得 prompt gate 后会重新校验存储，并在 workspace、
+存储和 Prompt metadata 回调结束后检查 binding 是否仍有效。过期调用不会发送 Prompt
+或替换存储中的 ACP 身份。这些检查与后续持久化更新仍是独立操作，不能原子保护更新期间
+或校验完成后发生的 Session 删除重建。
 
 恢复失败（包括 Unknown Session）保留失败操作与底层原因，并保留原 ACP Session ID、
 工作区元数据及原生数据，不创建替代 Session，也不发送 Prompt。业务可以稍后重试恢复、

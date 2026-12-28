@@ -80,10 +80,10 @@ func TestSessionConfigOptionsFromLoadedSession(t *testing.T) {
 		SessionID: "config-load",
 	}
 	invocation := newSessionInvocation(t, service, key)
-	setPersistedSessionState(
+	persistRecoveryState(
 		t,
 		acpAgent,
-		invocation.Session,
+		invocation,
 		acpsdk.SessionId("persisted-session"),
 	)
 
@@ -111,10 +111,10 @@ func TestSessionConfigUpdateBeforeLoadSessionResponse(t *testing.T) {
 		SessionID: "config-load-update",
 	}
 	invocation := newSessionInvocation(t, service, key)
-	setPersistedSessionState(
+	persistRecoveryState(
 		t,
 		acpAgent,
-		invocation.Session,
+		invocation,
 		acpsdk.SessionId("persisted-session"),
 	)
 

@@ -1383,7 +1383,7 @@ func TestAcquireSessionDoesNotPublishBindingAfterProcessRetirement(t *testing.T)
 		SessionID: "retired-before-publish",
 	}
 	invocation := newSessionInvocation(t, service, key)
-	setPersistedSessionState(t, acpAgent, invocation.Session, "remote-session")
+	persistRecoveryState(t, acpAgent, invocation, "remote-session")
 
 	result := make(chan error, 1)
 	go func() {
@@ -1661,7 +1661,7 @@ func TestAcquireSessionRestoresWithResumeWhenSupported(t *testing.T) {
 		SessionID: "resume-session",
 	})
 	persistedID := acpsdk.SessionId("persisted-session")
-	setPersistedSessionState(t, acpAgent, invocation.Session, persistedID)
+	persistRecoveryState(t, acpAgent, invocation, persistedID)
 
 	binding, err := acpAgent.acquireSession(context.Background(), invocation)
 	require.NoError(t, err)
@@ -1679,7 +1679,7 @@ func TestAcquireSessionRestoresWithLoadWhenResumeUnsupported(t *testing.T) {
 		SessionID: "load-session",
 	})
 	persistedID := acpsdk.SessionId("persisted-session")
-	setPersistedSessionState(t, acpAgent, invocation.Session, persistedID)
+	persistRecoveryState(t, acpAgent, invocation, persistedID)
 
 	binding, err := acpAgent.acquireSession(context.Background(), invocation)
 	require.NoError(t, err)
@@ -1697,7 +1697,7 @@ func TestAcquireSessionPrefersResumeWhenBothCapabilitiesExist(t *testing.T) {
 		SessionID: "resume-both",
 	})
 	persistedID := acpsdk.SessionId("persisted-session")
-	setPersistedSessionState(t, acpAgent, invocation.Session, persistedID)
+	persistRecoveryState(t, acpAgent, invocation, persistedID)
 
 	binding, err := acpAgent.acquireSession(context.Background(), invocation)
 	require.NoError(t, err)
@@ -1734,7 +1734,7 @@ func TestAcquireSessionProviderUnknownDoesNotClearPersistedState(t *testing.T) {
 		SessionID: "provider-unknown",
 	})
 	persistedID := acpsdk.SessionId("persisted-session")
-	setPersistedSessionState(t, acpAgent, invocation.Session, persistedID)
+	persistRecoveryState(t, acpAgent, invocation, persistedID)
 
 	binding, err := acpAgent.acquireSession(context.Background(), invocation)
 	require.Nil(t, binding)
