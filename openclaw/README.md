@@ -367,8 +367,11 @@ Notes:
   `exec_command` only supports foreground non-interactive commands;
   `write_stdin` and `kill_session` are unavailable.
   When attaching images to model requests, OpenClaw only reads `MEDIA:` and
-  `MEDIA_DIR:` references inside the command's workspace. If the workspace
-  is unavailable, the model still receives the tool result without images.
+  `MEDIA_DIR:` references inside the command's workspace. Both the configured
+  workspace path and its resolved path are accepted. A direct symbolic link
+  to an image must also point inside the workspace. Skipped files do not
+  count toward the image limit. If the workspace is unavailable, the model
+  still receives the tool result without images.
 - Sandbox decision table:
 
   | Setting | Fenced code blocks | OpenClaw `exec_command` | Interactive follow-up | Typical reason |

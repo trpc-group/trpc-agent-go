@@ -104,12 +104,134 @@ func TestSandboxToolResultImagesStayInWorkspace(t *testing.T) {
 	require.Equal(t, []byte("next"), msgs[1].ContentParts[1].Image.Data)
 }
 
+func TestSandboxToolResultImageLinks(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires a supported sandbox platform")
+	}
+
+	t.Run("skipped files do not consume the image budget", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "frames")
+		writeTestFile(t, dir, "z.png", []byte("last"))
+		outside := writeTestImage(t, "other.png")
+		for i := 0; i < maxToolResultImages; i++ {
+			name := string(rune('a'+i)) + ".png"
+			require.NoError(t, os.Symlink(outside, filepath.Join(dir, name)))
+		}
+		in := mediaTestSandbox{root: root, output: "MEDIA_DIR: " + dir}.run(t)
+		got := loadToolResultImages(in.Result)
+		require.Len(t, got, 1)
+		require.Equal(t, []byte("last"), got[0].Data)
+	})
+
+	t.Run("absolute links stay within the workspace", func(t *testing.T) {
+		root := t.TempDir()
+		inside := writeTestFile(t, root, "frames/a.png", []byte("inside"))
+		outside := writeTestImage(t, "outside.png")
+		link := filepath.Join(root, "visible.png")
+		other := filepath.Join(root, "other.png")
+		require.NoError(t, os.Symlink(inside, link))
+		require.NoError(t, os.Symlink(outside, other))
+		nested := filepath.Join(root, "nested.png")
+		require.NoError(t, os.Symlink(other, nested))
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + other +
+			"\nMEDIA: " + nested + "\nMEDIA: " + link}.run(t)
+		got := loadToolResultImages(in.Result)
+		require.Len(t, got, 1)
+		require.Equal(t, "visible.png", got[0].Name)
+		require.Equal(t, []byte("inside"), got[0].Data)
+	})
+
+	t.Run("directory entries resolve inside the same root", func(t *testing.T) {
+		root := t.TempDir()
+		inside := writeTestFile(t, root, "src/frame.jpg", []byte("frame"))
+		dir := filepath.Join(root, "frames")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.Symlink(inside, filepath.Join(dir, "a.jpg")))
+		require.NoError(t, os.Symlink(
+			filepath.Join("..", "src", "frame.jpg"), filepath.Join(dir, "b.jpg"),
+		))
+		require.NoError(t, os.Symlink(dir, filepath.Join(dir, "loop.png")))
+		in := mediaTestSandbox{root: root, output: "MEDIA_DIR: " + dir}.run(t)
+		require.Equal(t, []toolResultImage{
+			{Name: "a.jpg", Format: "jpg", Data: []byte("frame")},
+			{Name: "b.jpg", Format: "jpg", Data: []byte("frame")},
+		}, loadToolResultImages(in.Result))
+	})
+
+	t.Run("canonical workspace path", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		alias := filepath.Join(t.TempDir(), "alias")
+		require.NoError(t, os.Symlink(root, alias))
+		file := writeTestFile(t, root, "frame.jpg", []byte("frame"))
+		in := mediaTestSandbox{root: alias, output: "MEDIA: " + file}.run(t)
+		got := loadToolResultImages(in.Result)
+		require.Len(t, got, 1)
+		require.Equal(t, []byte("frame"), got[0].Data)
+
+		both := "MEDIA: " + filepath.Join(alias, "frame.jpg") +
+			"\nMEDIA_DIR: " + uploads.HostRef(root)
+		in = mediaTestSandbox{root: alias, output: both}.run(t)
+		require.Equal(t, got, loadToolResultImages(in.Result))
+	})
+
+	t.Run("unresolvable references keep the default receipt", func(t *testing.T) {
+		root := t.TempDir()
+		other := writeTestImage(t, "other.png")
+		dir := filepath.Join(root, "other")
+		require.NoError(t, os.Symlink(filepath.Dir(other), dir))
+		missing := filepath.Join(root, "missing.png")
+		loop := filepath.Join(root, "loop.png")
+		require.NoError(t, os.Symlink(loop, loop))
+		note := writeTestFile(t, root, "notes.txt", []byte("text"))
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + missing +
+			"\nMEDIA: " + filepath.Join(dir, "other.png") +
+			"\nMEDIA: " + loop + "\nMEDIA: " + note}.run(t)
+		cfg := codeExecutorOptions{Type: codeExecutorTypeSandbox}
+		cb := toolResultMessagesForExecutor(cfg)
+		got, err := cb(context.Background(), in)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	})
+}
+
+func TestSandboxImageReadRechecksFileAfterLookup(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation may require elevated privileges")
+	}
+	dir := t.TempDir()
+	file := writeTestFile(t, dir, "frame.png", []byte("frame"))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	loader := toolResultImageLoader{root: root}
+	name, info := loader.stat("frame.png")
+	require.NotNil(t, info)
+
+	// Simulate the command replacing the file between lookup and open.
+	require.NoError(t, os.Remove(file))
+	require.NoError(t, os.Symlink(writeTestImage(t, "other.png"), file))
+	_, ok := loader.readImage(name, info)
+	require.False(t, ok)
+
+	require.NoError(t, os.Remove(file))
+	require.NoError(t, os.Mkdir(file, 0o700))
+	_, ok = loader.readImage(name, info)
+	require.False(t, ok)
+}
+
 func TestSandboxToolResultImagesRequireWorkspace(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 	cfg := codeExecutorOptions{Type: codeExecutorTypeSandbox}
 	cb := toolResultMessagesForExecutor(cfg)
+	got, err := cb(ctx, nil)
+	require.NoError(t, err)
+	require.Nil(t, got)
 	root := t.TempDir()
 	path := writeTestFile(t, root, "frame.png", []byte("frame"))
 	output := "MEDIA: " + path
@@ -128,8 +250,9 @@ func TestSandboxToolResultImagesRequireWorkspace(t *testing.T) {
 	require.Equal(t, map[string]any{
 		"status": "exited", "output": output, "media_files": []any{path},
 	}, rewritten)
+	rewritten["sandboxRoot"] = root
 	in.Result = rewritten
-	got, err := cb(ctx, in)
+	got, err = cb(ctx, in)
 	require.NoError(t, err)
 	require.Nil(t, got)
 
@@ -320,7 +443,7 @@ func TestToolResultImageMessages_Guards(t *testing.T) {
 	require.Nil(t, out)
 }
 
-func TestCollectToolResultImagePaths_WalksDirsAndDeduplicates(t *testing.T) {
+func TestLoadToolResultImages_WalksDirsAndDeduplicates(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -331,7 +454,7 @@ func TestCollectToolResultImagePaths_WalksDirsAndDeduplicates(t *testing.T) {
 	pathB := writeTestFile(t, root, "cover.jpg", []byte("jpg"))
 	writeTestFile(t, root, "notes.txt", []byte("note"))
 
-	got := toolResultMediaFS{}.collectToolResultImagePaths(map[string]any{
+	got := loadToolResultImages(map[string]any{
 		"media_files": []string{
 			uploads.HostRef(pathA),
 			pathA,
@@ -341,7 +464,10 @@ func TestCollectToolResultImagePaths_WalksDirsAndDeduplicates(t *testing.T) {
 			"MEDIA_DIR: " + uploads.HostRef(root),
 	})
 
-	require.Equal(t, []string{pathA, pathB}, got)
+	require.Equal(t, []toolResultImage{
+		{Name: "frame.png", Format: "png", Data: []byte("png")},
+		{Name: "cover.jpg", Format: "jpg", Data: []byte("jpg")},
+	}, got)
 }
 
 func TestLoadToolResultImages_FiltersBySizeAndFormat(t *testing.T) {
@@ -395,24 +521,16 @@ func TestLoadToolResultImages_SkipsMissingAndTrimmedPaths(t *testing.T) {
 	require.Equal(t, "nested.jpg", got[1].Name)
 	require.Equal(t, []byte("jpg"), got[1].Data)
 
-	paths := toolResultMediaFS{}.appendToolResultImagePath(
-		nil,
-		map[string]struct{}{},
-		"relative.png",
-	)
-	require.Nil(t, paths)
-
-	seen := make(map[string]struct{})
-	paths = toolResultMediaFS{}.appendToolResultImagePath(nil, seen, goodPath)
-	paths = toolResultMediaFS{}.appendToolResultImagePath(paths, seen, goodPath)
-	require.Equal(t, []string{goodPath}, paths)
+	require.Empty(t, loadToolResultImages(map[string]any{
+		"media_files": []string{"relative.png"},
+	}))
 
 	gotPath, ok := resolveToolResultPath(" `" + nestedPath + "` ")
 	require.True(t, ok)
 	require.Equal(t, nestedPath, gotPath)
 }
 
-func TestCollectToolResultImagePaths_StopsAtLimit(t *testing.T) {
+func TestLoadToolResultImages_StopsAtLimit(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -421,19 +539,21 @@ func TestCollectToolResultImagePaths_StopsAtLimit(t *testing.T) {
 		writeTestFile(t, root, name, []byte("png"))
 	}
 
-	got := toolResultMediaFS{}.collectToolResultImagePaths(map[string]any{
+	got := loadToolResultImages(map[string]any{
 		"media_dirs": []string{root},
 	})
 	require.Len(t, got, maxToolResultImages)
+
+	in := mediaTestSandbox{root: root, output: "MEDIA_DIR: " + root}.run(t)
+	require.Equal(t, got, loadToolResultImages(in.Result))
 }
 
 func TestParseToolResultMediaPayload_RejectsUnsupportedInput(t *testing.T) {
 	t.Parallel()
 
-	_, ok := parseToolResultMediaPayload(nil)
-	require.False(t, ok)
+	require.Empty(t, loadToolResultImages(nil))
 
-	_, ok = parseToolResultMediaPayload(map[string]any{
+	_, ok := parseToolResultMediaPayload(map[string]any{
 		"bad": func() {},
 	})
 	require.False(t, ok)

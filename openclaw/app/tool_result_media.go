@@ -135,14 +135,19 @@ func toolResultImageMessages(
 	return []model.Message{defaultMsg, userMsg}, nil
 }
 
-// The zero value preserves host tool behavior. Sandbox paths are made
-// relative to the executor's workspace before any filesystem operation.
-type toolResultMediaFS struct {
-	root *os.Root
+type toolResultImageLoader struct {
+	root          *os.Root
+	canonicalRoot string
+	seen          map[string]struct{}
+	images        []toolResultImage
 }
 
 func loadToolResultImages(result any) []toolResultImage {
-	var media toolResultMediaFS
+	payload, ok := parseToolResultMediaPayload(result)
+	if !ok {
+		return nil
+	}
+	loader := toolResultImageLoader{seen: make(map[string]struct{})}
 	if dir, sandbox := octool.SandboxExecRoot(result); sandbox {
 		if dir == "" {
 			return nil
@@ -156,100 +161,101 @@ func loadToolResultImages(result any) []toolResultImage {
 			return nil
 		}
 		defer root.Close()
-		media.root = root
-	}
-	paths := media.collectToolResultImagePaths(result)
-	if len(paths) == 0 {
-		return nil
-	}
-
-	images := make([]toolResultImage, 0, len(paths))
-	for _, path := range paths {
-		format, ok := toolResultImageFormat(path)
-		if !ok {
-			continue
-		}
-		data, ok := media.readImage(path)
-		if !ok {
-			continue
-		}
-		images = append(images, toolResultImage{
-			Name: uploads.PreferredName(
-				filepath.Base(path),
-				"",
-			),
-			Data:   data,
-			Format: format,
-		})
-		if len(images) >= maxToolResultImages {
-			break
-		}
+		loader.root = root
+		// Only resolve the executor's workspace on the host. Both names
+		// map to the same open root for all command-provided paths.
+		loader.canonicalRoot, _ = filepath.EvalSymlinks(dir)
 	}
 
-	if len(images) == 0 {
-		return nil
+	for _, paths := range [][]string{
+		payload.MediaFiles,
+		payload.MediaDirs,
+		toolResultOutputPaths(payload.Output),
+	} {
+		for _, raw := range paths {
+			path, ok := resolveToolResultPath(raw)
+			if !ok {
+				continue
+			}
+			if loader.root != nil {
+				path = loader.workspacePath(path)
+				if path == "" {
+					continue
+				}
+			}
+			loader.addPath(path, true)
+			if len(loader.seen) >= maxToolResultImages {
+				return loader.images
+			}
+		}
 	}
-	return images
+	return loader.images
 }
 
-func (media toolResultMediaFS) stat(path string) (os.FileInfo, error) {
-	if media.root != nil {
-		return media.root.Stat(path)
+// workspacePath accepts either spelling of the workspace and returns only
+// names that can be opened relative to the original root.
+func (l *toolResultImageLoader) workspacePath(path string) string {
+	for _, dir := range []string{l.root.Name(), l.canonicalRoot} {
+		if dir == "" {
+			continue
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
 	}
-	return os.Stat(path)
+	return ""
 }
 
-func (media toolResultMediaFS) readImage(path string) ([]byte, bool) {
-	info, err := media.stat(path)
-	if err != nil || info.IsDir() || info.Size() > maxToolResultImageBytes {
+func (l *toolResultImageLoader) stat(path string) (string, os.FileInfo) {
+	if l.root == nil {
+		info, _ := os.Stat(path)
+		return path, info
+	}
+	info, err := l.root.Stat(path)
+	if err == nil {
+		return path, info
+	}
+
+	// Root.Stat rejects absolute links. Translate an in-workspace target
+	// back to a relative name, then let the same root check it again.
+	link := sandboxMediaLink(l.root, path)
+	if !filepath.IsAbs(link) {
+		return "", nil
+	}
+	target := l.workspacePath(link)
+	if target == "" {
+		return "", nil
+	}
+	info, _ = l.root.Stat(target)
+	return target, info
+}
+
+func (l *toolResultImageLoader) readImage(
+	path string, info os.FileInfo,
+) ([]byte, bool) {
+	if info == nil || info.IsDir() || info.Size() > maxToolResultImageBytes {
 		return nil, false
 	}
-	if media.root == nil {
+	if l.root == nil {
 		data, err := os.ReadFile(path)
 		return data, err == nil
 	}
 	if !info.Mode().IsRegular() {
 		return nil, false
 	}
-	file, err := media.root.Open(path)
+	file, err := l.root.OpenFile(path, sandboxMediaOpenFlags, 0)
 	if err != nil {
 		return nil, false
 	}
 	defer file.Close()
+	// A command can replace the entry between Stat and OpenFile.
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxToolResultImageBytes+1))
 	return data, err == nil && int64(len(data)) <= maxToolResultImageBytes
-}
-
-func (media toolResultMediaFS) collectToolResultImagePaths(result any) []string {
-	payload, ok := parseToolResultMediaPayload(result)
-	if !ok {
-		return nil
-	}
-
-	out := make([]string, 0, maxToolResultImages)
-	seen := make(map[string]struct{})
-	for _, raw := range payload.MediaFiles {
-		out = media.appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
-		}
-	}
-	for _, raw := range payload.MediaDirs {
-		out = media.appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
-		}
-	}
-	for _, raw := range toolResultOutputPaths(payload.Output) {
-		out = media.appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func parseToolResultMediaPayload(
@@ -271,80 +277,61 @@ func parseToolResultMediaPayload(
 	return payload, true
 }
 
-func (media toolResultMediaFS) appendToolResultImagePath(
-	out []string,
-	seen map[string]struct{},
-	raw string,
-) []string {
-	path, ok := resolveToolResultPath(raw)
-	if !ok {
-		return out
+func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
+	if _, ok := l.seen[path]; ok {
+		return
+	}
+	format, image := toolResultImageFormat(path)
+	if !image && !allowDir {
+		return
+	}
+	target, info := l.stat(path)
+	if allowDir {
+		if info == nil {
+			return
+		}
+		if info.IsDir() {
+			l.addDir(target)
+			return
+		}
+	}
+	if !image {
+		return
 	}
 
-	if media.root != nil {
-		rel, err := filepath.Rel(media.root.Name(), path)
-		if err != nil || !filepath.IsLocal(rel) {
-			return out
-		}
-		path = rel
+	data, ok := l.readImage(target, info)
+	// Host tools keep their existing candidate limit. Rejected sandbox
+	// entries must not displace readable images later in the directory.
+	if ok || l.root == nil {
+		l.seen[path] = struct{}{}
 	}
-	info, err := media.stat(path)
-	if err != nil {
-		return out
+	if ok {
+		l.images = append(l.images, toolResultImage{
+			Name:   uploads.PreferredName(filepath.Base(path), ""),
+			Data:   data,
+			Format: format,
+		})
 	}
-	if !info.IsDir() {
-		if _, ok := toolResultImageFormat(path); !ok {
-			return out
-		}
-		return appendUniqueToolResultPath(out, seen, path)
-	}
-
-	return media.appendToolResultDirImages(out, seen, path)
 }
 
-func (media toolResultMediaFS) appendToolResultDirImages(
-	out []string,
-	seen map[string]struct{},
-	root string,
-) []string {
+func (l *toolResultImageLoader) addDir(dir string) {
 	var entries []os.DirEntry
 	var err error
-	if media.root != nil {
-		entries, err = fs.ReadDir(media.root.FS(), filepath.ToSlash(root))
+	if l.root != nil {
+		entries, err = fs.ReadDir(l.root.FS(), filepath.ToSlash(dir))
 	} else {
-		entries, err = os.ReadDir(root)
+		entries, err = os.ReadDir(dir)
 	}
 	if err != nil {
-		return out
+		return
 	}
 	for _, entry := range entries {
-		if len(out) >= maxToolResultImages {
-			return out
+		if len(l.seen) >= maxToolResultImages {
+			return
 		}
-		path := filepath.Join(root, entry.Name())
-		if entry.IsDir() {
-			out = media.appendToolResultDirImages(out, seen, path)
-			continue
-		}
-		if _, ok := toolResultImageFormat(path); !ok {
-			continue
-		}
-		out = appendUniqueToolResultPath(out, seen, path)
+		// Do not descend into symlinked directories during a recursive walk.
+		l.addPath(filepath.Join(dir, entry.Name()), entry.IsDir())
 	}
-	return out
-}
-
-func appendUniqueToolResultPath(
-	out []string,
-	seen map[string]struct{},
-	path string,
-) []string {
-	clean := filepath.Clean(path)
-	if _, ok := seen[clean]; ok {
-		return out
-	}
-	seen[clean] = struct{}{}
-	return append(out, clean)
 }
 
 func toolResultOutputPaths(output string) []string {

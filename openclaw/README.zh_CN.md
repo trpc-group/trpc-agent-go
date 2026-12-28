@@ -348,7 +348,9 @@ go run ./cmd/openclaw -config ./openclaw.yaml
   `workspace_exec` tool 表面。在这个模式下，`exec_command` 只支持前台、
   非交互式命令；`write_stdin` 和 `kill_session` 不会暴露出来。
   向模型附加图片时，OpenClaw 只读取 `MEDIA:` 和 `MEDIA_DIR:` 指向的当前命令
-  工作区内的图片。工作区不可用时，模型仍会收到工具结果，但不附带图片。
+  工作区内的图片。可以使用工作区的配置路径或解析后的真实路径。通过符号链接
+  引用图片时，目标也必须在工作区内。跳过的文件不占用图片额度。工作区不可用时，
+  模型仍会收到工具结果，但不附带图片。
 - Sandbox 决策表：
 
   | 配置 | Fenced code blocks | OpenClaw `exec_command` | 交互式续写 | 典型场景 |
