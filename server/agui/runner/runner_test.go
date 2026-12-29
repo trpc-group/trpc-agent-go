@@ -32,6 +32,7 @@ import (
 	toolcallidplugin "trpc.group/trpc-go/trpc-agent-go/plugin/toolcallid"
 	baserunner "trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/adapter"
+	"trpc.group/trpc-go/trpc-agent-go/server/agui/aggregator"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/multimodal"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/source"
 	aguitool "trpc.group/trpc-go/trpc-agent-go/server/agui/internal/tool"
@@ -6538,4 +6539,50 @@ func TestHandleAgentEventStopsWhenEmitCanceled(t *testing.T) {
 	}
 	ok := r.handleAgentEvent(ctx, events, input, agentevent.New("inv", "assistant"))
 	assert.False(t, ok)
+}
+
+func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	ch := make(chan *agentevent.Event, 6)
+	for _, chunk := range []struct{ id, text string }{
+		{"a", "a1"}, {"b", "b1"}, {"a", "a2"}, {"b", "b2"}, {"a", "a3"},
+	} {
+		ch <- &agentevent.Event{Response: &model.Response{
+			ID: chunk.id, Object: model.ObjectTypeChatCompletionChunk,
+			Choices: []model.Choice{{Delta: model.Message{Role: model.RoleAssistant, ReasoningContent: chunk.text}}},
+		}}
+	}
+	ch <- &agentevent.Event{Response: &model.Response{Object: model.ObjectTypeRunnerCompletion, Done: true}}
+	close(ch)
+	base := &fakeRunner{run: func(context.Context, string, string, model.Message, ...agent.RunOption) (<-chan *agentevent.Event, error) {
+		return ch, nil
+	}}
+	r := New(base, WithAppName("app"), WithSessionService(svc), WithReasoningContentEnabled(true),
+		WithFlushInterval(0), WithAggregationOption(aggregator.WithInterleavedReasoning(true)))
+	stream, err := r.Run(ctx, &adapter.RunAgentInput{ThreadID: "thread", RunID: "run",
+		Messages: []types.Message{{ID: "user-1", Role: types.RoleUser, Content: "hi"}}})
+	require.NoError(t, err)
+	var live, history []string
+	for _, evt := range collectEvents(t, stream) {
+		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
+			live = append(live, delta.Delta)
+		}
+	}
+	require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3"}, live)
+	sess, err := svc.GetSession(ctx, session.Key{AppName: "app", UserID: "user", SessionID: "thread"})
+	require.NoError(t, err)
+	require.NotNil(t, sess)
+	stored, err := sess.GetTrackEvents(aguitrack.TrackAGUI)
+	require.NoError(t, err)
+	for _, e := range stored.Events {
+		evt, err := aguievents.EventFromJSON(e.Payload)
+		require.NoError(t, err)
+		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
+			history = append(history, delta.Delta)
+		}
+	}
+	// The start of b closes the first group. The last b delta precedes the last a delta.
+	require.Equal(t, []string{"a1", "b1b2", "a2a3"}, history)
 }

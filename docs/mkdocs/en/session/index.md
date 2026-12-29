@@ -739,6 +739,17 @@ session object. Reload the session before treating it as a history snapshot.
 AG-UI history uses persisted track history internally when the configured
 session service supports it, and falls back to the session snapshot otherwise.
 
+On a storage service with a `GetTrackEvents` method, use `session.WithTrackEventsAfter(t)` to read persisted events strictly newer than `t`. Here `reader` is the storage service.
+
+```go
+batch, err := reader.GetTrackEvents(ctx, key, "ui-events",
+    session.WithTrackEventsAfter(lastSeen))
+```
+
+A zero timestamp clears the lower bound. If both `WithTrackEventsAfter` and `WithEventTime` are passed, the last option wins. Existing `WithEventTime` behavior is unchanged. `WithEventNum(n)` selects the most recent n matches. Omit this limit when consuming every new event. A timestamp-based read cannot recover late writes at or before `lastSeen`.
+
+Pass the latest `Timestamp` from the previous batch with its original UTC offset. The default PostgreSQL and PGVector schemas index a `TIMESTAMP` without time zone. Writers should use a consistent time zone. Converting the boundary to another zone can skip events. The AG-UI runner preserves the original offset.
+
 ## Semantic Recall (PGVector Only)
 
 The `session/pgvector` backend also implements `session.SearchableService`, so you can search a user's historical messages across one or more sessions by semantic similarity. The index includes user and assistant text and readable tool results. Parallel tool results share one search entry per event.

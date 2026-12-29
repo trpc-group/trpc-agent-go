@@ -33,18 +33,22 @@ type Factory func(ctx context.Context, opt ...Option) Aggregator
 // New creates a new aggregator with the given options.
 func New(ctx context.Context, opt ...Option) Aggregator {
 	opts := newOptions(opt...)
-	return &aggregator{
-		enabled: opts.enabled,
+	a := &aggregator{enabled: opts.enabled}
+	if opts.enabled && opts.interleavedReasoning {
+		a.interleaved = newReasoningBatch()
 	}
+	return a
 }
 
-// aggregator merges adjacent text, reasoning, and tool-call argument events before persistence.
+// aggregator buffers content for history without changing live delivery.
 type aggregator struct {
 	mu       sync.Mutex
 	enabled  bool            // enabled indicates whether aggregation is active.
 	lastID   string          // lastID tracks the buffered message or tool call.
 	lastType bufferType      // lastType tracks the event type being buffered.
 	buffer   strings.Builder // buffer stores concatenated deltas for the buffered entity.
+
+	interleaved *reasoningBatch
 }
 
 type bufferType int
@@ -56,7 +60,7 @@ const (
 	bufferTypeToolArgs
 )
 
-// Append aggregates adjacent content events with the same message or tool call ID.
+// Append aggregates content events according to the configured history policy.
 func (a *aggregator) Append(_ context.Context, event aguievents.Event) ([]aguievents.Event, error) {
 	if !a.enabled {
 		return []aguievents.Event{event}, nil
@@ -67,10 +71,16 @@ func (a *aggregator) Append(_ context.Context, event aguievents.Event) ([]aguiev
 	case *aguievents.TextMessageContentEvent:
 		return a.handleTextContent(e), nil
 	case *aguievents.ReasoningMessageContentEvent:
+		if a.interleaved != nil {
+			return a.handleInterleavedReasoning(e), nil
+		}
 		return a.handleReasoningContent(e), nil
 	case *aguievents.ToolCallArgsEvent:
 		return a.handleToolArgs(e), nil
 	default:
+		if a.interleaved != nil {
+			a.interleaved.observe(event)
+		}
 		events := a.flush()
 		events = append(events, event)
 		return events, nil
@@ -127,8 +137,12 @@ func (a *aggregator) handleToolArgs(event *aguievents.ToolCallArgsEvent) []aguie
 	return events
 }
 
-// flush emits the buffered content as one event and clears internal state.
+// flush emits buffered events and clears internal state.
 func (a *aggregator) flush() []aguievents.Event {
+	if a.interleaved != nil && a.lastType == bufferTypeReasoning {
+		a.lastType = bufferTypeUnknown
+		return a.interleaved.drain()
+	}
 	if a.buffer.Len() == 0 {
 		return nil
 	}

@@ -265,7 +265,10 @@ func (r *runner) handleMessagesSnapshotFollowTick(
 	events chan<- aguievents.Event,
 	cursorTime *time.Time,
 ) bool {
-	trackEvents, err := r.tracker.GetEvents(ctx, input.key, session.WithEventTime(*cursorTime))
+	previous := *cursorTime
+	// Exclude the previous batch before a history wrapper can merge its
+	// last delta into a new event with a later timestamp.
+	trackEvents, err := r.tracker.GetEvents(ctx, input.key, session.WithTrackEventsAfter(previous))
 	if err != nil {
 		if isEmptyTrackEventsError(err) {
 			return true
@@ -278,10 +281,14 @@ func (r *runner) handleMessagesSnapshotFollowTick(
 		return true
 	}
 	for _, trackEvent := range trackEvents.Events {
-		if !trackEvent.Timestamp.After(*cursorTime) {
+		// Keep the fallback for custom readers. Compare against the previous
+		// poll so distinct events at the same new timestamp are all emitted.
+		if !trackEvent.Timestamp.After(previous) {
 			continue
 		}
-		*cursorTime = trackEvent.Timestamp
+		if trackEvent.Timestamp.After(*cursorTime) {
+			*cursorTime = trackEvent.Timestamp
+		}
 		if len(trackEvent.Payload) == 0 {
 			continue
 		}
@@ -339,8 +346,13 @@ func terminalRunSignal(evt aguievents.Event) (terminal bool, errMessage string) 
 }
 
 func lastTrackTimestamp(trackEvents *session.TrackEvents) time.Time {
-	if trackEvents == nil || len(trackEvents.Events) == 0 {
-		return time.Time{}
+	var latest time.Time
+	if trackEvents != nil {
+		for i := range trackEvents.Events {
+			if ts := trackEvents.Events[i].Timestamp; ts.After(latest) {
+				latest = ts
+			}
+		}
 	}
-	return trackEvents.Events[len(trackEvents.Events)-1].Timestamp
+	return latest
 }

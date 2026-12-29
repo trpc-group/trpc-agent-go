@@ -901,7 +901,18 @@ func (s *SessionService) GetTrackEvents(
 	if err := key.CheckSessionKey(); err != nil {
 		return nil, err
 	}
-	sess, err := s.GetSession(ctx, key, opts...)
+	// GetSession applies the event limit before returning. Defer that limit
+	// for exclusive reads until we have compared the original timestamps.
+	var opt session.Options
+	for _, apply := range opts {
+		apply(&opt)
+	}
+	sess, err := s.GetSession(ctx, key, func(o *session.Options) {
+		*o = opt
+		if opt.TrackEventTimeExclusive {
+			o.EventNum = 0
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -916,6 +927,7 @@ func (s *SessionService) GetTrackEvents(
 	if err != nil {
 		return nil, err
 	}
+	trackEvents.Events = sessionopt.FilterTrackEvents(trackEvents.Events, &opt)
 	return trackEvents, nil
 }
 

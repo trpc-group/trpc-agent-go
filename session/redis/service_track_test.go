@@ -432,3 +432,65 @@ func TestService_AppendTrackEvent_Async_ContextCancelled(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, context.Canceled, err)
 }
+
+func TestGetTrackEventsSnapshotFollowBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode CompatMode
+	}{
+		{"hashidx", CompatModeNone},
+		{"zset", CompatModeTransition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			redisURL, cleanup := setupTestRedis(t)
+			defer cleanup()
+			service, err := NewService(WithRedisClientURL(redisURL), WithCompatMode(tc.mode))
+			require.NoError(t, err)
+			defer service.Close()
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "follow"}
+			sess, err := service.CreateSession(ctx, key, session.StateMap{})
+			require.NoError(t, err)
+			cursor := time.Now().Add(-time.Hour).Truncate(time.Second).UTC()
+			next := cursor.Add(time.Nanosecond)
+			require.Equal(t, float64(cursor.UnixNano()), float64(next.UnixNano()))
+			for _, row := range []session.TrackEvent{
+				{Track: "agui", Payload: json.RawMessage(`"old"`), Timestamp: cursor},
+				{Track: "agui", Payload: json.RawMessage(`"new"`), Timestamp: next},
+			} {
+				require.NoError(t, service.AppendTrackEvent(ctx, sess, &row))
+			}
+			read := func(opts ...session.Option) []session.TrackEvent {
+				t.Helper()
+				result, err := service.GetTrackEvents(ctx, key, "agui", opts...)
+				require.NoError(t, err)
+				return result.Events
+			}
+			// Both events have the same score. Excluding the whole score
+			// would drop the new event along with the previous boundary.
+			got := read(session.WithTrackEventsAfter(cursor))
+			require.Len(t, got, 1)
+			require.True(t, got[0].Timestamp.Equal(next))
+			require.JSONEq(t, `"new"`, string(got[0].Payload))
+			require.Empty(t, read(session.WithTrackEventsAfter(next)))
+			require.Len(t, read(), 2)
+			require.Len(t, read(session.WithEventTime(cursor)), 2)
+			require.Len(t, read(session.WithTrackEventsAfter(cursor), session.WithEventTime(cursor)), 2)
+			require.Len(t, read(session.WithEventTime(cursor), session.WithTrackEventsAfter(cursor)), 1)
+			require.Len(t, read(session.WithTrackEventsAfter(time.Time{})), 2)
+			require.Equal(t, got, read(session.WithTrackEventsAfter(cursor), session.WithEventNum(1)))
+
+			// The most recent timestamp need not be last in Redis score order.
+			for _, ns := range []time.Duration{4, 3, 2} {
+				row := session.TrackEvent{
+					Track: "agui", Payload: json.RawMessage(`"tied"`),
+					Timestamp: cursor.Add(ns * time.Nanosecond),
+				}
+				require.NoError(t, service.AppendTrackEvent(ctx, sess, &row))
+			}
+			latest := read(session.WithTrackEventsAfter(next), session.WithEventNum(1))
+			require.Len(t, latest, 1)
+			require.True(t, latest[0].Timestamp.Equal(cursor.Add(4*time.Nanosecond)))
+		})
+	}
+}

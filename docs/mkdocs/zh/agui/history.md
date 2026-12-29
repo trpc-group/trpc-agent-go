@@ -127,6 +127,18 @@ server, err := agui.New(
 )
 ```
 
+多个 Agent 交替输出思考内容时，可以在上例的 Runner 配置里启用按消息 ID 聚合。这个选项默认关闭，只有内置聚合器开启时才生效。
+
+```go
+agui.WithAGUIRunnerOptions(
+    aguirunner.WithAggregationOption(aggregator.WithInterleavedReasoning(true)),
+)
+```
+
+在一次刷新内，聚合器会把连续的 `REASONING_MESSAGE_CONTENT` 按消息 ID 拼接，保留每条消息的完整内容，按各自最后一个片段的位置输出。例如，`A1、B1、A2` 会存为 `B1、A1A2`。遇到正文、工具调用、消息开始或结束、带 `rawEvent` 的思考片段等边界时，聚合器先输出已缓冲的内容。已观察到运行开始时，没有对应消息开始事件的首个思考片段也会保留原位，避免改变严格回放遇到错误之前能读到的内容。
+
+该选项只影响新写入的历史。实时对话的 SSE 流保持原样，历史跟随时的分片数量和不同消息间的交错顺序可能变化。需要逐片重放原始顺序时，请保持关闭。
+
 大多数场景不需要自定义聚合策略。如果确实需要改变哪些事件可以被合并，可以实现 `aggregator.Aggregator` 并通过自定义工厂注入。例如，自定义实现可以先缓冲多个 `CUSTOM` 事件，再由 `Flush` 返回一个合并后的事件。`Append` 的输入只可在本次调用期间借用；实现如果需要在返回后继续保留其中的数据，必须自行复制。历史 tracker 会立即对返回事件生成快照，并将其加入下一次持久化刷新队列。自定义聚合器需要能够处理并发调用。
 
 ## 历史运行生命周期事件
@@ -246,6 +258,10 @@ server, err := agui.New(
 开启续传后，服务端会在发送 `MESSAGES_SNAPSHOT` 后继续读取并转发后续 AG-UI 事件，直到读到 `RUN_FINISHED` 或 `RUN_ERROR`。返回序列变为：
 
 `RUN_STARTED → MESSAGES_SNAPSHOT → 后续 AG-UI 事件 → RUN_FINISHED/RUN_ERROR`
+
+Runner 先读取历史快照，再用 `session.WithTrackEventsAfter(t)` 轮询，其中 `t` 是上一批已处理事件的最大时间戳。存储层先排除时间戳小于或等于 `t` 的事件，再把增量返回给业务合并。这样同一条消息的旧片段就不会被拼到新内容前面。关闭交错思考聚合时，续传也使用这个规则。
+
+如果你封装了 `GetTrackEvents`，请原样转发 `opts...`。自定义存储应在合并片段前检查 `TrackEventTimeExclusive` 和 `EventTime`。同一批内时间戳相同的多条新事件都可以转发。如果一条事件在后续轮询时才可见，且时间戳不大于已处理的最大值，按时间续传仍可能漏掉它。
 
 所有已启用历史追踪且刷新间隔为正的 run，都会在记录初始 `RUN_STARTED` 事件后、将其发布到实时 SSE 流之前执行一次启动尽力刷新。启动刷新成功后，Runner 会先完成 session 初始化，再启动定时写入、RunHook 和被包装的 Runner。开启消息快照续传且同步 `TrackService` 刷新成功时，其他共享同一个 `SessionService` 的实例可在 `RUN_STARTED` 已发出后观察到非终态事件；后续事件继续按周期缓冲写入。如果启动刷新失败，错误会被记录但不会阻止 run 继续执行，本次已取出的 batch 也不会重试。为避免首次 session 创建竞态，定时刷新此时只会在被包装的 Runner 完成同步初始化后启动；期间记录的新事件仍保留在队列中，可由之后的定时刷新或最终关闭处理。异步 `TrackService` 在刷新调用返回后仍可能延迟跨实例可见性。
 

@@ -1814,6 +1814,33 @@ func TestServiceGetTrackEventsReadsTrackStorage(t *testing.T) {
 	assert.Equal(t, "session_tracks", ops[0].coll)
 }
 
+func TestGetTrackEventsAfterWithinMillisecond(t *testing.T) {
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	event := trackEventForTest("alpha", `"a"`, ts)
+	raw, err := json.Marshal(event)
+	require.NoError(t, err)
+	docs := []any{sessionTrackDoc{SessionID: "s", Track: "alpha", Event: raw, CreatedAt: ts}}
+	svc := newServiceForTest(t, &mockClient{findFn: func(filter any) (*mongo.Cursor, error) {
+		if len(docs) > 1 {
+			assert.Equal(t, bson.M{"$gt": ts.Add(-time.Millisecond)}, filter.(bson.M)["created_at"])
+		}
+		return docsCursor(docs)
+	}})
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "u", SessionID: "s"}
+	first, err := svc.GetTrackEvents(ctx, key, "alpha")
+	require.NoError(t, err)
+	require.Len(t, first.Events, 1)
+	later := trackEventForTest("alpha", `"b"`, ts.Add(time.Nanosecond))
+	raw, err = json.Marshal(later)
+	require.NoError(t, err)
+	docs = append([]any{sessionTrackDoc{SessionID: "s", Track: "alpha", Event: raw, CreatedAt: ts}}, docs...)
+	resumed, err := svc.GetTrackEvents(ctx, key, "alpha", session.WithTrackEventsAfter(first.Events[0].Timestamp))
+	require.NoError(t, err)
+	require.Len(t, resumed.Events, 1)
+	require.Equal(t, later.Payload, resumed.Events[0].Payload)
+}
+
 func TestServiceGetTrackEventsErrorsAndEmpty(t *testing.T) {
 	t.Run("invalid key", func(t *testing.T) {
 		s := newServiceForTest(t, &mockClient{})

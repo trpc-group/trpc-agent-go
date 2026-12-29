@@ -127,6 +127,18 @@ server, err := agui.New(
 )
 ```
 
+When multiple agents stream reasoning concurrently, you can enable grouping by message ID in the runner options above. This option defaults to off and requires the built-in aggregator to be enabled.
+
+```go
+agui.WithAGUIRunnerOptions(
+    aguirunner.WithAggregationOption(aggregator.WithInterleavedReasoning(true)),
+)
+```
+
+Within each flush interval, the aggregator combines consecutive `REASONING_MESSAGE_CONTENT` events by message ID. It keeps the full text for each ID and emits each group at its last position. For example, `A1, B1, A2` becomes `B1, A1A2`. Text, tool calls, message starts and ends, and reasoning events carrying `rawEvent` all end the current group. After a run starts, a first delta without a matching message start stays in place to preserve the prefix available to strict replay before the error.
+
+Only new history writes change. The live chat SSE stream stays intact. History follow may deliver fewer chunks and interleave messages differently. Leave the option off if replay requires the original chunk order.
+
 Most applications do not need a custom aggregation strategy. If you need to change which events can be merged, implement `aggregator.Aggregator` and inject it through a custom factory. A custom implementation may, for example, buffer several `CUSTOM` events and return one merged event from `Flush`. `Append` may borrow its input only for the duration of the call; an implementation must copy any data it retains after returning. The history tracker snapshots returned events immediately and queues them for the next persistence flush. Custom aggregators must handle concurrent calls.
 
 ## Historical Run Lifecycle Events
@@ -246,6 +258,10 @@ By default, the messages snapshot route returns a one-shot snapshot and immediat
 After continuation is enabled, the server continues reading and forwarding subsequent AG-UI events after sending `MESSAGES_SNAPSHOT`, until it reads `RUN_FINISHED` or `RUN_ERROR`. The returned sequence becomes:
 
 `RUN_STARTED → MESSAGES_SNAPSHOT → subsequent AG-UI events → RUN_FINISHED/RUN_ERROR`
+
+After the initial snapshot, the runner polls with `session.WithTrackEventsAfter(t)`, where `t` is the latest timestamp processed in the previous batch. Storage excludes events at or before `t` before a history wrapper can merge old deltas into new content. This also applies when interleaved reasoning aggregation is disabled.
+
+Wrappers around `GetTrackEvents` should forward `opts...` unchanged. Custom stores should check `TrackEventTimeExclusive` and `EventTime` before merging deltas. The runner forwards distinct new events with the same timestamp within a poll. A late write with a timestamp at or before the previous boundary can still be missed.
 
 Every tracked run with a positive flush interval makes a startup best-effort flush after recording the initial `RUN_STARTED` event and before publishing it to the real-time SSE stream. A successful startup flush establishes the session before the periodic writer, RunHooks, and the wrapped runner start. When continuation is enabled and the synchronous `TrackService` flush succeeds, another instance sharing the same `SessionService` can therefore observe a non-terminal event once `RUN_STARTED` has been emitted; later events continue to use periodic buffering. If the startup flush fails, the error is logged without stopping the run and its drained batch is not retried. To avoid racing first-session creation, periodic flushing then starts only after the wrapped runner completes synchronous initialization; events recorded in the meantime remain queued for a later periodic flush or final close. Asynchronous `TrackService` implementations may still delay cross-instance visibility after a flush call returns.
 

@@ -2435,3 +2435,112 @@ func TestMessagesSnapshotDropsRunFinishedWhenChannelFullAndContextDone(t *testin
 	assert.IsType(t, (*aguievents.RunStartedEvent)(nil), collected[0])
 	assert.IsType(t, (*aguievents.MessagesSnapshotEvent)(nil), collected[1])
 }
+
+// A history reader can merge deltas before returning them to the runner.
+// Once the old suffix has been joined to a new event, checking the timestamp
+// in the runner alone cannot recover the new delta.
+type mergingHistoryReader struct {
+	*inmemory.SessionService
+	after      []time.Time
+	counts     []int
+	fullCounts []int
+	exclusive  []bool
+}
+
+func (s *mergingHistoryReader) GetTrackEvents(
+	ctx context.Context, key session.Key, name session.Track, opts ...session.Option,
+) (*session.TrackEvents, error) {
+	var options session.Options
+	for _, opt := range opts {
+		opt(&options)
+	}
+	s.after = append(s.after, options.EventTime)
+	s.exclusive = append(s.exclusive, options.TrackEventTimeExclusive)
+	batch, err := s.SessionService.GetTrackEvents(ctx, key, name, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// A second query on the same context must not inherit the follow boundary.
+	full, err := s.SessionService.GetTrackEvents(ctx, key, name)
+	if err != nil {
+		return nil, err
+	}
+	s.fullCounts = append(s.fullCounts, len(full.Events))
+	s.counts = append(s.counts, len(batch.Events))
+	if len(batch.Events) < 2 {
+		return batch, nil
+	}
+	var text string
+	for _, row := range batch.Events {
+		e, err := aguievents.EventFromJSON(row.Payload)
+		if err != nil {
+			return nil, err
+		}
+		text += e.(*aguievents.ReasoningMessageContentEvent).Delta
+	}
+	last := batch.Events[len(batch.Events)-1]
+	last.Payload, err = aguievents.NewReasoningMessageContentEvent("r", text).ToJSON()
+	batch.Events = []session.TrackEvent{last}
+	return batch, err
+}
+
+func TestMessagesSnapshotFollowExcludesBoundaryBeforeProjection(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "thread"}
+	sess, err := svc.CreateSession(ctx, key, session.StateMap{})
+	require.NoError(t, err)
+	// A timestamp index without a time zone needs the original offset.
+	base := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.FixedZone("UTC+8", 8*60*60))
+	next := base.Add(time.Nanosecond)
+	for _, row := range []session.TrackEvent{
+		newTrackEventAt(t, aguievents.NewReasoningMessageContentEvent("r", "old"), base),
+		newTrackEventAt(t, aguievents.NewReasoningMessageContentEvent("r", "new"), next),
+	} {
+		require.NoError(t, svc.AppendTrackEvent(ctx, sess, &row))
+	}
+	reader := &mergingHistoryReader{SessionService: svc}
+	tracker, err := track.New(reader)
+	require.NoError(t, err)
+	r := &runner{tracker: tracker}
+	out := make(chan aguievents.Event, 4)
+	cursor := base
+	for range 2 {
+		require.True(t, r.handleMessagesSnapshotFollowTick(ctx, &runInput{key: key}, out, &cursor))
+	}
+	require.Equal(t, []time.Time{base, next}, reader.after)
+	require.Equal(t, []int{1, 0}, reader.counts)
+	require.Equal(t, []bool{true, true}, reader.exclusive)
+	require.Equal(t, []int{2, 2}, reader.fullCounts)
+	require.Len(t, out, 1)
+	require.Equal(t, "new", (<-out).(*aguievents.ReasoningMessageContentEvent).Delta)
+	// The follow read must not change the stored events or normal reads.
+	batch, err := svc.GetTrackEvents(ctx, key, track.TrackAGUI, session.WithEventTime(base))
+	require.NoError(t, err)
+	require.Len(t, batch.Events, 2)
+}
+
+func TestMessagesSnapshotFollowKeepsTiedEventsInSamePoll(t *testing.T) {
+	base := time.Now().Add(-time.Minute)
+	next := base.Add(time.Second)
+	batch := &session.TrackEvents{Events: []session.TrackEvent{
+		newTrackEventAt(t, aguievents.NewTextMessageContentEvent("m", "old"), base),
+		newTrackEventAt(t, aguievents.NewTextMessageContentEvent("m", "a"), next),
+		newTrackEventAt(t, aguievents.NewTextMessageContentEvent("m", "b"), next),
+	}}
+	// A third-party tracker may return both endpoints on each poll.
+	r := &runner{tracker: &sequenceTracker{first: batch, second: batch}}
+	out := make(chan aguievents.Event, 6)
+	cursor := base
+	for range 2 {
+		require.True(t, r.handleMessagesSnapshotFollowTick(context.Background(), &runInput{}, out, &cursor))
+	}
+	require.Equal(t, next, cursor)
+	require.Len(t, out, 2)
+	require.Equal(t, "a", (<-out).(*aguievents.TextMessageContentEvent).Delta)
+	require.Equal(t, "b", (<-out).(*aguievents.TextMessageContentEvent).Delta)
+
+	batch.Events[0], batch.Events[2] = batch.Events[2], batch.Events[0]
+	require.Equal(t, next, lastTrackTimestamp(batch))
+}

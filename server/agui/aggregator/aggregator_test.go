@@ -11,6 +11,7 @@ package aggregator
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	aguievents "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
@@ -245,4 +246,147 @@ func TestAggregatorDisabledPassThrough(t *testing.T) {
 	flushed, err := agg.Flush(ctx)
 	require.NoError(t, err)
 	require.Nil(t, flushed)
+}
+
+func TestInterleavedReasoningLastOccurrenceAndOwnership(t *testing.T) {
+	ctx := context.Background()
+	agg := New(ctx, WithInterleavedReasoning(true))
+	for i, id := range []string{"a", "b", "c", "b", "a"} {
+		event := aguievents.NewReasoningMessageContentEvent(id, string(rune('1'+i)))
+		event.SetTimestamp(int64(i + 1))
+		if i == 3 {
+			event.TimestampMs = nil
+		}
+		out, err := agg.Append(ctx, event)
+		require.NoError(t, err)
+		require.Empty(t, out)
+		// Events handed to the live stream may be reused or changed by its caller.
+		event.Delta = "changed"
+		event.MessageID = "changed"
+		if event.TimestampMs != nil {
+			*event.TimestampMs = 99
+		}
+	}
+	out, err := agg.Flush(ctx)
+	require.NoError(t, err)
+	require.Len(t, out, 3)
+	for i, want := range []struct {
+		id, text string
+		ms       int64
+	}{{"c", "3", 3}, {"b", "24", 0}, {"a", "15", 5}} {
+		got := out[i].(*aguievents.ReasoningMessageContentEvent)
+		require.Equal(t, want.id, got.MessageID)
+		require.Equal(t, want.text, got.Delta)
+		if want.ms == 0 {
+			require.Nil(t, got.TimestampMs)
+		} else {
+			require.Equal(t, &want.ms, got.TimestampMs)
+		}
+	}
+	out, err = agg.Flush(ctx)
+	require.NoError(t, err)
+	require.Empty(t, out)
+}
+
+func TestInterleavedReasoningBoundaries(t *testing.T) {
+	ctx := context.Background()
+	decorated := aguievents.NewReasoningMessageContentEvent("a", "raw")
+	decorated.RawEvent = map[string]any{"source": "child"}
+	for _, boundary := range []aguievents.Event{
+		decorated,
+		aguievents.NewReasoningMessageContentEvent("", "missing id"),
+		aguievents.NewReasoningMessageContentEvent("a", ""),
+		aguievents.NewReasoningMessageEndEvent("a"),
+		aguievents.NewCustomEvent("progress"),
+		aguievents.NewRunFinishedEvent("thread", "run"),
+	} {
+		agg := New(ctx, WithInterleavedReasoning(true))
+		appendEvent := func(event aguievents.Event) []aguievents.Event {
+			out, err := agg.Append(ctx, event)
+			require.NoError(t, err)
+			return out
+		}
+		require.Empty(t, appendEvent(aguievents.NewReasoningMessageContentEvent("a", "before")))
+		out := appendEvent(boundary)
+		require.Len(t, out, 2)
+		require.Equal(t, "before", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+		require.Same(t, boundary, out[1])
+		require.Empty(t, appendEvent(aguievents.NewReasoningMessageContentEvent("a", "after")))
+		out = appendEvent(aguievents.NewTextMessageContentEvent("a", "text"))
+		require.Len(t, out, 1)
+		require.Equal(t, "after", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+		out = appendEvent(aguievents.NewToolCallArgsEvent("tool", "{}"))
+		requireTextContent(t, out, "a", "text")
+		out = appendEvent(aguievents.NewReasoningMessageContentEvent("a", "next"))
+		require.Len(t, out, 1)
+		require.Equal(t, "{}", out[0].(*aguievents.ToolCallArgsEvent).Delta)
+		out, err := agg.Flush(ctx)
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		require.Equal(t, "next", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+	}
+}
+
+func TestInterleavedReasoningIsOptIn(t *testing.T) {
+	ctx := context.Background()
+	for _, agg := range []Aggregator{New(ctx), New(ctx, WithInterleavedReasoning(false))} {
+		_, err := agg.Append(ctx, aguievents.NewReasoningMessageContentEvent("a", "one"))
+		require.NoError(t, err)
+		out, err := agg.Append(ctx, aguievents.NewReasoningMessageContentEvent("b", "two"))
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		require.Equal(t, "one", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+	}
+	agg := New(ctx, WithEnabled(false), WithInterleavedReasoning(true))
+	original := aguievents.NewReasoningMessageContentEvent("a", "one")
+	out, err := agg.Append(ctx, original)
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Same(t, original, out[0])
+}
+
+func TestInterleavedReasoningFlushSeparatesBatchesWithoutTruncation(t *testing.T) {
+	ctx := context.Background()
+	agg := New(ctx, WithInterleavedReasoning(true))
+	for _, text := range []string{strings.Repeat("思", 2048), "next"} {
+		for _, e := range []*aguievents.ReasoningMessageContentEvent{
+			aguievents.NewReasoningMessageContentEvent("a", text),
+			aguievents.NewReasoningMessageContentEvent("b", "other"),
+			aguievents.NewReasoningMessageContentEvent("a", "!"),
+		} {
+			out, err := agg.Append(ctx, e)
+			require.NoError(t, err)
+			require.Empty(t, out)
+		}
+		out, err := agg.Flush(ctx)
+		require.NoError(t, err)
+		require.Len(t, out, 2)
+		require.Equal(t, "other", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+		require.Equal(t, text+"!", out[1].(*aguievents.ReasoningMessageContentEvent).Delta)
+	}
+}
+
+func TestInterleavedReasoningRetainsPrefixBeforeMissingStart(t *testing.T) {
+	ctx := context.Background()
+	agg := New(ctx, WithInterleavedReasoning(true))
+	add := func(e aguievents.Event) []aguievents.Event {
+		out, err := agg.Append(ctx, e)
+		require.NoError(t, err)
+		return out
+	}
+	add(aguievents.NewRunStartedEvent("thread", "run"))
+	add(aguievents.NewReasoningMessageStartEvent("valid", "reasoning"))
+	add(aguievents.NewReasoningMessageContentEvent("valid", "first"))
+	_, err := agg.Flush(ctx)
+	require.NoError(t, err)
+	require.Empty(t, add(aguievents.NewReasoningMessageContentEvent("valid", "before")))
+	orphan := aguievents.NewReasoningMessageContentEvent("orphan", "missing start")
+	out := add(orphan)
+	require.Len(t, out, 2)
+	require.Equal(t, "before", out[0].(*aguievents.ReasoningMessageContentEvent).Delta)
+	require.Same(t, orphan, out[1])
+	require.Empty(t, add(aguievents.NewReasoningMessageContentEvent("valid", "after")))
+	add(aguievents.NewReasoningMessageEndEvent("valid"))
+	add(aguievents.NewRunStartedEvent("thread", "new"))
+	require.Same(t, orphan, add(orphan)[0])
 }
