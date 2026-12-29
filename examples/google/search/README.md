@@ -5,8 +5,9 @@
 > to new customers and will discontinue it on **January 1, 2027**.
 > If you use Google's endpoint through `tool/google/search`, migrate before then.
 
-This example shows how an agent searches the web using an existing Google
-Programmable Search Engine.
+The agent searches the web using an existing Google Programmable Search
+Engine. This example requires Google credentials and does not automatically
+fall back to DuckDuckGo.
 
 For web results without Google credentials, create a
 [DuckDuckGo tool](../../../tool/duckduckgo) with
