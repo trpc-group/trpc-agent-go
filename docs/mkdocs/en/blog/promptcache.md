@@ -222,6 +222,8 @@ agent := llmagent.New(
 
 **Suggestion**: The default date-only path is more cache-friendly. If you explicitly configure a full time format such as `WithTimeFormat("2006-01-02 15:04:05 MST")`, the old full timestamp behavior is still available, but it changes the request prefix more often.
 
+The time processor also pins the clock instant for the whole `agent.Invocation`: all model requests inside one run — tool-call rounds, summary compaction rebuilds — reuse the timestamp captured on the first request, so a long tool loop does not rewrite the prefix mid-run even when a second or the date itself rolls over during the invocation.
+
 ## 5. What Users Can Configure and Observe
 
 Prompt Cache hits happen on the model-service side, but users can still control request shape, pass provider-specific parameters, and observe cache effects through tRPC-Agent-Go.

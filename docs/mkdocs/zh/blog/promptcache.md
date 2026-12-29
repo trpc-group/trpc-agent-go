@@ -235,6 +235,8 @@ agent := llmagent.New(
 
 **使用建议**：默认 date-only 路径更 cache-friendly；如果显式配置完整时间格式，例如 `WithTimeFormat("2006-01-02 15:04:05 MST")`，仍然可以得到旧式完整时间戳，但需要接受 request prefix 随时间变化带来的缓存影响。
 
+此外，时间处理器会把时钟取值在整个 `agent.Invocation` 内固定：同一次运行内的所有模型请求——工具调用轮次、summary 压缩重建——都复用首次请求时捕获的时间戳。这样即使一次工具循环跨越了秒级变化甚至跨天，也不会在中途改写 request prefix。
+
 ## 五、用户能配置和观测什么
 
 Prompt Cache 的命中发生在模型服务侧，但用户仍然可以通过 tRPC-Agent-Go 控制请求形状、透传服务方参数，并观测命中效果。
