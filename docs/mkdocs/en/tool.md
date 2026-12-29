@@ -890,6 +890,12 @@ The main `tool/claudecode` options focus on working directory, read-only mode, a
 | `WithWebFetchOptions(opts)` | Configures domain policy, timeout, and content handling for `WebFetch`. |
 | `WithWebSearchOptions(opts)` | Configures backend, paging, and request options for `WebSearch`. |
 
+`WebSearch` uses DuckDuckGo by default. Setting `WebSearchOptions.Provider` to
+`"google"` selects the [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview).
+Google has closed this API to new customers and will discontinue it on
+January 1, 2027. To switch back to DuckDuckGo, remove the Google-specific
+`WithWebSearchOptions` configuration, including any custom Google `BaseURL`.
+
 `WithBaseDir` defines the working scope for `Read`, `Write`, `Edit`, `Glob`, and `Grep`, and also determines the default working directory for `Bash`. When read-only mode is enabled, the toolset keeps only read, search, command, and web capabilities. When read-only mode is disabled, it also exposes `Write`, `Edit`, and `NotebookEdit`.
 
 ### Todo Tool

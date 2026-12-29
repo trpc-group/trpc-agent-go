@@ -234,11 +234,17 @@ func inferenceInvocationWithUsage(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("runner run: %w", err)
 	}
+	type finalReply struct {
+		eventID string
+		message *model.Message
+	}
 	// Capture the invocation ID, final response, tool uses, and tool responses.
 	var (
 		invocationID        string
 		finalResponse       *model.Message
-		finalByInvID        = make(map[string]*model.Message)
+		finalByInvID        = make(map[string]finalReply)
+		transferReplyID     string
+		sawError            bool
 		fallbackFinal       *model.Message
 		executionTrace      *trace.Trace
 		inferenceTokenUsage *model.Usage
@@ -253,7 +259,9 @@ func inferenceInvocationWithUsage(
 		if event.Response != nil && !event.Response.IsPartial {
 			inferenceTokenUsage = tokenusage.Add(inferenceTokenUsage, event.Response.Usage)
 		}
+		sawError = sawError || event.IsError()
 		if event.IsRunnerCompletion() {
+			transferReplyID = transferResponseEventID(event)
 			if event.InvocationID != "" {
 				invocationID = event.InvocationID
 			}
@@ -267,7 +275,7 @@ func inferenceInvocationWithUsage(
 			if event.IsRunnerCompletion() {
 				finalResponse = message
 			} else if event.InvocationID != "" {
-				finalByInvID[event.InvocationID] = message
+				finalByInvID[event.InvocationID] = finalReply{event.ID, message}
 			} else {
 				fallbackFinal = message
 			}
@@ -304,10 +312,19 @@ func inferenceInvocationWithUsage(
 		}
 	}
 	if finalResponse == nil && invocationID != "" {
-		finalResponse = finalByInvID[invocationID]
+		finalResponse = finalByInvID[invocationID].message
 	}
 	if finalResponse == nil {
 		finalResponse = fallbackFinal
+	}
+	// A transferred reply is only a fallback for an otherwise unanswered run.
+	if finalResponse == nil && transferReplyID != "" && !sawError && eventErr == nil && (ctx == nil || ctx.Err() == nil) {
+		for _, reply := range finalByInvID {
+			if reply.eventID == transferReplyID {
+				finalResponse = reply.message
+				break
+			}
+		}
 	}
 	if inferenceTokenUsage == nil && executionTrace != nil {
 		inferenceTokenUsage = tokenusage.Add(nil, executionTrace.Usage)
@@ -348,6 +365,15 @@ func selectToolMockEntries(invocation *evalset.Invocation, opts *options) ([]*to
 	default:
 		return nil, fmt.Errorf("invalid tool mock mode %q", opts.toolMockMode)
 	}
+}
+
+func transferResponseEventID(completion *event.Event) string {
+	if completion.InvocationID == "" || completion.RunOutcome != nil ||
+		(completion.ExecutionTrace != nil && completion.ExecutionTrace.Status != trace.TraceStatusCompleted) {
+		return ""
+	}
+	id, _, _ := event.GetExtension[string](completion, "trpc_agent.final_response_event_id")
+	return id
 }
 
 func eventFinalResponse(evt *event.Event) *model.Message {

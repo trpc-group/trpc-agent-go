@@ -899,6 +899,69 @@ func TestInference_PrefersRootFinalResponseOverChildFinalResponse(t *testing.T) 
 	assert.Equal(t, "root answer", result.Invocations[0].FinalResponse.Content)
 }
 
+func TestInference_TransferredReplyFallback(t *testing.T) {
+	reply := func(invocationID, content string) *event.Event {
+		e := makeFinalEvent(content)
+		e.ID, e.InvocationID = content, invocationID
+		return e
+	}
+	child := reply("child", "quote")
+	root := reply("root", "summary")
+	fallback := reply("", "fallback")
+	other := reply("other", "unrelated")
+	completion := func(id string) *event.Event {
+		e := makeRunnerCompletionEvent("root", nil)
+		require.NoError(t, event.SetExtension(e, "trpc_agent.final_response_event_id", id))
+		return e
+	}
+	selected := completion(child.ID)
+	withAnswer := completion(child.ID)
+	withAnswer.Choices = makeFinalEvent("runner").Choices
+	cancelled := completion(child.ID)
+	cancelled.RunOutcome = &event.RunOutcome{Status: event.RunOutcomeStatusCancelled}
+	incomplete := completion(child.ID)
+	incomplete.ExecutionTrace = &trace.Trace{Status: trace.TraceStatusIncomplete}
+	for _, tc := range []struct {
+		name   string
+		events []*event.Event
+		want   string
+	}{
+		{"selected reply", []*event.Event{child, other, selected}, "quote"},
+		{"completion wins", []*event.Event{child, root, fallback, withAnswer}, "runner"},
+		{"root wins", []*event.Event{child, root, fallback, selected}, "summary"},
+		{"fallback wins", []*event.Event{child, fallback, selected}, "fallback"},
+		{"no reference", []*event.Event{child, makeRunnerCompletionEvent("root", nil)}, ""},
+		{"missing reply", []*event.Event{child, completion("filtered")}, ""},
+		{"superseded reply", []*event.Event{child, reply("child", "revision"), selected}, ""},
+		{"cancelled", []*event.Event{child, cancelled}, ""},
+		{"incomplete", []*event.Event{child, incomplete}, ""},
+		{"error event", []*event.Event{child, {Response: &model.Response{Object: model.ObjectTypeError}}, selected}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := model.NewUserMessage("pricing")
+			got, _, err := inferenceInvocation(context.Background(), &fakeRunner{events: tc.events}, "s",
+				&evalset.SessionInput{UserID: "u"}, &evalset.Invocation{UserContent: &msg}, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, "root", got.InvocationID)
+			if tc.want == "" {
+				require.Nil(t, got.FinalResponse)
+				return
+			}
+			require.NotNil(t, got.FinalResponse)
+			require.Equal(t, tc.want, got.FinalResponse.Content)
+		})
+	}
+	t.Run("nil context", func(t *testing.T) {
+		var nilCtx context.Context
+		msg := model.NewUserMessage("pricing")
+		got, _, err := inferenceInvocation(nilCtx, &fakeRunner{events: []*event.Event{child, selected}}, "s",
+			&evalset.SessionInput{UserID: "u"}, &evalset.Invocation{UserContent: &msg}, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, got.FinalResponse)
+		require.Equal(t, "quote", got.FinalResponse.Content)
+	})
+}
+
 func TestInference_PreservesInvocationAlignmentWhenRunnerRunFailsMidway(t *testing.T) {
 	baseRunner := &fakeRunner{
 		eventRuns: [][]*event.Event{

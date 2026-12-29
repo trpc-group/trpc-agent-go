@@ -1281,9 +1281,11 @@ tools:
 
 ### ToolSet: google
 
-Google Search toolset (requires credentials).
+This toolset uses the [Google Custom Search JSON API](https://developers.google.com/custom-search/v1/overview).
+Google has closed the API to new customers and will discontinue it on
+January 1, 2027.
 
-Config fields:
+**Existing Google configuration**
 
 - `api_key` (or environment `GOOGLE_API_KEY`)
 - `engine_id` (or environment `GOOGLE_SEARCH_ENGINE_ID`)
@@ -1298,6 +1300,36 @@ tools:
         lang: "en"
         size: 5
 ```
+
+**Switching to DuckDuckGo**
+
+Remove the `google` entry from `tools.toolsets` and add the
+[DuckDuckGo provider](#provider-duckduckgo) under `tools.providers`.
+Use `html` or `lite` for web results.
+
+```yaml
+tools:
+  providers:
+    - type: "duckduckgo"
+      config:
+        backend: "html"
+```
+
+OpenClaw rejects the DuckDuckGo configuration if it contains `api_key`,
+`engine_id`, `lang`, `size`, or `offset`. Remove any Google-specific
+`base_url` so queries go to DuckDuckGo.
+
+If prompts or `tools.defer_direct_tools` reference the old tool name
+(`google_search` for a toolset named `google`), replace it with
+`duckduckgo_search`. If a prompt specifies fields, have it pass only
+`query` and read `url` and `description` from each entry in `results`.
+
+In a [runtime profile](README.md#runtime-profiles), a nonempty
+`tools.toolsets` list hides provider tools even if `tools.include` lists
+them. For a profile limited to Google search, replace `toolsets: ["google"]`
+with `include: ["duckduckgo_search"]` under the profile's `tools` key.
+Include any other permitted tools by name and update references in
+exclusion and execution filters to preserve the same restrictions.
 
 ### ToolSet: wikipedia
 
@@ -1331,8 +1363,7 @@ tools:
 ### ToolSet: youcom
 
 You.com Web Search toolset. Live web search with URLs, titles, and
-snippets; good general-purpose companion to the `duckduckgo` provider and
-the credentialed `google` toolset.
+snippets; good general-purpose companion to the `duckduckgo` provider.
 
 Requires a You.com API key. Set `api_key` in the config or export
 `YDC_API_KEY` (config wins when both are present). Keys are available at

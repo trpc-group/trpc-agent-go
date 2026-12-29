@@ -20,6 +20,7 @@ nav:
           - Dify Agent: dify.md
           - Claude Code Agent: claudecode.md
           - Codex Agent: codex.md
+          - ACP Client: acp-client.md
       - Runner: runner.md
       - Cancellation: cancellation.md
       - Steering: steering.md
@@ -157,6 +158,7 @@ plugins:
                     - Dify Agent: dify.md
                     - Claude Code Agent: claudecode.md
                     - Codex Agent: codex.md
+                    - ACP Client: acp-client.md
                 - Runner: runner.md
                 - 取消机制: cancellation.md
                 - 运行中插话 (Steering): steering.md
