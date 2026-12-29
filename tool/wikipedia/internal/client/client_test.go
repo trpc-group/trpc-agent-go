@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -203,5 +204,23 @@ func TestInvalidJSON(t *testing.T) {
 	}
 	if _, err := client.GetPageContent("test"); err == nil {
 		t.Error("Expected error for invalid JSON")
+	}
+}
+
+func TestWikipediaAPIErrorWithSuccessfulHTTPStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"error":{"code":"maxlag","info":"Waiting for replicas"}}`))
+	}))
+	defer server.Close()
+
+	api := New(server.URL, "test-agent", server.Client())
+	_, searchErr := api.DetailedSearch("Go", 5, false)
+	_, pageErr := api.GetPageSummary("Go")
+	for operation, err := range map[string]error{"search": searchErr, "page": pageErr} {
+		if err == nil || !strings.Contains(err.Error(), "maxlag") ||
+			!strings.Contains(err.Error(), "Waiting for replicas") {
+			t.Errorf("%s: expected API error code and message, got %v", operation, err)
+		}
 	}
 }

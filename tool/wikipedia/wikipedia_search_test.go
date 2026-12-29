@@ -730,11 +730,7 @@ func TestWikipediaAPIErrorWithSuccessfulHTTPStatus(t *testing.T) {
 	api := client.New(server.URL, "test-agent", server.Client())
 	search := createWikipediaSearchTool(api, &config{language: "en", maxResults: 5})
 	_, searchErr := search.Call(context.Background(), []byte(`{"query":"Go"}`))
-	_, pageErr := api.GetPageSummary("Go")
-	for operation, err := range map[string]error{"search": searchErr, "page": pageErr} {
-		if err == nil || !strings.Contains(err.Error(), "maxlag") ||
-			!strings.Contains(err.Error(), "Waiting for replicas") {
-			t.Errorf("%s: expected API error code and message, got %v", operation, err)
-		}
+	if searchErr == nil || !strings.Contains(searchErr.Error(), "maxlag") {
+		t.Errorf("expected maxlag from the search tool, got %v", searchErr)
 	}
 }
