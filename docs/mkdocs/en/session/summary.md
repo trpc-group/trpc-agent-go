@@ -156,11 +156,12 @@ look at v1 again even after two summaries.
   removes a tool result, that result cannot add a reference. Previously
   summarized references and independent user attachments remain available.
   Text, model outputs and temporary `BeforeModel` additions cannot introduce IDs.
-- A summary can cover more events than the request. For example, a custom
-  summarizer can include a video returned by a tool after the request was
-  sent. A full-session summary can also include videos from other branches.
-  When the framework can verify the request boundary, it collects these
-  additional references from the stored events covered by the summary.
+- A tool may return a clip after the request was sent. Even if the previous
+  summary covered the request's last event, the next summary can include
+  the new clip once it covers the result and can verify the order from
+  stored events. A separately generated full-session summary can also
+  include clips from branches excluded by the request's branch filter.
+  This does not add them to the current branch's summary.
 - A manual `CreateSessionSummary` without a request view uses stored events
   and can reintroduce a reference hidden from the request.
 - With `WithAddSessionSummary(true)`, the default order is the system

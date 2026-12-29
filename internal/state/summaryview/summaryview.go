@@ -813,11 +813,12 @@ func FromContext(ctx context.Context) (*View, bool) {
 }
 
 // ProjectionScope describes the stored input before filtering and compaction.
-// Through may be later than the last visible item. An empty FilterKey covers
-// all branches.
+// Through may be later than the last visible item. BranchFilterMode records
+// which branches the request considered within this range.
 type ProjectionScope struct {
-	FilterKey string
-	Through   Boundary
+	FilterKey        string
+	BranchFilterMode string
+	Through          Boundary
 }
 
 // VideoScope returns the input range for a bound request when summarizing

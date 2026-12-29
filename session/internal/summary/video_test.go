@@ -34,8 +34,15 @@ func videoEvent(id string, msg model.Message) event.Event {
 
 func videoRequestContext(t *testing.T, s *session.Session, opts ...processor.ContentOption) context.Context {
 	t.Helper()
+	return videoBranchRequestContext(t, s, "app", opts...)
+}
+
+func videoBranchRequestContext(
+	t *testing.T, s *session.Session, filter string, opts ...processor.ContentOption,
+) context.Context {
+	t.Helper()
 	inv := agent.NewInvocation(agent.WithInvocationSession(s),
-		agent.WithInvocationEventFilterKey("app"),
+		agent.WithInvocationEventFilterKey(filter),
 		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "current"}))
 	inv.AgentName = "app"
 	req := &model.Request{}
@@ -70,6 +77,53 @@ func TestVideoSummaryDistinguishesFilteredTailFromNewResult(t *testing.T) {
 	require.True(t, updated)
 	require.Equal(t, "result", s.Summaries["app"].Boundary.LastEventID)
 	require.Equal(t, []session.VideoReference{{AssetID: "new"}}, s.Summaries["app"].VideoRefs)
+}
+
+func TestVideoSummaryAfterCoveredRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		advance, changeSnapshot, changeCutoff bool
+	}{
+		{name: "request ends at previous cutoff"},
+		{name: "request ends before previous cutoff", advance: true},
+		{name: "snapshot timestamp changed", advance: true, changeSnapshot: true},
+		{name: "cutoff timestamp changed", advance: true, changeCutoff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := model.NewUserMessage("make another version")
+			first.AddVideoAssetID("v1")
+			s := &session.Session{ID: "s", Events: []event.Event{videoEvent("prompt", first)}}
+			ctx := videoRequestContext(t, s)
+			if tc.advance {
+				s.Events = append(s.Events, videoEvent("reply", model.NewAssistantMessage("ready")))
+			}
+			sm := &mockSummarizerWithTs{}
+			updated, err := SummarizeSession(ctx, sm, s, "app", false)
+			require.NoError(t, err)
+			require.True(t, updated)
+			require.Equal(t, []session.VideoReference{{AssetID: "v1"}}, s.Summaries["app"].VideoRefs)
+
+			// Both markers are outside the next delta. Only the stored order
+			// of the original, matching events proves when the result arrived.
+			if tc.changeSnapshot {
+				s.Events[0].Timestamp = s.Events[0].Timestamp.Add(-time.Second)
+			}
+			if tc.changeCutoff {
+				s.Events[1].Timestamp = s.Events[1].Timestamp.Add(time.Second)
+			}
+			result := model.NewToolMessage("call", "render", "ready")
+			result.AddVideoAssetID("v2")
+			s.Events = append(s.Events, videoEvent("result", result))
+			updated, err = SummarizeSession(ctx, sm, s, "app", false)
+			require.NoError(t, err)
+			require.True(t, updated)
+			want := []session.VideoReference{{AssetID: "v1"}}
+			if !tc.changeSnapshot && !tc.changeCutoff {
+				want = append(want, session.VideoReference{AssetID: "v2"})
+			}
+			require.Equal(t, want, s.Summaries["app"].VideoRefs)
+		})
+	}
 }
 
 func TestVideoSummaryRequiresProofOfNewSource(t *testing.T) {
@@ -116,6 +170,53 @@ func TestFullVideoSummaryMayEndBeforeRequestSnapshot(t *testing.T) {
 	end := session.NewSummaryBoundaryWithEventID("", s.Events[0].Timestamp, "other")
 	got := in.result("s", "summary", end, previousSummary{})
 	require.Equal(t, []session.VideoReference{{FileID: "file-sibling"}}, got.VideoRefs)
+}
+
+func TestVideoSummaryCascadeKeepsExcludedBranchesOnlyInFullSummary(t *testing.T) {
+	const active = "app/sub"
+	for _, mode := range []string{processor.BranchFilterModeExact, processor.BranchFilterModeSubtree} {
+		t.Run(mode, func(t *testing.T) {
+			parent := model.NewUserMessage("parent clip")
+			parent.AddVideoAssetID("parent")
+			child := model.NewUserMessage("child clip")
+			child.AddVideoAssetID("child")
+			s := &session.Session{ID: "s", Events: []event.Event{
+				// An unrelated branch makes the full summary run separately.
+				videoEvent("other", model.NewUserMessage("other branch")),
+				videoEvent("parent", parent), videoEvent("child", child),
+				videoEvent("current", model.NewUserMessage("next")),
+			}}
+			for i, key := range []string{"other", "app", "app/sub/leaf", active} {
+				s.Events[i].FilterKey = key
+			}
+			ctx := videoBranchRequestContext(t, s, active, processor.WithBranchFilterMode(mode))
+			// A parent event is still outside the branch if it arrives
+			// after the request snapshot.
+			late := model.NewUserMessage("late parent clip")
+			late.AddVideoAssetID("late")
+			s.Events = append(s.Events, videoEvent("late", late))
+			recorder := &contentPartsSummaryModel{}
+			sm := summary.NewSummarizer(recorder, summary.WithChecksAny(summary.CheckEventThreshold(0)))
+			err := CreateSessionSummaryWithCascade(ctx, s, active, false, NewSummaryDispatchPolicy(nil, true),
+				func(ctx context.Context, s *session.Session, key string, force bool) error {
+					_, err := SummarizeSession(ctx, sm, s, key, force)
+					return err
+				})
+			require.NoError(t, err)
+			require.Len(t, recorder.prompts, 2)
+			require.NotContains(t, recorder.prompts[0], "parent clip")
+			require.Contains(t, recorder.prompts[1], "parent clip")
+			require.Contains(t, recorder.prompts[1], "child clip")
+			if mode == processor.BranchFilterModeExact {
+				require.Empty(t, s.Summaries[active].VideoRefs)
+			} else {
+				require.Equal(t, []session.VideoReference{{AssetID: "child"}}, s.Summaries[active].VideoRefs)
+			}
+			require.Equal(t, []session.VideoReference{
+				{AssetID: "parent"}, {AssetID: "child"}, {AssetID: "late"},
+			}, s.Summaries[""].VideoRefs)
+		})
+	}
 }
 
 func TestVideoSummaryCascadeRespectsForceClean(t *testing.T) {

@@ -2531,6 +2531,14 @@ can inspect `args.Request.Messages` in a `BeforeModel` callback and edit
 a copy for this request based on the user's selection. The adapter preserves
 user attachments as supplied. Use a new ID for a new cut.
 
+If the model has already read `v1` from a summary during this `Runner.Run`,
+queue a text-only follow-up with `runner.EnqueueUserMessage`, for example
+“Check the last second of v1 again.” Attaching `v1` again suppresses the
+summary reference. The only reference then follows the earlier read, so
+the next request can fail before it is sent. To keep the original attachment,
+use `BeforeModel` to edit only the request copy. Place the single reference
+before the first read and name `v1` in the follow-up text.
+
 With `llmagent.WithLLMCallLimitFinalization` or
 `llmagent.WithToolIterationLimitFinalization`, the finalization request
 keeps the `video_read` declaration, references and available results.

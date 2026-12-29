@@ -789,7 +789,17 @@ func TestMinimalAsyncSummaryRealRedisGenerationAndCutoff(t *testing.T) {
 }
 
 func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
-	url := minimalSummaryRealRedisURL(t)
+	assertSummaryCompareExpectedPrior(t, minimalSummaryRealRedisURL(t))
+}
+
+func TestSummaryCompareExpectedPrior(t *testing.T) {
+	url, cleanup := setupTestRedis(t)
+	t.Cleanup(cleanup)
+	assertSummaryCompareExpectedPrior(t, url)
+}
+
+func assertSummaryCompareExpectedPrior(t *testing.T, url string) {
+	t.Helper()
 	for name, mode := range map[string]CompatMode{"hashidx": CompatModeNone, "zset": CompatModeTransition} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -834,6 +844,7 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			}
 			first := makeSummary("first", "event-1", cutoff)
 			first.Topics = []string{"one", "two"}
+			first.VideoRefs = []session.VideoReference{{AssetID: "v1"}, {FileID: "file-2"}}
 			second := makeSummary("second", "event-2", cutoff.Add(time.Second))
 			write(second, first, sess.CreatedAt, util.SummaryWriteStale)                // missing expected row
 			write(first, nil, sess.CreatedAt.Add(-time.Second), util.SummaryWriteStale) // missing row, wrong generation
@@ -852,6 +863,20 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			wrongTopics := first.Clone()
 			wrongTopics.Topics[1] = "changed"
 			write(second, wrongTopics, sess.CreatedAt, util.SummaryWriteStale)
+			// The stored summary may have changed only its video references
+			// while a recovery worker was generating the next summary.
+			for _, refs := range [][]session.VideoReference{
+				nil,
+				{{FileID: "v1"}, {FileID: "file-2"}},
+				{{AssetID: "old"}, {FileID: "file-2"}},
+				{{AssetID: "v1"}, {FileID: "file-old"}},
+				{{FileID: "file-2"}, {AssetID: "v1"}},
+			} {
+				wrongRefs := first.Clone()
+				wrongRefs.VideoRefs = refs
+				write(second, wrongRefs, sess.CreatedAt, util.SummaryWriteStale)
+			}
+			require.Equal(t, before, readRaw())
 			wrongVersion := first.Clone()
 			wrongVersion.Boundary.Version++
 			write(second, wrongVersion, sess.CreatedAt, util.SummaryWriteStale)
@@ -885,6 +910,10 @@ func TestMinimalAsyncSummaryRealRedisCompareExpectedPrior(t *testing.T) {
 			require.Equal(t, before, readRaw())
 
 			third := makeSummary("advanced ordinary summary", "event-3", second.UpdatedAt.Add(time.Second))
+			removed := second.Clone()
+			removed.VideoRefs = first.VideoRefs
+			write(third, removed, sess.CreatedAt, util.SummaryWriteStale)
+			require.Equal(t, before, readRaw())
 			regular(third, util.SummaryWriteApplied)
 			regular(makeSummary("same-cutoff replay after advancing", "event-3", third.UpdatedAt), util.SummaryWriteStale)
 			after, err := read(ctx, key)

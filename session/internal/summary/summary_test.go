@@ -1053,12 +1053,14 @@ func TestComputeDeltaAfterBoundary_UsesEventIDTieBreaker(t *testing.T) {
 		{ID: "later", Timestamp: ts.Add(time.Second), Response: &model.Response{Choices: []model.Choice{{Message: model.Message{Content: "later"}}}}},
 	}
 
-	delta, latest := computeDeltaAfterBoundary(
+	delta, latest, requestCovered := computeDeltaAfterBoundary(
 		base,
 		session.NewSummaryBoundaryWithEventID("", ts, "covered"),
 		"",
+		summaryview.Boundary{EventID: "same-time", Timestamp: ts},
 	)
 
+	require.False(t, requestCovered)
 	require.Len(t, delta, 2)
 	assert.Equal(t, "same-time", delta[0].ID)
 	assert.Equal(t, "later", delta[1].ID)

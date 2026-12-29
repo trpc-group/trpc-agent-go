@@ -311,6 +311,13 @@ does not drop frames to fit the limit. The provider also limits decoded audio.
   `v1` again, the original reference stays before the read. The function
   output still lists `v1` in `video_ids`. Only one `input_video_reference`
   is sent for that asset.
+- If you queue a follow-up with `runner.EnqueueUserMessage` during that
+  same run, refer to `v1` by name in text. Reattaching it as a user
+  attachment suppresses the summary reference and leaves the earlier read
+  without a preceding source. Request construction can then fail. To keep
+  the attachment in the session, use `BeforeModel` to place the single
+  reference before the first read in the request copy and name `v1` in
+  the follow-up text.
 - Ordinary size-based tool-result compaction keeps the client `AssetID`
   with the recovery placeholder. Explicit `ForceCleanToolNames` removes
   the whole result when the policy applies. It cannot revoke a reference

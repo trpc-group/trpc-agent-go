@@ -97,6 +97,21 @@ local function summary_same_topics(a, b)
     return true
 end
 
+-- Match the ordered selectors in the Go summary, including their kind.
+local function summary_same_video_refs(a, b)
+    a, b = summary_field(a) or {}, summary_field(b) or {}
+    if type(a) ~= 'table' or type(b) ~= 'table' or #a ~= #b then return false end
+    for i = 1, #a do
+        local x, y = a[i], b[i]
+        if type(x) ~= 'table' or type(y) ~= 'table'
+            or (summary_field(x.asset_id) or '') ~= (summary_field(y.asset_id) or '')
+            or (summary_field(x.file_id) or '') ~= (summary_field(y.file_id) or '') then
+            return false
+        end
+    end
+    return true
+end
+
 -- Match Summary.CutoffBoundary for legacy unversioned checkpoints.
 local function summary_version(boundary)
     local version = summary_field(boundary.version) or 0
@@ -108,7 +123,8 @@ local function summary_matches_prior(old, expected)
     local prior = cjson.decode(expected)
     if prior == cjson.null then return old == nil end
     if not old or old.summary ~= prior.summary or not summary_same_stamp(old.updated_at, prior.updated_at)
-        or not summary_same_topics(old.topics, prior.topics) then
+        or not summary_same_topics(old.topics, prior.topics)
+        or not summary_same_video_refs(old.video_refs, prior.video_refs) then
         return false
     end
     local a, b = summary_field(old.boundary), summary_field(prior.boundary)

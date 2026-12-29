@@ -32,6 +32,7 @@ import (
 	iflow "trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
@@ -93,18 +94,18 @@ const (
 // Content inclusion options.
 const (
 	// BranchFilterModePrefix Prefix matching pattern
-	BranchFilterModePrefix = "prefix"
+	BranchFilterModePrefix = messageprojection.BranchFilterModePrefix
 	// BranchFilterModeSubtree includes only events whose FilterKey is the
 	// same as the current filter key or is a descendant of it.
 	//
 	// Unlike BranchFilterModePrefix, it does not include ancestor FilterKeys.
 	// This is useful for isolating history across independent scopes
 	// (e.g., permission/tenant views) within the same session.
-	BranchFilterModeSubtree = "subtree"
+	BranchFilterModeSubtree = messageprojection.BranchFilterModeSubtree
 	// BranchFilterModeAll include all
-	BranchFilterModeAll = "all"
+	BranchFilterModeAll = messageprojection.BranchFilterModeAll
 	// BranchFilterModeExact exact match
-	BranchFilterModeExact = "exact"
+	BranchFilterModeExact = messageprojection.BranchFilterModeExact
 
 	// TimelineFilterAll includes all historical message records
 	// Suitable for scenarios requiring full conversation context
@@ -1684,8 +1685,9 @@ func (p *ContentRequestProcessor) projectionScope(
 		e := &events[i]
 		if e.Filter(filter) {
 			return summaryview.ProjectionScope{
-				FilterKey: filter,
-				Through:   summaryview.Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+				FilterKey:        filter,
+				BranchFilterMode: p.BranchFilterMode,
+				Through:          summaryview.Boundary{EventID: e.ID, Timestamp: e.Timestamp},
 			}
 		}
 	}
@@ -3713,28 +3715,7 @@ func (p *ContentRequestProcessor) passTimelineFilter(evt event.Event, inv *agent
 
 // passBranchFilter applies branch-scoping constraints.
 func (p *ContentRequestProcessor) passBranchFilter(evt event.Event, filter string) bool {
-	switch p.BranchFilterMode {
-	case BranchFilterModeExact:
-		return evt.FilterKey == filter
-	case BranchFilterModePrefix:
-		return evt.Filter(filter)
-	case BranchFilterModeSubtree:
-		return filterSubtree(evt.FilterKey, filter)
-	default:
-		return true
-	}
-}
-
-func filterSubtree(eventFilterKey, filterKey string) bool {
-	if filterKey == "" || eventFilterKey == "" {
-		return true
-	}
-	if eventFilterKey == filterKey {
-		return true
-	}
-	filterKey += agent.EventFilterKeyDelimiter
-	eventFilterKey += agent.EventFilterKeyDelimiter
-	return strings.HasPrefix(eventFilterKey, filterKey)
+	return messageprojection.MatchesBranch(&evt, p.BranchFilterMode, filter)
 }
 
 func invocationMessageEqual(invMsg model.Message, evtMsg model.Message) bool {

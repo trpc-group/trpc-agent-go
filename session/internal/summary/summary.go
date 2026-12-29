@@ -61,15 +61,18 @@ func computeDeltaSince(sess *session.Session, since time.Time, filterKey string)
 // computeDeltaAfterBoundary returns events after the structural summary
 // boundary. Exact boundaries use event order, while legacy timestamp-only
 // boundaries keep same-timestamp events to avoid dropping uncovered history.
+// The last result reports whether the previous summary covered the request
+// snapshot, so the entire delta is newer than the model's input.
 func computeDeltaAfterBoundary(
 	sess *session.Session,
 	boundary *session.SummaryBoundary,
 	filterKey string,
-) ([]event.Event, *session.SummaryBoundary) {
+	snapshot summaryview.Boundary,
+) ([]event.Event, *session.SummaryBoundary, bool) {
 	sess.EventMu.RLock()
 	defer sess.EventMu.RUnlock()
 
-	startIndex := deltaStartIndex(sess.Events, boundary)
+	startIndex, requestCovered := deltaStartIndex(sess.Events, boundary, snapshot)
 	out := make([]event.Event, 0, len(sess.Events))
 	var latest *session.SummaryBoundary
 	for i, e := range sess.Events {
@@ -82,22 +85,34 @@ func computeDeltaAfterBoundary(
 		out = append(out, e)
 		latest = laterBoundary(filterKey, latest, e)
 	}
-	return out, latest
+	return out, latest, boundary != nil && boundary.FilterKey == filterKey && requestCovered
 }
 
+// Check the request marker before discarding the covered prefix. Event IDs
+// alone still locate the delta, but both timestamps must match to prove order.
 func deltaStartIndex(
 	events []event.Event,
 	boundary *session.SummaryBoundary,
-) int {
+	snapshot summaryview.Boundary,
+) (int, bool) {
 	if boundary == nil || boundary.LastEventID == "" {
-		return -1
+		return -1, false
 	}
-	for i, e := range events {
+	foundSnapshot := false
+	for i := range events {
+		e := &events[i]
+		if matchesSnapshot(e, snapshot) {
+			foundSnapshot = true
+		}
 		if e.ID == boundary.LastEventID {
-			return i + 1
+			return i + 1, foundSnapshot && e.Timestamp.Equal(boundary.CutoffAt)
 		}
 	}
-	return -1
+	return -1, false
+}
+
+func matchesSnapshot(e *event.Event, snapshot summaryview.Boundary) bool {
+	return snapshot.EventID != "" && e.ID == snapshot.EventID && e.Timestamp.Equal(snapshot.Timestamp)
 }
 
 func eventAfterBoundaryIndex(
@@ -270,6 +285,7 @@ type summaryInput struct {
 	ctx            context.Context
 	latestBoundary *session.SummaryBoundary
 	hasDelta       bool
+	requestCovered bool
 }
 
 // readPreviousSummary returns the current summary state for filterKey.
@@ -358,7 +374,8 @@ func buildSummaryInput(
 		// hooks in this path. Use only the already authorized effective events.
 		history = &session.Session{Events: view.Events()}
 	}
-	delta, latestBoundary := computeDeltaAfterBoundary(history, prev.boundary, filterKey)
+	snapshot := summaryview.VideoScope(ctx, base.ID, filterKey).Through
+	delta, latestBoundary, requestCovered := computeDeltaAfterBoundary(history, prev.boundary, filterKey, snapshot)
 	if (!force || summaryview.IsPreTailoring(ctx)) && len(delta) == 0 {
 		recordSummarySkip(ctx, outcomeNoDelta)
 		return summaryInput{}, false
@@ -390,6 +407,7 @@ func buildSummaryInput(
 		ctx:            reportCtx,
 		latestBoundary: latestBoundary,
 		hasDelta:       len(delta) > 0,
+		requestCovered: requestCovered,
 	}, true
 }
 

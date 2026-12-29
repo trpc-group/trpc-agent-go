@@ -11,6 +11,7 @@ package summary
 
 import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -28,7 +29,7 @@ func (in summaryInput) result(
 		return next
 	}
 	scope := summaryview.VideoScope(in.ctx, sessionID, end.FilterKey)
-	candidates := coveredVideoSources(in.session.Events, end, scope)
+	candidates := coveredVideoSources(in.session.Events, end, scope, in.requestCovered)
 	if len(candidates) == 0 {
 		return next
 	}
@@ -53,8 +54,8 @@ type coveredSource struct {
 	outsideRequest bool
 }
 
-// Match both boundaries in the same stored delta. A missing snapshot or
-// legacy timestamp-only cutoff cannot establish that an event is new.
+// Find the covered prefix and any request marker still in the delta.
+// A legacy timestamp-only cutoff cannot establish that an event is new.
 func videoSummaryWindow(
 	events []event.Event, end *session.SummaryBoundary, snapshot summaryview.Boundary,
 ) ([]event.Event, int) {
@@ -66,7 +67,7 @@ func videoSummaryWindow(
 	last, through := -1, -1
 	for i := range events {
 		e := &events[i]
-		if snapshot.EventID != "" && e.ID == snapshot.EventID && e.Timestamp.Equal(snapshot.Timestamp) {
+		if matchesSnapshot(e, snapshot) {
 			through = i
 		}
 		if e.ID == end.LastEventID && e.Timestamp.Equal(end.CutoffAt) {
@@ -81,8 +82,12 @@ func videoSummaryWindow(
 
 func coveredVideoSources(
 	events []event.Event, end *session.SummaryBoundary, scope summaryview.ProjectionScope,
+	requestCovered bool,
 ) []coveredSource {
 	events, through := videoSummaryWindow(events, end, scope.Through)
+	// With a verified snapshot in the previous prefix, all events in this
+	// delta follow it. Otherwise only events past the in-delta marker do.
+	knownSnapshot := end.LastEventID != "" && scope.Through.EventID != "" && (requestCovered || through >= 0)
 	var out []coveredSource
 	for i := range events {
 		e := &events[i]
@@ -92,13 +97,16 @@ func coveredVideoSources(
 		}
 		for _, c := range e.Choices {
 			videoref.Visit(c.Message, func(id session.VideoReference) {
-				// A full-session summary may also cover unrelated branches.
-				otherBranch := end.FilterKey == "" && scope.FilterKey != "" &&
-					e.Version == event.CurrentVersion && !e.Filter(scope.FilterKey)
-				outside := through >= 0 && e.ID != "" && (i > through || otherBranch)
+				// Only a separately generated full summary can cover branches
+				// excluded from the request, even if the event arrived later.
+				outside := requestCovered || i > through
+				if scope.FilterKey != "" && e.Version == event.CurrentVersion &&
+					!messageprojection.MatchesBranch(e, scope.BranchFilterMode, scope.FilterKey) {
+					outside = end.FilterKey == ""
+				}
 				out = append(out, coveredSource{
 					Source:         videoref.Source{EventID: e.ID, Reference: id},
-					outsideRequest: outside,
+					outsideRequest: knownSnapshot && e.ID != "" && outside,
 				})
 			})
 		}

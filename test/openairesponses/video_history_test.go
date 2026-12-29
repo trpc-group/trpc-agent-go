@@ -257,13 +257,17 @@ func TestVideoToolCompactionKeepsOnlyEligibleSources(t *testing.T) {
 
 type videoSummary struct {
 	resumeHistorySummarizer
-	after string
+	after       string
+	afterRender bool
 }
 
 func (s videoSummary) ShouldSummarize(sess *session.Session) bool {
 	for _, e := range sess.Events {
 		if e.Response != nil && len(e.Choices) > 0 {
 			msg := e.Choices[0].Message
+			if s.afterRender && msg.Role == model.RoleTool && msg.ToolName == "render" {
+				return true
+			}
 			if s.after != "" && msg.Role == model.RoleUser && msg.Content == s.after {
 				return true
 			}
@@ -395,6 +399,51 @@ func TestVideoToolResultSurvivesSummaryTailCompaction(t *testing.T) {
 			next := string(requests[3]["input"])
 			require.NotContains(t, next, "video_ids")
 			require.Equal(t, 1, strings.Count(next, "input_video_reference"))
+		})
+	}
+}
+
+func TestConsecutiveRenderSummariesKeepBothVideos(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, renderFirst, renderAgain, messageOutput("done", "ready"),
+				strings.ReplaceAll(videoMeta, "v1", "v2"), messageOutput("duration", "four seconds"))
+			reader := &renderReader{}
+			version := 0
+			render := function.NewFunctionTool(func(context.Context, struct{ Prompt string }) (model.ToolResultContent, error) {
+				version++
+				return model.ToolResultContent{
+					{Type: model.ContentTypeVideo, Video: &model.Video{AssetID: fmt.Sprintf("v%d", version)}},
+				}, nil
+			}, function.WithName("render"), function.WithDescription("Render a clip."))
+			a := llmagent.New("watch",
+				llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithTools([]tool.Tool{render}),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+				llmagent.WithAddSessionSummary(true),
+				llmagent.WithSyncSummaryIntraRun(true))
+			svc := inmemory.NewSessionService(inmemory.WithSummarizer(videoSummary{afterRender: true}))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+			defer r.Close()
+
+			events, failures := runSearch(t, r, model.NewUserMessage("render two versions"))
+			require.Empty(t, failures)
+			require.Equal(t, "ready", finalText(events))
+			// Neither temporary tool result is present on the next user turn.
+			events, failures = runSearch(t, r, model.NewUserMessage("how long is the second clip?"))
+			requests := server.requests()
+			require.GreaterOrEqual(t, len(requests), 4)
+			input := conversationItems(t, requests[3]["input"])
+			require.NotEmpty(t, input)
+			require.Equal(t, "user", input[0].Role)
+			require.JSONEq(t, `[
+				{"type":"input_video_reference","execution":"client","video_id":"v1"},
+				{"type":"input_video_reference","execution":"client","video_id":"v2"}
+			]`, string(input[0].Content))
+			require.Empty(t, failures)
+			require.Equal(t, []string{"metadata:v2"}, reader.calls)
+			require.Equal(t, "four seconds", finalText(events))
 		})
 	}
 }
