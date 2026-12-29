@@ -1255,7 +1255,18 @@ func TestEmitEventOnlyMarksFailedAfterAgentReplacement(t *testing.T) {
 	_, failed = inv.GetState(afteragent.DeliveryFailed)
 	require.True(t, failed)
 
+	// Only a successful retry of the selected reply clears the failure.
+	require.NoError(t, EmitEvent(context.Background(), inv, ch, replacement.Clone()))
+	<-ch
+	_, failed = inv.GetState(afteragent.DeliveryFailed)
+	require.True(t, failed)
+	require.NoError(t, EmitEvent(context.Background(), inv, ch, replacement))
+	require.Same(t, replacement, <-ch)
+	_, failed = inv.GetState(afteragent.DeliveryFailed)
+	require.False(t, failed)
+
 	// A later callback can select a new response for the same invocation.
+	require.ErrorIs(t, EmitEvent(ctx, inv, ch, replacement), context.Canceled)
 	_, err = callbacks.RunAfterAgent(context.Background(), args)
 	require.NoError(t, err)
 	_, failed = inv.GetState(afteragent.DeliveryFailed)

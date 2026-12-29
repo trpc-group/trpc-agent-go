@@ -402,13 +402,6 @@ func (c *Callbacks) runAfterAgentCallback(
 	return cb(ctx, args)
 }
 
-const afterAgentSelectionKey = "internal.afteragent.selection"
-
-// Keep the response identity local to the callback and its send attempt.
-type afterAgentSelection struct {
-	response *model.Response
-}
-
 // RunAfterAgent runs all after agent callbacks in order.
 // This method uses the new structured callback interface.
 // Unless execution stops on a callback error, non-nil Context (preserving
@@ -437,11 +430,11 @@ func (c *Callbacks) RunAfterAgent(
 		}
 	}
 
-	if args != nil && firstErr == nil && acc.CustomResponse != nil {
-		args.Invocation.SetState(afterAgentSelectionKey, afterAgentSelection{acc.CustomResponse})
+	if args != nil && args.Invocation != nil && firstErr == nil && acc.CustomResponse != nil {
+		args.Invocation.afterAgentResponse.Store(acc.CustomResponse)
 		args.Invocation.DeleteState(afteragent.DeliveryFailed)
-		// Distinguish explicit replacements from ordinary control events and stream chunks.
-		if acc.CustomResponse.IsPartial || len(acc.CustomResponse.Choices) == 0 {
+		// An explicit replacement supersedes the draft even if it is not a reply yet.
+		if !afteragent.IsTransferReply(acc.CustomResponse) {
 			args.Invocation.SetState(afteragent.PendingReplacement, acc.CustomResponse)
 		} else {
 			args.Invocation.DeleteState(afteragent.PendingReplacement)

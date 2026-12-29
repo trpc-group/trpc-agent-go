@@ -951,6 +951,15 @@ func TestInference_TransferredReplyFallback(t *testing.T) {
 			require.Equal(t, tc.want, got.FinalResponse.Content)
 		})
 	}
+	t.Run("nil context", func(t *testing.T) {
+		var nilCtx context.Context
+		msg := model.NewUserMessage("pricing")
+		got, _, err := inferenceInvocation(nilCtx, &fakeRunner{events: []*event.Event{child, selected}}, "s",
+			&evalset.SessionInput{UserID: "u"}, &evalset.Invocation{UserContent: &msg}, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, got.FinalResponse)
+		require.Equal(t, "quote", got.FinalResponse.Content)
+	})
 }
 
 func TestInference_PreservesInvocationAlignmentWhenRunnerRunFailsMidway(t *testing.T) {

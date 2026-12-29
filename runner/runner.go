@@ -36,6 +36,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/runoutcome"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/summaryrestore"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
@@ -1661,6 +1662,7 @@ func (r *runner) processSingleAgentEvent(
 	}
 	r.markCompletionSnapshotOnly(loop, agentEvent)
 	if shouldSuppressGraphCompletionEvent(loop, agentEvent) {
+		loop.recordTransferReply(transfer, agentEvent, false)
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
@@ -3107,13 +3109,9 @@ func shouldPropagateFallbackState(err *model.ResponseError) bool {
 	return err.Type != agent.ErrorTypeStopAgentError
 }
 
-func isTransferReply(evt *event.Event) bool {
-	return evt.Response != nil && !evt.IsPartial && len(evt.Choices) > 0 &&
-		(evt.Choices[0].Message.Role == model.RoleAssistant || evt.IsFinalResponse())
-}
-
 type transferInput struct {
 	invocationID string
+	parentID     string
 	original     *model.Response
 	excluded     bool
 }
@@ -3123,6 +3121,9 @@ func (loop *eventLoopContext) beginTransferReply(evt *event.Event, dynamicWorkfl
 	if dynamicWorkflowChild {
 		return transferInput{excluded: true}
 	}
+	if evt.IsTerminalError() {
+		loop.transferFailed = true
+	}
 	if evt.Response != nil && evt.Object == model.ObjectTypeTransfer && evt.InvocationID != "" {
 		if loop.transferReplies == nil {
 			loop.transferReplies = make(map[string]itransfer.Reply)
@@ -3131,19 +3132,15 @@ func (loop *eventLoopContext) beginTransferReply(evt *event.Event, dynamicWorkfl
 		delete(loop.transferReplies, evt.InvocationID)
 		return transferInput{}
 	}
-	if loop.transferReplies == nil {
+	if loop.transferReplies == nil || evt.InvocationID == "" {
 		return transferInput{}
 	}
-	if evt.IsTerminalError() {
-		loop.transferFailed = true
-	}
-	input := transferInput{invocationID: evt.InvocationID}
-	if isTransferReply(evt) && evt.InvocationID != "" {
+	input := transferInput{invocationID: evt.InvocationID, parentID: evt.ParentInvocationID}
+	if afteragent.IsTransferReply(evt.Response) {
 		// Invalidate the earlier reply even if OnEvent clears this one.
 		loop.transferReplies[evt.InvocationID] = itransfer.Reply{}
-	}
-	if raw := evt.Response; raw != nil && (raw.IsPartial || len(raw.Choices) == 0) {
-		input.original = raw
+	} else {
+		input.original = evt.Response
 	}
 	return input
 }
@@ -3158,16 +3155,48 @@ func (loop *eventLoopContext) recordTransferReply(input transferInput, evt *even
 		loop.transferFailed = true
 		return
 	}
-	if input.invocationID == "" || !isTransferReply(evt) {
+	if input.invocationID == "" || !afteragent.IsTransferReply(evt.Response) {
 		return
 	}
 	msg := evt.Choices[0].Message
-	id := ""
-	if visible && evt.IsFinalResponse() && msg.Role == model.RoleAssistant &&
+	reply := itransfer.Reply{Original: input.original}
+	if evt.IsFinalResponse() && msg.Role == model.RoleAssistant &&
 		(strings.TrimSpace(msg.Content) != "" || len(msg.ContentParts) > 0) {
-		id = evt.ID
+		if visible {
+			reply.EventID = evt.ID
+			reply.ParentID = input.parentID
+			reply.ResponseID = evt.Response.ID
+			if reply.ResponseID == "" && agent.IsGraphCompletionEventDisabled(loop.invocation) {
+				reply.ChoiceSignature = assistantChoiceSignature(evt.Choices)
+			}
+		} else if isGraphCompletionEvent(evt) {
+			reply.EventID = loop.graphNodeReplyID(input.invocationID, evt)
+		}
 	}
-	loop.transferReplies[input.invocationID] = itransfer.Reply{EventID: id, Original: input.original}
+	loop.transferReplies[input.invocationID] = reply
+}
+
+// A graph node and its graph have different invocation IDs. Only use a
+// delivered node event that uniquely matches the hidden completion snapshot.
+func (loop *eventLoopContext) graphNodeReplyID(graphID string, snapshot *event.Event) string {
+	responseID := finalResponseIDFromStateDelta(snapshot.StateDelta)
+	var signature, id string
+	if responseID == "" {
+		signature = assistantChoiceSignature(snapshot.Choices)
+	}
+	for _, node := range loop.transferReplies {
+		if node.ParentID != graphID || node.EventID == "" || node.ResponseID != responseID {
+			continue
+		}
+		if responseID == "" && (signature == "" || node.ChoiceSignature != signature) {
+			continue
+		}
+		if id != "" {
+			return ""
+		}
+		id = node.EventID
+	}
+	return id
 }
 
 func (loop *eventLoopContext) transferReplyID(ctx context.Context, completion *event.Event) string {

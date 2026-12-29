@@ -1990,8 +1990,97 @@ func (p *testPlugin) Register(r *plugin.Registry) {
 	}
 }
 
+const testTransferReplyKey = "trpc_agent.final_response_event_id"
+
+func TestRunner_TransferredGraphReplyOnCompletion(t *testing.T) {
+	reply := func(id string, msg model.Message) *sequentialModel {
+		return &sequentialModel{responses: []*model.Response{{
+			ID:      id,
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: msg}},
+		}}}
+	}
+	for _, tc := range []struct {
+		name       string
+		responseID string
+		option     agent.RunOption
+		wantObject string
+	}{
+		{"visible snapshot", "id", agent.WithDisableGraphCompletionEvent(false), graph.ObjectTypeGraphExecution},
+		{"hidden snapshot", "id", agent.WithDisableGraphCompletionEvent(true), model.ObjectTypeChatCompletion},
+		{"hidden snapshot without ID", "", agent.WithDisableGraphCompletionEvent(true), model.ObjectTypeChatCompletion},
+		{"messages only", "id", agent.WithStreamMode(agent.StreamModeMessages), model.ObjectTypeChatCompletion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := reply(tc.responseID, model.NewAssistantMessage("quote"))
+			g := graph.NewStateGraph(graph.MessagesStateSchema()).
+				AddLLMNode("price", node, "", nil).
+				SetEntryPoint("price").SetFinishPoint("price").MustCompile()
+			target, err := graphagent.New("sales", g)
+			require.NoError(t, err)
+			call := toolCallAssistantMessage("transfer_to_agent", `{"agent_name":"sales"}`)
+			root := llmagent.New("root", llmagent.WithModel(reply("call", call)),
+				llmagent.WithSubAgents([]agent.Agent{target}))
+			r := NewRunner("app", root)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("pricing"),
+				agent.WithGraphEmitFinalModelResponses(true), tc.option)
+			require.NoError(t, err)
+			var completion *event.Event
+			var wantID string
+			for e := range events {
+				require.False(t, e.IsError(), "%+v", e.Response)
+				if e.IsRunnerCompletion() {
+					completion = e
+				} else if e.Response != nil && e.Object == tc.wantObject && e.IsFinalResponse() {
+					require.Equal(t, "quote", e.Choices[0].Message.Content)
+					wantID = e.ID
+				}
+			}
+			require.NotEmpty(t, wantID)
+			require.NotNil(t, completion)
+			require.Empty(t, completion.Choices)
+			id, _, err := event.GetExtension[string](completion, testTransferReplyKey)
+			require.NoError(t, err)
+			require.Equal(t, wantID, id)
+		})
+	}
+}
+
+func TestGraphNodeReplyRequiresUniqueMatch(t *testing.T) {
+	snapshot := event.NewResponseEvent("graph", "sales", &model.Response{
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("quote")}},
+	})
+	signature := assistantChoiceSignature(snapshot.Choices)
+	loop := &eventLoopContext{transferReplies: map[string]itransfer.Reply{
+		"other": {ParentID: "another-graph", ChoiceSignature: signature, EventID: "other"},
+		"draft": {ParentID: "graph", ChoiceSignature: "different", EventID: "draft"},
+	}}
+	require.Empty(t, loop.graphNodeReplyID("graph", snapshot))
+	loop.transferReplies["a"] = itransfer.Reply{ParentID: "graph", ChoiceSignature: signature, EventID: "a"}
+	require.Equal(t, "a", loop.graphNodeReplyID("graph", snapshot))
+	loop.transferReplies["b"] = itransfer.Reply{ParentID: "graph", ChoiceSignature: signature, EventID: "b"}
+	require.Empty(t, loop.graphNodeReplyID("graph", snapshot))
+}
+
+func TestTransferAfterMaskedTerminalError(t *testing.T) {
+	root, target := agent.NewInvocation(), agent.NewInvocation()
+	loop := &eventLoopContext{invocation: root}
+	failure := event.NewErrorEvent(root.InvocationID, "root", model.ErrorTypeFlowError, "failed")
+	input := loop.beginTransferReply(failure, false)
+	// OnEvent replaces the terminal error before the first transfer.
+	masked := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Object: model.ObjectTypeStateUpdate})
+	loop.recordTransferReply(input, masked, true)
+	notice := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Object: model.ObjectTypeTransfer})
+	loop.beginTransferReply(notice, false)
+	itransfer.RecordHandoff(root, target)
+	loop.transferReplies[target.InvocationID] = itransfer.Reply{EventID: "quote"}
+	completion := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Done: true})
+	require.Empty(t, loop.transferReplyID(context.Background(), completion))
+}
+
 func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
-	const key = "trpc_agent.final_response_event_id"
 	response := func(msg model.Message) *model.Response {
 		return &model.Response{
 			Object:  model.ObjectTypeChatCompletion,
@@ -2015,6 +2104,7 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		resume       bool
 		replace      string
 		unfinished   bool
+		system       bool
 		empty        bool
 		partial      bool
 		restore      bool
@@ -2043,6 +2133,8 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 		{name: "filtered root summary", messagesOnly: true, replace: "root"},
 		{name: "filtered target revision", messagesOnly: true, replace: "sales"},
 		{name: "incomplete target revision", replace: "sales", unfinished: true},
+		{name: "unfinished system revision", replace: "sales", unfinished: true, system: true},
+		{name: "plugin completes system revision", replace: "sales", unfinished: true, system: true, restore: true, want: "restored"},
 		{name: "cleared target revision", replace: "sales", clearChoices: true},
 		{name: "cleared root revision", replace: "root", clearChoices: true},
 		{name: "cleared unfinished revision", replace: "sales", clearChoices: true, unfinished: true},
@@ -2081,10 +2173,13 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 					revision.Object = "" // Filtered in messages-only mode.
 					revision.Done = !tc.unfinished && !tc.partial
 					revision.IsPartial = tc.partial
+					if tc.system {
+						revision.Choices[0].Message.Role = model.RoleSystem
+					}
 					if tc.empty {
-						revision.ID = "empty-revision"
 						revision.Choices = nil
 					}
+					revision.ID = "revision"
 					return &agent.AfterAgentResult{CustomResponse: revision}, nil
 				})
 				r.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
@@ -2099,7 +2194,7 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 						maskedError = true
 						return event.NewResponseEvent(e.InvocationID, e.Author, &model.Response{Object: model.ObjectTypeStateUpdate}), nil
 					}
-					if tc.restore && e.Response != nil && e.Response.ID == "empty-revision" {
+					if tc.restore && e.Response != nil && e.Response.ID == "revision" {
 						return event.NewResponseEvent(e.InvocationID, e.Author, response(model.NewAssistantMessage("restored"))), nil
 					}
 					// Plugins may return a different pointer for the same reply.
@@ -2175,9 +2270,9 @@ func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
 			require.NotNil(t, completion)
 			require.NotNil(t, original)
 			require.Equal(t, original.ID, completion.ID)
-			require.NotContains(t, original.Extensions, key)
+			require.NotContains(t, original.Extensions, testTransferReplyKey)
 			require.Contains(t, completion.Extensions, "test")
-			id, ok, err := event.GetExtension[string](completion, key)
+			id, ok, err := event.GetExtension[string](completion, testTransferReplyKey)
 			require.NoError(t, err)
 			require.Equal(t, tc.want != "", ok)
 			if ok {

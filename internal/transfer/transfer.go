@@ -53,11 +53,16 @@ func PropagateSwarmHandoff(root, member *agent.Invocation) {
 	}
 }
 
-// Reply links a delivered event ID to its original response when OnEvent
-// completed an empty or partial response.
+// Reply identifies a delivered event and, when OnEvent completed a replacement,
+// its original response.
 type Reply struct {
 	EventID  string
 	Original *model.Response
+
+	// A hidden graph snapshot can refer to a reply emitted by one of its nodes.
+	ParentID        string
+	ResponseID      string
+	ChoiceSignature string
 }
 
 // FinalResponseEventID follows completed transfers until an agent supplied its

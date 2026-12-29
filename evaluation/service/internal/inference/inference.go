@@ -318,7 +318,7 @@ func inferenceInvocationWithUsage(
 		finalResponse = fallbackFinal
 	}
 	// A transferred reply is only a fallback for an otherwise unanswered run.
-	if finalResponse == nil && transferReplyID != "" && !sawError && eventErr == nil && ctx.Err() == nil {
+	if finalResponse == nil && transferReplyID != "" && !sawError && eventErr == nil && (ctx == nil || ctx.Err() == nil) {
 		for _, reply := range finalByInvID {
 			if reply.eventID == transferReplyID {
 				finalResponse = reply.message
