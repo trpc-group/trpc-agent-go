@@ -883,3 +883,23 @@ func TestClient_Search(t *testing.T) {
 		assert.Len(t, results, 1)
 	})
 }
+
+func TestSearchAdvancesByReturnedPageLength(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		feed := AtomFeed{TotalResults: "4"}
+		if start < 4 {
+			feed.Entries = []AtomEntry{{ID: strconv.Itoa(start), Title: "Paper " + strconv.Itoa(start)}}
+		}
+		assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+	}))
+	defer server.Close()
+
+	client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
+	results, err := client.Search(NewSearch("test", WithMaxResults(3)))
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	for i, result := range results {
+		assert.Equal(t, "Paper "+strconv.Itoa(i), result.Title)
+	}
+}
