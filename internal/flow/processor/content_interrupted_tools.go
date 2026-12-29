@@ -11,6 +11,9 @@ package processor
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
+	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -19,7 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Request-only unknown outputs currently apply to Responses function calls.
+// Among native records, only Responses supports request-only unknown outputs.
 // A matching protocol and model name alone do not define how another adapter
 // represents a missing result.
 const responsesHistoryProtocol = "openai.responses"
@@ -255,33 +258,100 @@ func uniqueToolCallPositions(messages []model.Message) map[string]int {
 	return callSites
 }
 
+// A tool result submitted as input has to follow its original call on the
+// wire. If that moves it ahead of later turns, signal its arrival once at
+// the end of the request without duplicating the payload or advancing a summary.
+func (h projectedHistory) windowWithToolInput(start int, source *event.Event, toolID string) projectedHistory {
+	if len(h.items) != len(h.messages) {
+		h.messages = h.messages[start:]
+		return h
+	}
+	call, end := h.inputBatch(source, toolID)
+	if end > 0 {
+		moved := end < len(h.messages)
+		// Keep the active batch even when the history limit excludes it.
+		// Intervening history outside the window stays excluded.
+		if start > end {
+			h.messages = slices.Delete(h.messages, end, start)
+			h.items = slices.Delete(h.items, end, start)
+		}
+		start = min(start, call)
+		if moved {
+			notice := model.NewUserMessage(fmt.Sprintf(
+				"The result for tool call %q has just arrived. It appears alongside the earlier call.", toolID))
+			appendProjectedHistory(&h, event.Event{}, summaryview.Boundary{}, []model.Message{notice}, false)
+		}
+	}
+	h.messages = h.messages[start:]
+	h.items = h.items[start:]
+	return h
+}
+
+// Confirm that projection retained both the call and the real input.
+func (h projectedHistory) inputBatch(source *event.Event, toolID string) (int, int) {
+	if source == nil {
+		return 0, 0
+	}
+	for i, item := range h.items {
+		if item.EffectiveEvent.ID != source.ID || !slices.ContainsFunc(h.messages[i].ToolCalls,
+			func(c model.ToolCall) bool { return c.ID == toolID }) {
+			continue
+		}
+		// Without a stored event ID, require a unique projected call
+		// from the same execution before retaining its batch.
+		if source.ID == "" && (!sameToolResultRound(*source, item.EffectiveEvent) ||
+			uniqueToolCallPositions(h.messages)[toolID] != i) {
+			return 0, 0
+		}
+		end := i + 1
+		found := false
+		for end < len(h.messages) && h.messages[end].Role == model.RoleTool {
+			found = found || h.messages[end].ToolID == toolID
+			end++
+		}
+		if found {
+			return i, end
+		}
+	}
+	return 0, 0
+}
+
 // Add missing outputs only to the selected request history, after windowing and
 // compaction. They must neither evict a real message nor be reported as
 // compacted successful results.
 func (history projectedHistory) withInterruptedToolResults(
-	rounds nativeToolRoundBindings,
+	rounds nativeToolRoundBindings, ordinary map[string]bool,
 ) projectedHistory {
-	if len(rounds) == 0 || len(history.items) != len(history.messages) {
+	if (len(rounds) == 0 && len(ordinary) == 0) || len(history.items) != len(history.messages) {
 		return history
 	}
 	// Native histories can contain nested messages between a call and its
 	// output. An existing output anywhere after the call answers it, even
 	// when the content is empty.
 	results := make(map[string]int)
-	for i, msg := range history.messages {
-		if msg.Role == model.RoleTool && msg.ProviderData == nil {
-			results[msg.ToolID] = i
+	if len(rounds) > 0 {
+		for i, msg := range history.messages {
+			if msg.Role == model.RoleTool && msg.ProviderData == nil {
+				results[msg.ToolID] = i
+			}
 		}
 	}
 	var out projectedHistory
 	start := 0
 	for i, item := range history.items {
-		if _, ok := rounds[item.EffectiveEvent.ID]; !ok {
+		id := item.EffectiveEvent.ID
+		if _, ok := rounds[id]; !ok && !ordinary[id] {
 			continue
 		}
 		next := i + 1
 		for next < len(history.items) && history.items[next].Message.Role == model.RoleTool {
 			next++
+		}
+		if ordinary[id] {
+			if history.fillOrdinaryBatch(&out, start, i, next) {
+				start = next
+			}
+			continue
 		}
 		missing := missingResponsesToolResults(history.messages[i].ToolCalls, i, results)
 		if len(missing) == 0 {
@@ -301,10 +371,11 @@ func (history projectedHistory) withInterruptedToolResults(
 	return out
 }
 
+const missingResult = "No result is available for this tool call. " +
+	"The previous run may have been interrupted before the result was recorded. " +
+	"The tool may already have run, and its outcome is unknown."
+
 func missingResponsesToolResults(calls []model.ToolCall, callIndex int, results map[string]int) []model.Message {
-	const missingResult = "No result is available for this tool call. " +
-		"The previous run may have been interrupted before the result was recorded. " +
-		"The tool may already have run, and its outcome is unknown."
 	var missing []model.Message
 	for _, call := range calls {
 		if index, ok := results[call.ID]; !ok || index <= callIndex {
@@ -312,4 +383,103 @@ func missingResponsesToolResults(calls []model.ToolCall, callIndex int, results 
 		}
 	}
 	return missing
+}
+
+// Only the last visible assistant reply of a superseded turn can need
+// repair. A child agent's input or an empty resume does not start a turn.
+func (p *ContentRequestProcessor) interruptedCalls(
+	events []event.Event, inv *agent.Invocation, filter string,
+) map[string]bool {
+	last, latest, users := p.visibleUserTurns(inv, filter, events)
+	if latest == "" {
+		return nil
+	}
+	root := inv
+	for root.GetParentInvocation() != nil {
+		root = root.GetParentInvocation()
+	}
+	parents := make(map[string]string)
+	for i := range events {
+		if e := &events[i]; e.ParentInvocationID != "" {
+			parents[e.InvocationID] = e.ParentInvocationID
+		}
+	}
+	calls := make(map[string]bool)
+	seen := make(map[string]bool)
+	for i := len(events) - 1; i >= 0; i-- {
+		e := &events[i]
+		if e.InvocationID == "" || seen[e.InvocationID] || !p.canMatchToolRound(*e, inv, filter) ||
+			p.omitsSyntheticErrorEvent(e) || len(e.Choices) != 1 || e.Choices[0].Message.Role != model.RoleAssistant {
+			continue
+		}
+		seen[e.InvocationID] = true
+		if e.ID == "" || eventHasProviderData(*e) || !ordinaryBatch(e.Choices[0].Message) {
+			continue
+		}
+		owner := rootOfTurn(e.InvocationID, parents)
+		if owner != "" && owner != root.InvocationID && owner != latest && (i < last || users[owner]) {
+			calls[e.ID] = true
+		}
+	}
+	return calls
+}
+
+func rootOfTurn(id string, parents map[string]string) string {
+	for depth := 0; parents[id] != ""; depth++ {
+		if depth >= len(parents) {
+			return "" // Invalid cycle in a saved parent chain.
+		}
+		id = parents[id]
+	}
+	return id
+}
+
+func ordinaryBatch(msg model.Message) bool {
+	if msg.Role != model.RoleAssistant || msg.ProviderData != nil || len(msg.ToolCalls) == 0 {
+		return false
+	}
+	ids := make(map[string]bool)
+	for _, call := range msg.ToolCalls {
+		if strings.TrimSpace(call.ID) == "" || ids[call.ID] {
+			return false
+		}
+		ids[call.ID] = true
+	}
+	return true
+}
+
+// Real messages retain their summary metadata. An unknown output has
+// neither a stored event nor a summary boundary.
+func (h projectedHistory) fillOrdinaryBatch(out *projectedHistory, start, call, end int) bool {
+	msg := h.messages[call]
+	if end-call-1 >= len(msg.ToolCalls) || !ordinaryBatch(msg) {
+		return false
+	}
+	positions := make(map[string]int)
+	for _, tc := range msg.ToolCalls {
+		positions[tc.ID] = -1
+	}
+	for j := call + 1; j < end; j++ {
+		result := h.messages[j]
+		if n, ok := positions[result.ToolID]; !ok || n >= 0 || result.ProviderData != nil {
+			return false
+		}
+		positions[result.ToolID] = j
+	}
+	out.messages = append(out.messages, h.messages[start:call+1]...)
+	out.items = append(out.items, h.items[start:call+1]...)
+	for _, tc := range msg.ToolCalls {
+		if j := positions[tc.ID]; j >= 0 {
+			out.messages = append(out.messages, h.messages[j])
+			out.items = append(out.items, h.items[j])
+			continue
+		}
+		content := missingResult
+		if _, running := h.items[call].EffectiveEvent.LongRunningToolIDs[tc.ID]; running {
+			content = "No result is available yet. The tool may still be running, and its outcome is unknown."
+		}
+		placeholder := model.NewToolMessage(tc.ID, tc.Function.Name, content)
+		appendProjectedHistory(out, event.Event{}, summaryview.Boundary{}, []model.Message{placeholder}, false)
+	}
+	return true
 }

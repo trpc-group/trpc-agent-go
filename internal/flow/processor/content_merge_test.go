@@ -155,8 +155,8 @@ func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
 	// Re-running latest rearrangement on the same snapshot must stay idempotent
 	// without mutating respX or duplicating choices from prior passes.
 	snapshot := []event.Event{call, respX, respY}
-	firstLatest := p.rearrangeLatestFuncResp(snapshot)
-	secondLatest := p.rearrangeLatestFuncResp(snapshot)
+	firstLatest := p.rearrangeAsyncFuncRespHist(snapshot)
+	secondLatest := p.rearrangeAsyncFuncRespHist(snapshot)
 	require.Len(t, firstLatest, 2)
 	require.Len(t, secondLatest, 2)
 	assert.NotSame(t, respX.Response, firstLatest[1].Response)
@@ -164,8 +164,7 @@ func Test_mergeFunctionResponseEvents_DoesNotMutateInputEvents(t *testing.T) {
 	assert.Equal(t, []string{"call_x", "call_y"}, secondLatest[1].GetToolResultIDs())
 	require.Len(t, respX.Response.Choices, 1)
 
-	// Running async rearrangement after latest rearrangement (and directly on
-	// the original snapshot) must also keep original events untouched.
+	// Replaying projected events must also leave the original snapshot intact.
 	firstAsync := p.rearrangeAsyncFuncRespHist(firstLatest)
 	secondAsync := p.rearrangeAsyncFuncRespHist(snapshot)
 	require.Len(t, firstAsync, 2)
@@ -208,7 +207,7 @@ func Test_mergeFunctionResponseEvents_HandlesNilResponse(t *testing.T) {
 	assert.Nil(t, allNilMerged.Response)
 }
 
-func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_MergesBetweenCallAndLatest(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	toolCall := event.Event{
@@ -262,7 +261,7 @@ func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
 	}
 
 	events := []event.Event{toolCall, unrelated1, respA, unrelated2, respB}
-	out := p.rearrangeLatestFuncResp(events)
+	out := p.rearrangeAsyncFuncRespHist(events)
 
 	// Expect: [toolCall, merged(tool results for a,b)], unrelated events removed in between for latest rearrangement
 	assert.Len(t, out, 2)
@@ -272,7 +271,7 @@ func Test_rearrangeLatestFuncResp_MergesBetweenCallAndLatest(t *testing.T) {
 	assert.Len(t, out[1].Response.Choices, 2, "merged choices should contain all matched results from the tool-call round")
 }
 
-func Test_rearrangeLatestFuncResp_NoMatchingCall_ReturnsOriginal(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_NoMatchingCall_KeepsOtherMessages(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	// Latest is a tool result, but there is no preceding matching tool call for that ID
@@ -292,13 +291,11 @@ func Test_rearrangeLatestFuncResp_NoMatchingCall_ReturnsOriginal(t *testing.T) {
 			},
 		},
 	}
-	out := p.rearrangeLatestFuncResp([]event.Event{plain, respX})
-	assert.Equal(t, 2, len(out))
-	assert.Equal(t, "msg", out[0].Choices[0].Message.Content)
-	assert.Equal(t, "x", out[1].GetToolResultIDs()[0])
+	out := p.rearrangeAsyncFuncRespHist([]event.Event{plain, respX})
+	require.Equal(t, []event.Event{plain}, out)
 }
 
-func Test_rearrangeLatestFuncResp_LatestNotToolResult_ReturnsOriginal(t *testing.T) {
+func Test_rearrangeAsyncFuncRespHist_LatestNotToolResult_ReturnsOriginal(t *testing.T) {
 	p := NewContentRequestProcessor()
 
 	plain1 := event.Event{
@@ -313,7 +310,7 @@ func Test_rearrangeLatestFuncResp_LatestNotToolResult_ReturnsOriginal(t *testing
 			Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: "m2"}}},
 		},
 	}
-	out := p.rearrangeLatestFuncResp([]event.Event{plain1, plain2})
+	out := p.rearrangeAsyncFuncRespHist([]event.Event{plain1, plain2})
 	assert.Equal(t, 2, len(out))
 	assert.Equal(t, "m1", out[0].Choices[0].Message.Content)
 	assert.Equal(t, "m2", out[1].Choices[0].Message.Content)
@@ -758,7 +755,7 @@ func TestLatestToolResultWithNestedWork(t *testing.T) {
 			}
 			events := []event.Event{call, task, reply, result}
 			p := NewContentRequestProcessor()
-			got := p.rearrangeAsyncFuncRespHist(p.rearrangeLatestFuncResp(events))
+			got := p.rearrangeAsyncFuncRespHist(events)
 			if native {
 				require.Equal(t, events, got, "native=%t resultRun=%s", native, resultRun)
 				continue

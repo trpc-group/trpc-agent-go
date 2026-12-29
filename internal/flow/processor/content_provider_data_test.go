@@ -270,9 +270,9 @@ func TestContentRequestProcessor_ToolTranscriptModeRebasesCompletedNativeRound(t
 		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req2"}),
 	)
 
-	got := NewContentRequestProcessor(
+	got, _ := NewContentRequestProcessor(
 		WithToolTranscriptMode(ToolTranscriptModeOmitPreviousCompleted),
-	).applyToolTranscriptMode(events, inv)
+	).applyToolTranscriptMode(events, inv, toolResponseMatchesByCallEvent(events))
 
 	require.Len(t, got, 3)
 	rebased := got[0].Response.Choices[0].Message

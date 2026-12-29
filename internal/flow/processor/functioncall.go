@@ -632,6 +632,7 @@ func emitFunctionResponseEventAndWait(
 	if functionResponseEvent == nil {
 		return nil, nil
 	}
+	toolresultround.MarkResume(ctx, functionResponseEvent)
 	functionResponseEvent.RequiresCompletion = true
 	emitErr := agent.EmitEvent(
 		ctx,
@@ -803,10 +804,7 @@ func persistFunctionResponseAfterDeadline(
 	)
 	defer cancel()
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
-	hasToolResultRoundMarker :=
-		toolresultround.HasMarker(functionResponseEvent)
-	toolResultRoundIncomplete :=
-		toolresultround.IsIncomplete(functionResponseEvent)
+	round := toolresultround.Capture(functionResponseEvent)
 	var parentMetadata *event.ParentInvocationMetadata
 	if functionResponseEvent.ParentMetadata != nil {
 		metadata := *functionResponseEvent.ParentMetadata
@@ -819,12 +817,7 @@ func persistFunctionResponseAfterDeadline(
 	)
 	restoreEventRoutingFields(functionResponseEvent, routeEvent)
 	functionResponseEvent.ParentMetadata = parentMetadata
-	if hasToolResultRoundMarker {
-		toolresultround.Mark(
-			functionResponseEvent,
-			toolResultRoundIncomplete,
-		)
-	}
+	round.Restore(functionResponseEvent)
 
 	attached, err := appender.Invoke(
 		persistCtx,

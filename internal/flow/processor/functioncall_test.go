@@ -5562,6 +5562,7 @@ func TestPersistFunctionResponseAfterDeadline_AppliesEventPlugins(
 		TriggerName: "echo",
 	}
 	toolresultround.Mark(original, true)
+	toolresultround.MarkResume(toolresultround.WithResumeSource(ctx, original.InvocationID, "saved-call"), original)
 
 	err := persistFunctionResponseAfterDeadline(ctx, inv, original)
 
@@ -5581,6 +5582,9 @@ func TestPersistFunctionResponseAfterDeadline_AppliesEventPlugins(
 	require.Equal(t, original.Branch, persisted.Branch)
 	require.Equal(t, original.FilterKey, persisted.FilterKey)
 	require.True(t, toolresultround.IsIncomplete(persisted))
+	source, ok := toolresultround.ResumeSource(persisted)
+	require.True(t, ok)
+	require.Equal(t, "saved-call", source)
 }
 
 func TestPersistFunctionResponseAfterDeadline_PluginFailurePersistsOriginal(
