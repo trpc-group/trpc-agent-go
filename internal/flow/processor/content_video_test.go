@@ -59,21 +59,27 @@ func TestSelectedSummaryVideoScope(t *testing.T) {
 	require.Empty(t, p.sessionSummaryForRequest(inv, false).videoRefs)
 }
 
-func TestVideoPrefixDoesNotRewriteRealAttachments(t *testing.T) {
+func TestVideoPrefixPreservesUserAttachmentsAndPrecedesToolResults(t *testing.T) {
 	held := model.NewUserMessage("use this")
 	held.AddVideoAssetID("held")
 	held.AddVideoAssetID("held")
 	tool := model.NewToolMessage("render", "render", "ready")
 	tool.AddVideoAssetID("tool")
+	reattached := model.NewUserMessage("inspect again")
+	reattached.AddVideoAssetID("again")
 	req := &model.Request{Messages: []model.Message{held}}
-	h := projectedHistory{messages: []model.Message{tool}}
-	refs := []session.VideoReference{{AssetID: "held"}, {AssetID: "tool"}, {AssetID: "v"}, {AssetID: "v"}, {FileID: "bad"}}
+	h := projectedHistory{messages: []model.Message{tool, reattached}}
+	refs := []session.VideoReference{
+		{AssetID: "held"}, {AssetID: "again"}, {AssetID: "tool"},
+		{AssetID: "v"}, {AssetID: "v"}, {FileID: "bad"},
+	}
 	got := h.withVideoHistory(req, refs, nil)
 	require.Equal(t, h.messages, got.messages)
 	require.Len(t, got.videoPrefix, 1)
 	require.Equal(t, model.RoleUser, got.videoPrefix[0].Role)
-	require.Len(t, got.videoPrefix[0].ContentParts, 1)
-	require.Equal(t, "v", got.videoPrefix[0].ContentParts[0].Video.AssetID)
+	require.Len(t, got.videoPrefix[0].ContentParts, 2)
+	require.Equal(t, "tool", got.videoPrefix[0].ContentParts[0].Video.AssetID)
+	require.Equal(t, "v", got.videoPrefix[0].ContentParts[1].Video.AssetID)
 	require.Len(t, req.Messages[0].ContentParts, 2)
 	require.Empty(t, h.withVideoHistory(req, refs[:2], nil).videoPrefix)
 }

@@ -303,10 +303,14 @@ does not drop frames to fit the limit. The provider also limits decoded audio.
 
 - With `llmagent.WithAddSessionSummary(true)` and a selected
   [session summary](../../../../docs/mkdocs/en/session/summary.md#video-references),
-  LLMAgent prepends one reference-only user message for any missing
-  selectors. It follows the default system summary and precedes retained
-  history. It is request-only and creates no session event. Retry with empty
-  input uses the same selection. Real attachments take precedence.
+  LLMAgent skips videos already attached by the user and groups the
+  remaining selectors into one reference-only user message. It follows the
+  default system summary and precedes retained history. It creates no
+  session event. Retry with empty input uses the same selection.
+- If the model reads `v1` from a summary and then `get_result` returns
+  `v1` again, the original reference stays before the read. The function
+  output still lists `v1` in `video_ids`. Only one `input_video_reference`
+  is sent for that asset.
 - Ordinary size-based tool-result compaction keeps the client `AssetID`
   with the recovery placeholder. Explicit `ForceCleanToolNames` removes
   the whole result when the policy applies. It cannot revoke a reference

@@ -353,3 +353,52 @@ func TestSummaryVideoReopensAndResumes(t *testing.T) {
 		})
 	}
 }
+
+func TestSummarizedVideoReadBeforeRepeatedToolResult(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, messageOutput("saved", "saved"),
+				videoMeta, videoRead, renderFirst, messageOutput("answer", "blue"))
+			reader := &renderReader{}
+			a := llmagent.New("watch",
+				llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithAddSessionSummary(true),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+				llmagent.WithTools([]tool.Tool{renderVideoTool("ready again")}))
+			svc := inmemory.NewSessionService(inmemory.WithSummarizer(videoSummary{}))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+			defer r.Close()
+			msg := model.NewUserMessage("save for later")
+			msg.AddVideoAssetID("v1")
+			_, failures := runSearch(t, r, msg)
+			require.Empty(t, failures)
+			key := session.Key{AppName: "watch", UserID: "user", SessionID: "session"}
+			sess, err := svc.GetSession(t.Context(), key)
+			require.NoError(t, err)
+			require.NoError(t, svc.CreateSessionSummary(t.Context(), sess, "watch", true))
+
+			events, failures := runSearch(t, r, model.NewUserMessage("inspect the video, then refresh its status"))
+			require.Empty(t, failures)
+			require.Equal(t, "blue", finalText(events))
+			require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
+			requests := server.requests()
+			require.Len(t, requests, 5)
+			// The read must still follow its summary reference even after
+			// the status tool returns the same asset.
+			input := conversationItems(t, requests[4]["input"])
+			require.Equal(t, []string{
+				"message:user", "message:user", "reasoning", "video_metadata_call",
+				"video_metadata_call_output", "video_read_call", "video_read_call_output",
+				"function_call", "function_call_output",
+			}, inputTypes(input))
+			require.JSONEq(t, `[{"type":"input_video_reference","execution":"client","video_id":"v1"}]`, string(input[0].Content))
+			require.Equal(t, 1, strings.Count(string(requests[4]["input"]), "input_video_reference"))
+			require.Equal(t, "render1", input[8].CallID)
+			require.JSONEq(t, `[
+				{"type":"input_text","text":"ready again"},
+				{"type":"input_text","text":"{\"video_ids\":[\"v1\"]}"}
+			]`, string(input[8].Output))
+		})
+	}
+}

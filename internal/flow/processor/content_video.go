@@ -25,20 +25,22 @@ func (s videoSources) add(msg model.Message) {
 	videoref.Visit(msg, func(id session.VideoReference) { s[id] = true })
 }
 
-// A real attachment anywhere in the retained history takes precedence. It
-// only authorizes calls after its own position. Do not turn the prefix into
-// a session event, a user turn or a slot in the history window.
+// Keep explicit user attachments in place. A tool can return a summarized
+// asset after a read that still needs its earlier reference. The Responses
+// adapter keeps the ID on the tool result and emits the reference only once.
 func (s videoSources) prefix(refs []session.VideoReference, messages []model.Message) []model.Message {
 	if len(refs) == 0 {
 		return nil
 	}
-	retained := make(videoSources)
+	userAttachments := make(videoSources)
 	for _, msg := range messages {
-		retained.add(msg)
+		if msg.Role == model.RoleUser {
+			userAttachments.add(msg)
+		}
 	}
 	msg := model.Message{Role: model.RoleUser}
 	for _, id := range refs {
-		if s[id] || retained[id] {
+		if s[id] || userAttachments[id] {
 			continue
 		}
 		part := videoref.Part(id)

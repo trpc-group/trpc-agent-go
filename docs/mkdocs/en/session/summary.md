@@ -159,9 +159,11 @@ look at v1 again even after two summaries.
   without a request view uses stored events and can reintroduce a reference
   hidden from the request.
 - With `WithAddSessionSummary(true)`, the default order is the system
-  summary, one user message containing only missing references, then the
-  retained history. This extra message exists only in the request. It does
-  not create a new turn or event. If no references are missing, it is omitted.
+  summary, one reference-only user message, then the retained history.
+  The extra message skips videos already attached by the user and is
+  omitted when empty. It creates no turn or event. If a tool returns the
+  same `AssetID` after a read, the summary reference stays before the read.
+  Responses records the ID on the tool result without repeating the reference.
   The reader still checks access on each read. Manage file lifetimes separately.
 
 Older summaries without `video_refs` remain readable. Writers using an older

@@ -2504,8 +2504,12 @@ the check runs before the callback.
 Video follows the agent's existing history policy.
 
 - With `llmagent.WithAddSessionSummary(true)` and a summary containing
-  references, LLMAgent inserts one reference-only user message before the
-  retained history. It adds only missing references. Real attachments win.
+  references, LLMAgent adds a reference-only user message before the retained
+  history as needed. Videos already attached by the user stay in place.
+  For example, the model can read `v1` from the summary and then call a tool
+  to refresh its status. If the tool also returns `v1`, the reference stays
+  before the read. The tool result lists `v1` in `video_ids` without adding
+  another reference.
 - When summary injection is off, `WithMaxHistoryRuns` limits history by
   message count. Video does not expand the window. An active read or retry
   fails if its source drops out. Allow room for references, calls and results.
