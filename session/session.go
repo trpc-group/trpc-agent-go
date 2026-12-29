@@ -819,11 +819,12 @@ func WithEventTime(time time.Time) Option {
 }
 
 // WithTrackEventsAfter asks GetTrackEvents for events strictly later than after.
-// A zero time removes the lower bound. The last WithEventTime or
-// WithTrackEventsAfter option wins. WithEventNum selects the most recent
-// matching events. Use the latest returned timestamp with its original UTC
-// offset for stores that index local time. A timestamp cannot recover late
-// writes at or before the boundary.
+// For a nonzero bound, WithEventNum selects the most recent matches by event
+// timestamp. A zero time clears the bound and uses the store's usual ordering.
+// The last WithEventTime or WithTrackEventsAfter option wins.
+// Use the latest returned timestamp with its original UTC offset for stores
+// that index local time. A timestamp cannot recover late writes at or before
+// the boundary.
 func WithTrackEventsAfter(after time.Time) Option {
 	return func(o *Options) {
 		// Existing history wrappers use EventTime to identify incremental reads.

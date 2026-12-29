@@ -5557,8 +5557,9 @@ func TestServiceGetTrackEventsReadsTrackStorage(t *testing.T) {
 	require.Len(t, got.Events, 2)
 	require.Equal(t, oldEvent.Payload, got.Events[0].Payload)
 	require.Equal(t, newEvent.Payload, got.Events[1].Payload)
+	// The index uses UTC even when the event carries a non-UTC offset.
 	// Both rows can have the same created_at at database precision.
-	after := newEvent.Timestamp.Truncate(time.Microsecond).Add(-time.Microsecond)
+	after := newEvent.Timestamp.UTC().Truncate(time.Microsecond).Add(-time.Microsecond)
 	later := session.TrackEvent{Track: track, Payload: json.RawMessage(`"later"`), Timestamp: newEvent.Timestamp.Add(time.Nanosecond)}
 	laterBytes, err := json.Marshal(later)
 	require.NoError(t, err)
@@ -5569,6 +5570,7 @@ func TestServiceGetTrackEventsReadsTrackStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resumed.Events, 1)
 	require.Equal(t, later.Payload, resumed.Events[0].Payload)
+	require.Equal(t, later.Timestamp.Format(time.RFC3339Nano), resumed.Events[0].Timestamp.Format(time.RFC3339Nano))
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT event FROM session_track_events")).
 		WithArgs(key.AppName, key.UserID, key.SessionID, session.Track("missing"), timeArg{}, time.Time{}).

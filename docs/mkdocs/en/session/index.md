@@ -746,9 +746,9 @@ batch, err := reader.GetTrackEvents(ctx, key, "ui-events",
     session.WithTrackEventsAfter(lastSeen))
 ```
 
-A zero timestamp clears the lower bound. If both `WithTrackEventsAfter` and `WithEventTime` are passed, the last option wins. Existing `WithEventTime` behavior is unchanged. `WithEventNum(n)` selects the most recent n matches. Omit this limit when consuming every new event. A timestamp-based read cannot recover late writes at or before `lastSeen`.
+For a nonzero boundary, `WithEventNum(n)` selects the most recent n matches by event timestamp. A zero timestamp clears the lower bound and uses the store's usual ordering. If both `WithTrackEventsAfter` and `WithEventTime` are passed, the last option wins. Existing `WithEventTime` behavior is unchanged. Omit the limit when consuming every new event. A timestamp-based read cannot recover late writes at or before `lastSeen`.
 
-Pass the latest `Timestamp` from the previous batch with its original UTC offset. The default PostgreSQL and PGVector schemas index a `TIMESTAMP` without time zone. Writers should use a consistent time zone. Converting the boundary to another zone can skip events. The AG-UI runner preserves the original offset.
+Pass the latest `Timestamp` from the previous batch with its original UTC offset, as the AG-UI runner does. The default PostgreSQL track table stores local time in a `TIMESTAMP` without time zone. Writers should use a consistent time zone. Converting the boundary to another zone can skip events. PGVector indexes track events in UTC, so its `WithTrackEventsAfter` query converts the boundary to UTC internally.
 
 ## Semantic Recall (PGVector Only)
 

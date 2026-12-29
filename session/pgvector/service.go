@@ -1050,6 +1050,11 @@ func (s *Service) GetTrackEvents(
 	}
 	opt := applyOptions(opts...)
 	load := func(limit int, after time.Time) ([]session.TrackEvent, error) {
+		// Match the UTC index written by trackEventCreatedAtUTC for strict
+		// reads only. WithEventTime keeps its original query semantics.
+		if opt.TrackEventTimeExclusive {
+			after = after.UTC()
+		}
 		tracks, err := s.getTrackEventsByTrackLists(
 			ctx, []session.Key{key}, [][]session.Track{{track}}, limit, after,
 		)
