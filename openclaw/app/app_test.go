@@ -2839,6 +2839,11 @@ func TestNewAgent_SandboxOpenClawToolingGuidanceMatchesTools(t *testing.T) {
 		content,
 		"Do not use host system package managers",
 	)
+	require.Contains(
+		t,
+		content,
+		"Only images in the sandbox workspace can be attached for inspection.",
+	)
 	require.NotContains(
 		t,
 		content,

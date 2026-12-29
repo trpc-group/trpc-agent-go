@@ -143,6 +143,31 @@ func TestSandboxToolResultImageLinks(t *testing.T) {
 		require.Equal(t, []byte("inside"), got[0].Data)
 	})
 
+	t.Run("skip chained absolute links inside the workspace", func(t *testing.T) {
+		root := t.TempDir()
+		file := writeTestFile(t, root, "frame.png", []byte("inside"))
+		direct := filepath.Join(root, "direct.png")
+		chained := filepath.Join(root, "chained.png")
+		require.NoError(t, os.Symlink(file, direct))
+		require.NoError(t, os.Symlink(direct, chained))
+		require.FileExists(t, chained)
+
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + chained}.run(t)
+		require.Empty(t, loadToolResultImages(in.Result))
+	})
+
+	t.Run("skip absolute links in parent directories inside the workspace", func(t *testing.T) {
+		root := t.TempDir()
+		file := writeTestFile(t, root, "frames/a.png", []byte("inside"))
+		album := filepath.Join(root, "album")
+		require.NoError(t, os.Symlink(filepath.Dir(file), album))
+		path := filepath.Join(album, "a.png")
+		require.FileExists(t, path)
+
+		in := mediaTestSandbox{root: root, output: "MEDIA: " + path}.run(t)
+		require.Empty(t, loadToolResultImages(in.Result))
+	})
+
 	t.Run("resolve links before parent components", func(t *testing.T) {
 		root := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "sub/deeper"), 0o700))
