@@ -4668,6 +4668,18 @@ model:</p>
   and built-in OpenAI/Anthropic adapters, return <code>[]model.Message</code> containing
   at least one <code>model.RoleTool</code> message with <code>ToolID: in.ToolCallID</code>.</li>
 </ul>
+<p>For Chat Completions, return the matching <code>RoleTool</code> receipt followed by a
+<code>RoleUser</code> message with image content, as in the
+<a href="https://github.com/trpc-group/trpc-agent-go/tree/main/examples/callbacks/imagetool">image tool example</a>.
+If the user message sets <code>ToolID</code>, use <code>in.ToolCallID</code>. The framework places
+the user messages after all tool receipts for the round. No <code>BeforeModel</code>
+callback is needed. Attachments do not count against <code>MaxHistoryRuns</code> across
+tool rounds within the current user request. If the latest round has
+attachments, its calls and all receipts stay together even if they exceed
+the limit. A small limit can still drop the original prompt or earlier calls.
+Attachments count toward the limit again on the next user request.</p>
+<p>For native Responses API calls, put images in <code>RoleTool.ContentParts</code>.
+Separate <code>RoleUser</code> attachments from the callback are omitted.</p>
 <div class="language-go highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-9-1"> 1</a></span>
 <span class="normal"><a href="#__codelineno-9-2"> 2</a></span>
 <span class="normal"><a href="#__codelineno-9-3"> 3</a></span>
@@ -5003,7 +5015,7 @@ responses.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 1, 2026 07:20:28 UTC">2026-12-01 07:20:28</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 29, 2026 08:59:56 UTC">2026-12-29 08:59:56</span>
   </span>
 
     
