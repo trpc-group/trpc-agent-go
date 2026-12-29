@@ -1281,7 +1281,11 @@ tools:
 
 ### ToolSet: google
 
-Google Search toolset (requires credentials).
+This toolset uses the [Google Custom Search JSON API](https://developers.google.com/custom-search/v1/overview).
+Google has closed the API to new customers and will discontinue it on
+January 1, 2027. For web results without Google credentials, configure the
+[DuckDuckGo provider](#provider-duckduckgo) under `tools.providers` with
+`backend: "html"` or `backend: "lite"`.
 
 Config fields:
 
@@ -1330,9 +1334,7 @@ tools:
 
 ### ToolSet: youcom
 
-You.com Web Search toolset. Live web search with URLs, titles, and
-snippets; good general-purpose companion to the `duckduckgo` provider and
-the credentialed `google` toolset.
+The You.com Web Search toolset returns URLs, titles, and snippets.
 
 Requires a You.com API key. Set `api_key` in the config or export
 `YDC_API_KEY` (config wins when both are present). Keys are available at

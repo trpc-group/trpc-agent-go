@@ -839,6 +839,11 @@ agent := llmagent.New(
 | `WithWebFetchOptions(opts)` | 配置 `WebFetch` 的域名策略、超时与内容处理方式。 |
 | `WithWebSearchOptions(opts)` | 配置 `WebSearch` 的后端、分页参数与请求选项。 |
 
+`WebSearch` 默认使用 DuckDuckGo。将 `WebSearchOptions.Provider` 设为 `"google"` 时，
+工具会调用 [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview)。
+Google 已停止向新客户开放该 API，并将于 2027 年 1 月 1 日停止服务。
+如需切回 DuckDuckGo，请移除 `WithWebSearchOptions` 中的 Google 专用配置，包括自定义的 Google `BaseURL`。
+
 `WithBaseDir` 定义了 `Read`、`Write`、`Edit`、`Glob`、`Grep` 等文件相关工具的工作范围，也决定了 `Bash` 的默认执行目录。启用只读模式后，工具集只保留读取、检索、命令执行和 Web 相关能力；关闭只读模式后，会额外暴露 `Write`、`Edit` 与 `NotebookEdit`。
 
 ### Todo 工具

@@ -30,6 +30,9 @@ type WebFetchOptions struct {
 }
 
 // WebSearchOptions configures the WebSearch tool behavior.
+// Provider defaults to "duckduckgo". The "google" provider uses the
+// Custom Search JSON API, which Google has closed to new customers and
+// will discontinue on January 1, 2027.
 type WebSearchOptions struct {
 	Provider  string
 	BaseURL   string

@@ -7,7 +7,10 @@
 //
 //
 
-// Package search provides a Google Search tool set.
+// Package search provides a tool set for the Google Custom Search JSON API.
+//
+// Google has closed the API to new customers and will discontinue it on
+// January 1, 2027. See https://developers.google.com/custom-search/v1/overview.
 package search
 
 import (

@@ -1,6 +1,18 @@
 # Google Search Tool Example
 
-This example demonstrates how to use the Google Search tool with an AI agent for interactive conversations. The tool uses Google's Custom Search API to search for real-time web content, news, and information across all topics.
+> **Existing customers only.** Google has closed the
+> [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview)
+> to new customers and will discontinue it on **January 1, 2027**.
+> If you use Google's endpoint through `tool/google/search`, migrate before then.
+
+This example shows how an agent searches the web using an existing Google
+Programmable Search Engine.
+
+For web results without Google credentials, create a
+[DuckDuckGo tool](../../../tool/duckduckgo) with
+`duckduckgo.NewTool(duckduckgo.WithBackend("html"))` and register it with
+`llmagent.WithTools`. The default backend uses the Instant Answer API for
+factual queries.
 
 ## Prerequisites
 
@@ -12,17 +24,10 @@ The example requires the following environment variables:
 
 | Variable | Description | Required | Default Value |
 |----------|-------------|----------|---------------|
-| `GOOGLE_API_KEY` | API key for Google Custom Search API | **Yes** | `` |
-| `GOOGLE_SEARCH_ENGINE_ID` | Search Engine ID for Google Custom Search | **Yes** | `` |
+| `GOOGLE_API_KEY` | API key for a project with existing Custom Search JSON API access | **Yes** | `` |
+| `GOOGLE_SEARCH_ENGINE_ID` | Search engine ID (`cx`) from your Programmable Search Engine | **Yes** | `` |
 | `OPENAI_API_KEY` | API key for the model service | **Yes** | `` |
 | `OPENAI_BASE_URL` | Base URL for the model API endpoint | No | `https://api.openai.com/v1` |
-
-**Note**: Both `GOOGLE_API_KEY` and `GOOGLE_SEARCH_ENGINE_ID` are required for the Google Search tool to work. You need to:
-
-1. Create a Google Cloud project and enable the Custom Search API
-2. Create API credentials (API key)
-3. Create a Custom Search Engine at [Google Programmable Search Engine](https://developers.google.com/custom-search/v1)
-4. Get your Search Engine ID from the control panel
 
 ## Command Line Arguments
 
@@ -166,7 +171,8 @@ Sources:
 
 ### Google Search Coverage
 
-Google Search provides access to the entire indexed web, including:
+Your Programmable Search Engine settings determine which sites the tool
+can search.
 
 **Content Types:**
 - **News Articles**: Current events and breaking news
@@ -218,5 +224,3 @@ Google Search provides access to the entire indexed web, including:
 - **News Monitoring**: Track industry news and developments
 - **Fact Checking**: Verify information with current sources
 - **Decision Support**: Informed decision-making with current data
-
-This example showcases how AI agents can be enhanced with real-time web search capabilities to provide accurate, current information from the entire web, making it valuable for applications requiring up-to-date knowledge and information verification.
