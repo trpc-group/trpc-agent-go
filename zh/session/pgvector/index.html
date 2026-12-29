@@ -1924,10 +1924,25 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="索引行为">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_13" class="md-nav__link">
+    <span class="md-ellipsis">
+      加载与升级
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
-  <a href="#_13" class="md-nav__link">
+  <a href="#_14" class="md-nav__link">
     <span class="md-ellipsis">
       数据库初始化
     </span>
@@ -1936,7 +1951,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_14" class="md-nav__link">
+  <a href="#_15" class="md-nav__link">
     <span class="md-ellipsis">
       存储结构
     </span>
@@ -1945,7 +1960,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_15" class="md-nav__link">
+  <a href="#_16" class="md-nav__link">
     <span class="md-ellipsis">
       使用场景
     </span>
@@ -1954,7 +1969,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_16" class="md-nav__link">
+  <a href="#_17" class="md-nav__link">
     <span class="md-ellipsis">
       注意事项
     </span>
@@ -3922,10 +3937,25 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="索引行为">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_13" class="md-nav__link">
+    <span class="md-ellipsis">
+      加载与升级
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
-  <a href="#_13" class="md-nav__link">
+  <a href="#_14" class="md-nav__link">
     <span class="md-ellipsis">
       数据库初始化
     </span>
@@ -3934,7 +3964,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_14" class="md-nav__link">
+  <a href="#_15" class="md-nav__link">
     <span class="md-ellipsis">
       存储结构
     </span>
@@ -3943,7 +3973,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_15" class="md-nav__link">
+  <a href="#_16" class="md-nav__link">
     <span class="md-ellipsis">
       使用场景
     </span>
@@ -3952,7 +3982,7 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#_16" class="md-nav__link">
+  <a href="#_17" class="md-nav__link">
     <span class="md-ellipsis">
       注意事项
     </span>
@@ -4580,15 +4610,23 @@ system prompt：</p>
 <h2 id="_12">索引行为</h2>
 <p>PGVector 会在事件落库之后继续建立检索索引：</p>
 <ul>
-<li>只有已持久化的用户/助手文本事件会被索引</li>
-<li>工具调用、工具结果、partial 事件和空内容不会进入索引</li>
+<li>索引包含用户和助手的文本以及可读取的工具结果。工具调用、partial 事件和空结果会被跳过。</li>
+<li>默认情况下，并行工具结果共用一条索引记录，按顺序收录有效正文和对应的附件说明。普通模型响应仍只取第一个候选。</li>
+<li>如果 <code>Choices[0]</code> 是一条可读且没有 <code>ToolID</code> 的独立用户或助手消息，即使事件类型是 <code>tool.response</code>，默认索引也只保留这条消息的文本和角色。仅出现在后续工具结果中的关键词无法命中这条记录。</li>
+<li>合并工具结果时，默认索引只允许回退到 <code>Choices[0]</code>，且其文本须可读并与合并文本不同。如果首条是附件说明，且关联的工具正文可读，回退时就使用这条说明。
+    - 如果合并文本的向量请求失败、超时或返回空向量，服务会用回退文本重试一次。重试成功后，全文索引仍保留合并文本。每次向量请求都受 <code>WithEmbedTimeout</code> 限制。
+    - 如果 PostgreSQL 生成的 <code>tsvector</code> 超过大小限制，服务会复用已有向量重试写入，全文索引仅保留回退文本。</li>
 <li>默认在写入成功后异步生成 embedding</li>
 <li>如果希望刚追加的事件立刻可检索，可启用 <code>WithSyncIndexing(true)</code></li>
 <li>embedding 生成失败不会回滚主写入，只会记录 warning 日志</li>
-<li><code>WithIndexTextBuilder(...)</code> 可以在 embedding 之前对写入 <code>content_text</code> 的文本做补充或规范化</li>
+<li>配置 <code>WithIndexTextBuilder</code> 后，服务沿用首条候选的文本和角色。首条有可索引文本时，服务调用一次回调，同时传入完整事件。回调可自行读取其他候选。只有回调返回的非空文本会用于向量生成和全文索引。</li>
 </ul>
 <p>因此，默认语义召回是<strong>最终一致</strong>的，而不是严格实时一致。</p>
-<h2 id="_13">数据库初始化</h2>
+<h3 id="_13">加载与升级</h3>
+<p>调用 <code>session_load</code> 时同时传入 <code>event_id</code> 和 <code>tool_call_id</code>，即可读取指定的并行工具结果。如果索引里找不到锚点，服务会按同一会话和事件 ID 回读已落库的并行工具结果。前后文仍只包含已建立文本索引的事件。</p>
+<p>升级不会自动改写已有索引。要搜到过去遗漏的结果，请使用原来的文本构建逻辑和向量模型，从原始事件重新生成 <code>content_text</code>、<code>role</code> 和 <code>embedding</code>。已为首条结果生成向量的记录也需要处理。更新 <code>content_text</code> 后，PostgreSQL 会自动重新生成 <code>search_vector</code>。</p>
+<p>重建前，请按应用、用户和会话检查重复的 <code>event_id</code>。如果同一事件因重放被写入多次，先确认哪条记录应参与检索。给多条副本都建立索引可能导致混合检索重复计分。如果同一窗口中的副本还包含相同的 <code>tool_call_id</code>，<code>session_load</code> 可能因匹配到多个结果而报错。</p>
+<h2 id="_14">数据库初始化</h2>
 <p>除非显式开启 <code>WithSkipDBInit(true)</code>，服务会自动初始化 PostgreSQL：</p>
 <ol>
 <li>使用 <code>CREATE EXTENSION IF NOT EXISTS vector</code> 启用 <code>pgvector</code></li>
@@ -4598,7 +4636,7 @@ system prompt：</p>
 </ol>
 <p>如果 HNSW 索引创建失败，服务只会打印 warning 并继续启动。此时 dense 检索仍然可以工作，但可能退化为更慢的查询计划，具体取决于 PostgreSQL/pgvector 环境。</p>
 <p>如果开启 <code>WithSkipDBInit(true)</code>，请确保扩展、表、列和索引都已存在，并且 <code>embedding</code> 列维度与 <code>WithIndexDimension(...)</code> 完全一致。</p>
-<h2 id="_14">存储结构</h2>
+<h2 id="_15">存储结构</h2>
 <p>常规 Session 表结构与 <code>session/postgres</code> 保持一致。PGVector 额外扩展了 <code>session_events</code>：</p>
 <table>
 <thead>
@@ -4636,7 +4674,7 @@ system prompt：</p>
 <li><code>GIN(search_vector)</code>：服务 PostgreSQL 全文检索分支</li>
 <li><code>HNSW(embedding vector_cosine_ops)</code>：服务向量相似度召回</li>
 </ul>
-<h2 id="_15">使用场景</h2>
+<h2 id="_16">使用场景</h2>
 <table>
 <thead>
 <tr>
@@ -4667,7 +4705,7 @@ system prompt：</p>
 </tr>
 </tbody>
 </table>
-<h2 id="_16">注意事项</h2>
+<h2 id="_17">注意事项</h2>
 <ol>
 <li><strong>必须配置 Embedder</strong>：未提供 <code>WithEmbedder(...)</code> 时，<code>NewService()</code> 会直接返回错误。</li>
 <li><strong>维度必须匹配</strong>：如果 embedder 能返回维度信息，就必须与 <code>WithIndexDimension(...)</code> 一致。</li>
@@ -4697,7 +4735,7 @@ system prompt：</p>
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年7月29日 08:07:20 UTC">2026-07-29 08:07:20</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月29日 03:44:33 UTC">2026-12-29 03:44:33</span>
   </span>
 
     

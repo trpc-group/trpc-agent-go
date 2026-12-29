@@ -1924,6 +1924,21 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Indexing Behavior">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#loading-and-upgrading" class="md-nav__link">
+    <span class="md-ellipsis">
+      Loading and upgrading
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3922,6 +3937,21 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Indexing Behavior">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#loading-and-upgrading" class="md-nav__link">
+    <span class="md-ellipsis">
+      Loading and upgrading
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4580,14 +4610,22 @@ events from other sessions into the system prompt:</p>
 <h2 id="indexing-behavior">Indexing Behavior</h2>
 <p>PGVector indexes events after they are persisted:</p>
 <ul>
-<li>Only persisted user/assistant text events are indexed</li>
-<li>Tool calls, tool results, partial events, and empty content are skipped</li>
+<li>User and assistant text and readable tool results are indexed. Tool calls, partial events and empty results are skipped.</li>
+<li>By default, parallel tool results share one index entry. It includes each readable result in order and any captions attached to those results. Ordinary model responses still use the first candidate.</li>
+<li>If <code>Choices[0]</code> is a readable user or assistant message without a <code>ToolID</code>, the default index keeps only that message's text and role, even for a <code>tool.response</code> event. Keywords found only in later tool results cannot match this entry.</li>
+<li>For combined tool results, the default indexer can fall back only to <code>Choices[0]</code> if its text is readable and differs from the combined text. If the first choice is an attachment caption linked to a readable tool result, the fallback uses the caption.
+    - If embedding the combined text fails, times out, or returns an empty vector, the service retries once with the fallback text. A successful retry keeps the combined text for full-text search. Each request has its own <code>WithEmbedTimeout</code> deadline.
+    - If the generated PostgreSQL <code>tsvector</code> exceeds its size limit, the service retries the write with the existing embedding and only the fallback text for full-text search.</li>
 <li>By default, embeddings are generated asynchronously after the write succeeds</li>
 <li>If you need a newly appended event to be searchable immediately, use <code>WithSyncIndexing(true)</code></li>
 <li>Embedding failures do not roll back the session write; they are logged as warnings</li>
-<li><code>WithIndexTextBuilder(...)</code> lets you enrich or normalize the text before it is embedded and stored in <code>content_text</code></li>
+<li>With <code>WithIndexTextBuilder</code>, the service calls the builder once if the first choice has indexable text. The builder receives that choice's text and role along with the full event, so it can include other choices. Only nonempty text returned by the builder is used for embeddings and full-text search.</li>
 </ul>
 <p>This means semantic recall is <strong>eventually consistent</strong> by default.</p>
+<h3 id="loading-and-upgrading">Loading and upgrading</h3>
+<p>Use <code>session_load</code> with both <code>event_id</code> and <code>tool_call_id</code> to read a specific parallel result. If the indexed anchor lookup misses, the service looks up the stored parallel tool event by ID in the same session. Surrounding events still require indexed text.</p>
+<p>Upgrading does not rewrite existing indexes. To search previously omitted results, rebuild <code>content_text</code>, <code>role</code> and <code>embedding</code> from the stored events with the same text builder and embedding model. Include rows that already have a vector for only the first result. PostgreSQL regenerates <code>search_vector</code> when <code>content_text</code> changes.</p>
+<p>Before rebuilding, check for duplicate <code>event_id</code> values within each application, user and session. If an event was replayed, decide which copy should be searchable. Indexing multiple copies can inflate hybrid search scores. If copies in the same window also share a <code>tool_call_id</code>, <code>session_load</code> may report an ambiguous match.</p>
 <h2 id="database-initialization">Database Initialization</h2>
 <p>Unless <code>WithSkipDBInit(true)</code> is enabled, the service initializes PostgreSQL automatically:</p>
 <ol>
@@ -4697,7 +4735,7 @@ events from other sessions into the system prompt:</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="July 29, 2026 08:07:20 UTC">2026-07-29 08:07:20</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="December 29, 2026 03:44:33 UTC">2026-12-29 03:44:33</span>
   </span>
 
     
