@@ -29,6 +29,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 	checkpointinmemory "trpc.group/trpc-go/trpc-agent-go/graph/checkpoint/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/agenttoolgraph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
@@ -4371,6 +4372,69 @@ func TestTool_StreamableCall_FinalOnlyResponseMode_ReturnsLastMessage(
 		finalResult = requireFinalChunkView(t, chunk.Content).Result
 	}
 	require.Equal(t, "child-final", finalResult)
+}
+
+func TestTool_HiddenStreamEventPreservesCompletionAndFinalResult(t *testing.T) {
+	for _, owner := range []string{"local", "runner"} {
+		t.Run(owner, func(t *testing.T) {
+			ctx := eventvisibility.WithCapture(tool.WithFinalResultChunks(context.Background()))
+			inv := agent.NewInvocation(
+				agent.WithInvocationSession(session.NewSession("app", "user", "session")),
+				agent.WithInvocationMessage(model.NewUserMessage("run the child")),
+			)
+			if owner == "runner" {
+				ctx = context.WithValue(ctx, tool.ContextKeyToolCallID{}, "call")
+				appender.Attach(inv, func(context.Context, *event.Event) error {
+					t.Error("runner-owned stream was mirrored locally")
+					return nil
+				})
+			}
+			visible := event.NewResponseEvent(inv.InvocationID, "child", &model.Response{
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("answer")}},
+			})
+			hidden := event.NewResponseEvent(inv.InvocationID, "child", &model.Response{
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("internal plan")}},
+			})
+			hidden.RequiresCompletion = true
+			require.True(t, eventvisibility.Hide(ctx, hidden.ID))
+			notice := inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(hidden.ID))
+			src := make(chan *event.Event, 2)
+			src <- visible
+			src <- hidden
+			close(src)
+			at := NewTool(&mockAgent{name: "child"}, WithResponseMode(ResponseModeFinalOnly))
+			stream := tool.NewStream(3)
+			defer stream.Reader.Close()
+			at.forwardSubInvocationStream(ctx, inv, at.wrapWithStreamSemantics(ctx, inv, src), stream.Writer, "")
+			stream.Writer.Close()
+			chunk, err := stream.Reader.Recv()
+			require.NoError(t, err)
+			require.Same(t, visible, chunk.Content)
+			if owner == "runner" {
+				chunk, err = stream.Reader.Recv()
+				require.NoError(t, err)
+				require.Same(t, hidden, chunk.Content)
+				require.True(t, eventvisibility.TakeHidden(ctx, hidden.ID))
+				select {
+				case <-notice:
+					t.Fatal("hidden event acknowledged before reaching the runner")
+				default:
+				}
+			} else {
+				require.True(t, sessionHasEventID(inv, hidden.ID))
+				select {
+				case <-notice:
+				default:
+					t.Fatal("missing completion after local session append")
+				}
+			}
+			chunk, err = stream.Reader.Recv()
+			require.NoError(t, err)
+			require.Equal(t, "answer", requireFinalChunkView(t, chunk.Content).Result)
+			_, err = stream.Reader.Recv()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
 }
 
 func TestTool_EmitFinalOnlyResultChunk_PreservesStateDelta(t *testing.T) {

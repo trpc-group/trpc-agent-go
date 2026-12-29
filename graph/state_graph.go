@@ -40,6 +40,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	istructure "trpc.group/trpc-go/trpc-agent-go/internal/structure"
@@ -1651,6 +1652,9 @@ func (r *llmRunner) executeModel(
 	span oteltrace.Span,
 	instructionUsed string,
 ) (any, error) {
+	// A model selector may replace the invocation with a view. The executor
+	// reads the response identity from the original task when applying its result.
+	taskInvocation, _ := agent.InvocationFromContext(ctx)
 	call, err := r.prepareModelCall(ctx, state, span)
 	if err != nil {
 		return nil, err
@@ -1699,6 +1703,7 @@ func (r *llmRunner) executeModel(
 		startTime                time.Time
 	)
 	ctx, updatedInvocation, result, err := executeModelAndProcessResponsesWithContext(ctx, modelExecutionConfig{
+		taskInvocation: taskInvocation,
 		Invocation:     callInvocation,
 		ModelCallbacks: modelCallbacks,
 		LLMModel:       callModel,
@@ -1889,6 +1894,7 @@ func executionContextFromState(state State) *ExecutionContext {
 
 // modelResponseConfig contains configuration for processing model responses.
 type modelResponseConfig struct {
+	taskInvocation   *agent.Invocation
 	Response         *model.Response
 	Invocation       *agent.Invocation
 	StableInvocation *agent.Invocation
@@ -2083,6 +2089,14 @@ func applyPartialEventMetadataOverrides(
 	}
 }
 
+const toolCallEventIDKey = "__tool_call_event_id__"
+
+func recordToolCallEvent(task *agent.Invocation, ev *event.Event) {
+	if ev.IsToolCallResponse() && !ev.IsPartial && barrier.ToolCallPersistenceRequired(task) {
+		task.SetState(toolCallEventIDKey, ev.ID)
+	}
+}
+
 func emitModelResponseEvent(
 	ctx context.Context,
 	config modelResponseConfig,
@@ -2102,6 +2116,19 @@ func emitModelResponseEvent(
 				&session.Session{ID: config.SessionID},
 			),
 		)
+	}
+	recordToolCallEvent(config.taskInvocation, ev)
+	// When executor events are disabled, node barriers are acknowledged inside
+	// the executor, before the runner can append this response for review.
+	if agent.IsGraphExecutorEventsDisabled(eventInvocation) &&
+		ev.IsToolCallResponse() && !ev.IsPartial &&
+		barrier.Enabled(eventInvocation) && barrier.ToolCallPersistenceRequired(eventInvocation) {
+		ev.RequiresCompletion = true
+		key := agent.GetAppendEventNoticeKey(ev.ID)
+		if err := agent.EmitEvent(ctx, eventInvocation, config.EventChan, ev); err != nil {
+			return err
+		}
+		return eventInvocation.AddNoticeChannelAndWait(ctx, key, defaultBarrierWaitTimeout)
 	}
 	return agent.EmitEvent(ctx, eventInvocation, config.EventChan, ev)
 }
@@ -4916,6 +4943,7 @@ func modelExecutionEventFilterKey(baseInvocation, currentInvocation *agent.Invoc
 
 // modelExecutionConfig contains configuration for model execution with events.
 type modelExecutionConfig struct {
+	taskInvocation *agent.Invocation
 	Invocation     *agent.Invocation
 	ModelCallbacks *model.Callbacks
 	LLMModel       model.Model
@@ -5132,6 +5160,7 @@ func emitFastModelResponseEvent(
 	llmEvent.Version = event.CurrentVersion
 
 	if shouldEmit {
+		recordToolCallEvent(config.taskInvocation, llmEvent)
 		if err := agent.EmitEvent(ctx, eventInvocation, config.EventChan, llmEvent); err != nil {
 			return nil, err
 		}
@@ -5479,6 +5508,7 @@ func (p *modelResponseProcessor) handleResponse(response *model.Response) (bool,
 		responseErr = err
 	} else {
 		p.ctx, p.lastEvent, responseErr = processModelResponse(p.ctx, modelResponseConfig{
+			taskInvocation:   p.config.taskInvocation,
 			Response:         response,
 			Invocation:       p.invocation,
 			StableInvocation: p.stableInvocation,

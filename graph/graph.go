@@ -498,6 +498,9 @@ type ExecutionContext struct {
 	// stateMutex protects State reads/writes.
 	stateMutex sync.RWMutex
 	State      State
+	// toolCallEventID accompanies the most recent assistant tool batch under
+	// stateMutex. Keep this run-local identity out of state and checkpoints.
+	toolCallEventID string
 	// completionIdentity* carry internal agent-node completion identity when
 	// the public graph state does not expose StateKeyLastResponseID.
 	completionIdentityText string

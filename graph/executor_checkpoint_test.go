@@ -2849,10 +2849,10 @@ func TestExecutor_GetNextNodes_And_BuildTaskStateCopy_And_MergeNodeCallbacks(t *
 
 	// buildTaskStateCopy with overlay
 	tsk := &Task{NodeID: "nodeX", Overlay: State{"b": 2}}
-	st := exec.buildTaskStateCopy(ec, tsk)
+	st, _ := exec.buildTaskStateCopy(ec, tsk)
 	require.Equal(t, 1, st["a"])
 	require.Equal(t, 2, st["b"])
-	exec.updateStateFromResult(ec, State{"current_trace_step_id": "business"})
+	exec.updateStateFromResult(nil, ec, State{"current_trace_step_id": "business"})
 	require.Equal(t, "business", ec.State["current_trace_step_id"])
 
 	// mergeNodeCallbacks combine global and per-node via getMergedCallbacks

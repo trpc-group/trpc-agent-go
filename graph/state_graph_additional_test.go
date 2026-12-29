@@ -33,6 +33,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/surfacepatch"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/internal/tracecapture"
@@ -960,6 +961,90 @@ func TestNewModelResponseProcessor_FastPathWithBeforeModelCallbacksOnly(t *testi
 				&runErr,
 			)
 			require.True(t, processor.fastResponsePath)
+		})
+	}
+}
+
+func TestProcessModelResponse_ToolCallAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		executorEvents   bool
+		noReviewer       bool
+		noConsumer       bool
+		partial          bool
+		cancelBeforeEmit bool
+		cancelAfterEmit  bool
+		wantAck          bool
+	}{
+		{name: "default executor barriers", executorEvents: true},
+		{name: "no reviewer", noReviewer: true},
+		{name: "standalone invocation", noConsumer: true},
+		{name: "partial tool call", partial: true},
+		{name: "canceled before emission", cancelBeforeEmit: true},
+		{name: "canceled without acknowledgement", wantAck: true, cancelAfterEmit: true},
+		{name: "runner acknowledges the emitted event", wantAck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			inv := agent.NewInvocation(agent.WithInvocationRunOptions(agent.NewRunOptions(
+				agent.WithDisableGraphExecutorEvents(!tc.executorEvents),
+				agent.WithGraphEmitFinalModelResponses(true),
+			)))
+			if !tc.noConsumer {
+				barrier.Enable(inv)
+			}
+			if !tc.noReviewer {
+				barrier.RequireToolCallPersistence(inv, nil)
+			}
+			msg := model.NewAssistantMessage("Inspect the file.")
+			msg.ToolCalls = []model.ToolCall{{
+				ID: "call", Function: model.FunctionDefinitionParam{Name: "read", Arguments: []byte(`{}`)},
+			}}
+			out := make(chan *event.Event, 1)
+			config := modelResponseConfig{
+				Invocation: inv, InvocationID: inv.InvocationID, EventChan: out, NodeID: "llm",
+				Response: &model.Response{
+					Done: !tc.partial, IsPartial: tc.partial,
+					Choices: []model.Choice{{Message: msg}},
+				},
+			}
+			if tc.cancelBeforeEmit {
+				cancel()
+				_, _, err := processModelResponse(ctx, config)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, out)
+				return
+			}
+
+			if !tc.wantAck {
+				_, _, err := processModelResponse(ctx, config)
+				require.NoError(t, err)
+				require.Len(t, out, 1)
+				require.False(t, (<-out).RequiresCompletion)
+				return
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := processModelResponse(ctx, config)
+				done <- err
+			}()
+			select {
+			case ev := <-out:
+				require.True(t, ev.RequiresCompletion)
+				require.NotEmpty(t, ev.ID)
+				if tc.cancelAfterEmit {
+					// No acknowledgement is sent. Skipping the wait would
+					// return success regardless of goroutine scheduling.
+					cancel()
+					require.ErrorIs(t, <-done, context.Canceled)
+					return
+				}
+				require.NoError(t, inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(ev.ID)))
+				require.NoError(t, <-done)
+			case <-ctx.Done():
+				t.Fatal("tool call was not emitted")
+			}
 		})
 	}
 }

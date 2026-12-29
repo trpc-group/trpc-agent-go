@@ -39,6 +39,7 @@ import (
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
@@ -1309,11 +1310,16 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
-	llmResponseEvent, sourceID := p.emitLLMResponse(
+	llmResponseEvent, sources, err := p.emitLLMResponse(
 		eventInvocation,
 		response,
 		traceDetails,
 	)
+	if err != nil {
+		*p.err = err
+		responseErr = err
+		return false
+	}
 	p.lastEvent = llmResponseEvent
 	if p.tracker != nil {
 		p.tracker.SetLastEvent(p.lastEvent)
@@ -1323,7 +1329,10 @@ func (p *streamingResponseProcessor) process(
 		responseErr = err
 		return false
 	}
-	postprocessCtx := processor.WithProviderActionSource(p.ctx, sourceID)
+	postprocessCtx := processor.WithProviderActionSource(p.ctx, sources.providerAction)
+	if sources.toolCall != "" {
+		postprocessCtx = barrier.WithToolCallEvent(postprocessCtx, sources.toolCall)
+	}
 	p.flow.postprocessWithLatencySpans(
 		postprocessCtx,
 		eventInvocation,
@@ -1498,22 +1507,37 @@ func responseMayContainTextToolCall(response *model.Response) bool {
 	return false
 }
 
+// Capture both identities before an event consumer can replace the ID or extensions.
+type responseSources struct {
+	providerAction string
+	toolCall       string
+}
+
 func (p *streamingResponseProcessor) emitLLMResponse(
 	eventInvocation *agent.Invocation,
 	response *model.Response,
 	traceDetails bool,
-) (*event.Event, string) {
+) (*event.Event, responseSources, error) {
+	var sources responseSources
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,
 		p.currentInvocation,
 		response,
 		p.llmRequest,
 	)
-	var sourceID string
+	// Agent wrappers forward events asynchronously. BeforeTool reviewers need
+	// this response in the session before callbacks run or parallel tools clone
+	// the session. Wait for this event's acknowledgement, not a channel drain.
+	if response.IsToolCallResponse() && !response.IsPartial &&
+		barrier.Enabled(eventInvocation) &&
+		barrier.ToolCallPersistenceRequired(eventInvocation) {
+		llmResponseEvent.RequiresCompletion = true
+		sources.toolCall = llmResponseEvent.ID
+	}
 	if providerdata.ResponseRequestsActions(response) {
 		processor.MarkProviderActionSource(llmResponseEvent)
 		// Event consumers may edit extensions as soon as the event is published.
-		sourceID = processor.ProviderActionSource(llmResponseEvent)
+		sources.providerAction = processor.ProviderActionSource(llmResponseEvent)
 	}
 	emitCtx := p.ctx
 	var emitSpan oteltrace.Span
@@ -1526,9 +1550,21 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 			latencyResponseAttrs(response)...,
 		)
 	}
-	agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
-	finishLatencySpan(emitSpan, emitStarted, nil)
-	return llmResponseEvent, sourceID
+	err := agent.EmitEvent(emitCtx, eventInvocation, p.eventChan, llmResponseEvent)
+	if sources.toolCall == "" {
+		// Preserve emission behavior for runs without this synchronization need.
+		finishLatencySpan(emitSpan, emitStarted, nil)
+		return llmResponseEvent, sources, nil
+	}
+	if err == nil {
+		err = eventInvocation.AddNoticeChannelAndWait(p.ctx,
+			agent.GetAppendEventNoticeKey(sources.toolCall), flowEventWaitTimeout(p.ctx))
+	}
+	finishLatencySpan(emitSpan, emitStarted, err)
+	if err != nil {
+		return nil, responseSources{}, fmt.Errorf("wait for tool-call event persistence: %w", err)
+	}
+	return llmResponseEvent, sources, nil
 }
 
 func (p *streamingResponseProcessor) traceChat(

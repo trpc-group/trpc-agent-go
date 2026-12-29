@@ -177,7 +177,7 @@ func TestPartsUserInputStatePolicy(t *testing.T) {
 		partsuserinput.Key: origin,
 		"x":                1,
 	}}
-	(&Executor{}).updateStateFromResult(execCtx, State{
+	(&Executor{}).updateStateFromResult(nil, execCtx, State{
 		partsuserinput.Key: "hijack",
 		"x":                2,
 	})

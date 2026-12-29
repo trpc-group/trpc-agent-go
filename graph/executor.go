@@ -2845,6 +2845,9 @@ func (e *Executor) executeSingleTask(
 		)
 	}
 
+	if nodeCtx.nodeType == NodeTypeTool && nodeCtx.toolCallEventID != "" {
+		ctx = barrier.WithToolCallEvent(ctx, nodeCtx.toolCallEventID)
+	}
 	// Execute with retry logic (emits completion event downstream on success).
 	return e.executeTaskWithRetry(ctx, invocation, execCtx, t, step, nodeCtx)
 }
@@ -2873,7 +2876,7 @@ func (e *Executor) initializeNodeContext(
 	// Create callback context.
 	callbackCtx := e.newNodeCallbackContext(execCtx, t.NodeID, nodeType, step, nodeStart)
 
-	stateCopy := e.buildTaskStateCopy(execCtx, t)
+	stateCopy, toolCallEventID := e.buildTaskStateCopy(execCtx, t)
 	mergedCallbacks := e.getMergedCallbacks(stateCopy, t.NodeID)
 	inputSnapshot := traceSnapshotIfEnabled(invocation, stateCopy)
 	traceStepID := agent.StartExecutionTraceStep(
@@ -2893,6 +2896,7 @@ func (e *Executor) initializeNodeContext(
 	}
 	metricRecorder := e.newWorkflowMetricRecorder(invocation, execCtx, t.NodeID, nodeType, nodeStart)
 	return &nodeExecutionContext{
+		toolCallEventID: toolCallEventID,
 		nodeType:        nodeType,
 		nodeStart:       nodeStart,
 		nodePolicies:    nodePolicies,
@@ -3051,6 +3055,7 @@ func (e *Executor) handleCachedResult(
 
 // nodeExecutionContext holds node execution related state.
 type nodeExecutionContext struct {
+	toolCallEventID string
 	nodeType        NodeType
 	nodeStart       time.Time
 	nodePolicies    []RetryPolicy
@@ -3703,8 +3708,9 @@ func marshalTraceSnapshot(value any) *atrace.Snapshot {
 	return &atrace.Snapshot{Text: string(payload)}
 }
 
-// buildTaskStateCopy returns the per-task input state, including overlay.
-func (e *Executor) buildTaskStateCopy(execCtx *ExecutionContext, t *Task) State {
+// buildTaskStateCopy snapshots the task input and its tool-call event ID
+// together so concurrent updates cannot change an in-flight review.
+func (e *Executor) buildTaskStateCopy(execCtx *ExecutionContext, t *Task) (State, string) {
 	// Always construct an isolated state copy so node code can freely mutate
 	// without racing with other goroutines. Skip or shallow-copy unsafe keys
 	// whose internals may be mutated concurrently by other subsystems.
@@ -3732,7 +3738,7 @@ func (e *Executor) buildTaskStateCopy(execCtx *ExecutionContext, t *Task) State 
 	stateCopy[StateKeyExecContext] = execCtx
 	stateCopy[StateKeyCurrentNodeID] = t.NodeID
 
-	return stateCopy
+	return stateCopy, execCtx.toolCallEventID
 }
 
 // getMergedCallbacks merges global and per-node callbacks for a node.
@@ -4108,7 +4114,7 @@ func (e *Executor) handleNodeResult(
 		// Handle node result by concrete type.
 		switch v := result.(type) {
 		case State: // State update.
-			e.updateStateFromResult(execCtx, v)
+			e.updateStateFromResult(invocation, execCtx, v)
 		case *Command: // Single command.
 			if v != nil {
 				// Resolve GoTo via per-node ends if provided.
@@ -4255,7 +4261,7 @@ func (e *Executor) enqueueCommands(
 }
 
 // updateStateFromResult updates the execution context state from a State result.
-func (e *Executor) updateStateFromResult(execCtx *ExecutionContext, stateResult State) {
+func (e *Executor) updateStateFromResult(invocation *agent.Invocation, execCtx *ExecutionContext, stateResult State) {
 	execCtx.stateMutex.Lock()
 	defer execCtx.stateMutex.Unlock()
 
@@ -4264,10 +4270,20 @@ func (e *Executor) updateStateFromResult(execCtx *ExecutionContext, stateResult 
 	// Use schema-based reducers when available for proper merging.
 	if e.graph != nil && e.graph.Schema() != nil {
 		execCtx.State = e.graph.Schema().ApplyUpdate(execCtx.State, stateResult)
+	} else {
+		maps.Copy(execCtx.State, stateResult)
+	}
+
+	// The tools node skips text-only replies when looking for calls. Only
+	// a new tool batch supersedes the previous identity, including when a
+	// cached batch has no corresponding event in this run.
+	if _, ok := stateResult[StateKeyMessages]; !ok {
 		return
 	}
-	// Fallback to direct assignment if no schema available.
-	maps.Copy(execCtx.State, stateResult)
+	messages, _ := execCtx.State[StateKeyMessages].([]model.Message)
+	if n := len(messages); n > 0 && messages[n-1].Role == model.RoleAssistant && len(messages[n-1].ToolCalls) > 0 {
+		execCtx.toolCallEventID, _ = agent.GetStateValue[string](invocation, toolCallEventIDKey)
+	}
 }
 
 // syncResumeState copies resume-related keys from a node-local state view into the shared executor state.
@@ -4311,7 +4327,7 @@ func (e *Executor) handleCommandResult(
 ) error {
 	// Update state with command updates.
 	if cmdResult.Update != nil {
-		e.updateStateFromResult(execCtx, cmdResult.Update)
+		e.updateStateFromResult(invocation, execCtx, cmdResult.Update)
 	}
 
 	// Handle GoTo routing.

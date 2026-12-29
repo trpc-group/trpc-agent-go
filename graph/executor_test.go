@@ -1566,6 +1566,38 @@ func TestBasicConditionalRouting(t *testing.T) {
 	})
 }
 
+func TestExecutorToolCallEventSnapshot(t *testing.T) {
+	exec := &Executor{graph: New(MessagesStateSchema())}
+	ec := &ExecutionContext{State: make(State)}
+	inv := agent.NewInvocation()
+	barrier.RequireToolCallPersistence(inv, nil)
+	msg := model.NewAssistantMessage("call")
+	msg.ToolCalls = []model.ToolCall{{ID: "reused"}}
+	batch := State{StateKeyMessages: AppendMessages{Items: []model.Message{msg}}}
+	task := &Task{NodeID: "tools"}
+
+	first := inv.Clone()
+	ev := event.NewResponseEvent(first.InvocationID, "llm", &model.Response{
+		Choices: []model.Choice{{Message: msg}},
+	})
+	recordToolCallEvent(first, ev)
+	exec.updateStateFromResult(first, ec, batch)
+	// A text-only response doesn't replace the batch found by the tools node.
+	exec.updateStateFromResult(inv.Clone(), ec, State{
+		StateKeyMessages: model.NewAssistantMessage("more context"),
+	})
+	input, id := exec.buildTaskStateCopy(ec, task)
+	require.Equal(t, ev.ID, id)
+	require.NotContains(t, input, toolCallEventIDKey)
+	require.NotContains(t, ec.State, toolCallEventIDKey)
+
+	// A cache hit can append identical calls without publishing an event.
+	exec.updateStateFromResult(inv.Clone(), ec, batch)
+	_, next := exec.buildTaskStateCopy(ec, task)
+	require.Empty(t, next)
+	require.Len(t, input[StateKeyMessages], 2)
+}
+
 // Ensure updateStateFromResult drops internal keys like exec_context from
 // user-provided State updates to avoid leaking executor-owned data.
 func TestExecutor_UpdateStateFromResult_SkipsInternal(t *testing.T) {
@@ -1578,7 +1610,7 @@ func TestExecutor_UpdateStateFromResult_SkipsInternal(t *testing.T) {
 		"foo":               "bar",
 	}
 
-	exec.updateStateFromResult(execCtx, update)
+	exec.updateStateFromResult(nil, execCtx, update)
 
 	// Internal key must be dropped; regular key must be applied.
 	require.NotContains(t, execCtx.State, StateKeyExecContext)

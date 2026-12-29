@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/eventvisibility"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -68,6 +69,81 @@ func TestRunnerCandidateSelector_CommitsOnlyWinner(t *testing.T) {
 	state, ok := sess.GetState("attempt")
 	require.True(t, ok)
 	assert.Equal(t, "1", string(state))
+}
+
+type hiddenResponseAgent struct{ *mockAgent }
+
+func (a hiddenResponseAgent) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	events := make(chan *event.Event, 2)
+	events <- responseEvent(inv, a.name, "answer-"+inv.InvocationID)
+	// A late internal response is part of history but cannot replace the
+	// final answer the selector sees.
+	hidden := responseEvent(inv, a.name, "internal-"+inv.InvocationID)
+	eventvisibility.Hide(ctx, hidden.ID)
+	events <- hidden
+	close(events)
+	return events, nil
+}
+
+type recordingCandidateSelector struct{ attempts []*CandidateAttempt }
+
+func (s *recordingCandidateSelector) Select(_ context.Context, req *CandidateSelectRequest) (int, error) {
+	s.attempts = req.Attempts
+	return 1, nil
+}
+
+func TestRunnerCandidateSelector_HiddenWinnerHistory(t *testing.T) {
+	ctx := context.Background()
+	service := sessioninmemory.NewSessionService()
+	defer service.Close()
+	selector := &recordingCandidateSelector{}
+	r := NewRunner("app", hiddenResponseAgent{&mockAgent{name: "candidate"}},
+		WithSessionService(service), WithCandidateSelector(selector, WithCandidateAttempts(2)))
+	defer r.Close()
+	ch, err := r.Run(ctx, "user", "session", model.NewUserMessage("question"))
+	require.NoError(t, err)
+	events := collectRunnerEvents(ch)
+	require.Len(t, selector.attempts, 2)
+	for _, attempt := range selector.attempts {
+		answer := "answer-" + attempt.InvocationID
+		require.Equal(t, []string{answer}, responseContents(attempt.Events))
+		require.NotNil(t, attempt.FinalResponse)
+		require.Equal(t, answer, attempt.FinalResponse.Choices[0].Message.Content)
+	}
+	winner := selector.attempts[1].InvocationID
+	require.Equal(t, []string{"answer-" + winner}, responseContents(events))
+	sess, err := service.GetSession(ctx, session.Key{AppName: "app", UserID: "user", SessionID: "session"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"question", "answer-" + winner, "internal-" + winner}, sessionContents(sess))
+}
+
+func TestFlushCandidateEventsAcknowledgesHiddenResponse(t *testing.T) {
+	ctx := eventvisibility.WithCapture(context.Background())
+	inv := agent.NewInvocation()
+	sess := session.NewSession("app", "user", "session")
+	sess.UpdateUserSession(event.NewResponseEvent(inv.InvocationID, "user", &model.Response{
+		Choices: []model.Choice{{Message: model.NewUserMessage("question")}},
+	}))
+	recorder := newCandidateEventRecorder()
+	visible := responseEvent(inv, "candidate", "answer")
+	hidden := responseEvent(inv, "candidate", "internal")
+	hidden.RequiresCompletion = true
+	notice := inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(hidden.ID))
+	require.True(t, eventvisibility.Hide(ctx, hidden.ID))
+	events := make(chan *event.Event, 2)
+	events <- visible
+	events <- hidden
+
+	final, err := flushCandidateEvents(ctx, inv, newAttemptSessionService(nil, sess), sess, recorder, events)
+	require.NoError(t, err)
+	require.Same(t, visible.Response, final)
+	require.Equal(t, []string{"question", "answer", "internal"}, sessionContents(sess))
+	require.Equal(t, []string{"answer", "internal"}, responseContents(recorder.Events()))
+	select {
+	case <-notice:
+	default:
+		t.Fatal("the hidden response was not acknowledged during flush")
+	}
 }
 
 func TestRunnerCandidateSelector_CommitsOnlyWinnerPrivateState(t *testing.T) {
