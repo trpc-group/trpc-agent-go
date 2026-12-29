@@ -277,6 +277,132 @@ func TestGetEventWindow_IncludesToolResultsWhenRequested(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	now := time.Now().UTC()
+	raw := func(msgs ...model.Message) []byte {
+		evt := event.Event{ID: "tools", Response: &model.Response{}}
+		for _, msg := range msgs {
+			evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+		}
+		b, err := json.Marshal(evt)
+		require.NoError(t, err)
+		return b
+	}
+	rows := func(events ...[]byte) *sqlmock.Rows {
+		r := sqlmock.NewRows([]string{"id", "event", "created_at"})
+		for i, b := range events {
+			r.AddRow(i+1, b, now)
+		}
+		return r
+	}
+	empty := model.NewToolMessage("a", "first", "")
+	single := raw(model.NewToolMessage("a", "first", "beta"))
+	result := raw(empty, model.NewToolMessage("b", "second", "beta"))
+	replacement := raw(empty, model.Message{Role: model.RoleUser, ToolID: "b", Content: "updated"})
+	caption := raw(model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}, empty)
+	ordinary := raw(model.NewAssistantMessage("one"), model.NewAssistantMessage("two"))
+	mixed := raw(model.NewUserMessage("intro"), model.NewToolMessage("b", "second", "beta"))
+	system := raw(model.NewSystemMessage("instructions"))
+	roles := []model.Role{model.RoleUser, model.RoleAssistant, model.RoleTool}
+	const recheck = `se\.event->>'id' = \$4 AND se\.content_text <> '' ` +
+		`AND se\.role = ANY\(\$6::varchar\[\]\) ORDER BY se\.created_at ASC, se\.id ASC$`
+	const fallback = `se\.app_name = \$1 AND se\.user_id = \$2 AND se\.session_id = \$3 ` +
+		`AND se\.deleted_at IS NULL AND \(se\.expires_at IS NULL OR se\.expires_at > \$5\) ` +
+		`AND se\.event->>'id' = \$4 AND se\.event->'choices'->1 IS NOT NULL ` +
+		`ORDER BY se\.created_at ASC, se\.id ASC$`
+
+	for _, tc := range []struct {
+		name    string
+		roles   []model.Role
+		indexed *sqlmock.Rows
+		recheck *sqlmock.Rows
+		stored  *sqlmock.Rows
+		want    []byte
+	}{
+		{"indexed result", roles, rows(result), nil, nil, result},
+		{"legacy user role", []model.Role{model.RoleUser}, rows(mixed), nil, nil, mixed},
+		{"legacy tool by ID", []model.Role{model.RoleTool}, rows(), nil, rows(mixed), mixed},
+		{"indexed system without role filter", nil, rows(system), nil, nil, system},
+		{"pending or legacy result", roles, rows(), nil, rows(result), result},
+		{"first eligible indexed replay", roles, rows(caption), rows(caption, single, result), nil, single},
+		{"skip filtered replay", roles, rows(caption), rows(caption), rows(caption, replacement), replacement},
+		{"caption alone", roles, rows(), nil, rows(caption), nil},
+		{"raw caption owns its ID", nil, rows(), nil, rows(caption), caption},
+		{"ordinary candidates", nil, rows(), nil, rows(ordinary), nil},
+		{"empty results", nil, rows(), nil, rows(raw(empty, empty)), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, db := newTestServiceWithSliceSupport(t, nil)
+			defer db.Close()
+			q := mock.ExpectQuery(`se\.content_text <> ''.*ORDER BY se\.created_at ASC, se\.id ASC LIMIT 1`)
+			if len(tc.roles) == 0 {
+				q.WithArgs("app", "user", "sess", "tools", timeArg{})
+			} else {
+				q.WithArgs("app", "user", "sess", "tools", timeArg{}, compactRoles(tc.roles))
+			}
+			q.WillReturnRows(tc.indexed)
+			if tc.recheck != nil {
+				mock.ExpectQuery(recheck).
+					WithArgs("app", "user", "sess", "tools", timeArg{}, compactRoles(tc.roles)).
+					WillReturnRows(tc.recheck)
+			}
+			if tc.stored != nil {
+				mock.ExpectQuery(fallback).
+					WithArgs("app", "user", "sess", "tools", timeArg{}).
+					WillReturnRows(tc.stored)
+			}
+			w, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+				Key: key, AnchorEventID: "tools", Roles: tc.roles,
+			})
+			require.NoError(t, mock.ExpectationsWereMet())
+			if tc.want == nil {
+				require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, w.Entries, 1)
+			var want event.Event
+			require.NoError(t, json.Unmarshal(tc.want, &want))
+			require.Equal(t, want, w.Entries[0].Event)
+		})
+	}
+
+	t.Run("deleted anchor excludes neighbors from a recreated session", func(t *testing.T) {
+		s, mock, db := newTestServiceWithSliceSupport(t, nil)
+		defer db.Close()
+		mock.ExpectQuery(`se\.content_text <> ''.* LIMIT 1$`).WillReturnRows(rows())
+		mock.ExpectQuery(fallback).WillReturnRows(rows(result))
+		const liveAnchor = `AND EXISTS \( SELECT 1 FROM session_events anchor ` +
+			`WHERE anchor\.id = \$5 AND anchor\.deleted_at IS NULL \)`
+		for _, order := range []string{"DESC", "ASC"} {
+			mock.ExpectQuery(liveAnchor+`.*ORDER BY se\.created_at `+order).
+				WithArgs("app", "user", "sess", now, int64(1), timeArg{}, compactRoles(roles)).
+				WillReturnRows(sqlmock.NewRows([]string{"event", "created_at"}))
+		}
+
+		w, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key: key, AnchorEventID: "tools", Roles: roles, Before: 1, After: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, w.Entries, 1)
+		require.Equal(t, "tools", w.Entries[0].Event.ID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("indexed replay query error", func(t *testing.T) {
+		s, mock, db := newTestServiceWithSliceSupport(t, nil)
+		defer db.Close()
+		mock.ExpectQuery(`se\.content_text <> ''.* LIMIT 1$`).WillReturnRows(rows(caption))
+		mock.ExpectQuery(recheck).WillReturnError(assert.AnError)
+		_, err := s.GetEventWindow(context.Background(), session.EventWindowRequest{
+			Key: key, AnchorEventID: "tools", Roles: roles,
+		})
+		require.ErrorIs(t, err, assert.AnError)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
 func TestGetEventWindow_QueryError(t *testing.T) {
 	s, mock, db := newTestService(t, nil)
 	defer db.Close()
@@ -296,7 +422,7 @@ func TestGetEventWindow_QueryError(t *testing.T) {
 			AnchorEventID: "evt-1",
 		},
 	)
-	require.Error(t, err)
+	require.ErrorIs(t, err, assert.AnError)
 	assert.Contains(t, err.Error(), "load event window")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

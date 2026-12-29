@@ -27,6 +27,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageoriginkey"
 	"trpc.group/trpc-go/trpc-agent-go/internal/structuredoutput"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
@@ -202,6 +203,9 @@ type Invocation struct {
 	// Can be used by callbacks, middleware, or any invocation-scoped logic.
 	state   map[string]any
 	stateMu sync.RWMutex
+
+	// Identify the selected replacement without locking state for every streamed event.
+	afterAgentResponse atomic.Pointer[model.Response]
 
 	// Views share the workspace cache for this invocation.
 	workspaceRegistries atomic.Pointer[invocationWorkspaceRegistries]
@@ -2104,7 +2108,17 @@ func EmitEvent(ctx context.Context, inv *Invocation, ch chan<- *event.Event,
 		e.Branch,
 		agentName,
 	)
-	return event.EmitEvent(ctx, ch, e)
+	// The receiver may rewrite the event or select a new reply after the send.
+	selected := inv != nil && e.Response != nil && inv.afterAgentResponse.Load() == e.Response
+	err := event.EmitEvent(ctx, ch, e)
+	if selected {
+		if err != nil {
+			inv.SetState(afteragent.DeliveryFailed, true)
+		} else {
+			inv.DeleteState(afteragent.DeliveryFailed)
+		}
+	}
+	return err
 }
 
 // GetAppendEventNoticeKey get append event notice key.

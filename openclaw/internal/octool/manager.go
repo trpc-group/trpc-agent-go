@@ -192,6 +192,9 @@ type execResult struct {
 	SessionID  string   `json:"sessionId,omitempty"`
 	MediaFiles []string `json:"media_files,omitempty"`
 	MediaDirs  []string `json:"media_dirs,omitempty"`
+
+	// Only the executor supplies this path. A nil root denotes host execution.
+	sandboxRoot *string
 }
 
 func (m *Manager) Exec(

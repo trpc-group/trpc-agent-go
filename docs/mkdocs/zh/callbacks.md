@@ -364,6 +364,17 @@ type ToolResultMessagesFunc = func(ctx context.Context, in *tool.ToolResultMessa
 - 返回 `(nil, nil)` 或空切片时，回退使用 `DefaultToolMessage`。
 - 返回非空消息时替换默认消息；配合 `llmagent` 内置 OpenAI/Anthropic 适配器使用时，推荐返回 `[]model.Message`，且至少包含一条 `Role: model.RoleTool`、`ToolID: in.ToolCallID` 的消息。
 
+使用 Chat Completions 时，先返回匹配的 `RoleTool` 回执，再返回携带图片的
+`RoleUser` 消息，参考[图片工具示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/callbacks/imagetool)。
+如果在用户消息中设置 `ToolID`，使用 `in.ToolCallID`。框架会将用户消息放在
+当轮所有工具回执之后，无需再配置 `BeforeModel` 回调。
+同一用户请求内，即使模型分多轮调用工具，附加消息也不单独占用
+`MaxHistoryRuns` 的额度。若最新一轮带有附件，框架会保留该轮调用和全部回执。
+额度不足时，原始提问和更早的调用仍可能被裁剪。下一次用户请求时，历史附件正常计入额度。
+
+使用 Responses API 原生工具调用时，图片放在 `RoleTool.ContentParts` 中。
+框架不会转发回调额外返回的 `RoleUser` 附件。
+
 ```go
 toolCallbacks := tool.NewCallbacks().
     RegisterToolResultMessages(func(ctx context.Context, in *tool.ToolResultMessagesInput) (any, error) {

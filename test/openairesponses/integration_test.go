@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/failover"
@@ -671,8 +672,33 @@ func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {
 }
 
 func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
-	for _, terminal := range []string{"eof", "disconnect", "failed", "incomplete", "cancelled"} {
-		t.Run(terminal, func(t *testing.T) {
+	const detail = `{"message":"bad input","type":"invalid_request_error","param":"input","code":503}`
+	const typed = `{"type":"error","error":` + detail + `}`
+	for _, tc := range []struct {
+		name       string
+		errorFrame string
+		wantType   string
+	}{
+		{name: "eof"},
+		{name: "disconnect"},
+		{name: "failed"},
+		{name: "incomplete"},
+		{name: "cancelled"},
+		{name: "untyped_error", errorFrame: `{"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{name: "typed_error", errorFrame: typed, wantType: "invalid_request_error"},
+		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{
+			name:       "reserved_stop_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeStopAgentError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
+		{
+			name:       "reserved_callback_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeAgentCallbackError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var toolCalls atomic.Int32
@@ -681,13 +707,15 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					`{"type":"response.created","response":{"id":"uncommitted","status":"in_progress"}}`,
 					`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_uncommitted","call_id":"uncommitted","status":"completed","name":"calculator","arguments":"{\"a\":1}"}}`,
 				)
-				switch terminal {
-				case "eof":
-				case "disconnect":
+				switch {
+				case tc.errorFrame != "":
+					writeSSE(w, "PING", tc.errorFrame,
+						`{"type":"response.completed","response":{"id":"uncommitted","status":"completed","output":[]}}`)
+				case tc.name == "disconnect":
 					// net/http closes the real chunked stream without its terminating chunk.
 					panic(http.ErrAbortHandler)
-				default:
-					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, terminal, terminal))
+				case tc.name != "eof":
+					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, tc.name, tc.name))
 				}
 			}))
 			defer srv.Close()
@@ -698,13 +726,27 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
 				llmagent.WithTools([]tool.Tool{integrationCalculator(&toolCalls)}),
 			)
-			r := runner.NewRunner("native", a, runner.WithSessionService(svc))
+			r := runner.NewRunner("native", a, runner.WithSessionService(svc), runner.WithExecutionTraceEnabled(true))
 			defer r.Close()
-			var sawError bool
+			var got *model.ResponseError
+			var status trace.TraceStatus
 			for _, evt := range runIntegration(t, r, ctx, "calculate") {
-				sawError = sawError || evt.Error != nil
+				if evt.IsRunnerCompletion() && evt.ExecutionTrace != nil {
+					status = evt.ExecutionTrace.Status
+				}
+				if evt.Error != nil {
+					require.Nil(t, got, "expected only one error")
+					got = evt.Error
+				}
 			}
-			require.True(t, sawError)
+			require.NotNil(t, got)
+			if tc.errorFrame != "" {
+				require.Equal(t, trace.TraceStatusFailed, status)
+				code, param := "503", "input"
+				require.Equal(t, &model.ResponseError{
+					Message: "bad input", Type: tc.wantType, Code: &code, Param: &param,
+				}, got)
+			}
 			require.Zero(t, toolCalls.Load())
 			sess, err := svc.GetSession(ctx, session.Key{AppName: "native", UserID: "user", SessionID: "session"})
 			require.NoError(t, err)
@@ -713,6 +755,7 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					require.Empty(t, choice.Message.ToolCalls)
 					require.Empty(t, choice.Delta.ToolCalls)
 					require.Nil(t, choice.Message.ProviderData)
+					require.Nil(t, choice.Delta.ProviderData)
 				}
 			}
 		})

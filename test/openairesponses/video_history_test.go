@@ -142,6 +142,44 @@ func renderVideoTool(text string) tool.Tool {
 	}, function.WithName("render"), function.WithDescription("Render the requested scene."))
 }
 
+func TestVideoWindowWithToolResultImage(t *testing.T) {
+	server, srv := newSearchServer(t, renderFirst, videoRead, messageOutput("answer", "blue car"), messageOutput("next", "title"))
+	reader := &renderReader{}
+	const preview = "https://example.org/preview.png"
+	callbacks := tool.NewCallbacks().RegisterToolResultMessages(func(_ context.Context, in *tool.ToolResultMessagesInput) (any, error) {
+		// Responses keeps the image on the receipt. The adapter projects
+		// the video reference after the function output on the wire.
+		receipt := in.DefaultToolMessage.(model.Message)
+		receipt.AddImageURL(preview, "")
+		return receipt, nil
+	})
+	// Five slots fit the user prompt, render call and receipt with its
+	// attached preview, and the native video read and result.
+	a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+		llmagent.WithTools([]tool.Tool{renderVideoTool("ready")}), llmagent.WithToolCallbacks(callbacks),
+		llmagent.WithMaxHistoryRuns(5))
+	r := runner.NewRunner("watch", a)
+	defer r.Close()
+	_, failures := runSearch(t, r, model.NewUserMessage("check the render"))
+	require.Empty(t, failures)
+	_, failures = runSearch(t, r, model.NewUserMessage("write a title"))
+	require.Empty(t, failures)
+	requests := server.requests()
+	require.Len(t, requests, 4)
+	current := conversationItems(t, requests[2]["input"])
+	require.Equal(t, []string{"message:user", "function_call", "function_call_output", "message:user",
+		"video_read_call", "video_read_call_output"}, inputTypes(current))
+	require.Contains(t, string(current[0].Content), "check the render")
+	require.Contains(t, string(current[2].Output), preview)
+	require.Contains(t, string(current[3].Content), "input_video_reference")
+	next := string(requests[3]["input"])
+	require.Contains(t, next, "blue car")
+	require.NotContains(t, next, preview)
+	require.NotContains(t, next, "video_read_call")
+	require.NotContains(t, next, "input_video_reference")
+	require.Equal(t, []string{"read:v1"}, reader.calls)
+}
+
 func TestVideoToolCompactionKeepsOnlyEligibleSources(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

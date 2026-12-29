@@ -347,6 +347,13 @@ go run ./cmd/openclaw -config ./openclaw.yaml
   同时接入 fenced-code 执行和 OpenClaw `exec_command`，并继续隐藏通用
   `workspace_exec` tool 表面。在这个模式下，`exec_command` 只支持前台、
   非交互式命令；`write_stdin` 和 `kill_session` 不会暴露出来。
+  `workspace_root` 下可以有多个工作区。`MEDIA:` 和 `MEDIA_DIR:` 只接受当前命令
+  所在工作区内的绝对路径。工作区原路径和解析后的真实路径都可以使用。
+  相对符号链接的解析过程必须始终在工作区内。
+  在 Linux 和 macOS 上，路径最后一级也可以是指向工作区内图片或目录的绝对符号链接。
+  不支持父目录中的绝对符号链接和多层绝对符号链接。遇到这两种情况，请输出
+  解析后的工作区内路径。扫描目录时会跳过符号链接指向的子目录。跳过的引用
+  不占用图片额度。工作区不可用时，模型仍会收到工具结果，但不附带图片。
 - Sandbox 决策表：
 
   | 配置 | Fenced code blocks | OpenClaw `exec_command` | 交互式续写 | 典型场景 |

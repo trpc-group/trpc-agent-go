@@ -366,6 +366,16 @@ Notes:
   generic `workspace_exec` tool surface disabled. In this mode,
   `exec_command` only supports foreground non-interactive commands;
   `write_stdin` and `kill_session` are unavailable.
+  `workspace_root` can contain multiple workspaces. `MEDIA:` and `MEDIA_DIR:`
+  accept only absolute paths inside the current command's workspace. You can
+  use either the workspace path or its resolved path.
+  Relative symlinks must stay inside the workspace. On Linux and macOS, the
+  last path component can also be an absolute symlink to an image or directory
+  in the workspace. Absolute symlinks in parent directories and chains of
+  absolute symlinks are unsupported. Use the resolved path in those cases.
+  Directory scans skip symlinked subdirectories. Skipped references do not
+  count toward the image limit. If the workspace is unavailable, the model
+  still receives the tool result without images.
 - Sandbox decision table:
 
   | Setting | Fenced code blocks | OpenClaw `exec_command` | Interactive follow-up | Typical reason |

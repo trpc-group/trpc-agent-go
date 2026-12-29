@@ -430,6 +430,20 @@ type ToolResultMessagesFunc = func(ctx context.Context, in *tool.ToolResultMessa
   and built-in OpenAI/Anthropic adapters, return `[]model.Message` containing
   at least one `model.RoleTool` message with `ToolID: in.ToolCallID`.
 
+For Chat Completions, return the matching `RoleTool` receipt followed by a
+`RoleUser` message with image content, as in the
+[image tool example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/callbacks/imagetool).
+If the user message sets `ToolID`, use `in.ToolCallID`. The framework places
+the user messages after all tool receipts for the round. No `BeforeModel`
+callback is needed. Attachments do not count against `MaxHistoryRuns` across
+tool rounds within the current user request. If the latest round has
+attachments, its calls and all receipts stay together even if they exceed
+the limit. A small limit can still drop the original prompt or earlier calls.
+Attachments count toward the limit again on the next user request.
+
+For native Responses API calls, put images in `RoleTool.ContentParts`.
+Separate `RoleUser` attachments from the callback are omitted.
+
 ```go
 toolCallbacks := tool.NewCallbacks().
     RegisterToolResultMessages(func(ctx context.Context, in *tool.ToolResultMessagesInput) (any, error) {

@@ -42,10 +42,12 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
+	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	runnerlog "trpc.group/trpc-go/trpc-agent-go/log"
 	memoryinmemory "trpc.group/trpc-go/trpc-agent-go/memory/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/planner/builtin"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -2002,6 +2004,298 @@ func (p *testPlugin) Name() string { return p.name }
 func (p *testPlugin) Register(r *plugin.Registry) {
 	if p.reg != nil {
 		p.reg(r)
+	}
+}
+
+const testTransferReplyKey = "trpc_agent.final_response_event_id"
+
+func TestRunner_TransferredGraphReplyOnCompletion(t *testing.T) {
+	reply := func(id string, msg model.Message) *sequentialModel {
+		return &sequentialModel{responses: []*model.Response{{
+			ID:      id,
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: msg}},
+		}}}
+	}
+	for _, tc := range []struct {
+		name       string
+		responseID string
+		option     agent.RunOption
+		wantObject string
+	}{
+		{"visible snapshot", "id", agent.WithDisableGraphCompletionEvent(false), graph.ObjectTypeGraphExecution},
+		{"hidden snapshot", "id", agent.WithDisableGraphCompletionEvent(true), model.ObjectTypeChatCompletion},
+		{"hidden snapshot without ID", "", agent.WithDisableGraphCompletionEvent(true), model.ObjectTypeChatCompletion},
+		{"messages only", "id", agent.WithStreamMode(agent.StreamModeMessages), model.ObjectTypeChatCompletion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := reply(tc.responseID, model.NewAssistantMessage("quote"))
+			g := graph.NewStateGraph(graph.MessagesStateSchema()).
+				AddLLMNode("price", node, "", nil).
+				SetEntryPoint("price").SetFinishPoint("price").MustCompile()
+			target, err := graphagent.New("sales", g)
+			require.NoError(t, err)
+			call := toolCallAssistantMessage("transfer_to_agent", `{"agent_name":"sales"}`)
+			root := llmagent.New("root", llmagent.WithModel(reply("call", call)),
+				llmagent.WithSubAgents([]agent.Agent{target}))
+			r := NewRunner("app", root)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("pricing"),
+				agent.WithGraphEmitFinalModelResponses(true), tc.option)
+			require.NoError(t, err)
+			var completion *event.Event
+			var wantID string
+			for e := range events {
+				require.False(t, e.IsError(), "%+v", e.Response)
+				if e.IsRunnerCompletion() {
+					completion = e
+				} else if e.Response != nil && e.Object == tc.wantObject && e.IsFinalResponse() {
+					require.Equal(t, "quote", e.Choices[0].Message.Content)
+					wantID = e.ID
+				}
+			}
+			require.NotEmpty(t, wantID)
+			require.NotNil(t, completion)
+			require.Empty(t, completion.Choices)
+			id, _, err := event.GetExtension[string](completion, testTransferReplyKey)
+			require.NoError(t, err)
+			require.Equal(t, wantID, id)
+		})
+	}
+}
+
+func TestGraphNodeReplyRequiresUniqueMatch(t *testing.T) {
+	snapshot := event.NewResponseEvent("graph", "sales", &model.Response{
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("quote")}},
+	})
+	signature := assistantChoiceSignature(snapshot.Choices)
+	loop := &eventLoopContext{transferReplies: map[string]itransfer.Reply{
+		"other": {ParentID: "another-graph", ChoiceSignature: signature, EventID: "other"},
+		"draft": {ParentID: "graph", ChoiceSignature: "different", EventID: "draft"},
+	}}
+	require.Empty(t, loop.graphNodeReplyID("graph", snapshot))
+	loop.transferReplies["a"] = itransfer.Reply{ParentID: "graph", ChoiceSignature: signature, EventID: "a"}
+	require.Equal(t, "a", loop.graphNodeReplyID("graph", snapshot))
+	loop.transferReplies["b"] = itransfer.Reply{ParentID: "graph", ChoiceSignature: signature, EventID: "b"}
+	require.Empty(t, loop.graphNodeReplyID("graph", snapshot))
+}
+
+func TestTransferAfterMaskedTerminalError(t *testing.T) {
+	root, target := agent.NewInvocation(), agent.NewInvocation()
+	loop := &eventLoopContext{invocation: root}
+	failure := event.NewErrorEvent(root.InvocationID, "root", model.ErrorTypeFlowError, "failed")
+	input := loop.beginTransferReply(failure, false)
+	// OnEvent replaces the terminal error before the first transfer.
+	masked := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Object: model.ObjectTypeStateUpdate})
+	loop.recordTransferReply(input, masked, true)
+	notice := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Object: model.ObjectTypeTransfer})
+	loop.beginTransferReply(notice, false)
+	itransfer.RecordHandoff(root, target)
+	loop.transferReplies[target.InvocationID] = itransfer.Reply{EventID: "quote"}
+	completion := event.NewResponseEvent(root.InvocationID, "root", &model.Response{Done: true})
+	require.Empty(t, loop.transferReplyID(context.Background(), completion))
+}
+
+func TestRunner_TransferredReplyOnCompletion(t *testing.T) {
+	response := func(msg model.Message) *model.Response {
+		return &model.Response{
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: msg}},
+		}
+	}
+	transfer := func(target string) model.Message {
+		return toolCallAssistantMessage("transfer_to_agent", fmt.Sprintf(`{"agent_name":%q}`, target))
+	}
+	emptyRevision := llmagent.WithAgentCallbacks(agent.NewCallbacks().RegisterAfterAgent(
+		func(context.Context, *agent.Invocation, error) (*model.Response, error) {
+			return &model.Response{Done: true}, nil
+		},
+	))
+	for _, tc := range []struct {
+		name         string
+		targetOption llmagent.Option
+		nested       bool
+		messagesOnly bool
+		resume       bool
+		replace      string
+		unfinished   bool
+		system       bool
+		empty        bool
+		partial      bool
+		restore      bool
+		maskError    bool
+		editTransfer bool
+		failDelivery bool
+		clearChoices bool
+		rewriteID    bool
+		parallel     bool
+		deferred     bool
+		want         string
+	}{
+		{name: "transfer", want: "quote"},
+		{name: "messages only", messagesOnly: true, want: "quote"},
+		{name: "output key", targetOption: llmagent.WithOutputKey("price"), want: "quote"},
+		{name: "planner", targetOption: llmagent.WithPlanner(builtin.New(builtin.Options{})), want: "quote"},
+		{name: "chained transfer", nested: true, want: "quote"},
+		{name: "rewritten transfer notice", editTransfer: true, want: "quote"},
+		{name: "rewritten chained notices", editTransfer: true, nested: true, messagesOnly: true, want: "quote"},
+		{name: "intermediate summary", nested: true, replace: "manager", want: "approved"},
+		{name: "target revision", replace: "sales", want: "approved"},
+		{name: "rewritten target revision", replace: "sales", rewriteID: true, want: "approved"},
+		{name: "hidden rewritten revision", replace: "sales", rewriteID: true, messagesOnly: true},
+		{name: "root resumes without an answer", resume: true},
+		{name: "root replaces reply", replace: "root"},
+		{name: "filtered root summary", messagesOnly: true, replace: "root"},
+		{name: "filtered target revision", messagesOnly: true, replace: "sales"},
+		{name: "incomplete target revision", replace: "sales", unfinished: true},
+		{name: "unfinished system revision", replace: "sales", unfinished: true, system: true},
+		{name: "plugin completes system revision", replace: "sales", unfinished: true, system: true, restore: true, want: "restored"},
+		{name: "cleared target revision", replace: "sales", clearChoices: true},
+		{name: "cleared root revision", replace: "root", clearChoices: true},
+		{name: "cleared unfinished revision", replace: "sales", clearChoices: true, unfinished: true},
+		{name: "empty target revision", targetOption: emptyRevision},
+		{name: "plugin fills empty revision", replace: "sales", empty: true, restore: true, want: "restored"},
+		{name: "partial target revision", replace: "sales", partial: true},
+		{name: "partial intermediate revision", nested: true, replace: "manager", partial: true},
+		{name: "partial root revision", replace: "root", partial: true},
+		{name: "plugin masks terminal error", replace: "sales", maskError: true},
+		{name: "undelivered target revision", replace: "sales", failDelivery: true},
+		{name: "undelivered intermediate revision", nested: true, replace: "manager", failDelivery: true},
+		{name: "undelivered root revision", replace: "root", failDelivery: true},
+		{name: "visible revision after empty reply", targetOption: emptyRevision, replace: "sales", want: "approved"},
+		{name: "empty intermediate summary", nested: true, replace: "manager", empty: true},
+		{name: "empty root summary", replace: "root", empty: true, messagesOnly: true},
+		{name: "parallel branch", parallel: true},
+		{name: "pending approval", deferred: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var original *event.Event
+			var maskedError bool
+			hooks := &testPlugin{name: "review", reg: func(r *plugin.Registry) {
+				r.AfterAgent(func(ctx context.Context, args *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+					if args.Invocation.AgentName != tc.replace {
+						return nil, nil
+					}
+					if tc.maskError {
+						return nil, errors.New("target failed")
+					}
+					revision := response(model.NewAssistantMessage("approved"))
+					if tc.failDelivery {
+						expired, cancel := context.WithCancel(ctx)
+						cancel()
+						return &agent.AfterAgentResult{Context: expired, CustomResponse: revision}, nil
+					}
+					revision.Object = "" // Filtered in messages-only mode.
+					revision.Done = !tc.unfinished && !tc.partial
+					revision.IsPartial = tc.partial
+					if tc.system {
+						revision.Choices[0].Message.Role = model.RoleSystem
+					}
+					if tc.empty {
+						revision.Choices = nil
+					}
+					revision.ID = "revision"
+					return &agent.AfterAgentResult{CustomResponse: revision}, nil
+				})
+				r.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.IsRunnerCompletion() {
+						original = e
+						return e, event.SetExtension(e, "test", true)
+					}
+					if tc.editTransfer && e.Response != nil && e.Object == model.ObjectTypeTransfer {
+						return event.NewResponseEvent(e.InvocationID, e.Author, &model.Response{Object: model.ObjectTypeStateUpdate}), nil
+					}
+					if tc.maskError && e.IsTerminalError() {
+						maskedError = true
+						return event.NewResponseEvent(e.InvocationID, e.Author, &model.Response{Object: model.ObjectTypeStateUpdate}), nil
+					}
+					if tc.restore && e.Response != nil && e.Response.ID == "revision" {
+						return event.NewResponseEvent(e.InvocationID, e.Author, response(model.NewAssistantMessage("restored"))), nil
+					}
+					// Plugins may return a different pointer for the same reply.
+					copied := *e
+					if e.Response != nil && len(e.Choices) > 0 && e.Choices[0].Message.Content == "approved" {
+						if tc.rewriteID {
+							return event.NewResponseEvent("plugin-inv", e.Author, e.Response.Clone()), nil
+						}
+						if tc.clearChoices {
+							copied.Response = e.Response.Clone()
+							copied.Choices = nil
+						}
+					}
+					return &copied, nil
+				})
+			}}
+			opts := []llmagent.Option{llmagent.WithModel(&sequentialModel{
+				responses: []*model.Response{response(model.NewAssistantMessage("quote"))},
+			})}
+			if tc.targetOption != nil {
+				opts = append(opts, tc.targetOption)
+			}
+			var target agent.Agent = llmagent.New("sales", opts...)
+			if tc.nested {
+				target = llmagent.New("manager", llmagent.WithSubAgents([]agent.Agent{target}),
+					llmagent.WithModel(&sequentialModel{responses: []*model.Response{response(transfer("sales"))}}))
+			}
+			if tc.parallel {
+				target = parallelagent.New("group", parallelagent.WithSubAgents([]agent.Agent{target}))
+			}
+			var runOpts []agent.RunOption
+			if tc.messagesOnly {
+				runOpts = append(runOpts, agent.WithStreamMode(agent.StreamModeMessages))
+			}
+			request := transfer(target.Info().Name)
+			if tc.deferred {
+				request.ToolCalls = append(request.ToolCalls, toolCallAssistantMessage("approve", "{}").ToolCalls[0])
+				runOpts = append(runOpts, agent.WithExternalTools([]tool.Tool{staticTool{name: "approve"}}))
+			}
+			rootModel := &sequentialModel{responses: []*model.Response{response(request)}}
+			rootOpts := []llmagent.Option{llmagent.WithModel(rootModel), llmagent.WithSubAgents([]agent.Agent{target})}
+			if tc.resume {
+				callbacks := model.NewCallbacks()
+				callbacks.RegisterBeforeModel(func(ctx context.Context, _ *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					if len(rootModel.Requests()) > 0 {
+						inv, _ := agent.InvocationFromContext(ctx)
+						inv.EndInvocation = true
+						return &model.BeforeModelResult{CustomResponse: &model.Response{Done: true}}, nil
+					}
+					return nil, nil
+				})
+				rootOpts = append(rootOpts, llmagent.WithEndInvocationAfterTransfer(false), llmagent.WithModelCallbacks(callbacks))
+			}
+			root := llmagent.New("root", rootOpts...)
+			r := NewRunner("app", root, WithPlugins(hooks))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(context.Background(), "u", "s", model.NewUserMessage("pricing"), runOpts...)
+			require.NoError(t, err)
+			var completion *event.Event
+			var sawQuote bool
+			answers := make(map[string]string)
+			for e := range events {
+				require.False(t, e.IsError(), "%+v", e.Response)
+				if e.IsRunnerCompletion() {
+					completion = e
+				} else if e.Response != nil && e.IsFinalResponse() && len(e.Choices) > 0 {
+					answers[e.ID] = e.Choices[0].Message.Content
+					sawQuote = sawQuote || answers[e.ID] == "quote"
+				}
+			}
+			require.True(t, sawQuote)
+			require.Equal(t, tc.maskError, maskedError)
+			require.NotNil(t, completion)
+			require.NotNil(t, original)
+			require.Equal(t, original.ID, completion.ID)
+			require.NotContains(t, original.Extensions, testTransferReplyKey)
+			require.Contains(t, completion.Extensions, "test")
+			id, ok, err := event.GetExtension[string](completion, testTransferReplyKey)
+			require.NoError(t, err)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				require.Equal(t, tc.want, answers[id])
+			}
+		})
 	}
 }
 
@@ -8246,6 +8540,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 		invocation:       inv,
 		processedEventCh: make(chan *event.Event, 2),
 		streamFilter:     graph.NewStreamModeFilter(false, nil),
+		transferReplies:  make(map[string]itransfer.Reply),
 	}
 
 	childEvent := event.NewResponseEvent(
@@ -8270,6 +8565,7 @@ func TestRunner_DynamicWorkflowChildDoesNotOverrideRootCompletion(t *testing.T) 
 	))
 	require.Empty(t, loop.fallbackChoices)
 	require.Empty(t, loop.fallbackResponseID)
+	require.Empty(t, loop.transferReplies)
 	emittedChild := <-loop.processedEventCh
 	require.Nil(t, emittedChild.ParentMetadata)
 
