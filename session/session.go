@@ -782,7 +782,7 @@ type Options struct {
 	ListSessionPage     *ListSessionPage // ListSessionPage enables ListSessions offset pagination when non-nil.
 
 	// TrackEventTimeExclusive restricts GetTrackEvents to events strictly after EventTime.
-	TrackEventTimeExclusive bool
+	TrackEventTimeExclusive bool `json:",omitempty"`
 }
 
 // ListSessionPage specifies offset-based pagination for ListSessions.
