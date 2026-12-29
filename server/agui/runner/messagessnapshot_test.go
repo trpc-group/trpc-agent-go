@@ -26,6 +26,8 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/adapter"
+	"trpc.group/trpc-go/trpc-agent-go/server/agui/aggregator"
+	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/eventstream"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/multimodal"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/source"
 	"trpc.group/trpc-go/trpc-agent-go/server/agui/internal/track"
@@ -1298,6 +1300,92 @@ func TestMessagesSnapshotFollowContinuesOpenReasoningFromSnapshot(t *testing.T) 
 	finished, ok := collected[4].(*aguievents.RunFinishedEvent)
 	require.True(t, ok)
 	require.Equal(t, "req-run", finished.RunID())
+}
+
+func TestMessagesSnapshotFollowInterleavedReasoningAcrossRunners(t *testing.T) {
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key := session.Key{AppName: "demo", UserID: "user", SessionID: "thread"}
+	chunks := make(chan *event.Event, 4)
+	owner := New(&streamingWaitRunner{started: make(chan struct{}), events: chunks},
+		WithAppName(key.AppName), WithSessionService(svc), WithReasoningContentEnabled(true),
+		WithFlushInterval(0), WithAggregationOption(aggregator.WithInterleavedReasoning(true)),
+	).(*runner)
+	client, disconnect := eventstream.WithConsumer(ctx)
+	live, err := owner.Run(client, &adapter.RunAgentInput{
+		ThreadID: key.SessionID, RunID: "owner",
+		Messages: []types.Message{{ID: "user-1", Role: types.RoleUser, Content: "hi"}},
+	})
+	require.NoError(t, err)
+	closeInput := sync.OnceFunc(func() { close(chunks) })
+	defer waitForAGUIStreamClose(t, live)
+	defer closeInput()
+	defer disconnect()
+
+	send := func(id, text string) {
+		chunks <- &event.Event{Response: &model.Response{
+			ID: id, Object: model.ObjectTypeChatCompletionChunk, IsPartial: true,
+			Choices: []model.Choice{{Delta: model.Message{Role: model.RoleAssistant, ReasoningContent: text}}},
+		}}
+	}
+	// Each live delta has already reached the tracker. Flush with both messages still open.
+	for _, part := range []reasoningFragment{{"a", "a1"}, {"b", "b1"}, {"a", "a2"}, {"b", "b2"}} {
+		send(part.messageID, part.text)
+		waitForAGUIEventType(t, live, (*aguievents.ReasoningMessageContentEvent)(nil))
+	}
+	require.NoError(t, owner.flushTrack(ctx, key))
+	disconnect()
+
+	reader := New(noopBaseRunner{}, WithAppName(key.AppName), WithSessionService(svc),
+		WithMessagesSnapshotFollowEnabled(true), WithFlushInterval(time.Millisecond),
+		WithMessagesSnapshotFollowMaxDuration(time.Second),
+	).(MessagesSnapshotter)
+	snapshot := func(runID, wantA, wantB string) <-chan aguievents.Event {
+		t.Helper()
+		stream, err := reader.MessagesSnapshot(ctx, &adapter.RunAgentInput{ThreadID: key.SessionID, RunID: runID})
+		require.NoError(t, err)
+		require.IsType(t, (*aguievents.RunStartedEvent)(nil), nextAGUIEvent(t, stream))
+		snap, ok := nextAGUIEvent(t, stream).(*aguievents.MessagesSnapshotEvent)
+		require.True(t, ok)
+		require.NoError(t, snap.Validate())
+		require.Len(t, snap.Messages, 3)
+		require.Equal(t, "user-1", snap.Messages[0].ID)
+		for i, want := range []reasoningFragment{{"reasoning-a", wantA}, {"reasoning-b", wantB}} {
+			msg := snap.Messages[i+1]
+			require.Equal(t, types.RoleReasoning, msg.Role)
+			text, ok := msg.ContentString()
+			require.True(t, ok)
+			require.Equal(t, want, reasoningFragment{msg.ID, text})
+		}
+		return stream
+	}
+	follow := snapshot("resume", "a1a2", "b1b2")
+
+	// Continue the same messages only after the second runner has delivered the snapshot.
+	send("b", "b3")
+	send("a", "a3")
+	send("b", "b4")
+	chunks <- &event.Event{Response: &model.Response{Object: model.ObjectTypeRunnerCompletion, Done: true}}
+	closeInput()
+
+	// The last b delta follows a3. Only the new batch should reach the reconnected client.
+	var got []reasoningFragment
+	rest := collectEvents(t, follow)
+	for _, evt := range rest {
+		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
+			got = append(got, reasoningFragment{delta.MessageID, delta.Delta})
+		}
+	}
+	require.Equal(t, []reasoningFragment{{"reasoning-a", "a3"}, {"reasoning-b", "b3b4"}}, got)
+	require.IsType(t, (*aguievents.RunFinishedEvent)(nil), rest[len(rest)-1])
+	require.Equal(t, "resume", rest[len(rest)-1].RunID())
+
+	replay := collectEvents(t, snapshot("replay", "a1a2a3", "b1b2b3b4"))
+	require.Len(t, replay, 1)
+	require.IsType(t, (*aguievents.RunFinishedEvent)(nil), replay[0])
+	require.Equal(t, "replay", replay[0].RunID())
 }
 
 func TestTrackEndsWithTerminalRunEvent(t *testing.T) {
