@@ -241,8 +241,10 @@ PGVector indexes events after they are persisted:
 
 - User and assistant text and readable tool results are indexed. Tool calls, partial events and empty results are skipped.
 - By default, parallel tool results share one index entry. It includes each readable result in order and any captions attached to those results. Ordinary model responses still use the first candidate.
-- By default, if embedding the combined text fails, times out, or returns an empty vector, the service makes one more request using the first tool result if it is readable and differs from the combined text. On success, full-text search still covers all results. Each request has its own `WithEmbedTimeout` deadline.
-- If the generated PostgreSQL `tsvector` exceeds its size limit and the first tool result is readable and differs from the combined text, the service tries to store the existing embedding and index only the first result for full-text search.
+- If `Choices[0]` is a readable user or assistant message without a `ToolID`, the default index keeps only that message's text and role, even for a `tool.response` event. Keywords found only in later tool results cannot match this entry.
+- For combined tool results, the default indexer can fall back only to `Choices[0]` if its text is readable and differs from the combined text. If the first choice is an attachment caption linked to a readable tool result, the fallback uses the caption.
+    - If embedding the combined text fails, times out, or returns an empty vector, the service retries once with the fallback text. A successful retry keeps the combined text for full-text search. Each request has its own `WithEmbedTimeout` deadline.
+    - If the generated PostgreSQL `tsvector` exceeds its size limit, the service retries the write with the existing embedding and only the fallback text for full-text search.
 - By default, embeddings are generated asynchronously after the write succeeds
 - If you need a newly appended event to be searchable immediately, use `WithSyncIndexing(true)`
 - Embedding failures do not roll back the session write; they are logged as warnings

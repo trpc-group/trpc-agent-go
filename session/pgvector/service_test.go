@@ -808,6 +808,24 @@ func TestExtractEventText_MultipleChoices(t *testing.T) {
 	}
 }
 
+func TestExtractEventText_ToolResponseWithIndependentMessage(t *testing.T) {
+	for _, role := range []model.Role{model.RoleUser, model.RoleAssistant} {
+		t.Run(string(role), func(t *testing.T) {
+			evt := &event.Event{Response: &model.Response{
+				Object: model.ObjectTypeToolResponse,
+				Choices: []model.Choice{
+					{Message: model.Message{Role: role, Content: "intro"}},
+					{Message: model.NewToolMessage("a", "first", "alpha")},
+					{Message: model.NewToolMessage("b", "second", "beta")},
+				},
+			}}
+			text, gotRole := extractEventText(evt)
+			require.Equal(t, "intro", text)
+			require.Equal(t, role, gotRole)
+		})
+	}
+}
+
 type toolEmbedder struct {
 	mockEmbedder
 	embed func(context.Context, string) ([]float64, error)
@@ -884,6 +902,74 @@ func TestIndexEventAfterPersist_ParallelToolResults(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, bounded)
 			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestIndexEventAfterPersist_CaptionFallback(t *testing.T) {
+	caption := model.Choice{Message: model.Message{Role: model.RoleUser, ToolID: "a", Content: "picture"}}
+	first := model.Choice{Message: model.NewToolMessage("a", "first", "alpha")}
+	second := model.Choice{Message: model.NewToolMessage("b", "second", "beta")}
+	captionFirst := []model.Choice{caption, first, second}
+	bodyFirst := []model.Choice{first, caption, second}
+	const combined = "first: alpha\nsecond: beta\npicture"
+
+	longBody := strings.Repeat("alpha", 32)
+	oversized := model.Choice{Message: model.NewToolMessage("a", "first", longBody)}
+	for _, tc := range []struct {
+		name       string
+		choices    []model.Choice
+		combined   string
+		fallback   string
+		embedLimit int
+		overflow   bool
+	}{
+		{"caption first/embedding retry", captionFirst, combined, "picture", len("picture"), false},
+		{"body first/embedding retry", bodyFirst, combined, "first: alpha", len("first: alpha"), false},
+		{"caption first/tsvector overflow", captionFirst, combined, "picture", 0, true},
+		{"body first/tsvector overflow", bodyFirst, combined, "first: alpha", 0, true},
+		{
+			name:       "caption first/body exceeds both limits",
+			choices:    []model.Choice{caption, oversized, second},
+			combined:   "first: " + longBody + "\nsecond: beta\npicture",
+			fallback:   "picture",
+			embedLimit: len("picture"),
+			overflow:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evt := &event.Event{Response: &model.Response{
+				Object: model.ObjectTypeToolResponse, Choices: tc.choices,
+			}}
+			s, mock, db := newTestService(t, nil)
+			defer db.Close()
+			s.opts.syncIndexing = true
+			var inputs []string
+			s.opts.embedder = &toolEmbedder{embed: func(_ context.Context, text string) ([]float64, error) {
+				inputs = append(inputs, text)
+				if tc.embedLimit > 0 && len(text) > tc.embedLimit {
+					return nil, assert.AnError
+				}
+				return []float64{1, 2}, nil
+			}}
+			update := func(text string) *sqlmock.ExpectedExec {
+				return mock.ExpectExec("UPDATE session_events SET").
+					WithArgs(text, "tool", "[1,2]", "app", "user", "sess", testEventRowID)
+			}
+			if tc.overflow {
+				update(tc.combined).WillReturnError(indexLimitError{fmt.Errorf("string is too long for tsvector")})
+				update(tc.fallback).WillReturnResult(sqlmock.NewResult(0, 1))
+			} else {
+				update(tc.combined).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+
+			s.indexEventAfterPersist(session.NewSession("app", "user", "sess"), evt, testEventRowID)
+			wantInputs := []string{tc.combined}
+			if tc.embedLimit > 0 {
+				wantInputs = append(wantInputs, tc.fallback)
+			}
+			require.Equal(t, wantInputs, inputs)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
