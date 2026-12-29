@@ -6542,17 +6542,35 @@ func TestHandleAgentEventStopsWhenEmitCanceled(t *testing.T) {
 }
 
 func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
+	t.Run("group by message", func(t *testing.T) {
+		history := runInterleavedReasoning(t, false)
+		// The start of b closes the first group. The last b delta precedes the last a delta.
+		require.Equal(t, []string{"a1", "b1b2", "a2a3a4"}, history)
+	})
+	t.Run("preserve each source event", func(t *testing.T) {
+		history := runInterleavedReasoning(t, true)
+		// Even adjacent deltas for a have distinct source event IDs.
+		require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3", "a4"}, history)
+	})
+}
+
+func runInterleavedReasoning(t *testing.T, withSource bool) []string {
+	t.Helper()
 	ctx := context.Background()
 	svc := inmemory.NewSessionService()
 	defer svc.Close()
-	ch := make(chan *agentevent.Event, 6)
-	for _, chunk := range []struct{ id, text string }{
-		{"a", "a1"}, {"b", "b1"}, {"a", "a2"}, {"b", "b2"}, {"a", "a3"},
-	} {
-		ch <- &agentevent.Event{Response: &model.Response{
-			ID: chunk.id, Object: model.ObjectTypeChatCompletionChunk,
-			Choices: []model.Choice{{Delta: model.Message{Role: model.RoleAssistant, ReasoningContent: chunk.text}}},
-		}}
+	chunks := []struct{ id, text string }{
+		{"a", "a1"}, {"b", "b1"}, {"a", "a2"}, {"b", "b2"}, {"a", "a3"}, {"a", "a4"},
+	}
+	ch := make(chan *agentevent.Event, len(chunks)+1)
+	for _, chunk := range chunks {
+		ch <- &agentevent.Event{
+			ID: "event-" + chunk.text, Author: "assistant",
+			Response: &model.Response{
+				ID: chunk.id, Object: model.ObjectTypeChatCompletionChunk,
+				Choices: []model.Choice{{Delta: model.Message{Role: model.RoleAssistant, ReasoningContent: chunk.text}}},
+			},
+		}
 	}
 	ch <- &agentevent.Event{Response: &model.Response{Object: model.ObjectTypeRunnerCompletion, Done: true}}
 	close(ch)
@@ -6560,6 +6578,7 @@ func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
 		return ch, nil
 	}}
 	r := New(base, WithAppName("app"), WithSessionService(svc), WithReasoningContentEnabled(true),
+		WithEventSourceMetadataEnabled(withSource),
 		WithFlushInterval(0), WithAggregationOption(aggregator.WithInterleavedReasoning(true)))
 	stream, err := r.Run(ctx, &adapter.RunAgentInput{ThreadID: "thread", RunID: "run",
 		Messages: []types.Message{{ID: "user-1", Role: types.RoleUser, Content: "hi"}}})
@@ -6570,7 +6589,7 @@ func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
 			live = append(live, delta.Delta)
 		}
 	}
-	require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3"}, live)
+	require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3", "a4"}, live)
 	sess, err := svc.GetSession(ctx, session.Key{AppName: "app", UserID: "user", SessionID: "thread"})
 	require.NoError(t, err)
 	require.NotNil(t, sess)
@@ -6581,8 +6600,13 @@ func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
 		require.NoError(t, err)
 		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
 			history = append(history, delta.Delta)
+			if withSource {
+				metadata, ok := source.FromRawEvent(delta.RawEvent)
+				require.True(t, ok)
+				assert.Equal(t, "event-"+delta.Delta, metadata.EventID)
+				assert.Equal(t, "assistant", metadata.Author)
+			}
 		}
 	}
-	// The start of b closes the first group. The last b delta precedes the last a delta.
-	require.Equal(t, []string{"a1", "b1b2", "a2a3"}, history)
+	return history
 }

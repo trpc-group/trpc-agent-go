@@ -43,9 +43,12 @@ func WithEnabled(enabled bool) Option {
 // WithInterleavedReasoning lets the built-in aggregator merge reasoning deltas
 // by message ID across other reasoning deltas until Flush or another event.
 // Merged events follow the order of their last deltas. History consumers may
-// see a different interleaving, but live delivery is unchanged. Events with
-// raw metadata are passed through as boundaries. Off by default, and ignored
-// when aggregation is disabled.
+// see a different interleaving, but live delivery is unchanged.
+//
+// Reasoning deltas with rawEvent end the group and pass through individually.
+// Enabling event source metadata can therefore increase the number of stored
+// events, even for adjacent deltas from the same message.
+// This option is off by default and ignored when aggregation is disabled.
 func WithInterleavedReasoning(enabled bool) Option {
 	return func(o *options) {
 		o.interleavedReasoning = enabled

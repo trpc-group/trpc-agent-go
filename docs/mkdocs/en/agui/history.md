@@ -137,7 +137,9 @@ agui.WithAGUIRunnerOptions(
 
 Within each flush interval, the aggregator combines consecutive `REASONING_MESSAGE_CONTENT` events by message ID. It keeps the full text for each ID and emits each group at its last position. For example, `A1, B1, A2` becomes `B1, A1A2`. Text, tool calls, message starts and ends, and reasoning events carrying `rawEvent` all end the current group. After a run starts, a first delta without a matching message start stays in place to preserve the prefix available to strict replay before the error.
 
-Only new history writes change. The live chat SSE stream stays intact. History follow may deliver fewer chunks and interleave messages differently. Leave the option off if replay requires the original chunk order.
+If you also enable `agui.WithEventSourceMetadataEnabled(true)`, the translator attaches available source metadata to `rawEvent`. To preserve each delta's source, interleaved aggregation stores reasoning deltas with `rawEvent` separately, even when they are adjacent and share a message ID. For example, if adjacent deltas `A1` and `A2` have distinct source event IDs, the default aggregator stores `A1A2` as one event. Interleaved aggregation stores both events with their respective IDs. Enabling both options can therefore increase history storage.
+
+Interleaved aggregation affects only new history writes. The live chat SSE stream stays intact. History follow may deliver fewer chunks and interleave messages differently. To preserve individual chunks, disable built-in aggregation with `aggregator.WithEnabled(false)`.
 
 Most applications do not need a custom aggregation strategy. If you need to change which events can be merged, implement `aggregator.Aggregator` and inject it through a custom factory. A custom implementation may, for example, buffer several `CUSTOM` events and return one merged event from `Flush`. `Append` may borrow its input only for the duration of the call; an implementation must copy any data it retains after returning. The history tracker snapshots returned events immediately and queues them for the next persistence flush. Custom aggregators must handle concurrent calls.
 
