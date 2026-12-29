@@ -9,10 +9,7 @@
 
 package model
 
-import (
-	"reflect"
-	"time"
-)
+import "time"
 
 // Error type constants for ResponseError.Type field.
 const (
@@ -248,14 +245,6 @@ type Response struct {
 }
 
 // Clone creates a deep copy of the response.
-//
-// For ToolCall.ExtraFields, Clone deep-copies JSON-compatible values (booleans,
-// numbers, strings, []any, map[string]any), []byte, []string, time.Time,
-// *time.Time, typed slices/arrays/maps, and structs or pointers whose fields
-// are all exported (preserving original Go dynamic types and cyclic container
-// references). Opaque structs (and pointers to structs) that contain unexported
-// fields or synchronization primitives (such as sync.Mutex) are preserved as-is
-// rather than shallow-copied.
 func (rsp *Response) Clone() *Response {
 	if rsp == nil {
 		return nil
@@ -263,7 +252,10 @@ func (rsp *Response) Clone() *Response {
 	clone := *rsp
 	clone.Choices = make([]Choice, len(rsp.Choices))
 	for i, choice := range rsp.Choices {
-		clone.Choices[i] = cloneChoice(choice)
+		clone.Choices[i] = choice
+		clone.Choices[i].Logprobs = cloneLogprobs(choice.Logprobs)
+		clone.Choices[i].Message.ProviderData = choice.Message.ProviderData.clone()
+		clone.Choices[i].Delta.ProviderData = choice.Delta.ProviderData.clone()
 	}
 	if rsp.Usage != nil {
 		// Copy the whole value, including prompt cache accounting, then deep copy pointers.
@@ -283,366 +275,16 @@ func (rsp *Response) Clone() *Response {
 		clone.Error = &ResponseError{
 			Message: rsp.Error.Message,
 			Type:    rsp.Error.Type,
-			Param:   cloneStringPtr(rsp.Error.Param),
-			Code:    cloneStringPtr(rsp.Error.Code),
+			Param:   rsp.Error.Param,
+			Code:    rsp.Error.Code,
 		}
 	}
 	// Deep copy SystemFingerprint if present.
-	clone.SystemFingerprint = cloneStringPtr(rsp.SystemFingerprint)
+	if rsp.SystemFingerprint != nil {
+		fp := *rsp.SystemFingerprint
+		clone.SystemFingerprint = &fp
+	}
 	return &clone
-}
-
-func cloneChoice(choice Choice) Choice {
-	cloned := choice
-	cloned.Message = cloneMessage(choice.Message)
-	cloned.Delta = cloneMessage(choice.Delta)
-	cloned.FinishReason = cloneStringPtr(choice.FinishReason)
-	cloned.Logprobs = cloneLogprobs(choice.Logprobs)
-	return cloned
-}
-
-func cloneMessage(msg Message) Message {
-	cloned := msg
-	cloned.ContentParts = cloneContentParts(msg.ContentParts)
-	cloned.ToolCalls = cloneToolCalls(msg.ToolCalls)
-	cloned.ProviderData = msg.ProviderData.clone()
-	return cloned
-}
-
-func cloneContentParts(parts []ContentPart) []ContentPart {
-	if parts == nil {
-		return nil
-	}
-	cloned := make([]ContentPart, len(parts))
-	for i, part := range parts {
-		cloned[i] = cloneContentPart(part)
-	}
-	return cloned
-}
-
-func cloneContentPart(part ContentPart) ContentPart {
-	cp := part
-	cp.Text = cloneStringPtr(part.Text)
-	if part.Image != nil {
-		img := *part.Image
-		img.Data = cloneBytes(part.Image.Data)
-		cp.Image = &img
-	}
-	if part.Audio != nil {
-		aud := *part.Audio
-		aud.Data = cloneBytes(part.Audio.Data)
-		cp.Audio = &aud
-	}
-	if part.Video != nil {
-		vid := *part.Video
-		vid.Data = cloneBytes(part.Video.Data)
-		cp.Video = &vid
-	}
-	if part.File != nil {
-		file := *part.File
-		file.Data = cloneBytes(part.File.Data)
-		cp.File = &file
-	}
-	if part.ContentRef != nil {
-		ref := *part.ContentRef
-		cp.ContentRef = &ref
-	}
-	return cp
-}
-
-func cloneToolCalls(toolCalls []ToolCall) []ToolCall {
-	if toolCalls == nil {
-		return nil
-	}
-	cloned := make([]ToolCall, len(toolCalls))
-	for i, tc := range toolCalls {
-		tcCopy := tc
-		tcCopy.Function.Arguments = cloneBytes(tc.Function.Arguments)
-		if tc.Index != nil {
-			idx := *tc.Index
-			tcCopy.Index = &idx
-		}
-		tcCopy.ExtraFields = cloneExtraFields(tc.ExtraFields)
-		cloned[i] = tcCopy
-	}
-	return cloned
-}
-
-type extraFieldVisitKey struct {
-	ptr    uintptr
-	typ    reflect.Type
-	length int
-}
-
-var timeType = reflect.TypeOf(time.Time{})
-
-// cloneExtraFields deep-copies a ToolCall.ExtraFields map while preserving
-// existing Go dynamic types (such as float64, []byte, []string, and typed
-// nested containers) so default-mode plugins and clients observe identical
-// types after Response.Clone(). Structs containing unexported fields or
-// synchronization primitives (except immutable time.Time) are returned as-is
-// instead of shallow-copied.
-func cloneExtraFields(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	return cloneExtraFieldsMap(src, nil)
-}
-
-func cloneExtraFieldsMap(
-	src map[string]any,
-	seen map[extraFieldVisitKey]reflect.Value,
-) map[string]any {
-	if src == nil {
-		return nil
-	}
-	rv := reflect.ValueOf(src)
-	key := extraFieldVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
-	if seen != nil {
-		if existing, ok := seen[key]; ok {
-			return existing.Interface().(map[string]any)
-		}
-	}
-	cloned := make(map[string]any, len(src))
-	if seen == nil {
-		seen = map[extraFieldVisitKey]reflect.Value{key: reflect.ValueOf(cloned)}
-	} else {
-		seen[key] = reflect.ValueOf(cloned)
-	}
-	for k, v := range src {
-		cloned[k] = cloneExtraFieldValue(v, seen)
-	}
-	return cloned
-}
-
-func cloneExtraFieldValue(
-	v any,
-	seen map[extraFieldVisitKey]reflect.Value,
-) any {
-	if v == nil {
-		return nil
-	}
-	switch typed := v.(type) {
-	case bool, string,
-		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64, uintptr,
-		float32, float64, complex64, complex128:
-		return typed
-	case []byte:
-		return cloneBytes(typed)
-	case []string:
-		if typed == nil {
-			return typed
-		}
-		return append([]string{}, typed...)
-	case time.Time:
-		return typed
-	case *time.Time:
-		if typed == nil {
-			return typed
-		}
-		cp := *typed
-		return &cp
-	case map[string]any:
-		return cloneExtraFieldsMap(typed, seen)
-	case []any:
-		return cloneAnySlice(typed, seen)
-	default:
-		return cloneReflectValue(reflect.ValueOf(v), seen).Interface()
-	}
-}
-
-func cloneAnySlice(
-	src []any,
-	seen map[extraFieldVisitKey]reflect.Value,
-) []any {
-	if src == nil {
-		return nil
-	}
-	if len(src) == 0 {
-		return []any{}
-	}
-	rv := reflect.ValueOf(src)
-	key := extraFieldVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: len(src)}
-	if seen != nil {
-		if existing, ok := seen[key]; ok {
-			return existing.Interface().([]any)
-		}
-	}
-	cloned := make([]any, len(src))
-	if seen == nil {
-		seen = map[extraFieldVisitKey]reflect.Value{key: reflect.ValueOf(cloned)}
-	} else {
-		seen[key] = reflect.ValueOf(cloned)
-	}
-	for i, item := range src {
-		cloned[i] = cloneExtraFieldValue(item, seen)
-	}
-	return cloned
-}
-
-func cloneReflectValue(
-	v reflect.Value,
-	seen map[extraFieldVisitKey]reflect.Value,
-) reflect.Value {
-	if !v.IsValid() {
-		return v
-	}
-	switch v.Kind() {
-	case reflect.Slice:
-		return cloneReflectSlice(v, seen)
-	case reflect.Array:
-		if !isDeepCloneableValueType(v.Type()) {
-			return v
-		}
-		dst := reflect.New(v.Type()).Elem()
-		for i := 0; i < v.Len(); i++ {
-			dst.Index(i).Set(cloneReflectValue(v.Index(i), seen))
-		}
-		return dst
-	case reflect.Map:
-		return cloneReflectMap(v, seen)
-	case reflect.Pointer:
-		return cloneReflectPointer(v, seen)
-	case reflect.Interface:
-		if v.IsNil() {
-			return v
-		}
-		return cloneReflectValue(v.Elem(), seen)
-	case reflect.Struct:
-		if v.Type() == timeType || !isDeepCloneableStructType(v.Type()) {
-			return v
-		}
-		dst := reflect.New(v.Type()).Elem()
-		for i := 0; i < v.NumField(); i++ {
-			dst.Field(i).Set(cloneReflectValue(v.Field(i), seen))
-		}
-		return dst
-	default:
-		return v
-	}
-}
-
-func isDeepCloneableStructType(t reflect.Type) bool {
-	if t == timeType {
-		return true
-	}
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if !f.IsExported() || !isDeepCloneableValueType(f.Type) {
-			return false
-		}
-	}
-	return true
-}
-
-func isDeepCloneableValueType(t reflect.Type) bool {
-	switch t.Kind() {
-	case reflect.Struct:
-		return isDeepCloneableStructType(t)
-	case reflect.Array:
-		return isDeepCloneableValueType(t.Elem())
-	default:
-		return true
-	}
-}
-
-func cloneReflectSlice(
-	v reflect.Value,
-	seen map[extraFieldVisitKey]reflect.Value,
-) reflect.Value {
-	if v.IsNil() {
-		return v
-	}
-	if v.Len() == 0 {
-		return reflect.MakeSlice(v.Type(), 0, 0)
-	}
-	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type(), length: v.Len()}
-	if seen != nil {
-		if existing, ok := seen[key]; ok {
-			return existing
-		}
-	}
-	dst := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-	if seen == nil {
-		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
-	} else {
-		seen[key] = dst
-	}
-	for i := 0; i < v.Len(); i++ {
-		dst.Index(i).Set(cloneReflectValue(v.Index(i), seen))
-	}
-	return dst
-}
-
-func cloneReflectMap(
-	v reflect.Value,
-	seen map[extraFieldVisitKey]reflect.Value,
-) reflect.Value {
-	if v.IsNil() {
-		return v
-	}
-	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type()}
-	if seen != nil {
-		if existing, ok := seen[key]; ok {
-			return existing
-		}
-	}
-	dst := reflect.MakeMapWithSize(v.Type(), v.Len())
-	if seen == nil {
-		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
-	} else {
-		seen[key] = dst
-	}
-	iter := v.MapRange()
-	for iter.Next() {
-		dst.SetMapIndex(
-			cloneReflectValue(iter.Key(), seen),
-			cloneReflectValue(iter.Value(), seen),
-		)
-	}
-	return dst
-}
-
-func cloneReflectPointer(
-	v reflect.Value,
-	seen map[extraFieldVisitKey]reflect.Value,
-) reflect.Value {
-	if v.IsNil() {
-		return v
-	}
-	if !isDeepCloneableValueType(v.Type().Elem()) {
-		return v
-	}
-	key := extraFieldVisitKey{ptr: v.Pointer(), typ: v.Type()}
-	if seen != nil {
-		if existing, ok := seen[key]; ok {
-			return existing
-		}
-	}
-	dst := reflect.New(v.Type().Elem())
-	if seen == nil {
-		seen = map[extraFieldVisitKey]reflect.Value{key: dst}
-	} else {
-		seen[key] = dst
-	}
-	dst.Elem().Set(cloneReflectValue(v.Elem(), seen))
-	return dst
-}
-
-func cloneStringPtr(s *string) *string {
-	if s == nil {
-		return nil
-	}
-	cp := *s
-	return &cp
-}
-
-func cloneBytes(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	return append([]byte{}, b...)
 }
 
 func cloneLogprobs(logprobs *Logprobs) *Logprobs {

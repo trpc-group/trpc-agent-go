@@ -646,8 +646,7 @@ func emitFunctionResponseEventAndWait(
 		// fail-closed policy before handing the event to Runner so detached
 		// deadline persistence retains them even after invocation cleanup.
 		persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
-		deadlineEvent := functionResponseEvent.Clone()
-		deadlineEvent.ID = functionResponseEvent.ID
+		deadlineEvent := steer.CloneEventPreservingID(functionResponseEvent)
 		var err error
 		if tracker != nil {
 			err = tracker.EmitAndWait(

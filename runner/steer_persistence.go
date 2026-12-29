@@ -47,16 +47,7 @@ type pluginCoordRecord struct {
 }
 
 func cloneEventPreservingID(evt *event.Event) *event.Event {
-	if evt == nil {
-		return nil
-	}
-	cloned := evt.Clone()
-	cloned.ID = evt.ID
-	if evt.ParentMetadata != nil {
-		meta := *evt.ParentMetadata
-		cloned.ParentMetadata = &meta
-	}
-	return cloned
+	return steer.CloneEventPreservingID(evt)
 }
 
 // claimPlugin ensures OnEvent plugins execute at most once per logical event

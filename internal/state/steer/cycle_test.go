@@ -11,6 +11,7 @@ package steer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -354,7 +356,7 @@ func TestInitialInputVerifierAndAgentSupportAndCloneEdgeCases(t *testing.T) {
 		}},
 		ProviderData: &model.ProviderData{Protocol: "proto", Model: "m", Payload: payload},
 	}
-	cloned := cloneMessage(msg)
+	cloned := CloneMessage(msg)
 	args[0] = 'X'
 	idx = 9
 	payload[0] = 'Z'
@@ -366,4 +368,179 @@ func TestInitialInputVerifierAndAgentSupportAndCloneEdgeCases(t *testing.T) {
 	require.Equal(t, 2, *cloned.ToolCalls[0].Index)
 	require.Equal(t, "v", cloned.ToolCalls[0].ExtraFields["k"])
 	require.Equal(t, `{"p":true}`, string(cloned.ProviderData.Payload))
+}
+
+func TestCloneResponseAndEventIsolation(t *testing.T) {
+	require.Nil(t, CloneResponse(nil))
+	require.Nil(t, CloneResponseError(nil))
+	require.Nil(t, CloneEventPreservingID(nil))
+	require.Nil(t, cloneExtraFields(nil))
+	require.Nil(t, cloneExtraFieldsMap(nil, nil))
+
+	// Nil vs empty Choices preservation.
+	nilChoices := CloneResponse(&model.Response{ID: "nil-choices", Done: true})
+	require.Nil(t, nilChoices.Choices)
+	emptyChoices := CloneResponse(&model.Response{ID: "empty-choices", Choices: []model.Choice{}, Done: true})
+	require.NotNil(t, emptyChoices.Choices)
+	require.Empty(t, emptyChoices.Choices)
+
+	// Container ExtraFields deep copy + typed nil + cycle + opaque struct/mutex preservation.
+	type lockedState struct {
+		mu    sync.Mutex
+		Label string
+	}
+	lockedPtr := &lockedState{Label: "keep-ref"}
+	cyclicMap := map[string]any{"name": "cycle"}
+	cyclicMap["self"] = cyclicMap
+	cyclicAny := make([]any, 1)
+	cyclicAny[0] = cyclicAny
+	type strMap map[string]string
+	sm := strMap{"a": "1"}
+	var nilStrMap strMap
+	sharedMap := strMap{"x": "y"}
+	sharedSlice := []int{3, 4}
+	var nilRaw json.RawMessage
+	var nilBytes []byte
+	var nilStrings []string
+	var nilAny []any
+	var nilInts []int
+	arrWithSlice := [2][]int{{1, 2}, {3, 4}}
+	arrPlain := [2]int{7, 8}
+	var nilIfaceSlice = []any{nil, "s"}
+
+	extra := map[string]any{
+		"nilVal":        nil,
+		"score":         0.5,
+		"raw":           json.RawMessage(`{"k":1}`),
+		"nilRaw":        nilRaw,
+		"bytes":         []byte("opaque"),
+		"nilBytes":      nilBytes,
+		"tags":          []string{"a", "b"},
+		"emptyTags":     []string{},
+		"nilTags":       nilStrings,
+		"emptyAny":      []any{},
+		"nilAny":        nilAny,
+		"nilIface":      nilIfaceSlice,
+		"cyclicMap":     cyclicMap,
+		"cyclicAny":     cyclicAny,
+		"strMap":        sm,
+		"nilStrMap":     nilStrMap,
+		"sharedMap1":    sharedMap,
+		"sharedMap2":    sharedMap,
+		"sharedSlice1":  sharedSlice,
+		"sharedSlice2":  sharedSlice,
+		"emptyInts":     make([]int, 0),
+		"nilInts":       nilInts,
+		"arrWithSlice":  arrWithSlice,
+		"arrPlain":      arrPlain,
+		"lockedPtr":     lockedPtr,
+		"nestedTypedIn": map[string][]int{"k": {9}},
+	}
+	reason := "tool_calls"
+	param := "p1"
+	code := "c1"
+	rsp := &model.Response{
+		ID:   "resp-1",
+		Done: true,
+		Choices: []model.Choice{{
+			FinishReason: &reason,
+			Message: model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{{
+					ID:          "tc-1",
+					Type:        "function",
+					Function:    model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{"x":1}`)},
+					ExtraFields: extra,
+				}},
+			},
+		}},
+		Error: &model.ResponseError{
+			Type:    model.ErrorTypeAPIError,
+			Message: "err",
+			Param:   &param,
+			Code:    &code,
+		},
+	}
+
+	cloned := CloneResponse(rsp)
+	// Mutate clone and verify original stays untouched.
+	*cloned.Choices[0].FinishReason = "stop"
+	*cloned.Error.Param = "p2"
+	*cloned.Error.Code = "c2"
+	cloned.Choices[0].Message.ToolCalls[0].Function.Arguments[0] = 'X'
+	got := cloned.Choices[0].Message.ToolCalls[0].ExtraFields
+	got["raw"].(json.RawMessage)[0] = 'X'
+	got["bytes"].([]byte)[0] = 'X'
+	got["tags"].([]string)[0] = "z"
+	got["cyclicMap"].(map[string]any)["name"] = "changed"
+	got["strMap"].(strMap)["a"] = "2"
+	got["sharedSlice1"].([]int)[0] = 99
+	got["arrWithSlice"].([2][]int)[0][0] = 88
+	got["nestedTypedIn"].(map[string][]int)["k"][0] = 77
+
+	require.Equal(t, "tool_calls", *rsp.Choices[0].FinishReason)
+	require.Equal(t, "p1", *rsp.Error.Param)
+	require.Equal(t, "c1", *rsp.Error.Code)
+	require.Equal(t, `{"x":1}`, string(rsp.Choices[0].Message.ToolCalls[0].Function.Arguments))
+	require.Equal(t, `{"k":1}`, string(extra["raw"].(json.RawMessage)))
+	require.Equal(t, []byte("opaque"), extra["bytes"].([]byte))
+	require.Equal(t, []string{"a", "b"}, extra["tags"].([]string))
+	require.Equal(t, "cycle", cyclicMap["name"])
+	require.Equal(t, "1", sm["a"])
+	require.Equal(t, 3, sharedSlice[0])
+	require.Equal(t, 1, arrWithSlice[0][0])
+	require.Equal(t, 9, extra["nestedTypedIn"].(map[string][]int)["k"][0])
+	// Opaque pointer with sync.Mutex must be preserved by reference.
+	require.Same(t, lockedPtr, got["lockedPtr"].(*lockedState))
+	// Typed nil containers preserved.
+	gotNilTags, ok := got["nilTags"].([]string)
+	require.True(t, ok)
+	require.Nil(t, gotNilTags)
+	gotNilMap, ok := got["nilStrMap"].(strMap)
+	require.True(t, ok)
+	require.Nil(t, gotNilMap)
+	gotNilInts, ok := got["nilInts"].([]int)
+	require.True(t, ok)
+	require.Nil(t, gotNilInts)
+	require.Empty(t, got["emptyInts"].([]int))
+	require.Equal(t, [2]int{7, 8}, got["arrPlain"].([2]int))
+
+	// CloneEventPreservingID preserves ID, deep-clones Response, and clones ParentMetadata.
+	evt := event.NewResponseEvent("inv-1", "a", rsp)
+	evt.ID = "evt-keep"
+	evt.ParentMetadata = &event.ParentInvocationMetadata{TriggerName: "root"}
+	clonedEvt := CloneEventPreservingID(evt)
+	require.Equal(t, "evt-keep", clonedEvt.ID)
+	require.NotSame(t, evt.ParentMetadata, clonedEvt.ParentMetadata)
+	clonedEvt.ParentMetadata.TriggerName = "mut"
+	require.Equal(t, "root", evt.ParentMetadata.TriggerName)
+	clonedEvt.Response.Choices[0].Message.ToolCalls[0].Function.Arguments[0] = 'Z'
+	require.Equal(t, `{"x":1}`, string(evt.Response.Choices[0].Message.ToolCalls[0].Function.Arguments))
+}
+
+func BenchmarkCloneResponse(b *testing.B) {
+	rsp := &model.Response{
+		ID:     "resp-bench",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Message: model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{{
+					ID:       "call-1",
+					Type:     "function",
+					Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{"city":"shenzhen"}`)},
+					ExtraFields: map[string]any{
+						"score":  0.95,
+						"tags":   []string{"a", "b"},
+						"nested": map[string]any{"k": "v", "ids": []any{1.0, 2.0}},
+					},
+				}},
+			},
+		}},
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = CloneResponse(rsp)
+	}
 }

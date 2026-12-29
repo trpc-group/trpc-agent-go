@@ -74,7 +74,7 @@ func (q *Queue) Enqueue(message model.Message) bool {
 		return false
 	}
 
-	cloned := cloneMessage(message)
+	cloned := CloneMessage(message)
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()

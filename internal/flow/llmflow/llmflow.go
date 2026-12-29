@@ -1529,14 +1529,14 @@ func (p *streamingResponseProcessor) emitLLMResponse(
 	traceDetails bool,
 ) (*event.Event, string) {
 	emittedResponse := response
-	if response != nil && !response.IsPartial {
-		// Isolate the emitted event copy from Flow's accepted response snapshot
-		// so downstream OnEvent plugins cannot mutate tool arguments or exit
-		// decisions before Flow dispatches tools and evaluates loop termination.
-		emittedResponse = response.Clone()
-		if response.Choices == nil {
-			emittedResponse.Choices = nil
-		}
+	if response != nil && !response.IsPartial && steer.Enabled(p.invocation) {
+		// In active steering mode, Runner processes OnEvent plugins and
+		// persistence synchronously before Flow dispatches tools and evaluates
+		// loop termination. Isolate the emitted copy from Flow's accepted
+		// response snapshot so display/redaction mutations never alter
+		// executed tool arguments or exit decisions, while leaving default
+		// mode untouched.
+		emittedResponse = steer.CloneResponse(response)
 	}
 	llmResponseEvent := p.flow.createLLMResponseEvent(
 		eventInvocation,

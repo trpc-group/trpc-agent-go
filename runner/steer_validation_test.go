@@ -1651,101 +1651,115 @@ func TestRunner_InterruptInFlightRedactionHandsOffSnapshotToB1Fallback(t *testin
 }
 
 func TestRunner_DefaultModePreservesToolCallExtraFieldsTypes(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	for _, active := range []bool{false, true} {
+		active := active
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
 
-	var extra map[string]any
-	require.NoError(t, json.Unmarshal([]byte(`{"score":0.5}`), &extra))
-	extra["bytes"] = []byte("opaque")
-	extra["tags"] = []string{"a", "b"}
-	extra["emptyTags"] = []string{}
-	extra["nilTags"] = []string(nil)
+			var extra map[string]any
+			require.NoError(t, json.Unmarshal([]byte(`{"score":0.5}`), &extra))
+			extra["bytes"] = []byte("opaque")
+			extra["tags"] = []string{"a", "b"}
+			extra["emptyTags"] = []string{}
+			extra["nilTags"] = []string(nil)
 
-	m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
-		return func(y func(*model.Response) bool) {
-			if n == 1 {
-				msg := model.NewAssistantMessage("")
-				msg.ToolCalls = []model.ToolCall{{
-					ID:          "tc-1",
-					Type:        "function",
-					Function:    model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
-					ExtraFields: extra,
-				}}
-				y(&model.Response{ID: "call-1", Done: true, Choices: []model.Choice{{Message: msg}}})
-				return
+			m := &interruptTestModel{generate: func(_ context.Context, n int) model.Seq[*model.Response] {
+				return func(y func(*model.Response) bool) {
+					if n == 1 {
+						msg := model.NewAssistantMessage("")
+						msg.ToolCalls = []model.ToolCall{{
+							ID:          "tc-1",
+							Type:        "function",
+							Function:    model.FunctionDefinitionParam{Name: "work", Arguments: []byte(`{}`)},
+							ExtraFields: extra,
+						}}
+						y(&model.Response{ID: "call-1", Done: true, Choices: []model.Choice{{Message: msg}}})
+						return
+					}
+					y(interruptFinal("done", "ok"))
+				}
+			}}
+
+			var pluginChecked, clientChecked bool
+			var workCalls atomic.Int32
+			p := &testPlugin{name: "extra-observer", reg: func(reg *plugin.Registry) {
+				reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.IsToolCallResponse() {
+						f := e.Choices[0].Message.ToolCalls[0].ExtraFields
+						score, ok := f["score"].(float64)
+						require.True(t, ok, "OnEvent score type=%T", f["score"])
+						require.Equal(t, 0.5, score)
+						raw, ok := f["bytes"].([]byte)
+						require.True(t, ok, "OnEvent bytes type=%T", f["bytes"])
+						require.Equal(t, []byte("opaque"), raw)
+						tags, ok := f["tags"].([]string)
+						require.True(t, ok, "OnEvent tags type=%T", f["tags"])
+						require.Equal(t, []string{"a", "b"}, tags)
+						emptyTags, ok := f["emptyTags"].([]string)
+						require.True(t, ok, "OnEvent emptyTags type=%T", f["emptyTags"])
+						require.NotNil(t, emptyTags)
+						require.Empty(t, emptyTags)
+						nilTags, ok := f["nilTags"].([]string)
+						require.True(t, ok, "OnEvent nilTags type=%T", f["nilTags"])
+						require.Nil(t, nilTags)
+						if active {
+							// Active mode clones emitted responses so in-place OnEvent
+							// redaction must not mutate the model's original ExtraFields.
+							raw[0] = 'X'
+							tags[0] = "z"
+						}
+						pluginChecked = true
+					}
+					return e, nil
+				})
+			}}
+
+			ag := llmagent.New(
+				"a",
+				llmagent.WithModel(m),
+				llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &workCalls)}),
+				llmagent.WithInterruptOnUserMessage(active),
+			)
+			r := NewRunner("app-extra", ag, WithPlugins(p))
+			defer r.Close()
+
+			ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
+			require.NoError(t, err)
+			for _, e := range interruptRead(t, ctx, ch, nil) {
+				if e.IsToolCallResponse() {
+					f := e.Choices[0].Message.ToolCalls[0].ExtraFields
+					score, ok := f["score"].(float64)
+					require.True(t, ok, "client score type=%T", f["score"])
+					require.Equal(t, 0.5, score)
+					raw, ok := f["bytes"].([]byte)
+					require.True(t, ok, "client bytes type=%T", f["bytes"])
+					tags, ok := f["tags"].([]string)
+					require.True(t, ok, "client tags type=%T", f["tags"])
+					if active {
+						require.Equal(t, []byte("Xpaque"), raw)
+						require.Equal(t, []string{"z", "b"}, tags)
+					} else {
+						require.Equal(t, []byte("opaque"), raw)
+						require.Equal(t, []string{"a", "b"}, tags)
+					}
+					emptyTags, ok := f["emptyTags"].([]string)
+					require.True(t, ok, "client emptyTags type=%T", f["emptyTags"])
+					require.NotNil(t, emptyTags)
+					require.Empty(t, emptyTags)
+					nilTags, ok := f["nilTags"].([]string)
+					require.True(t, ok, "client nilTags type=%T", f["nilTags"])
+					require.Nil(t, nilTags)
+					clientChecked = true
+				}
 			}
-			y(interruptFinal("done", "ok"))
-		}
-	}}
-
-	var pluginChecked, clientChecked bool
-	var workCalls atomic.Int32
-	p := &testPlugin{name: "extra-observer", reg: func(reg *plugin.Registry) {
-		reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
-			if e.IsToolCallResponse() {
-				f := e.Choices[0].Message.ToolCalls[0].ExtraFields
-				score, ok := f["score"].(float64)
-				require.True(t, ok, "OnEvent score type=%T", f["score"])
-				require.Equal(t, 0.5, score)
-				raw, ok := f["bytes"].([]byte)
-				require.True(t, ok, "OnEvent bytes type=%T", f["bytes"])
-				require.Equal(t, []byte("opaque"), raw)
-				raw[0] = 'X'
-				tags, ok := f["tags"].([]string)
-				require.True(t, ok, "OnEvent tags type=%T", f["tags"])
-				require.Equal(t, []string{"a", "b"}, tags)
-				tags[0] = "z"
-				emptyTags, ok := f["emptyTags"].([]string)
-				require.True(t, ok, "OnEvent emptyTags type=%T", f["emptyTags"])
-				require.NotNil(t, emptyTags)
-				require.Empty(t, emptyTags)
-				nilTags, ok := f["nilTags"].([]string)
-				require.True(t, ok, "OnEvent nilTags type=%T", f["nilTags"])
-				require.Nil(t, nilTags)
-				pluginChecked = true
-			}
-			return e, nil
+			require.True(t, pluginChecked)
+			require.True(t, clientChecked)
+			require.EqualValues(t, 1, workCalls.Load())
+			require.Equal(t, []byte("opaque"), extra["bytes"].([]byte))
+			require.Equal(t, []string{"a", "b"}, extra["tags"].([]string))
 		})
-	}}
-
-	ag := llmagent.New(
-		"a",
-		llmagent.WithModel(m),
-		llmagent.WithTools([]tool.Tool{newSteerValidationCountTool("work", &workCalls)}),
-	)
-	r := NewRunner("app-default-extra", ag, WithPlugins(p))
-	defer r.Close()
-
-	ch, err := r.Run(ctx, "u1", "s1", model.NewUserMessage("Q1"))
-	require.NoError(t, err)
-	for _, e := range interruptRead(t, ctx, ch, nil) {
-		if e.IsToolCallResponse() {
-			f := e.Choices[0].Message.ToolCalls[0].ExtraFields
-			score, ok := f["score"].(float64)
-			require.True(t, ok, "client score type=%T", f["score"])
-			require.Equal(t, 0.5, score)
-			raw, ok := f["bytes"].([]byte)
-			require.True(t, ok, "client bytes type=%T", f["bytes"])
-			require.Equal(t, []byte("Xpaque"), raw)
-			tags, ok := f["tags"].([]string)
-			require.True(t, ok, "client tags type=%T", f["tags"])
-			require.Equal(t, []string{"z", "b"}, tags)
-			emptyTags, ok := f["emptyTags"].([]string)
-			require.True(t, ok, "client emptyTags type=%T", f["emptyTags"])
-			require.NotNil(t, emptyTags)
-			require.Empty(t, emptyTags)
-			nilTags, ok := f["nilTags"].([]string)
-			require.True(t, ok, "client nilTags type=%T", f["nilTags"])
-			require.Nil(t, nilTags)
-			clientChecked = true
-		}
 	}
-	require.True(t, pluginChecked)
-	require.True(t, clientChecked)
-	require.EqualValues(t, 1, workCalls.Load())
-	// Original model ExtraFields must remain untouched after OnEvent mutations.
-	require.Equal(t, []byte("opaque"), extra["bytes"].([]byte))
-	require.Equal(t, []string{"a", "b"}, extra["tags"].([]string))
 }
 
 type directErrSteerValidationModel struct {

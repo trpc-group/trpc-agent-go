@@ -44,11 +44,7 @@ func newModelResponseError(resp *model.Response) error {
 	if resp == nil || resp.Error == nil {
 		return nil
 	}
-	cloned := resp.Clone()
-	if cloned == nil || cloned.Error == nil {
-		return nil
-	}
-	return &modelResponseError{respErr: cloned.Error}
+	return &modelResponseError{respErr: steer.CloneResponseError(resp.Error)}
 }
 
 func (e *modelResponseError) Error() string {
@@ -710,8 +706,8 @@ func (f *Flow) handleRunStepError(
 			modelErr.respErr.Type,
 			modelErr.respErr.Message,
 		)
-		if cloned := (&model.Response{Error: modelErr.respErr}).Clone(); cloned != nil && cloned.Error != nil {
-			errorEvent.Response.Error = cloned.Error
+		if cloned := steer.CloneResponseError(modelErr.respErr); cloned != nil {
+			errorEvent.Response.Error = cloned
 		}
 		log.ErrorfContext(
 			ctx,

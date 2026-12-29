@@ -1544,7 +1544,7 @@ func (sr *steerEventReceipt) verifyStoredHistory(
 	}
 	var verifiedUserMsg *model.Message
 	if matched != nil && sr.isQueuedUserMessage && len(matched.Choices) > 0 {
-		msg := cloneModelMessage(matched.Choices[0].Message)
+		msg := steer.CloneMessage(matched.Choices[0].Message)
 		verifiedUserMsg = &msg
 	}
 	targetSession.EventMu.RUnlock()
@@ -1567,13 +1567,6 @@ func (sr *steerEventReceipt) verifyStoredHistory(
 		return *verifiedUserMsg, nil
 	}
 	return nil, nil
-}
-
-func cloneModelMessage(msg model.Message) model.Message {
-	cloned := (&model.Response{
-		Choices: []model.Choice{{Message: msg}},
-	}).Clone()
-	return cloned.Choices[0].Message
 }
 
 func (r *runner) applySteerPluginFailureOutcome(
