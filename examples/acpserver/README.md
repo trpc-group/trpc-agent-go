@@ -6,8 +6,9 @@ agent over line-delimited JSON-RPC on standard input and output.
 ## Examples
 
 - [`mcp/`](mcp/) shows an ACP client starting an ACP server with a
-  session-scoped stdio MCP server. The example client launches the ACP server
-  and the MCP server so the complete tool-call flow runs with one command.
+  session-scoped stdio MCP server and HTTP MCP server in the same session. The
+  example client launches the ACP server and both MCP servers so the complete
+  tool-call flow runs with one command.
 - [`clientfiles/`](clientfiles/) shows ACP client file reads and writes. The
   client advertises filesystem capabilities, handles permission requests, and
   verifies a file copied through the ACP file tools.
@@ -47,7 +48,7 @@ The adapter supports:
 - tool-call start/completion updates
 - prompt usage and stop reasons
 - session cancellation
-- session-scoped stdio MCP servers
+- session-scoped stdio and HTTP MCP servers
 - optional ACP client file reads and writes
 
 ACP client file reads and writes are disabled by default. Enable them
@@ -65,8 +66,8 @@ The tools are injected only when the client also advertises the corresponding
 `fs.readTextFile` or `fs.writeTextFile` capability. Enabling a capability on
 the server when the client does not advertise it logs a warning and exposes no
 corresponding tool. Writes request ACP permission before calling the client.
-Session load/list/resume, terminal callbacks, image/audio prompts, and HTTP/SSE
-MCP remain unsupported.
+Session load/list/resume, terminal callbacks, image/audio prompts, SSE MCP,
+and ACP-based MCP remain unsupported.
 
 Client file reads default to `line=1` and `limit=2000`. Explicit values must be
 positive. `line` has no upper cap because it is a pagination cursor; `limit` is

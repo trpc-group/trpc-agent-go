@@ -12,13 +12,18 @@ package recall
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/artifact"
+	artifactinmemory "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	sessionext "trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -1222,4 +1227,542 @@ func TestNormalizeWindowSize_PreservesExplicitZeroSide(t *testing.T) {
 	before, after = normalizeWindowSize(3, 0)
 	assert.Equal(t, 3, before)
 	assert.Equal(t, 0, after)
+}
+
+func historyEvent(id string, messages ...model.Message) event.Event {
+	evt := event.Event{ID: id, Response: &model.Response{Done: true}}
+	for _, msg := range messages {
+		evt.Choices = append(evt.Choices, model.Choice{Message: msg})
+	}
+	return evt
+}
+
+func historyContext(t *testing.T, events ...event.Event) (context.Context, *mockSessionService) {
+	t.Helper()
+	ctx := context.Background()
+	svc := sessioninmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	sess, err := svc.CreateSession(ctx, session.Key{AppName: "app", UserID: "user", SessionID: "sess"}, nil)
+	require.NoError(t, err)
+	for i := range events {
+		require.NoError(t, svc.AppendEvent(ctx, sess, &events[i]))
+	}
+	mock := &mockSessionService{
+		Service: svc,
+		windowFunc: func(req session.EventWindowRequest) (*session.EventWindow, error) {
+			return svc.GetEventWindow(ctx, req)
+		},
+	}
+	return agent.NewInvocationContext(ctx, &agent.Invocation{Session: sess, SessionService: mock}), mock
+}
+
+func loadHistory(t *testing.T, ctx context.Context, req LoadSessionRequest) []LoadedSessionMessage {
+	t.Helper()
+	args, err := json.Marshal(req)
+	require.NoError(t, err)
+	result, err := NewLoadTool().Call(ctx, args)
+	require.NoError(t, err)
+	return result.(*LoadSessionResponse).Messages
+}
+
+func searchHistory(t *testing.T, ctx context.Context, query string, topK int) []SearchSessionHit {
+	t.Helper()
+	args, err := json.Marshal(SearchSessionRequest{Scope: ScopeCurrentSession, Query: query, TopK: topK})
+	require.NoError(t, err)
+	result, err := NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+	return result.(*SearchSessionResponse).Results
+}
+
+func TestLoadTool_ParallelToolResults(t *testing.T) {
+	ctx, _ := historyContext(t,
+		historyEvent("question", model.NewUserMessage("run both")),
+		historyEvent("tools",
+			model.NewToolMessage("a", "first", "alpha"),
+			model.NewToolMessage("b", "second", "0123456789"),
+		),
+	)
+	all := loadHistory(t, ctx, LoadSessionRequest{EventID: "tools", After: 1})
+	require.Len(t, all, 2)
+	assert.Equal(t, "first: alpha", all[0].Content)
+	assert.Equal(t, "a", all[0].ToolCallID)
+	assert.Equal(t, "second: 0123456789", all[1].Content)
+	assert.Equal(t, "b", all[1].ToolCallID)
+
+	for _, id := range []string{"tools", ""} {
+		got := loadHistory(t, ctx, LoadSessionRequest{
+			EventID: id, ToolCallID: "b", After: 1, ContentOffset: 3, ContentLimit: 4,
+		})
+		require.Len(t, got, 1)
+		assert.Equal(t, "tools", got[0].EventID)
+		assert.Equal(t, "3456", got[0].Content)
+		assert.Equal(t, 10, got[0].ContentBytes)
+		assert.Equal(t, 4, got[0].ReturnedBytes)
+		assert.True(t, got[0].ContentTruncated)
+	}
+
+	hits := searchHistory(t, ctx, "0123456789", 1)
+	require.Len(t, hits, 1)
+	hit := hits[0]
+	assert.Equal(t, model.RoleTool, hit.Role)
+	assert.Empty(t, hit.ToolCallID)
+	assert.Empty(t, hit.ToolName)
+	assert.Equal(t, 15, hit.ContentBytes)
+	assert.Contains(t, hit.Snippet, "[match] tool: first: alpha\n[match] tool: second: 0123456789")
+	require.Len(t, hit.Context, 3)
+	assert.Equal(t, all, hit.Context[1:])
+}
+
+func TestLoadTool_AmbiguousContinuation(t *testing.T) {
+	ctx, _ := historyContext(t, historyEvent("tools",
+		model.NewToolMessage("a", "report", "abcdefghij"),
+		model.NewToolMessage("a", "report", "0123456789"),
+	))
+	preview := loadHistory(t, ctx, LoadSessionRequest{EventID: "tools", ContentLimit: 8})
+	require.Len(t, preview, 2)
+	assert.Equal(t, "abcd", preview[0].Content)
+	assert.Equal(t, "0123", preview[1].Content)
+	_, err := NewLoadTool().Call(ctx, []byte(`{"event_id":"tools","tool_call_id":"a","content_offset":4}`))
+	require.ErrorContains(t, err, "ambiguous")
+}
+
+func TestLoadAndSearchTool_ImageCaption(t *testing.T) {
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "Image sample"}
+	ctx, _ := historyContext(t,
+		historyEvent("question", model.NewUserMessage("run both")),
+		historyEvent("tools", caption,
+			model.NewToolMessage("a", "image", "abcdefghij"),
+			model.NewToolMessage("b", "other", ""),
+			model.Message{Role: model.RoleUser, ToolID: "b", Content: "unavailable"}),
+	)
+	hits := searchHistory(t, ctx, "sample", 1)
+	require.Len(t, hits, 1)
+	hit := hits[0]
+	assert.Equal(t, "a", hit.ToolCallID)
+	assert.Equal(t, 10, hit.ContentBytes)
+	assert.NotContains(t, hit.Snippet, "sample")
+	require.Len(t, hit.Context, 2)
+	assert.Equal(t, "image: abcdefghij", hit.Context[1].Content)
+	assert.Empty(t, searchHistory(t, ctx, "unavailable", 1))
+
+	preview := loadHistory(t, ctx, LoadSessionRequest{EventID: hit.EventID, After: 1, ContentLimit: 4})
+	require.Len(t, preview, 1)
+	assert.Equal(t, "abcd", preview[0].Content)
+	next := loadHistory(t, ctx, LoadSessionRequest{
+		EventID: hit.EventID, ToolCallID: preview[0].ToolCallID, Before: 1,
+		ContentOffset: preview[0].ReturnedBytes, ContentLimit: 4,
+	})
+	require.Len(t, next, 2)
+	assert.Equal(t, "question", next[0].EventID)
+	assert.Equal(t, "efgh", next[1].Content)
+	assert.Equal(t, preview[0].ContentBytes, next[1].ContentBytes)
+
+	_, err := NewLoadTool().Call(ctx, []byte(`{"event_id":"tools","tool_call_id":"b","before":1}`))
+	require.ErrorContains(t, err, `tool_call_id "b"`)
+	assert.ErrorContains(t, err, "tools")
+}
+
+func TestLoadTool_SkipsEmptyToolNeighborsWithCaptions(t *testing.T) {
+	ctx, svc := historyContext(t,
+		historyEvent("question", model.NewUserMessage("What is in the picture?")),
+		historyEvent("empty", model.NewToolMessage("a", "image", ""),
+			model.Message{Role: model.RoleUser, ToolID: "a", Content: "Image sample"}),
+		historyEvent("answer", model.NewAssistantMessage("A cat.")),
+	)
+	read := svc.windowFunc
+	var calls int
+	svc.windowFunc = func(req session.EventWindowRequest) (*session.EventWindow, error) {
+		calls++
+		return read(req)
+	}
+	for _, req := range []LoadSessionRequest{{EventID: "question", After: 1}, {EventID: "answer", Before: 1}} {
+		calls = 0
+		got := loadHistory(t, ctx, req)
+		require.Len(t, got, 2)
+		assert.Equal(t, "question", got[0].EventID)
+		assert.Equal(t, "answer", got[1].EventID)
+		assert.Equal(t, 1, calls)
+	}
+	calls = 0
+	hits := searchHistory(t, ctx, "cat", 1)
+	require.Len(t, hits, 1)
+	require.Len(t, hits[0].Context, 2)
+	assert.Equal(t, 1, calls)
+	assert.Contains(t, hits[0].Snippet, "What is in the picture?")
+	_, err := NewLoadTool().Call(ctx, []byte(`{"event_id":"empty","before":1}`))
+	require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+}
+
+func TestLoadAndSearchTool_AlternativeAnswers(t *testing.T) {
+	for _, second := range []model.Message{
+		model.NewAssistantMessage("alternative"),
+		model.NewToolMessage("a", "image", " "),
+	} {
+		ctx, _ := historyContext(t, historyEvent("question", model.NewUserMessage("reply")),
+			historyEvent("answer", model.NewAssistantMessage("original"), second))
+		messages := loadHistory(t, ctx, LoadSessionRequest{EventID: "answer", After: 1})
+		require.Len(t, messages, 1)
+		assert.Equal(t, model.RoleAssistant, messages[0].Role)
+		assert.Equal(t, "original", messages[0].Content)
+		assert.Empty(t, searchHistory(t, ctx, "alternative", 1))
+		hits := searchHistory(t, ctx, "original", 1)
+		require.Len(t, hits, 1)
+		require.Len(t, hits[0].Context, 2)
+		assert.Equal(t, messages[0], hits[0].Context[1])
+		assert.Equal(t, "user: reply\n[match] assistant: original", hits[0].Snippet)
+	}
+}
+
+func TestSearchTool_ParallelToolResultsWithoutWindow(t *testing.T) {
+	ctx, svc := historyContext(t)
+	for i, id := range []string{"one", "two", "three"} {
+		svc.searchResults = append(svc.searchResults, session.EventSearchResult{
+			Event: historyEvent(id, model.NewToolMessage("a", "first", "alpha"),
+				model.NewToolMessage("b", "second", "beta")),
+			Text: "alpha", Score: 1 - float64(i)/10,
+		})
+	}
+	var windows []string
+	svc.windowFunc = func(req session.EventWindowRequest) (*session.EventWindow, error) {
+		windows = append(windows, req.AnchorEventID)
+		return nil, session.ErrEventWindowAnchorNotFound
+	}
+	hits := searchHistory(t, ctx, "alpha", 3)
+	require.Len(t, hits, 3)
+	assert.Equal(t, []string{"one", "two"}, windows)
+	for _, hit := range hits {
+		assert.Empty(t, hit.Context)
+		assert.Equal(t, "[match] tool: first: alpha\n[match] tool: second: beta", hit.Snippet)
+		assert.False(t, hit.ContentTruncated)
+	}
+}
+
+func TestSearchTool_SkipsIndexedCaptionWithoutToolBody(t *testing.T) {
+	ctx, svc := historyContext(t, historyEvent("question", model.NewUserMessage("find image")),
+		historyEvent("valid", model.NewToolMessage("b", "other", "sample payload")))
+	part1, part2 := "Image", "sample"
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", ContentParts: []model.ContentPart{
+		{Type: model.ContentTypeText, Text: &part1}, {Type: model.ContentTypeText, Text: &part2},
+	}}
+	for _, tc := range []struct {
+		body, sibling, indexed, want string
+	}{
+		{"", "bravo", "Image sample", "valid"},
+		{"", "Image sample", "Image sample", "indexed"},
+		{"", "bravo", "other: bravo", "indexed"},
+		{"payload", "bravo", "Image sample", "indexed"},
+	} {
+		svc.searchResults = []session.EventSearchResult{{
+			Event: historyEvent("indexed", caption, model.NewToolMessage("a", "image", tc.body),
+				model.NewToolMessage("b", "other", tc.sibling)),
+			Text: tc.indexed, Role: model.RoleTool,
+		}}
+		hits := searchHistory(t, ctx, "sample", 1)
+		require.Len(t, hits, 1)
+		assert.Equal(t, tc.want, hits[0].EventID)
+	}
+
+	imageOnly := model.Message{Role: model.RoleUser, ToolID: "a", ContentParts: []model.ContentPart{
+		{Type: model.ContentTypeImage, Image: &model.Image{Format: "png", Data: []byte("png")}},
+	}}
+	svc.searchResults = []session.EventSearchResult{{
+		Event: historyEvent("indexed-empty-text", imageOnly, model.NewToolMessage("a", "image", ""),
+			model.NewToolMessage("b", "other", "bravo")),
+		Role: model.RoleTool,
+	}}
+	hits := searchHistory(t, ctx, "bravo", 1)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "indexed-empty-text", hits[0].EventID)
+}
+
+func TestParallelToolBudgets(t *testing.T) {
+	large := model.NewToolMessage("a", "report", strings.Repeat("x", 1<<20))
+	short := model.NewToolMessage("b", "note", "ok")
+	for _, pair := range [][]model.Message{{large, short}, {short, large}} {
+		ctx, _ := historyContext(t,
+			historyEvent("pair", pair...),
+			historyEvent("target", model.NewToolMessage("c", "result", strings.Repeat("z", 8192))),
+		)
+		got := loadHistory(t, ctx, LoadSessionRequest{
+			EventID: "target", ToolCallID: "c", Before: 1, ContentOffset: 20, ContentLimit: 6000,
+		})
+		require.Len(t, got, 3)
+		assert.Equal(t, 6000, got[2].ReturnedBytes)
+		assert.Equal(t, 20, got[2].ContentOffset)
+		assert.Equal(t, toolPreviewBudget, got[0].ReturnedBytes+got[1].ReturnedBytes)
+
+		preview := loadHistory(t, ctx, LoadSessionRequest{EventID: "pair", Before: 1, ContentLimit: 8})
+		require.Len(t, preview, 2)
+		for i, msg := range pair {
+			assert.Equal(t, msg.ToolID, preview[i].ToolCallID)
+			assert.Equal(t, len(msg.Content), preview[i].ContentBytes)
+			if msg.ToolID == "b" {
+				assert.Equal(t, "note: ok", preview[i].Content)
+				assert.Equal(t, 2, preview[i].ReturnedBytes)
+			} else {
+				assert.Equal(t, "xxxxxx", preview[i].Content)
+				assert.True(t, preview[i].ContentTruncated)
+			}
+		}
+	}
+
+	window := &session.EventWindow{AnchorEventID: "pair", Entries: []session.EventWindowEntry{
+		{Event: historyEvent("previous", large)},
+		{Event: historyEvent("pair", short, large)},
+		{Event: historyEvent("answer", model.NewAssistantMessage("done"))},
+	}}
+	ctxMessages := searchResultContext(window)
+	require.Len(t, ctxMessages, 4)
+	assert.Equal(t, toolPreviewBudget, ctxMessages[0].ReturnedBytes+ctxMessages[1].ReturnedBytes+ctxMessages[2].ReturnedBytes)
+	assert.Equal(t, "note: ok", ctxMessages[1].Content)
+	assert.Equal(t, "done", ctxMessages[3].Content)
+
+	window.Entries = []session.EventWindowEntry{{Event: historyEvent("pair",
+		model.NewToolMessage("a", "one", "中文"), model.NewToolMessage("b", "two", "X"))}}
+	tiny := loadedMessagesFromWindow(window, loadContentWindow{AnchorEventID: "pair", Limit: 2})
+	require.Len(t, tiny, 2)
+	assert.Empty(t, tiny[0].Content)
+	assert.True(t, tiny[0].ContentTruncated)
+	assert.Equal(t, "two: X", tiny[1].Content)
+}
+
+func TestSearchTool_SnippetReservesSpaceForMatch(t *testing.T) {
+	body := strings.Repeat("工具输出", 100)
+	window := &session.EventWindow{AnchorEventID: "answer", Entries: []session.EventWindowEntry{
+		{Event: historyEvent("previous", model.NewToolMessage("a", "first", body),
+			model.NewToolMessage("b", "second", body), model.NewToolMessage("c", "third", body))},
+		{Event: historyEvent("answer", model.NewAssistantMessage("target answer"))},
+	}}
+	snippet, truncated := windowSnippetWithTruncation(window)
+	assert.True(t, truncated)
+	assert.True(t, utf8.ValidString(snippet))
+	assert.LessOrEqual(t, utf8.RuneCountInString(snippet), maxSnippetLength)
+	assert.True(t, strings.HasPrefix(snippet, "tool: first: "))
+	assert.True(t, strings.HasSuffix(snippet, "[match] assistant: target answer"))
+}
+
+func TestLoadTool_SchemaDescribesToolCallIDSelection(t *testing.T) {
+	decl := NewLoadTool().Declaration()
+	assert.Contains(t, decl.Description, "event_id and tool_call_id")
+	assert.Contains(t, decl.InputSchema.Properties["event_id"].Description, "tool_call_id")
+	assert.Contains(t, decl.InputSchema.Properties["tool_call_id"].Description, "select a specific tool result")
+}
+
+func TestLoadTool_MissingNeighborImage(t *testing.T) {
+	ctx := context.Background()
+	inner := sessioninmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	artifacts := artifactinmemory.NewService()
+	svc := sessionext.Wrap(inner, artifacts, sessionext.Config{Enabled: true})
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	caption := "What is this?"
+	for _, evt := range []event.Event{
+		historyEvent("picture", model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &caption},
+			{Type: model.ContentTypeImage, Image: &model.Image{Format: "png", Data: []byte("png")}},
+		}}),
+		historyEvent("empty", model.NewToolMessage("a", "image", ""),
+			model.Message{Role: model.RoleUser, ToolID: "a", Content: "Image sample"}),
+		historyEvent("target", model.NewToolMessage("b", "report", "abcdefgh")),
+	} {
+		require.NoError(t, svc.AppendEvent(ctx, sess, &evt))
+	}
+	info := artifact.SessionInfo{AppName: key.AppName, UserID: key.UserID, SessionID: key.SessionID}
+	names, err := artifacts.ListArtifactKeys(ctx, info)
+	require.NoError(t, err)
+	require.Len(t, names, 1)
+	require.NoError(t, artifacts.DeleteArtifact(ctx, info, names[0]))
+
+	_, err = svc.(session.WindowService).GetEventWindow(ctx, session.EventWindowRequest{
+		Key: key, AnchorEventID: "picture",
+	})
+	require.Error(t, err)
+	ctx = agent.NewInvocationContext(ctx, &agent.Invocation{Session: sess, SessionService: svc})
+	got := loadHistory(t, ctx, LoadSessionRequest{EventID: "target", ToolCallID: "b", Before: 1, ContentLimit: 4})
+	require.Len(t, got, 2)
+	assert.Equal(t, caption, got[0].Content)
+	assert.Equal(t, "abcd", got[1].Content)
+}
+
+func TestLoadTool_DoesNotRedirectAnExplicitResult(t *testing.T) {
+	ctx, _ := historyContext(t,
+		historyEvent("question", model.NewUserMessage("run")),
+		historyEvent("empty", model.NewToolMessage("a", "image", ""),
+			model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}),
+		historyEvent("later", model.NewToolMessage("a", "other", "unrelated")),
+	)
+	for _, id := range []string{"empty", "stale"} {
+		args, err := json.Marshal(LoadSessionRequest{EventID: id, ToolCallID: "a"})
+		require.NoError(t, err)
+		_, err = NewLoadTool().Call(ctx, args)
+		require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound)
+	}
+}
+
+func TestLoadTool_FilteredAnchorWithLimitedHistory(t *testing.T) {
+	tool := model.NewToolMessage("a", "image", "")
+	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "caption"}
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	for _, pair := range [][]model.Message{{tool, caption}, {caption, tool}} {
+		ctx, svc := historyContext(t,
+			historyEvent("question", model.NewUserMessage("run")),
+			historyEvent("empty", pair...),
+			historyEvent("follow-up", model.NewUserMessage("next")),
+			historyEvent("later", model.NewToolMessage("a", "other", "unrelated")),
+		)
+		for _, n := range []int{4, 2} {
+			sess, err := svc.GetSession(ctx, key, session.WithEventNum(n))
+			require.NoError(t, err)
+			require.Len(t, sess.Events, n)
+			invCtx := agent.NewInvocationContext(ctx, &agent.Invocation{Session: sess, SessionService: svc})
+			_, err = NewLoadTool().Call(invCtx, []byte(`{"event_id":"empty","tool_call_id":"a"}`))
+			require.ErrorIs(t, err, session.ErrEventWindowAnchorNotFound, "first role %s, history length %d", pair[0].Role, n)
+			got := loadHistory(t, invCtx, LoadSessionRequest{ToolCallID: "a", After: 1})
+			require.Len(t, got, 1)
+			assert.Equal(t, "later", got[0].EventID)
+		}
+	}
+}
+
+func TestAppendToolCaptionText(t *testing.T) {
+	evt := historyEvent("tools",
+		model.NewToolMessage("a", "image", "alpha"),
+		model.Message{Role: model.RoleUser, ToolID: "a", Content: "first"},
+		model.Message{Role: model.RoleUser, ToolID: "a", Content: "  "},
+		model.NewToolMessage("b", "image", ""),
+		model.Message{Role: model.RoleUser, ToolID: "b", Content: "ignore"},
+		model.NewToolMessage("c", "image", "charlie"),
+		model.Message{Role: model.RoleUser, ToolID: "c", Content: "last"},
+	)
+	const text = "image: alpha\nimage: charlie"
+	assert.Equal(t, text+"\nfirst\nlast", appendToolCaptionText(text, model.RoleTool, evt.Choices))
+	assert.Equal(t, text, appendToolCaptionText(text, model.RoleTool, evt.Choices[2:5]))
+}
+
+func TestSearchTool_UnexpandedToolSnippet(t *testing.T) {
+	t.Run("restores full parallel tool results when total fits within budget", func(t *testing.T) {
+		firstBody := strings.Repeat("a", 112) + "KEYWORD"
+		secondBody := strings.Repeat("b", 30)
+		evt := historyEvent("evt-fit",
+			model.NewToolMessage("c1", "first", firstBody),
+			model.NewToolMessage("c2", "second", secondBody),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "[match] tool: first: "+firstBody+"\n[match] tool: second: "+secondBody, snippet)
+		assert.LessOrEqual(t, utf8Len(snippet), maxSnippetLength)
+	})
+
+	t.Run("restores exact 280 rune parallel boundary without truncation", func(t *testing.T) {
+		// 14 ("[match] tool: ") + 3 ("a: ") + 120 = 137; +1 ("\n") + 14 + 3 ("b: ") + 125 = 280.
+		firstBody := strings.Repeat("a", 120)
+		secondBody := strings.Repeat("b", 125)
+		evt := historyEvent("evt-exact",
+			model.NewToolMessage("c1", "a", firstBody),
+			model.NewToolMessage("c2", "b", secondBody),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, maxSnippetLength, utf8Len(snippet))
+		assert.Equal(t, "[match] tool: a: "+firstBody+"\n[match] tool: b: "+secondBody, snippet)
+	})
+
+	t.Run("keeps existing multi-line truncation when parallel tools exceed budget", func(t *testing.T) {
+		evt := historyEvent("evt-over",
+			model.NewToolMessage("c1", "first", strings.Repeat("a", 250)),
+			model.NewToolMessage("c2", "second", strings.Repeat("b", 30)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		want, wantTrunc := windowSnippetWithTruncation(&session.EventWindow{
+			AnchorEventID: evt.ID,
+			Entries:       []session.EventWindowEntry{{Event: evt}},
+		})
+		assert.True(t, truncated)
+		assert.Equal(t, wantTrunc, truncated)
+		assert.Equal(t, want, snippet)
+		assert.Contains(t, snippet, "second: "+strings.Repeat("b", 30))
+	})
+
+	t.Run("does not restore earlier line when a later sibling was dropped", func(t *testing.T) {
+		// Line 0 capped at 96 (110 runes, full would be 114), line 1 is 96 (110),
+		// line 2 is 35 (49) leaving remaining=8>0, line 3 dropped because 8-14<=0.
+		evt := historyEvent("evt-dropped",
+			model.NewToolMessage("c1", "", strings.Repeat("a", 100)),
+			model.NewToolMessage("c2", "", strings.Repeat("b", 96)),
+			model.NewToolMessage("c3", "", strings.Repeat("c", 35)),
+			model.NewToolMessage("c4", "", strings.Repeat("d", 20)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt}, nil)
+		want, wantTrunc := windowSnippetWithTruncation(&session.EventWindow{
+			AnchorEventID: evt.ID,
+			Entries:       []session.EventWindowEntry{{Event: evt}},
+		})
+		assert.True(t, truncated)
+		assert.Equal(t, wantTrunc, truncated)
+		assert.Equal(t, want, snippet)
+	})
+
+	t.Run("single readable tool with caption uses full 280 rune budget", func(t *testing.T) {
+		caption := model.Message{Role: model.RoleUser, ToolID: "c1", Content: "image caption"}
+		body200 := strings.Repeat("x", 200)
+		evt200 := historyEvent("evt-cap-200", caption, model.NewToolMessage("c1", "image", body200))
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: evt200}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "[match] tool: image: "+body200, snippet)
+		assert.NotContains(t, snippet, "image caption")
+
+		body500 := strings.Repeat("y", 500)
+		evt500 := historyEvent("evt-cap-500", caption, model.NewToolMessage("c1", "image", body500))
+		snippet, truncated = resultSnippetWithTruncation(session.EventSearchResult{Event: evt500}, nil)
+		assert.True(t, truncated)
+		assert.Equal(t, maxSnippetLength, utf8Len(snippet))
+		assert.True(t, strings.HasPrefix(snippet, "[match] tool: image: "+strings.Repeat("y", 200)))
+		assert.True(t, strings.HasSuffix(snippet, "..."))
+		assert.NotContains(t, snippet, "image caption")
+	})
+
+	t.Run("preserves UTF-8 boundaries for CJK parallel tools", func(t *testing.T) {
+		fit := historyEvent("evt-cjk-fit",
+			model.NewToolMessage("c1", "甲", strings.Repeat("汉", 120)),
+			model.NewToolMessage("c2", "乙", strings.Repeat("字", 30)),
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: fit}, nil)
+		assert.False(t, truncated)
+		assert.True(t, utf8.ValidString(snippet))
+		assert.Contains(t, snippet, strings.Repeat("汉", 120))
+
+		over := historyEvent("evt-cjk-over",
+			model.NewToolMessage("c1", "甲", strings.Repeat("汉", 200)),
+			model.NewToolMessage("c2", "乙", strings.Repeat("字", 200)),
+		)
+		snippet, truncated = resultSnippetWithTruncation(session.EventSearchResult{Event: over}, nil)
+		assert.True(t, truncated)
+		assert.True(t, utf8.ValidString(snippet))
+		assert.LessOrEqual(t, utf8Len(snippet), maxSnippetLength)
+	})
+
+	t.Run("keeps the per-line limit for non-tool messages", func(t *testing.T) {
+		body := strings.Repeat("m", 150)
+		for _, msg := range []model.Message{model.NewAssistantMessage(body), model.NewUserMessage(body)} {
+			mixed := historyEvent("evt-mixed", msg, model.NewToolMessage("c1", "image", " "))
+			snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{Event: mixed}, nil)
+			assert.True(t, truncated)
+			assert.Equal(t, "[match] "+string(msg.Role)+": "+body[:maxSnippetLine-3]+"...", snippet)
+		}
+	})
+
+	t.Run("preserves empty fallback for multi-choice events", func(t *testing.T) {
+		empty := historyEvent("evt-empty",
+			model.NewToolMessage("c1", "image", ""),
+			model.Message{Role: model.RoleUser, ToolID: "c1", Content: "caption only"},
+		)
+		snippet, truncated := resultSnippetWithTruncation(session.EventSearchResult{
+			Event: empty,
+			Text:  "caption only",
+		}, nil)
+		assert.False(t, truncated)
+		assert.Equal(t, "<empty>", snippet)
+	})
 }

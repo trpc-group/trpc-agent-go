@@ -5838,6 +5838,7 @@ func TestTool_ChildInvocationOptions_ClearsInheritedToolRunOptions(t *testing.T)
 		agent.WithInvocationRunOptions(agent.RunOptions{
 			ModelName:            "parent-model",
 			RuntimeState:         map[string]any{"room_id": "r1"},
+			Resume:               true,
 			ToolFilter:           toolFilter,
 			AdditionalTools:      []tool.Tool{additionalTool},
 			ExternalTools:        []tool.Tool{externalTool},
@@ -5854,6 +5855,8 @@ func TestTool_ChildInvocationOptions_ClearsInheritedToolRunOptions(t *testing.T)
 		nil,
 	)
 	childInv := parentInv.Clone(opts...)
+	require.False(t, childInv.RunOptions.Resume)
+	require.True(t, parentInv.RunOptions.Resume)
 	require.Nil(t, childInv.RunOptions.ToolFilter)
 	require.Nil(t, childInv.RunOptions.AdditionalTools)
 	require.Nil(t, childInv.RunOptions.ExternalTools)

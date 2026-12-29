@@ -131,6 +131,120 @@ pgVS, err := vectorpgvector.New(
 | `WithCreatedAtField(field)` | Created at field name | `"created_at"` |
 | `WithUpdatedAtField(field)` | Updated at field name | `"updated_at"` |
 
+## Choosing filter fields
+
+You can use `FilterCondition` to select documents in all `Search` modes and in `UpdateByFilter`.
+For example, to select published HR documents, combine a custom column with a metadata key.
+
+```go
+cond := searchfilter.And(
+    searchfilter.Equal("status", "published"),
+    searchfilter.Equal("metadata.department", "HR"),
+)
+```
+
+This example assumes the table has a custom `status` column. The first condition selects
+that column. The second reads the JSON key `department`. **A column name selects where
+to read data. JSON keys and comparison values are bound as parameters.** A column
+reference must therefore name a single column. JSON keys can contain Unicode text,
+dots and quotes.
+
+### Column names and case
+
+The filter follows [PostgreSQL's identifier rules](https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS)
+for UTF-8 names. In unquoted column names, it lowercases only ASCII letters A–Z.
+For example, `ÉTÉ` becomes `ÉtÉ`. Double-quoted names retain their original case.
+If a table has both `title` and `"Title"`, these two conditions read different columns.
+
+```go
+searchfilter.Equal("Title", "Beijing")   // Unquoted identifier, resolves to title
+searchfilter.Equal(`"Title"`, "Beijing") // Quoted identifier, preserves Title
+```
+
+Each store reads `pg_catalog.pg_get_keywords()` once during initialization and uses
+the connected server's rules for both filter columns and the configured metadata column.
+For example, PostgreSQL 15 accepts `system_user` as a bare column name. PostgreSQL 16
+and later require `"system_user"`. Recreate the store after a major server upgrade.
+Initialization fails if the keyword list cannot be read or is empty.
+
+Before upgrading, replace qualified names such as `docs.title` with the corresponding
+column name. For computed expressions, use a column that represents the same business value.
+
+If a condition cannot be parsed, the entire operation fails. Dropping the department
+condition above would allow an update to affect every published document.
+Keep field and tenant authorization checks in the application and never retry by dropping a failed condition.
+
+### Filtering and updating metadata
+
+In a `FilterCondition`, prefix metadata keys with `metadata.`. Everything after the prefix is one key.
+For example, `metadata.version.2026` reads the literal key `version.2026` without
+traversing a nested path. Filters compare [text returned by `->>`](https://www.postgresql.org/docs/16/functions-json.html).
+The separate `SearchFilter.Metadata` map uses JSONB containment, which distinguishes JSON types.
+For example, a text comparison with `"2026"` matches both the JSON number `2026` and the string `"2026"`.
+A metadata map specifying the number `2026` matches only the number.
+
+If you rename the storage column with `WithMetadataField("attrs")`, the filter stays the same. The `Updates` map in
+`UpdateByFilter` identifies the write target, so it uses the configured column name.
+
+| Purpose | Default configuration | Storage column set to `attrs` |
+| --- | --- | --- |
+| Filter by department | `metadata.department` | `metadata.department` |
+| Write review status | `metadata.status` | `attrs.status` |
+
+Filters can use `metadata.` to match an existing empty JSON key. Update targets require a nonempty key.
+
+### Migrating pre-escaped filter fields
+
+Earlier versions collapsed `%%` to one percent sign when formatting SQL. Some applications
+also doubled single quotes in metadata keys to represent one quote in a SQL string.
+The store now binds metadata keys literally and preserves every percent sign in
+double-quoted column names. Match each saved field to the actual key or column.
+
+| Stored key or column | Field to use after upgrading |
+| --- | --- |
+| JSON key `rate%` | `metadata.rate%` |
+| JSON key `rate%%` | `metadata.rate%%` |
+| JSON key `O'Reilly` | `metadata.O'Reilly` |
+| JSON key `O''Reilly` | `metadata.O''Reilly` |
+| Column `rate%` | `"rate%"` |
+| Column `rate%%` | `"rate%%"` |
+
+Both spellings in each pair can exist. A global replacement could redirect a batch
+update to a different document even when the affected row count stays the same.
+Before resuming batch jobs, check selected IDs, updated content and untouched
+documents on a test copy. Keep `LIKE` patterns in comparison values unchanged.
+
+### Recall with metadata filters
+
+Different keys can share a prepared statement. A generic plan may miss a fixed-key
+expression index and scan a limited set of approximate neighbors before filtering.
+Even when many documents match, that can leave too few results or none.
+
+When a `FilterCondition` binds a `metadata.` key, vector search and the vector branch of
+RRF run `SET LOCAL plan_cache_mode = force_custom_plan` and the search in one transaction.
+PostgreSQL plans the query using the current key and value. The setting expires when
+the transaction ends. This also applies to requests that fall back to vector search
+when full-text search is disabled. IDs, ordinary columns and `SearchFilter.Metadata`
+maps alone do not trigger this transaction. Filter-only queries, keyword search,
+weighted hybrid search and the RRF text branch keep their existing execution paths.
+
+### Upgrading pgvector independently
+
+You can upgrade `knowledge/vectorstore/pgvector` without upgrading `storage/postgres`.
+The default client supports the transaction. Each affected query adds `BEGIN`,
+`SET LOCAL` and `COMMIT`, increasing network round trips and the time a connection
+stays busy. Check latency and pool wait times under a representative load.
+
+Custom `postgres.Client` implementations must return keyword rows through `Query`
+during initialization and support `Transaction` and `SET LOCAL` for these searches.
+Inside the transaction, the store calls `tx.QueryContext` directly. Check that routing,
+metrics and timeouts implemented in a `Client.Query` wrapper also apply to the
+transaction path. If the transaction or planner setting fails, the search returns an error.
+
+Approximate indexes can still return fewer than K matches. When upgrading, alternate
+between common and selective keys on reused connections. Compare document IDs with
+an exact search, empty-result rates, execution plans and latency.
+
 ## Full-Text Search
 
 PGVector supports full-text search (TSVector), which can be used for Keyword Search and Hybrid Search.
@@ -167,7 +281,7 @@ pgVS, err := vectorpgvector.New(
 | **Vector Search** | ❌ | Uses vector index only |
 | **Keyword Search** | ✅ Required | Depends on PostgreSQL `tsvector` full-text index |
 | **Hybrid Search** | ✅ Required | Uses both vector index and `tsvector` index |
-| **Filter Search** | ❌ | Metadata filtering only |
+| **Filter Search** | ❌ | Filter by ID, metadata or field conditions |
 
 **If `WithEnableTSVector(true)` is not enabled**:
 
@@ -403,13 +517,13 @@ SELECT *,
        0.0 as text_score,
        1.0 as score
 FROM table_name
-WHERE [metadata filters]
+WHERE [filters]
 ORDER BY created_at DESC
 LIMIT 10
 ```
 
 **Description**:
-- Pure metadata filtering, no vector or text similarity involved
+- Applies filters without computing vector or text similarity
 - All results have `score = 1.0` (as they all satisfy the filter conditions)
 - Sorted by creation time in descending order
 

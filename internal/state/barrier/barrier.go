@@ -11,6 +11,7 @@
 package barrier
 
 import (
+	"context"
 	"sync"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -62,9 +63,7 @@ type toolCallPersistence struct {
 	changed   sync.Map
 }
 
-// Graph LLM and tools nodes have different invocation IDs but share the
-// transcript filter. Keep ambiguous IDs blocked within that scope for this run.
-type callKey struct{ filterKey, callID string }
+type toolCallEventKey struct{}
 
 func persistence(inv *agent.Invocation) *toolCallPersistence {
 	p, _ := agent.GetStateValue[*toolCallPersistence](inv, toolCallPersistenceKey)
@@ -72,23 +71,33 @@ func persistence(inv *agent.Invocation) *toolCallPersistence {
 }
 
 // CheckToolCallEvent records changes for all siblings before the runner
-// acknowledges the original event. Only call identifiers survive the check.
+// acknowledges the original event. A provider may reuse response and tool
+// call IDs, so only the original framework event ID identifies this batch.
 func CheckToolCallEvent(inv *agent.Invocation, original, processed *event.Event) {
 	p := persistence(inv)
 	if p == nil || p.preserved == nil || p.preserved(original, processed) {
 		return
 	}
-	for _, id := range original.Response.GetToolCallIDs() {
-		p.changed.Store(callKey{original.FilterKey, id}, struct{}{})
-	}
+	p.changed.Store(original.ID, struct{}{})
 }
 
-// ToolCallEventChanged reports whether plugins changed the pending call's context.
-func ToolCallEventChanged(inv *agent.Invocation, id string) bool {
+// WithToolCallEvent binds all callbacks for a response, including parallel
+// siblings, to the event ID captured before publication.
+func WithToolCallEvent(ctx context.Context, eventID string) context.Context {
+	return context.WithValue(ctx, toolCallEventKey{}, eventID)
+}
+
+// ToolCallEventChanged reports whether plugins changed this response's
+// review context. The result is shared by every call in the batch.
+func ToolCallEventChanged(ctx context.Context, inv *agent.Invocation) bool {
 	p := persistence(inv)
 	if p == nil {
 		return false
 	}
-	_, changed := p.changed.Load(callKey{inv.GetEventFilterKey(), id})
+	id, _ := ctx.Value(toolCallEventKey{}).(string)
+	if id == "" {
+		return false
+	}
+	_, changed := p.changed.Load(id)
 	return changed
 }

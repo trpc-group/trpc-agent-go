@@ -406,11 +406,11 @@ func TestBatchRejectsUnrepresentableHistoryBeforeEncoding(t *testing.T) {
 	request := &BatchRequestInput{
 		CustomID: "unsupported-output",
 		Body: BatchRequest{Request: model.Request{Messages: []model.Message{
-			responsesHistory(`[{"type":"web_search_call"}]`),
+			responsesHistory(`[{"type":"file_search_call"}]`),
 		}}},
 	}
 	line, err := New("chat").generateBatchJSONL([]*BatchRequestInput{request})
 	require.ErrorContains(t, err, request.CustomID)
-	require.ErrorContains(t, err, "web_search_call")
+	require.ErrorContains(t, err, "file_search_call")
 	require.Empty(t, line)
 }

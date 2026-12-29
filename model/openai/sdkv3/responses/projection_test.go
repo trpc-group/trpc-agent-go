@@ -8,6 +8,7 @@ package responses
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -43,8 +44,9 @@ func TestProjectProviderDataPreservesNativeRecord(t *testing.T) {
 	_, err = adapter.ProjectProviderData(nil)
 	require.Error(t, err)
 	data.Payload = json.RawMessage(`[{"type":"function_call","call_id":"bad","name":"f","arguments":"{"}]`)
-	_, err = adapter.ProjectProviderData(data)
-	require.Error(t, err)
+	message, err = adapter.ProjectProviderData(data)
+	require.NoError(t, err)
+	require.Equal(t, "{", string(message.ToolCalls[0].Function.Arguments))
 }
 
 func TestSupportsProviderHistory(t *testing.T) {
@@ -52,4 +54,41 @@ func TestSupportsProviderHistory(t *testing.T) {
 	require.True(t, adapter.SupportsProviderHistory(responseProvider))
 	require.False(t, adapter.SupportsProviderHistory("another.protocol"))
 	require.False(t, adapter.SupportsProviderHistory(""))
+}
+
+func TestCallbackEditsCannotIntroduceMalformedArguments(t *testing.T) {
+	adapter := New("model", WithAPIKey("test"))
+	record := func(name, arguments string) *model.ProviderData {
+		payload := fmt.Sprintf(`[{"type":"function_call","call_id":"call_1","name":%q,"arguments":%q}]`, name, arguments)
+		return &model.ProviderData{Protocol: responseProvider, Model: "model", Payload: json.RawMessage(payload)}
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after *model.ProviderData
+		wantError     bool
+	}{
+		{"original malformed arguments survive unrelated edits", record("f", "{"), record("f", "{"), false},
+		{"callback corrects malformed arguments", record("f", "{"), record("f", "{}"), false},
+		{"callback introduces malformed arguments", record("f", "{}"), record("f", "{"), true},
+		{"callback changes malformed arguments", record("f", "{"), record("f", "["), true},
+		{"new malformed call", nil, record("f", "{"), true},
+		{"arguments not transferable between tools", record("f", "{"), record("g", "{"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before model.Message
+			var err error
+			if tc.before != nil {
+				before, err = adapter.ProjectProviderData(tc.before)
+				require.NoError(t, err)
+			}
+			after, err := adapter.ProjectProviderData(tc.after)
+			require.NoError(t, err)
+			err = reconcileProjectedToolNames(nil, tc.before, tc.after, before.ToolCalls, after.ToolCalls)
+			if tc.wantError {
+				require.ErrorContains(t, err, "call_1")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

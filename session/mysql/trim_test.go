@@ -11,6 +11,7 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	storage "trpc.group/trpc-go/trpc-agent-go/storage/mysql"
 )
 
 func trimTestEvent(id, requestID string, timestamp time.Time) event.Event {
@@ -211,6 +213,64 @@ func TestTrimConversations_InactiveSession(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, deleted)
 			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+type trimRetryClient struct{ storage.Client }
+
+func (c trimRetryClient) Transaction(ctx context.Context, fn storage.TxFunc, opts ...storage.TxOption) error {
+	// Roll back after the callback has prepared its result, then retry once.
+	rollback := errors.New("roll back first trim attempt")
+	err := c.Client.Transaction(ctx, func(tx *sql.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return rollback
+	}, opts...)
+	if !errors.Is(err, rollback) {
+		return err
+	}
+	return c.Client.Transaction(ctx, fn, opts...)
+}
+
+func TestTrimConversations_RetryAfterRollback(t *testing.T) {
+	for _, state := range []string{"empty", "missing", "expired"} {
+		t.Run(state, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			defer db.Close()
+			svc := createTestService(t, db)
+			svc.mysqlClient = trimRetryClient{svc.mysqlClient}
+			key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+			createdAt := time.Now().Add(-time.Hour)
+			sessionRows := func() *sqlmock.Rows {
+				return sqlmock.NewRows([]string{"created_at", "expires_at"})
+			}
+
+			mock.ExpectBegin()
+			expectTrimSession(mock, svc, key).WillReturnRows(sessionRows().AddRow(createdAt, nil))
+			expectTrimEvents(mock, svc, key, createdAt).WillReturnRows(trimTestRows(t, trimTestEvents("B")))
+			expectTrimMutation(mock, svc, key, []int{1}).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectRollback()
+
+			mock.ExpectBegin()
+			lock := expectTrimSession(mock, svc, key)
+			switch state {
+			case "empty":
+				lock.WillReturnRows(sessionRows().AddRow(createdAt, nil))
+				expectTrimEvents(mock, svc, key, createdAt).WillReturnRows(trimTestRows(t, nil))
+			case "missing":
+				lock.WillReturnRows(sessionRows())
+			case "expired":
+				lock.WillReturnRows(sessionRows().AddRow(createdAt, time.Now().Add(-time.Minute)))
+			}
+			mock.ExpectCommit()
+
+			deleted, err := svc.TrimConversations(context.Background(), key)
+			require.NoError(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+			require.Nil(t, deleted)
 		})
 	}
 }

@@ -33,10 +33,11 @@ type queryFilterBuilder interface {
 }
 
 type baseSQLBuilder struct {
-	o          options
-	conditions []string
-	args       []any
-	argIndex   int
+	bindsMetadataKey bool
+	o                options
+	conditions       []string
+	args             []any
+	argIndex         int
 }
 
 func (b *baseSQLBuilder) addFilterCondition(cond *condConvertResult) {
@@ -44,6 +45,7 @@ func (b *baseSQLBuilder) addFilterCondition(cond *condConvertResult) {
 		return
 	}
 
+	b.bindsMetadataKey = b.bindsMetadataKey || cond.bindsMetadataKey
 	argNum := len(cond.args)
 	indexes := make([]any, argNum)
 	for i := 0; i < argNum; i++ {

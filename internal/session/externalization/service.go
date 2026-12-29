@@ -582,13 +582,25 @@ func (s *Service) searchEvents(
 	return results, nil
 }
 
+type textWindowKey struct{}
+
+// GetTextWindow reads a window for text recall. Text stays in the event, so
+// reading it never requires fetching an external image, audio clip or file.
+func GetTextWindow(
+	ctx context.Context,
+	window session.WindowService,
+	req session.EventWindowRequest,
+) (*session.EventWindow, error) {
+	return window.GetEventWindow(context.WithValue(ctx, textWindowKey{}, true), req)
+}
+
 func (s *Service) getEventWindow(
 	ctx context.Context,
 	window session.WindowService,
 	req session.EventWindowRequest,
 ) (*session.EventWindow, error) {
 	result, err := window.GetEventWindow(ctx, req)
-	if err != nil || result == nil || !s.cfg.Enabled {
+	if err != nil || result == nil || !s.cfg.Enabled || ctx.Value(textWindowKey{}) == true {
 		return result, err
 	}
 	info := sessionInfoFromKey(result.SessionKey)

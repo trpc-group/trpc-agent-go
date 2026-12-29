@@ -33,9 +33,10 @@ If an event plugin changes the assistant text or tool-call summaries, or hides
 the event from the tool invocation's transcript, approval-required calls in
 that response are denied before contacting the reviewer. Changing only the
 event ID or keeping the event visible under a different filter key is allowed.
-The edited event still goes through normal persistence and
-stream filtering. The runner does not restore redacted text. Reusing a blocked
-tool-call ID in the same transcript scope during that run remains blocked.
+The edited event still goes through normal persistence and stream filtering.
+The runner does not restore redacted text. Denial applies to the affected
+response, including parallel calls. A later response that reuses a tool-call
+ID is reviewed independently.
 This check applies to edits before approval. Candidate attempts use their own
 sessions and finish review before the runner replays the selected events.
 

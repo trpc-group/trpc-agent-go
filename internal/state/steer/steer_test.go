@@ -228,3 +228,44 @@ func TestNilSafety(t *testing.T) {
 	Clear(invocation)
 	require.Nil(t, Drain(invocation))
 }
+
+func TestQueue_CloseIfEmpty(t *testing.T) {
+	var nilQueue *Queue
+	require.True(t, nilQueue.CloseIfEmpty())
+
+	queue := NewQueue()
+	require.True(t, queue.Enqueue(model.NewUserMessage("one")))
+	require.False(t, queue.CloseIfEmpty())
+	require.True(t, queue.Enqueue(model.NewUserMessage("two")))
+
+	drained := queue.Drain()
+	require.Len(t, drained, 2)
+	require.True(t, queue.CloseIfEmpty())
+	require.False(t, queue.Enqueue(model.NewUserMessage("later")))
+}
+
+func TestCloseIfEmpty_Invocation(t *testing.T) {
+	require.True(t, CloseIfEmpty(nil))
+
+	invocation := agent.NewInvocation()
+	require.True(t, CloseIfEmpty(invocation))
+
+	queue := NewQueue()
+	Attach(invocation, queue)
+	require.True(t, queue.Enqueue(model.NewUserMessage("hello")))
+	require.False(t, CloseIfEmpty(invocation))
+	require.True(t, queue.Enqueue(model.NewUserMessage("again")))
+
+	require.Len(t, Drain(invocation), 2)
+	require.True(t, CloseIfEmpty(invocation))
+	require.False(t, queue.Enqueue(model.NewUserMessage("later")))
+}
+
+func TestCloseIfEmpty_BorrowedLeavesQueueOpen(t *testing.T) {
+	invocation := agent.NewInvocation()
+	queue := NewQueue()
+	AttachBorrowed(invocation, queue)
+
+	require.True(t, CloseIfEmpty(invocation))
+	require.True(t, queue.Enqueue(model.NewUserMessage("still open")))
+}

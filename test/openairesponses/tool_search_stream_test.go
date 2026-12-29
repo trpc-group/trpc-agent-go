@@ -30,10 +30,10 @@ func TestClientToolSearchStreamFinishesAfterAnswer(t *testing.T) {
 		items := conversationItems(t, mustReadJSONBody(t, r)["input"])
 		switch {
 		case len(items) == 1 && items[0].Role == "user":
-			writeSSE(w, `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+clientSearchItem+`]}}`)
+			writeCompletedStream(w, `{"id":"r1","status":"completed","output":[`+clientSearchItem+`]}`)
 		case len(items) == 3 && items[2].Type == "tool_search_output" && items[2].CallID == "search_1":
-			writeSSE(w, `{"type":"response.output_text.delta","delta":"`+answer+`"}`,
-				`{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("msg_done", answer)+`}}`)
+			writeSSE(w, `{"type":"response.output_text.delta","delta":"`+answer+`"}`)
+			writeCompletedStream(w, `{"id":"r2","status":"completed","output":`+messageOutput("msg_done", answer)+`}`)
 		default:
 			http.Error(w, "unexpected search history", http.StatusBadRequest)
 		}

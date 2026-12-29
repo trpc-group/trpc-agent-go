@@ -5,7 +5,8 @@
 This independent module shows how to use the OpenAI Responses adapter with
 `LLMAgent` and `Runner`. The adapter currently pins OpenAI SDK `v3.74.0`.
 
-- `chat` is a multi-turn conversation without tools.
+- `chat` is a multi-turn conversation. Add `-web-search` to let the provider
+  search the web and print search actions and URL citations on completion.
 - `tools` registers a local calculator and keeps one in-memory session across
   user messages.
 - `imagetool` uses `ToolResultMessages` to return a local image directly to
@@ -43,6 +44,7 @@ The OpenAI SDK reads the API key and base URL from the environment.
 | --- | --- | --- |
 | `-model` | Model name passed to `responses.New`. | `gpt-5`; `gpt-5.4` for `toolsearch` |
 | `-streaming` | Stream assistant text. | `true` |
+| `-web-search` | `chat` only. Allow web search on a supporting endpoint. | `false` |
 | `-mode` | `toolsearch` only. `server` runs hosted search, `client` uses keyword matching, and `semantic` uses embeddings. | `server` |
 
 `go run ./chat -help`, `go run ./tools -help`, and `go run ./toolsearch -help`
@@ -59,6 +61,9 @@ go run ./chat
 
 # Non-streaming chat.
 go run ./chat -streaming=false
+
+# Ask for a source, e.g. "Find the title of RFC 9110 on rfc-editor.org and cite it."
+go run ./chat -model gpt-5.4 -web-search
 
 # Streaming calculator. The default model is gpt-5.
 go run ./tools
@@ -77,6 +82,12 @@ go run ./toolsearch -mode semantic
 ```
 
 Type `/exit` to quit. An empty line is ignored.
+
+With `-web-search`, the model decides when to search. The [chat example](chat/main.go)
+shows each web action with the status reported by the provider, along with the
+title, URL, and character range of each citation. A user interface should render clickable
+inline links in the corresponding text part. See [Web search](../../model/openai/sdkv3/responses/README.md#web-search)
+for domain filters, forcing a search, and retrieving additional sources.
 
 In `tools`, use two separate turns in the same process:
 
@@ -153,6 +164,14 @@ the file to 10 MiB. The result's byte field is excluded from default
 JSON text. Replace the local lookup with your application's image-ID resolver
 or authenticated download as needed; pass raw bytes rather than encoding them
 again. For an existing image URL or data URL, use `Message.AddImageURL` instead.
+
+To bound the number of screenshots in a long tool loop, pass `-keep-images 2`.
+The limit counts individual images, not calls, and includes the latest tool
+result. An older image is replaced by a text placeholder under the same call
+ID. The default (a negative value) keeps all images. With `-keep-images 0`
+the model gets even the latest `read_image` result as text only, so it cannot
+answer a visual question from that result. The window changes outbound
+requests, not the session, user images, or other tools' outputs.
 
 The [tool image documentation](../../model/openai/sdkv3/responses/README.md#images-returned-by-local-tools)
 describes ordering, text compatibility, and history behavior.
@@ -291,8 +310,11 @@ The full contract is in the
   message. Partial tool calls, partial tool-result previews, reasoning text,
   and native ProviderData payloads are not displayed as completed tool activity.
   The Runner executes those committed local calls.
-- A stream that ends without a valid completed response is an error. Partial
-  function calls from that stream are not executed.
+- Streaming providers must send `response.output_item.done` events for
+  messages, tools, and reasoning, including any encrypted state for replay.
+  Runner waits for a successful `response.completed` before executing tools.
+  The adapter ignores that event's `output`. If your provider sends items
+  only there, use `-streaming=false`.
 - Assistant messages carry native `ProviderData` for the next request. Its
   opaque payload is stored under `provider_data` in `Message` JSON. `Content`
   and `ReasoningContent` are editable display fields; `ToolCalls` controls
@@ -304,9 +326,13 @@ The full contract is in the
   rewriting ProviderData. Removing ProviderData from an unfinished native tool round does
   not carry a recovery guarantee. Summary replacement, compaction, and
   behavior for other agents are specified in the adapter contract.
+- If a provider returns an unknown item such as `vendor_lookup_call` before
+  the answer, the same example replays both on the next Responses turn
+  without additional options. Inspect `Message.ProviderData` if you need the
+  record. See [Replaying provider records](../../model/openai/sdkv3/responses/README.md#replaying-provider-records).
 - This module does not demonstrate server-managed `previous_response_id` or
   `conversation` continuation, background responses, hosted tools other than
-  tool search, or approval flows.
+  tool search and web search, or approval flows.
 - Between completed turns, selecting another Responses model replays the saved
   native input. Selecting the built-in Chat Completions model sends the visible
   conversation and pairs each tool result with its call by ID. When this

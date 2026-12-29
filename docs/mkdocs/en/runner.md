@@ -766,6 +766,10 @@ saved. If a later user message already superseded an older function call,
 its missing result gets the same request-only placeholder described above.
 Only the current pending round is eligible for execution during resume.
 
+If the pending call is an `AgentTool` (static or dynamic), the child agent
+starts a new task with the call's input. It does not inherit
+`agent.WithResume(true)` from the parent run.
+
 **Known limitation of explicit resume.** If parallel calls A and B were issued
 and the last event is A's result, Runner skips tool recovery and reports B's
 missing result before sending a Responses request. Send a new user message in

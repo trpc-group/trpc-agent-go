@@ -206,6 +206,7 @@ func TestNew(t *testing.T) {
 			return tc.client, nil
 		})
 
+		tc.expectFilterKeywords()
 		vs, err := New(
 			WithHost("localhost"),
 			WithPort(5432),
@@ -239,6 +240,7 @@ func TestNew(t *testing.T) {
 			return tc.client, nil
 		})
 
+		tc.expectFilterKeywords()
 		vs, err := New(
 			WithHost("localhost"),
 			WithPort(5432),
@@ -281,6 +283,7 @@ func TestNew(t *testing.T) {
 		extraOpt1 := "option1"
 		extraOpt2 := 42
 
+		tc.expectFilterKeywords()
 		vs, err := New(
 			WithHost("localhost"),
 			WithPort(5432),
@@ -329,6 +332,7 @@ func TestNewConnectionPriority(t *testing.T) {
 			postgres.WithClientConnString(instanceConnStr))
 
 		// Instance should take priority over DSN and Host
+		tc.expectFilterKeywords()
 		_, err := New(
 			WithPostgresInstance("test-priority-instance"),
 			WithPGVectorClientDSN("postgres://dsn:pass@dsn-host:5432/dsndb"),
@@ -362,6 +366,7 @@ func TestNewConnectionPriority(t *testing.T) {
 
 		expectedDSN := "postgres://dsn:pass@dsn-host:5432/dsndb"
 		// DSN should take priority over Host
+		tc.expectFilterKeywords()
 		_, err := New(
 			WithPGVectorClientDSN(expectedDSN),
 			WithHost("host-config"),
@@ -396,6 +401,7 @@ func TestNewConnectionPriority(t *testing.T) {
 		postgres.RegisterPostgresInstance("test-priority-instance-2",
 			postgres.WithClientConnString(instanceConnStr))
 
+		tc.expectFilterKeywords()
 		_, err := New(
 			WithPostgresInstance("test-priority-instance-2"),
 			WithHost("host-config"),
@@ -428,6 +434,7 @@ func TestNewConnectionPriority(t *testing.T) {
 
 		extraOpt := "dsn-extra-option"
 		expectedDSN := "postgres://dsn:pass@dsn-host:5432/dsndb"
+		tc.expectFilterKeywords()
 		_, err := New(
 			WithPGVectorClientDSN(expectedDSN),
 			WithExtraOptions(extraOpt),
@@ -466,6 +473,7 @@ func TestNewConnectionPriority(t *testing.T) {
 			postgres.WithClientConnString(instanceConnStr))
 
 		extraOpt := "instance-extra-option"
+		tc.expectFilterKeywords()
 		_, err := New(
 			WithPostgresInstance("test-instance-extra-opts"),
 			WithExtraOptions(extraOpt),

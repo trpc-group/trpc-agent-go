@@ -1930,7 +1930,8 @@ LLM 摘要，也不会像 token tailoring 那样直接丢弃完整消息轮次�
 - **Pass 2** — 任意 request（包括当前 request）中超过 `ContextCompactionOversizedToolResultMaxTokens` 的单个 tool result，使用首尾保留策略截断，中间插入 `[...N characters truncated...]` 标记。**默认值为 0（关闭）**，需要显式调用 `WithContextCompactionOversizedToolResultMaxTokens(...)` 并保持 `WithEnableContextCompaction(true)` 才会生效（推荐值 8192 tokens）
 - recent 保护集合不受 Pass 0/Pass 1 影响；该集合包含当前 request、最近 `ContextCompactionKeepRecentRequests` 个已完成 request，以及 `WithToolResultCompactionConfig(...).SkipRecentFunc` 返回的尾部 event 所属 request/invocation。`SkipRecentFunc` 与 `ContextCompactionKeepRecentRequests` 是并集关系；如果希望完全由自定义 recent 逻辑控制，可将 `ContextCompactionKeepRecentRequests` 设为 `0`（如果同时开启了 Pass 2，recent/current 仍会受 Pass 2 截断，除非被按工具名保留）
 - `WithToolResultCompactionConfig(...)` 还支持按 tool name 控制：`ForceCleanToolNames` 在 current/recent 保护之后强制清理指定历史工具结果，`KeepToolNames` 保留指定工具结果且优先级更高
-- 当 Pass 1 占位符或 Pass 2 截断标记对应的事件有 `event_id` 时，会携带 `event_id`、`tool_call_id`、`tool_name` 等恢复线索；Pass 0 的策略占位符不携带这些恢复线索。开启 `WithEnableOnDemandSession(true)` 且后端实现 `session.WindowService` 后，模型可用 `session_load` 搭配 `content_offset` / `content_limit` 精确加载原始 tool result 的小片段
+- Pass 1 占位符和 Pass 2 截断标记会提供 `event_id`、`tool_call_id`、`tool_name` 等恢复线索。构造模型请求时，即使框架将分条存储的工具结果合并，每条结果仍保留各自的原始 `event_id`。Pass 0 的策略占位符不提供这些线索。
+- 开启 `WithEnableOnDemandSession(true)` 且后端实现 `session.WindowService` 后，调用 `session_load` 时同时传入提示中的 `event_id` 和 `tool_call_id` 即可选中对应结果。用 `content_offset` 和 `content_limit` 可以分段读取原文。
 - Pass 2 会跳过 `session_load` 自身返回的 tool result，避免“恢复结果再次被压缩”。`session_load` 的返回大小由它自己的窗口参数和 `content_limit` 控制；如果需要读取超大结果，应让模型分片加载，而不是一次拉回全文
 - 如果同时开启了 `WithAddSessionSummary(true)`，并且压完后请求仍接近 context window，会在 LLM 调用前同步执行一次 `CreateSessionSummary(...)` 并重建 request
 - 模型层的 token tailoring 仍然作为最后兜底。它按消息轮次裁剪，因此恢复片段应保持足够小，避免在最后的模型请求中被整体挤出

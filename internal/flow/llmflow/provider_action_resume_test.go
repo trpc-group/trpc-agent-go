@@ -294,7 +294,7 @@ func TestProviderActionSourceCapturedBeforeEventPublication(t *testing.T) {
 		if err != nil {
 			t.Errorf("emit LLM response: %v", err)
 		}
-		result <- source
+		result <- source.providerAction
 	}()
 	evt := <-events
 	// The subscriber owns the event after delivery and may replace its extensions.
@@ -316,7 +316,7 @@ func TestProviderActionSourceSurvivesToolCallAcknowledgement(t *testing.T) {
 	msg.ToolCalls = []model.ToolCall{{ID: "call", Function: model.FunctionDefinitionParam{Name: "search"}}}
 	response := &model.Response{Choices: []model.Choice{{Message: msg}}}
 	done := make(chan struct{})
-	var source string
+	var source responseSources
 	var err error
 	go func() {
 		defer close(done)
@@ -332,7 +332,8 @@ func TestProviderActionSourceSurvivesToolCallAcknowledgement(t *testing.T) {
 		require.NoError(t, inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(originalID)))
 		<-done
 		require.NoError(t, err)
-		require.Equal(t, originalID, source)
+		require.Equal(t, originalID, source.providerAction)
+		require.Equal(t, originalID, source.toolCall)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

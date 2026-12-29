@@ -38,6 +38,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
 	promptstate "trpc.group/trpc-go/trpc-agent-go/internal/prompt/adapter/state"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/responseusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
@@ -1651,6 +1652,9 @@ func (r *llmRunner) executeModel(
 	span oteltrace.Span,
 	instructionUsed string,
 ) (any, error) {
+	// A model selector may replace the invocation with a view. The executor
+	// reads the response identity from the original task when applying its result.
+	taskInvocation, _ := agent.InvocationFromContext(ctx)
 	call, err := r.prepareModelCall(ctx, state, span)
 	if err != nil {
 		return nil, err
@@ -1699,6 +1703,7 @@ func (r *llmRunner) executeModel(
 		startTime                time.Time
 	)
 	ctx, updatedInvocation, result, err := executeModelAndProcessResponsesWithContext(ctx, modelExecutionConfig{
+		taskInvocation: taskInvocation,
 		Invocation:     callInvocation,
 		ModelCallbacks: modelCallbacks,
 		LLMModel:       callModel,
@@ -1889,6 +1894,7 @@ func executionContextFromState(state State) *ExecutionContext {
 
 // modelResponseConfig contains configuration for processing model responses.
 type modelResponseConfig struct {
+	taskInvocation   *agent.Invocation
 	Response         *model.Response
 	Invocation       *agent.Invocation
 	StableInvocation *agent.Invocation
@@ -2083,6 +2089,14 @@ func applyPartialEventMetadataOverrides(
 	}
 }
 
+const toolCallEventIDKey = "__tool_call_event_id__"
+
+func recordToolCallEvent(task *agent.Invocation, ev *event.Event) {
+	if ev.IsToolCallResponse() && !ev.IsPartial && barrier.ToolCallPersistenceRequired(task) {
+		task.SetState(toolCallEventIDKey, ev.ID)
+	}
+}
+
 func emitModelResponseEvent(
 	ctx context.Context,
 	config modelResponseConfig,
@@ -2103,6 +2117,7 @@ func emitModelResponseEvent(
 			),
 		)
 	}
+	recordToolCallEvent(config.taskInvocation, ev)
 	// When executor events are disabled, node barriers are acknowledged inside
 	// the executor, before the runner can append this response for review.
 	if agent.IsGraphExecutorEventsDisabled(eventInvocation) &&
@@ -2538,7 +2553,7 @@ func newToolsNodeRuntime(
 		// Process all tool calls and collect results.
 		newMessages, err := processToolCalls(ctx, toolCallsConfig{
 			ToolCalls:          toolCalls,
-			SkipArgumentRepair: hasNativeProviderDataToolCallInState(state),
+			toolCallSourceData: toolCallProviderDataInState(state),
 			Tools:              effectiveTools,
 			InvocationID:       invocationID,
 			EventChan:          eventChan,
@@ -4928,6 +4943,7 @@ func modelExecutionEventFilterKey(baseInvocation, currentInvocation *agent.Invoc
 
 // modelExecutionConfig contains configuration for model execution with events.
 type modelExecutionConfig struct {
+	taskInvocation *agent.Invocation
 	Invocation     *agent.Invocation
 	ModelCallbacks *model.Callbacks
 	LLMModel       model.Model
@@ -5144,6 +5160,7 @@ func emitFastModelResponseEvent(
 	llmEvent.Version = event.CurrentVersion
 
 	if shouldEmit {
+		recordToolCallEvent(config.taskInvocation, llmEvent)
 		if err := agent.EmitEvent(ctx, eventInvocation, config.EventChan, llmEvent); err != nil {
 			return nil, err
 		}
@@ -5491,6 +5508,7 @@ func (p *modelResponseProcessor) handleResponse(response *model.Response) (bool,
 		responseErr = err
 	} else {
 		p.ctx, p.lastEvent, responseErr = processModelResponse(p.ctx, modelResponseConfig{
+			taskInvocation:   p.config.taskInvocation,
 			Response:         response,
 			Invocation:       p.invocation,
 			StableInvocation: p.stableInvocation,
@@ -5664,23 +5682,23 @@ func extractToolCallsFromState(state State, span oteltrace.Span) ([]model.ToolCa
 	return nil, errors.New("no assistant message with tool calls found")
 }
 
-func hasNativeProviderDataToolCallInState(state State) bool {
+func toolCallProviderDataInState(state State) *model.ProviderData {
 	messages, ok := state[StateKeyMessages].([]model.Message)
 	if !ok {
-		return false
+		return nil
 	}
 	for i := len(messages) - 1; i >= 0; i-- {
 		message := messages[i]
 		switch message.Role {
 		case model.RoleAssistant:
 			if len(message.ToolCalls) > 0 {
-				return message.ProviderData != nil
+				return message.ProviderData
 			}
 		case model.RoleUser:
-			return false
+			return nil
 		}
 	}
-	return false
+	return nil
 }
 
 // toolCallsConfig contains configuration for processing tool calls.
@@ -5702,9 +5720,8 @@ type toolCallsConfig struct {
 	RetryPolicy *tool.RetryPolicy
 	// Concurrency limits active calls across invocations of the owning node.
 	Concurrency *toolcall.Limiter
-	// SkipArgumentRepair is true when these calls came from a ProviderData
-	// message whose editable arguments must not be rewritten automatically.
-	SkipArgumentRepair bool
+	// toolCallSourceData identifies native calls; their editable arguments must not be repaired.
+	toolCallSourceData *model.ProviderData
 	// resultContents records serialized tool results by call index for node outputs.
 	resultContents []toolResultOutput
 }
@@ -5749,7 +5766,7 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 			}
 			toolMessage, err := executeSingleToolCall(ctx, singleToolCallConfig{
 				ToolCall:           toolCall,
-				SkipArgumentRepair: config.SkipArgumentRepair,
+				toolCallSourceData: config.toolCallSourceData,
 				ToolCallIndex:      i,
 				Tools:              config.Tools,
 				InvocationID:       config.InvocationID,
@@ -5828,7 +5845,7 @@ func processToolCalls(ctx context.Context, config toolCallsConfig) ([]model.Mess
 			defer wg.Done()
 			msg, err := executeSingleToolCall(ctx, singleToolCallConfig{
 				ToolCall:           tc,
-				SkipArgumentRepair: config.SkipArgumentRepair,
+				toolCallSourceData: config.toolCallSourceData,
 				ToolCallIndex:      i,
 				Tools:              config.Tools,
 				InvocationID:       config.InvocationID,
@@ -6188,7 +6205,7 @@ func recordGraphToolAdmissionCancellation(
 // singleToolCallConfig contains configuration for executing a single tool call.
 type singleToolCallConfig struct {
 	ToolCall           model.ToolCall
-	SkipArgumentRepair bool
+	toolCallSourceData *model.ProviderData
 	ToolCallIndex      int
 	Tools              map[string]tool.Tool
 	InvocationID       string
@@ -6200,6 +6217,15 @@ type singleToolCallConfig struct {
 	Concurrency        *toolcall.Limiter
 	TraceRecorder      *graphToolTraceRecorder
 	resultContents     []toolResultOutput
+}
+
+// checkNativeArguments leaves cancellation to the normal graph admission path.
+func (c singleToolCallConfig) checkNativeArguments(ctx context.Context) error {
+	if c.toolCallSourceData == nil || ctx.Err() != nil {
+		return nil
+	}
+	return responseshistory.CheckLocalCallArguments(c.toolCallSourceData.Protocol,
+		c.ToolCall.Function.Name, c.ToolCall.Function.Arguments)
 }
 
 // executeSingleToolCall executes a single tool call with event emission.
@@ -6236,6 +6262,25 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 		}
 	}
 
+	// Runner rebuilds history from events, so a rejected call needs the same
+	// tool message in the event stream and graph state, without a start event.
+	if err := config.checkNativeArguments(ctx); err != nil {
+		recordGraphToolExecutionTrace(ctx, originalInvocation, traceStepID, config.TraceRecorder,
+			config.ToolCallIndex, name, id, config.ToolCall.Function.Arguments, nil, nil, err)
+		msg := model.NewToolMessage(id, name, err.Error())
+		emitToolCompleteEvent(ctx, originalInvocation, toolCompleteEventConfig{
+			EventChan:     config.EventChan,
+			InvocationID:  invocationIDOrFallback(originalInvocation, config.InvocationID),
+			ToolName:      name,
+			ToolID:        id,
+			NodeID:        nodeID,
+			ResponseID:    responseID,
+			StartTime:     startTime,
+			resultMessage: &msg,
+		})
+		return msg, nil
+	}
+
 	// Keep the original invocation as a fallback when callbacks return a bare context.
 	ctx, span, startedSpan := startNodeSpan(ctx, itelemetry.NewExecuteToolSpanName(config.ToolCall.Function.Name))
 	_, startEventInvocation, finalCtx, completeEventInvocation, result, modifiedArgs, err := runToolWithEventContexts(
@@ -6246,7 +6291,7 @@ func executeSingleToolCall(ctx context.Context, config singleToolCallConfig) (mo
 		config.State,
 		config.RetryPolicy,
 		config.ToolCallIndex,
-		config.SkipArgumentRepair,
+		config.toolCallSourceData != nil,
 	)
 	eventInvocation := invocationFromContextOrFallback(
 		finalCtx,

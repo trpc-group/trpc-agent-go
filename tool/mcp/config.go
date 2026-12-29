@@ -85,24 +85,28 @@ type ConnectionConfig struct {
 	ClientInfo mcp.Implementation `json:"client_info,omitempty"`
 }
 
-// SessionReconnectConfig defines configuration for automatic session reconnection.
+// SessionReconnectConfig configures bounded recovery of confirmed stateful HTTP
+// session rejection and locally unavailable clients before request dispatch.
+// Ambiguous operation failures do not authorize replay or immediate replacement;
+// they may require validation by a later independent operation.
 type SessionReconnectConfig struct {
-	// EnableAutoReconnect enables automatic session reconnection when session expires.
-	// Default: false
+	// EnableAutoReconnect enables session recovery for operations safe to retry.
+	// The zero value disables recovery.
 	EnableAutoReconnect bool `json:"enable_auto_reconnect"`
 	// MaxReconnectAttempts specifies the maximum number of reconnection attempts
-	// within the session lifecycle to prevent infinite reconnection loops.
-	// Valid range: 1-10, default: 3
+	// per operation to prevent infinite loops.
+	// The option constructors clamp this value to the range 1-10.
 	MaxReconnectAttempts int `json:"max_reconnect_attempts"`
 }
 
 // toolSetConfig holds internal configuration for ToolSet.
 type toolSetConfig struct {
-	connectionConfig       ConnectionConfig
-	toolFilterFunc         tool.FilterFunc         // Tool filter function.
-	mcpOptions             []mcp.ClientOption      // MCP client options.
-	sessionReconnectConfig *SessionReconnectConfig // Session reconnection configuration.
-	name                   string                  // ToolSet name for identification and conflict resolution.
+	connectionConfig          ConnectionConfig
+	toolFilterFunc            tool.FilterFunc         // Tool filter function.
+	mcpOptions                []mcp.ClientOption      // MCP client options.
+	sessionReconnectConfig    *SessionReconnectConfig // Session reconnection configuration.
+	sessionTerminationTimeout time.Duration
+	name                      string // ToolSet name for identification and conflict resolution.
 }
 
 // ToolSetOption is a function type for configuring ToolSet.
@@ -133,10 +137,69 @@ func WithMCPOptions(options ...mcp.ClientOption) ToolSetOption {
 	}
 }
 
-// WithSessionReconnect enables automatic session reconnection with specified max attempts.
-// maxAttempts: maximum number of reconnection attempts (valid range: 1-10, recommended: 3)
-// When enabled, the session manager will automatically attempt to recreate
-// the MCP session when it receives session-expired errors from the transport layer.
+// WithSessionTermination enables best-effort remote session termination before
+// local client cleanup on Close and session replacement during reconnect.
+// A positive timeout bounds each termination attempt; zero or a negative timeout
+// disables termination, which is the default. Only streamable HTTP clients that
+// implement mcp.SessionClient and have a nonempty session ID are eligible.
+// Termination is attempted once per retiring client, without retries. Its errors
+// are logged at warning level, and local Close still runs with its existing
+// error behavior.
+// Delayed failures reuse a healthy client established by another reconnect
+// instead of retiring that replacement again. Such reuse retries do not consume
+// configured reconnect attempts and are separately limited to that same count
+// per operation.
+//
+// Close uses a background context with the configured timeout, so HTTP hooks
+// cannot observe earlier request context values. Reconnect cleanup uses the
+// caller's context, preserving values, cancellation, and any earlier deadline.
+// Cleanup consumes the caller's total time budget; if that deadline expires,
+// subsequent initialization or the retried operation can fail.
+// Configure static headers or hooks that can authenticate without request values
+// for final Close. Custom HTTP hooks and handlers must honor context cancellation
+// for the timeout to bound cleanup; termination runs synchronously before Close.
+// The timeout does not bound waiting for in-flight operations or local Close.
+// Stop new tool calls and tool refreshes before final Close: this option does not
+// change the existing ability of later calls to reconnect a closed ToolSet.
+func WithSessionTermination(timeout time.Duration) ToolSetOption {
+	return func(c *toolSetConfig) {
+		c.sessionTerminationTimeout = timeout
+	}
+}
+
+// WithSessionReconnect enables bounded session recovery; maxAttempts is clamped
+// to 1-10, and recovery is disabled by default. Streamable HTTP tools/call and
+// tools/list may retry after a confirmed HTTP 404 on one outgoing request
+// carrying the current nonempty session ID. Local nil or disconnected clients
+// can also be restored before dispatch.
+//
+// A multi-write 404, including one after a 307/308 redirect or handler retry,
+// does not authorize replay of a tool call. It marks that client generation for
+// validation. A later independent tool call first sends a read-only tools/list
+// probe; only a confirmed 404 on that probe authorizes session replacement.
+// A later tools/list performs validation itself without an extra probe.
+// Without a pending validation mark, a multi-write tools/list 404 also returns
+// an error and marks the generation, including when invoked by Init or Tools.
+// Tools retains its cached tools on refresh failure. Successful initialization
+// resets the mark; a multi-write 404 on a new generation requires another
+// independent validation even when reconnection attempts remain.
+// Concurrent calls own their probes and contexts; replacement is serialized.
+// Recovery on all transports reuses an initialized newer client unless the SDK
+// reports it disconnected, independently of session termination settings.
+// Validation updates do not wait for unrelated RPCs.
+// Validation and the tool call use the same reconnection budget. Failed
+// initialization consumes an attempt, and caller cancellation stops recovery.
+//
+// EOF, resets, response loss, HTTP 500, and business/session keyword errors do
+// not authorize replacement or replay, including on SSE and STDIO. Potentially
+// dispatched tool failures retain SDK causes and report execution uncertainty;
+// inspect remote effects before invoking the tool again. SDK v0.0.21 does not
+// synchronize SSE stream closure with GetState, which limits later SSE recovery.
+// Classification relies on SDK v0.0.21 legacy HTTP status errors and HTTP traces.
+// Every written request must carry the current session ID exactly once; missing,
+// changed, duplicate, or unobservable headers fail closed. Custom HTTP handlers
+// must faithfully report responses. Independently configured SDK, handler, and
+// application/model retries can still execute a tool more than once.
 func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Clamp to valid range
@@ -153,8 +216,10 @@ func WithSessionReconnect(maxAttempts int) ToolSetOption {
 	}
 }
 
-// WithSessionReconnectConfig enables automatic session reconnection with custom configuration.
-// This provides full control over reconnection behavior for advanced use cases.
+// WithSessionReconnectConfig enables the same conservative session recovery as
+// WithSessionReconnect using config.MaxReconnectAttempts, clamped to 1-10.
+// It sets EnableAutoReconnect to true. See WithSessionReconnect for the recovery
+// evidence requirements and execution uncertainty boundary.
 func WithSessionReconnectConfig(config SessionReconnectConfig) ToolSetOption {
 	return func(c *toolSetConfig) {
 		// Always enable auto reconnect when using this option

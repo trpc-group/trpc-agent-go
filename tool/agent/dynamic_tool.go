@@ -1099,6 +1099,7 @@ func (at *Tool) dynamicChildInvocationOptions(
 // would re-run in the child flow — wrongly dropping code-defined
 // WithCapabilityTools/WithCapabilityProvider tools that never passed through it
 // (the parent filter was already applied when deriving the candidate surface).
+// Resume is cleared as well because the child starts a new task.
 //
 // Model boundary: Model/ModelName/ModelSelector are cleared when a template is
 // configured or the call explicitly selects a model profile. A template owns
@@ -1123,10 +1124,8 @@ func (at *Tool) sanitizeChildRunOptions(
 	enforceTemplateBoundary bool,
 	modelProfileSelected bool,
 ) {
-	runOpts.AdditionalTools = nil
-	runOpts.ExternalTools = nil
-	runOpts.ExternalToolNames = nil
-	runOpts.ToolFilter = nil
+	// Static and dynamic children share the same unconditional boundary.
+	clearInheritedToolRunOptions(runOpts)
 	if enforceTemplateBoundary || modelProfileSelected {
 		runOpts.Model = nil
 		runOpts.ModelName = ""

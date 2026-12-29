@@ -80,6 +80,9 @@ func (s *Service) TrimConversations(
 
 	var deleted []event.Event
 	err := s.mysqlClient.Transaction(ctx, func(tx *sql.Tx) error {
+		// A storage client may replay this callback after rolling back a prior attempt.
+		deleted = nil
+
 		// AppendEvent takes the same parent-row lock before inserting events.
 		// Read DB creation time rather than the serialized state's timestamp so
 		// an older incarnation of the same session cannot contribute events.

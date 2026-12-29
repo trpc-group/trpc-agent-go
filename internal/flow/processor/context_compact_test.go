@@ -10,6 +10,7 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -17,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/tool/recall"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -87,7 +90,12 @@ func TestRecoveryRefLinesKeepToolCallIDWithoutEventID(t *testing.T) {
 			SessionLoadAvailable: true,
 		},
 	)
-	require.Contains(t, withLoad, "Use session_load")
+	require.Contains(t, withLoad, "Use session_load with tool_call_id and content_offset/content_limit")
+
+	withEventOnly := recoverableToolResultPlaceholder(toolResultRecoveryRef{
+		EventID: "evt-1", SessionLoadAvailable: true,
+	})
+	require.Contains(t, withEventOnly, "Use session_load with event_id and content_offset/content_limit")
 
 	marker := recoverableTruncationMarker(
 		toolResultRecoveryRef{ToolCallID: "call-1", ToolName: "worker"},
@@ -156,9 +164,10 @@ func TestCompactIncrementEvents_AddsRecoverablePlaceholderRef(t *testing.T) {
 		FilterKey:    "test-agent",
 		Response: &model.Response{
 			Done: true,
-			Choices: []model.Choice{{
-				Message: model.NewToolMessage("tool-call-old", "worker", content),
-			}},
+			Choices: []model.Choice{
+				{Message: model.NewToolMessage("tool-call-old", "worker", content)},
+				{Message: model.NewToolMessage("call-b", "other", content)},
+			},
 		},
 	}
 
@@ -182,17 +191,22 @@ func TestCompactIncrementEvents_AddsRecoverablePlaceholderRef(t *testing.T) {
 		"req-current",
 		"inv-current",
 		ContextCompactionConfig{
-			Enabled:             true,
-			KeepRecentRequests:  0,
-			ToolResultMaxTokens: 10,
+			Enabled:                    true,
+			KeepRecentRequests:         0,
+			ToolResultMaxTokens:        10,
+			SessionLoadRecoveryEnabled: true,
 		},
 	)
 
-	require.Equal(t, 1, stats.ToolResultsCompacted)
+	require.Equal(t, 2, stats.ToolResultsCompacted)
+	for i, id := range []string{"tool-call-old", "call-b"} {
+		content := compacted[0].Choices[i].Message.Content
+		require.Contains(t, content, "event_id: evt-tool")
+		require.Contains(t, content, "tool_call_id: "+id)
+		require.Contains(t, content, "Use session_load with event_id, tool_call_id, and content_offset/content_limit")
+	}
 	got := compacted[0].Response.Choices[0].Message
 	require.Contains(t, got.Content, historicalToolResultPlaceholder)
-	require.Contains(t, got.Content, "event_id: evt-tool")
-	require.Contains(t, got.Content, "tool_call_id: tool-call-old")
 	require.Contains(t, got.Content, "tool_name: worker")
 	require.Contains(t, got.Content, "reason: historical_compaction")
 }
@@ -923,6 +937,84 @@ func TestCompactIncrementEvents_CurrentResultWithEventIDHasSessionLoadHint(
 	require.Contains(t, got, "session_load")
 }
 
+func TestCompactIncrementEvents_MergedCurrentResultsUseTheirOwnIDs(t *testing.T) {
+	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
+	result := func(id, call string) event.Event {
+		msg := model.NewToolMessage(call, "worker", strings.Repeat("body ", 1000))
+		evt := toolTranscriptTestEvent("req", "inv", msg, model.ObjectTypeToolResponse)
+		evt.ID = id
+		return evt
+	}
+	stored, pending := result("evt-a", "a"), result("", "b")
+	for _, events := range [][]event.Event{{stored, pending}, {pending, stored}} {
+		sources := make(choiceSourceEventIDs)
+		merged := p.mergeFunctionResponseEventsWithSources(events, sources)
+		compacted, _ := compactIncrementEvents(context.Background(), []event.Event{merged}, "req", "inv",
+			ContextCompactionConfig{
+				Enabled:                      true,
+				SessionLoadRecoveryEnabled:   true,
+				OversizedToolResultMaxTokens: 128,
+				choiceSourceEventIDs:         sources,
+			})
+		require.Len(t, compacted[0].Choices, 2)
+		for _, choice := range compacted[0].Choices {
+			body := choice.Message.Content
+			if choice.Message.ToolID == "a" {
+				require.Contains(t, body, "event_id=evt-a")
+				require.Contains(t, body, "session_load")
+			} else {
+				require.Contains(t, body, "tool_call_id=b")
+				require.NotContains(t, body, "event_id=")
+				require.NotContains(t, body, "session_load")
+			}
+		}
+	}
+}
+
+func TestCompactIncrementEvents_PreservesChoiceSourceIDsAcrossPasses(t *testing.T) {
+	p := NewContentRequestProcessor(WithEnableContextCompaction(true))
+	evtA := toolTranscriptTestEvent(
+		"req-old",
+		"inv-old",
+		model.NewToolMessage("call-a", "drop_me", strings.Repeat("alpha ", 200)),
+		model.ObjectTypeToolResponse,
+	)
+	evtA.ID = "evt-a"
+	evtB := toolTranscriptTestEvent(
+		"req-old",
+		"inv-old",
+		model.NewToolMessage("call-b", "keep_then_truncate", strings.Repeat("bravo ", 1000)),
+		model.ObjectTypeToolResponse,
+	)
+	evtB.ID = "evt-b"
+
+	sources := make(choiceSourceEventIDs)
+	merged := p.mergeFunctionResponseEventsWithSources([]event.Event{evtA, evtB}, sources)
+	compacted, _ := compactIncrementEvents(
+		context.Background(),
+		[]event.Event{merged},
+		"req-current",
+		"inv-current",
+		ContextCompactionConfig{
+			Enabled:                      true,
+			KeepRecentRequests:           0,
+			ToolResultMaxTokens:          20000,
+			OversizedToolResultMaxTokens: 128,
+			SessionLoadRecoveryEnabled:   true,
+			toolResultCompactionRules: toolResultCompactionRules{
+				forceCleanToolNames: map[string]struct{}{"drop_me": {}},
+			},
+			choiceSourceEventIDs: sources,
+		},
+	)
+	require.Len(t, compacted[0].Choices, 2)
+	require.Equal(t, policyToolResultPlaceholder, compacted[0].Choices[0].Message.Content)
+	bodyB := compacted[0].Choices[1].Message.Content
+	require.Contains(t, bodyB, "event_id=evt-b")
+	require.Contains(t, bodyB, "tool_call_id=call-b")
+	require.Contains(t, bodyB, "session_load")
+}
+
 func TestCompactIncrementEvents_HistoryResultHasSessionLoadHint(t *testing.T) {
 	content := "HEAD-" + strings.Repeat("middle-", 400) + "-TAIL"
 	events := []event.Event{
@@ -1454,4 +1546,207 @@ func TestContentRequestProcessor_ProcessRequest_ContextCompactionWithInvocationF
 	require.Equal(t, "tool-call-old", req.Messages[1].ToolID)
 	require.Equal(t, "worker", req.Messages[1].ToolName)
 	require.Equal(t, "hello", req.Messages[2].Content)
+}
+
+func TestContentRequestProcessor_CompactionKeepsParentSourceForReusedToolID(t *testing.T) {
+	const callID = "auto_call_0"
+	parent := testCallMessage(t, false, "", callID, "auto_call_1")
+	parent.ToolCalls[0].Function.Name = "report"
+	parent.ToolCalls[1].Function.Name = "child"
+	report := model.NewToolMessage(callID, "report", strings.Repeat("parent body ", 1000))
+	newEvent := func(id, invocation string, msg model.Message) event.Event {
+		evt := toolTranscriptTestEvent("req", invocation, msg, "")
+		evt.ID = id
+		return evt
+	}
+	// The child shares the parent's history and reuses its first tool call ID.
+	events := []event.Event{
+		newEvent("parent-call", "parent", parent),
+		newEvent("evt-report", "parent", report),
+		newEvent("child-call", "child", testCallMessage(t, false, "", callID)),
+		newEvent("evt-lookup", "child", model.NewToolMessage(callID, "lookup", "child body")),
+		newEvent("evt-child", "parent", model.NewToolMessage("auto_call_1", "child", "done")),
+	}
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	inv := testInvocation(events, "parent", "req", model.Message{})
+	inv.SessionService = svc
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionOversizedToolResultMaxTokens(128),
+	)
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: recall.NewLoadTool()}}
+	p.ProcessRequest(context.Background(), inv, req, nil)
+
+	require.Len(t, req.Messages, 3)
+	got := req.Messages[1]
+	require.Equal(t, "report", got.ToolName)
+	require.Contains(t, got.Content, "parent body")
+	require.Contains(t, got.Content, "session_load")
+	require.Contains(t, got.Content, "event_id=evt-report")
+	require.Contains(t, got.Content, "tool_call_id="+callID)
+}
+
+func TestContentRequestProcessor_LoadCompactedPerCallResults(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	appendEvent := func(id string, msg model.Message) {
+		t.Helper()
+		evt := event.NewResponseEvent("inv-old", "agent", &model.Response{
+			Done: true, Choices: []model.Choice{{Message: msg}},
+		})
+		evt.ID = id
+		evt.RequestID = "req-old"
+		if msg.Role == model.RoleTool {
+			toolresultround.Mark(evt, msg.ToolID == "call-b")
+		}
+		require.NoError(t, svc.AppendEvent(ctx, sess, evt))
+	}
+	appendEvent("evt-user", model.NewUserMessage("run both tools"))
+	appendEvent("evt-call", model.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []model.ToolCall{
+			{ID: "call-a", Function: model.FunctionDefinitionParam{Name: "tool_a"}},
+			{ID: "call-b", Function: model.FunctionDefinitionParam{Name: "tool_b"}},
+		},
+	})
+	// B completes first, but the model sees results in call order.
+	appendEvent("evt-b", model.NewToolMessage("call-b", "tool_b", strings.Repeat("B: bravo ", 128)))
+	appendEvent("evt-a", model.NewToolMessage("call-a", "tool_a", strings.Repeat("A: alpha ", 128)))
+	stored, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	inv := agent.NewInvocation(
+		agent.WithInvocationSession(stored),
+		agent.WithInvocationSessionService(svc),
+		agent.WithInvocationID("inv-current"),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req-current"}),
+		agent.WithInvocationMessage(model.NewUserMessage("continue")),
+	)
+	inv.AgentName = "agent"
+	ctx = agent.NewInvocationContext(ctx, inv)
+	load := recall.NewLoadTool()
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: load}}
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionKeepRecentRequests(0),
+		WithContextCompactionToolResultMaxTokens(10),
+	)
+	p.ProcessRequest(ctx, inv, req, nil)
+
+	var loaded []string
+	for _, msg := range req.Messages {
+		if msg.Role != model.RoleTool {
+			continue
+		}
+		selection := recall.LoadSessionRequest{After: 1, ContentOffset: 3, ContentLimit: 5}
+		for _, line := range strings.Split(msg.Content, "\n") {
+			name, value, _ := strings.Cut(line, ": ")
+			switch name {
+			case "event_id":
+				selection.EventID = value
+			case "tool_call_id":
+				selection.ToolCallID = value
+			}
+		}
+		require.NotEmpty(t, selection.EventID)
+		require.Equal(t, msg.ToolID, selection.ToolCallID)
+		args, err := json.Marshal(selection)
+		require.NoError(t, err)
+		result, err := load.Call(ctx, args)
+		require.NoError(t, err)
+		messages := result.(*recall.LoadSessionResponse).Messages
+		require.NotEmpty(t, messages)
+		require.Equal(t, selection.EventID, messages[0].EventID)
+		require.Equal(t, msg.ToolID, messages[0].ToolCallID)
+		loaded = append(loaded, messages[0].Content)
+	}
+	require.Equal(t, []string{"alpha", "bravo"}, loaded)
+}
+
+func TestContentRequestProcessor_LoadCompactedResultAfterTwoMerges(t *testing.T) {
+	ctx := context.Background()
+	svc := inmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	push := func(id, invocation string, msg model.Message, incomplete bool) {
+		t.Helper()
+		evt := event.NewResponseEvent(invocation, "test-agent", &model.Response{
+			Done: true, Choices: []model.Choice{{Message: msg}},
+		})
+		evt.ID = id
+		evt.RequestID = "req"
+		if msg.Role == model.RoleUser {
+			evt.Author = "user"
+		}
+		if invocation == "child" {
+			evt.ParentInvocationID = "parent"
+			evt.Author = "child"
+		}
+		if msg.Role == model.RoleTool {
+			toolresultround.Mark(evt, incomplete)
+			evt.Response.Object = model.ObjectTypeToolResponse
+		}
+		require.NoError(t, svc.AppendEvent(ctx, sess, evt))
+	}
+
+	// B completes before the child starts. The two results for A are merged
+	// together first, then the parent result is merged with B.
+	const a, b = "auto_call_0", "auto_call_1"
+	parent := testCallMessage(t, false, "", a, b)
+	parent.ToolCalls[0].Function.Name = "delegate"
+	parent.ToolCalls[1].Function.Name = "report"
+	push("user-msg", "parent", model.NewUserMessage("please delegate and report"), false)
+	push("parent-call", "parent", parent, false)
+	push("evt-b", "parent", model.NewToolMessage(b, "report", "report B"), true)
+	push("child-call", "child", testCallMessage(t, false, "", a), false)
+	push("evt-inner", "child", model.NewToolMessage(a, "lookup", "inner lookup"), false)
+	push("evt-outer", "parent", model.NewToolMessage(a, "delegate", strings.Repeat("parent answer ", 1000)), false)
+	stored, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	inv := agent.NewInvocation(
+		agent.WithInvocationSession(stored),
+		agent.WithInvocationSessionService(svc),
+		agent.WithInvocationID("parent"),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "req"}),
+	)
+	inv.AgentName = "test-agent"
+	ctx = agent.NewInvocationContext(ctx, inv)
+	p := NewContentRequestProcessor(
+		WithEnableContextCompaction(true),
+		WithContextCompactionOversizedToolResultMaxTokens(128),
+	)
+	load := recall.NewLoadTool()
+	req := &model.Request{Tools: map[string]tool.Tool{sessionLoadToolName: load}}
+	p.ProcessRequest(ctx, inv, req, nil)
+	for _, msg := range req.Messages {
+		if msg.ToolName != "delegate" || msg.Role != model.RoleTool {
+			continue
+		}
+		require.Contains(t, msg.Content, "parent answer")
+		_, rest, found := strings.Cut(msg.Content, "event_id=")
+		require.True(t, found)
+		source, rest, found := strings.Cut(rest, "; tool_call_id=")
+		require.True(t, found)
+		callID, _, _ := strings.Cut(rest, ";")
+		require.Equal(t, a, callID)
+		args, err := json.Marshal(recall.LoadSessionRequest{
+			EventID: source, ToolCallID: callID, ContentLimit: len("parent answer"), After: 1,
+		})
+		require.NoError(t, err)
+		result, err := load.Call(ctx, args)
+		require.NoError(t, err)
+		messages := result.(*recall.LoadSessionResponse).Messages
+		require.NotEmpty(t, messages)
+		require.Equal(t, "parent answer", messages[0].Content, "loaded using event_id=%s", source)
+		require.Equal(t, "evt-outer", messages[0].EventID)
+		require.Equal(t, "evt-outer", source)
+		return
+	}
+	t.Fatal("parent result missing")
 }

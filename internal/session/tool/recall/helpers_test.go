@@ -13,7 +13,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -464,7 +467,7 @@ func TestLoadToolFallsBackToToolCallIDWhenEventIDIsStale(t *testing.T) {
 	resp, ok := result.(*LoadSessionResponse)
 	require.True(t, ok)
 	assert.Equal(t, "evt-tool-result", resp.EventID)
-	assert.Equal(t, []string{"stale-event", "evt-tool-result"}, anchors)
+	assert.Equal(t, []string{"stale-event", "stale-event", "evt-tool-result"}, anchors)
 	require.Len(t, resp.Messages, 1)
 	assert.Equal(t, "lookup: fresh result", resp.Messages[0].Content)
 }
@@ -636,47 +639,46 @@ func TestLoadToolReturnsSessionServiceFallbackError(t *testing.T) {
 }
 
 func TestToolCallIDLookupAndContentWindowBoundaries(t *testing.T) {
-	assert.Empty(t, toolResultEventIDByToolCallID(nil, " "))
-	assert.Empty(t, toolResultEventIDByToolCallID([]event.Event{
-		{
-			ID: "evt-partial",
-			Response: &model.Response{
-				IsPartial: true,
-				Choices: []model.Choice{{
-					Message: model.Message{
-						Role:   model.RoleTool,
-						ToolID: "call-1",
-					},
-				}},
-			},
-		},
-	}, "call-1"))
+	id, err := toolResultEventIDByToolCallID(nil, &LoadSessionRequest{ToolCallID: "call-1"})
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	id, err = toolResultEventIDByToolCallID(session.NewSession("app", "user", "sess"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	id, err = toolResultEventIDByToolCallID(session.NewSession("app", "user", "sess"), &LoadSessionRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	partial := historyEvent("partial", model.NewToolMessage("call-1", "report", "unfinished"))
+	partial.IsPartial = true
+	id, err = toolResultEventIDByToolCallID(&session.Session{Events: []event.Event{partial}}, &LoadSessionRequest{ToolCallID: "call-1"})
+	require.NoError(t, err)
+	assert.Empty(t, id)
 
 	offset, limit := normalizeContentWindow(-10, maxContentLimit+1)
 	assert.Equal(t, 0, offset)
 	assert.Equal(t, maxContentLimit, limit)
-
-	offset, limit, apply := contentWindowForToolResult(
-		"evt-neighbor",
-		"call-neighbor",
-		loadContentWindow{ToolCallID: "call-anchor", Limit: 4},
-	)
-	assert.False(t, apply)
-	assert.Equal(t, 0, offset)
-	assert.Equal(t, 0, limit)
-
-	assert.False(t, isAnchorToolResult(
-		"evt-anchor",
-		"call-other",
-		loadContentWindow{ToolCallID: "call-anchor"},
-	))
 }
 
-func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) {
+func TestLoadedMessagesContentPartsAndSlicingEdges(t *testing.T) {
+	load := func(id string, created time.Time, msg model.Message, req loadContentWindow) (LoadedSessionMessage, bool) {
+		req.AnchorEventID = id
+		window := &session.EventWindow{Entries: []session.EventWindowEntry{{
+			Event:     historyEvent(id, msg),
+			CreatedAt: created,
+		}}}
+		messages := loadedMessagesFromWindow(window, req)
+		if len(messages) == 0 {
+			return LoadedSessionMessage{}, false
+		}
+		return messages[0], true
+	}
 	part1 := "  "
 	part2 := "alpha"
 	part3 := "beta"
-	loaded, ok := loadedMessageFromModelMessage(
+	loaded, ok := load(
 		"evt-parts",
 		time.Date(2025, 4, 7, 11, 0, 0, 0, time.UTC),
 		model.Message{
@@ -693,7 +695,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, model.RoleAssistant, loaded.Role)
 	assert.Equal(t, "alpha\nbeta", loaded.Content)
 
-	_, ok = loadedMessageFromModelMessage(
+	_, ok = load(
 		"evt-empty",
 		time.Time{},
 		model.Message{ContentParts: []model.ContentPart{{Text: &part1}}},
@@ -701,7 +703,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	)
 	assert.False(t, ok)
 
-	_, ok = loadedMessageFromModelMessage(
+	_, ok = load(
 		"evt-system",
 		time.Time{},
 		model.Message{Role: model.RoleSystem, Content: "system"},
@@ -709,7 +711,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	)
 	assert.False(t, ok)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-tool",
 		time.Time{},
 		model.Message{
@@ -724,7 +726,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, 5, loaded.ReturnedBytes)
 	assert.False(t, loaded.ContentTruncated)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-tool-parts",
 		time.Time{},
 		model.Message{
@@ -742,7 +744,7 @@ func TestLoadedMessageFromModelMessageContentPartsAndSlicingEdges(t *testing.T) 
 	assert.Equal(t, "parts_tool: alpha\nbeta", loaded.Content)
 	assert.Equal(t, len("alpha\nbeta"), loaded.ContentBytes)
 
-	loaded, ok = loadedMessageFromModelMessage(
+	loaded, ok = load(
 		"evt-slice",
 		time.Time{},
 		model.Message{
@@ -1635,4 +1637,333 @@ func TestLoadTool_ErrorPaths(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tool_call_id")
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestLoadedMessagesFromWindowSkipsUnmatchedToolResultContentParts(t *testing.T) {
+	part1 := strings.Repeat("a", 1024)
+	part2 := strings.Repeat("b", 1024)
+	measure := func(unrelatedCount int) float64 {
+		msgs := make([]model.Message, 0, unrelatedCount+1)
+		msgs = append(msgs, model.NewToolMessage("target", "lookup", "0123456789"))
+		for i := 0; i < unrelatedCount; i++ {
+			msgs = append(msgs, model.Message{
+				Role:     model.RoleTool,
+				ToolID:   fmt.Sprintf("other-%d", i),
+				ToolName: "large_tool",
+				ContentParts: []model.ContentPart{
+					{Type: model.ContentTypeText, Text: &part1},
+					{Type: model.ContentTypeText, Text: &part2},
+				},
+			})
+		}
+		window := &session.EventWindow{
+			AnchorEventID: "evt-parallel",
+			Entries: []session.EventWindowEntry{{
+				Event: historyEvent("evt-parallel", msgs...),
+			}},
+		}
+		req := loadContentWindow{
+			AnchorEventID: "evt-parallel",
+			ToolCallID:    "target",
+			Limit:         4,
+		}
+		var loaded []LoadedSessionMessage
+		allocs := testing.AllocsPerRun(10, func() {
+			loaded = loadedMessagesFromWindow(window, req)
+		})
+		require.Len(t, loaded, 1)
+		assert.Equal(t, "0123", loaded[0].Content)
+		assert.Equal(t, "target", loaded[0].ToolCallID)
+		return allocs
+	}
+
+	small, large := measure(1), measure(32)
+	assert.LessOrEqual(t, large, small, "unrelated multi-part tool results must not add allocations")
+}
+
+func TestLoadToolBoundsMultipartNeighborAllocations(t *testing.T) {
+	left, right := strings.Repeat("a", 512<<10), strings.Repeat("b", 512<<10)
+	neighbors := []model.Message{model.NewToolMessage("short", "", "head")}
+	for i := 0; i < 15; i++ {
+		neighbors = append(neighbors, model.Message{
+			Role: model.RoleTool, ToolID: fmt.Sprintf("large-%d", i),
+			ContentParts: []model.ContentPart{
+				{Type: model.ContentTypeText, Text: &left},
+				{Type: model.ContentTypeImage},
+				{Type: model.ContentTypeText, Text: &right},
+			},
+		})
+	}
+	ctx, _ := historyContext(t,
+		historyEvent("before", neighbors...),
+		historyEvent("anchor", model.NewToolMessage("target", "", "0123456789")),
+	)
+	req := LoadSessionRequest{EventID: "anchor", ToolCallID: "target", ContentLimit: 4}
+	// A single full join already costs more than 1 MiB. Allocation counts
+	// alone cannot distinguish that join from a short preview.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := loadHistory(t, ctx, req)
+	runtime.ReadMemStats(&after)
+	require.Len(t, got, len(neighbors)+1)
+	assert.Equal(t, "head", got[0].Content)
+	for i, msg := range got[1:len(neighbors)] {
+		assert.Equal(t, neighbors[i+1].ToolID, msg.ToolCallID)
+		assert.Equal(t, "aaaa", msg.Content)
+		assert.Equal(t, len(left)+1+len(right), msg.ContentBytes)
+		assert.Equal(t, 4, msg.ReturnedBytes)
+		assert.True(t, msg.ContentTruncated)
+	}
+	assert.Equal(t, "0123", got[len(neighbors)].Content)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestSearchResultContextBoundsMultipartAllocations(t *testing.T) {
+	first, last := "head", strings.Repeat("x", 1<<20)
+	match := model.Message{
+		Role: model.RoleTool, ToolID: "match",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &first},
+			{Type: model.ContentTypeText, Text: &last},
+		},
+	}
+	window := &session.EventWindow{
+		AnchorEventID: "hit",
+		Entries: []session.EventWindowEntry{
+			{Event: historyEvent("hit", match)},
+			{Event: historyEvent("after", model.NewToolMessage("short", "", "ok"))},
+		},
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := searchResultContext(window)
+	runtime.ReadMemStats(&after)
+
+	require.Len(t, got, 2)
+	// The search hit shares the preview budget with its neighbors.
+	want := toolPreviewBudget - len("ok")
+	assert.Equal(t, first+"\n"+last[:want-len(first)-1], got[0].Content)
+	assert.Equal(t, len(first)+1+len(last), got[0].ContentBytes)
+	assert.Equal(t, want, got[0].ReturnedBytes)
+	assert.True(t, got[0].ContentTruncated)
+	assert.Equal(t, "ok", got[1].Content)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(last)))
+}
+
+func TestSearchToolBoundsMultipartToolResultAllocations(t *testing.T) {
+	left, right := strings.Repeat("a", 512<<10), strings.Repeat("b", 512<<10)
+	joined := left + "\n" + right
+	multipartMsgs := []model.Message{model.NewToolMessage("short", "first", "head")}
+	singleMsgs := []model.Message{model.NewToolMessage("short", "first", "head")}
+	for i := 0; i < 15; i++ {
+		toolID := fmt.Sprintf("large-%d", i)
+		toolName := fmt.Sprintf("tool_%d", i)
+		multipartMsgs = append(multipartMsgs, model.Message{
+			Role:     model.RoleTool,
+			ToolID:   toolID,
+			ToolName: toolName,
+			ContentParts: []model.ContentPart{
+				{Type: model.ContentTypeText, Text: &left},
+				{Type: model.ContentTypeImage},
+				{Type: model.ContentTypeText, Text: &right},
+			},
+		})
+		singleMsgs = append(singleMsgs, model.NewToolMessage(toolID, toolName, joined))
+	}
+
+	multipartEvt := historyEvent("evt-hit", multipartMsgs...)
+	singleEvt := historyEvent("evt-hit", singleMsgs...)
+	caption := model.Message{Role: model.RoleUser, ToolID: multipartMsgs[1].ToolID, Content: "image caption"}
+	captionEvt := historyEvent("evt-hit", append(multipartMsgs, caption)...)
+
+	// toolResultMetadata should compute exact byte length with zero allocations.
+	_, _, wantBytes, wantOK := toolResultMetadata(singleEvt)
+	var gotBytes int
+	var gotOK bool
+	metaAllocs := testing.AllocsPerRun(10, func() {
+		_, _, gotBytes, gotOK = toolResultMetadata(multipartEvt)
+	})
+	assert.True(t, wantOK)
+	assert.Equal(t, wantOK, gotOK)
+	assert.Equal(t, wantBytes, gotBytes)
+	assert.Equal(t, 0.0, metaAllocs)
+
+	runSearch := func(evt event.Event, withWindow bool) (*SearchSessionResponse, uint64) {
+		key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
+		svc := &mockSessionService{
+			Service: sessioninmemory.NewSessionService(),
+			searchResults: []session.EventSearchResult{{
+				SessionKey: key,
+				Event:      evt,
+				Role:       model.RoleTool,
+				Text:       "first: head",
+				Score:      0.9,
+			}},
+		}
+		if withWindow {
+			svc.window = &session.EventWindow{
+				SessionKey:    key,
+				AnchorEventID: evt.ID,
+				Entries:       []session.EventWindowEntry{{Event: evt}},
+			}
+		} else {
+			svc.windowErr = session.ErrEventWindowAnchorNotFound
+		}
+		ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{
+			Session:        session.NewSession("app", "user", "sess"),
+			SessionService: svc,
+		})
+		args, err := json.Marshal(&SearchSessionRequest{Query: "head", Scope: ScopeCurrentSession})
+		require.NoError(t, err)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		res, err := NewSearchTool().Call(ctx, args)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		return res.(*SearchSessionResponse), after.TotalAlloc - before.TotalAlloc
+	}
+
+	for _, withWindow := range []bool{true, false} {
+		wantResp, _ := runSearch(singleEvt, withWindow)
+		for _, evt := range []event.Event{multipartEvt, captionEvt} {
+			gotResp, allocBytes := runSearch(evt, withWindow)
+			assert.Equal(t, wantResp, gotResp)
+			assert.Less(t, allocBytes, uint64(1<<20))
+		}
+	}
+}
+
+func TestCompactSnippetMessageMatchesHistoryText(t *testing.T) {
+	blank := "   \t\n  "
+	p1 := "  alpha\tbeta  "
+	p2 := "  中文\n内容  "
+	p3 := "tail"
+	msgs := []model.Message{
+		{Role: model.RoleTool, Content: "  hello   world  "},
+		{Role: model.RoleTool, ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: &p1},
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeText, Text: &p2},
+			{Type: model.ContentTypeText, Text: &p3},
+			{Type: model.ContentTypeText, Text: &blank},
+		}},
+		{Role: model.RoleTool, ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &blank},
+		}},
+		{Role: model.RoleAssistant, Content: "ignored", ToolCalls: []model.ToolCall{{ID: "c1"}}},
+	}
+	for _, prefix := range []string{"", "read: "} {
+		for _, msg := range msgs {
+			joined := message.HistoryText(&msg)
+			for _, limit := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 96} {
+				wantBody, wantCut := compactSnippetWithPrefix(prefix, joined, limit)
+				gotBody, gotCut := compactSnippetMessage(prefix, &msg, limit)
+				if len(msg.ToolCalls) > 0 {
+					assert.Empty(t, gotBody)
+					assert.False(t, gotCut)
+					continue
+				}
+				assert.Equal(t, wantBody, gotBody, "prefix=%q limit=%d", prefix, limit)
+				assert.Equal(t, wantCut, gotCut, "prefix=%q limit=%d", prefix, limit)
+			}
+		}
+	}
+}
+
+func TestLoadToolMultipartNeighborBoundaries(t *testing.T) {
+	first, blank, last := " ab ", "  ", " 中文 "
+	neighbor := model.Message{
+		Role: model.RoleTool, ToolID: "neighbor", ToolName: "read",
+		ContentParts: []model.ContentPart{
+			{Type: model.ContentTypeText, Text: &first},
+			{Type: model.ContentTypeText, Text: &blank},
+			{Type: model.ContentTypeImage},
+			{Type: model.ContentTypeText, Text: &last},
+		},
+	}
+	ctx, _ := historyContext(t,
+		historyEvent("anchor", model.NewToolMessage("target", "", "0123456789")),
+		// The shorter result gets its budget first, but the preview must stay in place.
+		historyEvent("after", neighbor, model.NewToolMessage("short", "", "x")),
+	)
+	for _, tc := range []struct {
+		limit int
+		want  string
+	}{
+		{2, "ab"},
+		{3, "ab\n"},
+		{5, "ab\n"},
+		{6, "ab\n中"},
+		{9, "read: ab\n中文"},
+	} {
+		got := loadHistory(t, ctx, LoadSessionRequest{EventID: "anchor", ContentOffset: 1, ContentLimit: tc.limit})
+		require.Len(t, got, 3)
+		assert.Equal(t, tc.want, got[1].Content)
+		assert.Equal(t, len("ab\n中文"), got[1].ContentBytes)
+		assert.Equal(t, len(strings.TrimPrefix(tc.want, "read: ")), got[1].ReturnedBytes)
+		assert.Zero(t, got[1].ContentOffset)
+		assert.Equal(t, tc.limit < len("ab\n中文"), got[1].ContentTruncated)
+		assert.Equal(t, "x", got[2].Content)
+	}
+}
+
+func TestToolResultEventIDByToolCallID_ZeroCopyAndConcurrent(t *testing.T) {
+	sess := session.NewSession("app", "user", "sess")
+	events := make([]event.Event, 0, 1000)
+	for i := 0; i < 999; i++ {
+		events = append(events, historyEvent(
+			fmt.Sprintf("evt-%d", i),
+			model.NewUserMessage("msg"),
+		))
+	}
+	events = append(events, historyEvent(
+		"evt-latest",
+		model.NewToolMessage("call-latest", "lookup", "ok"),
+	))
+	sess.Events = events
+
+	req := &LoadSessionRequest{ToolCallID: "call-latest"}
+	var gotID string
+	var gotErr error
+	allocs := testing.AllocsPerRun(10, func() {
+		gotID, gotErr = toolResultEventIDByToolCallID(sess, req)
+	})
+	require.NoError(t, gotErr)
+	assert.Equal(t, "evt-latest", gotID)
+	assert.Equal(t, 0.0, allocs, "lookup should scan under RLock without copying Events")
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			evt := historyEvent(
+				fmt.Sprintf("evt-live-%d", i),
+				model.NewToolMessage(fmt.Sprintf("call-live-%d", i), "lookup", "ok"),
+			)
+			sess.EventMu.Lock()
+			sess.Events = append(sess.Events, evt)
+			sess.EventMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			id, err := toolResultEventIDByToolCallID(sess, req)
+			assert.NoError(t, err)
+			assert.Equal(t, "evt-latest", id)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		staleReq := &LoadSessionRequest{EventID: "evt-stale", ToolCallID: "call-latest"}
+		for i := 0; i < 200; i++ {
+			id, err := toolResultEventIDByToolCallID(sess, staleReq)
+			assert.NoError(t, err)
+			assert.Equal(t, "evt-latest", id)
+		}
+	}()
+	wg.Wait()
 }

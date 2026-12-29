@@ -40,7 +40,7 @@ func (p *Plugin) buildRequest(ctx context.Context, args *tool.BeforeToolArgs) (*
 		},
 	}
 	invocation, ok := agent.InvocationFromContext(ctx)
-	if barrier.ToolCallEventChanged(invocation, args.ToolCallID) {
+	if barrier.ToolCallEventChanged(ctx, invocation) {
 		return nil, fmt.Errorf("event plugin changed the assistant or tool-call review context")
 	}
 	if !ok || invocation == nil || invocation.Session == nil {

@@ -10,6 +10,7 @@
 package barrier
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -47,18 +48,26 @@ func TestToolCallPersistenceRequirement(t *testing.T) {
 
 func TestChangedToolCallScope(t *testing.T) {
 	inv := agent.NewInvocation(agent.WithInvocationEventFilterKey("a"))
-	RequireToolCallPersistence(inv, func(_, _ *event.Event) bool { return false })
-	original := &event.Event{FilterKey: "a", Response: &model.Response{Choices: []model.Choice{
-		{Message: model.Message{ToolCalls: []model.ToolCall{{ID: "first"}, {ID: "second"}}}},
-	}}}
-	CheckToolCallEvent(inv, original, nil)
+	RequireToolCallPersistence(inv, func(original, processed *event.Event) bool {
+		return original == processed
+	})
+	response := &model.Response{ID: "reused", Choices: []model.Choice{
+		{Message: model.Message{ToolCalls: []model.ToolCall{{ID: "auto_call_0"}}}},
+	}}
+	first := event.NewResponseEvent(inv.InvocationID, "worker", response)
+	second := event.NewResponseEvent(inv.InvocationID, "worker", response)
+	ctx := context.Background()
+	firstBatch := WithToolCallEvent(ctx, first.ID)
+	secondBatch := WithToolCallEvent(ctx, second.ID)
 	child := inv.Clone()
 	RequireToolCallPersistence(child, nil)
-	require.True(t, ToolCallEventChanged(child, "first"))
-	require.True(t, ToolCallEventChanged(child, "second"))
-	require.False(t, ToolCallEventChanged(child, "other"))
-	require.False(t, ToolCallEventChanged(inv.Clone(agent.WithInvocationEventFilterKey("b")), "first"))
-	next := agent.NewInvocation(agent.WithInvocationEventFilterKey("a"))
-	RequireToolCallPersistence(next, nil)
-	require.False(t, ToolCallEventChanged(next, "first"))
+
+	CheckToolCallEvent(inv, first, nil)
+	CheckToolCallEvent(inv, second, second)
+	// The second event may arrive before all first-batch siblings run.
+	require.False(t, ToolCallEventChanged(secondBatch, child))
+	require.True(t, ToolCallEventChanged(firstBatch, child))
+	require.True(t, ToolCallEventChanged(firstBatch, inv))
+	require.False(t, ToolCallEventChanged(ctx, inv))
+	require.False(t, ToolCallEventChanged(firstBatch, agent.NewInvocation()))
 }

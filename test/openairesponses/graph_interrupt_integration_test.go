@@ -82,15 +82,10 @@ func TestGraphNativeInterruptCheckpointResume(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				payload, err := json.Marshal(map[string]any{
-					"type":     "response.completed",
-					"response": json.RawMessage(response),
-				})
+				bodyBytes, err := completedStream(response)
 				if err != nil {
 					return nil, err
 				}
-				bodyBytes := append([]byte("data: "), payload...)
-				bodyBytes = append(bodyBytes, []byte("\n\n")...)
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},

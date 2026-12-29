@@ -13,14 +13,45 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"net/http"
+	"slices"
+	"strings"
 
+	openaiopt "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/ssestream"
 )
 
+const sseMediaType = "text/event-stream"
+
+var registeredSSEContentTypes = []string{
+	sseMediaType,
+	sseMediaType + "; charset=utf-8",
+	sseMediaType + ";charset=utf-8",
+}
+
 func init() {
-	ssestream.RegisterDecoder("text/event-stream", newTolerantEventStreamDecoder)
-	ssestream.RegisterDecoder("text/event-stream; charset=utf-8", newTolerantEventStreamDecoder)
-	ssestream.RegisterDecoder("text/event-stream;charset=utf-8", newTolerantEventStreamDecoder)
+	for _, contentType := range registeredSSEContentTypes {
+		ssestream.RegisterDecoder(contentType, newTolerantEventStreamDecoder)
+	}
+}
+
+// The v1 SDK looks up SSE decoders by the exact Content-Type header. Fix case
+// only for a known key, leaving other decoder registrations and the response
+// held by caller middleware untouched.
+func normalizeSSEContentType(req *http.Request, next openaiopt.MiddlewareNext) (*http.Response, error) {
+	resp, err := next(req)
+	if err != nil || resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp, err
+	}
+	contentType := resp.Header.Get("Content-Type")
+	registeredKey := strings.ToLower(contentType)
+	if registeredKey == contentType || !slices.Contains(registeredSSEContentTypes, registeredKey) {
+		return resp, nil
+	}
+	normalized := *resp
+	normalized.Header = resp.Header.Clone()
+	normalized.Header.Set("Content-Type", registeredKey)
+	return &normalized, nil
 }
 
 func newTolerantEventStreamDecoder(rc io.ReadCloser) ssestream.Decoder {

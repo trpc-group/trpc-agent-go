@@ -736,6 +736,25 @@ func TestClientToolSearchHandlerOutcomes(t *testing.T) {
 	require.Nil(t, messages, "a response without client search calls requests no action")
 }
 
+func TestUnavailableClientSearchDoesNotAnswerWhenToolsAreDisabled(t *testing.T) {
+	const mixed = `{"id":"r","status":"completed","output":[
+	  {"type":"tool_search_call","id":"ts","execution":"client","call_id":"search","arguments":{"query":"orders"}},
+	  {"type":"function_call","call_id":"calc","name":"calculator","arguments":"{}"}]}`
+	m := New("gpt-5")
+	req := &model.Request{
+		GenerationConfig: model.GenerationConfig{Stream: true},
+		Tools:            map[string]tool.Tool{"calculator": searchTestTool{name: "calculator"}},
+	}
+	ctx := imodelrequest.WithToolsDisabled(context.Background())
+	_, plan, err := m.buildParams(ctx, req)
+	require.NoError(t, err)
+	rsp, err := projectRequestResponse(decodeResponse(t, mixed), "gpt-5", plan)
+	require.NoError(t, err)
+	results, err := m.CompleteProviderActions(ctx, req, rsp)
+	require.ErrorContains(t, err, "client tool search is not configured")
+	require.Empty(t, results)
+}
+
 func TestClientToolSearchResumeSkipsSavedResults(t *testing.T) {
 	var handled []string
 	m := New("gpt-5", WithClientToolSearch(func(_ context.Context, req *ToolSearchRequest) ([]ToolSearchEntry, error) {
@@ -1056,9 +1075,14 @@ func TestStreamingToolSearchProjection(t *testing.T) {
 	stream := func(t *testing.T, m *Model, output string) *model.Response {
 		var compact bytes.Buffer
 		require.NoError(t, json.Compact(&compact, []byte(output)))
+		var items []json.RawMessage
+		require.NoError(t, json.Unmarshal(compact.Bytes(), &items))
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeSSE(w, `{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`,
-				`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+compact.String()+`}}`)
+			writeSSE(w, `{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`)
+			for _, item := range items {
+				writeSSE(w, `{"type":"response.output_item.done","item":`+string(item)+`}`)
+			}
+			writeSSE(w, `{"type":"response.completed","response":{"id":"r","status":"completed","output":`+compact.String()+`}}`)
 		}))
 		defer srv.Close()
 		m.client = New("gpt-5", WithAPIKey("test"), WithBaseURL(srv.URL), WithOpenAIOptions(option.WithMaxRetries(0))).client

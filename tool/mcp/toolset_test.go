@@ -478,147 +478,35 @@ func TestWithSessionReconnectConfig(t *testing.T) {
 	}
 }
 
-// TestShouldAttemptSessionReconnect tests error pattern matching for session reconnection
+// Remote text never authorizes replacement, even when it looks like an SDK error.
 func TestShouldAttemptSessionReconnect(t *testing.T) {
-	tests := []struct {
-		name        string
-		errorMsg    string
-		shouldRetry bool
-		description string
-	}{
-		// Should trigger reconnection
-		{
-			name:        "session_expired prefix",
-			errorMsg:    "session_expired: session has expired",
-			shouldRetry: true,
-		},
-		{
-			name:        "transport is closed",
-			errorMsg:    "transport is closed",
-			shouldRetry: true,
-		},
-		{
-			name:        "client not initialized",
-			errorMsg:    "client not initialized",
-			shouldRetry: true,
-		},
-		{
-			name:        "not initialized",
-			errorMsg:    "not initialized",
-			shouldRetry: true,
-		},
-		{
-			name:        "connection refused",
-			errorMsg:    "dial tcp: connection refused",
-			shouldRetry: true,
-		},
-		{
-			name:        "connection reset",
-			errorMsg:    "read tcp: connection reset by peer",
-			shouldRetry: true,
-		},
-		{
-			name:        "EOF error",
-			errorMsg:    "unexpected EOF",
-			shouldRetry: true,
-		},
-		{
-			name:        "broken pipe",
-			errorMsg:    "write: broken pipe",
-			shouldRetry: true,
-		},
-		{
-			name:        "HTTP 404",
-			errorMsg:    "HTTP 404: session not found",
-			shouldRetry: true,
-		},
-		{
-			name:        "session not found",
-			errorMsg:    "error: session not found on server",
-			shouldRetry: true,
-		},
-		{
-			name:        "streamable HTTP 404 from trpc-mcp-go",
-			errorMsg:    "tool call request failed: HTTP request failed: status code 404",
-			shouldRetry: true,
-		},
-		{
-			name:        "SSE HTTP 404 with capitalized body",
-			errorMsg:    "HTTP request failed: status code 404, body: Session not found\n",
-			shouldRetry: true,
-		},
-		{
-			name:        "HTTP status code colon 404",
-			errorMsg:    "unexpected status code: 404, body: Session not found",
-			shouldRetry: true,
-		},
-		{
-			name:        "capitalized session not found",
-			errorMsg:    "Session not found or expired",
-			shouldRetry: true,
-		},
-
-		// Should NOT trigger reconnection (conservative approach)
-		{
-			name:        "HTTP 500 error",
-			errorMsg:    "HTTP request failed: status code 500",
-			shouldRetry: false,
-			description: "Non-404 HTTP status errors should not trigger reconnection",
-		},
-		{
-			name:        "DNS resolution failure",
-			errorMsg:    "no such host",
-			shouldRetry: false,
-			description: "DNS failures indicate configuration errors",
-		},
-		{
-			name:        "I/O timeout",
-			errorMsg:    "i/o timeout",
-			shouldRetry: false,
-			description: "Timeouts may indicate performance issues, not disconnection",
-		},
-		{
-			name:        "authentication error",
-			errorMsg:    "authentication failed",
-			shouldRetry: false,
-			description: "Auth errors are not connection issues",
-		},
-		{
-			name:        "bad request",
-			errorMsg:    "bad request: invalid parameters",
-			shouldRetry: false,
-			description: "Client errors should not trigger reconnection",
-		},
-		{
-			name:        "nil error",
-			errorMsg:    "",
-			shouldRetry: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Build a manager with auto-reconnect enabled to exercise the real method
-			mgr := &mcpSessionManager{
-				sessionReconnectConfig: &SessionReconnectConfig{
-					EnableAutoReconnect:  true,
-					MaxReconnectAttempts: 3,
-				},
-			}
-			var err error
-			if tt.errorMsg != "" {
-				err = fmt.Errorf(tt.errorMsg)
-			}
-			result := mgr.shouldAttemptSessionReconnect(err)
-			if result != tt.shouldRetry {
-				if tt.description != "" {
-					t.Errorf("Error '%s': expected shouldRetry=%v, got %v (%s)",
-						tt.errorMsg, tt.shouldRetry, result, tt.description)
-				} else {
-					t.Errorf("Error '%s': expected shouldRetry=%v, got %v",
-						tt.errorMsg, tt.shouldRetry, result)
-				}
+	manager := &mcpSessionManager{sessionReconnectConfig: &SessionReconnectConfig{
+		EnableAutoReconnect: true, MaxReconnectAttempts: 3,
+	}}
+	for _, message := range []string{
+		"session_expired: session has expired", "transport is closed",
+		"client not initialized", "not initialized", "connection refused",
+		"connection reset", "unexpected EOF", "broken pipe",
+		"HTTP 404: session not found", "Session not found or expired",
+		"tool call request failed: HTTP request failed: status code 404",
+		"unexpected status code: 404, body: Session not found",
+		"HTTP request failed: status code 500", "no such host", "i/o timeout",
+	} {
+		t.Run(message, func(t *testing.T) {
+			if manager.shouldAttemptSessionReconnect(fmt.Errorf("%s", message)) {
+				t.Fatalf("remote text authorized session replacement: %s", message)
 			}
 		})
+	}
+	if manager.shouldAttemptSessionReconnect(nil) {
+		t.Fatal("nil error authorized replacement")
+	}
+	local := &sessionRecoveryError{fmt.Errorf("transport is closed")}
+	if !manager.shouldAttemptSessionReconnect(fmt.Errorf("wrapped: %w", local)) {
+		t.Fatal("local pre-dispatch evidence was not retained")
+	}
+	manager.sessionReconnectConfig.EnableAutoReconnect = false
+	if manager.shouldAttemptSessionReconnect(local) {
+		t.Fatal("disabled recovery replaced a client")
 	}
 }
