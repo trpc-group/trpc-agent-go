@@ -157,6 +157,18 @@ ACP session identity 只通过 `SessionService.UpdateSessionState` 持久化。P
 如果 SDK 调用在 context 取消后 100 毫秒仍阻塞，适配器会关闭 stdin 并退役共享进程，
 同时清理该进程上的其他本地 Session binding；后续 Prompt 必须恢复各自的持久化身份。
 
+重置对话时，请生成新的框架 `SessionID` 并传给 `Runner.Run`，避免删除框架 Session 后
+复用原 `session.Key`。`CloseSession` 会保留持久化的 ACP 身份；使用原 ID 再次请求会
+尝试恢复原对话。通用示例的
+[`/new` 命令](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient#interactive-commands)
+会生成新的随机 `SessionID`。切换 ID 会保留旧 Session 和默认 Scope 工作区中的文件，
+不会创建新的工作区或清空文件。
+
+`Run` 因取消返回、`CloseSession` 或 `ACPAgent.Close()` 成功返回后，共享获取操作中的
+后台存储写入或回滚仍可能继续。这些返回值不能用于确认该 key 的存储操作已全部结束。
+复用原 key 删除重建时，旧写入或回滚仍可能将旧 ACP 身份写入新实例；进程退出和本地
+binding 清理不提供此处的原子保护。使用新的 `SessionID` 可避免这些旧操作影响新对话。
+
 `ACPAgent.Close` 停止共享进程，可重复、可并发调用。
 
 进程初始化由 `WithInitializeTimeout` 限制，默认超时为一分钟。`ACPAgent.Close` 会直接

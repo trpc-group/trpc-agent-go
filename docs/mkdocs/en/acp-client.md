@@ -182,6 +182,24 @@ If the SDK call is still blocked 100 milliseconds after context cancellation,
 the adapter closes stdin and retires the shared process. This also retires its
 other local Session bindings; later prompts must recover their persisted identities.
 
+To reset a conversation, generate a fresh framework `SessionID` and pass it to
+`Runner.Run`. Avoid deleting a framework Session and reusing its `session.Key`.
+`CloseSession` retains the persisted ACP identity; another request using the
+same ID attempts to restore the previous conversation. The generic example's
+[`/new` command](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/acpclient#interactive-commands)
+generates a new random `SessionID`. Switching IDs preserves the old Session and
+the files in the default Scope workspace; it does not create a new workspace
+or clear its files.
+
+Background storage writes or rollbacks from a shared acquisition can continue
+after `Run` returns on cancellation or after `CloseSession` or
+`ACPAgent.Close()` returns successfully. These return values do not confirm
+that all storage operations for the key have finished. If the key is reused
+after deletion, an old write or rollback can still store the previous ACP
+identity in the replacement Session. Process exit and local binding cleanup
+do not provide atomic protection for these writes. A fresh `SessionID` keeps
+these old operations from affecting the new conversation.
+
 `ACPAgent.Close` stops the shared process and is safe to call repeatedly or
 concurrently.
 
