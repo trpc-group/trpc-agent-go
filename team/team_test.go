@@ -1829,6 +1829,62 @@ func TestRunnerRun_SwarmHandoffInputBuilder_RewritesTargetInput(t *testing.T) {
 	))
 }
 
+func TestRunnerRun_SwarmTransferReply(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options []Option
+		resume  bool
+	}{
+		{name: "shared session"},
+		{name: "isolated session", options: []Option{WithSwarmIndependentAgents()}},
+		{name: "entry resumes", resume: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entryModel := &teamScriptedSurfaceModel{responses: []model.Message{
+				teamToolCallAssistantMessage(transfertool.TransferToolName, `{"agent_name":"sales"}`),
+			}}
+			entryOpts := []llmagent.Option{llmagent.WithModel(entryModel)}
+			if tc.resume {
+				entryModel.responses = append(entryModel.responses, model.NewAssistantMessage("summary"))
+				entryOpts = append(entryOpts, llmagent.WithEndInvocationAfterTransfer(false))
+			}
+			entry := llmagent.New("entry", entryOpts...)
+			sales := llmagent.New("sales", llmagent.WithModel(&teamScriptedSurfaceModel{
+				responses: []model.Message{model.NewAssistantMessage("quote")},
+			}))
+			swarm, err := NewSwarm("support", "entry", []agent.Agent{entry, sales}, tc.options...)
+			require.NoError(t, err)
+			r := runner.NewRunner(testAppName, swarm)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			events, err := r.Run(context.Background(), testUserID, testSessionID, model.NewUserMessage("pricing"))
+			require.NoError(t, err)
+			var rootID, replyID string
+			var completion *event.Event
+			for evt := range events {
+				require.False(t, evt.IsError())
+				switch {
+				case evt.IsRunnerCompletion():
+					completion = evt
+				case evt.Author == "entry":
+					rootID = evt.ParentInvocationID
+				case evt.Author == "sales" && teamEventContainsContent(evt, "quote"):
+					replyID = evt.ID
+				}
+			}
+			require.NotNil(t, completion)
+			require.NotEmpty(t, rootID)
+			require.NotEmpty(t, replyID)
+			require.Equal(t, rootID, completion.InvocationID)
+			id, ok, err := event.GetExtension[string](completion, "trpc_agent.final_response_event_id")
+			require.NoError(t, err)
+			require.Equal(t, !tc.resume, ok)
+			if ok {
+				require.Equal(t, replyID, id)
+			}
+		})
+	}
+}
+
 func TestRunnerRun_SwarmIndependentAgents_KeepsMemberHistoryPrivate(t *testing.T) {
 	ctx := context.Background()
 	service := sessioninmemory.NewSessionService()
