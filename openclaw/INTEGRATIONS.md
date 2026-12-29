@@ -1321,7 +1321,15 @@ OpenClaw rejects the DuckDuckGo configuration if it contains `api_key`,
 
 If prompts or `tools.defer_direct_tools` reference the old tool name
 (`google_search` for a toolset named `google`), replace it with
-`duckduckgo_search`.
+`duckduckgo_search`. If a prompt specifies fields, have it pass only
+`query` and read `url` and `description` from each entry in `results`.
+
+In a [runtime profile](README.md#runtime-profiles), a nonempty
+`tools.toolsets` list hides provider tools even if `tools.include` lists
+them. For a profile limited to Google search, replace `toolsets: ["google"]`
+with `include: ["duckduckgo_search"]` under the profile's `tools` key.
+Include any other permitted tools by name and update references in
+exclusion and execution filters to preserve the same restrictions.
 
 ### ToolSet: wikipedia
 
