@@ -19,9 +19,10 @@ import (
 // Moving a message to the back on each delta keeps last-occurrence order
 // without retaining a slot for every input fragment.
 type reasoningBatch struct {
-	seen     map[string]bool // Message IDs introduced in the current run, across flushes.
-	messages map[string]*list.Element
-	order    list.List
+	seen        map[string]bool // Message IDs introduced in the current run, across flushes.
+	lastChunkID string
+	messages    map[string]*list.Element
+	order       list.List
 }
 
 type reasoningMessage struct {
@@ -37,14 +38,34 @@ func (b *reasoningBatch) observe(event aguievents.Event) {
 	switch e := event.(type) {
 	case *aguievents.RunStartedEvent:
 		b.seen = make(map[string]bool)
+		b.lastChunkID = ""
 	case *aguievents.RunFinishedEvent, *aguievents.RunErrorEvent:
 		b.seen = nil
+		b.lastChunkID = ""
 	case *aguievents.ReasoningMessageStartEvent:
 		if b.seen != nil {
 			b.seen[e.MessageID] = true
 		}
 	case *aguievents.ReasoningMessageEndEvent:
 		delete(b.seen, e.MessageID)
+		if e.MessageID == b.lastChunkID {
+			b.lastChunkID = ""
+		}
+	case *aguievents.ReasoningMessageChunkEvent:
+		// As in the history reducer, chunks may omit the previous ID
+		// and an empty delta ends that message.
+		if e.MessageID != nil && *e.MessageID != "" {
+			b.lastChunkID = *e.MessageID
+		}
+		if b.seen == nil || b.lastChunkID == "" || e.Delta == nil {
+			return
+		}
+		if *e.Delta == "" {
+			delete(b.seen, b.lastChunkID)
+			b.lastChunkID = ""
+		} else {
+			b.seen[b.lastChunkID] = true
+		}
 	}
 }
 

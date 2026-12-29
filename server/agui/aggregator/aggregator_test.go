@@ -390,3 +390,33 @@ func TestInterleavedReasoningRetainsPrefixBeforeMissingStart(t *testing.T) {
 	add(aguievents.NewRunStartedEvent("thread", "new"))
 	require.Same(t, orphan, add(orphan)[0])
 }
+
+func TestInterleavedReasoningRetainsPrefixAfterChunkEnd(t *testing.T) {
+	ctx := context.Background()
+	id, delta, end := "b", "text", ""
+	for _, endID := range []*string{&id, nil} {
+		agg := New(ctx, WithInterleavedReasoning(true))
+		var deltas []string
+		for _, e := range []aguievents.Event{
+			aguievents.NewRunStartedEvent("thread", "run"),
+			aguievents.NewReasoningMessageStartEvent("a", "reasoning"),
+			aguievents.NewReasoningMessageStartEvent(id, "reasoning"),
+			aguievents.NewReasoningMessageChunkEvent(&id, &delta),
+			aguievents.NewReasoningMessageChunkEvent(endID, &end),
+			aguievents.NewReasoningMessageContentEvent("a", "before"),
+			aguievents.NewReasoningMessageContentEvent(id, "after end"),
+			aguievents.NewReasoningMessageContentEvent("a", "after"),
+			aguievents.NewReasoningMessageEndEvent("a"),
+		} {
+			out, err := agg.Append(ctx, e)
+			require.NoError(t, err)
+			for _, event := range out {
+				if content, ok := event.(*aguievents.ReasoningMessageContentEvent); ok {
+					deltas = append(deltas, content.Delta)
+				}
+			}
+		}
+		// Strict replay stops at the invalid content for b.
+		require.Equal(t, []string{"before", "after end", "after"}, deltas)
+	}
+}
