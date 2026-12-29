@@ -218,6 +218,16 @@ type SearchOptions struct {
 	EnableRedirects bool   // Include redirects in results
 }
 
+// MediaWiki may return an API error even when the HTTP status is 200.
+type apiError struct {
+	Code string `json:"code"`
+	Info string `json:"info"`
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("Wikipedia API error %s: %s", e.Code, e.Info)
+}
+
 // executeSearch is a helper method to execute search requests
 func (c *Client) executeSearch(params url.Values) (*SearchResponse, error) {
 	reqURL := fmt.Sprintf("%s?%s", c.baseURL, params.Encode())
@@ -246,12 +256,18 @@ func (c *Client) executeSearch(params url.Values) (*SearchResponse, error) {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 	// Parse the JSON response
-	var response SearchResponse
+	var response struct {
+		SearchResponse
+		Failure *apiError `json:"error"`
+	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w\n%s", err, string(body))
 	}
 
-	return &response, nil
+	if response.Failure != nil {
+		return nil, response.Failure
+	}
+	return &response.SearchResponse, nil
 }
 
 // newPageParams creates base page query parameters
@@ -292,12 +308,18 @@ func (c *Client) executePage(params url.Values) (*PageContentResponse, error) {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 	// Parse the JSON response
-	var response PageContentResponse
+	var response struct {
+		PageContentResponse
+		Failure *apiError `json:"error"`
+	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	return &response, nil
+	if response.Failure != nil {
+		return nil, response.Failure
+	}
+	return &response.PageContentResponse, nil
 }
 
 // GetPageContent retrieves the full content of a Wikipedia page by title
