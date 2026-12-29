@@ -1536,6 +1536,51 @@ func TestSessionServiceGetTrackEvents(t *testing.T) {
 	require.Empty(t, missing.Events)
 }
 
+func TestGetTrackEventsHonorsSessionHookOptions(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "thread"}
+	base := time.Unix(1700000000, 0)
+	newest := base.Add(2 * time.Nanosecond)
+	middle := base.Add(time.Nanosecond)
+	for _, tc := range []struct {
+		name string
+		set  session.Option
+		want []time.Time
+	}{
+		{"limit after sorting", session.WithEventNum(1), []time.Time{newest}},
+		{"earlier boundary", session.WithTrackEventsAfter(base.Add(-time.Nanosecond)), []time.Time{base, middle, newest}},
+		{"restore inclusive reads", session.WithEventTime(base), []time.Time{newest, middle, base}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := NewSessionService(WithGetSessionHook(func(
+				c *session.GetSessionContext, next func() (*session.Session, error),
+			) (*session.Session, error) {
+				assert.Equal(t, 3, c.Options.EventNum)
+				assert.Equal(t, base, c.Options.EventTime)
+				tc.set(c.Options)
+				return next()
+			}))
+			defer service.Close()
+			sess, err := service.CreateSession(ctx, key, session.StateMap{})
+			require.NoError(t, err)
+			// The last write is the cursor itself. Limiting by insertion order
+			// before filtering would discard the newest event.
+			for _, ts := range []time.Time{newest, middle, base} {
+				require.NoError(t, service.AppendTrackEvent(ctx, sess, &session.TrackEvent{
+					Track: "alpha", Timestamp: ts, Payload: json.RawMessage(`"delta"`),
+				}))
+			}
+			got, err := service.GetTrackEvents(ctx, key, "alpha",
+				session.WithTrackEventsAfter(base), session.WithEventNum(3))
+			require.NoError(t, err)
+			require.Len(t, got.Events, len(tc.want))
+			for i, ts := range tc.want {
+				assert.Equal(t, ts, got.Events[i].Timestamp)
+			}
+		})
+	}
+}
+
 func TestSessionServiceGetTrackEventsEmptyAndErrors(t *testing.T) {
 	service := NewSessionService()
 	defer service.Close()

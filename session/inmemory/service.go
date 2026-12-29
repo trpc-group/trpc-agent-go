@@ -118,6 +118,12 @@ func applyTrackFiltering(sess *session.Session, opt *session.Options) {
 		if history == nil {
 			continue
 		}
+		if opt.TrackEventTimeExclusive && !opt.EventTime.IsZero() {
+			// Apply the final limit in timestamp order, before any truncation
+			// by insertion order can discard a newer event.
+			history.Events = sessionopt.FilterTrackEvents(history.Events, opt)
+			continue
+		}
 		history.Events = filterTrackEvents(history.Events, opt.EventTime, opt.EventNum)
 	}
 }
@@ -901,18 +907,7 @@ func (s *SessionService) GetTrackEvents(
 	if err := key.CheckSessionKey(); err != nil {
 		return nil, err
 	}
-	// GetSession applies the event limit before returning. Defer that limit
-	// for exclusive reads until we have compared the original timestamps.
-	var opt session.Options
-	for _, apply := range opts {
-		apply(&opt)
-	}
-	sess, err := s.GetSession(ctx, key, func(o *session.Options) {
-		*o = opt
-		if opt.TrackEventTimeExclusive {
-			o.EventNum = 0
-		}
-	})
+	sess, err := s.GetSession(ctx, key, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -927,7 +922,6 @@ func (s *SessionService) GetTrackEvents(
 	if err != nil {
 		return nil, err
 	}
-	trackEvents.Events = sessionopt.FilterTrackEvents(trackEvents.Events, &opt)
 	return trackEvents, nil
 }
 
