@@ -1334,7 +1334,8 @@ tools:
 
 ### ToolSet: youcom
 
-The You.com Web Search toolset returns URLs, titles, and snippets.
+You.com Web Search toolset. Live web search with URLs, titles, and
+snippets; good general-purpose companion to the `duckduckgo` provider.
 
 Requires a You.com API key. Set `api_key` in the config or export
 `YDC_API_KEY` (config wins when both are present). Keys are available at
