@@ -6890,6 +6890,10 @@ Chat Completions 请使用纯文本工具结果。默认流程中的图文混合
 </tr>
 </tbody>
 </table>
+<p><code>WebSearch</code> 默认使用 DuckDuckGo。将 <code>WebSearchOptions.Provider</code> 设为 <code>"google"</code> 时，
+工具会调用 <a href="https://developers.google.com/custom-search/v1/overview">Custom Search JSON API</a>。
+Google 已停止向新客户开放该 API，并将于 2027 年 1 月 1 日停止服务。
+如需切回 DuckDuckGo，请移除 <code>WithWebSearchOptions</code> 中的 Google 专用配置，包括自定义的 Google <code>BaseURL</code>。</p>
 <p><code>WithBaseDir</code> 定义了 <code>Read</code>、<code>Write</code>、<code>Edit</code>、<code>Glob</code>、<code>Grep</code> 等文件相关工具的工作范围，也决定了 <code>Bash</code> 的默认执行目录。启用只读模式后，工具集只保留读取、检索、命令执行和 Web 相关能力；关闭只读模式后，会额外暴露 <code>Write</code>、<code>Edit</code> 与 <code>NotebookEdit</code>。</p>
 <h3 id="todo">Todo 工具</h3>
 <p>Todo 工具为 Agent 提供一份结构化、可跨轮持久化的任务清单。模型通过 <code>todo_write</code> 发布或更新当前计划；清单会被持久化到 session、随 tool result 事件返回给前端，并在每次写入后默认追加一段简短提示，督促模型边推进边更新状态。</p>
@@ -9809,7 +9813,7 @@ Agent 上分别配置：</p>
     <span class="md-icon" title="最后更新">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月25日 10:04:14 UTC">2026-12-25 10:04:14</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_datetime" title="2026年12月29日 07:02:47 UTC">2026-12-29 07:02:47</span>
   </span>
 
     
