@@ -1143,6 +1143,26 @@ events, the parameter name in `Response.Error.Code` and `Response.Error.Param`.
 Missing values remain nil; an error without a message uses a fallback message.
 For an HTTP API error without a nonblank provider message, the fallback
 reports the HTTP status without exposing the raw response body.
+HTTP errors and nested stream errors preserve the provider's error type
+except for `stop_agent_error` and `agent_callback_error`. The framework reserves
+these for intentional stops and agent callback failures. The adapter maps both
+to `api_error` and keeps the other diagnostics.
+
+Both `{"error":{...}}` and `{"type":"error","error":{...}}` stop the stream.
+For `type: "error"`, a nonblank string `response.status` takes precedence.
+The adapter then uses `response.error.message` and `response.error.code`,
+falling back to a status-specific message when needed. Without a usable status,
+any usable top-level `message`, `code`, or `param` takes precedence over the
+entire nested error. Otherwise the adapter reads `message`, `type`, `code`, and
+`param` from `error`, as it does for an untyped frame.
+
+These fields are case-sensitive. Whitespace-only strings count as missing.
+Nonblank strings keep their original whitespace. A numeric `code` retains its
+exact text, so `1.20e+3` becomes `"1.20e+3"`. Other values are ignored independently.
+
+Nested error handling is limited to frames up to 16 KiB. For larger frames or
+when the nested object has no usable `message`, `type`, or `code`, the adapter
+keeps the original missing-type or generic stream error.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.
