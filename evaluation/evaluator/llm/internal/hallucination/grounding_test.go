@@ -6,7 +6,7 @@
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
 
-package content
+package hallucination
 
 import (
 	"testing"
@@ -45,7 +45,7 @@ func TestExtractGroundingContext(t *testing.T) {
 			},
 		},
 	}
-	text, err := ExtractGroundingContext(actual)
+	text, err := extractGroundingContext(actual)
 	require.NoError(t, err)
 	assert.Contains(t, text, "User prompt:")
 	assert.Contains(t, text, "What is the weather in Paris?")
@@ -63,13 +63,13 @@ func TestExtractGroundingContext(t *testing.T) {
 }
 
 func TestExtractGroundingContextWithoutArtifacts(t *testing.T) {
-	text, err := ExtractGroundingContext(&evalset.Invocation{})
+	text, err := extractGroundingContext(&evalset.Invocation{})
 	require.NoError(t, err)
 	assert.Equal(t, "No validation context was captured.", text)
 }
 
 func TestExtractGroundingContextNilInvocation(t *testing.T) {
-	text, err := ExtractGroundingContext(nil)
+	text, err := extractGroundingContext(nil)
 	require.NoError(t, err)
 	assert.Equal(t, "No validation context was captured.", text)
 }
@@ -86,7 +86,7 @@ func TestExtractGroundingContextIgnoresEmptyArtifacts(t *testing.T) {
 			nil,
 		},
 	}
-	text, err := ExtractGroundingContext(actual)
+	text, err := extractGroundingContext(actual)
 	require.NoError(t, err)
 	assert.Equal(t, "No validation context was captured.", text)
 }
@@ -100,7 +100,7 @@ func TestExtractGroundingContextToolMarshalError(t *testing.T) {
 			},
 		},
 	}
-	_, err := ExtractGroundingContext(actual)
+	_, err := extractGroundingContext(actual)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "marshal tool bad_tool arguments")
 }
@@ -114,7 +114,7 @@ func TestExtractGroundingContextToolResultMarshalError(t *testing.T) {
 			},
 		},
 	}
-	_, err := ExtractGroundingContext(actual)
+	_, err := extractGroundingContext(actual)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "marshal tool bad_tool result")
 }

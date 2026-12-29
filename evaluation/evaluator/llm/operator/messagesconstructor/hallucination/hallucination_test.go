@@ -326,21 +326,6 @@ func TestConstructMessagesValidatorTemplateError(t *testing.T) {
 	assert.Contains(t, err.Error(), "execute validator prompt template")
 }
 
-func TestBuildSegmentedSentencesTemplateError(t *testing.T) {
-	original := segmentationPromptTemplate
-	segmentationPromptTemplate = template.Must(template.New("segmentationPrompt").Funcs(template.FuncMap{
-		"boom": func() (string, error) {
-			return "", assert.AnError
-		},
-	}).Parse(`{{boom}}`))
-	t.Cleanup(func() {
-		segmentationPromptTemplate = original
-	})
-	_, err := buildSegmentedSentences(context.Background(), "hello", &metric.EvalMetric{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "execute segmentation prompt template")
-}
-
 func buildEvalMetricWithRunner(judgeRunner runner.Runner) *metric.EvalMetric {
 	return &metric.EvalMetric{
 		Criterion: &criterion.Criterion{

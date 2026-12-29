@@ -6,7 +6,7 @@
 // trpc-agent-go is licensed under the Apache License Version 2.0.
 //
 
-package content
+package hallucination
 
 import (
 	"encoding/json"
@@ -29,13 +29,13 @@ type groundingToolOutput struct {
 	Output any    `json:"output,omitempty"`
 }
 
-// ExtractGroundingContext formats invocation artifacts into an ADK-style validation context.
-func ExtractGroundingContext(actual *evalset.Invocation) (string, error) {
+// extractGroundingContext formats invocation artifacts into a validation context.
+func extractGroundingContext(actual *evalset.Invocation) (string, error) {
 	if actual == nil {
-		return "No validation context was captured.", nil
+		return noValidationContext, nil
 	}
 	sections := make([]string, 0, 4)
-	if userPrompt := strings.TrimSpace(ExtractTextFromContent(actual.UserContent)); userPrompt != "" {
+	if userPrompt := strings.TrimSpace(messageText(actual.UserContent)); userPrompt != "" {
 		sections = append(sections, "User prompt:\n"+userPrompt)
 	}
 	if messages := formatGroundingMessages(actual.ContextMessages); messages != "" {
@@ -52,7 +52,7 @@ func ExtractGroundingContext(actual *evalset.Invocation) (string, error) {
 		sections = append(sections, "tool_outputs:\n"+toolOutputs)
 	}
 	if len(sections) == 0 {
-		return "No validation context was captured.", nil
+		return noValidationContext, nil
 	}
 	return strings.Join(sections, "\n\n"), nil
 }
@@ -60,7 +60,7 @@ func ExtractGroundingContext(actual *evalset.Invocation) (string, error) {
 func formatGroundingMessages(messages []*model.Message) string {
 	var builder strings.Builder
 	for _, message := range messages {
-		text := strings.TrimSpace(ExtractTextFromContent(message))
+		text := strings.TrimSpace(messageText(message))
 		if text == "" {
 			continue
 		}

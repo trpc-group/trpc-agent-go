@@ -414,6 +414,62 @@ LLM 幻觉评估器对应的指标名称为 `llm_hallucinations`，属于 LLM Ju
 
 如果已经在代码中通过 `evaluation.WithJudgeRunner(...)` 注入裁判 Runner，则可以像完整示例那样将指标文件中的 `llmJudge` 保持为空对象。完整示例参见 [examples/evaluation/llm/hallucination](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/evaluation/llm/hallucination)。该示例同时提供正常场景与 `-force-hallucination` 故意失败场景，便于本地验证评估通过与失败两条链路。
 
+### Decision 幻觉评估器
+
+`decisionhallucination.New` 创建一个使用 `decision.Decider` 的幻觉评估器，需要显式注册。它先使用配置的 LLM 裁判将最终回答拆成句子，再将同一轮的句子批量交给 Decider 判断。有依据和不需要事实依据的句子记 1 分。缺少依据、矛盾或存在争议的句子记 0 分。单轮分数是已判断句子的平均分。
+
+注册评估器并提供 LLM 裁判 Runner：
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation"
+    decisionhallucination "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/llm/hallucination/decision"
+    "trpc.group/trpc-go/trpc-agent-go/evaluation/evaluator/registry"
+    "trpc.group/trpc-go/trpc-agent-go/runner"
+)
+
+func newDecisionEvaluation(appName string, agentRunner, judgeRunner runner.Runner,
+    decider decision.Decider) (evaluation.AgentEvaluator, error) {
+    e, err := decisionhallucination.New(decider)
+    if err != nil {
+        return nil, err
+    }
+    reg := registry.New()
+    if err := reg.Register(e.Name(), e); err != nil {
+        return nil, err
+    }
+    return evaluation.New(appName, agentRunner,
+        evaluation.WithRegistry(reg),
+        evaluation.WithJudgeRunner(judgeRunner),
+    )
+}
+```
+
+提供裁判 Runner 时，指标配置可以使用空的 `llmJudge` 对象：
+
+```json
+[
+  {
+    "metricName": "decision_hallucinations",
+    "threshold": 0.8,
+    "criterion": {"llmJudge": {}}
+  }
+]
+```
+
+调用 Decider 前，评估器会检查分句能否按原顺序完整还原最终回答。比对时只忽略句子之间及回答首尾的空白。如果分句裁判改动了标点、遗漏了字符或调整了句序，评估器会跳过本轮 Decider 调用，将整轮标记为 `NotEvaluated`，该轮不计入指标平均分。
+
+裁判采样数必须为 1。被拒答或决策不可用的句子不计入单轮分数。结果明细记录已判断句数和总句数，标明哪些句子被拒答或决策不可用，并保留原句和标签，不包含模型生成的解释。如果全部句子都被拒答或决策不可用，该轮标记为 `NotEvaluated`。已知输入被截断或出现不支持的内容部分时，该轮也标记为 `NotEvaluated`。
+
+例如，3 个句子中有 2 个分别得到 1 分和 0 分，另一个被拒答，则该轮得分为 (1 + 0) / 2 = 0.5。明细记录已判断 2/3 句，并标明被拒答的句子及其原文。
+
+对于纯文本输入，如果最终回答缺失、为空或只有空白字符，评估器会直接将该轮记为 0 分，无需调用 Decider。这个 0 分计入指标平均分，阈值大于 0 时该轮判为失败。
+
+指标总分按有分数的轮次等权平均，再与阈值比较；得 0 分的轮次也计入平均。没有任何有分数的轮次时，指标标记为 `NotEvaluated`。
+
+本地评估服务目前只把选中该指标的轮次交给评估器，因此可能缺少未选中的更早轮次中的证据。需要跨轮评估时，应确保相关证据出现在选中轮次或其上下文消息中。
+
 ### LLM 成对比较评估器
 
 LLM 成对比较评估器对应的评估器名称为 `llm_verifier_pairwise`，属于 LLM Judge 类评估器。它用于比较实际侧与预期侧两份最终响应的质量，适合和 `bestofn.SelectionModePairwise` 配合，用于在线 Best-of-N 候选选择。
