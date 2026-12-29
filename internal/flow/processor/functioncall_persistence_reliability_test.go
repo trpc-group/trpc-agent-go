@@ -186,24 +186,40 @@ func TestEmitFunctionResponseEventAndWait_ReceiptTwoPhaseAndDeadlineFallback(t *
 		require.Zero(t, fallbackCalls.Load())
 	})
 
-	t.Run("legacy_notice_wait_deadline_triggers_fallback", func(t *testing.T) {
-		for _, failPersist := range []bool{false, true} {
-			inv := agent.NewInvocation(agent.WithInvocationID("inv-legacy-dl"))
-			var fallbackCalls atomic.Int32
-			appender.Attach(inv, func(context.Context, *event.Event) error {
-				fallbackCalls.Add(1)
-				if failPersist {
-					return errors.New("persist failed")
+	t.Run("legacy_notice_wait_deadline_triggers_fallback_only_with_coordinated_appender", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			coordinated bool
+			failPersist bool
+			wantCalls   int32
+		}{
+			{name: "coordinated_ok", coordinated: true, failPersist: false, wantCalls: 1},
+			{name: "coordinated_err", coordinated: true, failPersist: true, wantCalls: 1},
+			{name: "raw_uncoordinated_skips_fallback", coordinated: false, failPersist: false, wantCalls: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				inv := agent.NewInvocation(agent.WithInvocationID("inv-legacy-dl"))
+				var fallbackCalls atomic.Int32
+				fn := func(context.Context, *event.Event) error {
+					fallbackCalls.Add(1)
+					if tc.failPersist {
+						return errors.New("persist failed")
+					}
+					return nil
 				}
-				return nil
+				if tc.coordinated {
+					appender.AttachWithPlugins(inv, fn)
+				} else {
+					appender.Attach(inv, fn)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				ch := make(chan *event.Event, 1)
+				evt := makeEvt("inv-legacy-dl", "evt-legacy-dl")
+				_, err := emitFunctionResponseEventAndWait(ctx, inv, ch, evt)
+				cancel()
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, tc.wantCalls, fallbackCalls.Load())
 			})
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-			ch := make(chan *event.Event, 1)
-			evt := makeEvt("inv-legacy-dl", "evt-legacy-dl")
-			_, err := emitFunctionResponseEventAndWait(ctx, inv, ch, evt)
-			cancel()
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.EqualValues(t, 1, fallbackCalls.Load())
 		}
 	})
 

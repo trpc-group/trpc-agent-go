@@ -731,16 +731,21 @@ func emitFunctionResponseEventAndWait(
 	timeout := funcRespWaitTimeout(ctx)
 	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		if persistErr := persistFunctionResponseAfterDeadline(
-			persistCtx,
-			invocation,
-			deadlineEvent,
-		); persistErr != nil {
-			log.WarnfContext(
-				ctx,
-				"Persist tool response after deadline failed: %v",
-				persistErr,
-			)
+		// Only run post-notice deadline fallback when Runner's deduplicated
+		// appender coordinates writes so un-deduplicated custom appenders
+		// (such as CandidateSelector) cannot double-write.
+		if appender.HandlesPlugins(persistCtx, invocation) {
+			if persistErr := persistFunctionResponseAfterDeadline(
+				persistCtx,
+				invocation,
+				deadlineEvent,
+			); persistErr != nil {
+				log.WarnfContext(
+					ctx,
+					"Persist tool response after deadline failed: %v",
+					persistErr,
+				)
+			}
 		}
 		return nil, ctx.Err()
 	}

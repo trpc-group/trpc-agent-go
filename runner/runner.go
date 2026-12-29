@@ -1408,14 +1408,10 @@ func (d *eventPersistenceDeduper) start(
 		if d.records == nil {
 			d.records = make(map[string]*eventPersistenceRecord)
 		}
-		if d.attempted == nil {
-			d.attempted = make(map[string]bool)
-		}
 		record, ok := d.records[eventID]
 		if !ok {
 			record = &eventPersistenceRecord{}
 			d.records[eventID] = record
-			d.attempted[eventID] = true
 			d.mu.Unlock()
 			return record, true
 		}
@@ -1656,7 +1652,9 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	originalID, settleReceipt := claimEventReceipt(loop.invocation, agentEvent)
-	defer settleReceipt()
+	defer settleReceipt(&err)
+	origRequiresCompletion := agentEvent.RequiresCompletion
+	origIsToolResult := agentEvent.IsToolResultResponse()
 	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
 	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
 	if toolResultRoundIncomplete {
@@ -1686,11 +1684,12 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
-	if shouldHandOffToolResultAtDeadline(ctx, loop.invocation, agentEvent) {
+	if shouldHandOffToolResultAtDeadline(ctx, loop.invocation, origRequiresCompletion, origIsToolResult) {
 		// Run deadline expired before SessionService.AppendEvent started.
-		// Hand off to the bounded WithoutCancel deadline fallback, which reuses
-		// the cached post-plugin snapshot without re-running OnEvent or calling
-		// AppendEvent with an already-expired Run context.
+		// Explicitly settle the receipt with ctx.Err() (never nil) before
+		// returning so Flow deterministically enters the bounded WithoutCancel
+		// deadline fallback and reuses the cached post-plugin snapshot.
+		receipt.Acknowledge(loop.invocation, originalID, ctx.Err())
 		return ctx.Err()
 	}
 	agentEvent = errorEventWithContent(agentEvent)
@@ -1716,7 +1715,7 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
-		notifyEventCompletion(ctx, loop.invocation, originalID, agentEvent)
+		notifyEventCompletion(ctx, loop.invocation, originalID, origRequiresCompletion, agentEvent)
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
@@ -1750,7 +1749,7 @@ func (r *runner) processSingleAgentEvent(
 
 	// Notify completion before forwarding to the client output channel so slow
 	// consumers do not block or expire Flow's processing wait.
-	notifyEventCompletion(ctx, loop.invocation, originalID, agentEvent)
+	notifyEventCompletion(ctx, loop.invocation, originalID, origRequiresCompletion, agentEvent)
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {
@@ -2834,13 +2833,23 @@ func (r *runner) handleEventPersistenceOnceWithKey(
 	dedupeKey string,
 	deduper *eventPersistenceDeduper,
 ) (persisted bool) {
-	if dedupeKey == "" && agentEvent != nil {
+	if agentEvent == nil {
+		return false
+	}
+	// Avoid acquiring deduper records or recording attempted entries for
+	// non-persistable events (such as streaming partial chunks).
+	agentEvent = errorEventWithContent(agentEvent)
+	if !r.shouldPersistEvent(agentEvent) {
+		return false
+	}
+	if dedupeKey == "" {
 		dedupeKey = agentEvent.ID
 	}
 	record, proceed := deduper.start(ctx, dedupeKey)
 	if !proceed {
 		return false
 	}
+	deduper.markAttempted(dedupeKey)
 	if record != nil {
 		defer func() {
 			deduper.finish(dedupeKey, record, persisted)

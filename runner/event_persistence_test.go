@@ -25,6 +25,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
@@ -702,11 +703,35 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	require.False(t, fbProceed)
 	require.ErrorIs(t, err, context.Canceled)
 	// Normal loop finishes with failure -> startFallback still declines second write (B1).
+	d.markAttempted("ev-inflight")
 	d.finish("ev-inflight", normRec, false)
 	_, fbProceed, fbAlready, err := d.startFallback(context.Background(), "ev-inflight")
 	require.False(t, fbProceed)
 	require.False(t, fbAlready)
 	require.ErrorIs(t, err, errPersistenceAlreadyAttempted)
+	alreadyWait, waitErr := d.waitIfAttempted(context.Background(), "ev-inflight")
+	require.False(t, alreadyWait)
+	require.ErrorIs(t, waitErr, errPersistenceAlreadyAttempted)
+
+	// Nil/empty guards on isPersisted, markAttempted, waitIfAttempted.
+	require.False(t, nilDeduper.isPersisted("x"))
+	nilDeduper.markAttempted("x")
+	alreadyNil, errNil := nilDeduper.waitIfAttempted(context.Background(), "x")
+	require.False(t, alreadyNil)
+	require.NoError(t, errNil)
+	require.False(t, d.isPersisted(""))
+	d.markAttempted("")
+
+	// waitIfAttempted waits on in-flight record and honors cancellation.
+	inflightRec2, inflightOK2 := d.start(context.Background(), "ev-wait-2")
+	require.True(t, inflightOK2)
+	alreadyCancel, errCancel := d.waitIfAttempted(canceledCtx, "ev-wait-2")
+	require.False(t, alreadyCancel)
+	require.ErrorIs(t, errCancel, context.Canceled)
+	d.finish("ev-wait-2", inflightRec2, true)
+	alreadyDone, errDone := d.waitIfAttempted(context.TODO(), "ev-wait-2")
+	require.True(t, alreadyDone)
+	require.NoError(t, errDone)
 
 	// Normal loop succeeds -> both startFallback and claimPlugin report already persisted.
 	okRec, okProceed := d.start(context.Background(), "ev-ok")
@@ -720,7 +745,7 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	require.False(t, o4)
 	require.ErrorIs(t, err, errEventAlreadyPersisted)
 
-	// Direct attachSessionAppenderWithDeduper non-dedupe and nil-event paths.
+	// Direct attachSessionAppenderWithDeduper non-dedupe, duplicate, canceled, and nil-event paths.
 	svc := inmemory.NewSessionService()
 	defer svc.Close()
 	r := NewRunner("app-u", llmagent.New("a"), WithSessionService(svc)).(*runner)
@@ -739,6 +764,19 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	attached, err = appender.Invoke(context.Background(), inv, plainEvt)
 	require.True(t, attached)
 	require.NoError(t, err)
+	// Duplicate non-dedupe invoke with same already-persisted event ID is a no-op.
+	attached, err = appender.Invoke(context.Background(), inv, plainEvt)
+	require.True(t, attached)
+	require.NoError(t, err)
+	// Non-dedupe invoke canceled while same ID is in-flight returns ctx.Err().
+	inFlightAppRec, okInFlightApp := d.start(context.Background(), "ev-app-inflight")
+	require.True(t, okInFlightApp)
+	inFlightAppEvt := cloneEventPreservingID(plainEvt)
+	inFlightAppEvt.ID = "ev-app-inflight"
+	attached, err = appender.Invoke(canceledCtx, inv, inFlightAppEvt)
+	require.True(t, attached)
+	require.ErrorIs(t, err, context.Canceled)
+	d.finish("ev-app-inflight", inFlightAppRec, false)
 
 	// restoreFallbackRoutingMetadata nil guard and metadata preservation.
 	restoreFallbackRoutingMetadata(nil, nil, nil, false, false)
@@ -759,4 +797,88 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	d.finishPlugin("ev-2", r2, ev2)
 	gotCoord2 := r.applyEventPluginsCoordinated(context.Background(), loop, ev, "ev-2", false, false, false)
 	require.Equal(t, "ev-2", gotCoord2.ID)
+	// Already-persisted event with retained snapshot still returns snapshot for client forwarding.
+	p2Rec, p2OK := d.start(context.Background(), "ev-2")
+	require.True(t, p2OK)
+	d.finish("ev-2", p2Rec, true)
+	gotCoord3 := r.applyEventPluginsCoordinated(context.Background(), loop, ev, "ev-2", false, false, false)
+	require.Equal(t, "ev-2", gotCoord3.ID)
+}
+
+// pausedProducerCtx pauses the producer right after sending onto out, before
+// entering Phase 1 select, so Runner's deadline handoff runs concurrently.
+type pausedProducerCtx struct {
+	context.Context
+	checks int
+	resume chan struct{}
+}
+
+func (c *pausedProducerCtx) Done() <-chan struct{} {
+	c.checks++
+	if c.checks == 3 {
+		<-c.resume
+	}
+	return c.Context.Done()
+}
+
+func TestRunner_DeadlineHandoffNeverAcknowledgesSuccess(t *testing.T) {
+	var falseSuccess int
+	for i := 0; i < 60; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Millisecond)
+		producer := &pausedProducerCtx{Context: ctx, resume: make(chan struct{})}
+		tracker := receipt.NewTracker()
+		sess, inv, _ := newPersistenceDedupTestInput()
+		receipt.Attach(inv, tracker)
+		evt := event.NewResponseEvent(inv.InvocationID, "a", &model.Response{
+			Choices: []model.Choice{{Message: model.NewToolMessage("id", "work", "output")}},
+		})
+		evt.RequiresCompletion = true
+		out := make(chan *event.Event, 1)
+		result := make(chan error, 1)
+		go func() { result <- tracker.EmitAndWait(producer, inv, out, evt, time.Second) }()
+		select {
+		case <-out:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("event was not emitted")
+		}
+		<-ctx.Done()
+		service := &mockSessionService{}
+		r := &runner{sessionService: service}
+		loop := &eventLoopContext{sess: sess, invocation: inv, sharedPersistedEvents: &eventPersistenceDeduper{}}
+		err := r.processSingleAgentEvent(ctx, loop, evt)
+		close(producer.resume)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Empty(t, service.appendEventCalls)
+		select {
+		case got := <-result:
+			if got == nil {
+				falseSuccess++
+			} else {
+				require.ErrorIs(t, got, context.DeadlineExceeded)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("producer stuck")
+		}
+	}
+	require.Zero(t, falseSuccess, "Runner deadline handoff must never acknowledge nil success")
+}
+
+func TestRunner_PartialStreamingEventsDoNotRetainAttemptedIDs(t *testing.T) {
+	sess, inv, _ := newPersistenceDedupTestInput()
+	service := &mockSessionService{}
+	r := &runner{sessionService: service}
+	d := &eventPersistenceDeduper{}
+	for i := 0; i < 10000; i++ {
+		chunk := event.NewResponseEvent(inv.InvocationID, "a", &model.Response{
+			IsPartial: true,
+			Object:    model.ObjectTypeChatCompletionChunk,
+			Choices:   []model.Choice{{Delta: model.NewAssistantMessage("token")}},
+		})
+		require.False(t, r.handleEventPersistenceOnceWithKey(context.Background(), inv, sess, sess, chunk, chunk.ID, d))
+	}
+	require.Empty(t, service.appendEventCalls)
+	require.Empty(t, d.records)
+	require.Empty(t, d.attempted, "partial responses never reached AppendEvent and must not retain IDs")
 }
