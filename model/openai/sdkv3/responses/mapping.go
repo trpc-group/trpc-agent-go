@@ -422,7 +422,7 @@ func (m *Model) convertInput(messages []model.Message, calls *callTracker) (resp
 			if err := calls.sources.collect(msg); err != nil {
 				return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
 			}
-			item, _, err := messageInputItem(msg)
+			item, _, err := calls.messageInputItem(msg)
 			if err != nil {
 				return nil, err
 			}
@@ -439,6 +439,9 @@ func (m *Model) convertInput(messages []model.Message, calls *callTracker) (resp
 	}
 	if err := calls.checkActionResults(true); err != nil {
 		return nil, fmt.Errorf("openai/responses: %w", err)
+	}
+	if calls.sources.execution != "" && calls.inlineBytes >= maxInlineMediaBytes {
+		return nil, fmt.Errorf("openai/responses: inline image and audio data must total less than %d bytes per video request (got %d)", maxInlineMediaBytes, calls.inlineBytes)
 	}
 	return items, nil
 }
@@ -472,6 +475,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 		if (item.IsVideoCall() || item.IsVideoOutput()) && calls.actions[item.CallID].omitReplay {
 			continue
 		}
+		calls.inlineBytes += item.InlineMediaBytes
 		if omit && item.Type == outputTypeReasoning {
 			// Preserve unknown fields and numeric precision without changing history.
 			var fields map[string]json.RawMessage
@@ -495,7 +499,7 @@ func convertAssistantMessage(msg model.Message, calls *callTracker) (responses.R
 	var items responses.ResponseInputParam
 	// Legacy reasoning has no native Responses representation.
 	if len(msg.ContentParts) > 0 || msg.Content != "" {
-		item, hasContent, err := messageInputItem(msg)
+		item, hasContent, err := calls.messageInputItem(msg)
 		if err != nil {
 			return nil, err
 		}
@@ -538,6 +542,7 @@ func validateLegacyToolCall(call model.ToolCall) error {
 // within one model output.
 type callTracker struct {
 	sources     *videoSources
+	inlineBytes int64
 	called      map[string]int
 	completed   map[string]struct{}
 	actions     map[string]*trackedAction
@@ -596,8 +601,8 @@ func roleToEasyInput(role model.Role) responses.EasyInputMessageRole {
 	}
 }
 
-func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
-	parts, err := convertContentParts(msg)
+func (t *callTracker) messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
+	parts, err := t.convertContentParts(msg)
 	if err != nil {
 		return responses.ResponseInputItemUnionParam{}, false, err
 	}
@@ -606,7 +611,7 @@ func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam,
 	return item, len(parts) > 0, nil
 }
 
-func convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
+func (t *callTracker) convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
 	// Image and file parts are input-only. Keep their text siblings in the same input schema.
 	outputText := msg.Role == model.RoleAssistant && !slices.ContainsFunc(msg.ContentParts, func(p model.ContentPart) bool {
 		return p.Type == model.ContentTypeImage || p.Type == model.ContentTypeFile
@@ -619,7 +624,7 @@ func convertContentParts(msg model.Message) (responses.ResponseInputMessageConte
 		if (part.Type == model.ContentTypeAudio || part.Type == model.ContentTypeVideo) && msg.Role != model.RoleUser {
 			return nil, fmt.Errorf("openai/responses: %s input is not supported for role %q", part.Type, msg.Role)
 		}
-		converted, err := convertContentPart(outputText, part)
+		converted, err := t.convertContentPart(outputText, part)
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +647,7 @@ func messageTextPart(outputText bool, text string) responses.ResponseInputConten
 	return responses.ResponseInputContentParamOfInputText(text)
 }
 
-func convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
+func (t *callTracker) convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
 	switch part.Type {
 	case model.ContentTypeText:
 		if part.Text == nil {
@@ -651,7 +656,7 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 		p := messageTextPart(outputText, *part.Text)
 		return &p, nil
 	case model.ContentTypeImage:
-		p, err := convertImagePart(part.Image)
+		p, err := t.convertImagePart(part.Image)
 		if err != nil {
 			return nil, err
 		}
@@ -667,6 +672,7 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 		if err != nil {
 			return nil, err
 		}
+		t.inlineBytes += int64(len(audio.AudioURL))
 		p := param.Override[responses.ResponseInputContentUnionParam](audio)
 		return &p, nil
 	case model.ContentTypeVideo:
@@ -684,7 +690,7 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 	}
 }
 
-func convertImagePart(image *model.Image) (responses.ResponseInputContentUnionParam, error) {
+func (t *callTracker) convertImagePart(image *model.Image) (responses.ResponseInputContentUnionParam, error) {
 	if image == nil {
 		return responses.ResponseInputContentUnionParam{}, fmt.Errorf("openai/responses: image content part is empty")
 	}
@@ -702,6 +708,9 @@ func convertImagePart(image *model.Image) (responses.ResponseInputContentUnionPa
 		detail = responses.ResponseInputImageDetailOriginal
 	}
 	p := responses.ResponseInputContentParamOfInputImage(detail)
+	if len(url) >= 5 && strings.EqualFold(url[:5], "data:") {
+		t.inlineBytes += int64(len(url))
+	}
 	p.OfInputImage.ImageURL = openai.String(url)
 	return p, nil
 }
@@ -798,9 +807,10 @@ func (t *callTracker) convertToolOutput(
 			if err != nil {
 				return output, err
 			}
+			t.inlineBytes += int64(len(audio.AudioURL))
 			parts = append(parts, param.Override[responses.ResponseFunctionCallOutputItemUnionParam](audio))
 		case model.ContentTypeImage:
-			image, err := convertImagePart(part.Image)
+			image, err := t.convertImagePart(part.Image)
 			if err != nil {
 				return output, err
 			}

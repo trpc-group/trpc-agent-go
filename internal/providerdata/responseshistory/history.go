@@ -60,6 +60,8 @@ type Item struct {
 	} `json:"summary"`
 	// MissingVideoMedia marks a hosted read result without replayable media or a diagnostic.
 	MissingVideoMedia bool `json:"-"`
+	// InlineMediaBytes counts data URLs in a read result, including their prefixes.
+	InlineMediaBytes int64 `json:"-"`
 }
 
 // Content contains a message's text or refusal and its original annotations.

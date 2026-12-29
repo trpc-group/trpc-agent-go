@@ -228,6 +228,15 @@ func TestRunnerAfterModelAddsClientVideoRead(t *testing.T) {
 				if !clearDone {
 					require.Empty(t, reader.calls)
 					require.Len(t, requests, 1)
+					// Done controls execution. An unanswered callback-injected
+					// call still cannot be replayed on the next real turn.
+					_, failures = runSearch(t, r, model.NewUserMessage("new topic"))
+					require.Empty(t, failures)
+					require.Empty(t, reader.calls)
+					requests = server.requests()
+					require.Len(t, requests, 2)
+					require.NotContains(t, string(requests[1]["input"]), "video_read_call")
+					require.Contains(t, string(requests[1]["input"]), "input_video_reference")
 					return
 				}
 				require.Equal(t, []string{"read:v1"}, reader.calls)
@@ -606,8 +615,7 @@ func TestRunnerAudioUserAndStructuredToolResult(t *testing.T) {
 	require.JSONEq(t, `[{"type":"input_audio","audio_url":"data:audio/mpeg;base64,bXAz"}]`, string(input[2].Output))
 }
 
-func TestRunnerVideoHostedTranscriptReplay(t *testing.T) {
-	const hosted = `[
+const hostedVideoRound = `[
 		{"type":"video_metadata_call","id":"vm","execution":"server","file_id":"file-demo","call_id":"m1"},
 		{"type":"video_metadata_call_output","id":"vmo","execution":"server","call_id":"m1",
 		 "output":{"width":160,"height":120,"duration_seconds":3,"has_audio":true}},
@@ -616,9 +624,11 @@ func TestRunnerVideoHostedTranscriptReplay(t *testing.T) {
 		{"type":"video_read_call_output","id":"vro","execution":"server","call_id":"r1","status":"completed",
 		 "output":{"audio":{"audio_url":"data:audio/pcm;base64,AQID","start_seconds":0.01},"future":true}},
 		{"type":"message","id":"done","status":"completed","role":"assistant","content":[{"type":"output_text","text":"spoken","annotations":[],"logprobs":[]}]}]`
+
+func TestRunnerVideoHostedTranscriptReplay(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			server, srv := newSearchServer(t, hosted, messageOutput("next", "answered"))
+			server, srv := newSearchServer(t, hostedVideoRound, messageOutput("next", "answered"))
 			a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv)), llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
 			r := runner.NewRunner("hosted", a)
 			defer r.Close()
@@ -640,7 +650,7 @@ func TestRunnerVideoHostedTranscriptReplay(t *testing.T) {
 			require.GreaterOrEqual(t, len(items), 7)
 			replayed, err := json.Marshal(items[len(items)-6 : len(items)-1])
 			require.NoError(t, err)
-			require.JSONEq(t, hosted, string(replayed))
+			require.JSONEq(t, hostedVideoRound, string(replayed))
 		})
 	}
 }

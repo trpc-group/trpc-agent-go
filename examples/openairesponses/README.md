@@ -172,7 +172,15 @@ With `-video` and `-tool`, the first request declares both `get_result`
 and client `video_read`. The model can read the clip only after
 `get_result` returns its structured asset reference. Subsequent requests
 keep both tools and send the requested frames and audio. The hosted
-`-file-id` mode runs without local tools.
+`-file-id` mode runs without local tools. Use a separate session for
+hosted analysis. Even a prior Tool Search output can keep client functions
+available and conflict with hosted reads.
+
+For multi-turn use, the [history policy](../../model/openai/sdkv3/responses#video-references-across-turns)
+determines whether the model can look at a clip again. A selected session
+summary can carry the reference forward. With a message limit, allow room
+for the reference through the last read. If it has left the history,
+reattach the clip or return its `AssetID` from `get_result` again.
 
 The example caps each run at ten model calls with `WithMaxLLMCalls(10)`.
 For client video, allow a call for each round of metadata or segment

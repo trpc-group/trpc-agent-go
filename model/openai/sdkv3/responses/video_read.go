@@ -125,6 +125,8 @@ type videoMetadata struct {
 	HasAudio  bool    `json:"has_audio"`
 }
 
+const maxInlineMediaBytes = 512 << 20
+
 type videoFrame struct {
 	Timestamp float64 `json:"timestamp_seconds"`
 	ImageURL  string  `json:"image_url"`
@@ -242,7 +244,7 @@ func encodeVideoAudio(start time.Duration, clip *video.AudioClip, inlineBytes in
 	if err != nil {
 		return nil, err
 	}
-	if inlineBytes+len(url) >= 512<<20 {
+	if inlineBytes+len(url) >= maxInlineMediaBytes {
 		return nil, errors.New("video segment exceeds the inline media limit")
 	}
 	return &videoAudio{Start: start.Seconds(), AudioURL: url}, nil
@@ -258,7 +260,7 @@ func validateFrames(req video.ReadRequest, frames []video.Frame) (int, error) {
 			return 0, fmt.Errorf("video frame %d requires JPEG or PNG data up to 50 MiB", i)
 		}
 		inlineBytes += len("data:;base64,") + len(f.MIME) + base64.StdEncoding.EncodedLen(len(f.Data))
-		if inlineBytes >= 512<<20 {
+		if inlineBytes >= maxInlineMediaBytes {
 			return 0, errors.New("video frames exceed the inline media limit")
 		}
 	}

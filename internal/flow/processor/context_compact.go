@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const (
@@ -971,7 +973,13 @@ func compactHistoricalToolResultMessageWithCounterAndRef(
 	if msg.Role != model.RoleTool || msg.ToolID == "" || msg.ProviderData != nil || maxTokens <= 0 {
 		return msg, false, 0
 	}
-	if isRecoverablePlaceholderContent(msg.Content) && len(msg.ContentParts) == 0 {
+	// Keep structured selectors in ordinary placeholders. Explicit policy
+	// cleaning above still removes the complete result.
+	var parts []model.ContentPart
+	videoref.Visit(msg, func(id session.VideoReference) {
+		parts = append(parts, videoref.Part(id))
+	})
+	if isRecoverablePlaceholderContent(msg.Content) && len(msg.ContentParts) == len(parts) {
 		return msg, false, 0
 	}
 
@@ -984,10 +992,11 @@ func compactHistoricalToolResultMessageWithCounterAndRef(
 	}
 
 	compacted := model.Message{
-		Role:     msg.Role,
-		Content:  recoverableToolResultPlaceholder(ref),
-		ToolID:   msg.ToolID,
-		ToolName: msg.ToolName,
+		Role:         msg.Role,
+		Content:      recoverableToolResultPlaceholder(ref),
+		ContentParts: parts,
+		ToolID:       msg.ToolID,
+		ToolName:     msg.ToolName,
 	}
 	compactedTokens, err := counter.CountTokens(ctx, compacted)
 	if err != nil || compactedTokens >= originalTokens {

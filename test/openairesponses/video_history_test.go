@@ -1,0 +1,317 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2026 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package openairesponses_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
+	"trpc.group/trpc-go/trpc-agent-go/runner"
+	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+	"trpc.group/trpc-go/trpc-agent-go/session/sqlite"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/function"
+)
+
+func TestVideoWindowDuringReadAndNextTurn(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, limit := range []int{0, 2, 3} {
+			t.Run(fmt.Sprintf("stream=%t/limit=%d", stream, limit), func(t *testing.T) {
+				server, srv := newSearchServer(t, videoRead)
+				reader := &renderReader{}
+				a := llmagent.New("watch",
+					llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+					llmagent.WithMaxHistoryRuns(limit),
+					llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
+				r := runner.NewRunner("watch", a)
+				defer r.Close()
+				clip := model.NewUserMessage("read now")
+				clip.AddVideoAssetID("v1")
+				if limit != 2 {
+					server.script(messageOutput("first", "blue"))
+				}
+				_, failures := runSearch(t, r, clip)
+				if limit == 2 {
+					require.Contains(t, fmt.Sprint(failures), "no matching client video reference")
+					require.Len(t, server.requests(), 1)
+				} else {
+					require.Empty(t, failures)
+				}
+				require.Equal(t, []string{"read:v1"}, reader.calls)
+				server.script(messageOutput("next", "title"))
+				events, failures := runSearch(t, r, model.NewUserMessage("write a title"))
+				require.Empty(t, failures)
+				require.Equal(t, "title", finalText(events))
+				requests := server.requests()
+				raw := string(requests[len(requests)-1]["input"])
+				require.Contains(t, raw, "write a title")
+				if limit == 0 {
+					require.Contains(t, raw, "video_read_call_output")
+				} else {
+					require.NotContains(t, raw, "input_video_reference")
+					require.NotContains(t, raw, "video_read_call")
+				}
+				if limit != 2 {
+					require.Contains(t, raw, "blue")
+				}
+				if limit == 3 {
+					server.script(videoRead, messageOutput("again", "blue again"))
+					events, failures = runSearch(t, r, clip)
+					require.Empty(t, failures)
+					require.Equal(t, "blue again", finalText(events))
+					require.Equal(t, []string{"read:v1", "read:v1"}, reader.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestVideoWindowKeepsAnswersAndLateAttachments(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, hosted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/hosted=%t", stream, hosted), func(t *testing.T) {
+				first := []string{videoMeta, videoRead, messageOutput("answer", "spoken")}
+				limit := 6 // cut only the user message with the original source
+				if hosted {
+					first = []string{hostedVideoRound}
+					limit = 2
+				}
+				server, srv := newSearchServer(t, first...)
+				reader := &renderReader{}
+				m := newSearchModel(srv)
+				if !hosted {
+					m = newSearchModel(srv, responses.WithClientVideoRead(reader))
+				}
+				a := llmagent.New("watch", llmagent.WithModel(m), llmagent.WithMaxHistoryRuns(limit),
+					llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}))
+				r := runner.NewRunner("watch", a)
+				defer r.Close()
+				msg := model.NewUserMessage("listen")
+				if hosted {
+					msg.AddVideoFileID("file-demo")
+				} else {
+					msg.AddVideoAssetID("v1")
+				}
+				_, failures := runSearch(t, r, msg)
+				require.Empty(t, failures)
+				msg.Content = "listen again"
+				server.script(messageOutput("follow", "ok"))
+				_, failures = runSearch(t, r, msg)
+				require.Empty(t, failures)
+				requests := server.requests()
+				raw := string(requests[len(requests)-1]["input"])
+				require.Contains(t, raw, "spoken")
+				require.NotContains(t, raw, "video_read_call")
+				require.NotContains(t, raw, "video_metadata_call")
+				require.Equal(t, 1, strings.Count(raw, "input_video_reference"))
+				if !hosted {
+					require.Contains(t, raw, "opaque")
+					require.Equal(t, []string{"metadata:v1", "read:v1"}, reader.calls)
+				}
+			})
+		}
+	}
+}
+
+func renderVideoTool(text string) tool.Tool {
+	return function.NewFunctionTool(func(context.Context, struct{ Prompt string }) (model.ToolResultContent, error) {
+		return model.ToolResultContent{
+			{Type: model.ContentTypeText, Text: &text},
+			{Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "v1"}},
+		}, nil
+	}, function.WithName("render"), function.WithDescription("Render the requested scene."))
+}
+
+func TestVideoToolCompactionKeepsOnlyEligibleSources(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		force, keep, user    bool
+		recent               int
+		wantSource, wantText bool
+	}{
+		{name: "threshold", wantSource: true},
+		{name: "explicit clean", force: true},
+		{name: "independent user", force: true, user: true, wantSource: true},
+		{name: "keep wins", force: true, keep: true, wantSource: true, wantText: true},
+		{name: "protected", force: true, recent: 1, wantSource: true, wantText: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, srv := newSearchServer(t, renderFirst, videoRead, messageOutput("answer", "spoken"), messageOutput("next", "ok"))
+			reader := &renderReader{}
+			cfg := &llmagent.ToolResultCompactionConfig{}
+			if tc.force {
+				cfg.ForceCleanToolNames = []string{"render"}
+			}
+			if tc.keep {
+				cfg.KeepToolNames = []string{"render"}
+			}
+			a := llmagent.New("watch",
+				llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithTools([]tool.Tool{renderVideoTool(strings.Repeat("render-log ", 4096))}),
+				llmagent.WithEnableContextCompaction(true),
+				llmagent.WithContextCompactionKeepRecentRequests(tc.recent),
+				llmagent.WithContextCompactionToolResultMaxTokens(512),
+				llmagent.WithToolResultCompactionConfig(cfg))
+			// Wait for the second turn so that the render result is historical
+			// and the compaction policy has taken effect before summarizing.
+			const followUp = "write a caption"
+			svc := inmemory.NewSessionService(inmemory.WithCascadeFullSessionSummary(false),
+				inmemory.WithSummarizer(videoSummary{after: followUp}))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+			defer r.Close()
+			msg := model.NewUserMessage("render and read")
+			if tc.user {
+				msg.AddVideoAssetID("v1")
+			}
+			_, failures := runSearch(t, r, msg)
+			require.Empty(t, failures)
+			_, failures = runSearch(t, r, model.NewUserMessage(followUp))
+			require.Empty(t, failures)
+			requests := server.requests()
+			require.Len(t, requests, 4)
+			raw := string(requests[3]["input"])
+			require.Contains(t, raw, "spoken")
+			require.Contains(t, raw, "function_call_output")
+			require.Equal(t, tc.wantText, strings.Contains(raw, "render-log"))
+			require.Equal(t, tc.wantSource, strings.Contains(raw, "input_video_reference"))
+			require.Equal(t, tc.wantSource, strings.Contains(raw, "video_read_call_output"))
+			require.Equal(t, []string{"read:v1"}, reader.calls)
+
+			key := session.Key{AppName: "watch", UserID: "user", SessionID: "session"}
+			var sum *session.Summary
+			require.Eventually(t, func() bool {
+				sess, err := svc.GetSession(t.Context(), key)
+				if err != nil || sess == nil {
+					return false
+				}
+				sum = sess.Summaries["watch"]
+				return sum != nil
+			}, 5*time.Second, 10*time.Millisecond)
+			if tc.wantSource {
+				require.Equal(t, []session.VideoReference{{AssetID: "v1"}}, sum.VideoRefs)
+			} else {
+				require.Empty(t, sum.VideoRefs)
+			}
+		})
+	}
+}
+
+type videoSummary struct {
+	resumeHistorySummarizer
+	after string
+}
+
+func (s videoSummary) ShouldSummarize(sess *session.Session) bool {
+	for _, e := range sess.Events {
+		if e.Response != nil && len(e.Choices) > 0 {
+			msg := e.Choices[0].Message
+			if s.after != "" && msg.Role == model.RoleUser && msg.Content == s.after {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (videoSummary) Summarize(context.Context, *session.Session) (string, error) {
+	return "Earlier work is complete.", nil
+}
+
+func TestSummaryVideoReopensAndResumes(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, renderFirst, messageOutput("first", "ready"), messageOutput("second", "next"),
+				videoRead, messageOutput("third", "blue"))
+			reader := &renderReader{}
+			a := llmagent.New("watch", llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithAddSessionSummary(true), llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+				llmagent.WithTools([]tool.Tool{renderVideoTool("render-log")}))
+			path := filepath.Join(t.TempDir(), "watch.db")
+			key := session.Key{AppName: "watch", UserID: "user", SessionID: "session"}
+			open := func(limit int) *sqlite.Service {
+				db, err := sql.Open("sqlite3", path)
+				require.NoError(t, err)
+				svc, err := sqlite.NewService(db, sqlite.WithSummarizer(videoSummary{}),
+					sqlite.WithSessionEventLimit(limit), sqlite.WithEnableAsyncPersist(false))
+				require.NoError(t, err)
+				return svc
+			}
+			for _, q := range []string{"render a clip", "continue"} {
+				svc := open(100)
+				r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+				_, failures := runSearch(t, r, model.NewUserMessage(q))
+				require.Empty(t, failures)
+				require.NoError(t, r.Close())
+				sess, err := svc.GetSession(t.Context(), key)
+				require.NoError(t, err)
+				require.NoError(t, svc.CreateSessionSummary(t.Context(), sess, "watch", true))
+				saved, err := svc.GetSession(t.Context(), key)
+				require.NoError(t, err)
+				sum := saved.Summaries["watch"]
+				require.NotNil(t, sum)
+				require.Equal(t, []session.VideoReference{{AssetID: "v1"}}, sum.VideoRefs)
+				payload, err := json.Marshal(sum)
+				require.NoError(t, err)
+				require.NotContains(t, string(payload), "render-log")
+				require.NoError(t, svc.Close())
+			}
+			// The original function result is outside the storage window.
+			for _, resume := range []bool{false, true} {
+				svc := open(3)
+				sess, err := svc.GetSession(t.Context(), key)
+				require.NoError(t, err)
+				for _, evt := range sess.Events {
+					if evt.Response != nil {
+						for _, c := range evt.Choices {
+							for _, part := range c.Message.ContentParts {
+								require.Nil(t, part.Video)
+							}
+						}
+					}
+				}
+				r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+				reader.fail = !resume
+				if !resume {
+					_, failures := runSearch(t, r, model.NewUserMessage("read it now"))
+					require.Contains(t, fmt.Sprint(failures), "reader unavailable")
+				} else {
+					events, failures := runSearch(t, r, model.Message{}, agent.WithResume(true))
+					require.Empty(t, failures)
+					require.Equal(t, "blue", finalText(events))
+				}
+				require.NoError(t, r.Close())
+				require.NoError(t, svc.Close())
+			}
+			require.Equal(t, []string{"read:v1", "read:v1"}, reader.calls)
+			requests := server.requests()
+			require.Len(t, requests, 5)
+			for _, req := range requests[2:] {
+				input := conversationItems(t, req["input"])
+				require.NotEmpty(t, input)
+				require.JSONEq(t, `[{"type":"input_video_reference","execution":"client","video_id":"v1"}]`, string(input[0].Content))
+				require.Equal(t, 1, strings.Count(string(req["input"]), "input_video_reference"))
+			}
+		})
+	}
+}

@@ -40,19 +40,19 @@ type nativeToolRoundBinding struct {
 	source  *model.ProviderData
 	display []model.ToolCall
 	native  []model.ToolCall
-	actions bool
 }
 
 type nativeToolRoundBindings map[string]nativeToolRoundBinding
 
 // Bind the last native assistant reply of each superseded invocation if it
-// contains functions or client actions. The snapshot uses wire IDs for result
-// matching and summary boundaries. Keep the stored display for projection.
+// contains functions or client actions. Use wire IDs for result matching
+// and summary boundaries. Video replay also needs earlier records in the
+// same superseded invocation, even if the final answer has no calls.
 func (p *ContentRequestProcessor) bindNativeToolRounds(
 	inv *agent.Invocation, filter string, events []event.Event, project projectNativeCalls,
-) nativeToolRoundBindings {
+) (nativeToolRoundBindings, map[string]bool) {
 	if project == nil {
-		return nil
+		return nil, nil
 	}
 	// Only a Runner user turn can supersede a pending round. In particular,
 	// an AgentTool's input is not evidence that its parent was interrupted.
@@ -62,9 +62,10 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 	}
 	latestUserIndex, latestUserInvocation, userInvocations := p.visibleUserTurns(inv, filter, events)
 	if latestUserInvocation == "" {
-		return nil
+		return nil, nil
 	}
 	rounds := make(nativeToolRoundBindings)
+	var superseded map[string]bool
 	seenNativeReply := make(map[string]bool)
 	for i := len(events) - 1; i >= 0; i-- {
 		evt := &events[i]
@@ -72,12 +73,24 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 			continue
 		}
 		if evt.ID == "" || evt.InvocationID == "" || evt.ParentInvocationID != "" || evt.InvocationID == root.InvocationID ||
-			evt.InvocationID == latestUserInvocation || seenNativeReply[evt.InvocationID] {
+			evt.InvocationID == latestUserInvocation {
 			continue
 		}
 		// A call can arrive after a newer user message. Its own user turn
 		// must be visible to identify it as an earlier invocation in that case.
 		if i > latestUserIndex && !userInvocations[evt.InvocationID] {
+			continue
+		}
+		// Any read in an older turn can lose its reference, even if the
+		// final reply was a normal answer. Restrict function repair to the
+		// last native reply as before.
+		if eventHasProviderData(*evt) {
+			if superseded == nil {
+				superseded = make(map[string]bool)
+			}
+			superseded[evt.ID] = true
+		}
+		if seenNativeReply[evt.InvocationID] {
 			continue
 		}
 		msg := responsesAssistantMessage(evt)
@@ -90,16 +103,15 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 			log.Debugf("Interrupted tool history projection failed: stage=bind event_id=%q protocol=%q", evt.ID, msg.ProviderData.Protocol)
 			continue
 		}
-		actions := providerdata.ResponseRequestsActions(evt.Response)
-		if len(native.ToolCalls) == 0 && !actions {
+		if len(native.ToolCalls) == 0 && !providerdata.ResponseRequestsActions(evt.Response) {
 			continue
 		}
 		rounds[evt.ID] = nativeToolRoundBinding{
-			source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls, actions: actions,
+			source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls,
 		}
 		msg.ToolCalls = native.ToolCalls
 	}
-	return rounds
+	return rounds, superseded
 }
 
 // A completed Responses record is a single assistant choice. Native tool
@@ -268,41 +280,16 @@ func (history projectedHistory) withInterruptedToolResults(
 	// output. An existing output anywhere after the call answers it, even
 	// when the content is empty.
 	results := make(map[string]int)
-	type actionResult struct{ source, callID string }
-	nativeResults := make(map[actionResult]bool)
 	for i, msg := range history.messages {
-		if msg.Role != model.RoleTool {
-			continue
-		}
-		if msg.ProviderData == nil {
+		if msg.Role == model.RoleTool && msg.ProviderData == nil {
 			results[msg.ToolID] = i
-		} else {
-			// A later turn may reuse the same call ID. Only unmarked legacy
-			// results can match by ID alone.
-			source, _, _ := event.GetExtension[string](&history.items[i].EffectiveEvent, providerActionSourceExtension)
-			nativeResults[actionResult{source, msg.ToolID}] = true
 		}
 	}
 	var out projectedHistory
 	start := 0
 	for i, item := range history.items {
-		round, ok := rounds[item.EffectiveEvent.ID]
-		if !ok {
+		if _, ok := rounds[item.EffectiveEvent.ID]; !ok {
 			continue
-		}
-		if round.actions {
-			source := ProviderActionSource(&history.items[i].EffectiveEvent)
-			data := responseshistory.WithoutUnansweredVideoCalls(item.Message.ProviderData, func(id string) bool {
-				return nativeResults[actionResult{source, id}] || nativeResults[actionResult{callID: id}]
-			})
-			if data == nil {
-				out.messages = append(out.messages, history.messages[start:i]...)
-				out.items = append(out.items, history.items[start:i]...)
-				start = i + 1
-				continue
-			}
-			history.messages[i].ProviderData = data
-			history.items[i].Message.ProviderData = data
 		}
 		next := i + 1
 		for next < len(history.items) && history.items[next].Message.Role == model.RoleTool {

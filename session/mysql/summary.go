@@ -357,7 +357,7 @@ func (s *Service) checkSummaryCheckpointForUpdate(
 		return updatedAt, true, false, nil
 	}
 	if actual.Summary != expected.Summary || !actual.UpdatedAt.Equal(expected.UpdatedAt) ||
-		!slices.Equal(actual.Topics, expected.Topics) {
+		!slices.Equal(actual.Topics, expected.Topics) || !slices.Equal(actual.VideoRefs, expected.VideoRefs) {
 		return updatedAt, true, false, nil
 	}
 	// For a matching guarded predecessor, use its full stored precision

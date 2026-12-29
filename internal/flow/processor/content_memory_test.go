@@ -1563,7 +1563,7 @@ func TestContentRequestProcessor_AggregatePrefixSummariesUsesEarliestCutoff(t *t
 	baseTime := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
 	p := NewContentRequestProcessor()
 	t.Run("uses earliest cutoff", func(t *testing.T) {
-		text, cutoff := p.aggregatePrefixSummaries(
+		text, cutoff, _ := p.aggregatePrefixSummaries(
 			map[string]*session.Summary{
 				"root/a": {
 					Summary: "summary a",
@@ -1588,7 +1588,7 @@ func TestContentRequestProcessor_AggregatePrefixSummariesUsesEarliestCutoff(t *t
 		assert.True(t, cutoff.CutoffTime().Equal(baseTime))
 	})
 	t.Run("returns zero cutoff when metadata is missing", func(t *testing.T) {
-		text, cutoff := p.aggregatePrefixSummaries(
+		text, cutoff, _ := p.aggregatePrefixSummaries(
 			map[string]*session.Summary{
 				"root/a": {
 					Summary: "summary a",

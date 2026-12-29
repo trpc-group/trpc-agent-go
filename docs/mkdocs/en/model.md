@@ -2463,6 +2463,17 @@ and `Reader.Read` supplies timestamped frames and audio. Client reads use
 the default `store=false`. Hosted reads require only the uploaded file ID.
 The adapter leaves downloads and uploads to the application.
 
+Choose client video for a generation and revision loop. Use a separate
+session for hosted analysis. Past function calls and results can be replayed,
+but client functions loaded by a retained Tool Search output may remain
+active and cause the provider to reject hosted reads.
+
+A video request must contain less than 512 MiB of inline image and audio
+data URLs, including prefixes. The adapter counts inputs, tool results
+and retained reads before sending. It excludes remote URLs and omitted
+reads. Reduce the media or history if needed. The adapter never drops
+frames automatically.
+
 If a hosted read omits its result or returns timestamps without media,
 the session keeps the answer and the original response. Follow-up requests
 skip only the affected read and its result. The model can read the file again.
@@ -2485,10 +2496,26 @@ choose how to continue in the same session.
   and saved results follow the usual history policy. Even with `WithResume(true)`,
   a new question does not retry those calls. The model can request new reads.
 
-To support retries, keep the matching `AssetID` as a structured video reference
-in the original user message or a saved tool result. Resume checks session
-history before `BeforeModel` runs again. If only `BeforeModel` supplied the
-reference, the retry fails before the reader runs.
+Resume looks for a structured `AssetID` in the selected
+[session summary](session/summary.md#video-references) and retained history.
+A reference supplied only by `BeforeModel` is unavailable on retry because
+the check runs before the callback.
+
+Video follows the agent's existing history policy.
+
+- With `llmagent.WithAddSessionSummary(true)` and a summary containing
+  references, LLMAgent inserts one reference-only user message before the
+  retained history. It adds only missing references. Real attachments win.
+- When summary injection is off, `WithMaxHistoryRuns` limits history by
+  message count. Video does not expand the window. An active read or retry
+  fails if its source drops out. Allow room for references, calls and results.
+- Size-based compaction keeps the `AssetID` alongside the tool-result
+  placeholder. A matching `ForceCleanToolNames` policy replaces the entire result.
+- On a new user turn, the outgoing history omits old video calls and results
+  without a preceding reference. Text answers and unrelated tools remain.
+  A saved answer can still support a caption. To check a new detail, reattach
+  the clip or have a tool return its `AssetID` again. New attachments apply
+  only to subsequent reads.
 
 Client tool search still requires a matching result. Direct callers of
 `GenerateContent` manage call and result pairing themselves.

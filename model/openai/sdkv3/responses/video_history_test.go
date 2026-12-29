@@ -346,3 +346,66 @@ func TestVideoPermissionErrorPreserved(t *testing.T) {
 		require.Equal(t, "input", *got[0].Error.Param)
 	}
 }
+
+func TestVideoInputMediaLimitAcrossMessagesAndReads(t *testing.T) {
+	const img = "data:image/png;base64,YQ=="
+	const audio = "data:audio/wav;base64,YQ=="
+	user := videoRequest().Messages[0]
+	user.AddImageData([]byte("a"), "", "png")
+	user.AddAudioURL(audio, "wav")
+	user.AddImageURL("https://example.org/image", "")
+	fn := model.NewAssistantMessage("")
+	fn.ToolCalls = []model.ToolCall{{ID: "render", Function: model.FunctionDefinitionParam{Name: "render"}}}
+	tool := model.NewToolMessage("render", "render", img)
+	tool.AddImageURL(img, "")
+	tool.AddAudioData([]byte("a"), "wav")
+	result := func(id, output string) model.Message {
+		msg := model.NewToolMessage(id, VideoReadToolName, "")
+		msg.ProviderData = &model.ProviderData{Protocol: responseProvider, Model: "gpt-5",
+			Payload: json.RawMessage(fmt.Sprintf(`[{"type":"video_read_call_output","call_id":"%s","execution":"client","status":"completed","output":%s}]`, id, output))}
+		return msg
+	}
+	msgs := []model.Message{
+		user, fn, tool,
+		videoResponse(intervalCall).Choices[0].Message,
+		result("read", `{"frames":[{"image_url":"data:image\/png;base64,YQ=="},{"image_url":"https://example.org/frame"}]}`),
+		videoResponse(soundCall).Choices[0].Message,
+		result("sound", `{"audio":{"audio_url":"`+audio+`"}}`),
+	}
+	m := New("gpt-5")
+	// Simulate a long prefix, then measure every remaining URL via the real converters.
+	total := int64(3 * (len(img) + len(audio)))
+	for _, delta := range []int64{-1, 0, 1} {
+		calls := newCallTracker()
+		calls.inlineBytes = maxInlineMediaBytes - total + delta
+		_, err := m.convertInput(msgs, calls)
+		require.Equal(t, int64(maxInlineMediaBytes)+delta, calls.inlineBytes)
+		if delta < 0 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "less than 536870912 bytes")
+		}
+	}
+}
+
+func TestVideoMediaLimitOmitsUnreplayableHostedResults(t *testing.T) {
+	user := model.NewUserMessage("inspect")
+	user.AddVideoFileID("file-demo")
+	const image = "data:image/png;base64,YQ=="
+	const media = `{"frames":[{"image_url":"` + image + `"}]}`
+	for _, tc := range []struct {
+		call, output string
+		size         int64
+	}{
+		{hostedReadCall, media, int64(len(image))},
+		{hostedReadCall, `"diagnostic"`, 0},
+		{strings.Replace(hostedReadCall, `"start_seconds":0,`, "", 1), media, 0},
+		{hostedReadCall, `{"frames":[{"image_url":"` + image + `"},{}]}`, 0},
+	} {
+		calls := newCallTracker()
+		msg := videoResponse(tc.call, fmt.Sprintf(hostedReadOutput, tc.output)).Choices[0].Message
+		_, err := New("gpt-5").convertInput([]model.Message{user, msg}, calls)
+		require.NoError(t, err)
+		require.Equal(t, tc.size, calls.inlineBytes)
+	}
+}

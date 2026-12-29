@@ -258,12 +258,31 @@ func TestSummaryPositionalLiteralCompatibility(t *testing.T) {
 		[]string{"topic"},
 		updatedAt,
 		NewSummaryBoundary("branch", updatedAt),
+		[]VideoReference{{AssetID: "clip"}},
 	}
 
 	require.Equal(t, "summary", sum.Summary)
 	require.Equal(t, []string{"topic"}, sum.Topics)
 	require.Equal(t, updatedAt, sum.UpdatedAt)
 	require.Equal(t, "branch", sum.Boundary.FilterKey)
+	require.Equal(t, "clip", sum.VideoRefs[0].AssetID)
+}
+
+func TestSummaryVideoReferences(t *testing.T) {
+	var old Summary
+	require.NoError(t, json.Unmarshal([]byte(`{"summary":"old"}`), &old))
+	require.Nil(t, old.VideoRefs)
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "video_refs")
+	old.VideoRefs = []VideoReference{{AssetID: "v1"}, {FileID: "file-2"}}
+	cloned := old.Clone()
+	old.VideoRefs[0].AssetID = "changed"
+	raw, err = json.Marshal(cloned)
+	require.NoError(t, err)
+	var restored Summary
+	require.NoError(t, json.Unmarshal(raw, &restored))
+	require.Equal(t, []VideoReference{{AssetID: "v1"}, {FileID: "file-2"}}, restored.VideoRefs)
 }
 
 func TestSummaryPrefixCutoff(t *testing.T) {

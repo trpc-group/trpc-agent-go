@@ -526,7 +526,7 @@ func TestNativeLateToolResultKeepsNewUserTurn(t *testing.T) {
 	inv := testInvocation(events, "i2", "r2", next)
 	inv.Model = &interruptedRoundModel{}
 	processor := NewContentRequestProcessor(WithMaxHistoryRuns(3))
-	history := processor.getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+	history := processor.getIncrementHistoryAfterCutoff(inv, nil, requestSummarySelection{})
 	require.Len(t, history.messages, 4)
 	require.Equal(t, events[0].Choices[0].Message, history.messages[0])
 	require.Equal(t, events[2].Choices[0].Message, history.messages[1])
@@ -538,7 +538,7 @@ func TestNativeLateToolResultKeepsNewUserTurn(t *testing.T) {
 	require.Equal(t, next, history.messages[3])
 
 	processor = NewContentRequestProcessor(WithMaxHistoryRuns(2))
-	trimmed := processor.getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+	trimmed := processor.getIncrementHistoryAfterCutoff(inv, nil, requestSummarySelection{})
 	require.Equal(t, []model.Message{next}, trimmed.messages, "a truncated call must take its real result with it")
 }
 
@@ -635,7 +635,7 @@ func TestCompleteResponsesRoundPreservesBothResultEvents(t *testing.T) {
 	)
 	inv := testInvocation(events, "i2", "r2", next)
 	inv.Model = &interruptedRoundModel{}
-	history := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+	history := NewContentRequestProcessor().getIncrementHistoryAfterCutoff(inv, nil, requestSummarySelection{})
 	require.Len(t, history.messages, 4)
 	require.Equal(t, results, history.messages[1:3])
 	for i := 1; i <= 2; i++ {
@@ -745,7 +745,7 @@ func TestInterruptedToolOutputsFollowProjectedNativePayload(t *testing.T) {
 		}
 		return msg
 	}))
-	got := processor.getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+	got := processor.getIncrementHistoryAfterCutoff(inv, nil, requestSummarySelection{})
 	require.Len(t, got.messages, 3)
 	require.Equal(t, "edited", got.messages[1].ToolID)
 	require.Contains(t, got.messages[1].Content, "unknown")
@@ -777,7 +777,7 @@ func TestInterruptedNativeWindowUsesProjectedCalls(t *testing.T) {
 		}),
 	)
 
-	got := processor.getIncrementHistoryAfterCutoff(inv, nil, summaryHistoryCutoff{})
+	got := processor.getIncrementHistoryAfterCutoff(inv, nil, requestSummarySelection{})
 	require.Equal(t, []model.Message{next}, got.messages,
 		"trimming a projected call must also trim its projected result")
 	require.Equal(t, before, inv.Session.Events, "projection must not change the session")

@@ -21,7 +21,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
+	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const stateKey = "trpc_agent.summary.model_visible_view"
@@ -777,6 +779,33 @@ func FromContext(ctx context.Context) (*View, bool) {
 		return nil, false
 	}
 	return cloneView(view), true
+}
+
+// VideoSources returns only the structured references visible in the bound
+// request. Read the immutable view in place so matching IDs never clones
+// frames, audio or native results. A missing view denotes a manual summary.
+func VideoSources(ctx context.Context, sessionID string) (map[videoref.Source]bool, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	view, _ := ctx.Value(contextKey{}).(*View)
+	if view == nil {
+		return nil, false
+	}
+	if !view.Bound || view.SessionID != sessionID {
+		return nil, true
+	}
+	visible := make(map[videoref.Source]bool)
+	for i := range view.Items {
+		item := &view.Items[i]
+		if item.CoveredUserAnchor || item.EffectiveEvent.ID == "" {
+			continue
+		}
+		videoref.Visit(item.Message, func(id session.VideoReference) {
+			visible[videoref.Source{EventID: item.EffectiveEvent.ID, Reference: id}] = true
+		})
+	}
+	return visible, true
 }
 
 // Binding describes the model-visible view state used by summary diagnostics.

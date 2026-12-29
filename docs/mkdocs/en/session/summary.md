@@ -139,6 +139,36 @@ llmAgent := llmagent.New(
 
 After completing the above configuration, the summary feature runs automatically.
 
+## Video references
+
+For Responses video reads, `session.Summary.VideoRefs` carries references
+covered by the selected summary. Each `session.VideoReference` holds one
+`AssetID` from a user or function result, or one `FileID` from a user.
+For example, after an agent renders cuts v1 and v2, the user can ask to
+look at v1 again even after two summaries.
+
+- A rolling summary inherits references from the same scope and adds new
+  ones once per kind and ID. Uncovered messages stay in the live history.
+  The summary stores no video, frames or audio. Original read results
+  remain subject to session retention.
+- Automatic summaries match structured sources in session events against
+  the model-visible request. Text, model outputs and transient `BeforeModel`
+  additions cannot introduce IDs. Explicitly cleaning a tool result prevents
+  that result from adding a reference. It leaves earlier summary references
+  and independent user attachments intact. A manual `CreateSessionSummary`
+  without a request view uses stored events and can reintroduce a reference
+  hidden from the request.
+- With `WithAddSessionSummary(true)`, the default order is the system
+  summary, one user message containing only missing references, then the
+  retained history. This extra message exists only in the request. It does
+  not create a new turn or event. If no references are missing, it is omitted.
+  The reader still checks access on each read. Manage file lifetimes separately.
+
+Older summaries without `video_refs` remain readable. Writers using an older
+version may discard the field on update. [Reattach a clip](../model.md#audio-input-and-video-understanding) to
+restore a missing reference. Custom session stores should round-trip
+`video_refs` and can use `Summary.Clone()` for independent copies.
+
 ## Cache-Safe Summary Forking
 
 The summarizer has two request-construction modes.

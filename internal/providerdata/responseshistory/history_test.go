@@ -11,6 +11,7 @@ package responseshistory
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -109,7 +110,7 @@ func TestReadVideoRequiresConsumerSupport(t *testing.T) {
 	require.Equal(t, "v1", items[0].VideoID)
 }
 
-func TestWithoutUnansweredVideoCalls(t *testing.T) {
+func TestFilterVideoItems(t *testing.T) {
 	const (
 		read      = `{"type":"video_read_call","id":"vr","call_id":"r","status":"completed","video_id":"v1","future":9007199254740993}`
 		meta      = `{"type":"video_metadata_call","id":"vm","call_id":"m","execution":"client","video_id":"v1"}`
@@ -120,14 +121,14 @@ func TestWithoutUnansweredVideoCalls(t *testing.T) {
 		original  = "[" + read + "," + meta + "," + rest + "]"
 	)
 	data := &model.ProviderData{Protocol: Protocol, Model: "producer", Payload: json.RawMessage(original)}
-	none := func(string) bool { return false }
-	require.Same(t, data, WithoutUnansweredVideoCalls(data, func(string) bool { return true }))
+	none := func(Item) bool { return false }
+	require.Same(t, data, InspectVideo(data).Filter(func(Item) bool { return true }))
 	for _, tc := range []struct{ answered, want string }{
 		{"r", "[" + read + "," + rest + "]"},
 		{"m", "[" + meta + "," + rest + "]"},
 		{"", "[" + rest + "]"},
 	} {
-		got := WithoutUnansweredVideoCalls(data, func(id string) bool { return tc.answered == id })
+		got := InspectVideo(data).Filter(func(item Item) bool { return item.Execution == "server" || tc.answered == item.CallID })
 		require.NotNil(t, got)
 		require.Equal(t, data.Model, got.Model)
 		require.Equal(t, data.Protocol, got.Protocol)
@@ -135,9 +136,20 @@ func TestWithoutUnansweredVideoCalls(t *testing.T) {
 		require.Equal(t, original, string(data.Payload))
 	}
 	data.Payload = json.RawMessage("[" + read + "," + meta + "]")
-	require.Nil(t, WithoutUnansweredVideoCalls(data, none))
+	require.Nil(t, InspectVideo(data).Filter(none))
 	data.Protocol = "another.protocol"
-	require.Same(t, data, WithoutUnansweredVideoCalls(data, none))
+	require.Nil(t, InspectVideo(data))
+	data.Protocol = Protocol
+	for _, payload := range []string{"", "video_", `[{"type":"message","text":"video_read_call"}]`, `[{"type":"message","text":"hello"}]`} {
+		data.Payload = json.RawMessage(payload)
+		require.Nil(t, InspectVideo(data))
+	}
+	data.Payload = json.RawMessage(strings.ReplaceAll(original, "video_", `v\u0069deo_`))
+	record := InspectVideo(data)
+	require.NotNil(t, record)
+	var ids []string
+	record.Visit(func(v Item) { ids = append(ids, v.CallID) })
+	require.Equal(t, []string{"r", "m", "h"}, ids)
 }
 
 func TestReadVideoNormalizesImplicitExecution(t *testing.T) {
@@ -178,5 +190,35 @@ func TestReadVideoRejectsInvalidRecords(t *testing.T) {
 	} {
 		_, err := ReadCompletedActionItem(json.RawMessage(raw))
 		require.Error(t, err, raw)
+	}
+}
+
+func TestVideoReferenceLimits(t *testing.T) {
+	asset := strings.Repeat("片", 21) + "1"
+	file := "file-" + strings.Repeat("a", 59)
+	require.NoError(t, ValidateVideoReference(&model.Video{AssetID: asset}))
+	require.NoError(t, ValidateVideoReference(&model.Video{FileID: file}))
+	for _, video := range []*model.Video{
+		nil, {}, {AssetID: " "}, {AssetID: "\xff"}, {AssetID: asset + "2"},
+		{FileID: "not-file"}, {FileID: file + "2"}, {AssetID: asset, FileID: file},
+		{AssetID: asset, URL: "https://example.org"}, {FileID: file, Data: []byte("clip")},
+	} {
+		require.Error(t, ValidateVideoReference(video), "%+v", video)
+	}
+}
+
+func TestReadVideoMediaMeasuresDecodedDataURLs(t *testing.T) {
+	const prefix = `{"type":"video_read_call_output","status":"completed","call_id":"r","execution":"server","output":`
+	const output = `{"frames":[{"image_url":"data:image\/png;base64,eA=="},{"image_url":"https://example.org/file"}],"audio":{"audio_url":"DATA:audio/wav;base64,eA=="}}`
+	item, err := ReadCompletedActionItem(json.RawMessage(prefix + output + "}"))
+	require.NoError(t, err)
+	require.False(t, item.MissingVideoMedia)
+	require.Equal(t, int64(len("data:image/png;base64,eA==")+len("DATA:audio/wav;base64,eA==")), item.InlineMediaBytes)
+
+	for _, missing := range []string{`{}`, `{"frames":[{"image_url":null}]}`, `{"audio":{"audio_url":""}}`} {
+		item, err := ReadCompletedActionItem(json.RawMessage(prefix + missing + "}"))
+		require.NoError(t, err)
+		require.True(t, item.MissingVideoMedia)
+		require.Zero(t, item.InlineMediaBytes)
 	}
 }

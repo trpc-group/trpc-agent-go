@@ -13,15 +13,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/responses"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -62,26 +61,13 @@ type videoReference struct {
 	FileID    string `json:"file_id,omitempty"`
 }
 
-var hostedFileID = regexp.MustCompile(`^file[a-zA-Z0-9_-]*$`)
-
 func videoPart(v *model.Video) (videoReference, error) {
-	if v == nil {
-		return videoReference{}, errors.New("video content part is empty")
+	if err := responseshistory.ValidateVideoReference(v); err != nil {
+		return videoReference{}, err
 	}
-	if v.URL != "" || len(v.Data) != 0 || (v.AssetID == "") == (v.FileID == "") {
-		return videoReference{}, errors.New("video requires exactly one of AssetID or FileID, without URL or Data")
-	}
-	ref := videoReference{Type: "input_video_reference", VideoID: v.AssetID, FileID: v.FileID}
-	if v.FileID != "" {
-		if len(v.FileID) > 64 || !hostedFileID.MatchString(v.FileID) {
-			return videoReference{}, errors.New("invalid video FileID, expected a Files API ID up to 64 bytes")
-		}
+	ref := videoReference{Type: "input_video_reference", Execution: executionClient, VideoID: v.AssetID, FileID: v.FileID}
+	if ref.FileID != "" {
 		ref.Execution = executionServer
-	} else {
-		if strings.TrimSpace(v.AssetID) == "" || len(v.AssetID) > 64 || !utf8.ValidString(v.AssetID) {
-			return videoReference{}, errors.New("invalid video AssetID, expected 1 to 64 UTF-8 bytes")
-		}
-		ref.Execution = executionClient
 	}
 	return ref, nil
 }
@@ -282,7 +268,7 @@ func (m *Model) toolInputs(batch []model.Message, index int, calls *callTracker)
 	if err := calls.checkActionResults(true); err != nil {
 		return nil, fmt.Errorf("openai/responses: %w", err)
 	}
-	item, _, err := messageInputItem(attachments)
+	item, _, err := calls.messageInputItem(attachments)
 	if err != nil {
 		return nil, err
 	}

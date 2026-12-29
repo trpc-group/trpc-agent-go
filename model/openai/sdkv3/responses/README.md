@@ -141,6 +141,12 @@ does not fetch or upload videos. For hosted reads, upload the file with
 organization must enable the [video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding).
 The adapter has no model allowlist.
 
+Use a separate session for hosted analysis. Removing the current function
+declarations may leave client functions loaded by a retained Tool Search
+output. The service can reject those definitions with hosted video even
+when the earlier function call and result themselves are replayable. Use
+client video for an agent that generates, inspects and revises clips.
+
 Send at most one `input_video_reference` per `AssetID` or `FileID` in each
 request, including retained history. If a user selects the same clip again,
 name the selection in the follow-up and reuse the existing reference. If
@@ -251,15 +257,15 @@ fails before the batch returns, neither result has been saved. Check access
 on every attempt.
 
 Resume checks pending calls against session history before `BeforeModel` runs
-again. Keep the matching video reference in the original user message
-(`msg.AddVideoAssetID(id)`) or a saved structured tool result. An `AssetID`
-added only in `BeforeModel` is visible to the current request but missing on retry.
+again. The selected history or session summary must contain the structured
+`AssetID`. A reference added only in `BeforeModel` is missing on retry.
 
 A new top-level user turn with Runner, LLMAgent and the same Responses model
 supersedes the pending turn, even when the new input includes `WithResume(true)`.
-Only the outgoing history omits unanswered client `video_metadata_call` and
-`video_read_call` items. The original events stay in the session. The model
-can request new reads of retained references. A client tool search still
+The outgoing history omits unanswered client `video_metadata_call` and
+`video_read_call` items, including calls left with `Done=true` by a callback.
+The original events stay in the session. The model can request new reads
+of retained references. A client tool search still
 requires a matching result, even in the same response as a video call.
 Direct callers of `GenerateContent` manage interrupted history themselves.
 
@@ -286,10 +292,36 @@ replaying history and dispatching client reads.
 Frames and soundtrack bytes persist in `ProviderData`. Recheck tenant,
 user and asset access before loading or replaying sessions. Apply retention
 and size limits to the whole history, including old media. Each frame may
-be up to 50 MiB before encoding. All inline image and audio URLs together
-must be under 512 MiB per request. The provider also limits decoded audio.
-Keep calls paired with their outputs when trimming history. If the reference
-was removed, attach it again before requesting new reads.
+be up to 50 MiB before encoding. In a video request, all inline image and
+audio data URLs together must be **under 512 MiB**, including the URL
+prefixes. The adapter counts user inputs, function results and replayed
+reads before sending the request. Remote URLs and omitted reads do not
+count. Reduce the media or shorten history if the check fails. The adapter
+does not drop frames to fit the limit. The provider also limits decoded audio.
+
+### Video references across turns
+
+- With `llmagent.WithAddSessionSummary(true)` and a selected
+  [session summary](../../../../docs/mkdocs/en/session/summary.md#video-references),
+  LLMAgent prepends one reference-only user message for any missing
+  selectors. It follows the default system summary and precedes retained
+  history. It is request-only and creates no session event. Retry with empty
+  input uses the same selection. Real attachments take precedence.
+- Ordinary size-based tool-result compaction keeps the client `AssetID`
+  with the recovery placeholder. Explicit `ForceCleanToolNames` removes
+  the whole result when the policy applies. It cannot revoke a reference
+  already saved in a summary or provided separately by a user.
+- Without a usable summary, only retained structured sources are available.
+  `WithMaxHistoryRuns` limits messages when summary injection is off.
+  Video references never extend this window. If the source drops out
+  during an active read or retry, the request fails. Allow room for the
+  reference, calls, results and follow-up messages.
+- A **new user turn** omits earlier reads and their outputs if the
+  preceding reference is gone. This preserves text answers and unrelated
+  tool records, including those in the same hosted response. A late
+  reattachment allows a fresh read. It cannot supply a missing source
+  retroactively. For example, a saved answer can still provide a caption,
+  but checking a new detail requires the clip again.
 
 ### Invalid function arguments
 
@@ -1306,8 +1338,9 @@ compression or deduplication of the native payload is performed in this version.
 The existing non-native model path keeps its defaults. Messages without
 ProviderData keep their request projection, JSON encoding, persistence,
 routing, and Graph cache keys. Registering a Responses model that is never
-selected does not change a legacy session. `model.Message`, `model.Info` and `model.Video`
-gained fields, so code that builds them with positional composite literals
+selected does not change a legacy session. `model.Message`, `model.Info`,
+`model.Video` and `session.Summary` gained fields, so code that builds
+them with positional composite literals
 must switch to keyed fields. This is a source-compatibility exception even for
 applications that do not select Responses. An empty `Info.ProviderDataProtocol` is
 omitted from JSON, preserving the existing encoding for legacy models.
@@ -1337,7 +1370,8 @@ This adapter requires a root module version containing `Message.ProviderData` an
 `Info.ProviderDataProtocol`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
 and `tool.ToolSetDescriber`. Video support requires `model.Video.AssetID`,
-`model.Video.FileID`, the video-aware history reader and request-dependent
+`model.Video.FileID`, `session.Summary.VideoRefs`, the video-aware history
+reader and request-dependent
 built-in tool detection in the root module. The keyword handler uses the shared lexical scoring
 package `internal/toolsearch/lexical` from the root module. The examples above also
 use `tool/deferred`. Pin the adapter to the root release that contains its

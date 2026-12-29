@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -582,13 +583,21 @@ func applyOptions(opts ...Option) *Options {
 	return opt
 }
 
+// VideoReference identifies one video in summarized history. Exactly one
+// field is set. A reference contains no media and does not grant access.
+type VideoReference struct {
+	AssetID string `json:"asset_id,omitempty"` // AssetID identifies a video served by the application's reader.
+	FileID  string `json:"file_id,omitempty"`  // FileID identifies a provider-hosted file.
+}
+
 // Summary represents a concise, structured summary of a conversation branch.
 // It is stored on the session object rather than in the StateMap.
 type Summary struct {
-	Summary   string           `json:"summary"`            // Summary is the concise conversation summary.
-	Topics    []string         `json:"topics,omitempty"`   // Topics is the optional topics list.
-	UpdatedAt time.Time        `json:"updated_at"`         // UpdatedAt is the legacy cutoff timestamp in UTC.
-	Boundary  *SummaryBoundary `json:"boundary,omitempty"` // Boundary records the summarized history cutoff.
+	Summary   string           `json:"summary"`              // Summary is the concise conversation summary.
+	Topics    []string         `json:"topics,omitempty"`     // Topics is the optional topics list.
+	UpdatedAt time.Time        `json:"updated_at"`           // UpdatedAt is the legacy cutoff timestamp in UTC.
+	Boundary  *SummaryBoundary `json:"boundary,omitempty"`   // Boundary records the summarized history cutoff.
+	VideoRefs []VideoReference `json:"video_refs,omitempty"` // VideoRefs lists distinct references in first-seen order, if available.
 }
 
 const (
@@ -769,6 +778,7 @@ func (s *Summary) Clone() *Summary {
 		copy(copied.Topics, s.Topics)
 	}
 	copied.Boundary = s.Boundary.Clone()
+	copied.VideoRefs = slices.Clone(s.VideoRefs)
 	return &copied
 }
 

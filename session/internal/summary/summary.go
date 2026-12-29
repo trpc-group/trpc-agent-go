@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -240,7 +241,7 @@ func SummarizeSession(
 		confirmed := readLastIncludedBoundary(input.session, filterKey)
 		view, ok := summaryview.FromContext(ctx)
 		if ok && preTailoringBoundaryIndex(view, confirmed) >= 0 &&
-			writePreTailoringSummary(ctx, base, filterKey, prev, confirmed, text) {
+			writePreTailoringSummary(ctx, base, filterKey, prev, input.result(base.ID, text, confirmed, prev)) {
 			return true, nil
 		}
 		recordSummarySkip(ctx, outcomeNoDelta)
@@ -253,18 +254,12 @@ func SummarizeSession(
 		input.latestBoundary,
 		input.hasDelta,
 	)
-	updatedAt := boundary.CutoffTime()
-	writeSummary(
-		base,
-		filterKey,
-		text,
-		updatedAt,
-		boundary,
-	)
+	writeSummary(base, filterKey, input.result(base.ID, text, boundary, prev))
 	return true, nil
 }
 
 type previousSummary struct {
+	videoRefs        []session.VideoReference
 	text             string
 	boundary         *session.SummaryBoundary
 	needsPersistOnly bool
@@ -290,6 +285,7 @@ func readPreviousSummary(base *session.Session, filterKey string) previousSummar
 		return prev
 	}
 	prev.text = s.Summary
+	prev.videoRefs = slices.Clone(s.VideoRefs)
 	prev.boundary = s.CutoffBoundary()
 	// Zero UpdatedAt indicates summary was copied and needs persistence.
 	prev.needsPersistOnly = prev.text != "" && s.UpdatedAt.IsZero()
@@ -526,8 +522,9 @@ func reportFilterKey(ctx context.Context, filterKey string) string {
 // call was in flight. Backend persistence additionally guards its cutoff.
 func writePreTailoringSummary(
 	ctx context.Context, base *session.Session, filter string,
-	prev previousSummary, boundary *session.SummaryBoundary, text string,
+	prev previousSummary, next *session.Summary,
 ) bool {
+	boundary := next.Boundary
 	if boundary == nil || boundary.LastEventID == "" || boundary.CutoffAt.IsZero() {
 		return false
 	}
@@ -541,34 +538,25 @@ func writePreTailoringSummary(
 	defer base.SummariesMu.Unlock()
 	current := base.Summaries[filter]
 	if (current == nil && (prev.text != "" || prev.boundary != nil)) ||
-		(current != nil && (current.Summary != prev.text || !reflect.DeepEqual(current.CutoffBoundary(), prev.boundary))) {
+		(current != nil && (current.Summary != prev.text || !slices.Equal(current.VideoRefs, prev.videoRefs) ||
+			!reflect.DeepEqual(current.CutoffBoundary(), prev.boundary))) {
 		return false
 	}
 	if base.Summaries == nil {
 		base.Summaries = make(map[string]*session.Summary)
 	}
-	base.Summaries[filter] = &session.Summary{Summary: text, UpdatedAt: boundary.CutoffTime(), Boundary: boundary}
+	base.Summaries[filter] = next
 	return true
 }
 
 // writeSummary stores the generated summary under filterKey.
-func writeSummary(
-	base *session.Session,
-	filterKey string,
-	text string,
-	updatedAt time.Time,
-	boundary *session.SummaryBoundary,
-) {
+func writeSummary(base *session.Session, filterKey string, next *session.Summary) {
 	base.SummariesMu.Lock()
 	defer base.SummariesMu.Unlock()
 	if base.Summaries == nil {
 		base.Summaries = make(map[string]*session.Summary)
 	}
-	base.Summaries[filterKey] = &session.Summary{
-		Summary:   text,
-		UpdatedAt: updatedAt,
-		Boundary:  boundary,
-	}
+	base.Summaries[filterKey] = next
 }
 
 func selectSummaryBoundary(
