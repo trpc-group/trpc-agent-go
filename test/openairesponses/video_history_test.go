@@ -354,6 +354,51 @@ func TestSummaryVideoReopensAndResumes(t *testing.T) {
 	}
 }
 
+func TestVideoToolResultSurvivesSummaryTailCompaction(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			server, srv := newSearchServer(t, renderFirst, videoRead, messageOutput("answer", "blue"),
+				videoMeta, messageOutput("duration", "four seconds"))
+			reader := &renderReader{}
+			const prompt = "render and inspect"
+			a := llmagent.New("watch",
+				llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
+				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: stream}),
+				llmagent.WithTools([]tool.Tool{renderVideoTool(strings.Repeat("render-log ", 4096))}),
+				llmagent.WithAddSessionSummary(true),
+				llmagent.WithSyncSummaryIntraRun(true),
+				llmagent.WithEnableContextCompaction(true),
+				llmagent.WithContextCompactionToolResultMaxTokens(512))
+			svc := inmemory.NewSessionService(inmemory.WithSummarizer(videoSummary{after: prompt}))
+			defer svc.Close()
+			r := runner.NewRunner("watch", a, runner.WithSessionService(svc))
+			defer r.Close()
+
+			events, failures := runSearch(t, r, model.NewUserMessage(prompt))
+			require.Empty(t, failures)
+			require.Equal(t, "blue", finalText(events))
+			require.Equal(t, []string{"read:v1"}, reader.calls)
+			requests := server.requests()
+			require.Len(t, requests, 3)
+			raw := string(requests[1]["input"])
+			require.NotContains(t, raw, "render-log")
+			require.Contains(t, raw, "video_ids")
+			require.Equal(t, 1, strings.Count(raw, "input_video_reference"))
+
+			// The temporary tool round is gone. Only the summary can supply v1.
+			events, failures = runSearch(t, r, model.NewUserMessage("how long is the clip?"))
+			require.Empty(t, failures)
+			require.Equal(t, "four seconds", finalText(events))
+			require.Equal(t, []string{"read:v1", "metadata:v1"}, reader.calls)
+			requests = server.requests()
+			require.Len(t, requests, 5)
+			next := string(requests[3]["input"])
+			require.NotContains(t, next, "video_ids")
+			require.Equal(t, 1, strings.Count(next, "input_video_reference"))
+		})
+	}
+}
+
 func TestSummarizedVideoReadBeforeRepeatedToolResult(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {

@@ -246,6 +246,7 @@ type contentRequestRuntimeConfig struct {
 }
 
 type projectedHistory struct {
+	inputScope  summaryview.ProjectionScope
 	videoPrefix []model.Message // request-only selectors, outside the session event view
 	messages    []model.Message
 	items       []summaryview.Item
@@ -889,6 +890,7 @@ func modelVisibleHistoryView(
 	}
 	return &summaryview.View{
 		SessionID:              invocation.Session.ID,
+		InputScope:             history.inputScope,
 		FilterKey:              invocation.GetEventFilterKey(),
 		Items:                  items,
 		PreviousSummary:        previousSummary,
@@ -1650,6 +1652,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	if projector != nil {
 		history = history.withVideoHistory(req, selection.videoRefs, superseded)
 	}
+	history.inputScope = p.projectionScope(sessionEvents, filter)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {
 		if _, ok := rounds[history.items[i].EffectiveEvent.ID]; ok {
@@ -1664,6 +1667,29 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 		)
 	}
 	return history
+}
+
+// A hidden tail still belongs to the snapshot. Use the stored input
+// before timeline filtering, compaction and message merging.
+func (p *ContentRequestProcessor) projectionScope(
+	events []event.Event, filter string,
+) summaryview.ProjectionScope {
+	switch p.BranchFilterMode {
+	case BranchFilterModePrefix, BranchFilterModeExact, BranchFilterModeSubtree:
+		// Event.Filter includes ancestors and descendants for summary selection.
+	default:
+		filter = ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := &events[i]
+		if e.Filter(filter) {
+			return summaryview.ProjectionScope{
+				FilterKey: filter,
+				Through:   summaryview.Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+			}
+		}
+	}
+	return summaryview.ProjectionScope{}
 }
 
 // Window the selected messages before repairing old rounds. A video source
@@ -2002,18 +2028,15 @@ func appendProjectedHistory(
 	var mergedCurrentUser model.Message
 	var merged bool
 	for i, msg := range messages {
-		if i == 0 && mergeFirstUser &&
-			mergeLastProjectedUser(history, msg, boundary) {
+		item := summaryview.Item{Message: msg, EffectiveEvent: evt, Boundary: boundary}
+		if i == 0 && mergeFirstUser && mergeLastProjectedUser(history, &item) {
 			mergedCurrentUser = msg
 			merged = true
 			continue
 		}
+		item.EffectiveEvent = effectiveEventForMessage(evt, msg)
 		history.messages = append(history.messages, msg)
-		history.items = append(history.items, summaryview.Item{
-			Message:        msg,
-			EffectiveEvent: effectiveEventForMessage(evt, msg),
-			Boundary:       boundary,
-		})
+		history.items = append(history.items, item)
 	}
 	return mergedCurrentUser, merged
 }
@@ -2032,38 +2055,37 @@ func (p *ContentRequestProcessor) observeSyntheticErrorUserMerge(
 
 func mergeLastProjectedUser(
 	history *projectedHistory,
-	next model.Message,
-	boundary summaryview.Boundary,
+	next *summaryview.Item,
 ) bool {
 	if history == nil || len(history.messages) == 0 ||
 		len(history.messages) != len(history.items) ||
-		next.Role != model.RoleUser {
+		next.Message.Role != model.RoleUser {
 		return false
 	}
 	lastIndex := len(history.messages) - 1
 	if history.messages[lastIndex].Role != model.RoleUser {
 		return false
 	}
-	last := &history.messages[lastIndex]
-	if next.Content != "" {
-		if last.Content == "" {
-			last.Content = next.Content
+	item := &history.items[lastIndex]
+	mergeUserItems(item, next)
+	item.EffectiveEvent = effectiveEventForMessage(item.EffectiveEvent, item.Message)
+	history.messages[lastIndex] = item.Message
+	return true
+}
+
+func mergeUserItems(current, next *summaryview.Item) {
+	if next.Message.Content != "" {
+		if current.Message.Content == "" {
+			current.Message.Content = next.Message.Content
 		} else {
-			last.Content += mergedUserSeparator + next.Content
+			current.Message.Content += mergedUserSeparator + next.Message.Content
 		}
 	}
-	last.ContentParts = append(last.ContentParts, next.ContentParts...)
-	item := &history.items[lastIndex]
-	item.CoveredUserAnchor = false
-	item.Message = *last
-	item.EffectiveEvent = effectiveEventForMessage(
-		item.EffectiveEvent,
-		*last,
-	)
-	if !boundary.IsZero() {
-		item.Boundary = boundary
+	current.AppendUserParts(next)
+	current.CoveredUserAnchor = false
+	if !next.Boundary.IsZero() {
+		current.Boundary = next.Boundary
 	}
-	return true
 }
 
 func effectiveEventForMessage(
@@ -2128,23 +2150,7 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 			current = &cloned
 			continue
 		}
-		current.CoveredUserAnchor = false
-		if msg.Content != "" {
-			if current.Message.Content == "" {
-				current.Message.Content = msg.Content
-			} else {
-				current.Message.Content += mergedUserSeparator + msg.Content
-			}
-		}
-		if len(msg.ContentParts) > 0 {
-			current.Message.ContentParts = append(
-				current.Message.ContentParts,
-				msg.ContentParts...,
-			)
-		}
-		if !item.Boundary.IsZero() {
-			current.Boundary = item.Boundary
-		}
+		mergeUserItems(current, &item)
 	}
 	appendCurrent()
 	return merged
@@ -2451,7 +2457,7 @@ func compactResumeToolRound(
 					"current_invocation_summary",
 				),
 			)
-			compactedMessage.ContentParts = nil
+			compactedMessage.ContentParts = compactedToolResultParts(message)
 			compactedMessage.ReasoningContent = ""
 			compactedMessage.ReasoningSignature = ""
 			changed = true

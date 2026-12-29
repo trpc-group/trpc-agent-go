@@ -746,8 +746,9 @@ registered tool names.
 For Responses client video, a new user turn makes LLMAgent omit unanswered
 metadata and read calls from earlier turns in the outgoing request only.
 The session keeps the original events. To retry, resume with an empty message
-first as described below. The matching video reference must be in session
-history because LLMAgent retries pending reads before `BeforeModel` runs again.
+first as described below. LLMAgent retries pending reads before `BeforeModel`
+runs again, so the matching video reference must be in the retained history
+or the session summary selected for this request.
 Chat and `tool_search` keep their existing behavior.
 
 By default, Runner saves parallel tool results together. If A returns while B

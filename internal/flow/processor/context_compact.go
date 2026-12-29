@@ -963,6 +963,16 @@ func compactHistoricalToolResultMessageWithCounter(
 	)
 }
 
+// Size-based placeholders retain only valid video selectors. Explicit
+// policy cleaning replaces the entire result and does not use this helper.
+func compactedToolResultParts(msg model.Message) []model.ContentPart {
+	var parts []model.ContentPart
+	videoref.Visit(msg, func(id session.VideoReference) {
+		parts = append(parts, videoref.Part(id))
+	})
+	return parts
+}
+
 func compactHistoricalToolResultMessageWithCounterAndRef(
 	ctx context.Context,
 	msg model.Message,
@@ -973,12 +983,7 @@ func compactHistoricalToolResultMessageWithCounterAndRef(
 	if msg.Role != model.RoleTool || msg.ToolID == "" || msg.ProviderData != nil || maxTokens <= 0 {
 		return msg, false, 0
 	}
-	// Keep structured selectors in ordinary placeholders. Explicit policy
-	// cleaning above still removes the complete result.
-	var parts []model.ContentPart
-	videoref.Visit(msg, func(id session.VideoReference) {
-		parts = append(parts, videoref.Part(id))
-	})
+	parts := compactedToolResultParts(msg)
 	if isRecoverablePlaceholderContent(msg.Content) && len(msg.ContentParts) == len(parts) {
 		return msg, false, 0
 	}

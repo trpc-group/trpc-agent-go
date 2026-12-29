@@ -151,13 +151,18 @@ look at v1 again even after two summaries.
   ones once per kind and ID. Uncovered messages stay in the live history.
   The summary stores no video, frames or audio. Original read results
   remain subject to session retention.
-- Automatic summaries match structured sources in session events against
-  the model-visible request. Text, model outputs and transient `BeforeModel`
-  additions cannot introduce IDs. Explicitly cleaning a tool result prevents
-  that result from adding a reference. It leaves earlier summary references
-  and independent user attachments intact. A manual `CreateSessionSummary`
-  without a request view uses stored events and can reintroduce a reference
-  hidden from the request.
+- Within the history used to build a request, automatic summaries only add
+  stored references that remain visible to the model. If `ForceClean`
+  removes a tool result, that result cannot add a reference. Previously
+  summarized references and independent user attachments remain available.
+  Text, model outputs and temporary `BeforeModel` additions cannot introduce IDs.
+- A summary can cover more events than the request. For example, a custom
+  summarizer can include a video returned by a tool after the request was
+  sent. A full-session summary can also include videos from other branches.
+  When the framework can verify the request boundary, it collects these
+  additional references from the stored events covered by the summary.
+- A manual `CreateSessionSummary` without a request view uses stored events
+  and can reintroduce a reference hidden from the request.
 - With `WithAddSessionSummary(true)`, the default order is the system
   summary, one reference-only user message, then the retained history.
   The extra message skips videos already attached by the user and is

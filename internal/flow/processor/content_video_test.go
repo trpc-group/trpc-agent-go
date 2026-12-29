@@ -19,7 +19,9 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
+	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -167,4 +169,67 @@ func TestVideoCompactionCountsRetainedParts(t *testing.T) {
 	_, again, _ := compactHistoricalToolResultMessageWithCounter(context.Background(), compact, 10, counter)
 	require.False(t, again)
 	require.Equal(t, 2, counter.calls)
+}
+
+func TestMergedUserVideoSources(t *testing.T) {
+	for _, prefix := range []bool{false, true} {
+		t.Run(fmt.Sprintf("contextPrefix=%t", prefix), func(t *testing.T) {
+			var events []event.Event
+			for i, id := range []string{"first", "second", "third"} {
+				msg := model.NewUserMessage(id)
+				if prefix {
+					msg.Content = contextPrefix + id
+				} else if i > 0 {
+					failed := event.NewErrorEvent("inv", "app", "flow_error", "retry")
+					failed.Response.Choices = []model.Choice{{
+						Message: model.NewAssistantMessage(errorcontent.FallbackMessage),
+					}}
+					errorcontent.MarkSynthetic(failed)
+					events = append(events, *failed)
+				}
+				if i == 1 {
+					msg.AddVideoFileID("file-second")
+				} else {
+					msg.AddVideoAssetID(id)
+				}
+				evt := newSessionEvent("user", msg)
+				evt.ID = id
+				events = append(events, evt)
+			}
+			inv := agent.NewInvocation(agent.WithInvocationSession(&session.Session{ID: "s", Events: events}))
+			req := &model.Request{}
+			NewContentRequestProcessor().ProcessRequest(context.Background(), inv, req, nil)
+			require.Len(t, req.Messages, 1)
+			require.Len(t, req.Messages[0].ContentParts, 3)
+			summaryview.Finalize(inv, req, 20)
+			ctx := summaryview.ContextForAsyncSummary(context.Background(), inv)
+			sources, present := summaryview.VideoSources(ctx, "s")
+			require.True(t, present)
+			require.Equal(t, map[videoref.Source]bool{
+				{EventID: "first", Reference: session.VideoReference{AssetID: "first"}}:       true,
+				{EventID: "second", Reference: session.VideoReference{FileID: "file-second"}}: true,
+				{EventID: "third", Reference: session.VideoReference{AssetID: "third"}}:       true,
+			}, sources)
+		})
+	}
+}
+
+func TestCompactResumeToolRoundKeepsOnlyClientVideoReferences(t *testing.T) {
+	msg := model.NewToolMessage("call", "render", "large log")
+	msg.AddVideoAssetID("v1")
+	msg.AddVideoFileID("file-hosted")
+	msg.ContentParts = append(msg.ContentParts,
+		model.ContentPart{Type: model.ContentTypeVideo, Video: &model.Video{Data: []byte("raw")}},
+		model.ContentPart{Type: model.ContentTypeImage, Image: &model.Image{Data: []byte("image")}})
+	tail := map[int]event.Event{1: newSessionEvent("app", msg)}
+	cfg := ContextCompactionConfig{
+		Enabled: true, ToolResultMaxTokens: 10,
+		TokenCounter: &sequenceTokenCounter{counts: []int{100}},
+	}
+	got := compactResumeToolRound(context.Background(), tail, cfg)[1].Choices[0].Message
+	require.True(t, isRecoverablePlaceholderContent(got.Content))
+	require.Len(t, got.ContentParts, 1)
+	require.Equal(t, &model.Video{AssetID: "v1"}, got.ContentParts[0].Video)
+	require.NotSame(t, msg.ContentParts[0].Video, got.ContentParts[0].Video)
+	require.Len(t, tail[1].Choices[0].Message.ContentParts, 4)
 }

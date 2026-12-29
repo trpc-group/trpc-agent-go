@@ -16,10 +16,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/summary"
 )
 
 func videoEvent(id string, msg model.Message) event.Event {
@@ -27,6 +30,148 @@ func videoEvent(id string, msg model.Message) event.Event {
 	e.ID, e.FilterKey, e.Timestamp = id, "app", time.Unix(10, 0)
 	e.Response = &model.Response{Choices: []model.Choice{{Message: msg}}}
 	return *e
+}
+
+func videoRequestContext(t *testing.T, s *session.Session, opts ...processor.ContentOption) context.Context {
+	t.Helper()
+	inv := agent.NewInvocation(agent.WithInvocationSession(s),
+		agent.WithInvocationEventFilterKey("app"),
+		agent.WithInvocationRunOptions(agent.RunOptions{RequestID: "current"}))
+	inv.AgentName = "app"
+	req := &model.Request{}
+	p := processor.NewContentRequestProcessor(append(opts, processor.WithAddSessionSummary(true))...)
+	p.ProcessRequest(context.Background(), inv, req, nil)
+	summaryview.Finalize(inv, req, 10)
+	ctx := summaryview.ContextForAsyncSummary(context.Background(), inv)
+	view, ok := summaryview.FromContext(ctx)
+	require.True(t, ok)
+	require.True(t, view.Bound)
+	return ctx
+}
+
+func TestVideoSummaryDistinguishesFilteredTailFromNewResult(t *testing.T) {
+	// All events share a timestamp. The filtered attachment belongs to the
+	// request snapshot even though the final request ends at the user prompt.
+	prompt := videoEvent("prompt", model.NewUserMessage("generate"))
+	prompt.RequestID = "current"
+	hidden := model.NewUserMessage("earlier request")
+	hidden.AddVideoFileID("file-hidden")
+	s := &session.Session{ID: "s", Events: []event.Event{prompt, videoEvent("hidden", hidden)}}
+	ctx := videoRequestContext(t, s, processor.WithTimelineFilterMode(processor.TimelineFilterCurrentRequest))
+	view, _ := summaryview.FromContext(ctx)
+	require.Len(t, view.Items, 1)
+	require.Equal(t, "prompt", view.Items[0].Boundary.EventID)
+
+	result := model.NewToolMessage("call", "render", "ready")
+	result.AddVideoAssetID("new")
+	s.Events = append(s.Events, videoEvent("result", result))
+	updated, err := SummarizeSession(ctx, &mockSummarizerWithTs{}, s, "app", false)
+	require.NoError(t, err)
+	require.True(t, updated)
+	require.Equal(t, "result", s.Summaries["app"].Boundary.LastEventID)
+	require.Equal(t, []session.VideoReference{{AssetID: "new"}}, s.Summaries["app"].VideoRefs)
+}
+
+func TestVideoSummaryRequiresProofOfNewSource(t *testing.T) {
+	prompt := videoEvent("prompt", model.NewUserMessage("render"))
+	msg := model.NewToolMessage("c", "render", "ready")
+	msg.AddVideoAssetID("new")
+	result := videoEvent("result", msg)
+	s := &session.Session{ID: "s", Events: []event.Event{prompt}}
+	ctx := videoRequestContext(t, s)
+	s.Events = append(s.Events, result)
+	end := session.NewSummaryBoundaryWithEventID("app", result.Timestamp, result.ID)
+	collect := func(ctx context.Context) []session.VideoReference {
+		in := summaryInput{ctx: ctx, session: s, hasDelta: true}
+		return in.result(s.ID, "summary", end, previousSummary{}).VideoRefs
+	}
+	require.Equal(t, []session.VideoReference{{AssetID: "new"}}, collect(ctx))
+	view, _ := summaryview.FromContext(ctx)
+	view.Bound = false
+	require.Empty(t, collect(summaryview.ContextWithView(ctx, view)))
+	view.Bound = true
+	view.SessionID = "other"
+	require.Empty(t, collect(summaryview.ContextWithView(ctx, view)))
+	end.FilterKey = "other"
+	require.Empty(t, collect(ctx))
+	end.FilterKey = "app"
+	s.Events[0].Timestamp = prompt.Timestamp.Add(time.Nanosecond)
+	require.Empty(t, collect(ctx))
+	s.Events = s.Events[1:]
+	require.Empty(t, collect(ctx))
+}
+
+func TestFullVideoSummaryMayEndBeforeRequestSnapshot(t *testing.T) {
+	other := model.NewUserMessage("other branch")
+	other.AddVideoFileID("file-sibling")
+	recent := model.NewUserMessage("keep this turn")
+	recent.AddVideoAssetID("recent")
+	s := &session.Session{ID: "s", Events: []event.Event{
+		videoEvent("other", other), videoEvent("recent", recent),
+	}}
+	s.Events[0].FilterKey = "sibling"
+	ctx := videoRequestContext(t, s, processor.WithBranchFilterMode(processor.BranchFilterModeExact))
+	// The full summary skips the latest turn, which also anchors the request.
+	in := summaryInput{ctx: ctx, session: s, hasDelta: true}
+	end := session.NewSummaryBoundaryWithEventID("", s.Events[0].Timestamp, "other")
+	got := in.result("s", "summary", end, previousSummary{})
+	require.Equal(t, []session.VideoReference{{FileID: "file-sibling"}}, got.VideoRefs)
+}
+
+func TestVideoSummaryCascadeRespectsForceClean(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		recent int
+		want   []session.VideoReference
+	}{
+		{name: "cleaned"},
+		{name: "protected", recent: 1, want: []session.VideoReference{{AssetID: "draft"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := model.NewUserMessage("sibling video")
+			other.AddVideoFileID("file-sibling")
+			call := model.NewAssistantMessage("")
+			call.ToolCalls = []model.ToolCall{{ID: "c", Type: "function",
+				Function: model.FunctionDefinitionParam{Name: "render", Arguments: []byte("{}")}}}
+			result := model.NewToolMessage("c", "render", "ready")
+			result.AddVideoAssetID("draft")
+			s := &session.Session{ID: "s", AppName: "app", UserID: "user", Events: []event.Event{
+				videoEvent("other", other), videoEvent("prompt", model.NewUserMessage("render")),
+				videoEvent("call", call), videoEvent("result", result),
+				videoEvent("answer", model.NewAssistantMessage("done")),
+				videoEvent("next", model.NewUserMessage("continue")),
+			}}
+			for i := range s.Events {
+				e := &s.Events[i]
+				e.Done, e.RequestID = true, "previous"
+				if e.Author != "user" {
+					e.Author = "app"
+				}
+			}
+			s.Events[0].FilterKey = "sibling"
+			s.Events[3].Object = model.ObjectTypeToolResponse
+			s.Events[5].RequestID = "current"
+			ctx := videoRequestContext(t, s,
+				processor.WithBranchFilterMode(processor.BranchFilterModeExact),
+				processor.WithEnableContextCompaction(true),
+				processor.WithContextCompactionForceCleanToolNames("render"),
+				processor.WithContextCompactionKeepRecentRequests(tc.recent))
+			recorder := &contentPartsSummaryModel{}
+			sm := summary.NewSummarizer(recorder, summary.WithChecksAny(summary.CheckEventThreshold(0)))
+			err := CreateSessionSummaryWithCascade(ctx, s, "app", false, NewSummaryDispatchPolicy(nil, true),
+				func(ctx context.Context, s *session.Session, key string, force bool) error {
+					_, err := SummarizeSession(ctx, sm, s, key, force)
+					return err
+				})
+			require.NoError(t, err)
+			require.Len(t, recorder.prompts, 2)
+			require.NotContains(t, recorder.prompts[0], "sibling video")
+			require.Contains(t, recorder.prompts[1], "sibling video")
+			require.Equal(t, tc.want, s.Summaries["app"].VideoRefs)
+			full := append([]session.VideoReference{{FileID: "file-sibling"}}, tc.want...)
+			require.Equal(t, full, s.Summaries[""].VideoRefs)
+		})
+	}
 }
 
 func TestVideoSummaryUsesCoveredEffectiveSources(t *testing.T) {

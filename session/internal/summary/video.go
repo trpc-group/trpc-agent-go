@@ -10,8 +10,6 @@
 package summary
 
 import (
-	"slices"
-
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
@@ -29,7 +27,8 @@ func (in summaryInput) result(
 	if !in.hasDelta || end == nil {
 		return next
 	}
-	candidates := coveredVideoSources(in.session.Events, end)
+	scope := summaryview.VideoScope(in.ctx, sessionID, end.FilterKey)
+	candidates := coveredVideoSources(in.session.Events, end, scope)
 	if len(candidates) == 0 {
 		return next
 	}
@@ -41,7 +40,7 @@ func (in summaryInput) result(
 		seen[id] = true
 	}
 	for _, src := range candidates {
-		if !seen[src.Reference] && (!hasView || visible[src]) {
+		if !seen[src.Reference] && (!hasView || visible[src.Source] || src.outsideRequest) {
 			next.VideoRefs = append(next.VideoRefs, src.Reference)
 			seen[src.Reference] = true
 		}
@@ -49,17 +48,42 @@ func (in summaryInput) result(
 	return next
 }
 
-func coveredVideoSources(events []event.Event, end *session.SummaryBoundary) []videoref.Source {
-	if end.LastEventID != "" {
-		i := slices.IndexFunc(events, func(e event.Event) bool {
-			return e.ID == end.LastEventID && e.Timestamp.Equal(end.CutoffAt)
-		})
-		if i < 0 {
-			return nil
-		}
-		events = events[:i+1]
+type coveredSource struct {
+	videoref.Source
+	outsideRequest bool
+}
+
+// Match both boundaries in the same stored delta. A missing snapshot or
+// legacy timestamp-only cutoff cannot establish that an event is new.
+func videoSummaryWindow(
+	events []event.Event, end *session.SummaryBoundary, snapshot summaryview.Boundary,
+) ([]event.Event, int) {
+	if end.LastEventID == "" {
+		return events, -1
 	}
-	var out []videoref.Source
+	// The summary can leave recent events in the tail, including the
+	// snapshot marker. Locate both markers before slicing the covered prefix.
+	last, through := -1, -1
+	for i := range events {
+		e := &events[i]
+		if snapshot.EventID != "" && e.ID == snapshot.EventID && e.Timestamp.Equal(snapshot.Timestamp) {
+			through = i
+		}
+		if e.ID == end.LastEventID && e.Timestamp.Equal(end.CutoffAt) {
+			last = i
+		}
+		if last >= 0 && (snapshot.EventID == "" || through >= 0) {
+			break
+		}
+	}
+	return events[:last+1], through
+}
+
+func coveredVideoSources(
+	events []event.Event, end *session.SummaryBoundary, scope summaryview.ProjectionScope,
+) []coveredSource {
+	events, through := videoSummaryWindow(events, end, scope.Through)
+	var out []coveredSource
 	for i := range events {
 		e := &events[i]
 		// Legacy time-only windows retain equal timestamps in the tail.
@@ -68,7 +92,14 @@ func coveredVideoSources(events []event.Event, end *session.SummaryBoundary) []v
 		}
 		for _, c := range e.Choices {
 			videoref.Visit(c.Message, func(id session.VideoReference) {
-				out = append(out, videoref.Source{EventID: e.ID, Reference: id})
+				// A full-session summary may also cover unrelated branches.
+				otherBranch := end.FilterKey == "" && scope.FilterKey != "" &&
+					e.Version == event.CurrentVersion && !e.Filter(scope.FilterKey)
+				outside := through >= 0 && e.ID != "" && (i > through || otherBranch)
+				out = append(out, coveredSource{
+					Source:         videoref.Source{EventID: e.ID, Reference: id},
+					outsideRequest: outside,
+				})
 			})
 		}
 	}
