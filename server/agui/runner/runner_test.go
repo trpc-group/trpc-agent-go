@@ -6541,20 +6541,33 @@ func TestHandleAgentEventStopsWhenEmitCanceled(t *testing.T) {
 	assert.False(t, ok)
 }
 
+type reasoningFragment struct {
+	messageID string
+	text      string
+}
+
 func TestInterleavedReasoningOnlyChangesHistory(t *testing.T) {
+	original := []reasoningFragment{
+		{"reasoning-a", "a1"}, {"reasoning-b", "b1"}, {"reasoning-a", "a2"},
+		{"reasoning-b", "b2"}, {"reasoning-a", "a3"}, {"reasoning-a", "a4"},
+	}
 	t.Run("group by message", func(t *testing.T) {
-		history := runInterleavedReasoning(t, false)
+		live, history := runInterleavedReasoning(t, false)
+		require.Equal(t, original, live)
 		// The start of b closes the first group. The last b delta precedes the last a delta.
-		require.Equal(t, []string{"a1", "b1b2", "a2a3a4"}, history)
+		require.Equal(t, []reasoningFragment{
+			{"reasoning-a", "a1"}, {"reasoning-b", "b1b2"}, {"reasoning-a", "a2a3a4"},
+		}, history)
 	})
 	t.Run("preserve each source event", func(t *testing.T) {
-		history := runInterleavedReasoning(t, true)
+		live, history := runInterleavedReasoning(t, true)
+		require.Equal(t, original, live)
 		// Even adjacent deltas for a have distinct source event IDs.
-		require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3", "a4"}, history)
+		require.Equal(t, original, history)
 	})
 }
 
-func runInterleavedReasoning(t *testing.T, withSource bool) []string {
+func runInterleavedReasoning(t *testing.T, withSource bool) (live, history []reasoningFragment) {
 	t.Helper()
 	ctx := context.Background()
 	svc := inmemory.NewSessionService()
@@ -6583,13 +6596,11 @@ func runInterleavedReasoning(t *testing.T, withSource bool) []string {
 	stream, err := r.Run(ctx, &adapter.RunAgentInput{ThreadID: "thread", RunID: "run",
 		Messages: []types.Message{{ID: "user-1", Role: types.RoleUser, Content: "hi"}}})
 	require.NoError(t, err)
-	var live, history []string
 	for _, evt := range collectEvents(t, stream) {
 		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
-			live = append(live, delta.Delta)
+			live = append(live, reasoningFragment{delta.MessageID, delta.Delta})
 		}
 	}
-	require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3", "a4"}, live)
 	sess, err := svc.GetSession(ctx, session.Key{AppName: "app", UserID: "user", SessionID: "thread"})
 	require.NoError(t, err)
 	require.NotNil(t, sess)
@@ -6599,7 +6610,7 @@ func runInterleavedReasoning(t *testing.T, withSource bool) []string {
 		evt, err := aguievents.EventFromJSON(e.Payload)
 		require.NoError(t, err)
 		if delta, ok := evt.(*aguievents.ReasoningMessageContentEvent); ok {
-			history = append(history, delta.Delta)
+			history = append(history, reasoningFragment{delta.MessageID, delta.Delta})
 			if withSource {
 				metadata, ok := source.FromRawEvent(delta.RawEvent)
 				require.True(t, ok)
@@ -6608,5 +6619,5 @@ func runInterleavedReasoning(t *testing.T, withSource bool) []string {
 			}
 		}
 	}
-	return history
+	return live, history
 }
