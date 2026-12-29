@@ -92,3 +92,55 @@ func TestAppender_NilAndEmptyCases(t *testing.T) {
 	Clear(inv)
 	require.False(t, IsAttached(inv))
 }
+
+func TestAppender_RetainHandlesPluginsAndDedupeKey(t *testing.T) {
+	ctx := context.Background()
+	inv := agent.NewInvocation()
+	other := agent.NewInvocation()
+
+	// Nil / empty guards.
+	var nilCtx context.Context
+	require.Equal(t, ctx, Retain(ctx, nil))
+	require.Equal(t, ctx, Retain(ctx, inv))
+	require.Nil(t, Retain(nilCtx, inv))
+	require.Equal(t, ctx, WithDedupeKey(ctx, ""))
+	_, ok := DedupeKey(ctx)
+	require.False(t, ok)
+	_, ok = DedupeKey(nilCtx)
+	require.False(t, ok)
+	require.False(t, HandlesPlugins(ctx, inv))
+
+	// Plain Attach reports HandlesPlugins == false.
+	Attach(inv, func(context.Context, *event.Event) error { return nil })
+	require.False(t, HandlesPlugins(ctx, inv))
+
+	// AttachWithPlugins reports HandlesPlugins == true and survives Clear via Retain.
+	var gotKey string
+	var calls int
+	AttachWithPlugins(inv, func(callCtx context.Context, _ *event.Event) error {
+		calls++
+		gotKey, _ = DedupeKey(callCtx)
+		return nil
+	})
+	require.True(t, HandlesPlugins(ctx, inv))
+
+	retained := Retain(ctx, inv)
+	Clear(inv)
+	require.False(t, IsAttached(inv))
+	require.False(t, HandlesPlugins(ctx, inv))
+	require.True(t, HandlesPlugins(retained, inv))
+	// Retained appender is scoped strictly to the original invocation.
+	require.False(t, HandlesPlugins(retained, other))
+
+	dedupeCtx := WithDedupeKey(retained, "logical-evt-1")
+	invoked, err := Invoke(dedupeCtx, inv, event.New("inv", "a"))
+	require.True(t, invoked)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Equal(t, "logical-evt-1", gotKey)
+
+	// Other invocation cannot invoke retained appender.
+	invoked, err = Invoke(dedupeCtx, other, event.New("other", "a"))
+	require.False(t, invoked)
+	require.NoError(t, err)
+}

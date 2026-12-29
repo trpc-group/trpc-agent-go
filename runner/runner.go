@@ -44,6 +44,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/livesession"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryfork"
@@ -775,7 +776,10 @@ func (r *runner) Run(
 	// Create flush channel and attach flusher before agent.Run to ensure cloned invocations inherit it.
 	flushChan := make(chan *flush.FlushRequest)
 	flush.Attach(execCtx, invocation, flushChan)
-	r.attachSessionAppender(invocation, sess)
+	persistedEvents := &eventPersistenceDeduper{}
+	eventReceipts := receipt.NewTracker()
+	receipt.Attach(invocation, eventReceipts)
+	r.attachSessionAppenderWithDeduper(invocation, sess, persistedEvents)
 	// Expose the live session pointer so that downstream components (such
 	// as AgentTool sub-agents) can restore it after the function-call
 	// processor clones the session for state-delta isolation.
@@ -793,6 +797,8 @@ func (r *runner) Run(
 	finishRunnerLatencySpan(startSpan, startStarted, err)
 	if err != nil {
 		r.persistAgentRunError(execCtx, currentTurnSession, invocation, ag, err)
+		receipt.Clear(invocation)
+		appender.Clear(invocation)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
 		execCancel()
@@ -802,7 +808,7 @@ func (r *runner) Run(
 	executionTraceInput = resolveExecutionTraceInvocationInputSnapshot(invocation, executionTraceInput)
 
 	// Process the agent events and emit them to the output channel.
-	return r.processAgentEvents(
+	return r.processAgentEventsWithDeduper(
 		execCtx,
 		sess,
 		invocation,
@@ -811,6 +817,7 @@ func (r *runner) Run(
 		handle,
 		executionTraceInput,
 		globalAfterRun,
+		persistedEvents,
 	), nil
 }
 
@@ -859,30 +866,6 @@ func sessionRestoreFilterKey(effectiveAppName string, ro agent.RunOptions) strin
 		return ro.EventFilterKey
 	}
 	return effectiveAppName
-}
-
-func (r *runner) attachSessionAppender(
-	invocation *agent.Invocation,
-	defaultSession *session.Session,
-) {
-	appender.Attach(invocation, func(ctx context.Context, e *event.Event) error {
-		if e == nil {
-			return nil
-		}
-		persistSession, ok := sessionroute.RouteEvent(invocation, e)
-		if !ok || persistSession == nil {
-			persistSession = defaultSession
-		}
-		appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
-			ctx,
-			invocation,
-			runnerLatencySpanPersistEvent,
-			runnerEventAttrs(e)...,
-		)
-		err := r.sessionService.AppendEvent(appendCtx, persistSession, e)
-		finishRunnerLatencySpan(appendSpan, appendStarted, err)
-		return err
-	})
 }
 
 func (r *runner) persistAgentRunError(
@@ -1356,6 +1339,7 @@ type eventLoopContext struct {
 	visibleCompletionResponseIDs       map[string]struct{}
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
+	sharedPersistedEvents              *eventPersistenceDeduper
 	transferReplies                    map[string]itransfer.Reply
 	transferFailed                     bool
 	sawTerminalError                   bool
@@ -1378,17 +1362,35 @@ type eventLoopContext struct {
 }
 
 // eventPersistenceDeduper coordinates event persistence within one runner
-// event loop. Successful IDs remain recorded for the loop lifetime, while a
-// failed append releases the ID so another delivery can retry it.
+// event loop (and across its detached deadline fallback appender). Successful
+// IDs remain recorded for the loop lifetime; normal-loop failed appends remain
+// retryable by subsequent normal deliveries, while attempted tracks whether
+// AppendEvent was already initiated so deadline fallback stays at-most-once.
 type eventPersistenceDeduper struct {
 	mu sync.Mutex
 	// records tracks in-flight and completed persistence by event ID. A nil
 	// record marks an event that was persisted successfully.
 	records map[string]*eventPersistenceRecord
+	// attempted marks logical event IDs that have already initiated
+	// SessionService.AppendEvent at least once.
+	attempted map[string]bool
+	// plugins coordinates single-flight OnEvent plugin execution and snapshot
+	// reuse between Runner's normal event loop and detached deadline fallback.
+	plugins map[string]*pluginCoordRecord
 }
 
 type eventPersistenceRecord struct {
 	done chan struct{}
+}
+
+func (l *eventLoopContext) persistenceDeduper() *eventPersistenceDeduper {
+	if l != nil && l.sharedPersistedEvents != nil {
+		return l.sharedPersistedEvents
+	}
+	if l == nil {
+		return nil
+	}
+	return &l.persistedEvents
 }
 
 func (d *eventPersistenceDeduper) start(
@@ -1406,10 +1408,14 @@ func (d *eventPersistenceDeduper) start(
 		if d.records == nil {
 			d.records = make(map[string]*eventPersistenceRecord)
 		}
+		if d.attempted == nil {
+			d.attempted = make(map[string]bool)
+		}
 		record, ok := d.records[eventID]
 		if !ok {
 			record = &eventPersistenceRecord{}
 			d.records[eventID] = record
+			d.attempted[eventID] = true
 			d.mu.Unlock()
 			return record, true
 		}
@@ -1478,6 +1484,30 @@ func (r *runner) processAgentEvents(
 	executionTraceInput *trace.Snapshot,
 	globalAfterRun *globalAfterRunState,
 ) chan *event.Event {
+	return r.processAgentEventsWithDeduper(
+		ctx,
+		sess,
+		invocation,
+		agentEventCh,
+		flushChan,
+		handle,
+		executionTraceInput,
+		globalAfterRun,
+		nil,
+	)
+}
+
+func (r *runner) processAgentEventsWithDeduper(
+	ctx context.Context,
+	sess *session.Session,
+	invocation *agent.Invocation,
+	agentEventCh <-chan *event.Event,
+	flushChan chan *flush.FlushRequest,
+	handle *runHandle,
+	executionTraceInput *trace.Snapshot,
+	globalAfterRun *globalAfterRunState,
+	sharedPersistedEvents *eventPersistenceDeduper,
+) chan *event.Event {
 	processedEventCh := make(chan *event.Event, cap(agentEventCh))
 	loop := &eventLoopContext{
 		sess:                      sess,
@@ -1488,6 +1518,7 @@ func (r *runner) processAgentEvents(
 		runHandle:                 handle,
 		executionTraceInput:       executionTraceInput,
 		globalAfterRun:            globalAfterRun,
+		sharedPersistedEvents:     sharedPersistedEvents,
 		baselineFinalResponseID:   baselineFinalResponseID(sess, invocation.RunOptions.RuntimeState),
 		priorAssistantResponseIDs: collectPriorAssistantResponseIDs(sess),
 		streamFilter: graph.NewStreamModeFilter(
@@ -1543,11 +1574,13 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		}
 		// Agent event stream completed.
 		steer.Close(loop.invocation)
+		receipt.Close(loop.invocation, receipt.ErrTrackerClosed)
 		r.safePersistInterruptedAssistant(ctx, loop)
 		r.safeEmitRunnerCompletion(ctx, loop)
 		// Disable further flush requests for this invocation.
 		flush.Clear(loop.invocation)
 		appender.Clear(loop.invocation)
+		receipt.Clear(loop.invocation)
 		livesession.Clear(loop.invocation)
 		steer.Clear(loop.invocation)
 		r.unregisterRun(loop.invocation.RunOptions.RequestID)
@@ -1622,6 +1655,8 @@ func (r *runner) processSingleAgentEvent(
 		log.Errorf("agentEvent is nil")
 		return nil
 	}
+	originalID, settleReceipt := claimEventReceipt(loop.invocation, agentEvent)
+	defer settleReceipt()
 	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
 	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
 	if toolResultRoundIncomplete {
@@ -1638,16 +1673,26 @@ func (r *runner) processSingleAgentEvent(
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
-	agentEvent = r.applyEventPluginsWithLatencySpan(
+	agentEvent = r.applyEventPluginsCoordinated(
 		ctx,
-		loop.invocation,
+		loop,
 		agentEvent,
+		originalID,
+		hasToolResultRoundMarker,
+		toolResultRoundIncomplete,
 		traceDetails,
 	)
 	if agentEvent == nil {
 		return nil
 	}
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
+	if shouldHandOffToolResultAtDeadline(ctx, loop.invocation, agentEvent) {
+		// Run deadline expired before SessionService.AppendEvent started.
+		// Hand off to the bounded WithoutCancel deadline fallback, which reuses
+		// the cached post-plugin snapshot without re-running OnEvent or calling
+		// AppendEvent with an already-expired Run context.
+		return ctx.Err()
+	}
 	agentEvent = errorEventWithContent(agentEvent)
 	excludeRootCompletion := shouldExcludeRootCompletion(
 		routedEvent,
@@ -1671,24 +1716,24 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
-		if agentEvent.RequiresCompletion {
-			completionID := agent.GetAppendEventNoticeKey(agentEvent.ID)
-			loop.invocation.NotifyCompletion(ctx, completionID)
-		}
+		notifyEventCompletion(ctx, loop.invocation, originalID, agentEvent)
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
 	loop.recordTransferReply(transfer, agentEvent, shouldForwardEvent)
 
 	// Append qualifying events to session and trigger summarization.
-	persisted := r.handleEventPersistenceOnce(
+	deduper := loop.persistenceDeduper()
+	persisted := r.handleEventPersistenceOnceWithKey(
 		ctx,
 		loop.invocation,
 		loop.sess,
 		persistSession,
 		agentEvent,
-		&loop.persistedEvents,
+		originalID,
+		deduper,
 	)
+	deduper.releasePluginSnapshot(originalID)
 	if !excludeRootCompletion {
 		r.recordPersistedAssistantEvent(
 			loop,
@@ -1703,11 +1748,9 @@ func (r *runner) processSingleAgentEvent(
 		persisted,
 	)
 
-	// Notify completion if required.
-	if agentEvent.RequiresCompletion {
-		completionID := agent.GetAppendEventNoticeKey(agentEvent.ID)
-		loop.invocation.NotifyCompletion(ctx, completionID)
-	}
+	// Notify completion before forwarding to the client output channel so slow
+	// consumers do not block or expire Flow's processing wait.
+	notifyEventCompletion(ctx, loop.invocation, originalID, agentEvent)
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {
@@ -2766,18 +2809,41 @@ func (r *runner) handleEventPersistenceOnce(
 	persistSession *session.Session,
 	agentEvent *event.Event,
 	deduper *eventPersistenceDeduper,
-) (persisted bool) {
+) bool {
 	eventID := ""
 	if agentEvent != nil {
 		eventID = agentEvent.ID
 	}
-	record, proceed := deduper.start(ctx, eventID)
+	return r.handleEventPersistenceOnceWithKey(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		agentEvent,
+		eventID,
+		deduper,
+	)
+}
+
+func (r *runner) handleEventPersistenceOnceWithKey(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	dedupeKey string,
+	deduper *eventPersistenceDeduper,
+) (persisted bool) {
+	if dedupeKey == "" && agentEvent != nil {
+		dedupeKey = agentEvent.ID
+	}
+	record, proceed := deduper.start(ctx, dedupeKey)
 	if !proceed {
 		return false
 	}
 	if record != nil {
 		defer func() {
-			deduper.finish(eventID, record, persisted)
+			deduper.finish(dedupeKey, record, persisted)
 		}()
 	}
 	return r.handleEventPersistence(
@@ -2787,6 +2853,55 @@ func (r *runner) handleEventPersistenceOnce(
 		persistSession,
 		agentEvent,
 	)
+}
+
+func (r *runner) applyEventPluginsCoordinated(
+	ctx context.Context,
+	loop *eventLoopContext,
+	agentEvent *event.Event,
+	originalID string,
+	hasToolResultRoundMarker bool,
+	toolResultRoundIncomplete bool,
+	traceDetails bool,
+) *event.Event {
+	deduper := loop.sharedPersistedEvents
+	if deduper == nil || originalID == "" ||
+		(!agentEvent.RequiresCompletion && !agentEvent.IsToolResultResponse()) {
+		return r.applyEventPluginsWithLatencySpan(
+			ctx,
+			loop.invocation,
+			agentEvent,
+			traceDetails,
+		)
+	}
+	rec, owner, cachedSnap, err := deduper.claimPlugin(ctx, originalID)
+	if !owner {
+		if cachedSnap != nil {
+			return cachedSnap
+		}
+		if errors.Is(err, errEventAlreadyPersisted) {
+			return agentEvent
+		}
+		return agentEvent
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			deduper.finishPlugin(originalID, rec, nil)
+		}
+	}()
+	updated := r.applyEventPluginsWithLatencySpan(
+		ctx,
+		loop.invocation,
+		agentEvent,
+		traceDetails,
+	)
+	if updated != nil {
+		restoreToolResultRoundMarker(updated, hasToolResultRoundMarker, toolResultRoundIncomplete)
+	}
+	deduper.finishPlugin(originalID, rec, updated)
+	finished = true
+	return updated
 }
 
 // handleEventPersistence appends qualifying events to the session and triggers
