@@ -366,8 +366,9 @@ Notes:
   generic `workspace_exec` tool surface disabled. In this mode,
   `exec_command` only supports foreground non-interactive commands;
   `write_stdin` and `kill_session` are unavailable.
-  For `MEDIA:` and `MEDIA_DIR:`, use an absolute path inside the command's
-  workspace. Both the configured workspace path and its resolved path work.
+  `workspace_root` can contain multiple workspaces. `MEDIA:` and `MEDIA_DIR:`
+  accept only absolute paths inside the current command's workspace. You can
+  use either the workspace path or its resolved path.
   Relative symlinks must stay inside the workspace. On Linux and macOS, the
   last path component can also be an absolute symlink to an image or directory
   in the workspace. Absolute symlinks in parent directories and chains of
