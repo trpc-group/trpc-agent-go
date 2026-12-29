@@ -1283,11 +1283,9 @@ tools:
 
 This toolset uses the [Google Custom Search JSON API](https://developers.google.com/custom-search/v1/overview).
 Google has closed the API to new customers and will discontinue it on
-January 1, 2027. For web results without Google credentials, configure the
-[DuckDuckGo provider](#provider-duckduckgo) under `tools.providers` with
-`backend: "html"` or `backend: "lite"`.
+January 1, 2027.
 
-Config fields:
+**Existing Google configuration**
 
 - `api_key` (or environment `GOOGLE_API_KEY`)
 - `engine_id` (or environment `GOOGLE_SEARCH_ENGINE_ID`)
@@ -1302,6 +1300,28 @@ tools:
         lang: "en"
         size: 5
 ```
+
+**Switching to DuckDuckGo**
+
+Remove the `google` entry from `tools.toolsets` and add the
+[DuckDuckGo provider](#provider-duckduckgo) under `tools.providers`.
+Use `html` or `lite` for web results.
+
+```yaml
+tools:
+  providers:
+    - type: "duckduckgo"
+      config:
+        backend: "html"
+```
+
+OpenClaw rejects the DuckDuckGo configuration if it contains `api_key`,
+`engine_id`, `lang`, `size`, or `offset`. Remove any Google-specific
+`base_url` so queries go to DuckDuckGo.
+
+If prompts or `tools.defer_direct_tools` reference the old tool name
+(`google_search` for a toolset named `google`), replace it with
+`duckduckgo_search`.
 
 ### ToolSet: wikipedia
 
