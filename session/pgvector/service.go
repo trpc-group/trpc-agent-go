@@ -933,7 +933,14 @@ func (s *Service) appendEventInternal(
 	key session.Key,
 	opts ...session.Option,
 ) (retErr error) {
-	sess.UpdateUserSession(e, opts...)
+	// Session history and detached persistence/indexing must not share the
+	// nested text fields of a parallel tool event. The caller may reuse or
+	// mutate the event after AppendEvent returns.
+	if hasParallelToolResults(e) {
+		sess.UpdateUserSession(snapshotToolResultText(e), opts...)
+	} else {
+		sess.UpdateUserSession(e, opts...)
+	}
 
 	// Both the persistence queue and the indexer can outlive AppendEvent.
 	if (s.opts.enableAsyncPersist || !s.opts.syncIndexing) && hasParallelToolResults(e) {
