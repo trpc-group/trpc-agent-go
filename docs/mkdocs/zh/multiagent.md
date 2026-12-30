@@ -541,6 +541,22 @@ mainAgent := llmagent.New(
 )
 ```
 
+#### 启动阶段的同步调用
+
+如果应用在父 Agent 的 `Run` 内同步调用 `AgentTool.Call`，此时父 Runner
+还没有开始消费 `Run` 返回的事件通道。请用
+`agenttool.WithStartupSessionSnapshot` 包装调用上下文，让子 Agent 使用已
+持久化的 session 快照，避免等待尚未启动的事件循环：
+
+```go
+ctx := agenttool.WithStartupSessionSnapshot(agent.NewInvocationContext(ctx, inv))
+result, err := agentTool.Call(ctx, args)
+```
+
+仅在调用必须于 `Run` 返回前完成时使用此标记。只缓存在父 Agent 返回事件
+通道中的事件，会在 Runner 正常激活后才可见，因此异步调用应继续使用普通的
+invocation context。
+
 #### Agent工具架构
 
 ```

@@ -325,7 +325,7 @@ func (a *candidateSelectorAgent) runAttempt(
 	attemptService := attemptScope.Service()
 	innerInv := a.newAttemptInvocation(base, attemptSession, attemptService)
 	flushChan := make(chan *flush.FlushRequest)
-	flush.Attach(ctx, innerInv, flushChan)
+	flush.Reserve(innerInv)
 	defer flush.Clear(innerInv)
 	recorder := newCandidateEventRecorder()
 	appender.Attach(innerInv, func(ctx context.Context, evt *event.Event) error {
@@ -339,6 +339,7 @@ func (a *candidateSelectorAgent) runAttempt(
 	if err != nil {
 		return nil, err
 	}
+	flush.Activate(ctx, innerInv, flushChan)
 	finalResponse, err := collectCandidateEvents(ctx, innerInv, attemptScope, attemptSession, recorder, events, flushChan)
 	if err != nil {
 		return nil, err
@@ -403,8 +404,14 @@ func runCandidateInnerAgent(
 	}
 	resultCh := make(chan runResult, 1)
 	go func() {
+		// Candidate collection cannot activate its flush loop until the inner
+		// agent returns its event channel. Startup calls therefore use the
+		// attempt session snapshot and switch to ACK-based flushing afterward.
 		events, err := agent.RunWithPlugins(
-			agent.NewInvocationContext(ctx, invocation),
+			agent.NewInvocationContext(
+				flush.WithStartupSessionSnapshot(ctx),
+				invocation,
+			),
 			invocation,
 			inner,
 		)

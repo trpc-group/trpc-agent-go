@@ -50,6 +50,55 @@ func TestInvokeNoFlusher(t *testing.T) {
 	require.NoError(t, Invoke(context.Background(), agent.NewInvocation()))
 }
 
+func TestReserveDefersFlushUntilActivate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	inv := agent.NewInvocation()
+	Reserve(inv)
+	require.True(t, IsAttached(inv))
+	done := make(chan error, 1)
+	go func() {
+		done <- Invoke(ctx, inv)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Invoke returned before activation: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	ch := make(chan *FlushRequest, 1)
+	Activate(ctx, inv, ch)
+	go func() {
+		done <- Invoke(ctx, inv)
+	}()
+
+	req := <-ch
+	require.NotNil(t, req)
+	close(req.ACK)
+	require.NoError(t, <-done)
+}
+
+func TestStartupSessionSnapshotBypassesReservedFlush(t *testing.T) {
+	inv := agent.NewInvocation()
+	Reserve(inv)
+
+	ctx := WithStartupSessionSnapshot(context.Background())
+	require.NoError(t, Invoke(ctx, inv))
+
+	activated := make(chan *FlushRequest, 1)
+	Activate(context.Background(), inv, activated)
+	done := make(chan error, 1)
+	go func() {
+		done <- Invoke(context.Background(), inv)
+	}()
+
+	req := <-activated
+	require.NotNil(t, req)
+	close(req.ACK)
+	require.NoError(t, <-done)
+}
+
 func TestAttachReusesHolderAndUpdatesChannel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
