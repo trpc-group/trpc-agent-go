@@ -639,18 +639,14 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
-	// Populate routing fields and snapshot the attached Runner appender and a
-	// disjoint clone before exposing functionResponseEvent across eventChan so
-	// Runner can drain stranded events at deadline even across intermediate
-	// channel wrappers, while failed emits cleanly reclaim producer ownership.
+	// Populate routing fields and snapshot the attached Runner appender and
+	// pre-emit event ID before exposing functionResponseEvent across eventChan
+	// so detached deadline fallback (only when EmitEvent fails with
+	// DeadlineExceeded) survives appender.Clear and the completion key never
+	// races with consumer mutations.
 	agent.InjectIntoEvent(invocation, functionResponseEvent)
 	persistCtx := appender.Retain(ctx, invocation)
 	originalID := functionResponseEvent.ID
-	tracked := appender.TrackPendingToolResult(
-		invocation,
-		originalID,
-		functionResponseEvent.Clone(),
-	)
 
 	emitErr := agent.EmitEvent(
 		ctx,
@@ -658,22 +654,21 @@ func emitFunctionResponseEventAndWait(
 		eventChan,
 		functionResponseEvent,
 	)
-	if emitErr != nil {
-		ownedByProducer := !tracked ||
-			appender.ClaimPendingToolResult(invocation, originalID)
-		if ownedByProducer && errors.Is(emitErr, context.DeadlineExceeded) {
-			if persistErr := persistFunctionResponseAfterDeadline(
-				persistCtx,
-				invocation,
-				functionResponseEvent,
-			); persistErr != nil {
-				log.WarnfContext(
-					ctx,
-					"Persist tool response after deadline failed: %v",
-					persistErr,
-				)
-			}
+	if errors.Is(emitErr, context.DeadlineExceeded) {
+		if persistErr := persistFunctionResponseAfterDeadline(
+			persistCtx,
+			invocation,
+			functionResponseEvent,
+		); persistErr != nil {
+			log.WarnfContext(
+				ctx,
+				"Persist tool response after deadline failed: %v",
+				persistErr,
+			)
 		}
+		return nil, emitErr
+	}
+	if emitErr != nil {
 		return nil, emitErr
 	}
 

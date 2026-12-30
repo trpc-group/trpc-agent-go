@@ -139,6 +139,8 @@ func TestRunner_SlowClientQueuedToolResultPersistsOnceAtDeadline(t *testing.T) {
 		appendCalls atomic.Int32
 		mu          sync.Mutex
 		savedBody   string
+		pluginID    string
+		savedID     string
 	)
 	baseSvc := inmemory.NewSessionService()
 	defer baseSvc.Close()
@@ -150,6 +152,7 @@ func TestRunner_SlowClientQueuedToolResultPersistsOnceAtDeadline(t *testing.T) {
 				appendCalls.Add(1)
 				mu.Lock()
 				savedBody = evt.Choices[0].Message.Content
+				savedID = evt.ID
 				mu.Unlock()
 			}
 			return err
@@ -160,17 +163,23 @@ func TestRunner_SlowClientQueuedToolResultPersistsOnceAtDeadline(t *testing.T) {
 		fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
 			if e != nil && e.IsToolResultResponse() {
 				pluginCalls.Add(1)
+				mu.Lock()
+				pluginID = e.ID
+				mu.Unlock()
 				e.Choices[0].Message.Content = "[redacted]"
 			}
 			return e, nil
 		},
 	}
 
+	// Buffer size 4 lets the 3 preprocessing events + 1st chunk fill
+	// processedEventCh, stalls Runner on the 2nd chunk, and leaves the tool
+	// call and tool result buffered directly in loop.agentEventCh.
 	ag := llmagent.New(
 		"agent",
 		llmagent.WithModel(mdl),
 		llmagent.WithTools([]tool.Tool{work}),
-		llmagent.WithChannelBufferSize(2),
+		llmagent.WithChannelBufferSize(4),
 	)
 	r := NewRunner("app-slow-dl", ag, WithSessionService(svc), WithPlugins(plug))
 	defer r.Close()
@@ -193,6 +202,8 @@ func TestRunner_SlowClientQueuedToolResultPersistsOnceAtDeadline(t *testing.T) {
 	require.EqualValues(t, 1, appendCalls.Load(), "tool result must be persisted exactly once")
 	mu.Lock()
 	require.Equal(t, "[redacted]", savedBody)
+	require.NotEmpty(t, pluginID)
+	require.Equal(t, pluginID, savedID, "drained event must preserve original event ID")
 	mu.Unlock()
 }
 
@@ -921,12 +932,8 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer dlCancel()
 
-	// Draining buffered channel events and stranded pending tool results while
-	// skipping non-tool, already-persisted, and already-notified entries.
-	require.False(t, isEventCompletionNotified(context.Background(), nil, "x"))
-	require.False(t, isEventCompletionNotified(context.Background(), inv, ""))
-	require.False(t, isEventCompletionNotified(context.Background(), &agent.Invocation{}, "x"))
-
+	// Draining buffered channel events skips non-tool events, persists tool
+	// results with plugin transformations, and safeDrain recovers panics.
 	redactPlug := &persistReliabilityPlugin{
 		name: "redact-drained",
 		fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
@@ -940,7 +947,6 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	defer rDrain.Close()
 	invDrain := agent.NewInvocation(agent.WithInvocationSession(sess), agent.WithInvocationPlugins(rDrain.pluginManager))
 	drainDeduper := &eventPersistenceDeduper{}
-	rDrain.attachSessionAppenderWithDeduper(invDrain, sess, drainDeduper)
 
 	chBuf := make(chan *event.Event, 2)
 	chBuf <- plain
@@ -949,51 +955,47 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	chBuf <- keepEvt
 	close(chBuf)
 
-	// Track a stranded tool result, an already-notified one, an already-persisted
-	// one, and a non-tool event to exercise all drainPending guard branches.
-	strandedEvt := toolEvt.Clone()
-	strandedEvt.ID = "stranded-pending"
-	require.True(t, appender.TrackPendingToolResult(invDrain, strandedEvt.ID, strandedEvt))
-
-	notifiedEvt := toolEvt.Clone()
-	notifiedEvt.ID = "already-notified"
-	require.True(t, appender.TrackPendingToolResult(invDrain, notifiedEvt.ID, notifiedEvt))
-	require.NoError(t, invDrain.NotifyCompletion(context.Background(), agent.GetAppendEventNoticeKey(notifiedEvt.ID)))
-
-	persistedEvt := toolEvt.Clone()
-	persistedEvt.ID = "already-persisted"
-	rec, ok := drainDeduper.start(context.Background(), persistedEvt.ID)
-	require.True(t, ok)
-	drainDeduper.finish(persistedEvt.ID, rec, true)
-	require.True(t, appender.TrackPendingToolResult(invDrain, persistedEvt.ID, persistedEvt))
-
-	nonToolPending := plain.Clone()
-	nonToolPending.ID = "non-tool-pending"
-	require.True(t, appender.TrackPendingToolResult(invDrain, nonToolPending.ID, nonToolPending))
-
 	drainLoop := &eventLoopContext{
 		sess:                  sess,
 		invocation:            invDrain,
 		agentEventCh:          chBuf,
 		sharedPersistedEvents: drainDeduper,
 	}
-	rDrain.drainToolResultsAfterDeadline(dlCtx, drainLoop)
+	rDrain.safeDrainToolResultsAfterDeadline(dlCtx, drainLoop)
 	require.True(t, drainLoop.persistenceDeduper().isPersisted("keep-me"))
-	require.True(t, drainLoop.persistenceDeduper().isPersisted("stranded-pending"))
-	require.False(t, drainLoop.persistenceDeduper().isPersisted("already-notified"))
-	require.False(t, drainLoop.persistenceDeduper().isPersisted("non-tool-pending"))
+	require.False(t, drainLoop.persistenceDeduper().isPersisted(plain.ID))
 
-	// Also exercise open-channel default exit and nil-invocation pending fallback.
+	// Exercise open-channel default exit and panic recovery inside safeDrain.
 	openCh := make(chan *event.Event, 1)
-	invDrain2 := agent.NewInvocation(agent.WithInvocationSession(sess), agent.WithInvocationPlugins(rDrain.pluginManager))
-	rDrain.attachSessionAppenderWithDeduper(invDrain2, sess, &eventPersistenceDeduper{})
-	nilInvEvt := toolEvt.Clone()
-	nilInvEvt.ID = "nil-inv-pending"
-	require.True(t, appender.TrackPendingToolResult(invDrain2, nilInvEvt.ID, nilInvEvt))
-	rDrain.drainToolResultsAfterDeadline(dlCtx, &eventLoopContext{
+	rDrain.safeDrainToolResultsAfterDeadline(dlCtx, &eventLoopContext{
 		sess:                  sess,
-		invocation:            invDrain2,
+		invocation:            invDrain,
 		agentEventCh:          openCh,
 		sharedPersistedEvents: &eventPersistenceDeduper{},
+	})
+
+	panicSvc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if c.Event != nil && c.Event.IsToolResultResponse() {
+			panic("storage hook panic during drain")
+		}
+		return next()
+	}))
+	defer panicSvc.Close()
+	panicSess, err := panicSvc.CreateSession(context.Background(), session.Key{AppName: "app-panic", UserID: "u", SessionID: "s"}, nil)
+	require.NoError(t, err)
+	rPanic := NewRunner("app-panic", llmagent.New("a"), WithSessionService(panicSvc)).(*runner)
+	defer rPanic.Close()
+	panicCh := make(chan *event.Event, 1)
+	panicEvt := toolEvt.Clone()
+	panicEvt.ID = "panic-evt"
+	panicCh <- panicEvt
+	close(panicCh)
+	require.NotPanics(t, func() {
+		rPanic.safeDrainToolResultsAfterDeadline(dlCtx, &eventLoopContext{
+			sess:                  panicSess,
+			invocation:            agent.NewInvocation(agent.WithInvocationSession(panicSess)),
+			agentEventCh:          panicCh,
+			sharedPersistedEvents: &eventPersistenceDeduper{},
+		})
 	})
 }

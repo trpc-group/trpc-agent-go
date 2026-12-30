@@ -12,7 +12,10 @@ package runner_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -801,6 +804,289 @@ func TestRunner_CustomWrapperConfirmedBeforeTeardownDoesNotDoubleWrite(t *testin
 			events := extToolHistory(t, svc, "app-r5-sink", "u", "s", "call")
 			require.Len(t, events, 1)
 			require.EqualValues(t, 1, n.Load())
+		})
+	}
+}
+
+type extInFlightCustomWrapper struct {
+	agent.Agent
+	sourceID  chan string
+	completed chan error
+	done      chan struct{}
+}
+
+func (w *extInFlightCustomWrapper) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	src, err := w.Agent.Run(ctx, inv)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan *event.Event, 8)
+	go func() {
+		defer close(w.done)
+		defer close(out)
+		for e := range src {
+			if !e.IsToolResultResponse() {
+				out <- e
+				continue
+			}
+			id := e.ID
+			w.sourceID <- id
+			err := inv.SessionService.AppendEvent(ctx, inv.Session, e)
+			if err == nil {
+				err = inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(id))
+			}
+			w.completed <- err
+		}
+	}()
+	return out, nil
+}
+
+// TestRunner_CustomWrapperInFlightAppendDoesNotDoubleWriteAtDeadline verifies
+// that when a custom Agent wrapper consumes a tool result and commits it via
+// SessionService.AppendEvent before deadline (with AppendEventHook still
+// in-flight across Run deadline teardown), Runner never replays or double-writes
+// the intercepted event.
+func TestRunner_CustomWrapperInFlightAppendDoesNotDoubleWriteAtDeadline(t *testing.T) {
+	var writes atomic.Int32
+	release := make(chan struct{})
+	committed := make(chan error, 1)
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if !c.Event.IsToolResultResponse() {
+			return next()
+		}
+		n := writes.Add(1)
+		err := next()
+		if n == 1 && err == nil {
+			committed <- c.Context.Err()
+			select {
+			case <-release:
+			case <-time.After(600 * time.Millisecond):
+			}
+		}
+		return err
+	}))
+	defer svc.Close()
+
+	w := &extInFlightCustomWrapper{
+		Agent:     extSingleToolAgent(t, 0, 0),
+		sourceID:  make(chan string, 1),
+		completed: make(chan error, 1),
+		done:      make(chan struct{}),
+	}
+	r := runner.NewRunner("app-r6-inflight", w, runner.WithSessionService(svc))
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	defer cancel()
+	stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+
+	var id string
+	select {
+	case id = <-w.sourceID:
+	case <-ctx.Done():
+		t.Fatal("source never produced tool result")
+	}
+	select {
+	case err := <-committed:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("missing pre-deadline commit")
+	}
+	for range stream {
+	}
+	close(release)
+	select {
+	case <-w.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wrapper did not exit")
+	}
+	require.NoError(t, <-w.completed)
+
+	events := extToolHistory(t, svc, "app-r6-inflight", "u", "s", "call")
+	require.Len(t, events, 1)
+	require.Equal(t, id, events[0].ID)
+	require.EqualValues(t, 1, writes.Load())
+}
+
+// TestRunner_DrainAfterDeadlineRecoversStoragePanic verifies in an isolated
+// subprocess that a panic inside AppendEventHook during Runner's deadline drain
+// is recovered cleanly without crashing the process or leaving stream unclosed.
+func TestRunner_DrainAfterDeadlineRecoversStoragePanic(t *testing.T) {
+	if os.Getenv("TRPC_RUN_DRAIN_PANIC_CHILD") == "1" {
+		runDrainPanicChild(t)
+		return
+	}
+	cmd := exec.Command(
+		os.Args[0],
+		"-test.run=^TestRunner_DrainAfterDeadlineRecoversStoragePanic$",
+		"-test.timeout=5s",
+		"-test.v",
+	)
+	cmd.Env = append(os.Environ(), "TRPC_RUN_DRAIN_PANIC_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+}
+
+func runDrainPanicChild(t *testing.T) {
+	t.Helper()
+	var panicked atomic.Bool
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if c.Event != nil && c.Event.IsToolResultResponse() {
+			panicked.Store(true)
+			panic("storage hook panic during deadline drain")
+		}
+		return next()
+	}))
+	defer svc.Close()
+
+	toolDone := make(chan struct{})
+	work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		defer close(toolDone)
+		return "output", nil
+	}, function.WithName("work"))
+	mdl := &extPersistModel{
+		name: "panic-drain",
+		generate: func(_ context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+			ch := make(chan *model.Response, 4)
+			if call == 1 {
+				ch <- &model.Response{ID: "r1", Object: model.ObjectTypeChatCompletionChunk, IsPartial: true, Choices: []model.Choice{{Delta: model.NewAssistantMessage("c1")}}}
+				ch <- &model.Response{ID: "r1", Object: model.ObjectTypeChatCompletionChunk, IsPartial: true, Choices: []model.Choice{{Delta: model.NewAssistantMessage("c2")}}}
+				msg := model.NewAssistantMessage("")
+				msg.ToolCalls = []model.ToolCall{{ID: "call", Type: "function", Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")}}}
+				ch <- &model.Response{ID: "r1", Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}}
+			}
+			close(ch)
+			return ch, nil
+		},
+	}
+	ag := llmagent.New("worker", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{work}), llmagent.WithChannelBufferSize(4))
+	r := runner.NewRunner("app-r6-panic", ag, runner.WithSessionService(svc))
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	defer cancel()
+	stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+	<-toolDone
+	<-ctx.Done()
+	for range stream {
+	}
+	require.True(t, panicked.Load(), "drain path must have triggered the storage panic")
+}
+
+type extRetryIDPlugin struct {
+	stable bool
+	seen   atomic.Int32
+}
+
+func (p *extRetryIDPlugin) Name() string { return "retry-ids" }
+
+func (p *extRetryIDPlugin) Register(r *plugin.Registry) {
+	r.AfterToolMessages(func(_ context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		if p.seen.Add(1) == 1 || p.stable {
+			args.ToolResultEvent.ID = "logical-1"
+		} else {
+			args.ToolResultEvent.ID = "logical-2"
+		}
+		return nil, nil
+	})
+}
+
+// TestRunner_SameIDRetryQueuedInAgentEventChPersistsAtDeadline verifies that
+// after a transient AppendEvent failure on the first attempt, a retried tool
+// result reusing the same event ID buffered in loop.agentEventCh at Run
+// deadline is still persisted once with its exact original event ID.
+func TestRunner_SameIDRetryQueuedInAgentEventChPersistsAtDeadline(t *testing.T) {
+	for _, mode := range []string{"fresh", "same"} {
+		t.Run(mode, func(t *testing.T) {
+			var attempts atomic.Int32
+			firstFailed := make(chan struct{})
+			secondToolDone := make(chan struct{})
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if c.Event != nil && c.Event.IsToolResultResponse() && attempts.Add(1) == 1 {
+					close(firstFailed)
+					return errors.New("transient write failure")
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			var toolCalls atomic.Int32
+			work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+				if toolCalls.Add(1) == 2 {
+					defer close(secondToolDone)
+				}
+				return "result", nil
+			}, function.WithName("work"))
+
+			mdl := &extPersistModel{
+				name: "retry-drain",
+				generate: func(_ context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+					ch := make(chan *model.Response, 6)
+					msg := model.NewAssistantMessage("done")
+					if call < 3 {
+						if call == 2 {
+							// Emit enough chunks to fill processedEventCh (cap 6) while
+							// leaving room in loop.agentEventCh so Runner blocks on
+							// output and the 2nd tool result stays buffered in
+							// loop.agentEventCh until deadline.
+							for i := 0; i < 4; i++ {
+								ch <- &model.Response{ID: "r2", Object: model.ObjectTypeChatCompletionChunk, IsPartial: true, Choices: []model.Choice{{Delta: model.NewAssistantMessage("chunk")}}}
+							}
+						}
+						msg = model.NewAssistantMessage("")
+						msg.ToolCalls = []model.ToolCall{{ID: "call", Type: "function", Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")}}}
+					}
+					ch <- &model.Response{ID: fmt.Sprintf("r%d", call), Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}}
+					close(ch)
+					return ch, nil
+				},
+			}
+
+			ag := llmagent.New("worker", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{work}), llmagent.WithChannelBufferSize(6))
+			r := runner.NewRunner("app-r6-retry", ag, runner.WithSessionService(svc), runner.WithPlugins(&extRetryIDPlugin{stable: mode == "same"}))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+			defer cancel()
+			stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+
+			// Consume events until the first attempt fails so the 2nd model call
+			// runs, then stop reading stream so processedEventCh fills and the
+			// 2nd tool result stays buffered in loop.agentEventCh until deadline.
+		drainFirst:
+			for {
+				select {
+				case <-firstFailed:
+					break drainFirst
+				case _, ok := <-stream:
+					if !ok {
+						break drainFirst
+					}
+				case <-ctx.Done():
+					t.Fatal("first attempt never failed")
+				}
+			}
+
+			select {
+			case <-secondToolDone:
+			case <-ctx.Done():
+				t.Fatal("second tool never ran")
+			}
+			<-ctx.Done()
+			for range stream {
+			}
+
+			events := extToolHistory(t, svc, "app-r6-retry", "u", "s", "call")
+			require.Len(t, events, 1)
+			require.EqualValues(t, 2, attempts.Load())
+			wantID := "logical-2"
+			if mode == "same" {
+				wantID = "logical-1"
+			}
+			require.Equal(t, wantID, events[0].ID)
 		})
 	}
 }

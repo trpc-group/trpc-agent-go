@@ -13,6 +13,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -20,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -75,17 +77,6 @@ func isPersistableToolResultEvent(evt *event.Event) bool {
 	return evt.Response == nil || !evt.Response.IsPartial
 }
 
-func claimPendingToolResult(
-	invocation *agent.Invocation,
-	eventID string,
-	isToolResult bool,
-) {
-	if !isToolResult {
-		return
-	}
-	appender.ClaimPendingToolResult(invocation, eventID)
-}
-
 func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
 	if d == nil || eventID == "" {
 		return false
@@ -111,7 +102,6 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		// Capture the original event ID before AppendEvent hooks can mutate
 		// e.ID in place so deduper.finish always settles the key that started.
 		eventID := e.ID
-		appender.ClaimPendingToolResult(invocation, eventID)
 		if deduper != nil && eventID != "" {
 			record, proceed := deduper.start(ctx, eventID)
 			if !proceed {
@@ -191,48 +181,39 @@ func (r *runner) persistToolResultAfterDeadline(
 	)
 }
 
+// safeDrainToolResultsAfterDeadline guards drainToolResultsAfterDeadline
+// against panics from session services or hooks so runEventLoop's defer always
+// completes cleanup and closes processedEventCh.
+func (r *runner) safeDrainToolResultsAfterDeadline(
+	ctx context.Context,
+	loop *eventLoopContext,
+) {
+	defer func() {
+		if rr := recover(); rr != nil {
+			log.Errorf(
+				log.PanicPrefix+" panic draining tool results after deadline: %v\n%s",
+				rr,
+				string(debug.Stack()),
+			)
+		}
+	}()
+	r.drainToolResultsAfterDeadline(ctx, loop)
+}
+
 // drainToolResultsAfterDeadline drains any tool-result events already buffered
-// in loop.agentEventCh or stranded in upstream channel wrappers when
-// runEventLoop exits on context.DeadlineExceeded (for example, while a slow
-// client stalled processedEventCh) and persists each once synchronously on
-// Runner's single event-loop goroutine using bounded WithoutCancel contexts.
+// in loop.agentEventCh when runEventLoop exits on context.DeadlineExceeded (for
+// example, while a slow client stalled processedEventCh) and persists each once
+// synchronously on Runner's single event-loop goroutine using bounded
+// WithoutCancel contexts.
 func (r *runner) drainToolResultsAfterDeadline(
 	ctx context.Context,
 	loop *eventLoopContext,
 ) {
-	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || loop == nil {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		loop == nil ||
+		loop.agentEventCh == nil {
 		return
 	}
-	if loop.agentEventCh != nil {
-		r.drainAgentEventChannelAfterDeadline(ctx, loop)
-	}
-	for _, pending := range appender.DrainPendingToolResults(loop.invocation) {
-		if !isPersistableToolResultEvent(pending.Event) {
-			continue
-		}
-		if loop.persistenceDeduper().isPersisted(pending.EventID) {
-			continue
-		}
-		pluginInv := pending.Invocation
-		if pluginInv == nil {
-			pluginInv = loop.invocation
-		}
-		if isEventCompletionNotified(ctx, pluginInv, pending.EventID) {
-			continue
-		}
-		r.persistDrainedToolResultAfterDeadline(
-			ctx,
-			loop,
-			pluginInv,
-			pending.Event,
-		)
-	}
-}
-
-func (r *runner) drainAgentEventChannelAfterDeadline(
-	ctx context.Context,
-	loop *eventLoopContext,
-) {
 	for {
 		select {
 		case agentEvent, ok := <-loop.agentEventCh:
@@ -242,43 +223,16 @@ func (r *runner) drainAgentEventChannelAfterDeadline(
 			if !isPersistableToolResultEvent(agentEvent) {
 				continue
 			}
-			appender.ClaimPendingToolResult(loop.invocation, agentEvent.ID)
-			r.persistDrainedToolResultAfterDeadline(
-				ctx,
-				loop,
-				loop.invocation,
-				agentEvent,
-			)
+			r.persistDrainedToolResultAfterDeadline(ctx, loop, agentEvent)
 		default:
 			return
 		}
 	}
 }
 
-func isEventCompletionNotified(
-	ctx context.Context,
-	inv *agent.Invocation,
-	eventID string,
-) bool {
-	if inv == nil || eventID == "" {
-		return false
-	}
-	ch := inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(eventID))
-	if ch == nil {
-		return false
-	}
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
 func (r *runner) persistDrainedToolResultAfterDeadline(
 	ctx context.Context,
 	loop *eventLoopContext,
-	pluginInv *agent.Invocation,
 	agentEvent *event.Event,
 ) {
 	meta := snapshotFallbackEventMetadata(agentEvent)
@@ -288,6 +242,6 @@ func (r *runner) persistDrainedToolResultAfterDeadline(
 		deadlineToolPersistTimeout,
 	)
 	defer cancelPlugin()
-	processed := r.applyEventPlugins(pluginCtx, pluginInv, agentEvent)
+	processed := r.applyEventPlugins(pluginCtx, loop.invocation, agentEvent)
 	r.persistToolResultAfterDeadline(ctx, loop, persistSession, processed, meta)
 }

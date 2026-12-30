@@ -28,30 +28,17 @@ const StateKeyAppendEvent = "__append_event__"
 // Appender defines an append function used to persist events.
 type Appender func(context.Context, *event.Event) error
 
-// PendingToolResult represents a completed tool-result event that has been
-// handed to an upstream event channel and has not yet been claimed by a
-// consumer or reverted to producer ownership.
-type PendingToolResult struct {
-	Invocation *agent.Invocation
-	EventID    string
-	Event      *event.Event
-}
-
-// appenderHolder holds a shared appender and any in-flight emitted tool-result
-// backups so Clear and deadline draining coordinate across cloned invocations.
+// appenderHolder holds a shared appender so Clear can invalidate it for all
+// clones.
 type appenderHolder struct {
-	mu           sync.RWMutex
-	fn           Appender
-	pending      map[string]PendingToolResult
-	pendingOrder []string
-	drained      bool
+	mu sync.RWMutex
+	fn Appender
 }
 
 func (h *appenderHolder) set(fn Appender) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fn = fn
-	h.drained = false
 }
 
 func (h *appenderHolder) get() Appender {
@@ -64,66 +51,6 @@ func (h *appenderHolder) clear() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fn = nil
-	h.pending = nil
-	h.pendingOrder = nil
-	h.drained = true
-}
-
-func (h *appenderHolder) trackPending(
-	inv *agent.Invocation,
-	eventID string,
-	evt *event.Event,
-) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.fn == nil || h.drained || eventID == "" || evt == nil {
-		return false
-	}
-	if h.pending == nil {
-		h.pending = make(map[string]PendingToolResult)
-	}
-	if _, exists := h.pending[eventID]; !exists {
-		h.pendingOrder = append(h.pendingOrder, eventID)
-	}
-	h.pending[eventID] = PendingToolResult{
-		Invocation: inv,
-		EventID:    eventID,
-		Event:      evt,
-	}
-	return true
-}
-
-func (h *appenderHolder) claimPending(eventID string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if eventID == "" || len(h.pending) == 0 {
-		return false
-	}
-	if _, ok := h.pending[eventID]; !ok {
-		return false
-	}
-	delete(h.pending, eventID)
-	return true
-}
-
-func (h *appenderHolder) drainPending() []PendingToolResult {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.drained = true
-	if len(h.pending) == 0 {
-		h.pending = nil
-		h.pendingOrder = nil
-		return nil
-	}
-	out := make([]PendingToolResult, 0, len(h.pending))
-	for _, id := range h.pendingOrder {
-		if entry, ok := h.pending[id]; ok {
-			out = append(out, entry)
-		}
-	}
-	h.pending = nil
-	h.pendingOrder = nil
-	return out
 }
 
 // IsAttached reports whether an appender has been attached to the invocation.
@@ -226,46 +153,4 @@ func Clear(inv *agent.Invocation) {
 		holder.clear()
 	}
 	inv.DeleteState(StateKeyAppendEvent)
-}
-
-// TrackPendingToolResult records a cloned backup of a completed tool-result
-// event before emitting it to an upstream channel so Runner can drain it on
-// context.DeadlineExceeded even if intermediate channel wrappers stall.
-func TrackPendingToolResult(
-	inv *agent.Invocation,
-	eventID string,
-	evt *event.Event,
-) bool {
-	holder, ok := agent.GetStateValue[*appenderHolder](
-		inv, StateKeyAppendEvent,
-	)
-	if !ok || holder == nil {
-		return false
-	}
-	return holder.trackPending(inv, eventID, evt)
-}
-
-// ClaimPendingToolResult atomically removes a tracked pending tool-result event
-// once a consumer owns it or the producer reclaims it after a failed emit.
-func ClaimPendingToolResult(inv *agent.Invocation, eventID string) bool {
-	holder, ok := agent.GetStateValue[*appenderHolder](
-		inv, StateKeyAppendEvent,
-	)
-	if !ok || holder == nil {
-		return false
-	}
-	return holder.claimPending(eventID)
-}
-
-// DrainPendingToolResults atomically pops all unclaimed pending tool-result
-// events in FIFO order and closes tracking so future emits revert to producer
-// ownership on deadline.
-func DrainPendingToolResults(inv *agent.Invocation) []PendingToolResult {
-	holder, ok := agent.GetStateValue[*appenderHolder](
-		inv, StateKeyAppendEvent,
-	)
-	if !ok || holder == nil {
-		return nil
-	}
-	return holder.drainPending()
 }

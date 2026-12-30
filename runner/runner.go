@@ -1556,7 +1556,7 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		if rr := recover(); rr != nil {
 			log.Errorf(log.PanicPrefix+" panic in runner event loop: %v\n%s", rr, string(debug.Stack()))
 		}
-		r.drainToolResultsAfterDeadline(ctx, loop)
+		r.safeDrainToolResultsAfterDeadline(ctx, loop)
 		// Agent event stream completed.
 		steer.Close(loop.invocation)
 		r.safePersistInterruptedAssistant(ctx, loop)
@@ -1641,7 +1641,6 @@ func (r *runner) processSingleAgentEvent(
 	originalID := agentEvent.ID
 	origRequiresCompletion := agentEvent.RequiresCompletion
 	origIsToolResult := isPersistableToolResultEvent(agentEvent)
-	claimPendingToolResult(loop.invocation, originalID, origIsToolResult)
 	fallbackMeta := snapshotFallbackEventMetadata(agentEvent)
 	if fallbackMeta.toolResultRoundIncomplete {
 		summaryfork.Invalidate(loop.invocation)
