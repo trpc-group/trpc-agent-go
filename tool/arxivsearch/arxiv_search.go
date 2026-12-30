@@ -31,7 +31,7 @@ var (
 	// defaultArxivConfig is the default arxiv client config
 	defaultArxivConfig = arxiv.ClientConfig{
 		PageSize:     5,
-		DelaySeconds: 1,
+		DelaySeconds: 1 * time.Second,
 		NumRetries:   3,
 	}
 	// maxResults is the maximum number of articles to return

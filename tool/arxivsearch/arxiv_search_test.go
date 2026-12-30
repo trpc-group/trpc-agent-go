@@ -701,6 +701,56 @@ func TestNewTool(t *testing.T) {
 	assert.NoError(t, err, "Unexpected error")
 }
 
+func TestNewToolSetDefaultDelaySeconds(t *testing.T) {
+	ts, err := NewToolSet()
+	require.NoError(t, err)
+	assert.Equal(t, time.Second, ts.cfg.DelaySeconds)
+
+	var mu sync.Mutex
+	var requestTimes []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("search_query") == "" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		requestTimes = append(requestTimes, time.Now())
+		mu.Unlock()
+		feed := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <opensearch:totalResults xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">1</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/2401.00001v1</id>
+    <title>Delay Test Paper</title>
+    <summary>Summary</summary>
+  </entry>
+</feed>`
+		w.Header().Set("Content-Type", "application/atom+xml")
+		_, _ = w.Write([]byte(feed))
+	}))
+	defer server.Close()
+
+	rateLimitedToolSet, err := NewToolSet(
+		WithBaseURL(server.URL),
+		WithHTTPClient(server.Client()),
+		WithNumRetries(1),
+	)
+	require.NoError(t, err)
+
+	req := searchRequest{
+		Search: arxiv.Search{Query: "rate limit check"},
+	}
+	_, err = rateLimitedToolSet.search(context.Background(), req)
+	require.NoError(t, err)
+	_, err = rateLimitedToolSet.search(context.Background(), req)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, requestTimes, 2)
+	assert.GreaterOrEqual(t, requestTimes[1].Sub(requestTimes[0]), 900*time.Millisecond)
+}
+
 // TestClose tests the Close function
 func TestClose(t *testing.T) {
 	tool, err := NewToolSet()
