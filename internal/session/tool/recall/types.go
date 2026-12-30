@@ -539,6 +539,7 @@ func loadedMessagesFromWindow(
 	var batch windowMessages
 	offset, limit := normalizeContentWindow(contentWindow.Offset, contentWindow.Limit)
 	previewLimit := min(limit, toolPreviewBudget)
+	firstTarget := -1
 	for _, entry := range window.Entries {
 		evt := entry.Event
 		var callID string
@@ -547,6 +548,7 @@ func loadedMessagesFromWindow(
 		} else if batch.appendToolPreviews(entry, previewLimit) {
 			continue
 		}
+		start := len(batch.messages)
 		message.VisitHistoryByToolCallID(evt.Response, callID, func(msg *model.Message, role model.Role, text string) bool {
 			loaded := LoadedSessionMessage{
 				EventID: evt.ID, Role: role, Created: entry.CreatedAt, Content: text,
@@ -559,6 +561,19 @@ func loadedMessagesFromWindow(
 			batch.messages = append(batch.messages, loaded)
 			return true
 		})
+		// Only collapse single matches across entries, before slicing the body.
+		// Multiple matches inside one entry must still report ambiguity.
+		if callID == "" || len(batch.messages) != start+1 {
+			continue
+		}
+		if firstTarget < 0 {
+			firstTarget = start
+			continue
+		}
+		first, current := &batch.messages[firstTarget], &batch.messages[start]
+		if first.ToolName == current.ToolName && first.Content == current.Content {
+			batch.messages = batch.messages[:start]
+		}
 	}
 
 	messages := batch.messages

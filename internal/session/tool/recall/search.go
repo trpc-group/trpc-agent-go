@@ -12,6 +12,7 @@ package recall
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"unicode"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/externalization"
 	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -83,6 +85,7 @@ func NewSearchTool() tool.CallableTool {
 			)
 		}
 
+		hybrid := normalizeSearchMode(req.SearchMode) == session.SearchModeHybrid
 		hits := make([]SearchSessionHit, 0, len(results))
 		for idx, result := range results {
 			eventID := strings.TrimSpace(result.Event.ID)
@@ -103,12 +106,13 @@ func NewSearchTool() tool.CallableTool {
 				created = result.Event.Timestamp
 			}
 
-			window := searchResultWindow(
-				ctx,
-				windowSvc,
-				result,
-				idx,
-			)
+			var window *session.EventWindow
+			if idx < searchExpandedHits && (!hybrid || !hasConflictingHit(results, idx)) {
+				window = searchResultWindow(ctx, windowSvc, result, idx)
+				if hybrid && hasConflictingAnchor(window, &result.Event) {
+					window = nil
+				}
+			}
 			snippet, snippetTruncated := resultSnippetWithTruncation(result, window)
 			hits = append(hits, SearchSessionHit{
 				Scope:            resultScope(result, inv, scope),
@@ -298,15 +302,13 @@ func searchAllSessions(
 	})
 
 	topK := normalizeTopK(req.TopK)
-	seen := make(map[string]struct{}, len(merged))
+	mode := normalizeSearchMode(req.SearchMode)
 	results := make([]session.EventSearchResult, 0, min(topK, len(merged)))
-	for _, result := range merged {
-		key := result.SessionKey.SessionID + ":" + result.Event.ID
-		if _, ok := seen[key]; ok {
+	for i := range merged {
+		if searchResultIndex(results, &merged[i], mode) >= 0 {
 			continue
 		}
-		seen[key] = struct{}{}
-		results = append(results, result)
+		results = append(results, merged[i])
 		if len(results) >= topK {
 			break
 		}
@@ -327,6 +329,64 @@ func resultScope(
 		return ScopeCurrentHidden
 	}
 	return ScopeOtherSessions
+}
+
+// A window is addressed by event ID alone. When that ID identifies
+// different payloads, build each snippet from its own search hit.
+func hasConflictingHit(results []session.EventSearchResult, index int) bool {
+	hit := &results[index]
+	for i := range results {
+		if i != index && results[i].SessionKey == hit.SessionKey &&
+			results[i].Event.ID == hit.Event.ID {
+			return true
+		}
+	}
+	return false
+}
+
+func hasConflictingAnchor(window *session.EventWindow, hit *event.Event) bool {
+	if window == nil {
+		return false
+	}
+	for i := range window.Entries {
+		evt := &window.Entries[i].Event
+		if evt.ID != window.AnchorEventID {
+			continue
+		}
+		// For ID-only hits, compare the window's matching entries to each other.
+		if hit.Response == nil || len(hit.Choices) == 0 {
+			hit = evt
+		} else if !sameSearchEvent(hit, evt) {
+			return true
+		}
+	}
+	return false
+}
+
+// For a shared ID, match the original turn and text. A search hit can
+// have hydrated media while the window still contains artifact references.
+func sameSearchEvent(a, b *event.Event) bool {
+	if a.InvocationID != b.InvocationID || a.RequestID != b.RequestID || !a.Timestamp.Equal(b.Timestamp) {
+		return false
+	}
+	if a.Response == b.Response {
+		return true
+	}
+	if a.Response == nil || b.Response == nil || len(a.Choices) != len(b.Choices) {
+		return false
+	}
+	for i := range a.Choices {
+		x, y := &a.Choices[i].Message, &b.Choices[i].Message
+		if x.Role != y.Role || x.ToolID != y.ToolID || x.ToolName != y.ToolName || x.Content != y.Content {
+			return false
+		}
+		if !slices.EqualFunc(x.ContentParts, y.ContentParts, func(p, q model.ContentPart) bool {
+			return p.Text == q.Text || p.Text != nil && q.Text != nil && *p.Text == *q.Text
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func searchResultWindow(
@@ -623,7 +683,7 @@ func searchWithFallback(
 		// Only backend hits need attribution. A local scan already excludes
 		// unsupported captions before scoring the event.
 		results = slices.DeleteFunc(slices.Clone(results), unusableCaptionHit)
-		merged = mergeSearchResults(merged, results)
+		merged = mergeSearchResults(merged, results, req.SearchMode)
 		if idx == 0 {
 			primaryHadResults = len(results) > 0
 			if !shouldBroadenSearch(req.Query, results, req.MaxResults) {
@@ -698,7 +758,7 @@ func searchCurrentSessionScan(
 			boundary,
 			topK,
 		)
-		merged = mergeSearchResults(merged, matches)
+		merged = mergeSearchResults(merged, matches, session.SearchModeDense)
 		if len(merged) >= topK {
 			break
 		}
@@ -734,24 +794,23 @@ func lexicalScanSessionEvents(
 	}
 
 	results := make([]session.EventSearchResult, 0)
-	hiddenIDs, hasEventBoundary := hiddenEventIDs(sess, "")
+	events := sess.Events
+	var end int
 	if boundary != nil {
-		hiddenIDs, hasEventBoundary = hiddenEventIDs(
-			sess,
-			boundary.LastEventID,
-		)
+		end = eventPrefixLen(events, boundary.LastEventID, boundary.CutoffTime())
+		if end > 0 {
+			events = events[:end]
+		}
 	}
-	for _, evt := range sess.Events {
+	for _, evt := range events {
 		if filterKey != "" && !evt.Filter(filterKey) {
 			continue
 		}
-		if hasEventBoundary {
-			if _, ok := hiddenIDs[evt.ID]; !ok {
-				continue
-			}
+		if end > 0 && evt.ID == "" {
+			continue
 		}
 		createdAt := evt.Timestamp
-		if !hasEventBoundary &&
+		if end == 0 &&
 			!summaryBoundaryContainsEvent(boundary, createdAt) {
 			continue
 		}
@@ -834,44 +893,54 @@ func filterCurrentHiddenResults(
 	if len(results) == 0 || boundary == nil {
 		return results
 	}
-	hiddenIDs, ok := hiddenEventIDs(sess, boundary.LastEventID)
+	sess.EventMu.RLock()
+	defer sess.EventMu.RUnlock()
+	end := eventPrefixLen(sess.Events, boundary.LastEventID, boundary.CutoffTime())
 	filtered := make([]session.EventSearchResult, 0, len(results))
 	for _, result := range results {
-		eventID := strings.TrimSpace(result.Event.ID)
-		if ok {
-			if eventID == "" {
-				continue
-			}
-			if _, hidden := hiddenIDs[eventID]; hidden {
+		if end == 0 {
+			if summaryBoundaryContainsEvent(boundary, result.EventCreatedAt) {
 				filtered = append(filtered, result)
 			}
 			continue
 		}
-		if summaryBoundaryContainsEvent(boundary, result.EventCreatedAt) {
-			filtered = append(filtered, result)
+		id := strings.TrimSpace(result.Event.ID)
+		if id == "" {
+			continue
+		}
+		// Only disambiguate IDs that span the boundary.
+		shared := eventPrefixLen(sess.Events[end:], id, time.Time{}) > 0
+		for i := range sess.Events[:end] {
+			evt := &sess.Events[i]
+			if evt.ID == id && (!shared || sameSearchEvent(&result.Event, evt)) {
+				filtered = append(filtered, result)
+				break
+			}
 		}
 	}
 	return filtered
 }
 
-func hiddenEventIDs(
-	sess *session.Session,
-	lastEventID string,
-) (map[string]struct{}, bool) {
+// A repeated ID can precede the actual summary boundary. Prefer the
+// occurrence at the cutoff, preserving the first ID match otherwise.
+func eventPrefixLen(events []event.Event, lastEventID string, cutoff time.Time) int {
 	lastEventID = strings.TrimSpace(lastEventID)
-	if sess == nil || lastEventID == "" {
-		return nil, false
+	if lastEventID == "" {
+		return 0
 	}
-	hidden := make(map[string]struct{})
-	for _, evt := range sess.Events {
-		if evt.ID != "" {
-			hidden[evt.ID] = struct{}{}
+	first := 0
+	for i := range events {
+		if events[i].ID != lastEventID {
+			continue
 		}
-		if evt.ID == lastEventID {
-			return hidden, true
+		if cutoff.IsZero() || events[i].Timestamp.Equal(cutoff) {
+			return i + 1
+		}
+		if first == 0 {
+			first = i + 1
 		}
 	}
-	return nil, false
+	return first
 }
 
 func summaryBoundaryContainsEvent(
@@ -1233,29 +1302,44 @@ func sameIndexText(a, b string) bool {
 	}
 }
 
+// Tool searches are bounded by maxSearchTopK. Only compare payloads
+// for colliding hybrid hits, preserving ID-based matching for other modes.
+func searchResultIndex(
+	results []session.EventSearchResult,
+	hit *session.EventSearchResult,
+	mode session.SearchMode,
+) int {
+	for i := range results {
+		prev := &results[i]
+		if prev.SessionKey != hit.SessionKey || prev.Event.ID != hit.Event.ID {
+			continue
+		}
+		if mode != session.SearchModeHybrid || reflect.DeepEqual(&prev.Event, &hit.Event) {
+			return i
+		}
+	}
+	return -1
+}
+
 func mergeSearchResults(
 	current []session.EventSearchResult,
 	incoming []session.EventSearchResult,
+	mode session.SearchMode,
 ) []session.EventSearchResult {
 	if len(incoming) == 0 {
 		return current
 	}
-	merged := append([]session.EventSearchResult{}, current...)
-	indexByKey := make(map[string]int, len(merged))
-	for i, result := range merged {
-		indexByKey[result.SessionKey.SessionID+":"+result.Event.ID] = i
-	}
-
-	for _, result := range incoming {
-		key := result.SessionKey.SessionID + ":" + result.Event.ID
-		if idx, ok := indexByKey[key]; ok {
+	merged := make([]session.EventSearchResult, len(current), len(current)+len(incoming))
+	copy(merged, current)
+	for i := range incoming {
+		result := &incoming[i]
+		if idx := searchResultIndex(merged, result, mode); idx >= 0 {
 			if result.Score > merged[idx].Score {
-				merged[idx] = result
+				merged[idx] = *result
 			}
 			continue
 		}
-		indexByKey[key] = len(merged)
-		merged = append(merged, result)
+		merged = append(merged, *result)
 	}
 
 	sort.SliceStable(merged, func(i, j int) bool {

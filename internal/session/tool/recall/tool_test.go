@@ -385,6 +385,67 @@ func TestSearchTool_CurrentHiddenFiltersSameTimestampAfterBoundary(
 	require.True(t, ok)
 	require.Len(t, resp.Results, 1)
 	assert.Equal(t, "covered", resp.Results[0].EventID)
+
+	// A later event may reuse the ID and even the text of the last hidden event.
+	visibleEvent.ID = hiddenEvent.ID
+	nextInvocation, nextRequest := hiddenEvent, hiddenEvent
+	nextInvocation.InvocationID = "next"
+	nextRequest.RequestID = "next"
+	for _, tc := range []struct {
+		name string
+		evt  event.Event
+	}{
+		{"different text", visibleEvent},
+		{"different invocation", nextInvocation},
+		{"different request", nextRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current.Events[1] = tc.evt
+			svc.searchResults[0].Event = tc.evt
+			svc.searchResults[0].Text = tc.evt.Choices[0].Message.Content
+			out, err := NewSearchTool().Call(ctx, args)
+			require.NoError(t, err)
+			hits := out.(*SearchSessionResponse).Results
+			require.Len(t, hits, 1)
+			assert.Equal(t, 0.8, hits[0].Score)
+			assert.Contains(t, hits[0].Snippet, "hidden budget detail")
+		})
+	}
+}
+
+func TestSearchTool_CurrentHiddenBoundaryAtLaterOccurrence(t *testing.T) {
+	first := historyEvent("x", model.NewUserMessage("earlier"))
+	middle := historyEvent("y", model.NewUserMessage("budget"))
+	last := historyEvent("x", model.NewUserMessage("later"))
+	last.Timestamp = time.Date(2025, 4, 7, 10, 0, 0, 0, time.UTC)
+	first.Timestamp = last.Timestamp.Add(-time.Minute)
+	middle.Timestamp = last.Timestamp.Add(-time.Second)
+	sess := session.NewSession("app", "user", "sess", session.WithSessionSummaries(map[string]*session.Summary{
+		"": {Summary: "summary", Boundary: session.NewSummaryBoundaryWithEventID("", last.Timestamp, last.ID)},
+	}))
+	sess.Events = []event.Event{first, middle, last}
+	svc := &mockSessionService{
+		getSessionFunc: func(session.Key, ...session.Option) (*session.Session, error) { return sess, nil },
+	}
+	ctx := agent.NewInvocationContext(context.Background(), &agent.Invocation{Session: sess, SessionService: svc})
+	svc.searchResults = []session.EventSearchResult{{
+		SessionKey: session.Key{AppName: "app", UserID: "user", SessionID: "sess"},
+		Event:      middle, EventCreatedAt: middle.Timestamp, Text: "budget", Score: 0.8,
+	}}
+	args := []byte(`{"scope":"current_hidden","query":"budget"}`)
+	out, err := NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+	hits := out.(*SearchSessionResponse).Results
+	require.Len(t, hits, 1)
+	assert.Equal(t, 0.8, hits[0].Score)
+
+	// The local scan must use the same boundary as the indexed search.
+	svc.searchResults = nil
+	out, err = NewSearchTool().Call(ctx, args)
+	require.NoError(t, err)
+	hits = out.(*SearchSessionResponse).Results
+	require.Len(t, hits, 1)
+	assert.Equal(t, middle.ID, hits[0].EventID)
 }
 
 func TestSearchTool_CurrentHiddenStateFallbackKeepsEventBoundary(
@@ -1311,6 +1372,106 @@ func TestLoadTool_ParallelToolResults(t *testing.T) {
 	assert.Contains(t, hit.Snippet, "[match] tool: first: alpha\n[match] tool: second: 0123456789")
 	require.Len(t, hit.Context, 3)
 	assert.Equal(t, all, hit.Context[1:])
+}
+
+func TestSearchTool_SameIDWithDifferentResults(t *testing.T) {
+	hit := func(body string, score float64) session.EventSearchResult {
+		return session.EventSearchResult{
+			SessionKey: session.Key{AppName: "app", UserID: "user", SessionID: "other"},
+			Event:      historyEvent("tools", model.NewToolMessage("b", "lookup", body)),
+			Score:      score,
+		}
+	}
+	first, second := hit("beta", 0.9), hit("betZ", 0.8)
+	ctx, svc := historyContext(t)
+	entries := []session.EventWindowEntry{{Event: first.Event}, {Event: second.Event}}
+	svc.windowFunc = nil
+	search := func(n int, results ...session.EventSearchResult) []SearchSessionHit {
+		t.Helper()
+		svc.searchResults = results
+		svc.window = &session.EventWindow{AnchorEventID: "tools", Entries: entries[:n]}
+		out, err := NewSearchTool().Call(ctx, []byte(`{"query":"beta","scope":"all_sessions"}`))
+		require.NoError(t, err)
+		return out.(*SearchSessionResponse).Results
+	}
+	hits := search(2, first, second, hit("beta", 0.7))
+	require.Len(t, hits, 2)
+	assert.Equal(t, 0.9, hits[0].Score)
+	assert.Equal(t, "lookup: beta", hits[0].Snippet)
+	assert.Equal(t, "lookup: betZ", hits[1].Snippet)
+
+	// A window can include both versions or only the older one.
+	for _, n := range []int{1, 2} {
+		hits = search(n, second)
+		require.Len(t, hits, 1)
+		assert.Equal(t, "lookup: betZ", hits[0].Snippet)
+		assert.Empty(t, hits[0].Context)
+	}
+
+	// With just an ID, only an unambiguous window can supply the context.
+	idOnly := first
+	idOnly.Event.Response = nil
+	idOnly.Text = "index text"
+	hits = search(1, idOnly)
+	require.Len(t, hits, 1)
+	require.Len(t, hits[0].Context, 1)
+	hits = search(2, idOnly)
+	require.Len(t, hits, 1)
+	assert.Empty(t, hits[0].Context)
+	assert.Equal(t, "index text", hits[0].Snippet)
+
+	// A text window keeps the reference while the hit may have loaded the image.
+	hydrated := hit("beta", 0.9)
+	hydrated.Event.Choices[0].Message.ContentParts = []model.ContentPart{{
+		Type: model.ContentTypeImage, Image: &model.Image{Data: []byte("png")},
+	}}
+	entries[0].Event.Choices[0].Message.ContentParts = []model.ContentPart{{
+		Type: model.ContentTypeImage, ContentRef: &model.ContentRef{ArtifactName: "picture"},
+	}}
+	hits = search(1, hydrated)
+	require.Len(t, hits, 1)
+	assert.Len(t, hits[0].Context, 1)
+	hydrated.Event.Timestamp = time.Unix(1, 0)
+	hits = search(1, hydrated)
+	require.Len(t, hits, 1)
+	assert.Empty(t, hits[0].Context)
+}
+
+func TestLoadTool_ReplayedToolResult(t *testing.T) {
+	b := model.NewToolMessage("b", "report", "x你好!")
+	tools := historyEvent("tools", model.NewToolMessage("a", "first", "alpha"), b)
+	req := LoadSessionRequest{EventID: "tools", ToolCallID: "b", ContentOffset: 1, ContentLimit: len("你好")}
+	for _, first := range []string{"alpha", ""} {
+		ctx, _ := historyContext(t,
+			historyEvent("question", model.NewUserMessage("run both")),
+			historyEvent("tools", model.NewToolMessage("a", "first", first), b),
+			tools,
+		)
+		got := loadHistory(t, ctx, req)
+		require.Len(t, got, 2)
+		assert.Equal(t, "question", got[0].EventID)
+		assert.Equal(t, "你好", got[1].Content)
+		assert.Equal(t, len(b.Content), got[1].ContentBytes)
+		assert.Equal(t, len("你好"), got[1].ReturnedBytes)
+	}
+
+	req.After = 2
+	args, err := json.Marshal(req)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		last event.Event
+	}{
+		{"same slice, different body", historyEvent("tools", model.NewToolMessage("b", "report", "x你好?"))},
+		{"different tool name", historyEvent("tools", model.NewToolMessage("b", "other", b.Content))},
+		{"duplicate within one entry", historyEvent("tools", b, b)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := historyContext(t, tools, tools, tc.last)
+			_, err := NewLoadTool().Call(ctx, args)
+			require.ErrorContains(t, err, "ambiguous")
+		})
+	}
 }
 
 func TestLoadTool_AmbiguousContinuation(t *testing.T) {

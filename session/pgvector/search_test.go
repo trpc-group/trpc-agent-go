@@ -321,6 +321,35 @@ func TestSearchEvents_HybridSuccess(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestSearchEvents_HybridReplayAcrossVersions(t *testing.T) {
+	s, mock, db := newTestService(t, &mockEmbedder{embedding: []float64{0.1, 0.2, 0.3}})
+	defer db.Close()
+	columns := []string{
+		"app_name", "user_id", "session_id", "session_created_at", "event_created_at",
+		"event", "content_text", "role", "similarity",
+	}
+	// Older rows omit completion_tokens_details even when the decoded usage is identical.
+	old := `{"id":"A","usage":{"total_tokens":10}}`
+	current := `{"id":"A","usage":{"total_tokens":10,"completion_tokens_details":{}}}`
+	now := time.Now()
+	mock.ExpectQuery(`SELECT se\.app_name`).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow("app", "user", "sess", now, now, old, "A", "assistant", 0.9).
+		AddRow("app", "user", "sess", now, now, current, "A", "assistant", 0.9).
+		AddRow("app", "user", "sess", now, now, `{"id":"B"}`, "B", "assistant", 0.8))
+	mock.ExpectQuery(`ts_rank`).WillReturnRows(sqlmock.NewRows(columns))
+
+	got, err := s.SearchEvents(context.Background(), session.EventSearchRequest{
+		Query: "hello", UserKey: session.UserKey{AppName: "app", UserID: "user"},
+		SearchMode: session.SearchModeHybrid, MaxResults: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "A", got[0].Event.ID)
+	assert.Equal(t, "B", got[1].Event.ID)
+	assert.InDelta(t, 1.0/62, got[1].Score, 1e-9)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSearchEvents_HybridKeywordErrorFallsBackToDense(t *testing.T) {
 	emb := &mockEmbedder{
 		embedding: []float64{0.1, 0.2, 0.3},
@@ -842,6 +871,61 @@ func TestMergeHybridEventResults_DistinctEventIDs(t *testing.T) {
 	require.Len(t, results, 2)
 	assert.Equal(t, "evt-user", results[0].Event.ID)
 	assert.Equal(t, "evt-assistant", results[1].Event.ID)
+}
+
+func TestMergeHybridEventResults_ReplayPerChannel(t *testing.T) {
+	a := session.EventSearchResult{Event: event.Event{ID: "A"}, DenseScore: 0.9}
+	b := session.EventSearchResult{Event: event.Event{ID: "B"}, DenseScore: 0}
+	replay := b
+	replay.EventCreatedAt = time.Now()
+	replay.DenseScore = -0.1
+	c := session.EventSearchResult{Event: event.Event{ID: "C"}, DenseScore: -0.2}
+	dense := []session.EventSearchResult{a, b, replay, c}
+
+	got := mergeHybridEventResults(dense, nil, 60, 3)
+	require.Len(t, got, 3)
+	for i, id := range []string{"A", "B", "C"} {
+		assert.Equal(t, id, got[i].Event.ID)
+		assert.InDelta(t, 1.0/float64(61+i), got[i].Score, 1e-9)
+	}
+
+	keyword := b
+	keyword.SparseScore = 0.7
+	got = mergeHybridEventResults(dense, []session.EventSearchResult{keyword, keyword}, 60, 1)
+	require.Len(t, got, 1)
+	assert.Equal(t, "B", got[0].Event.ID)
+	assert.InDelta(t, 1.0/62+1.0/61, got[0].Score, 1e-9)
+	assert.Zero(t, got[0].DenseScore)
+	assert.Equal(t, 0.7, got[0].SparseScore)
+}
+
+func TestMergeHybridEventResults_SameIDWithDifferentPayloads(t *testing.T) {
+	// An older index may contain only the first parallel result.
+	hit := func(sess, body string) session.EventSearchResult {
+		return session.EventSearchResult{
+			SessionKey: session.Key{SessionID: sess},
+			Event: event.Event{ID: "tools", Response: &model.Response{Choices: []model.Choice{
+				{Message: model.NewToolMessage("a", "", "alpha")},
+				{Message: model.NewToolMessage("b", "", body)},
+			}}},
+			Text: "alpha",
+		}
+	}
+	dense := []session.EventSearchResult{hit("s", "betZ"), hit("s", "beta"), hit("other", "beta")}
+	keyword := hit("s", "beta")
+	keyword.Text = "alpha\nbeta"
+	keyword.SparseScore = 0.7
+
+	got := mergeHybridEventResults(dense, []session.EventSearchResult{keyword}, 60, 4)
+	require.Len(t, got, 3)
+	assert.Equal(t, "s", got[0].SessionKey.SessionID)
+	assert.Equal(t, "beta", got[0].Event.Choices[1].Message.Content)
+	assert.InDelta(t, 1.0/62+1.0/61, got[0].Score, 1e-9)
+	assert.Equal(t, 0.7, got[0].SparseScore)
+	assert.Equal(t, "betZ", got[1].Event.Choices[1].Message.Content)
+	assert.Zero(t, got[1].SparseScore)
+	assert.Equal(t, "other", got[2].SessionKey.SessionID)
+	assert.Zero(t, got[2].SparseScore)
 }
 
 func TestCompactStrings(t *testing.T) {
