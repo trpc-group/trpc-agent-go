@@ -364,6 +364,30 @@ type StreamReader struct {
 	off int
 }
 
+func (r *StreamReader) copyFromBuf(p []byte) int {
+	n := copy(p, r.buf[r.off:])
+	r.off += n
+	if r.off == len(r.buf) {
+		r.buf = nil
+		r.off = 0
+	}
+	return n
+}
+
+func (r *StreamReader) drainOnDone(p []byte) (int, error) {
+	err := r.s.readerErr()
+	if err == io.EOF {
+		select {
+		case b := <-r.s.ch:
+			r.buf = b
+			r.off = 0
+			return r.copyFromBuf(p), nil
+		default:
+		}
+	}
+	return 0, err
+}
+
 func (r *StreamReader) Read(p []byte) (int, error) {
 	if r == nil || r.s == nil {
 		return 0, io.EOF
@@ -372,13 +396,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	if r.off < len(r.buf) {
-		n := copy(p, r.buf[r.off:])
-		r.off += n
-		if r.off == len(r.buf) {
-			r.buf = nil
-			r.off = 0
-		}
-		return n, nil
+		return r.copyFromBuf(p), nil
 	}
 
 	select {
@@ -389,32 +407,20 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 	}
 
 	if r.off < len(r.buf) {
-		n := copy(p, r.buf)
-		r.off = n
-		if r.off == len(r.buf) {
-			r.buf = nil
-			r.off = 0
-		}
-		return n, nil
+		return r.copyFromBuf(p), nil
 	}
 
 	if r.s.doneClosed() {
-		return 0, r.s.readerErr()
+		return r.drainOnDone(p)
 	}
 
 	select {
 	case b := <-r.s.ch:
 		r.buf = b
 		r.off = 0
-		n := copy(p, r.buf)
-		r.off = n
-		if r.off == len(r.buf) {
-			r.buf = nil
-			r.off = 0
-		}
-		return n, nil
+		return r.copyFromBuf(p), nil
 	case <-r.s.done:
-		return 0, r.s.readerErr()
+		return r.drainOnDone(p)
 	case <-r.ctx.Done():
 		return 0, r.ctx.Err()
 	}

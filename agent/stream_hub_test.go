@@ -372,3 +372,37 @@ func TestStreamHub_WriterCloseWithErrorStopsWrites(t *testing.T) {
 	_, err = r.Read(buf)
 	require.ErrorIs(t, err, wantErr)
 }
+
+func TestStreamHub_ConcurrentWriteAndCloseDoesNotDropData(t *testing.T) {
+	const (
+		iterations = 500
+		want       = "tail-chunk"
+	)
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+
+	for i := 0; i < iterations; i++ {
+		hub := newStreamHub()
+		w, err := hub.OpenWriter(context.Background(), "s")
+		require.NoError(t, err)
+		r, err := hub.OpenReader(context.Background(), "s")
+		require.NoError(t, err)
+
+		resCh := make(chan readResult, 1)
+		go func() {
+			b, readErr := io.ReadAll(r)
+			resCh <- readResult{data: b, err: readErr}
+		}()
+
+		_, err = w.WriteString(want)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		res := <-resCh
+		require.NoError(t, res.err, "iteration %d", i)
+		require.Equal(t, want, string(res.data), "iteration %d dropped buffered tail data", i)
+	}
+}
