@@ -19,7 +19,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/calllimit"
-	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	istructure "trpc.group/trpc-go/trpc-agent-go/internal/structure"
 	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -405,9 +404,6 @@ func prepareTransferTargetInvocation(
 	}
 	cloneOpts = append(cloneOpts, agent.WithInvocationParentMetadata(targetParentMetadata))
 	targetInvocation := invocation.Clone(cloneOpts...)
-	if tracker := receipt.FromInvocation(invocation); tracker != nil {
-		receipt.AttachBorrowed(targetInvocation, tracker)
-	}
 	if transferInfo.Message != "" {
 		targetInvocation.Message = model.Message{
 			Role:    model.RoleUser,

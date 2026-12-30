@@ -33,7 +33,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
-	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
@@ -422,8 +421,9 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 	}
 
 	// Retain the attached Runner appender before tools run so detached deadline
-	// fallback stays deduplicated even if Runner exits and clears the invocation
-	// before a slow tool finishes or parallel siblings drain.
+	// fallback (when EmitEvent fails after deadline or parallel siblings drain)
+	// still routes through Runner's appender even after Runner clears the
+	// invocation.
 	ctx = appender.Retain(ctx, invocation)
 
 	functioncallResponseEvent, err := p.handleFunctionCallsAndSendEventWithRequest(ctx, invocation, req, rsp, ch)
@@ -629,21 +629,6 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendEventWithReque
 	)
 }
 
-func cloneEventPreservingID(evt *event.Event) *event.Event {
-	if evt == nil {
-		return nil
-	}
-	cloned := evt.Clone()
-	cloned.ID = evt.ID
-	cloned.Version = evt.Version
-	cloned.FilterKey = evt.FilterKey
-	if evt.ParentMetadata != nil {
-		pm := *evt.ParentMetadata
-		cloned.ParentMetadata = &pm
-	}
-	return cloned
-}
-
 func emitFunctionResponseEventAndWait(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -654,49 +639,18 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
-	// Freeze the currently attached Runner appender and an immutable pre-emit
-	// copy before exposing functionResponseEvent to Runner so detached deadline
-	// fallback stays deduplicated even after Runner cleanup and never races
-	// with in-place OnEvent mutations.
+	// Populate routing fields and snapshot the attached Runner appender and a
+	// disjoint clone before exposing functionResponseEvent across eventChan so
+	// Runner can drain stranded events at deadline even across intermediate
+	// channel wrappers, while failed emits cleanly reclaim producer ownership.
+	agent.InjectIntoEvent(invocation, functionResponseEvent)
 	persistCtx := appender.Retain(ctx, invocation)
-	deadlineEvent := cloneEventPreservingID(functionResponseEvent)
-
-	if tracker := receipt.FromInvocation(invocation); tracker != nil {
-		err := tracker.EmitAndWait(
-			ctx,
-			invocation,
-			eventChan,
-			functionResponseEvent,
-			funcRespWaitTimeout(ctx),
-		)
-		if err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) &&
-				(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, receipt.ErrTrackerClosed)) {
-				if persistErr := persistFunctionResponseAfterDeadline(
-					persistCtx,
-					invocation,
-					deadlineEvent,
-				); persistErr != nil {
-					log.WarnfContext(
-						ctx,
-						"Persist tool response after deadline failed: %v",
-						persistErr,
-					)
-				}
-				return nil, err
-			}
-			if errors.Is(err, receipt.ErrWaitTimeout) {
-				log.WarnfContext(
-					ctx,
-					"Wait for tool response persistence failed: %v",
-					err,
-				)
-				return functionResponseEvent, nil
-			}
-			return nil, err
-		}
-		return functionResponseEvent, nil
-	}
+	originalID := functionResponseEvent.ID
+	tracked := appender.TrackPendingToolResult(
+		invocation,
+		originalID,
+		functionResponseEvent.Clone(),
+	)
 
 	emitErr := agent.EmitEvent(
 		ctx,
@@ -704,58 +658,14 @@ func emitFunctionResponseEventAndWait(
 		eventChan,
 		functionResponseEvent,
 	)
-	if errors.Is(emitErr, context.DeadlineExceeded) {
-		if persistErr := persistFunctionResponseAfterDeadline(
-			persistCtx,
-			invocation,
-			deadlineEvent,
-		); persistErr != nil {
-			log.WarnfContext(
-				ctx,
-				"Persist tool response after deadline failed: %v",
-				persistErr,
-			)
-		}
-		return nil, emitErr
-	}
 	if emitErr != nil {
-		return nil, emitErr
-	}
-
-	if !appender.IsAttached(invocation) {
-		return functionResponseEvent, nil
-	}
-	return waitLegacyNoticeCompletion(
-		ctx,
-		persistCtx,
-		invocation,
-		functionResponseEvent,
-		deadlineEvent,
-		deadlineEvent.ID,
-	)
-}
-
-func waitLegacyNoticeCompletion(
-	ctx context.Context,
-	persistCtx context.Context,
-	invocation *agent.Invocation,
-	functionResponseEvent *event.Event,
-	deadlineEvent *event.Event,
-	originalID string,
-) (*event.Event, error) {
-	completionID :=
-		agent.GetAppendEventNoticeKey(originalID)
-	timeout := legacyNoticeWaitTimeout(ctx)
-	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
-	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		// Only run post-notice deadline fallback when Runner's deduplicated
-		// appender coordinates writes so un-deduplicated custom appenders
-		// (such as CandidateSelector) cannot double-write.
-		if appender.HandlesPlugins(persistCtx, invocation) {
+		ownedByProducer := !tracked ||
+			appender.ClaimPendingToolResult(invocation, originalID)
+		if ownedByProducer && errors.Is(emitErr, context.DeadlineExceeded) {
 			if persistErr := persistFunctionResponseAfterDeadline(
 				persistCtx,
 				invocation,
-				deadlineEvent,
+				functionResponseEvent,
 			); persistErr != nil {
 				log.WarnfContext(
 					ctx,
@@ -764,8 +674,17 @@ func waitLegacyNoticeCompletion(
 				)
 			}
 		}
-		return nil, ctx.Err()
+		return nil, emitErr
 	}
+
+	if !appender.IsAttached(invocation) {
+		return functionResponseEvent, nil
+	}
+
+	completionID :=
+		agent.GetAppendEventNoticeKey(originalID)
+	timeout := legacyNoticeWaitTimeout(ctx)
+	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
@@ -784,8 +703,7 @@ func legacyNoticeWaitTimeout(ctx context.Context) time.Duration {
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		// Rely solely on ctx.Done() when ctx already carries a deadline so an
 		// independent time.After(time.Until(deadline)) timer inside
-		// AddNoticeChannelAndWait cannot fire ahead of ctx.Done() and skip
-		// deadline fallback.
+		// AddNoticeChannelAndWait cannot fire microseconds before ctx.Done().
 		return agent.WaitNoticeWithoutTimeout
 	}
 	return funcRespCompletionTimeout
@@ -914,16 +832,6 @@ func persistFunctionResponseAfterDeadline(
 		funcRespDeadlinePersistenceTimeout,
 	)
 	defer cancel()
-	originalID := functionResponseEvent.ID
-	if appender.HandlesPlugins(ctx, invocation) {
-		// Runner's coordinated appender owns single-flight OnEvent execution,
-		// snapshot reuse, metadata restoration, and deduplicated persistence.
-		dedupeCtx := appender.WithDedupeKey(persistCtx, originalID)
-		attached, err := appender.Invoke(dedupeCtx, invocation, functionResponseEvent)
-		if attached {
-			return err
-		}
-	}
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
@@ -948,8 +856,17 @@ func persistFunctionResponseAfterDeadline(
 		)
 	}
 
+	// Allocate a fresh bounded WithoutCancel budget for the actual storage write
+	// after OnEvent completes so a slow plugin exhausting the plugin budget
+	// cannot cause AppendEvent to fail with an expired context.
+	appendCtx, cancelAppend := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		funcRespDeadlinePersistenceTimeout,
+	)
+	defer cancelAppend()
+
 	attached, err := appender.Invoke(
-		persistCtx,
+		appendCtx,
 		invocation,
 		functionResponseEvent,
 	)
@@ -973,7 +890,7 @@ func persistFunctionResponseAfterDeadline(
 		return errors.New("session unavailable after deadline")
 	}
 	return invocation.SessionService.AppendEvent(
-		persistCtx,
+		appendCtx,
 		persistSession,
 		functionResponseEvent,
 	)
@@ -1437,8 +1354,7 @@ func shouldPersistParallelPerCallResultAfterDeadline(
 		return false
 	}
 	return errors.Is(ctx.Err(), context.DeadlineExceeded) &&
-		(errors.Is(processingErr, context.DeadlineExceeded) ||
-			errors.Is(processingErr, receipt.ErrTrackerClosed))
+		errors.Is(processingErr, context.DeadlineExceeded)
 }
 
 func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadline(
@@ -1472,6 +1388,7 @@ func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadlin
 	}
 	toolresultround.Mark(toolEvent, true)
 	toolEvent.RequiresCompletion = true
+	agent.InjectIntoEvent(invocation, toolEvent)
 	persistCtx := appender.Retain(ctx, invocation)
 	if err := persistFunctionResponseAfterDeadline(
 		persistCtx,

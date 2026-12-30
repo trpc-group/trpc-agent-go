@@ -23,7 +23,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
-	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -332,9 +331,6 @@ func (a *ralphLoopAgent) newInnerInvocation(
 	// scopes it to exactly the loop's inner agent — the lead the user is steering.
 	if queue, ok := agent.GetStateValue[*steer.Queue](base, steer.StateKeyQueuedUserMessages); ok && queue != nil {
 		steer.AttachBorrowed(inner, queue)
-	}
-	if tracker := receipt.FromInvocation(base); tracker != nil {
-		receipt.AttachBorrowed(inner, tracker)
 	}
 	return inner
 }

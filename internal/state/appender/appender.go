@@ -28,42 +28,102 @@ const StateKeyAppendEvent = "__append_event__"
 // Appender defines an append function used to persist events.
 type Appender func(context.Context, *event.Event) error
 
-// appenderHolder holds a shared appender so Clear can invalidate it for all
-// clones.
+// PendingToolResult represents a completed tool-result event that has been
+// handed to an upstream event channel and has not yet been claimed by a
+// consumer or reverted to producer ownership.
+type PendingToolResult struct {
+	Invocation *agent.Invocation
+	EventID    string
+	Event      *event.Event
+}
+
+// appenderHolder holds a shared appender and any in-flight emitted tool-result
+// backups so Clear and deadline draining coordinate across cloned invocations.
 type appenderHolder struct {
-	mu             sync.RWMutex
-	fn             Appender
-	handlesPlugins bool
+	mu           sync.RWMutex
+	fn           Appender
+	pending      map[string]PendingToolResult
+	pendingOrder []string
+	drained      bool
 }
 
-type retainedAppenderKey struct{}
-type dedupeKeyContextKey struct{}
-type invocationContextKey struct{}
-
-type retainedAppender struct {
-	inv            *agent.Invocation
-	fn             Appender
-	handlesPlugins bool
-}
-
-func (h *appenderHolder) set(fn Appender, handlesPlugins bool) {
+func (h *appenderHolder) set(fn Appender) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fn = fn
-	h.handlesPlugins = handlesPlugins
+	h.drained = false
 }
 
-func (h *appenderHolder) get() (Appender, bool) {
+func (h *appenderHolder) get() Appender {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.fn, h.handlesPlugins
+	return h.fn
 }
 
 func (h *appenderHolder) clear() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fn = nil
-	h.handlesPlugins = false
+	h.pending = nil
+	h.pendingOrder = nil
+	h.drained = true
+}
+
+func (h *appenderHolder) trackPending(
+	inv *agent.Invocation,
+	eventID string,
+	evt *event.Event,
+) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fn == nil || h.drained || eventID == "" || evt == nil {
+		return false
+	}
+	if h.pending == nil {
+		h.pending = make(map[string]PendingToolResult)
+	}
+	if _, exists := h.pending[eventID]; !exists {
+		h.pendingOrder = append(h.pendingOrder, eventID)
+	}
+	h.pending[eventID] = PendingToolResult{
+		Invocation: inv,
+		EventID:    eventID,
+		Event:      evt,
+	}
+	return true
+}
+
+func (h *appenderHolder) claimPending(eventID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if eventID == "" || len(h.pending) == 0 {
+		return false
+	}
+	if _, ok := h.pending[eventID]; !ok {
+		return false
+	}
+	delete(h.pending, eventID)
+	return true
+}
+
+func (h *appenderHolder) drainPending() []PendingToolResult {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.drained = true
+	if len(h.pending) == 0 {
+		h.pending = nil
+		h.pendingOrder = nil
+		return nil
+	}
+	out := make([]PendingToolResult, 0, len(h.pending))
+	for _, id := range h.pendingOrder {
+		if entry, ok := h.pending[id]; ok {
+			out = append(out, entry)
+		}
+	}
+	h.pending = nil
+	h.pendingOrder = nil
+	return out
 }
 
 // IsAttached reports whether an appender has been attached to the invocation.
@@ -74,41 +134,34 @@ func IsAttached(inv *agent.Invocation) bool {
 	if !ok || holder == nil {
 		return false
 	}
-	fn, _ := holder.get()
-	return fn != nil
+	return holder.get() != nil
 }
 
 // Attach binds an appender to the given invocation.
 func Attach(inv *agent.Invocation, fn Appender) {
-	attach(inv, fn, false)
-}
-
-// AttachWithPlugins binds an appender that coordinates single-flight OnEvent
-// plugin execution alongside deduplicated persistence (used by Runner's
-// deadline fallback path so OnEvent plugins do not execute twice).
-func AttachWithPlugins(inv *agent.Invocation, fn Appender) {
-	attach(inv, fn, true)
-}
-
-func attach(inv *agent.Invocation, fn Appender, handlesPlugins bool) {
 	if inv == nil {
 		return
 	}
 	if holder, ok := agent.GetStateValue[*appenderHolder](
 		inv, StateKeyAppendEvent,
 	); ok && holder != nil {
-		holder.set(fn, handlesPlugins)
+		holder.set(fn)
 		return
 	}
-	inv.SetState(StateKeyAppendEvent, &appenderHolder{
-		fn:             fn,
-		handlesPlugins: handlesPlugins,
-	})
+	inv.SetState(StateKeyAppendEvent, &appenderHolder{fn: fn})
+}
+
+type retainedAppenderKey struct{}
+
+type retainedAppender struct {
+	inv *agent.Invocation
+	fn  Appender
 }
 
 // Retain snapshots the invocation's currently attached appender into ctx so
-// detached deadline fallback persistence can still invoke Runner's deduplicated
-// appender even after Runner exits and calls Clear(inv).
+// detached deadline fallback persistence (when EmitEvent fails after deadline)
+// can still invoke Runner's appender even after Runner exits and calls
+// Clear(inv).
 func Retain(ctx context.Context, inv *agent.Invocation) context.Context {
 	if ctx == nil || inv == nil {
 		return ctx
@@ -119,68 +172,31 @@ func Retain(ctx context.Context, inv *agent.Invocation) context.Context {
 	if !ok || holder == nil {
 		return ctx
 	}
-	fn, handlesPlugins := holder.get()
+	fn := holder.get()
 	if fn == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, retainedAppenderKey{}, retainedAppender{
-		inv:            inv,
-		fn:             fn,
-		handlesPlugins: handlesPlugins,
+		inv: inv,
+		fn:  fn,
 	})
 }
 
-// WithDedupeKey attaches the original logical event ID to ctx so Runner's
-// fallback appender deduplicates persistence and coordinates single-flight
-// OnEvent plugins against the normal event loop even if a plugin rewrites
-// evt.ID.
-func WithDedupeKey(ctx context.Context, logicalID string) context.Context {
-	if ctx == nil || logicalID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, dedupeKeyContextKey{}, logicalID)
-}
-
-// DedupeKey returns the logical event ID attached by WithDedupeKey, if any.
-func DedupeKey(ctx context.Context) (string, bool) {
-	if ctx == nil {
-		return "", false
-	}
-	key, ok := ctx.Value(dedupeKeyContextKey{}).(string)
-	return key, ok && key != ""
-}
-
-// Invocation returns the invocation that initiated Invoke, if recorded in ctx.
-func Invocation(ctx context.Context) *agent.Invocation {
-	if ctx == nil {
-		return nil
-	}
-	inv, _ := ctx.Value(invocationContextKey{}).(*agent.Invocation)
-	return inv
-}
-
-func resolveAppender(ctx context.Context, inv *agent.Invocation) (Appender, bool) {
+func resolveAppender(ctx context.Context, inv *agent.Invocation) Appender {
 	if holder, ok := agent.GetStateValue[*appenderHolder](
 		inv, StateKeyAppendEvent,
 	); ok && holder != nil {
-		if fn, handlesPlugins := holder.get(); fn != nil {
-			return fn, handlesPlugins
+		if fn := holder.get(); fn != nil {
+			return fn
 		}
 	}
 	if ctx != nil && inv != nil {
 		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
 			retained.inv == inv && retained.fn != nil {
-			return retained.fn, retained.handlesPlugins
+			return retained.fn
 		}
 	}
-	return nil, false
-}
-
-// HandlesPlugins reports whether the attached or retained appender for inv
-// coordinates OnEvent plugin execution internally.
-func HandlesPlugins(ctx context.Context, inv *agent.Invocation) bool {
-	fn, handlesPlugins := resolveAppender(ctx, inv)
-	return fn != nil && handlesPlugins
+	return nil
 }
 
 // Invoke executes the appender stored on the invocation state (or retained in
@@ -191,12 +207,9 @@ func Invoke(
 	inv *agent.Invocation,
 	evt *event.Event,
 ) (bool, error) {
-	fn, _ := resolveAppender(ctx, inv)
+	fn := resolveAppender(ctx, inv)
 	if fn == nil {
 		return false, nil
-	}
-	if ctx != nil && inv != nil {
-		ctx = context.WithValue(ctx, invocationContextKey{}, inv)
 	}
 	return true, fn(ctx, evt)
 }
@@ -213,4 +226,46 @@ func Clear(inv *agent.Invocation) {
 		holder.clear()
 	}
 	inv.DeleteState(StateKeyAppendEvent)
+}
+
+// TrackPendingToolResult records a cloned backup of a completed tool-result
+// event before emitting it to an upstream channel so Runner can drain it on
+// context.DeadlineExceeded even if intermediate channel wrappers stall.
+func TrackPendingToolResult(
+	inv *agent.Invocation,
+	eventID string,
+	evt *event.Event,
+) bool {
+	holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	)
+	if !ok || holder == nil {
+		return false
+	}
+	return holder.trackPending(inv, eventID, evt)
+}
+
+// ClaimPendingToolResult atomically removes a tracked pending tool-result event
+// once a consumer owns it or the producer reclaims it after a failed emit.
+func ClaimPendingToolResult(inv *agent.Invocation, eventID string) bool {
+	holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	)
+	if !ok || holder == nil {
+		return false
+	}
+	return holder.claimPending(eventID)
+}
+
+// DrainPendingToolResults atomically pops all unclaimed pending tool-result
+// events in FIFO order and closes tracking so future emits revert to producer
+// ownership on deadline.
+func DrainPendingToolResults(inv *agent.Invocation) []PendingToolResult {
+	holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	)
+	if !ok || holder == nil {
+		return nil
+	}
+	return holder.drainPending()
 }
