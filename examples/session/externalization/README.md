@@ -79,3 +79,4 @@ Second model request after hydrate:
 - Pass the wrapped session service to `runner.WithSessionService`, and reuse the wrapped service for any direct session writes that should be governed.
 - Each `runner.Run` call represents one user turn. This example uses the same session ID for two turns so the second turn reloads session history and hydrates the persisted `ContentRef` before building the model request.
 - The wrapper handles inline bytes in images, audio, video and files, plus data URLs in image, video and file parts. It leaves remote URLs and provider file IDs in place.
+- For example, `msg.AddVideoURL("data:video/quicktime;base64,Y2xpcA%3D%3D", "")` restores the bytes `clip` with `Video.Format` set to `video/quicktime` on the next turn. Passing the same bytes with `msg.AddVideoData([]byte("clip"), "mov")` keeps `mov`.

@@ -840,7 +840,7 @@ func externalizeTargetForVideo(video *model.Video) (externalizeTarget, bool, err
 		return externalizeTarget{}, false, nil
 	}
 	// A data URL takes precedence over Data, just as it does for model.Video.
-	data, mimeType, fromDataURL, err := parseDataURL(video.URL)
+	data, mimeType, fromDataURL, err := parseDataURLWithParams(video.URL)
 	if err != nil {
 		return externalizeTarget{}, false, err
 	}
@@ -858,6 +858,8 @@ func externalizeTargetForVideo(video *model.Video) (externalizeTarget, bool, err
 		apply: func(p *model.ContentPart, ref *model.ContentRef) {
 			p.Video.Data = nil
 			if fromDataURL {
+				// After clearing the URL, adapters use Format to label the bytes.
+				p.Video.Format = chooseNonEmpty(videoFormat(mimeType), p.Video.Format)
 				p.Video.URL = ""
 			}
 			p.ContentRef = ref
@@ -1215,42 +1217,59 @@ func cloneContentPart(part model.ContentPart) model.ContentPart {
 }
 
 func parseDataURL(raw string) ([]byte, string, bool, error) {
+	// Image and file references have historically stored only the base type.
+	data, contentType, ok, err := parseDataURLWithParams(raw)
+	mimeType, _, _ := strings.Cut(contentType, ";")
+	return data, mimeType, ok, err
+}
+
+func parseDataURLWithParams(raw string) ([]byte, string, bool, error) {
 	if !isDataURL(raw) {
 		return nil, "", false, nil
 	}
-	payload := strings.TrimSpace(raw)[len("data:"):]
-	comma := strings.Index(payload, ",")
-	if comma < 0 {
+	meta, body, ok := strings.Cut(strings.TrimSpace(raw)[len("data:"):], ",")
+	if !ok {
 		return nil, "", true, fmt.Errorf("session content externalization: invalid data URL")
 	}
-	meta := payload[:comma]
-	body := payload[comma+1:]
-	parts := strings.Split(meta, ";")
-	mimeType := defaultMime
-	if parts[0] != "" {
-		mimeType = parts[0]
-	}
-	if hasDataURLFlag(parts[1:], "base64") {
-		data, err := base64.StdEncoding.DecodeString(body)
-		if err != nil {
-			return nil, "", true, fmt.Errorf("session content externalization: decode data URL: %w", err)
+	// Detach the metadata from the potentially large inline payload.
+	parts := strings.Split(strings.Clone(meta), ";")
+	parts[0] = normalizeMime(parts[0])
+	contentType := parts[:1]
+	encoded := false
+	for _, param := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(param), "base64") {
+			encoded = true
+			continue
 		}
-		return data, normalizeMime(mimeType), true, nil
+		contentType = append(contentType, param)
 	}
-	data, err := url.PathUnescape(body)
+	data, err := decodeDataURLBody(body, encoded)
 	if err != nil {
 		return nil, "", true, fmt.Errorf("session content externalization: decode data URL: %w", err)
 	}
-	return []byte(data), normalizeMime(mimeType), true, nil
+	return data, strings.Join(contentType, ";"), true, nil
 }
 
-func hasDataURLFlag(parts []string, flag string) bool {
-	for _, part := range parts {
-		if strings.EqualFold(strings.TrimSpace(part), flag) {
-			return true
+var stripBase64Whitespace = strings.NewReplacer(" ", "", "\t", "", "\n", "", "\f", "", "\r", "")
+
+func decodeDataURLBody(body string, encoded bool) ([]byte, error) {
+	// Percent-decode once, preserving literal '+' in the Base64 alphabet.
+	if strings.Contains(body, "%") {
+		var err error
+		body, err = url.PathUnescape(body)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return false
+	if !encoded {
+		return []byte(body), nil
+	}
+	// Data URLs allow ASCII whitespace and omitted (but not partial) padding.
+	body = stripBase64Whitespace.Replace(body)
+	if strings.HasSuffix(body, "=") {
+		return base64.StdEncoding.DecodeString(body)
+	}
+	return base64.RawStdEncoding.DecodeString(body)
 }
 
 func artifactName(data []byte, mimeType, originalName string) string {
@@ -1423,14 +1442,16 @@ func audioFormat(values ...string) string {
 }
 
 func videoFormat(values ...string) string {
-	format, ok := strings.CutPrefix(strings.ToLower(chooseNonEmpty(values...)), "video/")
-	if !ok {
+	mimeType := chooseNonEmpty(values...)
+	mediaType, params, _ := strings.Cut(mimeType, ";")
+	mediaType = strings.ToLower(mediaType)
+	if !strings.HasPrefix(mediaType, "video/") {
 		return ""
 	}
-	if format == "quicktime" {
-		return "mov"
+	if params != "" {
+		return mediaType + ";" + params
 	}
-	return format
+	return mediaType
 }
 
 func mimeFromName(name string) string {

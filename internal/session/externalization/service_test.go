@@ -252,6 +252,39 @@ func TestAppendEventExternalizesDataURLs(t *testing.T) {
 	}
 }
 
+func TestBase64DataURLRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "data-urls"}
+	inner := sessionmem.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	svc := Wrap(inner, artifactmem.NewService(), Config{Enabled: true})
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+
+	msg := model.NewUserMessage("")
+	msg.AddImageURL("data:image/png;base64,+%2F8%3D", "high")
+	msg.AddFileURL("note.txt", "data:text/plain;charset=UTF-8;base64,aGVsbG8", "")
+	msg.AddVideoURL("data:video/mp4;base64,Y2xp%20cA%3D%3D", "")
+	msg.AddVideoURL("data:video/webm;base64,Y2xpcA", "mp4")
+	require.NoError(t, svc.AppendEvent(ctx, sess, responseEvent(msg)))
+
+	history, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	parts := history.Events[0].Response.Choices[0].Message.ContentParts
+	require.Equal(t, []byte{0xfb, 0xff}, parts[0].Image.Data)
+	require.Equal(t, "text/plain", parts[1].File.MimeType)
+	require.Equal(t, []byte("hello"), parts[1].File.Data)
+	require.Equal(t, &model.Video{Data: []byte("clip"), Format: "video/mp4"}, parts[2].Video)
+	require.Equal(t, &model.Video{Data: []byte("clip"), Format: "video/webm"}, parts[3].Video)
+}
+
+func TestBase64DataURLRejectsMalformedInput(t *testing.T) {
+	for _, body := range []string{"Y", "YQ=", "YQ===", "YQ==YQ==", "YQ%253D%253D", "YQ%zz", "YQ!"} {
+		_, _, _, err := parseDataURL("data:video/mp4;base64," + body)
+		require.ErrorContains(t, err, "decode data URL", "body %q", body)
+	}
+}
+
 func TestGetSessionHydratesMixedHistoricalSession(t *testing.T) {
 	ctx := context.Background()
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
@@ -1075,7 +1108,7 @@ func TestHydrateMessageEdgeCases(t *testing.T) {
 			msg.ContentParts[2].File.MimeType != "text/plain" {
 			t.Fatalf("hydrated file = %#v, want data/name/MIME", msg.ContentParts[2].File)
 		}
-		require.Equal(t, &model.Video{Data: []byte("video"), Format: "mov"}, msg.ContentParts[3].Video)
+		require.Equal(t, &model.Video{Data: []byte("video"), Format: "video/quicktime"}, msg.ContentParts[3].Video)
 		for i := range entries {
 			if msg.ContentParts[i].ContentRef != nil {
 				t.Fatalf("part %d ContentRef = %#v, want nil", i, msg.ContentParts[i].ContentRef)
@@ -1689,6 +1722,7 @@ func TestVideoExternalizationRoundTrip(t *testing.T) {
 		require.Equal(t, int64(4), parts[i].ContentRef.SizeBytes)
 	}
 	require.Equal(t, msg.ContentParts[2], parts[2])
+	require.Equal(t, "video/quicktime", parts[3].Video.Format)
 	require.Empty(t, parts[3].Video.URL)
 	require.Empty(t, parts[3].Video.Data)
 	require.NotNil(t, parts[3].ContentRef)
@@ -1699,9 +1733,9 @@ func TestVideoExternalizationRoundTrip(t *testing.T) {
 	got := history.Events[0].Response.Choices[0].Message.ContentParts
 	require.Equal(t, msg.ContentParts[0], got[0])
 	require.Nil(t, got[1].ContentRef)
-	require.Equal(t, &model.Video{Data: []byte("clip"), Format: "mp4"}, got[1].Video)
+	require.Equal(t, &model.Video{Data: []byte("clip"), Format: "video/mp4"}, got[1].Video)
 	require.Equal(t, msg.ContentParts[2], got[2])
-	require.Equal(t, &model.Video{Data: []byte("mov"), Format: "mov"}, got[3].Video)
+	require.Equal(t, &model.Video{Data: []byte("mov"), Format: "video/quicktime"}, got[3].Video)
 
 	require.NoError(t, artifacts.DeleteArtifact(ctx, artifactSessionInfo(key), parts[0].ContentRef.ArtifactName))
 	_, err = reader.GetSession(ctx, key)
@@ -1748,6 +1782,7 @@ func TestVideoExternalizationBoundaries(t *testing.T) {
 	require.Equal(t, "video/mp4", videoMimeType("mp4"))
 	require.Equal(t, "video/webm", videoMimeType("video/webm"))
 	require.Equal(t, defaultMime, videoMimeType(""))
+	require.Equal(t, "video/webm;codecs=VP9", videoFormat("VIDEO/WebM;codecs=VP9"))
 	require.Empty(t, videoFormat(defaultMime))
 }
 

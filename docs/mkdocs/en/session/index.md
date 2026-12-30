@@ -208,7 +208,8 @@ When enabled:
     - `Video.Data`
     - `File.Data`
     - data URLs in standard image/video/file URL fields
-- A video data URL takes precedence over `Video.Data` and is decoded into `Video.Data` when reading history. The wrapper preserves ordinary video URLs without downloading them.
+- A video data URL takes precedence over `Video.Data`. When reading history, the wrapper restores the bytes in `Video.Data` and uses the URL's `video/*` MIME type (including parameters) for `Video.Format`, even if the supplied format differs. Videos supplied as bytes keep their original format. The wrapper preserves ordinary video URLs without downloading them.
+- Image, video, and file data URLs accept percent-encoded Base64 and Base64 without padding. Invalid payloads cause the write to fail.
 - Persisted events store a lightweight `ContentRef` pointing to a pinned `artifact://<name>@<version>` reference.
 - The current runtime event and active session view keep the original bytes, so the current model request is not affected by persistence compaction.
 - `GetSession`, full `ListSessions`, `SearchEvents`, and `GetEventWindow` return hydrated content by default.

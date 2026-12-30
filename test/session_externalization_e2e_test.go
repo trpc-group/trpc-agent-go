@@ -11,8 +11,11 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -26,6 +29,7 @@ import (
 	artifactinmemory "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/hunyuan"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/externalization"
@@ -117,6 +121,61 @@ func TestSessionExternalizationE2E(t *testing.T) {
 			requireNoArtifactRefsInRequest(t, requests[1])
 		})
 	}
+}
+
+func TestSessionExternalizationVideoReplayMIME(t *testing.T) {
+	var mu sync.Mutex
+	var requests [][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Messages []struct {
+				Contents []struct {
+					VideoURL *struct{ URL string }
+				}
+			}
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var videos []string
+		for _, msg := range body.Messages {
+			for _, part := range msg.Contents {
+				if part.VideoURL != nil {
+					videos = append(videos, part.VideoURL.URL)
+				}
+			}
+		}
+		mu.Lock()
+		requests = append(requests, videos)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"Response":{"Choices":[{"FinishReason":"stop","Message":{"Role":"assistant","Content":"ok"}}]}}`)
+	}))
+	defer server.Close()
+
+	inner := sessioninmemory.NewSessionService()
+	closeSessionService(t, inner)
+	artifacts := artifactinmemory.NewService()
+	m := hunyuan.New("hunyuan-lite", hunyuan.WithBaseUrl(server.URL), hunyuan.WithEnableTokenTailoring(false))
+	r := runner.NewRunner(externalizationE2EApp, llmagent.New("agent", llmagent.WithModel(m)),
+		runner.WithSessionService(wrappedSessionService(t, inner, artifacts)),
+		runner.WithArtifactService(artifacts))
+	defer func() { require.NoError(t, r.Close()) }()
+
+	const quicktime = "data:video/quicktime;base64,bW92"
+	const webm = "data:video/webm;codecs=vp9%2Copus;base64,Y2xpcA=="
+	msg := model.NewUserMessage("inspect")
+	msg.AddVideoURL(quicktime, "")
+	msg.AddVideoURL(webm, "mp4")
+	msg.AddVideoData([]byte("mov"), "mov")
+	require.NoError(t, drainRun(t.Context(), r, "user", "video", msg))
+	require.NoError(t, drainRun(t.Context(), r, "user", "video", model.NewUserMessage("continue")))
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{quicktime, webm, "data:video/mov;base64,bW92"}
+	require.Equal(t, [][]string{want, want}, requests)
 }
 
 func TestSessionExternalizationDisabledKeepsInline(t *testing.T) {

@@ -209,7 +209,8 @@ r := runner.NewRunner(
     - `Video.Data`
     - `File.Data`
     - 标准 image/video/file URL 字段中的 data URL
-- 视频的 data URL 优先于 `Video.Data`，读取历史时会还原为 `Video.Data`。普通视频链接保持原样，框架不会下载链接指向的文件。
+- 视频的 data URL 优先于 `Video.Data`。读取历史时，框架将视频字节还原到 `Video.Data`，并将 URL 声明的 `video/*` MIME 类型及其参数写入 `Video.Format`。即使传入的格式与 URL 不一致，也以 URL 为准。直接传入视频字节时保留原格式。普通视频链接保持原样，框架不会下载链接指向的文件。
+- 图片、视频和文件的 data URL 支持百分号转义的 Base64，也支持省略末尾的补位符。编码无效时，写入会报错。
 - 持久化 event 保存轻量 `ContentRef`，指向固定版本的 `artifact://<name>@<version>` 引用。
 - 当前 runtime event 和活跃 session view 保留原始 bytes，因此当前轮模型请求不会被持久化减重影响。
 - `GetSession`、完整 `ListSessions`、`SearchEvents`、`GetEventWindow` 默认返回 hydrate 后的内容。
