@@ -10,10 +10,13 @@
 package arxiv
 
 import (
+	"context"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,7 +672,7 @@ func TestClient_Search(t *testing.T) {
 		}
 
 		search := NewSearch("test")
-		results, err := client.Search(search)
+		results, err := client.Search(context.Background(), search)
 
 		require.NoError(t, err)
 		require.Len(t, results, 2)
@@ -720,7 +723,7 @@ func TestClient_Search(t *testing.T) {
 
 		maxResults := 3
 		search := NewSearch("test", WithMaxResults(maxResults))
-		results, err := client.Search(search)
+		results, err := client.Search(context.Background(), search)
 
 		require.NoError(t, err)
 		require.Len(t, results, 3)
@@ -742,7 +745,7 @@ func TestClient_Search(t *testing.T) {
 		}
 
 		search := NewSearch("test")
-		_, err := client.Search(search)
+		_, err := client.Search(context.Background(), search)
 
 		assert.Error(t, err)
 	})
@@ -766,7 +769,7 @@ func TestClient_Search(t *testing.T) {
 		}
 
 		search := NewSearch("test")
-		results, err := client.Search(search)
+		results, err := client.Search(context.Background(), search)
 
 		require.NoError(t, err)
 		assert.Len(t, results, 1)
@@ -793,7 +796,7 @@ func TestClient_Search(t *testing.T) {
 			lastRequest: nil,
 		}
 
-		_, err := client.Search(NewSearch("test"))
+		_, err := client.Search(context.Background(), NewSearch("test"))
 		assert.Error(t, err)
 	})
 
@@ -821,7 +824,7 @@ func TestClient_Search(t *testing.T) {
 			httpClient: server.Client(),
 		}
 
-		_, err := client.Search(NewSearch("test"))
+		_, err := client.Search(context.Background(), NewSearch("test"))
 		require.NoError(t, err)
 		assert.Equal(t, 3, attempt)
 	})
@@ -844,7 +847,7 @@ func TestClient_Search(t *testing.T) {
 		}
 
 		search := NewSearch("test")
-		_, err := client.Search(search)
+		_, err := client.Search(context.Background(), search)
 
 		assert.Error(t, err)
 	})
@@ -877,7 +880,7 @@ func TestClient_Search(t *testing.T) {
 		}
 
 		search := NewSearch("test", WithMaxResults(3))
-		results, err := client.Search(search)
+		results, err := client.Search(context.Background(), search)
 
 		require.NoError(t, err)
 		assert.Len(t, results, 1)
@@ -886,6 +889,10 @@ func TestClient_Search(t *testing.T) {
 
 func TestSearchAdvancesByReturnedPageLength(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
 		feed := AtomFeed{TotalResults: "4"}
 		if start < 4 {
@@ -896,10 +903,281 @@ func TestSearchAdvancesByReturnedPageLength(t *testing.T) {
 	defer server.Close()
 
 	client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
-	results, err := client.Search(NewSearch("test", WithMaxResults(3)))
+	results, err := client.Search(context.Background(), NewSearch("test", WithMaxResults(3)))
 	require.NoError(t, err)
 	require.Len(t, results, 3)
 	for i, result := range results {
 		assert.Equal(t, "Paper "+strconv.Itoa(i), result.Title)
 	}
+}
+
+func TestSearchFollowUpRequestsRemainingResults(t *testing.T) {
+	type pageRequest struct {
+		start      int
+		maxResults int
+	}
+	var requests []pageRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		maxResults, _ := strconv.Atoi(r.URL.Query().Get("max_results"))
+		requests = append(requests, pageRequest{start: start, maxResults: maxResults})
+		feed := AtomFeed{TotalResults: "10"}
+		if start < 10 {
+			feed.Entries = []AtomEntry{{ID: strconv.Itoa(start), Title: "Paper " + strconv.Itoa(start)}}
+		}
+		assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+	}))
+	defer server.Close()
+
+	client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
+	results, err := client.Search(context.Background(), NewSearch("test", WithMaxResults(4)))
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	assert.Equal(t, []pageRequest{
+		{start: 0, maxResults: 4},
+		{start: 1, maxResults: 3},
+		{start: 2, maxResults: 2},
+		{start: 3, maxResults: 1},
+	}, requests)
+}
+
+func TestClient_SearchContextCancellation(t *testing.T) {
+	t.Run("canceled before request", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			calls.Add(1)
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 3}, httpClient: server.Client()}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, calls.Load())
+	})
+
+	t.Run("canceled during in-flight HTTP request", func(t *testing.T) {
+		started := make(chan struct{})
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 3}, httpClient: server.Client()}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), calls.Load())
+	})
+
+	t.Run("canceled during retry backoff", func(t *testing.T) {
+		firstAttempt := make(chan struct{})
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if calls.Add(1) == 1 {
+				close(firstAttempt)
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-firstAttempt
+			cancel()
+		}()
+
+		start := time.Now()
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 3}, httpClient: server.Client()}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("canceled during rate limit wait on follow-up page", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			calls.Add(1)
+			feed := AtomFeed{
+				TotalResults: "3",
+				Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+			}
+			assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		client := &Client{
+			BaseURL:    server.URL,
+			config:     ClientConfig{DelaySeconds: 5 * time.Second, NumRetries: 1},
+			httpClient: server.Client(),
+		}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(3)))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("canceled during follow-up page HTTP request returns error", func(t *testing.T) {
+		followUpStarted := make(chan struct{})
+		var once sync.Once
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.URL.Query().Get("start") == "0" {
+				feed := AtomFeed{
+					TotalResults: "3",
+					Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+				}
+				assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+				return
+			}
+			once.Do(func() { close(followUpStarted) })
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-followUpStarted
+			cancel()
+		}()
+
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(3)))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("non-context follow-up error still returns partial results", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("start") == "0" {
+				feed := AtomFeed{
+					TotalResults: "3",
+					Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+				}
+				assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
+		results, err := client.Search(context.Background(), NewSearch("test", WithMaxResults(3)))
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "Paper 1", results[0].Title)
+	})
+
+	t.Run("nil context defaults to background", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			feed := AtomFeed{
+				TotalResults: "1",
+				Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+			}
+			assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+		}))
+		defer server.Close()
+
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 1}, httpClient: server.Client()}
+		//nolint:staticcheck // Intentionally verifying nil context handling.
+		results, err := client.Search(nil, NewSearch("test", WithMaxResults(1)))
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+	})
+}
+
+func TestClient_SearchConcurrentRateLimit(t *testing.T) {
+	const workers = 4
+	const delay = 30 * time.Millisecond
+
+	var mu sync.Mutex
+	var timestamps []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		timestamps = append(timestamps, time.Now())
+		mu.Unlock()
+		feed := AtomFeed{
+			TotalResults: "1",
+			Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+		}
+		assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+	}))
+	defer server.Close()
+
+	client := &Client{
+		BaseURL:    server.URL,
+		config:     ClientConfig{DelaySeconds: delay, NumRetries: 1},
+		httpClient: server.Client(),
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results, err := client.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(results) != 1 {
+				errs <- assert.AnError
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, timestamps, workers)
+	// Four requests spaced by delay should span at least (workers-1) intervals,
+	// allowing minor timer slack.
+	assert.GreaterOrEqual(t, timestamps[workers-1].Sub(timestamps[0]), 2*delay)
 }
