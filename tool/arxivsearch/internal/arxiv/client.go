@@ -109,16 +109,18 @@ func (c *Client) Search(search Search) ([]Result, error) {
 
 	if search.MaxResults != nil && len(results) < *search.MaxResults {
 		totalResults, _ := strconv.Atoi(feed.TotalResults)
-		for start := len(results); start < totalResults && start < *search.MaxResults; start += pageSize {
+		for start := len(feed.Entries); start < totalResults && len(results) < *search.MaxResults; {
 			pageURL, err := c.buildQueryURL(search, start, pageSize)
 			if err != nil {
 				break
 			}
 
 			pageFeed, err := c.fetchPage(pageURL, false)
-			if err != nil {
+			if err != nil || len(pageFeed.Entries) == 0 {
 				break
 			}
+			// A short page only consumes the entries actually returned.
+			start += len(pageFeed.Entries)
 
 			for _, entry := range pageFeed.Entries {
 				if len(results) >= *search.MaxResults {
