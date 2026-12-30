@@ -10254,6 +10254,73 @@ func TestRunner_Close_CancelsRunningRuns(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRunner_Close_RejectsSubsequentRuns(t *testing.T) {
+	sessionService := sessioninmemory.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, sessionService.Close()) })
+	factoryCalled := false
+	factory := func(context.Context, agent.RunOptions) (agent.Agent, error) {
+		factoryCalled = true
+		return &noOpAgent{name: "a"}, nil
+	}
+	r := NewRunnerWithAgentFactory("app", "a", factory, WithSessionService(sessionService))
+	require.NoError(t, r.Close())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, err := r.Run(ctx, "user", "session", model.NewUserMessage("hello"))
+	require.ErrorContains(t, err, "runner is closed")
+	require.Nil(t, events)
+	require.False(t, factoryCalled)
+	sess, err := sessionService.GetSession(ctx, session.Key{
+		AppName: "app", UserID: "user", SessionID: "session",
+	})
+	require.NoError(t, err)
+	require.Nil(t, sess)
+}
+
+func TestRunner_Close_RejectsRunStillInStartup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	factory := func(ctx context.Context, _ agent.RunOptions) (agent.Agent, error) {
+		close(started)
+		// Model a factory that may finish successfully after shutdown.
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return &noOpAgent{name: "a"}, nil
+	}
+	r := NewRunnerWithAgentFactory("app", "a", factory)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	type result struct {
+		events <-chan *event.Event
+		err    error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		events, err := r.Run(ctx, "user", "session", model.NewUserMessage("hello"))
+		finished <- result{events: events, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("run did not reach the agent factory")
+	}
+	require.NoError(t, r.Close())
+	close(release)
+
+	select {
+	case got := <-finished:
+		require.ErrorContains(t, got.err, "runner is closed")
+		require.Nil(t, got.events)
+	case <-ctx.Done():
+		t.Fatal("run did not finish after releasing the agent factory")
+	}
+}
+
 func TestRunner_registerRun_ValidatesInput(t *testing.T) {
 	rr := NewRunner("app", &noOpAgent{name: "a"}).(*runner)
 
