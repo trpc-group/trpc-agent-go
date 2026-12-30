@@ -219,6 +219,42 @@ func TestVideoSummaryCascadeKeepsExcludedBranchesOnlyInFullSummary(t *testing.T)
 	}
 }
 
+func TestVideoSummaryFiltersLegacyEventsAfterRequest(t *testing.T) {
+	const active = "app/sub"
+	legacyClip := func(id, branch string) event.Event {
+		msg := model.NewUserMessage("clip")
+		msg.AddVideoAssetID(id)
+		e := videoEvent(id, msg)
+		e.Version, e.Branch, e.FilterKey = event.InitVersion, branch, branch
+		return e
+	}
+	own := session.VideoReference{AssetID: "own"}
+	child := session.VideoReference{AssetID: "child"}
+	parent := session.VideoReference{AssetID: "parent"}
+	for _, tc := range []struct {
+		mode string
+		want []session.VideoReference
+	}{
+		{processor.BranchFilterModeExact, []session.VideoReference{own}},
+		{processor.BranchFilterModeSubtree, []session.VideoReference{own, child}},
+		{processor.BranchFilterModePrefix, []session.VideoReference{own, child, parent}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			prompt := videoEvent("prompt", model.NewUserMessage("render"))
+			prompt.FilterKey = active
+			s := &session.Session{ID: "s", Events: []event.Event{prompt}}
+			ctx := videoBranchRequestContext(t, s, active, processor.WithBranchFilterMode(tc.mode))
+			// A custom summarizer can advance past the request snapshot.
+			s.Events = append(s.Events, legacyClip("own", active),
+				legacyClip("child", active+"/leaf"), legacyClip("parent", "app"))
+			updated, err := SummarizeSession(ctx, &mockSummarizerWithTs{}, s, active, false)
+			require.NoError(t, err)
+			require.True(t, updated)
+			require.Equal(t, tc.want, s.Summaries[active].VideoRefs)
+		})
+	}
+}
+
 func TestVideoSummaryCascadeRespectsForceClean(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

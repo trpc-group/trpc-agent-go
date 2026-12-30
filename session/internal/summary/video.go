@@ -100,7 +100,7 @@ func coveredVideoSources(
 				// Only a separately generated full summary can cover branches
 				// excluded from the request, even if the event arrived later.
 				outside := requestCovered || i > through
-				if scope.FilterKey != "" && e.Version == event.CurrentVersion &&
+				if scope.FilterKey != "" &&
 					!messageprojection.MatchesBranch(e, scope.BranchFilterMode, scope.FilterKey) {
 					outside = end.FilterKey == ""
 				}

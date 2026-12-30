@@ -316,8 +316,10 @@ does not drop frames to fit the limit. The provider also limits decoded audio.
   attachment suppresses the summary reference and leaves the earlier read
   without a preceding source. Request construction can then fail. To keep
   the attachment in the session, use `BeforeModel` to place the single
-  reference before the first read in the request copy and name `v1` in
-  the follow-up text.
+  reference before the first read and name `v1` in the follow-up text.
+  Before removing or reordering attachments, use `slices.Clone` to copy
+  `args.Request.Messages` and each affected message's `ContentParts`.
+  Copying the messages alone can leave the parts shared with the session.
 - Ordinary size-based tool-result compaction keeps the client `AssetID`
   with the recovery placeholder. Explicit `ForceCleanToolNames` removes
   the whole result when the policy applies. It cannot revoke a reference

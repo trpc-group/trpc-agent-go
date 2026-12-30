@@ -2539,6 +2539,12 @@ the next request can fail before it is sent. To keep the original attachment,
 use `BeforeModel` to edit only the request copy. Place the single reference
 before the first read and name `v1` in the follow-up text.
 
+Before removing or reordering attachments, use `slices.Clone` to copy
+`args.Request.Messages` and each affected message's `ContentParts`.
+Copying the messages alone can leave the parts shared with the session.
+If you also need to change a field such as `part.Video.AssetID`, copy the
+`Video` struct first because the cloned parts still share that pointer.
+
 With `llmagent.WithLLMCallLimitFinalization` or
 `llmagent.WithToolIterationLimitFinalization`, the finalization request
 keeps the `video_read` declaration, references and available results.
