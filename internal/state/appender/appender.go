@@ -80,9 +80,30 @@ func Attach(inv *agent.Invocation, fn Appender) {
 
 type retainedAppenderKey struct{}
 
+type dedupeKeyCtxKey struct{}
+
 type retainedAppender struct {
 	inv *agent.Invocation
 	fn  Appender
+}
+
+// WithDedupeKey attaches a pre-plugin logical event ID to ctx so a Runner
+// appender can deduplicate consistently with Runner's event loop even when
+// plugins rewrite evt.ID or return a replacement event.
+func WithDedupeKey(ctx context.Context, key string) context.Context {
+	if ctx == nil || key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, dedupeKeyCtxKey{}, key)
+}
+
+// DedupeKey returns the logical deduplication key attached via WithDedupeKey.
+func DedupeKey(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	key, _ := ctx.Value(dedupeKeyCtxKey{}).(string)
+	return key
 }
 
 // Retain snapshots the invocation's currently attached appender into ctx so

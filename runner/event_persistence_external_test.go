@@ -1000,11 +1000,9 @@ func TestRunner_SameIDRetryQueuedInAgentEventChPersistsAtDeadline(t *testing.T) 
 	for _, mode := range []string{"fresh", "same"} {
 		t.Run(mode, func(t *testing.T) {
 			var attempts atomic.Int32
-			firstFailed := make(chan struct{})
 			secondToolDone := make(chan struct{})
 			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
 				if c.Event != nil && c.Event.IsToolResultResponse() && attempts.Add(1) == 1 {
-					close(firstFailed)
 					return errors.New("transient write failure")
 				}
 				return next()
@@ -1052,20 +1050,22 @@ func TestRunner_SameIDRetryQueuedInAgentEventChPersistsAtDeadline(t *testing.T) 
 			stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
 			require.NoError(t, err)
 
-			// Consume events until the first attempt fails so the 2nd model call
-			// runs, then stop reading stream so processedEventCh fills and the
+			// Drain call 1's events through the first (failed-persist) tool
+			// result so processedEventCh starts empty for call 2, then stop
+			// reading stream so call 2's chunks fill processedEventCh and the
 			// 2nd tool result stays buffered in loop.agentEventCh until deadline.
 		drainFirst:
 			for {
 				select {
-				case <-firstFailed:
-					break drainFirst
-				case _, ok := <-stream:
+				case ev, ok := <-stream:
 					if !ok {
 						break drainFirst
 					}
+					if ev != nil && ev.IsToolResultResponse() {
+						break drainFirst
+					}
 				case <-ctx.Done():
-					t.Fatal("first attempt never failed")
+					t.Fatal("first tool result never arrived on stream")
 				}
 			}
 
@@ -1279,4 +1279,211 @@ func TestRunner_DrainContinuesAfterSingleEventPanic(t *testing.T) {
 			require.Equal(t, []string{"gate", "good-1", "good-2"}, stored)
 		})
 	}
+}
+
+type extLateFlowCallsAgent struct {
+	agent.Agent
+	late     chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+	distinct bool
+}
+
+func (s *extLateFlowCallsAgent) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	out := make(chan *event.Event, 8)
+	var n atomic.Int32
+	work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		if n.Add(1) == 2 {
+			close(s.late)
+			select {
+			case <-s.release:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		return "result", nil
+	}, function.WithName("work"), function.WithDescription("Run work"))
+	req := &model.Request{Tools: map[string]tool.Tool{"work": work}}
+	proc := processor.NewFunctionCallResponseProcessor(false, nil)
+	go func() {
+		defer close(s.finished)
+		defer close(out)
+		for i := 0; i < 2; i++ {
+			id := "call-1"
+			if i == 1 && s.distinct {
+				id = "call-2"
+			}
+			msg := model.NewAssistantMessage("")
+			msg.ToolCalls = []model.ToolCall{{
+				ID:       id,
+				Type:     "function",
+				Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+			}}
+			rsp := &model.Response{Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}}
+			proc.ProcessResponse(ctx, inv, req, rsp, out)
+		}
+	}()
+	return out, nil
+}
+
+type extRewriteIDPlugin struct{ mode string }
+
+func (p *extRewriteIDPlugin) Name() string { return "r8-rewrite-ids" }
+
+func (p *extRewriteIDPlugin) Register(reg *plugin.Registry) {
+	reg.AfterToolMessages(func(_ context.Context, a *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		a.ToolResultEvent.ID = a.ToolResultEvent.Choices[0].Message.ToolID
+		return nil, nil
+	})
+	reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if !e.IsToolResultResponse() {
+			return e, nil
+		}
+		switch p.mode {
+		case "prefix":
+			e.ID = "public-" + e.ID
+		case "replacement":
+			return event.NewResponseEvent(e.InvocationID, e.Author, e.Response.Clone()), nil
+		case "distinct":
+			if e.ID == "call-1" {
+				e.ID = "call-2"
+			} else {
+				e.ID = "call-1"
+			}
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_FlowFallbackUsesOriginalLogicalDedupeKey verifies that Flow's
+// retained-appender deadline fallback deduplicates on the same pre-plugin
+// logical event ID as Runner's normal loop, avoiding both duplicate writes when
+// OnEvent rewrites/replaces IDs and false collisions under bijective ID swaps.
+func TestRunner_FlowFallbackUsesOriginalLogicalDedupeKey(t *testing.T) {
+	for _, mode := range []string{"unchanged", "prefix", "replacement", "distinct"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			var writes []string
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if c.Event.IsToolResultResponse() {
+					mu.Lock()
+					writes = append(writes, c.Event.ID)
+					mu.Unlock()
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			source := &extLateFlowCallsAgent{
+				Agent:    llmagent.New("worker"),
+				late:     make(chan struct{}),
+				release:  make(chan struct{}),
+				finished: make(chan struct{}),
+				distinct: mode == "distinct",
+			}
+			r := runner.NewRunner("app-r8-key", source, runner.WithSessionService(svc), runner.WithPlugins(&extRewriteIDPlugin{mode: mode}))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			select {
+			case <-source.late:
+			case <-ctx.Done():
+				t.Fatal("second tool did not start before deadline")
+			}
+			for range stream {
+			}
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			close(source.release)
+			select {
+			case <-source.finished:
+			case <-time.After(time.Second):
+				t.Fatal("late processor did not finish")
+			}
+
+			sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r8-key", UserID: "u", SessionID: "s"})
+			require.NoError(t, err)
+			var ids, tools []string
+			for _, e := range sess.Events {
+				if e.IsToolResultResponse() {
+					ids = append(ids, e.ID)
+					tools = append(tools, e.Choices[0].Message.ToolID)
+				}
+			}
+			if source.distinct {
+				require.Equal(t, []string{"call-1", "call-2"}, tools)
+				require.Equal(t, []string{"call-2", "call-1"}, ids)
+			} else {
+				require.Equal(t, []string{"call-1"}, tools)
+				mu.Lock()
+				require.Len(t, writes, 1)
+				mu.Unlock()
+			}
+		})
+	}
+}
+
+type extDuplicateAssistantAgent struct{ agent.Agent }
+
+func (a *extDuplicateAssistantAgent) Run(_ context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	ch := make(chan *event.Event, 2)
+	for i := 0; i < 2; i++ {
+		e := event.NewResponseEvent(inv.InvocationID, "worker", &model.Response{
+			ID:      "provider-response",
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("answer")}},
+		})
+		agent.InjectIntoEvent(inv, e)
+		ch <- e
+	}
+	close(ch)
+	return ch, nil
+}
+
+type extCanonicalAssistantIDPlugin struct{}
+
+func (*extCanonicalAssistantIDPlugin) Name() string { return "r8-canonical-assistant" }
+
+func (*extCanonicalAssistantIDPlugin) Register(reg *plugin.Registry) {
+	reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if e.Response != nil && e.Response.ID == "provider-response" {
+			e.ID = "assistant-" + e.Response.ID
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_NonToolCanonicalEventIDPreservesBaselineDedupe verifies that
+// non-tool assistant events canonicalized to a shared event ID by OnEvent
+// continue to deduplicate on their post-plugin ID as on main.
+func TestRunner_NonToolCanonicalEventIDPreservesBaselineDedupe(t *testing.T) {
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	r := runner.NewRunner(
+		"app-r8-assistant",
+		&extDuplicateAssistantAgent{llmagent.New("worker")},
+		runner.WithSessionService(svc),
+		runner.WithPlugins(&extCanonicalAssistantIDPlugin{}),
+	)
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+	for range ch {
+	}
+	require.NoError(t, ctx.Err())
+
+	sess, err := svc.GetSession(ctx, session.Key{AppName: "app-r8-assistant", UserID: "u", SessionID: "s"})
+	require.NoError(t, err)
+	var stored []string
+	for _, e := range sess.Events {
+		if e.ID == "assistant-provider-response" {
+			stored = append(stored, e.ID)
+		}
+	}
+	require.Len(t, stored, 1)
 }

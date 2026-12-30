@@ -1729,7 +1729,7 @@ func (r *runner) processSingleAgentEvent(
 		loop.invocation,
 		loop.sess,
 		persistSession,
-		originalID,
+		toolResultDedupeKey(originalID, origIsToolResult),
 		agentEvent,
 		loop.persistenceDeduper(),
 	)

@@ -77,6 +77,13 @@ func isPersistableToolResultEvent(evt *event.Event) bool {
 	return evt.Response == nil || !evt.Response.IsPartial
 }
 
+func toolResultDedupeKey(originalID string, isToolResult bool) string {
+	if !isToolResult {
+		return ""
+	}
+	return originalID
+}
+
 func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
 	if d == nil || eventID == "" {
 		return false
@@ -99,9 +106,13 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		if e == nil {
 			return nil
 		}
-		// Capture the original event ID before AppendEvent hooks can mutate
-		// e.ID in place so deduper.finish always settles the key that started.
-		eventID := e.ID
+		// Prefer the pre-plugin logical dedupe key when propagated by Flow
+		// deadline fallback; otherwise capture e.ID before AppendEvent hooks
+		// can mutate it in place so deduper.finish settles the started key.
+		eventID := appender.DedupeKey(ctx)
+		if eventID == "" {
+			eventID = e.ID
+		}
 		persisted := false
 		if deduper != nil && eventID != "" {
 			record, proceed := deduper.start(ctx, eventID)

@@ -125,3 +125,16 @@ func TestAppender_RetainSurvivesClearAndScopesToInvocation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 }
+
+func TestAppender_WithDedupeKey(t *testing.T) {
+	var nilCtx context.Context
+	require.Equal(t, "", DedupeKey(nilCtx))
+	require.Nil(t, WithDedupeKey(nilCtx, "k1"))
+
+	base := context.Background()
+	require.Equal(t, "", DedupeKey(base))
+	require.Equal(t, base, WithDedupeKey(base, ""))
+
+	withKey := WithDedupeKey(base, "logical-id-1")
+	require.Equal(t, "logical-id-1", DedupeKey(withKey))
+}
