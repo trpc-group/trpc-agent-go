@@ -109,7 +109,7 @@ func NewSearchTool() tool.CallableTool {
 			var window *session.EventWindow
 			if idx < searchExpandedHits && (!hybrid || !hasConflictingHit(results, idx)) {
 				window = searchResultWindow(ctx, windowSvc, result, idx)
-				if hybrid && hasConflictingAnchor(window, &result.Event) {
+				if hybrid && hasConflictingAnchor(window, &results[idx].Event) {
 					window = nil
 				}
 			}
@@ -897,7 +897,7 @@ func filterCurrentHiddenResults(
 	defer sess.EventMu.RUnlock()
 	end := eventPrefixLen(sess.Events, boundary.LastEventID, boundary.CutoffTime())
 	filtered := make([]session.EventSearchResult, 0, len(results))
-	for _, result := range results {
+	for idx, result := range results {
 		if end == 0 {
 			if summaryBoundaryContainsEvent(boundary, result.EventCreatedAt) {
 				filtered = append(filtered, result)
@@ -912,7 +912,7 @@ func filterCurrentHiddenResults(
 		shared := eventPrefixLen(sess.Events[end:], id, time.Time{}) > 0
 		for i := range sess.Events[:end] {
 			evt := &sess.Events[i]
-			if evt.ID == id && (!shared || sameSearchEvent(&result.Event, evt)) {
+			if evt.ID == id && (!shared || sameSearchEvent(&results[idx].Event, evt)) {
 				filtered = append(filtered, result)
 				break
 			}
