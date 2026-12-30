@@ -2909,7 +2909,9 @@ func (r *runner) applyEventPluginsCoordinated(
 		if cachedSnap != nil {
 			return cachedSnap, nil
 		}
-		if err == nil {
+		if err == nil ||
+			errors.Is(err, errEventAlreadyPersisted) ||
+			errors.Is(err, errPersistenceAlreadyAttempted) {
 			return nil, nil
 		}
 		return nil, err

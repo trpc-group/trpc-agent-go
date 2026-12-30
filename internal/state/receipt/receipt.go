@@ -277,8 +277,10 @@ func (t *Tracker) closedContext() context.Context {
 }
 
 // EmitAndWait registers a receipt waiter for evt, sends evt onto out, and waits
-// in two phases until Runner acknowledges completion, the Run context ends, the
-// tracker closes, or the post-Claim processing timeout expires.
+// in two phases until Runner acknowledges completion, an external wrapper
+// signals the public Invocation.NotifyCompletion notice channel, the Run
+// context ends, the tracker closes, or the post-Claim processing timeout
+// expires.
 func (t *Tracker) EmitAndWait(
 	ctx context.Context,
 	inv *agent.Invocation,
@@ -303,6 +305,11 @@ func (t *Tracker) EmitAndWait(
 	}
 	defer t.unregister(eventID, w)
 
+	var noticeCh chan any
+	if inv != nil && eventID != "" {
+		noticeCh = inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(eventID))
+	}
+
 	closeCtx := t.closedContext()
 	if err := emitWithClose(ctx, closeCtx, out, evt); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -313,15 +320,29 @@ func (t *Tracker) EmitAndWait(
 
 	// Phase 1: wait for Runner to claim the event (or settle immediately)
 	// without charging the processing timeout while a slow client stalls an
-	// earlier event on Runner's output channel.
+	// earlier event on Runner's output channel. Also listen to the public
+	// Invocation notice channel so custom Agent wrappers that consume events
+	// locally and call inv.NotifyCompletion remain compatible.
 	select {
 	case <-w.done:
 		return t.waiterOutcome(ctx, w)
+	case <-noticeCh:
+		return t.noticeOutcome(ctx, w)
 	case <-w.claimed:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
+	return t.waitPhase2(ctx, eventID, w, noticeCh, processingTimeout)
+}
+
+func (t *Tracker) waitPhase2(
+	ctx context.Context,
+	eventID string,
+	w *waiter,
+	noticeCh <-chan any,
+	processingTimeout time.Duration,
+) error {
 	// Phase 2: Runner claimed the event; enforce processingTimeout if positive.
 	// When ctx already has a real cancellation channel with a deadline at or
 	// before processingTimeout, rely on <-ctx.Done() directly instead of a
@@ -331,6 +352,8 @@ func (t *Tracker) EmitAndWait(
 		select {
 		case <-w.done:
 			return t.waiterOutcome(ctx, w)
+		case <-noticeCh:
+			return t.noticeOutcome(ctx, w)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -340,6 +363,8 @@ func (t *Tracker) EmitAndWait(
 	select {
 	case <-w.done:
 		return t.waiterOutcome(ctx, w)
+	case <-noticeCh:
+		return t.noticeOutcome(ctx, w)
 	case <-timer.C:
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -368,6 +393,32 @@ func (t *Tracker) waiterOutcome(ctx context.Context, w *waiter) error {
 		}
 	}
 	return err
+}
+
+// noticeOutcome resolves a wakeup from Invocation.NotifyCompletion.
+// When Runner exits or hits deadline it calls receipt.Clear (marking the
+// tracker closed and settling pending waiters with an error) before
+// CleanupNotice closes notice channels; honoring settled/closed prevents
+// CleanupNotice from being misclassified as a nil success.
+func (t *Tracker) noticeOutcome(ctx context.Context, w *waiter) error {
+	t.mu.Lock()
+	settled := w.settled
+	closed := t.closed
+	closeErr := t.closeErr
+	t.mu.Unlock()
+	if settled {
+		return t.waiterOutcome(ctx, w)
+	}
+	if closed {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return ErrTrackerClosed
+	}
+	return nil
 }
 
 func emitWithClose(

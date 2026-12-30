@@ -243,4 +243,67 @@ func TestTracker_CloseUnblocksBlockedEmitAndWaiters(t *testing.T) {
 		t2.Close(customErr)
 		require.ErrorIs(t, <-done2, customErr)
 	})
+
+	t.Run("public_notify_completion_unblocks_and_ignores_cleanup_after_close", func(t *testing.T) {
+		// Phase 1 wakeup via public Invocation.NotifyCompletion without Claim/Acknowledge.
+		t1 := NewTracker()
+		inv1 := agent.NewInvocation(agent.WithInvocationID("inv-notice-p1"))
+		out1 := make(chan *event.Event, 1)
+		evt1 := event.New("inv-notice-p1", "a")
+		done1 := make(chan error, 1)
+		go func() {
+			done1 <- t1.EmitAndWait(context.Background(), inv1, out1, evt1, time.Second)
+		}()
+		got1 := <-out1
+		require.NoError(t, inv1.NotifyCompletion(context.Background(), agent.GetAppendEventNoticeKey(got1.ID)))
+		require.NoError(t, <-done1)
+
+		// Phase 2 wakeup via public Invocation.NotifyCompletion (both timer and no-timeout).
+		for _, timeout := range []time.Duration{0, time.Second} {
+			t2 := NewTracker()
+			inv2 := agent.NewInvocation(agent.WithInvocationID("inv-notice-p2"))
+			out2 := make(chan *event.Event, 1)
+			evt2 := event.New("inv-notice-p2", "a")
+			done2 := make(chan error, 1)
+			go func() {
+				done2 <- t2.EmitAndWait(context.Background(), inv2, out2, evt2, timeout)
+			}()
+			got2 := <-out2
+			require.True(t, t2.Claim(got2.ID))
+			require.NoError(t, inv2.NotifyCompletion(context.Background(), agent.GetAppendEventNoticeKey(got2.ID)))
+			require.NoError(t, <-done2)
+		}
+
+		// Close followed by CleanupNotice must never return nil success.
+		for i := 0; i < 40; i++ {
+			t3 := NewTracker()
+			inv3 := agent.NewInvocation(agent.WithInvocationID("inv-cleanup"))
+			out3 := make(chan *event.Event, 1)
+			evt3 := event.New("inv-cleanup", "a")
+			ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+			done3 := make(chan error, 1)
+			go func() {
+				done3 <- t3.EmitAndWait(ctx3, inv3, out3, evt3, time.Second)
+			}()
+			<-out3
+			t3.Close(ErrTrackerClosed)
+			inv3.CleanupNotice(ctx3)
+			err3 := <-done3
+			cancel3()
+			require.ErrorIs(t, err3, ErrTrackerClosed)
+		}
+
+		// noticeOutcome direct edge cases when tracker is closed with unsettled waiter.
+		t4 := NewTracker()
+		wUnsettled := &waiter{done: make(chan struct{}), claimed: make(chan struct{})}
+		t4.Close(nil)
+		require.ErrorIs(t, t4.noticeOutcome(context.Background(), wUnsettled), ErrTrackerClosed)
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, t4.noticeOutcome(canceledCtx, wUnsettled), context.Canceled)
+		t5 := NewTracker()
+		customErr := errors.New("tracker closed custom")
+		t5.Close(customErr)
+		require.ErrorIs(t, t5.noticeOutcome(context.Background(), wUnsettled), customErr)
+	})
 }

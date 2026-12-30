@@ -666,3 +666,167 @@ func TestRunner_DeadlineRoutingMetadataConsistentAcrossFlowAndRunner(t *testing.
 		})
 	}
 }
+
+type localToolSinkWrapper struct {
+	agent.Agent
+	notified chan error
+	done     chan struct{}
+}
+
+func (a *localToolSinkWrapper) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	src, err := a.Agent.Run(ctx, inv)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan *event.Event, 16)
+	go func() {
+		defer close(a.done)
+		defer close(out)
+		for e := range src {
+			if e.IsToolResultResponse() && e.RequiresCompletion {
+				id := e.ID
+				err := inv.SessionService.AppendEvent(ctx, inv.Session, e)
+				if err == nil {
+					err = inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(id))
+				}
+				a.notified <- err
+				continue
+			}
+			select {
+			case out <- e:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// TestRunner_PublicNotifyCompletionUnblocksCustomWrapper verifies that the
+// two-phase Receipt tracker remains compatible with the public
+// Invocation.NotifyCompletion protocol when a custom Agent wrapper consumes and
+// persists tool results locally (with or without a Run deadline).
+func TestRunner_PublicNotifyCompletionUnblocksCustomWrapper(t *testing.T) {
+	for _, mode := range []string{"forward", "local-deadline", "local-no-deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+
+			var ag agent.Agent = extSingleToolAgent(t, 0)
+			wrapper := &localToolSinkWrapper{
+				Agent:    ag,
+				notified: make(chan error, 2),
+				done:     make(chan struct{}),
+			}
+			if mode != "forward" {
+				ag = wrapper
+			}
+			r := runner.NewRunner("app-public-notice", ag, runner.WithSessionService(svc))
+			defer r.Close()
+
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			if mode == "local-no-deadline" {
+				ctx, cancel = context.WithCancel(context.Background())
+				watchdog := time.AfterFunc(3*time.Second, cancel)
+				defer watchdog.Stop()
+			} else {
+				ctx, cancel = context.WithTimeout(context.Background(), 550*time.Millisecond)
+			}
+			defer cancel()
+
+			stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			var final string
+			for e := range stream {
+				if e.Response != nil && len(e.Choices) > 0 && e.Choices[0].Message.Content == "done" {
+					final = "done"
+				}
+			}
+			if mode != "forward" {
+				select {
+				case notifyErr := <-wrapper.notified:
+					require.NoError(t, notifyErr)
+				case <-time.After(time.Second):
+					t.Fatal("wrapper did not notify completion")
+				}
+				select {
+				case <-wrapper.done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("wrapper producer was not released")
+				}
+			}
+			events := extToolHistory(t, svc, "app-public-notice", "u", "s", "call")
+			require.Equal(t, "done", final)
+			require.NoError(t, ctx.Err())
+			require.Len(t, events, 1)
+		})
+	}
+}
+
+type extRedeliveryAgent struct{ agent.Agent }
+
+func (a *extRedeliveryAgent) Run(_ context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	out := make(chan *event.Event, 2)
+	for i := 0; i < 2; i++ {
+		ev := event.NewResponseEvent(inv.InvocationID, "worker", &model.Response{
+			Object:  model.ObjectTypeToolResponse,
+			Choices: []model.Choice{{Message: model.NewToolMessage("call", "work", "private")}},
+		})
+		ev.ID = "same-logical-event"
+		ev.RequiresCompletion = true
+		agent.InjectIntoEvent(inv, ev)
+		out <- ev
+	}
+	close(out)
+	return out, nil
+}
+
+// TestRunner_RedeliveredPersistedEventNeverExposesUnhookedContent verifies that
+// redelivering an already-persisted logical tool-result event neither re-runs
+// OnEvent to fabricate a new unpersisted public ID nor forwards content that
+// bypassed AppendEventHook redaction.
+func TestRunner_RedeliveredPersistedEventNeverExposesUnhookedContent(t *testing.T) {
+	var pluginCalls, writes atomic.Int32
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if c.Event.IsToolResultResponse() {
+			writes.Add(1)
+			c.Event.Choices[0].Message.Content = "masked"
+		}
+		return next()
+	}))
+	defer svc.Close()
+
+	plug := &extPersistPlugin{
+		name: "assign-public-id",
+		fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e.IsToolResultResponse() {
+				e.ID = fmt.Sprintf("public-%d", pluginCalls.Add(1))
+			}
+			return e, nil
+		},
+	}
+
+	r := runner.NewRunner("app-r4-redeliver", &extRedeliveryAgent{extSingleToolAgent(t, 0)}, runner.WithSessionService(svc), runner.WithPlugins(plug))
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+	var client, stored []string
+	for e := range stream {
+		if e.IsToolResultResponse() {
+			client = append(client, e.ID+"/"+e.Choices[0].Message.Content)
+		}
+	}
+	for _, e := range extToolHistory(t, svc, "app-r4-redeliver", "u", "s", "call") {
+		stored = append(stored, e.ID+"/"+e.Choices[0].Message.Content)
+	}
+	require.EqualValues(t, 1, pluginCalls.Load())
+	require.EqualValues(t, 1, writes.Load())
+	require.Equal(t, []string{"public-1/masked"}, stored)
+	require.Equal(t, []string{"public-1/masked"}, client)
+}

@@ -84,9 +84,10 @@ func (d *eventPersistenceDeduper) claimPluginForFallback(
 // persisted or attempted without an active plugin record returns immediately
 // so fallback never re-runs OnEvent. For Runner callers (forFallback=false),
 // an active/cached snapshot is reused (including snapshots retained after an
-// earlier agent sub-deadline fallback), while a redelivered event whose prior
-// plugin record was already cleaned up runs OnEvent normally so redactions are
-// never bypassed.
+// earlier agent sub-deadline fallback); if a logical event has already been
+// persisted (or fallback-attempted) and its plugin record was already consumed
+// and deleted, redelivery is suppressed without re-running OnEvent or exposing
+// unhooked raw content, while normal-loop persistence failures remain retryable.
 func (d *eventPersistenceDeduper) claimPlugin(
 	ctx context.Context,
 	logicalID string,
@@ -129,15 +130,18 @@ func (d *eventPersistenceDeduper) claimPlugin(
 			}
 			continue
 		}
+		if d.isPersistedLocked(logicalID) {
+			d.mu.Unlock()
+			return nil, false, nil, errEventAlreadyPersisted
+		}
 		if forFallback {
-			if d.isPersistedLocked(logicalID) {
-				d.mu.Unlock()
-				return nil, false, nil, errEventAlreadyPersisted
-			}
 			if d.attempted[logicalID] {
 				d.mu.Unlock()
 				return nil, false, nil, errPersistenceAlreadyAttempted
 			}
+		} else if d.fallbackAttempted[logicalID] {
+			d.mu.Unlock()
+			return nil, false, nil, errPersistenceAlreadyAttempted
 		}
 		rec = &pluginCoordRecord{
 			stage: pluginInFlight,

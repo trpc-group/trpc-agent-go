@@ -855,6 +855,14 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	refreshed := d.finishRunnerPluginRecord("ev-2", ev, true)
 	require.Equal(t, "updated-by-hook", refreshed.Choices[0].Message.Content)
 	require.NotContains(t, d.plugins, "ev-2")
+	// Redelivery after persistence + record cleanup suppresses duplicate forwarding.
+	gotRedeliver, err := r.applyEventPluginsCoordinated(context.Background(), loop, ev, "ev-2", false, false, false)
+	require.NoError(t, err)
+	require.Nil(t, gotRedeliver)
+	// Redelivery after fallbackAttempted + record cleanup also suppresses duplicate forwarding.
+	gotFBFailRedeliver, err := r.applyEventPluginsCoordinated(context.Background(), loop, ev, "ev-fb-failed", false, false, false)
+	require.NoError(t, err)
+	require.Nil(t, gotFBFailRedeliver)
 	// Suppressed nil snapshot returns (nil, nil).
 	rSupp, _, _, _ := d.claimPluginForRunner(context.Background(), "ev-supp")
 	d.finishPlugin("ev-supp", rSupp, nil)
@@ -1103,11 +1111,12 @@ func TestRunner_RedeliveredToolResultNeverBypassesPluginRedaction(t *testing.T) 
 			}
 			if mode == "retry" {
 				require.Equal(t, []string{"masked", "masked"}, attempts)
+				require.Equal(t, []string{"masked", "masked"}, client)
 			} else {
 				require.Equal(t, []string{"masked"}, attempts)
+				require.Equal(t, []string{"masked"}, client)
 			}
 			require.NotContains(t, client, "private")
-			require.Equal(t, []string{"masked", "masked"}, client)
 		})
 	}
 }
