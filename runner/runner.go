@@ -1372,8 +1372,14 @@ type eventPersistenceDeduper struct {
 	// record marks an event that was persisted successfully.
 	records map[string]*eventPersistenceRecord
 	// attempted marks logical event IDs that have already initiated
-	// SessionService.AppendEvent at least once.
+	// SessionService.AppendEvent at least once (from either normal or fallback
+	// paths), so deadline fallback stays at-most-once.
 	attempted map[string]bool
+	// fallbackAttempted marks logical event IDs for which deadline fallback
+	// already initiated SessionService.AppendEvent, so Runner's normal loop
+	// will not issue a second AppendEvent if fallback returned an error after
+	// storage committed.
+	fallbackAttempted map[string]bool
 	// plugins coordinates single-flight OnEvent plugin execution and snapshot
 	// reuse between Runner's normal event loop and detached deadline fallback.
 	plugins map[string]*pluginCoordRecord
@@ -1410,6 +1416,10 @@ func (d *eventPersistenceDeduper) start(
 		}
 		record, ok := d.records[eventID]
 		if !ok {
+			if d.fallbackAttempted[eventID] {
+				d.mu.Unlock()
+				return nil, false
+			}
 			record = &eventPersistenceRecord{}
 			d.records[eventID] = record
 			d.mu.Unlock()
@@ -1671,7 +1681,7 @@ func (r *runner) processSingleAgentEvent(
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
-	agentEvent = r.applyEventPluginsCoordinated(
+	agentEvent, err = r.applyEventPluginsCoordinated(
 		ctx,
 		loop,
 		agentEvent,
@@ -1680,17 +1690,21 @@ func (r *runner) processSingleAgentEvent(
 		toolResultRoundIncomplete,
 		traceDetails,
 	)
+	if err != nil {
+		return err
+	}
 	if agentEvent == nil {
 		return nil
 	}
 	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
 	if shouldHandOffToolResultAtDeadline(ctx, loop.invocation, origRequiresCompletion, origIsToolResult) {
-		// Run deadline expired before SessionService.AppendEvent started.
-		// Explicitly settle the receipt with ctx.Err() (never nil) before
-		// returning so Flow deterministically enters the bounded WithoutCancel
-		// deadline fallback and reuses the cached post-plugin snapshot.
-		receipt.Acknowledge(loop.invocation, originalID, ctx.Err())
-		return ctx.Err()
+		return r.handleToolResultDeadlineHandoff(
+			ctx,
+			loop,
+			persistSession,
+			agentEvent,
+			originalID,
+		)
 	}
 	agentEvent = errorEventWithContent(agentEvent)
 	excludeRootCompletion := shouldExcludeRootCompletion(
@@ -1711,10 +1725,12 @@ func (r *runner) processSingleAgentEvent(
 	}
 	r.markCompletionSnapshotOnly(loop, agentEvent)
 	if shouldSuppressGraphCompletionEvent(loop, agentEvent) {
+		loop.persistenceDeduper().deletePluginRecord(originalID)
 		loop.recordTransferReply(transfer, agentEvent, false)
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
+		loop.persistenceDeduper().deletePluginRecord(originalID)
 		notifyEventCompletion(ctx, loop.invocation, originalID, origRequiresCompletion, agentEvent)
 		return nil
 	}
@@ -1732,7 +1748,7 @@ func (r *runner) processSingleAgentEvent(
 		originalID,
 		deduper,
 	)
-	deduper.releasePluginSnapshot(originalID)
+	agentEvent = deduper.finishRunnerPluginRecord(originalID, agentEvent, !persisted)
 	if !excludeRootCompletion {
 		r.recordPersistedAssistantEvent(
 			loop,
@@ -2872,26 +2888,27 @@ func (r *runner) applyEventPluginsCoordinated(
 	hasToolResultRoundMarker bool,
 	toolResultRoundIncomplete bool,
 	traceDetails bool,
-) *event.Event {
+) (*event.Event, error) {
 	deduper := loop.sharedPersistedEvents
 	if deduper == nil || originalID == "" ||
+		(agentEvent.Response != nil && agentEvent.Response.IsPartial) ||
 		(!agentEvent.RequiresCompletion && !agentEvent.IsToolResultResponse()) {
 		return r.applyEventPluginsWithLatencySpan(
 			ctx,
 			loop.invocation,
 			agentEvent,
 			traceDetails,
-		)
+		), nil
 	}
-	rec, owner, cachedSnap, err := deduper.claimPlugin(ctx, originalID)
+	rec, owner, cachedSnap, err := deduper.claimPluginForRunner(ctx, originalID)
 	if !owner {
 		if cachedSnap != nil {
-			return cachedSnap
+			return cachedSnap, nil
 		}
-		if errors.Is(err, errEventAlreadyPersisted) {
-			return agentEvent
+		if err == nil {
+			return nil, nil
 		}
-		return agentEvent
+		return nil, err
 	}
 	finished := false
 	defer func() {
@@ -2910,7 +2927,7 @@ func (r *runner) applyEventPluginsCoordinated(
 	}
 	deduper.finishPlugin(originalID, rec, updated)
 	finished = true
-	return updated
+	return updated, nil
 }
 
 // handleEventPersistence appends qualifying events to the session and triggers

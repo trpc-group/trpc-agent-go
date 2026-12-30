@@ -13,6 +13,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -20,8 +21,11 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
+	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
+
+const deadlineToolPersistTimeout = time.Second
 
 type pluginStage uint8
 
@@ -59,16 +63,34 @@ func cloneEventPreservingID(evt *event.Event) *event.Event {
 	return cloned
 }
 
+func (d *eventPersistenceDeduper) claimPluginForRunner(
+	ctx context.Context,
+	logicalID string,
+) (*pluginCoordRecord, bool, *event.Event, error) {
+	return d.claimPlugin(ctx, logicalID, false)
+}
+
+func (d *eventPersistenceDeduper) claimPluginForFallback(
+	ctx context.Context,
+	logicalID string,
+) (*pluginCoordRecord, bool, *event.Event, error) {
+	return d.claimPlugin(ctx, logicalID, true)
+}
+
 // claimPlugin ensures OnEvent plugins execute at most once per logical event ID
-// across Runner's normal event loop and deadline fallback persistence. When a
-// post-plugin snapshot is still retained for an already-persisted event (for
-// example, when an agent sub-deadline persisted the fallback before Runner
-// consumed the queued event), claimPlugin returns both that snapshot and
-// errEventAlreadyPersisted so Runner forwards the redacted/transformed event
-// to clients while fallback callers return immediately without re-writing.
+// across Runner's normal event loop and deadline fallback persistence.
+//
+// For fallback callers (forFallback=true), an event that has already been
+// persisted or attempted without an active plugin record returns immediately
+// so fallback never re-runs OnEvent. For Runner callers (forFallback=false),
+// an active/cached snapshot is reused (including snapshots retained after an
+// earlier agent sub-deadline fallback), while a redelivered event whose prior
+// plugin record was already cleaned up runs OnEvent normally so redactions are
+// never bypassed.
 func (d *eventPersistenceDeduper) claimPlugin(
 	ctx context.Context,
 	logicalID string,
+	forFallback bool,
 ) (rec *pluginCoordRecord, owner bool, snapshot *event.Event, err error) {
 	if d == nil || logicalID == "" {
 		return nil, true, nil, nil
@@ -91,7 +113,10 @@ func (d *eventPersistenceDeduper) claimPlugin(
 					return nil, false, snap, errEventAlreadyPersisted
 				}
 				if snap == nil {
-					return nil, false, nil, errPersistenceAlreadyAttempted
+					if forFallback {
+						return nil, false, nil, errPersistenceAlreadyAttempted
+					}
+					return nil, false, nil, nil
 				}
 				return nil, false, snap, nil
 			}
@@ -104,9 +129,15 @@ func (d *eventPersistenceDeduper) claimPlugin(
 			}
 			continue
 		}
-		if d.isPersistedLocked(logicalID) {
-			d.mu.Unlock()
-			return nil, false, nil, errEventAlreadyPersisted
+		if forFallback {
+			if d.isPersistedLocked(logicalID) {
+				d.mu.Unlock()
+				return nil, false, nil, errEventAlreadyPersisted
+			}
+			if d.attempted[logicalID] {
+				d.mu.Unlock()
+				return nil, false, nil, errPersistenceAlreadyAttempted
+			}
 		}
 		rec = &pluginCoordRecord{
 			stage: pluginInFlight,
@@ -136,15 +167,58 @@ func (d *eventPersistenceDeduper) finishPlugin(
 	close(rec.done)
 }
 
-func (d *eventPersistenceDeduper) releasePluginSnapshot(logicalID string) {
+func (d *eventPersistenceDeduper) updatePluginSnapshot(
+	logicalID string,
+	snapshot *event.Event,
+) {
 	if d == nil || logicalID == "" {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if rec := d.plugins[logicalID]; rec != nil {
-		rec.snapshot = nil
+	if rec := d.plugins[logicalID]; rec != nil && rec.stage == pluginDone {
+		rec.snapshot = cloneEventPreservingID(snapshot)
 	}
+}
+
+func (d *eventPersistenceDeduper) deletePluginRecord(logicalID string) {
+	if d == nil || logicalID == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.plugins, logicalID)
+}
+
+// finishRunnerPluginRecord deletes the plugin coordination entry for logicalID
+// after Runner finishes handling the event. When Runner did not perform a fresh
+// write because fallback already persisted or attempted this event, it returns
+// the latest cached snapshot (including any in-place AppendEventHook edits) so
+// clients observe the exact event content stored in Session.
+func (d *eventPersistenceDeduper) finishRunnerPluginRecord(
+	logicalID string,
+	current *event.Event,
+	preferCachedSnapshot bool,
+) *event.Event {
+	if d == nil || logicalID == "" {
+		return current
+	}
+	d.mu.Lock()
+	rec := d.plugins[logicalID]
+	delete(d.plugins, logicalID)
+	var snap *event.Event
+	if preferCachedSnapshot &&
+		rec != nil &&
+		rec.stage == pluginDone &&
+		rec.snapshot != nil &&
+		(d.isPersistedLocked(logicalID) || d.fallbackAttempted[logicalID]) {
+		snap = cloneEventPreservingID(rec.snapshot)
+	}
+	d.mu.Unlock()
+	if snap != nil {
+		return snap
+	}
+	return current
 }
 
 func (d *eventPersistenceDeduper) isPersistedLocked(eventID string) bool {
@@ -162,6 +236,15 @@ func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.isPersistedLocked(eventID)
+}
+
+func (d *eventPersistenceDeduper) isFallbackAttempted(eventID string) bool {
+	if d == nil || eventID == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.fallbackAttempted[eventID]
 }
 
 func (d *eventPersistenceDeduper) markAttempted(eventID string) {
@@ -242,6 +325,9 @@ func (d *eventPersistenceDeduper) startFallback(
 		if d.attempted == nil {
 			d.attempted = make(map[string]bool)
 		}
+		if d.fallbackAttempted == nil {
+			d.fallbackAttempted = make(map[string]bool)
+		}
 		existing, ok := d.records[logicalID]
 		if ok {
 			if existing == nil {
@@ -267,6 +353,7 @@ func (d *eventPersistenceDeduper) startFallback(
 		record = &eventPersistenceRecord{}
 		d.records[logicalID] = record
 		d.attempted[logicalID] = true
+		d.fallbackAttempted[logicalID] = true
 		d.mu.Unlock()
 		return record, true, false, nil
 	}
@@ -296,18 +383,24 @@ func (r *runner) appendViaSessionAppender(
 	e *event.Event,
 	deduper *eventPersistenceDeduper,
 ) (err error) {
-	if deduper != nil && e.ID != "" {
-		record, proceed := deduper.start(ctx, e.ID)
+	// Capture the original event ID before AppendEvent hooks can mutate e.ID
+	// in place so deduper.finish always settles the exact key that started.
+	eventID := e.ID
+	if deduper != nil && eventID != "" {
+		record, proceed := deduper.start(ctx, eventID)
 		if !proceed {
-			if deduper.isPersisted(e.ID) {
+			if deduper.isPersisted(eventID) {
 				return nil
+			}
+			if deduper.isFallbackAttempted(eventID) {
+				return errPersistenceAlreadyAttempted
 			}
 			return ctx.Err()
 		}
-		deduper.markAttempted(e.ID)
+		deduper.markAttempted(eventID)
 		if record != nil {
 			defer func() {
-				deduper.finish(e.ID, record, err == nil)
+				deduper.finish(eventID, record, err == nil)
 			}()
 		}
 	}
@@ -349,7 +442,7 @@ func (r *runner) persistDeadlineFallbackEvent(
 		parentMetadata = &pm
 	}
 
-	rec, owner, cachedSnap, err := deduper.claimPlugin(ctx, logicalID)
+	rec, owner, cachedSnap, err := deduper.claimPluginForFallback(ctx, logicalID)
 	if errors.Is(err, errEventAlreadyPersisted) {
 		return nil
 	}
@@ -421,6 +514,10 @@ func (r *runner) persistDeadlineFallbackEvent(
 	)
 	appendErr := r.sessionService.AppendEvent(appendCtx, persistSession, processed)
 	finishRunnerLatencySpan(appendSpan, appendStarted, appendErr)
+	// Refresh the cached post-plugin snapshot with any in-place AppendEventHook
+	// mutations before deduper.finish unblocks Runner's normal loop so clients
+	// observe the same event content stored in Session.
+	deduper.updatePluginSnapshot(logicalID, processed)
 	if appendErr != nil {
 		return appendErr
 	}
@@ -482,6 +579,63 @@ func shouldHandOffToolResultAtDeadline(
 		origRequiresCompletion &&
 		origIsToolResult &&
 		receipt.IsAttached(invocation)
+}
+
+// handleToolResultDeadlineHandoff settles the receipt with ctx.Err() (never
+// nil) and coordinates bounded WithoutCancel persistence through the shared
+// deduper. If Flow's deadline fallback already persisted or claimed the write,
+// this is a no-op; if a slow OnEvent plugin outlived Flow's fallback wait
+// budget, Runner completes the single bounded write before returning ctx.Err().
+func (r *runner) handleToolResultDeadlineHandoff(
+	ctx context.Context,
+	loop *eventLoopContext,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	originalID string,
+) error {
+	deadlineErr := ctx.Err()
+	receipt.Acknowledge(loop.invocation, originalID, deadlineErr)
+	agentEvent = errorEventWithContent(agentEvent)
+	if persistSession == nil && loop != nil {
+		persistSession = loop.sess
+	}
+	if r.sessionService == nil || persistSession == nil || !r.shouldPersistEvent(agentEvent) {
+		return deadlineErr
+	}
+	deduper := loop.persistenceDeduper()
+	persistCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		deadlineToolPersistTimeout,
+	)
+	defer cancel()
+	persistRec, proceed, alreadyPersisted, err := deduper.startFallback(persistCtx, originalID)
+	if alreadyPersisted || err != nil || !proceed {
+		deduper.deletePluginRecord(originalID)
+		return deadlineErr
+	}
+	persisted := false
+	defer func() {
+		deduper.finish(originalID, persistRec, persisted)
+		deduper.deletePluginRecord(originalID)
+	}()
+	appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
+		persistCtx,
+		loop.invocation,
+		runnerLatencySpanPersistEvent,
+		runnerEventAttrs(agentEvent)...,
+	)
+	appendErr := r.sessionService.AppendEvent(appendCtx, persistSession, agentEvent)
+	finishRunnerLatencySpan(appendSpan, appendStarted, appendErr)
+	if appendErr != nil {
+		log.ErrorfContext(
+			persistCtx,
+			"Failed to persist handed-off tool result at deadline: %v",
+			appendErr,
+		)
+		return deadlineErr
+	}
+	persisted = true
+	return deadlineErr
 }
 
 func notifyEventCompletion(

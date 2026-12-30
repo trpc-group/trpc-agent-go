@@ -725,10 +725,25 @@ func emitFunctionResponseEventAndWait(
 	if !appender.IsAttached(invocation) {
 		return functionResponseEvent, nil
 	}
+	return waitLegacyNoticeCompletion(
+		ctx,
+		persistCtx,
+		invocation,
+		functionResponseEvent,
+		deadlineEvent,
+	)
+}
 
+func waitLegacyNoticeCompletion(
+	ctx context.Context,
+	persistCtx context.Context,
+	invocation *agent.Invocation,
+	functionResponseEvent *event.Event,
+	deadlineEvent *event.Event,
+) (*event.Event, error) {
 	completionID :=
 		agent.GetAppendEventNoticeKey(functionResponseEvent.ID)
-	timeout := funcRespWaitTimeout(ctx)
+	timeout := legacyNoticeWaitTimeout(ctx)
 	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		// Only run post-notice deadline fallback when Runner's deduplicated
@@ -761,6 +776,17 @@ func emitFunctionResponseEventAndWait(
 		)
 	}
 	return functionResponseEvent, nil
+}
+
+func legacyNoticeWaitTimeout(ctx context.Context) time.Duration {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		// Rely solely on ctx.Done() when ctx already carries a deadline so an
+		// independent time.After(time.Until(deadline)) timer inside
+		// AddNoticeChannelAndWait cannot fire ahead of ctx.Done() and skip
+		// deadline fallback.
+		return agent.WaitNoticeWithoutTimeout
+	}
+	return funcRespCompletionTimeout
 }
 
 func (p *FunctionCallResponseProcessor) shouldEmitToolResultEventPerToolCall(
