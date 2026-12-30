@@ -486,6 +486,7 @@ agent := llmagent.New(
 |--------|------|
 | `llmagent.WithMaxLLMCalls(n)` | 限制每次调用的 LLM 调用次数上限。当 `n > 0` 时生效，`n <= 0` 时不限制（默认）。 |
 | `llmagent.WithMaxToolIterations(n)` | 限制每次调用的工具迭代次数上限。当 `n > 0` 时生效，`n <= 0` 时不限制（默认）。 |
+| `llmagent.WithMaxToolCallsPerResponse(n)` | 在派发工具和持久化之前拒绝工具调用数超过 `n` 的模型响应。当 `n > 0` 时生效，`n <= 0` 时不限制（默认）。 |
 | `llmagent.WithLLMCallLimitFinalization(instruction)` | 将 `WithMaxLLMCalls` 允许的最后一次调用用于不带工具的最终回复。 |
 | `llmagent.WithToolIterationLimitFinalization(instruction)` | 在 `WithMaxToolIterations` 允许的最后一轮完全由框架执行的工具调用之后请求一次不带工具的最终回复，前提是当前 invocation 和 LLM 调用预算仍允许下一次调用。 |
 
@@ -521,6 +522,7 @@ agent := llmagent.New(
 - 如果两个收尾策略在同一次 LLM 调用上同时满足条件，优先使用 LLM 上限对应的 instruction。
 - 两个限制相互独立，可以单独使用或组合使用。
 - 这些限制是每次调用级别的，不同的 `runner.Run()` 调用会各自独立计数。
+- `WithMaxToolCallsPerResponse` 会统计所有 response choice 以及 message/delta 字段中的工具调用。超过上限的完整响应会被替换成一条 `flow_error` 事件，不会执行工具，也不会持久化超大的原始响应。流式 partial 响应会等完整响应到达后再检查。
 - `(*agent.Invocation).ToolIterationCount()` 提供工具迭代上限执行计数器的只读访问。`MaxToolIterations` 非正数时该值始终为 0；超过上限且未执行工具的那次 tool-call response 也会计入；`Clone()` 从 0 重新开始，`View()` 则保留当前值。它不是通用的工具使用量指标。
 
 **推荐用法：**

@@ -4390,6 +4390,94 @@ func TestFunctionCallResponseProcessor_ToolIterationLimitEmitsFlowError(t *testi
 	require.True(t, inv.EndInvocation, "invocation should be marked as ended")
 }
 
+func TestFunctionCallResponseProcessor_ToolCallBatchLimitRejectsBeforeExecution(t *testing.T) {
+	ctx := context.Background()
+	p := NewFunctionCallResponseProcessor(false, nil)
+	var executions atomic.Int32
+	tools := map[string]tool.Tool{
+		"lookup": &mockCallableTool{
+			declaration: &tool.Declaration{Name: "lookup"},
+			callFn: func(context.Context, []byte) (any, error) {
+				executions.Add(1)
+				return "ok", nil
+			},
+		},
+	}
+	inv := &agent.Invocation{
+		InvocationID:            "inv-batch-limit",
+		AgentName:               "test-agent",
+		MaxToolCallsPerResponse: 2,
+	}
+	rsp := &model.Response{
+		Choices: []model.Choice{{
+			Message: model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{
+					{ID: "call-1", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}},
+					{ID: "call-2", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}},
+				},
+			},
+		}},
+	}
+	rsp.Choices = append(rsp.Choices, model.Choice{
+		Delta: model.Message{ToolCalls: []model.ToolCall{
+			{ID: "call-3", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}},
+		}},
+	})
+	eventChan := make(chan *event.Event, 1)
+
+	p.ProcessResponse(ctx, inv, &model.Request{Tools: tools}, rsp, eventChan)
+
+	require.Zero(t, executions.Load())
+	require.True(t, inv.EndInvocation)
+	select {
+	case evt := <-eventChan:
+		require.NotNil(t, evt.Response)
+		require.NotNil(t, evt.Response.Error)
+		require.Equal(t, model.ObjectTypeError, evt.Response.Object)
+		require.Contains(t, evt.Response.Error.Message, "max tool calls per response (2) exceeded: got 3")
+	default:
+		t.Fatal("expected one bounded batch-limit error event")
+	}
+}
+
+func TestFunctionCallResponseProcessor_ToolCallBatchLimitAllowsAtLimit(t *testing.T) {
+	ctx := context.Background()
+	p := NewFunctionCallResponseProcessor(false, nil)
+	var executions atomic.Int32
+	tools := map[string]tool.Tool{
+		"lookup": &mockCallableTool{
+			declaration: &tool.Declaration{Name: "lookup"},
+			callFn: func(context.Context, []byte) (any, error) {
+				executions.Add(1)
+				return "ok", nil
+			},
+		},
+	}
+	inv := &agent.Invocation{
+		InvocationID:            "inv-batch-limit-at",
+		AgentName:               "test-agent",
+		MaxToolCallsPerResponse: 2,
+	}
+	rsp := &model.Response{
+		Choices: []model.Choice{{
+			Message: model.Message{
+				Role: model.RoleAssistant,
+				ToolCalls: []model.ToolCall{
+					{ID: "call-1", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}},
+					{ID: "call-2", Type: "function", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}},
+				},
+			},
+		}},
+	}
+	eventChan := make(chan *event.Event, 2)
+
+	p.ProcessResponse(ctx, inv, &model.Request{Tools: tools}, rsp, eventChan)
+
+	require.EqualValues(t, 2, executions.Load())
+	require.False(t, inv.EndInvocation)
+}
+
 func TestFunctionCallResponseProcessor_SchedulesToolLimitFinalization(t *testing.T) {
 	ctx := context.Background()
 	p := NewFunctionCallResponseProcessor(false, nil)

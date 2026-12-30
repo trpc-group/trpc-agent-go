@@ -2631,6 +2631,7 @@ func TestLLMAgent_SetupInvocation_PropagatesMaxLimits(t *testing.T) {
 		WithModel(newDummyModel()),
 		WithMaxLLMCalls(3),
 		WithMaxToolIterations(5),
+		WithMaxToolCallsPerResponse(7),
 	)
 
 	invWithLimits := &agent.Invocation{
@@ -2642,6 +2643,7 @@ func TestLLMAgent_SetupInvocation_PropagatesMaxLimits(t *testing.T) {
 	llmWithLimits.setupInvocation(invWithLimits)
 	require.Equal(t, 3, invWithLimits.MaxLLMCalls)
 	require.Equal(t, 5, invWithLimits.MaxToolIterations)
+	require.Equal(t, 7, invWithLimits.MaxToolCallsPerResponse)
 
 	// Agent without limits should leave invocation limits at zero.
 	llmNoLimits := New(

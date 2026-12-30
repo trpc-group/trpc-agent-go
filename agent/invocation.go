@@ -229,6 +229,11 @@ type Invocation struct {
 	//   - <= 0: no limit is applied (default, preserves existing behavior).
 	MaxToolIterations int
 
+	// MaxToolCallsPerResponse is an optional upper bound on the number of tool
+	// calls accepted from one model response. Responses above the limit are
+	// rejected before tool execution. Non-positive values disable the limit.
+	MaxToolCallsPerResponse int
+
 	// timingInfo stores timing information for the first LLM call in this invocation.
 	timingInfo *model.TimingInfo
 
@@ -1654,13 +1659,14 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 		entryPredecessorStepIDs: cloneStringSlice(
 			inv.entryPredecessorStepIDs,
 		),
-		traceNodeID:        traceNodeID,
-		state:              inv.cloneViewState(),
-		MaxLLMCalls:        inv.MaxLLMCalls,
-		MaxToolIterations:  inv.MaxToolIterations,
-		timingInfo:         inv.timingInfo,
-		llmCallCount:       inv.llmCallCount,
-		toolIterationCount: inv.toolIterationCount,
+		traceNodeID:             traceNodeID,
+		state:                   inv.cloneViewState(),
+		MaxLLMCalls:             inv.MaxLLMCalls,
+		MaxToolIterations:       inv.MaxToolIterations,
+		MaxToolCallsPerResponse: inv.MaxToolCallsPerResponse,
+		timingInfo:              inv.timingInfo,
+		llmCallCount:            inv.llmCallCount,
+		toolIterationCount:      inv.toolIterationCount,
 	}
 	view.notice.Store(inv.notice.Load())
 	view.workspaceRegistries.Store(inv.workspaceRegistryState())
@@ -1713,6 +1719,7 @@ func (inv *Invocation) SyncView(view *Invocation) {
 	)
 	inv.MaxLLMCalls = view.MaxLLMCalls
 	inv.MaxToolIterations = view.MaxToolIterations
+	inv.MaxToolCallsPerResponse = view.MaxToolCallsPerResponse
 	inv.timingInfo = view.timingInfo
 	inv.llmCallCount = view.llmCallCount
 	inv.toolIterationCount = view.toolIterationCount

@@ -395,6 +395,9 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 	if toolIterationLimitExceeded(ctx, invocation, ch) {
 		return
 	}
+	if toolCallBatchLimitExceeded(ctx, invocation, rsp, ch) {
+		return
+	}
 	toolLimitReached := calllimit.RecordToolIteration(
 		invocation,
 		invocation.MaxToolIterations,
@@ -438,6 +441,49 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 		deferred,
 		err,
 	)
+}
+
+// toolCallBatchLimitExceeded rejects an oversized tool-call response before
+// dispatching any tool. The response itself has already been emitted by the
+// model flow, so this emits one bounded flow error instead of one result per
+// rejected call.
+func toolCallBatchLimitExceeded(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	rsp *model.Response,
+	ch chan<- *event.Event,
+) bool {
+	if invocation == nil || invocation.MaxToolCallsPerResponse <= 0 {
+		return false
+	}
+	callCount := responseToolCallCount(rsp)
+	if callCount <= invocation.MaxToolCallsPerResponse {
+		return false
+	}
+	invocation.EndInvocation = true
+	emitToolIterationLimitError(
+		ctx,
+		invocation,
+		ch,
+		fmt.Sprintf(
+			"max tool calls per response (%d) exceeded: got %d",
+			invocation.MaxToolCallsPerResponse,
+			callCount,
+		),
+	)
+	return true
+}
+
+func responseToolCallCount(rsp *model.Response) int {
+	if rsp == nil {
+		return 0
+	}
+	count := 0
+	for _, choice := range rsp.Choices {
+		count += len(choice.Message.ToolCalls)
+		count += len(choice.Delta.ToolCalls)
+	}
+	return count
 }
 
 func shouldEndInvocationOnToolError(err error) bool {

@@ -541,6 +541,7 @@ To prevent Agents from entering infinite loops or consuming excessive resources,
 |---------------|-------------|
 | `llmagent.WithMaxLLMCalls(n)` | Limits the maximum number of LLM calls per invocation. Takes effect when `n > 0`; no limit when `n <= 0` (default). |
 | `llmagent.WithMaxToolIterations(n)` | Limits the maximum number of tool-call iterations per invocation. Takes effect when `n > 0`; no limit when `n <= 0` (default). |
+| `llmagent.WithMaxToolCallsPerResponse(n)` | Rejects a model response containing more than `n` tool calls before dispatch or persistence. Takes effect when `n > 0`; no limit when `n <= 0` (default). |
 | `llmagent.WithLLMCallLimitFinalization(instruction)` | Uses the last call allowed by `WithMaxLLMCalls` for a tool-free final response. |
 | `llmagent.WithToolIterationLimitFinalization(instruction)` | Requests a tool-free final response after the last fully framework-executed iteration allowed by `WithMaxToolIterations`, if the current invocation and LLM-call budget permit another call. |
 
@@ -576,6 +577,7 @@ agent := llmagent.New(
 - If both finalization policies become eligible on the same LLM call, the LLM-limit instruction takes precedence.
 - Both limits are independent and can be used separately or together.
 - These limits are per-invocation; different `runner.Run()` calls maintain independent counts.
+- `WithMaxToolCallsPerResponse` counts tool calls across all response choices and message/delta fields. An oversized complete response is replaced by one `flow_error` event and no tool is executed or oversized response persisted. Partial streaming responses are checked once the complete response arrives.
 - `(*agent.Invocation).ToolIterationCount()` provides read-only access to the tool-iteration limit enforcement counter. It remains zero when `MaxToolIterations` is not positive, includes the over-limit tool-call response that is rejected without execution, starts from zero in `Clone()`, and is preserved by `View()`. It is not a general tool-usage metric.
 
 **Recommended Usage:**

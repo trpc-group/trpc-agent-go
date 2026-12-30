@@ -516,6 +516,7 @@ func TestWithMaxLimits_OnOptions(t *testing.T) {
 
 	WithMaxLLMCalls(3)(opts)
 	WithMaxToolIterations(4)(opts)
+	WithMaxToolCallsPerResponse(5)(opts)
 	WithLLMCallLimitFinalization("")(opts)
 	WithToolIterationLimitFinalization("finish with available results")(opts)
 
@@ -524,6 +525,9 @@ func TestWithMaxLimits_OnOptions(t *testing.T) {
 	}
 	if opts.MaxToolIterations != 4 {
 		t.Fatalf("expected MaxToolIterations=4, got %d", opts.MaxToolIterations)
+	}
+	if opts.MaxToolCallsPerResponse != 5 {
+		t.Fatalf("expected MaxToolCallsPerResponse=5, got %d", opts.MaxToolCallsPerResponse)
 	}
 	require.NotNil(t, opts.llmCallLimitFinalizationInstruction)
 	require.Empty(t, *opts.llmCallLimitFinalizationInstruction)

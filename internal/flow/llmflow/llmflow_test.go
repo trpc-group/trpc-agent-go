@@ -75,6 +75,37 @@ func TestCloneRequestForContextCompactionDeepCopiesExtraFields(t *testing.T) {
 	require.Equal(t, "session-1", metadata["session_id"])
 }
 
+func TestOversizedToolCallResponseError(t *testing.T) {
+	invocation := &agent.Invocation{
+		MaxToolCallsPerResponse: 2,
+	}
+	response := &model.Response{
+		Choices: []model.Choice{
+			{
+				Message: model.Message{
+					ToolCalls: []model.ToolCall{
+						{ID: "call-1"},
+						{ID: "call-2"},
+					},
+				},
+			},
+			{Delta: model.Message{ToolCalls: []model.ToolCall{{ID: "call-3"}}}},
+		},
+	}
+	require.Equal(
+		t,
+		"max tool calls per response (2) exceeded: got 3",
+		oversizedToolCallResponseError(invocation, response),
+	)
+	require.Empty(
+		t,
+		oversizedToolCallResponseError(
+			&agent.Invocation{MaxToolCallsPerResponse: 3},
+			response,
+		),
+	)
+}
+
 // mockLongRunnerTool implements tool.Tool and a LongRunning() flag.
 type mockLongRunnerTool struct {
 	name string

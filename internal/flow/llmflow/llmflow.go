@@ -1309,6 +1309,21 @@ func (p *streamingResponseProcessor) process(
 		}
 		return true
 	}
+	batchError := oversizedToolCallResponseError(p.currentInvocation, response)
+	if batchError != "" {
+		if p.currentInvocation != nil {
+			p.currentInvocation.EndInvocation = true
+		}
+		response = &model.Response{
+			Object: model.ObjectTypeError,
+			Error: &model.ResponseError{
+				Type:    model.ErrorTypeFlowError,
+				Message: batchError,
+			},
+			Done: true,
+		}
+	}
+	batchRejected := batchError != ""
 	llmResponseEvent, sourceID := p.emitLLMResponse(
 		eventInvocation,
 		response,
@@ -1341,7 +1356,30 @@ func (p *streamingResponseProcessor) process(
 	if responseStarted && response != nil {
 		responseSpan.SetAttributes(latencyResponseAttrs(response)...)
 	}
-	return true
+	return !batchRejected
+}
+
+func oversizedToolCallResponseError(
+	invocation *agent.Invocation,
+	response *model.Response,
+) string {
+	if invocation == nil || response == nil || response.IsPartial ||
+		invocation.MaxToolCallsPerResponse <= 0 {
+		return ""
+	}
+	callCount := 0
+	for _, choice := range response.Choices {
+		callCount += len(choice.Message.ToolCalls)
+		callCount += len(choice.Delta.ToolCalls)
+	}
+	if callCount <= invocation.MaxToolCallsPerResponse {
+		return ""
+	}
+	return fmt.Sprintf(
+		"max tool calls per response (%d) exceeded: got %d",
+		invocation.MaxToolCallsPerResponse,
+		callCount,
+	)
 }
 
 func validateCompletedToolCallNames(response *model.Response) error {
