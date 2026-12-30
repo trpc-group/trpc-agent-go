@@ -34,10 +34,17 @@ import (
 )
 
 func TestVideoWindowDuringReadAndNextTurn(t *testing.T) {
+	t.Run("read", func(t *testing.T) { testVideoWindow(t, "read", videoRead) })
+	t.Run("metadata", func(t *testing.T) { testVideoWindow(t, "metadata", videoMeta) })
+}
+
+func testVideoWindow(t *testing.T, action, output string) {
+	callType := "video_" + action + "_call"
+	readerCall := action + ":v1"
 	for _, stream := range []bool{false, true} {
-		for _, limit := range []int{0, 2, 3} {
+		for _, limit := range []int{0, 1, 2, 3} {
 			t.Run(fmt.Sprintf("stream=%t/limit=%d", stream, limit), func(t *testing.T) {
-				server, srv := newSearchServer(t, videoRead)
+				server, srv := newSearchServer(t, output)
 				reader := &renderReader{}
 				a := llmagent.New("watch",
 					llmagent.WithModel(newSearchModel(srv, responses.WithClientVideoRead(reader))),
@@ -47,39 +54,45 @@ func TestVideoWindowDuringReadAndNextTurn(t *testing.T) {
 				defer r.Close()
 				clip := model.NewUserMessage("read now")
 				clip.AddVideoAssetID("v1")
-				if limit != 2 {
-					server.script(messageOutput("first", "blue"))
+				// This exchange needs a source, a call and its result.
+				fits := limit == 0 || limit >= 3
+				if fits {
+					server.script(messageOutput("first", "ready"))
 				}
 				_, failures := runSearch(t, r, clip)
-				if limit == 2 {
+				if !fits {
 					require.Contains(t, fmt.Sprint(failures), "no matching client video reference")
 					require.Len(t, server.requests(), 1)
 				} else {
 					require.Empty(t, failures)
+					requests := server.requests()
+					require.Len(t, requests, 2)
+					require.Contains(t, string(requests[1]["input"]), callType+"_output")
 				}
-				require.Equal(t, []string{"read:v1"}, reader.calls)
+				require.Equal(t, []string{readerCall}, reader.calls)
 				server.script(messageOutput("next", "title"))
 				events, failures := runSearch(t, r, model.NewUserMessage("write a title"))
 				require.Empty(t, failures)
 				require.Equal(t, "title", finalText(events))
+				require.Equal(t, []string{readerCall}, reader.calls)
 				requests := server.requests()
 				raw := string(requests[len(requests)-1]["input"])
 				require.Contains(t, raw, "write a title")
 				if limit == 0 {
-					require.Contains(t, raw, "video_read_call_output")
+					require.Contains(t, raw, callType+"_output")
 				} else {
 					require.NotContains(t, raw, "input_video_reference")
-					require.NotContains(t, raw, "video_read_call")
+					require.NotContains(t, raw, callType)
 				}
-				if limit != 2 {
-					require.Contains(t, raw, "blue")
+				if fits {
+					require.Contains(t, raw, "ready")
 				}
 				if limit == 3 {
-					server.script(videoRead, messageOutput("again", "blue again"))
+					server.script(output, messageOutput("again", "ready again"))
 					events, failures = runSearch(t, r, clip)
 					require.Empty(t, failures)
-					require.Equal(t, "blue again", finalText(events))
-					require.Equal(t, []string{"read:v1", "read:v1"}, reader.calls)
+					require.Equal(t, "ready again", finalText(events))
+					require.Equal(t, []string{readerCall, readerCall}, reader.calls)
 				}
 			})
 		}
