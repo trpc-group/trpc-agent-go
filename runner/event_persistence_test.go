@@ -926,7 +926,7 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	require.False(t, r.handleEventPersistenceOnce(context.Background(), inv, sess, sess, nil, &d))
 
 	// persistToolResultAfterDeadline nil guards & drainToolResultsAfterDeadline edge cases.
-	r.persistToolResultAfterDeadline(context.Background(), nil, sess, toolEvt, meta)
+	r.persistToolResultAfterDeadline(context.Background(), nil, sess, "k", toolEvt, meta)
 	r.drainToolResultsAfterDeadline(context.Background(), nil)
 
 	dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
@@ -965,6 +965,21 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	require.True(t, drainLoop.persistenceDeduper().isPersisted("keep-me"))
 	require.False(t, drainLoop.persistenceDeduper().isPersisted(plain.ID))
 
+	// Exercise handlePrePluginToolResultState already-expired direct path.
+	preExpiredEvt := toolEvt.Clone()
+	preExpiredEvt.ID = "pre-expired-evt"
+	handled, preErr := rDrain.handlePrePluginToolResultState(
+		dlCtx,
+		drainLoop,
+		preExpiredEvt,
+		preExpiredEvt.ID,
+		true,
+		true,
+	)
+	require.True(t, handled)
+	require.ErrorIs(t, preErr, context.DeadlineExceeded)
+	require.True(t, drainLoop.persistenceDeduper().isPersisted("pre-expired-evt"))
+
 	// Exercise open-channel default exit and panic recovery inside safeDrain.
 	openCh := make(chan *event.Event, 1)
 	rDrain.safeDrainToolResultsAfterDeadline(dlCtx, &eventLoopContext{
@@ -998,4 +1013,74 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 			sharedPersistedEvents: &eventPersistenceDeduper{},
 		})
 	})
+}
+
+// TestRunner_RetainedAppenderPanicDoesNotMarkPersisted verifies that when
+// AppendEvent panics before committing inside attachSessionAppenderWithDeduper,
+// the deduper record is released (not marked persisted) so a subsequent retry
+// succeeds.
+func TestRunner_RetainedAppenderPanicDoesNotMarkPersisted(t *testing.T) {
+	for _, mode := range []string{"error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			attempts, stored := 0, 0
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if !c.Event.IsToolResultResponse() {
+					return next()
+				}
+				attempts++
+				if attempts == 1 {
+					if mode == "panic" {
+						panic("failure before commit")
+					}
+					return errors.New("failure before commit")
+				}
+				err := next()
+				if err == nil {
+					stored++
+				}
+				return err
+			}))
+			defer svc.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			sess, err := svc.CreateSession(ctx, session.Key{AppName: "app-r7-panic", UserID: "u", SessionID: "s"}, nil)
+			require.NoError(t, err)
+			userEvt := event.NewResponseEvent("inv-user", "user", &model.Response{
+				Done:    true,
+				Choices: []model.Choice{{Message: model.NewUserMessage("go")}},
+			})
+			require.NoError(t, svc.AppendEvent(ctx, sess, userEvt))
+
+			inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+			d := &eventPersistenceDeduper{}
+			r := &runner{sessionService: svc}
+			r.attachSessionAppenderWithDeduper(inv, sess, d)
+			retained := appender.Retain(ctx, inv)
+			appender.Clear(inv)
+
+			appendOnce := func() error {
+				e := event.NewResponseEvent(inv.InvocationID, "worker", &model.Response{
+					Object:  model.ObjectTypeToolResponse,
+					Done:    true,
+					Choices: []model.Choice{{Message: model.NewToolMessage("call", "work", "result")}},
+				})
+				e.ID = "same"
+				attached, err := appender.Invoke(retained, inv, e)
+				require.True(t, attached)
+				return err
+			}
+
+			if mode == "panic" {
+				require.Panics(t, func() { _ = appendOnce() })
+			} else {
+				require.Error(t, appendOnce())
+			}
+			require.False(t, d.isPersisted("same"), "failed/panicked attempt must not mark persisted")
+			require.NoError(t, appendOnce())
+			require.True(t, d.isPersisted("same"))
+			require.Equal(t, 1, stored)
+			require.Equal(t, 2, attempts)
+		})
+	}
 }

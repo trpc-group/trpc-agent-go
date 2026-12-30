@@ -1574,6 +1574,9 @@ func (r *runner) runEventLoop(ctx context.Context, loop *eventLoopContext) {
 		}
 	}()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case agentEvent, ok := <-loop.agentEventCh:
 			if !ok {
@@ -1656,6 +1659,16 @@ func (r *runner) processSingleAgentEvent(
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
 	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
+	if handled, preErr := r.handlePrePluginToolResultState(
+		ctx,
+		loop,
+		agentEvent,
+		originalID,
+		origRequiresCompletion,
+		origIsToolResult,
+	); handled {
+		return preErr
+	}
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,
@@ -1670,14 +1683,15 @@ func (r *runner) processSingleAgentEvent(
 		fallbackMeta.hasToolResultRoundMarker,
 		fallbackMeta.toolResultRoundIncomplete,
 	)
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) && origIsToolResult {
-		r.persistToolResultAfterDeadline(
-			ctx,
-			loop,
-			persistSession,
-			agentEvent,
-			fallbackMeta,
-		)
+	if r.persistInFlightToolResultIfDeadline(
+		ctx,
+		loop,
+		persistSession,
+		originalID,
+		origIsToolResult,
+		agentEvent,
+		fallbackMeta,
+	) {
 		return ctx.Err()
 	}
 	agentEvent = errorEventWithContent(agentEvent)
@@ -1710,11 +1724,12 @@ func (r *runner) processSingleAgentEvent(
 	loop.recordTransferReply(transfer, agentEvent, shouldForwardEvent)
 
 	// Append qualifying events to session and trigger summarization.
-	persisted := r.handleEventPersistenceOnce(
+	persisted := r.handleEventPersistenceOnceWithKey(
 		ctx,
 		loop.invocation,
 		loop.sess,
 		persistSession,
+		originalID,
 		agentEvent,
 		loop.persistenceDeduper(),
 	)
@@ -2766,6 +2781,9 @@ func (r *runner) handleFlushRequest(
 	}()
 	defer close(req.ACK)
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		select {
 		case agentEvent, ok := <-loop.agentEventCh:
 			if !ok {
@@ -2793,6 +2811,28 @@ func (r *runner) handleEventPersistenceOnce(
 	agentEvent *event.Event,
 	deduper *eventPersistenceDeduper,
 ) (persisted bool) {
+	return r.handleEventPersistenceOnceWithKey(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		"",
+		agentEvent,
+		deduper,
+	)
+}
+
+// handleEventPersistenceOnceWithKey coordinates persistence by dedupeKey (when
+// non-empty, typically the pre-plugin logical event ID) or agentEvent.ID.
+func (r *runner) handleEventPersistenceOnceWithKey(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	dedupeKey string,
+	agentEvent *event.Event,
+	deduper *eventPersistenceDeduper,
+) (persisted bool) {
 	if agentEvent == nil {
 		return false
 	}
@@ -2802,7 +2842,10 @@ func (r *runner) handleEventPersistenceOnce(
 	if !r.shouldPersistEvent(agentEvent) {
 		return false
 	}
-	eventID := agentEvent.ID
+	eventID := dedupeKey
+	if eventID == "" {
+		eventID = agentEvent.ID
+	}
 	record, proceed := deduper.start(ctx, eventID)
 	if !proceed {
 		return false

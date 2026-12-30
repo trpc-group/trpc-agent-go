@@ -677,11 +677,10 @@ func TestRunner_RedeliveredPersistedEventMatchesStoredContent(t *testing.T) {
 	for _, e := range extToolHistory(t, svc, "app-r4-redeliver", "u", "s", "call") {
 		stored = append(stored, e.ID+"/"+e.Choices[0].Message.Content)
 	}
-	require.NotEmpty(t, client)
-	for _, delivered := range client {
-		require.Contains(t, stored, delivered)
-	}
-	require.NotContains(t, client, "public-2/private")
+	require.Equal(t, []string{"public-1/masked"}, client)
+	require.Equal(t, []string{"public-1/masked"}, stored)
+	require.EqualValues(t, 1, pluginCalls.Load())
+	require.EqualValues(t, 1, writes.Load())
 }
 
 type pauseAfterEmitCtx struct {
@@ -1087,6 +1086,197 @@ func TestRunner_SameIDRetryQueuedInAgentEventChPersistsAtDeadline(t *testing.T) 
 				wantID = "logical-1"
 			}
 			require.Equal(t, wantID, events[0].ID)
+		})
+	}
+}
+
+type extDirectBufferedSource struct {
+	agent.Agent
+	ids       []string
+	withChunk bool
+}
+
+func (s *extDirectBufferedSource) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	out := make(chan *event.Event, len(s.ids)+1)
+	if s.withChunk {
+		e := event.NewResponseEvent(inv.InvocationID, "worker", &model.Response{
+			Object:    model.ObjectTypeChatCompletionChunk,
+			IsPartial: true,
+			Choices:   []model.Choice{{Delta: model.NewAssistantMessage("starting")}},
+		})
+		e.ID = "previous-chunk"
+		agent.InjectIntoEvent(inv, e)
+		out <- e
+	}
+	for _, id := range s.ids {
+		e := event.NewResponseEvent(inv.InvocationID, "worker", &model.Response{
+			Object:  model.ObjectTypeToolResponse,
+			Done:    true,
+			Choices: []model.Choice{{Message: model.NewToolMessage(id, "work", "raw")}},
+		})
+		e.ID = id
+		e.RequiresCompletion = true
+		agent.InjectIntoEvent(inv, e)
+		out <- e
+	}
+	close(out)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func runDirectBufferedSourceAtDeadline(
+	t *testing.T,
+	ids []string,
+	svc session.Service,
+	plug *extPersistPlugin,
+	withChunk bool,
+) []event.Event {
+	t.Helper()
+	source := &extDirectBufferedSource{Agent: llmagent.New("worker"), ids: ids, withChunk: withChunk}
+	r := runner.NewRunner("app-r7", source, runner.WithSessionService(svc), runner.WithPlugins(plug))
+	defer r.Close()
+	delay := 90 * time.Millisecond
+	var opts []agent.RunOption
+	if withChunk {
+		delay = 30 * time.Millisecond
+		opts = append(opts, agent.WithStreamMode(agent.StreamModeCustom))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), delay)
+	defer cancel()
+	stream, err := r.Run(ctx, "user", "session", model.NewUserMessage("go"), opts...)
+	require.NoError(t, err)
+	for range stream {
+	}
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r7", UserID: "user", SessionID: "session"})
+	require.NoError(t, err)
+	var results []event.Event
+	for _, e := range sess.Events {
+		if e.IsToolResultResponse() {
+			results = append(results, e)
+		}
+	}
+	return results
+}
+
+// TestRunner_AlreadyExpiredDeadlineRunsPluginWithLiveContext verifies that when
+// ctx.Done() and a buffered tool result in loop.agentEventCh are simultaneously
+// ready, context-aware redaction plugins always receive a live bounded
+// WithoutCancel context and never fail open to persist raw unredacted content.
+func TestRunner_AlreadyExpiredDeadlineRunsPluginWithLiveContext(t *testing.T) {
+	for _, strictStore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strictStore), func(t *testing.T) {
+			var expiredAtEntry atomic.Int32
+			plug := &extPersistPlugin{
+				name: "ctx-aware-mask",
+				fn: func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.ID == "previous-chunk" {
+						<-ctx.Done()
+					}
+					if e.IsToolResultResponse() {
+						if err := ctx.Err(); err != nil {
+							expiredAtEntry.Add(1)
+							return nil, err
+						}
+						e.Choices[0].Message.Content = "masked"
+					}
+					return e, nil
+				},
+			}
+			for i := 0; i < 24; i++ {
+				baseSvc := inmemory.NewSessionService()
+				var svc session.Service = baseSvc
+				if strictStore {
+					svc = &extCtxSessionService{Service: baseSvc}
+				}
+				results := runDirectBufferedSourceAtDeadline(t, []string{"queued"}, svc, plug, true)
+				baseSvc.Close()
+				require.Len(t, results, 1)
+				require.Equal(t, "masked", results[0].Choices[0].Message.Content)
+			}
+			require.Zero(t, expiredAtEntry.Load())
+		})
+	}
+}
+
+// TestRunner_ReplacementEventDedupsAcrossNormalAndDeadlineDrain verifies that
+// when OnEvent returns a fresh replacement event (with a new UUID), normal loop
+// persistence and deadline draining still deduplicate on the original logical
+// event ID.
+func TestRunner_ReplacementEventDedupsAcrossNormalAndDeadlineDrain(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", replace), func(t *testing.T) {
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			plug := &extPersistPlugin{
+				name: "replace-event",
+				fn: func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.ID == "gate" {
+						<-ctx.Done()
+					}
+					if e.ID == "same" && replace {
+						return event.NewResponseEvent(e.InvocationID, e.Author, e.Response.Clone()), nil
+					}
+					return e, nil
+				},
+			}
+			results := runDirectBufferedSourceAtDeadline(t, []string{"same", "gate", "same"}, svc, plug, false)
+			var sameIDs []string
+			for _, e := range results {
+				if e.Choices[0].Message.ToolID == "same" {
+					sameIDs = append(sameIDs, e.ID)
+				}
+			}
+			require.Len(t, sameIDs, 1)
+		})
+	}
+}
+
+// TestRunner_DrainContinuesAfterSingleEventPanic verifies that when one drained
+// tool-result event panics inside AppendEventHook during deadline teardown,
+// remaining buffered tool results in loop.agentEventCh still persist cleanly.
+func TestRunner_DrainContinuesAfterSingleEventPanic(t *testing.T) {
+	for _, mode := range []string{"error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			var attempts []string
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if !c.Event.IsToolResultResponse() {
+					return next()
+				}
+				mu.Lock()
+				attempts = append(attempts, c.Event.ID)
+				mu.Unlock()
+				if c.Event.ID == "bad" {
+					if mode == "panic" {
+						panic("bad record")
+					}
+					return errors.New("bad record")
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			plug := &extPersistPlugin{
+				name: "gate",
+				fn: func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.ID == "gate" {
+						<-ctx.Done()
+					}
+					return e, nil
+				},
+			}
+			results := runDirectBufferedSourceAtDeadline(t, []string{"gate", "bad", "good-1", "good-2"}, svc, plug, false)
+			var stored []string
+			for _, e := range results {
+				stored = append(stored, e.ID)
+			}
+			mu.Lock()
+			require.Equal(t, []string{"gate", "bad", "good-1", "good-2"}, attempts)
+			mu.Unlock()
+			require.Equal(t, []string{"gate", "good-1", "good-2"}, stored)
 		})
 	}
 }
