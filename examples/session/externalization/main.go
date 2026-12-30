@@ -75,8 +75,9 @@ func run(ctx context.Context) (err error) {
 
 	fmt.Println("Step 2: first user turn stores compact session content")
 	imageData := []byte("tiny-demo-image")
-	msg := model.NewUserMessage("Please inspect this image and note.")
+	msg := model.NewUserMessage("Please inspect this image, video and note.")
 	msg.AddImageData(imageData, "auto", "png")
+	msg.AddVideoData([]byte("tiny-demo-video"), "mp4")
 	msg.AddFileURL("note.txt", "data:text/plain;base64,aGVsbG8=", "text/plain")
 
 	if err := runUserTurn(ctx, r, msg); err != nil {
@@ -103,7 +104,7 @@ func run(ctx context.Context) (err error) {
 	}
 
 	fmt.Println("Step 3: second user turn hydrates history for model request")
-	if err := runUserTurn(ctx, r, model.NewUserMessage("Continue with the previous image.")); err != nil {
+	if err := runUserTurn(ctx, r, model.NewUserMessage("Continue with the previous image and video.")); err != nil {
 		return fmt.Errorf("second user turn: %w", err)
 	}
 	secondRequest, err := recordedRequest(rec, 1)
@@ -187,12 +188,17 @@ func recordedRequest(rec *recordingModel, index int) (*model.Request, error) {
 func printModelRequestView(title string, req *model.Request) {
 	fmt.Println(title + ":")
 	fmt.Printf("- image bytes len: %d\n", len(firstImageData(req)))
+	fmt.Printf("- video bytes len: %d\n", len(firstVideoData(req)))
 	fmt.Printf("- file data URL present: %t\n", requestFileURL(req) != "")
 	fmt.Printf("- contains ContentRef: %t\n", requestHasContentRef(req))
 }
 
 func printPersistedSessionView(title string, evt event.Event) error {
 	persistedImage, err := firstPart(evt, model.ContentTypeImage)
+	if err != nil {
+		return err
+	}
+	persistedVideo, err := firstPart(evt, model.ContentTypeVideo)
 	if err != nil {
 		return err
 	}
@@ -203,6 +209,8 @@ func printPersistedSessionView(title string, evt event.Event) error {
 	fmt.Println(title + ":")
 	fmt.Printf("- image bytes len: %d\n", len(persistedImage.Image.Data))
 	fmt.Printf("- image artifact ref: %s\n", artifactRef(persistedImage.ContentRef))
+	fmt.Printf("- video bytes len: %d\n", len(persistedVideo.Video.Data))
+	fmt.Printf("- video artifact ref: %s\n", artifactRef(persistedVideo.ContentRef))
 	fmt.Printf("- file URL len: %d\n", len(persistedFile.File.URL))
 	fmt.Printf("- file artifact ref: %s\n", artifactRef(persistedFile.ContentRef))
 	return nil
@@ -233,6 +241,17 @@ func firstImageData(req *model.Request) []byte {
 		for _, part := range msg.ContentParts {
 			if part.Type == model.ContentTypeImage && part.Image != nil && len(part.Image.Data) > 0 {
 				return part.Image.Data
+			}
+		}
+	}
+	return nil
+}
+
+func firstVideoData(req *model.Request) []byte {
+	for _, msg := range req.Messages {
+		for _, part := range msg.ContentParts {
+			if part.Type == model.ContentTypeVideo && part.Video != nil && len(part.Video.Data) > 0 {
+				return part.Video.Data
 			}
 		}
 	}

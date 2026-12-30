@@ -57,8 +57,10 @@ func TestSessionExternalizationE2E(t *testing.T) {
 			userID := uniqueID("user")
 			sessionID := uniqueID("session")
 			imageData := []byte("tiny-image")
+			videoData := []byte("tiny-video")
 			msg := model.NewUserMessage("please inspect")
 			msg.AddImageData(imageData, "auto", "png")
+			msg.AddVideoData(videoData, "mov")
 			msg.AddFileURL(
 				"note.txt",
 				"data:text/plain;base64,aGVsbG8=",
@@ -67,7 +69,10 @@ func TestSessionExternalizationE2E(t *testing.T) {
 
 			require.NoError(t, drainRun(ctx, r, userID, sessionID, msg))
 			require.Len(t, rec.requests(), 1)
-			require.Equal(t, imageData, firstImageData(t, rec.requests()[0]))
+			first := rec.requests()[0]
+			require.Equal(t, imageData, findRequestPart(t, first, model.ContentTypeImage).Image.Data)
+			require.Equal(t, videoData, findRequestPart(t, first, model.ContentTypeVideo).Video.Data)
+			requireNoArtifactRefsInRequest(t, first)
 
 			key := session.Key{
 				AppName:   externalizationE2EApp,
@@ -82,6 +87,12 @@ func TestSessionExternalizationE2E(t *testing.T) {
 			require.NotNil(t, imagePart.ContentRef)
 			require.NotContains(t, imagePart.Image.URL, "artifact://")
 
+			videoPart := findPart(t, userEvent, model.ContentTypeVideo)
+			require.Empty(t, videoPart.Video.Data)
+			require.Empty(t, videoPart.Video.URL)
+			require.NotNil(t, videoPart.ContentRef)
+			require.Equal(t, "video/quicktime", videoPart.ContentRef.MimeType)
+
 			filePart := findPart(t, userEvent, model.ContentTypeFile)
 			require.Empty(t, filePart.File.Data)
 			require.Empty(t, filePart.File.URL)
@@ -91,6 +102,7 @@ func TestSessionExternalizationE2E(t *testing.T) {
 			hydrated := getSession(t, ctx, wrapped, key)
 			hydratedUserEvent := firstUserEvent(t, hydrated)
 			require.Equal(t, imageData, findPart(t, hydratedUserEvent, model.ContentTypeImage).Image.Data)
+			require.Equal(t, videoData, findPart(t, hydratedUserEvent, model.ContentTypeVideo).Video.Data)
 			require.Equal(t, []byte("hello"), findPart(t, hydratedUserEvent, model.ContentTypeFile).File.Data)
 
 			persistedAgain := getSession(t, ctx, inner, key)
@@ -99,7 +111,9 @@ func TestSessionExternalizationE2E(t *testing.T) {
 			require.NoError(t, drainRun(ctx, r, userID, sessionID, model.NewUserMessage("second turn")))
 			requests := rec.requests()
 			require.Len(t, requests, 2)
-			require.Equal(t, imageData, firstImageData(t, requests[1]))
+			require.Equal(t, imageData, findRequestPart(t, requests[1], model.ContentTypeImage).Image.Data)
+			video := findRequestPart(t, requests[1], model.ContentTypeVideo)
+			require.Equal(t, &model.Video{Data: videoData, Format: "mov"}, video.Video)
 			requireNoArtifactRefsInRequest(t, requests[1])
 		})
 	}
@@ -122,6 +136,7 @@ func TestSessionExternalizationDisabledKeepsInline(t *testing.T) {
 	imageData := []byte("inline-when-disabled")
 	msg := model.NewUserMessage("please inspect")
 	msg.AddImageData(imageData, "auto", "png")
+	msg.AddVideoData([]byte("inline-video"), "mp4")
 
 	require.NoError(t, drainRun(ctx, r, userID, sessionID, msg))
 
@@ -133,6 +148,9 @@ func TestSessionExternalizationDisabledKeepsInline(t *testing.T) {
 	part := findPart(t, firstUserEvent(t, persisted), model.ContentTypeImage)
 	require.Equal(t, imageData, part.Image.Data)
 	require.Nil(t, part.ContentRef)
+	video := findPart(t, firstUserEvent(t, persisted), model.ContentTypeVideo)
+	require.Equal(t, []byte("inline-video"), video.Video.Data)
+	require.Nil(t, video.ContentRef)
 }
 
 func TestSessionExternalizationProviderBoundaryRejectsUnresolvedRefs(t *testing.T) {
@@ -436,17 +454,17 @@ func findPart(t *testing.T, evt event.Event, typ model.ContentType) model.Conten
 	return model.ContentPart{}
 }
 
-func firstImageData(t *testing.T, req *model.Request) []byte {
+func findRequestPart(t *testing.T, req *model.Request, typ model.ContentType) model.ContentPart {
 	t.Helper()
 	for _, msg := range req.Messages {
 		for _, part := range msg.ContentParts {
-			if part.Type == model.ContentTypeImage && part.Image != nil {
-				return part.Image.Data
+			if part.Type == typ {
+				return part
 			}
 		}
 	}
-	t.Fatalf("request has no image data")
-	return nil
+	t.Fatalf("request has no %s part", typ)
+	return model.ContentPart{}
 }
 
 func requireNoArtifactRefsInRequest(t *testing.T, req *model.Request) {
@@ -454,6 +472,7 @@ func requireNoArtifactRefsInRequest(t *testing.T, req *model.Request) {
 	for _, msg := range req.Messages {
 		require.NotContains(t, msg.Content, "artifact://")
 		for _, part := range msg.ContentParts {
+			require.Nil(t, part.ContentRef)
 			if part.Image != nil {
 				require.NotContains(t, part.Image.URL, "artifact://")
 			}

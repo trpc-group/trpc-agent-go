@@ -21,7 +21,7 @@ Within the same conversation, it enables natural continuity between turns, preve
 - **Concurrency Safe**: Built-in read-write locks ensure safe concurrent access
 - **Automatic Management**: Automatically handles session creation, loading, and updates when integrated with Runner
 - **Soft Delete Support**: SQLite/PostgreSQL/PGVector/MySQL/ClickHouse/MongoDB support soft delete for data recovery
-- **Multimodal Externalization**: Optionally externalizes inline image/audio/file payloads in session events to Artifact storage
+- **Multimodal Externalization**: Optionally externalizes inline image/audio/video/file payloads in session events to Artifact storage
 
 ## Quick Start
 
@@ -175,7 +175,7 @@ After integrating Session Service, the Runner automatically provides the followi
 
 ### Session Content Externalization
 
-Session events can contain `model.ContentParts` such as inline image, audio, or file bytes. For large payloads, storing these bytes directly in the session backend can increase storage size, serialization cost, and read amplification.
+Session events can carry images, audio, video, and files in `model.Message.ContentParts`. Storing large payloads inline increases the size of each event and the cost of writing and reading session history.
 
 Session content externalization is **disabled by default**. Enable it explicitly by wrapping the session service and provide an Artifact service:
 
@@ -205,8 +205,10 @@ When enabled:
 - Standard `ContentParts` inline payloads are externalized before they are persisted to `session.Events`:
     - `Image.Data`
     - `Audio.Data`
+    - `Video.Data`
     - `File.Data`
-    - data URLs in standard image/file URL fields
+    - data URLs in standard image/video/file URL fields
+- A video data URL takes precedence over `Video.Data` and is decoded into `Video.Data` when reading history. The wrapper preserves ordinary video URLs without downloading them.
 - Persisted events store a lightweight `ContentRef` pointing to a pinned `artifact://<name>@<version>` reference.
 - The current runtime event and active session view keep the original bytes, so the current model request is not affected by persistence compaction.
 - `GetSession`, full `ListSessions`, `SearchEvents`, and `GetEventWindow` return hydrated content by default.
@@ -214,6 +216,8 @@ When enabled:
 - Runner callbacks, tools, and plugins see the same wrapped service when it is passed through `runner.WithSessionService`. Business code that calls `AppendEvent` directly should also use this wrapped service rather than the raw backend.
 - Artifact lifecycle is not automatically inherited from the session lifecycle. Configure or operate your Artifact backend to handle long-term retention, TTL, deletion with sessions, and orphan cleanup according to your application's policy.
 - Keep using the wrapped session service while any externalized sessions may still be read. Removing the wrapper or reading those sessions with an older library version can leave `ContentRef` payloads unhydrated; migrate, clean up, or let the affected sessions and artifacts expire before rollback.
+
+**Upgrading with externalization enabled.** The same `Enabled` setting covers video. Upgraded writers immediately externalize new inline videos, even in existing sessions. Older readers cannot restore these videos. During a rolling upgrade, keep video writes on the old version until all readers are upgraded, or route affected sessions only to upgraded instances. Existing inline videos remain readable and are not rewritten.
 
 The following inputs are not re-hosted by this feature:
 

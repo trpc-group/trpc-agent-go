@@ -29,16 +29,17 @@ var (
 
 // Config controls session content externalization.
 type Config struct {
-	// Enabled enables session content externalization and default hydrate.
+	// Enabled stores inline images, audio, video and files as artifacts and
+	// restores them when reading session history. It defaults to false.
 	Enabled bool
 }
 
 // Wrap wraps a session service with content externalization and hydration.
 //
 // When cfg.Enabled is false, Wrap returns inner unchanged. When enabled,
-// AppendEvent persists supported inline image/audio/file payloads through
-// artifact storage and stores references in session events. Read APIs hydrate
-// those references back into runtime messages.
+// AppendEvent saves inline content as artifacts and stores references in
+// session events. Read APIs restore the content in runtime messages.
+// All readers of sessions with video references must support video hydration.
 func Wrap(
 	inner session.Service,
 	artifactService artifact.Service,

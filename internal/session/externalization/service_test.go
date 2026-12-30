@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	artifactmem "trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
@@ -1035,6 +1037,7 @@ func TestHydrateMessageEdgeCases(t *testing.T) {
 			{name: "image.jpg", data: []byte("image"), mimeType: "image/jpeg"},
 			{name: "audio.wav", data: []byte("audio"), mimeType: "audio/wav"},
 			{name: "file.txt", data: []byte("file"), mimeType: "text/plain"},
+			{name: "video.mov", data: []byte("video"), mimeType: "video/quicktime"},
 		}
 		for _, entry := range entries {
 			if _, err := artifacts.SaveArtifact(ctx, info, entry.name, &artifact.Artifact{
@@ -1056,6 +1059,7 @@ func TestHydrateMessageEdgeCases(t *testing.T) {
 			{Type: model.ContentTypeImage, ContentRef: refFor("image.jpg", "image/jpeg", []byte("image"))},
 			{Type: model.ContentTypeAudio, ContentRef: refFor("audio.wav", "audio/wav", []byte("audio"))},
 			{Type: model.ContentTypeFile, ContentRef: refFor("file.txt", "text/plain", []byte("file"))},
+			{Type: model.ContentTypeVideo, ContentRef: refFor("video.mov", "video/quicktime", []byte("video"))},
 			{Type: model.ContentTypeText, ContentRef: refFor("text.bin", defaultMime, []byte("ignored"))},
 		}}
 		if err := hydrateMessage(ctx, &msg, info, artifacts); err != nil {
@@ -1071,12 +1075,13 @@ func TestHydrateMessageEdgeCases(t *testing.T) {
 			msg.ContentParts[2].File.MimeType != "text/plain" {
 			t.Fatalf("hydrated file = %#v, want data/name/MIME", msg.ContentParts[2].File)
 		}
-		for i := 0; i < 3; i++ {
+		require.Equal(t, &model.Video{Data: []byte("video"), Format: "mov"}, msg.ContentParts[3].Video)
+		for i := range entries {
 			if msg.ContentParts[i].ContentRef != nil {
 				t.Fatalf("part %d ContentRef = %#v, want nil", i, msg.ContentParts[i].ContentRef)
 			}
 		}
-		if msg.ContentParts[3].ContentRef == nil {
+		if msg.ContentParts[len(entries)].ContentRef == nil {
 			t.Fatal("unsupported content type ContentRef = nil, want preserved")
 		}
 	})
@@ -1651,4 +1656,120 @@ func artifactSessionInfo(key session.Key) artifact.SessionInfo {
 		UserID:    key.UserID,
 		SessionID: key.SessionID,
 	}
+}
+
+func TestVideoExternalizationRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "video"}
+	inner := sessionmem.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	artifacts := artifactmem.NewService()
+	writer := Wrap(inner, artifacts, Config{Enabled: true})
+	sess, err := writer.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	msg := model.NewUserMessage("")
+	msg.AddVideoData([]byte("clip"), "mov")
+	msg.AddVideoURL("data:video/mp4;base64,Y2xpcA==", "")
+	msg.AddVideoURL("https://example.org/video.mp4", "video/mp4")
+	msg.AddVideoURL("data:video/quicktime;base64,bW92", "")
+	msg.ContentParts[3].Video.Data = []byte("lower-priority bytes")
+	evt := responseEvent(msg)
+	require.NoError(t, writer.AppendEvent(ctx, sess, evt))
+	require.Equal(t, []byte("clip"), evt.Response.Choices[0].Message.ContentParts[0].Video.Data)
+	require.Equal(t, msg.ContentParts, sess.Events[0].Response.Choices[0].Message.ContentParts)
+
+	raw, err := inner.GetSession(ctx, key)
+	require.NoError(t, err)
+	parts := raw.Events[0].Response.Choices[0].Message.ContentParts
+	for i, mt := range []string{"video/quicktime", "video/mp4"} {
+		require.Empty(t, parts[i].Video.Data)
+		require.Empty(t, parts[i].Video.URL)
+		require.NotNil(t, parts[i].ContentRef)
+		require.Equal(t, mt, parts[i].ContentRef.MimeType)
+		require.Equal(t, int64(4), parts[i].ContentRef.SizeBytes)
+	}
+	require.Equal(t, msg.ContentParts[2], parts[2])
+	require.Empty(t, parts[3].Video.URL)
+	require.Empty(t, parts[3].Video.Data)
+	require.NotNil(t, parts[3].ContentRef)
+	require.Equal(t, int64(3), parts[3].ContentRef.SizeBytes)
+	reader := Wrap(inner, artifacts, Config{Enabled: true})
+	history, err := reader.GetSession(ctx, key)
+	require.NoError(t, err)
+	got := history.Events[0].Response.Choices[0].Message.ContentParts
+	require.Equal(t, msg.ContentParts[0], got[0])
+	require.Nil(t, got[1].ContentRef)
+	require.Equal(t, &model.Video{Data: []byte("clip"), Format: "mp4"}, got[1].Video)
+	require.Equal(t, msg.ContentParts[2], got[2])
+	require.Equal(t, &model.Video{Data: []byte("mov"), Format: "mov"}, got[3].Video)
+
+	require.NoError(t, artifacts.DeleteArtifact(ctx, artifactSessionInfo(key), parts[0].ContentRef.ArtifactName))
+	_, err = reader.GetSession(ctx, key)
+	require.ErrorContains(t, err, "artifact not found")
+}
+
+func TestMixedVideoHistory(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "mixed"}
+	inner := sessionmem.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	sess, err := inner.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	legacy := model.NewUserMessage("before upgrade")
+	legacy.AddVideoData([]byte("inline"), "mp4")
+	require.NoError(t, inner.AppendEvent(ctx, sess, responseEvent(legacy)))
+
+	svc := Wrap(inner, artifactmem.NewService(), Config{Enabled: true})
+	sess, err = svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	current := model.NewUserMessage("after upgrade")
+	current.AddVideoData([]byte("external"), "video/mp4")
+	require.NoError(t, svc.AppendEvent(ctx, sess, responseEvent(current)))
+
+	history, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, history.Events, 2)
+	require.Equal(t, legacy.ContentParts, history.Events[0].Choices[0].Message.ContentParts)
+	require.Equal(t, current.ContentParts, history.Events[1].Choices[0].Message.ContentParts)
+	raw, err := inner.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, legacy.ContentParts, raw.Events[0].Choices[0].Message.ContentParts)
+	require.NotNil(t, raw.Events[1].Choices[0].Message.ContentParts[0].ContentRef)
+}
+
+func TestVideoExternalizationBoundaries(t *testing.T) {
+	for _, video := range []*model.Video{nil, {}, {URL: "https://example.org/v"}} {
+		part := model.ContentPart{Type: model.ContentTypeVideo, Video: video}
+		require.False(t, hasExternalizableContent(model.Message{ContentParts: []model.ContentPart{part}}))
+		_, ok, err := externalizeTargetForPart(&part)
+		require.NoError(t, err)
+		require.False(t, ok)
+	}
+	require.Equal(t, "video/mp4", videoMimeType("mp4"))
+	require.Equal(t, "video/webm", videoMimeType("video/webm"))
+	require.Equal(t, defaultMime, videoMimeType(""))
+	require.Empty(t, videoFormat(defaultMime))
+}
+
+func TestMalformedVideoDataURLRollsBackArtifacts(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "bad-video"}
+	inner := sessionmem.NewSessionService()
+	t.Cleanup(func() { require.NoError(t, inner.Close()) })
+	artifacts := artifactmem.NewService()
+	svc := Wrap(inner, artifacts, Config{Enabled: true})
+	sess, err := svc.CreateSession(ctx, key, nil)
+	require.NoError(t, err)
+	msg := model.NewUserMessage("")
+	msg.AddVideoURL("DATA:video/mp4;base64,Y2xpcA==", "")
+	msg.AddVideoURL("data:video/mp4;base64,!", "")
+	err = svc.AppendEvent(ctx, sess, responseEvent(msg))
+	require.ErrorContains(t, err, "decode data URL")
+	require.Empty(t, sess.Events)
+	keys, err := artifacts.ListArtifactKeys(ctx, artifactSessionInfo(key))
+	require.NoError(t, err)
+	require.Empty(t, keys)
+	raw, err := inner.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, raw.Events)
 }
