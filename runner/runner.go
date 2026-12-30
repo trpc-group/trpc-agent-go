@@ -51,6 +51,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytrigger"
 	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
+	"trpc.group/trpc-go/trpc-agent-go/live"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -235,6 +236,13 @@ func WithCandidateSelector(
 	}
 }
 
+// WithLiveModel sets the default bidirectional live.Model used by LiveRunner.RunLive.
+func WithLiveModel(m live.Model) Option {
+	return func(opts *Options) {
+		opts.liveModel = m
+	}
+}
+
 // Runner is the interface for running agents.
 type Runner interface {
 	Run(
@@ -349,6 +357,7 @@ type runner struct {
 	awaitUserReplyRouting              bool
 	executionTraceEnabledDefault       bool
 	persistInterruptedAssistantDefault bool
+	liveModel                          live.Model
 
 	// Resource management fields.
 	ownedSessionService bool      // Indicates if sessionService was created by this runner.
@@ -356,6 +365,9 @@ type runner struct {
 
 	runsMu sync.RWMutex
 	runs   map[string]*runHandle
+
+	liveMu       sync.Mutex
+	liveSessions map[string]*liveSessionHandle
 }
 
 type runHandle struct {
@@ -382,6 +394,7 @@ type Options struct {
 	awaitUserReplyRouting              bool
 	executionTraceEnabledDefault       bool
 	persistInterruptedAssistantDefault bool
+	liveModel                          live.Model
 }
 
 // newOptions creates a new Options.
@@ -440,6 +453,7 @@ func NewRunner(appName string, ag agent.Agent, opts ...Option) Runner {
 		awaitUserReplyRouting:              options.awaitUserReplyRouting,
 		executionTraceEnabledDefault:       options.executionTraceEnabledDefault,
 		persistInterruptedAssistantDefault: options.persistInterruptedAssistantDefault,
+		liveModel:                          options.liveModel,
 		ownedSessionService:                ownedSessionService,
 	}
 }
@@ -497,6 +511,7 @@ func NewRunnerWithAgentFactory(
 		awaitUserReplyRouting:              options.awaitUserReplyRouting,
 		executionTraceEnabledDefault:       options.executionTraceEnabledDefault,
 		persistInterruptedAssistantDefault: options.persistInterruptedAssistantDefault,
+		liveModel:                          options.liveModel,
 		ownedSessionService:                ownedSessionService,
 	}
 }
@@ -509,6 +524,7 @@ func (r *runner) Close() error {
 	var closeErr error
 	r.closeOnce.Do(func() {
 		r.cancelAllRuns()
+		r.closeAllLiveSessions()
 		if r.pluginManager != nil {
 			if err := r.pluginManager.Close(context.Background()); err != nil {
 				closeErr = err
