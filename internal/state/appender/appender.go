@@ -38,6 +38,7 @@ type appenderHolder struct {
 
 type retainedAppenderKey struct{}
 type dedupeKeyContextKey struct{}
+type invocationContextKey struct{}
 
 type retainedAppender struct {
 	inv            *agent.Invocation
@@ -149,6 +150,15 @@ func DedupeKey(ctx context.Context) (string, bool) {
 	return key, ok && key != ""
 }
 
+// Invocation returns the invocation that initiated Invoke, if recorded in ctx.
+func Invocation(ctx context.Context) *agent.Invocation {
+	if ctx == nil {
+		return nil
+	}
+	inv, _ := ctx.Value(invocationContextKey{}).(*agent.Invocation)
+	return inv
+}
+
 func resolveAppender(ctx context.Context, inv *agent.Invocation) (Appender, bool) {
 	if holder, ok := agent.GetStateValue[*appenderHolder](
 		inv, StateKeyAppendEvent,
@@ -184,6 +194,9 @@ func Invoke(
 	fn, _ := resolveAppender(ctx, inv)
 	if fn == nil {
 		return false, nil
+	}
+	if ctx != nil && inv != nil {
+		ctx = context.WithValue(ctx, invocationContextKey{}, inv)
 	}
 	return true, fn(ctx, evt)
 }

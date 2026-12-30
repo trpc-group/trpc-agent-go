@@ -350,6 +350,10 @@ func (d *eventPersistenceDeduper) startFallback(
 			d.mu.Unlock()
 			return nil, false, false, errPersistenceAlreadyAttempted
 		}
+		if err := ctx.Err(); err != nil {
+			d.mu.Unlock()
+			return nil, false, false, err
+		}
 		record = &eventPersistenceRecord{}
 		d.records[logicalID] = record
 		d.attempted[logicalID] = true
@@ -372,7 +376,19 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		if !hasDedupe {
 			return r.appendViaSessionAppender(ctx, invocation, defaultSession, e, deduper)
 		}
-		return r.persistDeadlineFallbackEvent(ctx, invocation, defaultSession, e, logicalID, deduper)
+		pluginInv := invocation
+		if callerInv := appender.Invocation(ctx); callerInv != nil {
+			pluginInv = callerInv
+		}
+		return r.persistDeadlineFallbackEvent(
+			ctx,
+			invocation,
+			pluginInv,
+			defaultSession,
+			e,
+			logicalID,
+			deduper,
+		)
 	})
 }
 
@@ -419,9 +435,30 @@ func (r *runner) appendViaSessionAppender(
 	return err
 }
 
+type fallbackEventMetadata struct {
+	routeEvent                *event.Event
+	parentMetadata            *event.ParentInvocationMetadata
+	hasToolResultRoundMarker  bool
+	toolResultRoundIncomplete bool
+}
+
+func snapshotFallbackEventMetadata(evt *event.Event) fallbackEventMetadata {
+	meta := fallbackEventMetadata{
+		routeEvent:                sessionroute.SnapshotEventIdentity(evt),
+		hasToolResultRoundMarker:  toolresultround.HasMarker(evt),
+		toolResultRoundIncomplete: toolresultround.IsIncomplete(evt),
+	}
+	if evt != nil && evt.ParentMetadata != nil {
+		pm := *evt.ParentMetadata
+		meta.parentMetadata = &pm
+	}
+	return meta
+}
+
 func (r *runner) persistDeadlineFallbackEvent(
 	ctx context.Context,
 	invocation *agent.Invocation,
+	pluginInvocation *agent.Invocation,
 	defaultSession *session.Session,
 	rawEvent *event.Event,
 	logicalID string,
@@ -433,13 +470,9 @@ func (r *runner) persistDeadlineFallbackEvent(
 		return err
 	}
 
-	routeEvent := sessionroute.SnapshotEventIdentity(rawEvent)
-	hasToolResultRoundMarker := toolresultround.HasMarker(rawEvent)
-	toolResultRoundIncomplete := toolresultround.IsIncomplete(rawEvent)
-	var parentMetadata *event.ParentInvocationMetadata
-	if rawEvent.ParentMetadata != nil {
-		pm := *rawEvent.ParentMetadata
-		parentMetadata = &pm
+	meta := snapshotFallbackEventMetadata(rawEvent)
+	if pluginInvocation == nil {
+		pluginInvocation = invocation
 	}
 
 	rec, owner, cachedSnap, err := deduper.claimPluginForFallback(ctx, logicalID)
@@ -458,31 +491,29 @@ func (r *runner) persistDeadlineFallbackEvent(
 				deduper.finishPlugin(logicalID, rec, nil)
 			}
 		}()
-		processed = r.applyEventPlugins(ctx, invocation, rawEvent)
-		restoreFallbackRoutingMetadata(
-			processed,
-			routeEvent,
-			parentMetadata,
-			hasToolResultRoundMarker,
-			toolResultRoundIncomplete,
-		)
+		processed = r.applyEventPlugins(ctx, pluginInvocation, rawEvent)
+		restoreFallbackRoutingMetadata(processed, meta)
 		deduper.finishPlugin(logicalID, rec, processed)
 		finished = true
 	} else {
 		processed = cachedSnap
-		restoreFallbackRoutingMetadata(
-			processed,
-			routeEvent,
-			parentMetadata,
-			hasToolResultRoundMarker,
-			toolResultRoundIncomplete,
-		)
+		restoreFallbackRoutingMetadata(processed, meta)
 	}
 	if processed == nil {
 		return nil
 	}
 
-	persistRec, proceed, alreadyPersisted, err := deduper.startFallback(ctx, logicalID)
+	// Allocate a fresh bounded WithoutCancel budget for the actual storage write
+	// after OnEvent completes so a slow plugin exhausting ctx's budget cannot
+	// cause AppendEvent to fail with an expired context and poison
+	// fallbackAttempted.
+	persistCtx, cancelPersist := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		deadlineToolPersistTimeout,
+	)
+	defer cancelPersist()
+
+	persistRec, proceed, alreadyPersisted, err := deduper.startFallback(persistCtx, logicalID)
 	if alreadyPersisted {
 		return nil
 	}
@@ -502,12 +533,12 @@ func (r *runner) persistDeadlineFallbackEvent(
 		deduper.finish(logicalID, persistRec, persisted)
 	}()
 
-	persistSession, ok := sessionroute.RouteEvent(invocation, routeEvent)
+	persistSession, ok := sessionroute.RouteEvent(invocation, meta.routeEvent)
 	if !ok || persistSession == nil {
 		persistSession = defaultSession
 	}
 	appendCtx, appendSpan, appendStarted := startRunnerLatencySpan(
-		ctx,
+		persistCtx,
 		invocation,
 		runnerLatencySpanPersistEvent,
 		runnerEventAttrs(processed)...,
@@ -527,27 +558,24 @@ func (r *runner) persistDeadlineFallbackEvent(
 
 func restoreFallbackRoutingMetadata(
 	dst *event.Event,
-	routeEvent *event.Event,
-	parentMetadata *event.ParentInvocationMetadata,
-	hasToolResultRoundMarker bool,
-	toolResultRoundIncomplete bool,
+	meta fallbackEventMetadata,
 ) {
 	if dst == nil {
 		return
 	}
-	if routeEvent != nil {
-		dst.RequestID = routeEvent.RequestID
-		dst.InvocationID = routeEvent.InvocationID
-		dst.ParentInvocationID = routeEvent.ParentInvocationID
-		dst.Branch = routeEvent.Branch
-		dst.FilterKey = routeEvent.FilterKey
+	if meta.routeEvent != nil {
+		dst.RequestID = meta.routeEvent.RequestID
+		dst.InvocationID = meta.routeEvent.InvocationID
+		dst.ParentInvocationID = meta.routeEvent.ParentInvocationID
+		dst.Branch = meta.routeEvent.Branch
+		dst.FilterKey = meta.routeEvent.FilterKey
 	}
-	if parentMetadata != nil {
-		pm := *parentMetadata
+	if meta.parentMetadata != nil {
+		pm := *meta.parentMetadata
 		dst.ParentMetadata = &pm
 	}
-	if hasToolResultRoundMarker {
-		toolresultround.Mark(dst, toolResultRoundIncomplete)
+	if meta.hasToolResultRoundMarker {
+		toolresultround.Mark(dst, meta.toolResultRoundIncomplete)
 	}
 }
 
@@ -592,9 +620,11 @@ func (r *runner) handleToolResultDeadlineHandoff(
 	persistSession *session.Session,
 	agentEvent *event.Event,
 	originalID string,
+	meta fallbackEventMetadata,
 ) error {
 	deadlineErr := ctx.Err()
 	receipt.Acknowledge(loop.invocation, originalID, deadlineErr)
+	restoreFallbackRoutingMetadata(agentEvent, meta)
 	agentEvent = errorEventWithContent(agentEvent)
 	if persistSession == nil && loop != nil {
 		persistSession = loop.sess

@@ -731,6 +731,7 @@ func emitFunctionResponseEventAndWait(
 		invocation,
 		functionResponseEvent,
 		deadlineEvent,
+		deadlineEvent.ID,
 	)
 }
 
@@ -740,9 +741,10 @@ func waitLegacyNoticeCompletion(
 	invocation *agent.Invocation,
 	functionResponseEvent *event.Event,
 	deadlineEvent *event.Event,
+	originalID string,
 ) (*event.Event, error) {
 	completionID :=
-		agent.GetAppendEventNoticeKey(functionResponseEvent.ID)
+		agent.GetAppendEventNoticeKey(originalID)
 	timeout := legacyNoticeWaitTimeout(ctx)
 	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {

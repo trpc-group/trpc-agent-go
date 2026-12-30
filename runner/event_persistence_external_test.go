@@ -392,3 +392,277 @@ func TestRunner_AgentToolSubInvocationDoesNotDoubleAppendAtDeadline(t *testing.T
 	}
 	require.EqualValues(t, 1, calls.Load(), "AgentTool child tool result must be appended at most once")
 }
+
+func extToolHistory(t *testing.T, svc session.Service, app, user, sessionID, toolID string) []event.Event {
+	t.Helper()
+	sess, err := svc.GetSession(context.Background(), session.Key{AppName: app, UserID: user, SessionID: sessionID})
+	require.NoError(t, err)
+	var out []event.Event
+	for _, e := range sess.Events {
+		if e.IsToolResultResponse() && len(e.Choices) > 0 && e.Choices[0].Message.ToolID == toolID {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func extSingleToolAgent(t *testing.T, subTimeout time.Duration) *llmagent.LLMAgent {
+	t.Helper()
+	msg := model.NewAssistantMessage("")
+	msg.ToolCalls = []model.ToolCall{{
+		ID:       "call",
+		Type:     "function",
+		Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+	}}
+	responses := []*model.Response{
+		{ID: "r1", Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}},
+		{ID: "r2", Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}},
+	}
+	mdl := &extPersistModel{
+		name: "one-call",
+		generate: func(_ context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+			ch := make(chan *model.Response, 1)
+			if call <= len(responses) {
+				ch <- responses[call-1]
+			}
+			close(ch)
+			return ch, nil
+		},
+	}
+	work := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		return "private", nil
+	}, function.WithName("work"))
+	cb := agent.NewCallbacks()
+	if subTimeout > 0 {
+		cb.RegisterBeforeAgent(func(ctx context.Context, _ *agent.BeforeAgentArgs) (*agent.BeforeAgentResult, error) {
+			sub, cancel := context.WithTimeout(ctx, subTimeout)
+			t.Cleanup(cancel)
+			return &agent.BeforeAgentResult{Context: sub}, nil
+		})
+	}
+	return llmagent.New("worker", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{work}), llmagent.WithAgentCallbacks(cb))
+}
+
+// TestRunner_AgentToolFallbackPreservesChildInvocationForPlugins verifies that
+// when an AgentTool child tool completes after its own sub-deadline, the
+// coordinated deadline fallback passes the child Invocation (not root Runner's)
+// to OnEvent plugins so agent-scoped redaction and auditing still apply.
+func TestRunner_AgentToolFallbackPreservesChildInvocationForPlugins(t *testing.T) {
+	makeModel := func(name string) model.Model {
+		return &extPersistModel{
+			name: name,
+			generate: func(_ context.Context, call int, _ *model.Request) (<-chan *model.Response, error) {
+				ch := make(chan *model.Response, 1)
+				msg := model.NewAssistantMessage("done")
+				if call == 1 {
+					msg = model.NewAssistantMessage("")
+					msg.ToolCalls = []model.ToolCall{{
+						ID:   name + "-id",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      "work-" + name,
+							Arguments: []byte("{}"),
+						},
+					}}
+				}
+				ch <- &model.Response{
+					ID:      fmt.Sprintf("%s-r%d", name, call),
+					Object:  model.ObjectTypeChatCompletion,
+					Done:    true,
+					Choices: []model.Choice{{Message: msg}},
+				}
+				close(ch)
+				return ch, nil
+			},
+		}
+	}
+
+	worker := function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond)
+		return "answer", nil
+	}, function.WithName("work-child"))
+	child := llmagent.New("child", llmagent.WithModel(makeModel("child")), llmagent.WithTools([]tool.Tool{worker}))
+	at := agenttool.NewTool(child)
+	delegate := function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+		subctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		_, err := at.Call(subctx, []byte("{}"))
+		return "delegated", err
+	}, function.WithName("work-root"))
+	root := llmagent.New("root", llmagent.WithModel(makeModel("root")), llmagent.WithTools([]tool.Tool{delegate}))
+
+	var (
+		mu     sync.Mutex
+		author string
+		caller string
+	)
+	svc := inmemory.NewSessionService()
+	defer svc.Close()
+	plug := &extPersistPlugin{
+		name: "child-only-redact",
+		fn: func(_ context.Context, inv *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e != nil && e.IsToolResultResponse() && len(e.Choices) > 0 && e.Choices[0].Message.ToolID == "child-id" {
+				mu.Lock()
+				author = e.Author
+				caller = inv.AgentName
+				mu.Unlock()
+				if inv.AgentName == "child" {
+					e.Choices[0].Message.Content = "masked"
+				}
+			}
+			return e, nil
+		},
+	}
+
+	r := runner.NewRunner("app-child-inv", root, runner.WithSessionService(svc), runner.WithPlugins(plug))
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+	for range stream {
+	}
+
+	events := extToolHistory(t, svc, "app-child-inv", "u", "s", "child-id")
+	require.Len(t, events, 1)
+	require.Equal(t, "masked", events[0].Choices[0].Message.Content)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "child", author)
+	require.Equal(t, "child", caller)
+}
+
+// TestRunner_FallbackOwnsSlowPluginPersistsWithFreshBudget verifies that when
+// deadline fallback owns a slow OnEvent plugin that exceeds the initial 1s
+// fallback budget, storage AppendEvent still receives a fresh bounded context
+// and persists once without poisoning fallbackAttempted.
+func TestRunner_FallbackOwnsSlowPluginPersistsWithFreshBudget(t *testing.T) {
+	var calls, expired, stored atomic.Int32
+	attempted := make(chan struct{})
+	svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+		if !c.Event.IsToolResultResponse() {
+			return next()
+		}
+		if calls.Add(1) == 1 {
+			defer close(attempted)
+		}
+		if err := c.Context.Err(); err != nil {
+			expired.Add(1)
+			return err
+		}
+		err := next()
+		if err == nil {
+			stored.Add(1)
+		}
+		return err
+	}))
+	defer svc.Close()
+
+	plug := &extPersistPlugin{
+		name: "slow-fallback-plugin",
+		fn: func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e.IsToolCallResponse() {
+				select {
+				case <-attempted:
+				case <-time.After(1600 * time.Millisecond):
+				}
+			}
+			if e.IsToolResultResponse() {
+				time.Sleep(1100 * time.Millisecond)
+				e.Choices[0].Message.Content = "masked"
+			}
+			return e, nil
+		},
+	}
+
+	r := runner.NewRunner("app-slow-fb", extSingleToolAgent(t, 150*time.Millisecond), runner.WithSessionService(svc), runner.WithPlugins(plug))
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+	require.NoError(t, err)
+	var seen string
+	for e := range ch {
+		if e.IsToolResultResponse() {
+			seen = e.Choices[0].Message.Content
+		}
+	}
+	require.NoError(t, ctx.Err())
+	require.Equal(t, "masked", seen)
+	require.Zero(t, expired.Load())
+	require.EqualValues(t, 1, calls.Load())
+	require.EqualValues(t, 1, stored.Load())
+	require.Len(t, extToolHistory(t, svc, "app-slow-fb", "u", "s", "call"), 1)
+}
+
+// TestRunner_DeadlineRoutingMetadataConsistentAcrossFlowAndRunner verifies that
+// Flow's deadline fallback and Runner's deadline handoff restore identical
+// routing metadata (such as FilterKey) when OnEvent returns a replacement event.
+func TestRunner_DeadlineRoutingMetadataConsistentAcrossFlowAndRunner(t *testing.T) {
+	for _, owner := range []string{"flow", "runner"} {
+		t.Run(owner, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				original string
+			)
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			signal := make(chan struct{})
+			plug := &extPersistPlugin{
+				name: "replace-routing",
+				fn: func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+					if e.IsToolCallResponse() && owner == "flow" {
+						select {
+						case <-signal:
+							time.Sleep(40 * time.Millisecond)
+						case <-time.After(600 * time.Millisecond):
+						}
+					}
+					if e.IsToolResultResponse() {
+						mu.Lock()
+						original = e.FilterKey
+						mu.Unlock()
+						if owner == "runner" {
+							<-ctx.Done()
+							time.Sleep(1100 * time.Millisecond)
+						} else {
+							select {
+							case <-signal:
+							default:
+								close(signal)
+							}
+						}
+						replacement := event.NewResponseEvent(e.InvocationID, e.Author, e.Response.Clone())
+						replacement.FilterKey = "other-branch"
+						return replacement, nil
+					}
+					return e, nil
+				},
+			}
+
+			sub, outer := time.Duration(0), 150*time.Millisecond
+			if owner == "flow" {
+				sub, outer = 150*time.Millisecond, 3*time.Second
+			}
+			r := runner.NewRunner("app-routing", extSingleToolAgent(t, sub), runner.WithSessionService(svc), runner.WithPlugins(plug))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), outer)
+			defer cancel()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			for range ch {
+			}
+
+			events := extToolHistory(t, svc, "app-routing", "u", "s", "call")
+			require.Len(t, events, 1)
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, original)
+			require.Equal(t, original, events[0].FilterKey)
+		})
+	}
+}

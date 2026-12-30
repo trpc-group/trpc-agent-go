@@ -808,11 +808,25 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	d.finish("ev-app-inflight", inFlightAppRec, false)
 
+	// startFallback with an already-canceled context declines without poisoning
+	// attempted or fallbackAttempted.
+	_, fbCancelProceed, fbCancelAlready, fbCancelErr := d.startFallback(canceledCtx, "ev-canceled-fresh")
+	require.False(t, fbCancelProceed)
+	require.False(t, fbCancelAlready)
+	require.ErrorIs(t, fbCancelErr, context.Canceled)
+	require.False(t, d.attempted["ev-canceled-fresh"])
+	require.False(t, d.isFallbackAttempted("ev-canceled-fresh"))
+
 	// restoreFallbackRoutingMetadata nil guard and metadata preservation.
-	restoreFallbackRoutingMetadata(nil, nil, nil, false, false)
+	restoreFallbackRoutingMetadata(nil, fallbackEventMetadata{})
 	dst := event.New("other", "a")
 	src := &event.Event{RequestID: "req-1", InvocationID: "inv-1", ParentInvocationID: "p-1", Branch: "b-1", FilterKey: "f-1"}
-	restoreFallbackRoutingMetadata(dst, src, &event.ParentInvocationMetadata{TriggerName: "t"}, true, true)
+	restoreFallbackRoutingMetadata(dst, fallbackEventMetadata{
+		routeEvent:                src,
+		parentMetadata:            &event.ParentInvocationMetadata{TriggerName: "t"},
+		hasToolResultRoundMarker:  true,
+		toolResultRoundIncomplete: true,
+	})
 	require.Equal(t, "req-1", dst.RequestID)
 	require.Equal(t, "t", dst.ParentMetadata.TriggerName)
 	require.True(t, toolresultround.IsIncomplete(dst))
@@ -861,8 +875,8 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 	dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer dlCancel()
 	noSvcRunner := &runner{}
-	require.ErrorIs(t, noSvcRunner.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-nosvc"), context.DeadlineExceeded)
-	require.ErrorIs(t, r.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-ok"), context.DeadlineExceeded)
+	require.ErrorIs(t, noSvcRunner.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-nosvc", fallbackEventMetadata{}), context.DeadlineExceeded)
+	require.ErrorIs(t, r.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-ok", fallbackEventMetadata{}), context.DeadlineExceeded)
 	var errSvcCalls atomic.Int32
 	errSvc := &ctxCheckingSessionService{
 		Service: svc,
@@ -872,7 +886,7 @@ func TestEventPersistenceCoordinationUnitEdgeCases(t *testing.T) {
 		},
 	}
 	errRunner := &runner{sessionService: errSvc}
-	require.ErrorIs(t, errRunner.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-dl-err"), context.DeadlineExceeded)
+	require.ErrorIs(t, errRunner.handleToolResultDeadlineHandoff(dlCtx, loop, sess, ev, "ev-dl-err", fallbackEventMetadata{}), context.DeadlineExceeded)
 	require.EqualValues(t, 1, errSvcCalls.Load())
 }
 

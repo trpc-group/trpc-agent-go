@@ -109,20 +109,32 @@ func TestAppender_RetainHandlesPluginsAndDedupeKey(t *testing.T) {
 	_, ok = DedupeKey(nilCtx)
 	require.False(t, ok)
 	require.False(t, HandlesPlugins(ctx, inv))
+	require.Nil(t, Invocation(ctx))
+	require.Nil(t, Invocation(nilCtx))
 
 	// Plain Attach reports HandlesPlugins == false.
 	Attach(inv, func(context.Context, *event.Event) error { return nil })
 	require.False(t, HandlesPlugins(ctx, inv))
 
-	// AttachWithPlugins reports HandlesPlugins == true and survives Clear via Retain.
+	// AttachWithPlugins reports HandlesPlugins == true, propagates caller
+	// invocation (including cloned child invocations), and survives Clear via Retain.
 	var gotKey string
+	var gotInv *agent.Invocation
 	var calls int
 	AttachWithPlugins(inv, func(callCtx context.Context, _ *event.Event) error {
 		calls++
 		gotKey, _ = DedupeKey(callCtx)
+		gotInv = Invocation(callCtx)
 		return nil
 	})
 	require.True(t, HandlesPlugins(ctx, inv))
+
+	child := inv.Clone()
+	child.AgentName = "child"
+	invoked, err := Invoke(ctx, child, event.New("child", "child"))
+	require.True(t, invoked)
+	require.NoError(t, err)
+	require.Same(t, child, gotInv)
 
 	retained := Retain(ctx, inv)
 	Clear(inv)
@@ -133,11 +145,12 @@ func TestAppender_RetainHandlesPluginsAndDedupeKey(t *testing.T) {
 	require.False(t, HandlesPlugins(retained, other))
 
 	dedupeCtx := WithDedupeKey(retained, "logical-evt-1")
-	invoked, err := Invoke(dedupeCtx, inv, event.New("inv", "a"))
+	invoked, err = Invoke(dedupeCtx, inv, event.New("inv", "a"))
 	require.True(t, invoked)
 	require.NoError(t, err)
-	require.Equal(t, 1, calls)
+	require.Equal(t, 2, calls)
 	require.Equal(t, "logical-evt-1", gotKey)
+	require.Same(t, inv, gotInv)
 
 	// Other invocation cannot invoke retained appender.
 	invoked, err = Invoke(dedupeCtx, other, event.New("other", "a"))

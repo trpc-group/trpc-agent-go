@@ -1665,13 +1665,12 @@ func (r *runner) processSingleAgentEvent(
 	defer settleReceipt(&err)
 	origRequiresCompletion := agentEvent.RequiresCompletion
 	origIsToolResult := agentEvent.IsToolResultResponse()
-	hasToolResultRoundMarker := toolresultround.HasMarker(agentEvent)
-	toolResultRoundIncomplete := toolresultround.IsIncomplete(agentEvent)
-	if toolResultRoundIncomplete {
+	fallbackMeta := snapshotFallbackEventMetadata(agentEvent)
+	if fallbackMeta.toolResultRoundIncomplete {
 		summaryfork.Invalidate(loop.invocation)
 	}
 	dynamicWorkflowChild := isDynamicWorkflowChildEvent(agentEvent)
-	routeEvent := sessionroute.SnapshotEventIdentity(agentEvent)
+	routeEvent := fallbackMeta.routeEvent
 	transfer := loop.beginTransferReply(agentEvent, dynamicWorkflowChild)
 	persistSession, routedEvent := sessionroute.RouteEvent(
 		loop.invocation,
@@ -1686,8 +1685,8 @@ func (r *runner) processSingleAgentEvent(
 		loop,
 		agentEvent,
 		originalID,
-		hasToolResultRoundMarker,
-		toolResultRoundIncomplete,
+		fallbackMeta.hasToolResultRoundMarker,
+		fallbackMeta.toolResultRoundIncomplete,
 		traceDetails,
 	)
 	if err != nil {
@@ -1696,7 +1695,11 @@ func (r *runner) processSingleAgentEvent(
 	if agentEvent == nil {
 		return nil
 	}
-	restoreToolResultRoundMarker(agentEvent, hasToolResultRoundMarker, toolResultRoundIncomplete)
+	restoreToolResultRoundMarker(
+		agentEvent,
+		fallbackMeta.hasToolResultRoundMarker,
+		fallbackMeta.toolResultRoundIncomplete,
+	)
 	if shouldHandOffToolResultAtDeadline(ctx, loop.invocation, origRequiresCompletion, origIsToolResult) {
 		return r.handleToolResultDeadlineHandoff(
 			ctx,
@@ -1704,6 +1707,7 @@ func (r *runner) processSingleAgentEvent(
 			persistSession,
 			agentEvent,
 			originalID,
+			fallbackMeta,
 		)
 	}
 	agentEvent = errorEventWithContent(agentEvent)
