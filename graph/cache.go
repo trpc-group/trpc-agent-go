@@ -100,10 +100,12 @@ func (c *InMemoryCache) Get(ns, key string) (any, bool) {
 		return nil, false
 	}
 	if !ent.exp.IsZero() && now.After(ent.exp) {
-		// lazy expire
+		// Re-check under the write lock so a concurrent Set refresh is not deleted.
 		c.mu.Lock()
 		if mm := c.data[ns]; mm != nil {
-			delete(mm, key)
+			if cur, exists := mm[key]; exists && !cur.exp.IsZero() && time.Now().After(cur.exp) {
+				delete(mm, key)
+			}
 		}
 		c.mu.Unlock()
 		return nil, false

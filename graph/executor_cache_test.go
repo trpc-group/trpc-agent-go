@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,6 +338,46 @@ func TestNodeCache_ClearCacheByNode(t *testing.T) {
 	require.NoError(t, err)
 	drain(ch3)
 	require.Equal(t, 2, callCount)
+}
+
+func TestInMemoryCache_LazyExpireDoesNotDeleteConcurrentRefresh(t *testing.T) {
+	const (
+		ns         = "node"
+		key        = "k"
+		iterations = 50
+		readers    = 8
+	)
+
+	cache := NewInMemoryCache()
+	for i := 0; i < iterations; i++ {
+		cache.Set(ns, key, "stale", time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for r := 0; r < readers; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = cache.Get(ns, key)
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cache.Set(ns, key, "fresh", time.Minute)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		val, ok := cache.Get(ns, key)
+		require.True(t, ok, "iteration %d: fresh entry was deleted by concurrent lazy expire", i)
+		require.Equal(t, "fresh", val, "iteration %d", i)
+	}
 }
 
 // Helpers
