@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>trpc-agent-go WebRTC Control Plane Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 24px auto; padding: 0 16px; color: #1f2937; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+    button { padding: 8px 14px; border-radius: 6px; border: 1px solid #d1d5db; background: #fff; cursor: pointer; }
+    button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+    video { width: 280px; border-radius: 8px; background: #111; }
+    #log { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; height: 280px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 13px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h2>trpc-agent-go WebRTC Control Plane (Zero API Key in Browser)</h2>
+  <p>Media (Opus audio + optional H.264 camera video) flows directly between your browser and OpenAI / Gemini media edges; the Go backend only brokers ephemeral credentials &amp; SDP.</p>
+  <div class="row">
+    <button id="btnSecret">1. Mint Ephemeral Secret</button>
+    <button id="btnCallAudio" class="primary">2. Start Audio WebRTC Call</button>
+    <button id="btnCallAV" class="primary">2b. Start Audio + Video WebRTC Call</button>
+    <button id="btnHangup" disabled>Hang Up</button>
+  </div>
+  <div class="row">
+    <video id="localVideo" autoplay muted playsinline></video>
+    <audio id="remoteAudio" autoplay></audio>
+  </div>
+  <div id="log"></div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    let pc = null, localStream = null, interactionID = '';
+
+    function log(msg) {
+      logEl.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    document.getElementById('btnSecret').onclick = async () => {
+      const resp = await fetch('/v1/realtime/client_secrets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voice: 'marin', instructions: 'You are a helpful WebRTC voice assistant.' })
+      });
+      const data = await resp.json();
+      if (data.interaction_id) interactionID = data.interaction_id;
+      log(`client_secrets (${resp.status}): expires_at=${data.expires_at || 'n/a'} interaction_id=${interactionID || 'n/a'} value_len=${(data.value || '').length}`);
+    };
+
+    async function startCall(withVideo) {
+      pc = new RTCPeerConnection();
+      pc.ontrack = (e) => {
+        document.getElementById('remoteAudio').srcObject = e.streams[0];
+        log('received remote audio track from provider edge');
+      };
+      const dc = pc.createDataChannel('oai-events');
+      dc.onopen = () => log('WebRTC DataChannel open');
+      dc.onmessage = (e) => log(`dc event: ${e.data.slice(0, 180)}`);
+
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: withVideo });
+      if (withVideo) document.getElementById('localVideo').srcObject = localStream;
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      log('negotiating SDP via Go backend POST /v1/realtime/sdp ...');
+      const resp = await fetch('/v1/realtime/sdp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          offer_sdp: offer.sdp,
+          interaction_id: interactionID,
+          session: { voice: 'marin', instructions: 'You are a concise multimodal assistant.' }
+        })
+      });
+      const ans = await resp.json();
+      if (!resp.ok) {
+        log(`SDP failed (${resp.status}): ${JSON.stringify(ans)}`);
+        return;
+      }
+      await pc.setRemoteDescription({ type: 'answer', sdp: ans.answer_sdp });
+      log(`WebRTC connected! session_id=${ans.session_id || ''} call_id=${ans.call_id || ''}`);
+      document.getElementById('btnHangup').disabled = false;
+    }
+
+    document.getElementById('btnCallAudio').onclick = () => startCall(false);
+    document.getElementById('btnCallAV').onclick = () => startCall(true);
+    document.getElementById('btnHangup').onclick = () => {
+      if (pc) pc.close();
+      if (localStream) localStream.getTracks().forEach(t => t.stop());
+      document.getElementById('btnHangup').disabled = true;
+      log('call ended');
+    };
+  </script>
+</body>
+</html>
