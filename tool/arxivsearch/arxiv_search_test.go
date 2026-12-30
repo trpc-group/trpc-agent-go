@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -863,5 +864,49 @@ func TestToolSetSearchContextCancellationAndConcurrency(t *testing.T) {
 		for err := range errs {
 			require.NoError(t, err)
 		}
+	})
+}
+
+type stubURLReader struct {
+	called bool
+	docs   []*document.Document
+	err    error
+}
+
+func (s *stubURLReader) ReadFromReader(_ string, _ io.Reader) ([]*document.Document, error) {
+	return nil, nil
+}
+
+func (s *stubURLReader) ReadFromFile(_ string) ([]*document.Document, error) {
+	return nil, nil
+}
+
+func (s *stubURLReader) ReadFromURL(_ string) ([]*document.Document, error) {
+	s.called = true
+	return s.docs, s.err
+}
+
+func (s *stubURLReader) Name() string { return "stub" }
+
+func (s *stubURLReader) SupportedExtensions() []string { return nil }
+
+func TestReadPDFDocuments(t *testing.T) {
+	t.Run("nil context falls back to ReadFromURL for basic reader", func(t *testing.T) {
+		r := &stubURLReader{docs: []*document.Document{{Content: "ok"}}}
+		//nolint:staticcheck // Intentionally verifying nil context handling.
+		docs, err := readPDFDocuments(nil, r, "http://example.com/a.pdf")
+		require.NoError(t, err)
+		assert.True(t, r.called)
+		require.Len(t, docs, 1)
+		assert.Equal(t, "ok", docs[0].Content)
+	})
+
+	t.Run("canceled context returns error before calling reader", func(t *testing.T) {
+		r := &stubURLReader{}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := readPDFDocuments(ctx, r, "http://example.com/a.pdf")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, r.called)
 	})
 }

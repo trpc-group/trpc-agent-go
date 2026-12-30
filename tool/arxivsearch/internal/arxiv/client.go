@@ -13,6 +13,7 @@ package arxiv
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,7 @@ type Client struct {
 	config      ClientConfig
 	httpClient  *http.Client
 	mu          sync.Mutex
+	rateGate    chan struct{}
 	lastRequest *time.Time
 	nextRequest time.Time
 }
@@ -120,8 +122,8 @@ func (c *Client) Search(ctx context.Context, search Search) ([]Result, error) {
 
 			pageFeed, err := c.fetchPage(ctx, pageURL, false)
 			if err != nil {
-				if ctx.Err() != nil {
-					return nil, fmt.Errorf("failed to fetch page: %w", err)
+				if ctxErr := contextCauseError(ctx, err); ctxErr != nil {
+					return nil, fmt.Errorf("failed to fetch page: %w", ctxErr)
 				}
 				break
 			}
@@ -294,8 +296,8 @@ func (c *Client) fetchPage(ctx context.Context, pageURL string, firstPage bool) 
 			c.recordLastRequest()
 			return feed, nil
 		}
-		if ctx.Err() != nil {
-			return nil, err
+		if ctxErr := contextCauseError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
 		}
 
 		lastErr = err
@@ -343,6 +345,20 @@ func (c *Client) fetchOnce(ctx context.Context, pageURL string, firstPage bool) 
 	return &feed, nil
 }
 
+func contextCauseError(ctx context.Context, err error) error {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return nil
+	}
+	if err == nil {
+		return ctxErr
+	}
+	if errors.Is(err, ctxErr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ctxErr, err)
+}
+
 func (c *Client) waitRateLimit(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -352,23 +368,43 @@ func (c *Client) waitRateLimit(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	now := time.Now()
-	target := c.nextRequest
-	if c.lastRequest != nil {
-		if fromLast := c.lastRequest.Add(c.config.DelaySeconds); fromLast.After(target) {
-			target = fromLast
-		}
+	if c.rateGate == nil {
+		c.rateGate = make(chan struct{}, 1)
 	}
-	var wait time.Duration
-	if target.After(now) {
-		wait = target.Sub(now)
-		c.nextRequest = target.Add(c.config.DelaySeconds)
-	} else {
-		c.nextRequest = now.Add(c.config.DelaySeconds)
-	}
+	gate := c.rateGate
 	c.mu.Unlock()
 
-	return sleepContext(ctx, wait)
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-gate }()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		now := time.Now()
+		target := c.nextRequest
+		if c.lastRequest != nil {
+			if fromLast := c.lastRequest.Add(c.config.DelaySeconds); fromLast.After(target) {
+				target = fromLast
+			}
+		}
+		if !target.After(now) {
+			c.nextRequest = now.Add(c.config.DelaySeconds)
+			c.mu.Unlock()
+			return nil
+		}
+		wait := target.Sub(now)
+		c.mu.Unlock()
+
+		if err := sleepContext(ctx, wait); err != nil {
+			return err
+		}
+	}
 }
 
 func (c *Client) recordLastRequest() {

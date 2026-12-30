@@ -12,6 +12,7 @@ package arxiv
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -945,6 +946,12 @@ func TestSearchFollowUpRequestsRemainingResults(t *testing.T) {
 	}, requests)
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestClient_SearchContextCancellation(t *testing.T) {
 	t.Run("canceled before request", func(t *testing.T) {
 		var calls atomic.Int32
@@ -994,32 +1001,47 @@ func TestClient_SearchContextCancellation(t *testing.T) {
 	})
 
 	t.Run("canceled during retry backoff", func(t *testing.T) {
-		firstAttempt := make(chan struct{})
 		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
-			if calls.Add(1) == 1 {
-				close(firstAttempt)
-			}
+			calls.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
 		defer server.Close()
 
 		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			<-firstAttempt
-			cancel()
-		}()
+		defer cancel()
+
+		baseTransport := server.Client().Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		httpClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := baseTransport.RoundTrip(r)
+				if err == nil && resp.StatusCode == http.StatusInternalServerError {
+					// Cancel only after the 500 response has been delivered so the
+					// client deterministically enters the 1s retry backoff sleep.
+					go func() {
+						time.Sleep(40 * time.Millisecond)
+						cancel()
+					}()
+				}
+				return resp, err
+			}),
+		}
 
 		start := time.Now()
-		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 3}, httpClient: server.Client()}
+		client := &Client{BaseURL: server.URL, config: ClientConfig{NumRetries: 3}, httpClient: httpClient}
 		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+		elapsed := time.Since(start)
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Equal(t, int32(1), calls.Load())
-		assert.Less(t, time.Since(start), 500*time.Millisecond)
+		assert.GreaterOrEqual(t, elapsed, 30*time.Millisecond)
+		assert.Less(t, elapsed, 500*time.Millisecond)
 	})
 
 	t.Run("canceled during rate limit wait on follow-up page", func(t *testing.T) {
@@ -1038,7 +1060,7 @@ func TestClient_SearchContextCancellation(t *testing.T) {
 		}))
 		defer server.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 
 		start := time.Now()
@@ -1106,6 +1128,66 @@ func TestClient_SearchContextCancellation(t *testing.T) {
 		assert.Equal(t, "Paper 1", results[0].Title)
 	})
 
+	t.Run("non-context error with canceled context preserves context error", func(t *testing.T) {
+		connErr := errors.New("connection reset by peer")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		client := &Client{
+			BaseURL: "http://arxiv.invalid/query",
+			config:  ClientConfig{NumRetries: 3},
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					cancel()
+					return nil, connErr
+				}),
+			},
+		}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, connErr)
+	})
+
+	t.Run("follow-up non-context error with canceled context preserves context error", func(t *testing.T) {
+		connErr := errors.New("follow-up transport failure")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			feed := AtomFeed{
+				TotalResults: "3",
+				Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+			}
+			assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+		}))
+		defer server.Close()
+
+		baseTransport := server.Client().Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		client := &Client{
+			BaseURL: server.URL,
+			config:  ClientConfig{NumRetries: 1},
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Query().Get("start") == "0" {
+						return baseTransport.RoundTrip(r)
+					}
+					cancel()
+					return nil, connErr
+				}),
+			},
+		}
+		_, err := client.Search(ctx, NewSearch("test", WithMaxResults(3)))
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, connErr)
+	})
+
 	t.Run("nil context defaults to background", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			feed := AtomFeed{
@@ -1122,11 +1204,32 @@ func TestClient_SearchContextCancellation(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 	})
+
+	t.Run("invalid base URL and malformed XML return errors", func(t *testing.T) {
+		badURLClient := &Client{BaseURL: "://bad-url", config: ClientConfig{NumRetries: 1}, httpClient: http.DefaultClient}
+		_, err := badURLClient.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
+		require.Error(t, err)
+
+		xmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("<feed><broken"))
+		}))
+		defer xmlSrv.Close()
+		badXMLClient := &Client{BaseURL: xmlSrv.URL, config: ClientConfig{NumRetries: 1}, httpClient: xmlSrv.Client()}
+		_, err = badXMLClient.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
+		require.Error(t, err)
+	})
+
+	t.Run("contextCauseError handles nil error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, contextCauseError(ctx, nil), context.Canceled)
+	})
 }
 
 func TestClient_SearchConcurrentRateLimit(t *testing.T) {
 	const workers = 4
-	const delay = 30 * time.Millisecond
+	const delay = 40 * time.Millisecond
+	const tolerance = 10 * time.Millisecond
 
 	var mu sync.Mutex
 	var timestamps []time.Time
@@ -1177,7 +1280,80 @@ func TestClient_SearchConcurrentRateLimit(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, timestamps, workers)
-	// Four requests spaced by delay should span at least (workers-1) intervals,
-	// allowing minor timer slack.
-	assert.GreaterOrEqual(t, timestamps[workers-1].Sub(timestamps[0]), 2*delay)
+	for i := 1; i < len(timestamps); i++ {
+		gap := timestamps[i].Sub(timestamps[i-1])
+		assert.GreaterOrEqual(
+			t,
+			gap,
+			delay-tolerance,
+			"adjacent requests %d and %d arrived too close together: %v",
+			i-1,
+			i,
+			gap,
+		)
+	}
+}
+
+func TestClient_SearchCanceledWaitDoesNotLeakRateLimitSlot(t *testing.T) {
+	const delay = 60 * time.Millisecond
+	const canceledWaiters = 8
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		calls.Add(1)
+		feed := AtomFeed{
+			TotalResults: "1",
+			Entries:      []AtomEntry{{ID: "1", Title: "Paper 1"}},
+		}
+		assert.NoError(t, xml.NewEncoder(w).Encode(feed))
+	}))
+	defer server.Close()
+
+	client := &Client{
+		BaseURL:    server.URL,
+		config:     ClientConfig{DelaySeconds: delay, NumRetries: 1},
+		httpClient: server.Client(),
+	}
+
+	// First request establishes the initial rate-limit window.
+	results, err := client.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, int32(1), calls.Load())
+	firstDone := time.Now()
+
+	// Launch multiple concurrent waiters that all expire before the next slot.
+	var wg sync.WaitGroup
+	waitErrs := make(chan error, canceledWaiters)
+	for i := 0; i < canceledWaiters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+			defer cancel()
+			_, searchErr := client.Search(ctx, NewSearch("test", WithMaxResults(1)))
+			waitErrs <- searchErr
+		}()
+	}
+	wg.Wait()
+	close(waitErrs)
+
+	for waitErr := range waitErrs {
+		require.ErrorIs(t, waitErr, context.DeadlineExceeded)
+	}
+	assert.Equal(t, int32(1), calls.Load(), "canceled waiters should not issue HTTP requests")
+
+	// A healthy caller should only wait for the original single delay window,
+	// not for 8 additional leaked slots (8 * 60ms = 480ms).
+	results, err = client.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
+	elapsed := time.Since(firstDone)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.GreaterOrEqual(t, elapsed, delay-10*time.Millisecond)
+	assert.Less(t, elapsed, 4*delay)
 }
