@@ -32,6 +32,7 @@ import (
 
 const (
 	testEventRowID     int64 = 1<<32 + 1
+	testSessionRowID   int64 = 1<<32 + 2
 	insertEventPattern       = "INSERT INTO session_events .* RETURNING id"
 )
 
@@ -1639,13 +1640,13 @@ func TestCreateSession_Success(t *testing.T) {
 		)
 
 	// INSERT session.
-	mock.ExpectExec("INSERT INTO session_states").
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
 		WithArgs(
 			"app", "user", "sess",
 			sqlmock.AnyArg(), utcTimeArg{},
 			utcTimeArg{}, sqlmock.AnyArg(),
 		).
-		WillReturnResult(sqlmock.NewResult(1, 1))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	// ListAppStates query.
 	mock.ExpectQuery("SELECT key, value FROM app_states").
@@ -1671,6 +1672,7 @@ func TestCreateSession_Success(t *testing.T) {
 	assert.Equal(t, "user", sess.UserID)
 	assert.Equal(t, time.UTC, sess.CreatedAt.Location())
 	assert.Equal(t, time.UTC, sess.UpdatedAt.Location())
+	assert.Equal(t, "4294967298", sess.ServiceMeta[sessionRowIDMetaKey])
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -1733,7 +1735,7 @@ func TestCreateSession_InsertError(t *testing.T) {
 			sqlmock.NewRows([]string{"expires_at"}),
 		)
 
-	mock.ExpectExec("INSERT INTO session_states").
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
 		WillReturnError(fmt.Errorf("insert failed"))
 
 	_, err := s.CreateSession(
@@ -1759,8 +1761,8 @@ func TestCreateSession_GeneratesSessionID(t *testing.T) {
 		)
 
 	// INSERT session.
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	// ListAppStates.
 	mock.ExpectQuery("SELECT key, value FROM app_states").
@@ -1808,7 +1810,7 @@ func TestGetSession_NotFound(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WithArgs("app", "user", "sess", timeArg{}).
 		WillReturnRows(sqlmock.NewRows(
-			[]string{"state", "created_at", "updated_at"},
+			[]string{"state", "created_at", "updated_at", "id"},
 		))
 
 	sess, err := s.GetSession(
@@ -1949,7 +1951,7 @@ func TestListSessions_Empty(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
 		))
 
@@ -2005,9 +2007,9 @@ func TestListSessions_WithListSessionOnlyMeta(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
-		).AddRow("sess1", stateBytes, now, now))
+		).AddRow("sess1", stateBytes, now, now, testSessionRowID))
 
 	sessions, err := s.ListSessions(
 		context.Background(), userKey, session.WithListSessionOnlyMeta(),
@@ -2017,6 +2019,7 @@ func TestListSessions_WithListSessionOnlyMeta(t *testing.T) {
 	assert.Equal(t, "sess1", sessions[0].ID)
 	assert.Empty(t, sessions[0].Events)
 	assert.Nil(t, sessions[0].Tracks)
+	assert.Equal(t, "4294967298", sessions[0].ServiceMeta[sessionRowIDMetaKey])
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -2753,6 +2756,48 @@ func TestAppendEvent_SyncMode_RecreatedSession(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestAppendEvent_RejectsRecreatedSessionWithStaleRowID(t *testing.T) {
+	for _, mode := range []string{"sync", "queued"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			emb := &mockEmbedder{}
+			s, mock, db := newTestService(t, emb)
+			defer db.Close()
+			s.opts.enableAsyncPersist = mode == "queued"
+			if s.opts.enableAsyncPersist {
+				s.eventPairChans = []chan *sessionEventPair{make(chan *sessionEventPair, 1)}
+			}
+
+			sess := session.NewSession("app", "user", "sess")
+			sess.CreatedAt = time.Time{}
+			sess.ServiceMeta = map[string]string{sessionRowIDMetaKey: "41"}
+			evt := &event.Event{
+				StateDelta: map[string][]byte{"owner": []byte("old")},
+				Response: &model.Response{Choices: []model.Choice{
+					{Message: model.NewToolMessage("call", "tool", "old result")},
+				}},
+			}
+
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT state, expires_at FROM .* AND id = \$4 FOR UPDATE`).
+				WithArgs("app", "user", "sess", int64(41)).
+				WillReturnRows(sqlmock.NewRows([]string{"state", "expires_at"}))
+			mock.ExpectRollback()
+
+			err := s.AppendEvent(ctx, sess, evt)
+			if s.opts.enableAsyncPersist {
+				require.NoError(t, err)
+				// The worker must use the identity captured at enqueue time.
+				sess.ServiceMeta[sessionRowIDMetaKey] = "42"
+				_, err = s.addEvent(ctx, <-s.eventPairChans[0])
+			}
+			require.ErrorContains(t, err, "session not found")
+			require.Zero(t, emb.callCount)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestAppendEvent_SyncMode_AddEventError(
 	t *testing.T,
 ) {
@@ -3012,8 +3057,8 @@ func TestCreateSession_WithTTL(t *testing.T) {
 			sqlmock.NewRows([]string{"expires_at"}),
 		)
 
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	mock.ExpectQuery("SELECT key, value FROM app_states").
 		WillReturnRows(
@@ -3243,9 +3288,9 @@ func TestGetSession_SuccessPath(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	// ListAppStates.
 	mock.ExpectQuery(
@@ -3281,6 +3326,7 @@ func TestGetSession_SuccessPath(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, sess)
 	assert.Equal(t, "sess", sess.ID)
+	assert.Equal(t, "4294967298", sess.ServiceMeta[sessionRowIDMetaKey])
 }
 
 func TestGetSession_SuccessNoTTL(t *testing.T) {
@@ -3305,9 +3351,9 @@ func TestGetSession_SuccessNoTTL(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3360,9 +3406,9 @@ func TestGetSession_WithEventsAndSummaries(
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3448,9 +3494,9 @@ func TestGetSession_WithEventsAndTracks(
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3540,9 +3586,9 @@ func TestGetSession_TrackEventsError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3615,9 +3661,9 @@ func TestGetSession_SummariesError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3684,9 +3730,9 @@ func TestGetSession_AppStatesError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3717,9 +3763,9 @@ func TestGetSession_UserStatesError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3756,9 +3802,9 @@ func TestGetSession_EventsListError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -3795,9 +3841,9 @@ func TestGetSession_InvalidStateJSON(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow([]byte(`{invalid`), now, now))
+		).AddRow([]byte(`{invalid`), now, now, testSessionRowID))
 
 	_, err := s.GetSession(
 		context.Background(), key,
@@ -3845,9 +3891,9 @@ func TestListSessions_WithSessions(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
-		).AddRow("sess1", stateBytes, now, now))
+		).AddRow("sess1", stateBytes, now, now, testSessionRowID))
 
 	// getEventsList.
 	mock.ExpectQuery("SELECT session_id, event").
@@ -3871,6 +3917,7 @@ func TestListSessions_WithSessions(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, sessions, 1)
 	assert.Equal(t, "sess1", sessions[0].ID)
+	assert.Equal(t, "4294967298", sessions[0].ServiceMeta[sessionRowIDMetaKey])
 }
 
 func TestListSessions_WithListSessionPage(t *testing.T) {
@@ -3895,8 +3942,8 @@ func TestListSessions_WithListSessionPage(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
 	mock.ExpectQuery("SELECT session_id, state").
 		WillReturnRows(sqlmock.NewRows(
-			[]string{"session_id", "state", "created_at", "updated_at"},
-		).AddRow("sess2", makeState("sess2"), now, now))
+			[]string{"session_id", "state", "created_at", "updated_at", "id"},
+		).AddRow("sess2", makeState("sess2"), now, now, testSessionRowID))
 	mock.ExpectQuery("SELECT session_id, event").
 		WillReturnRows(sqlmock.NewRows([]string{"session_id", "event"}))
 	mock.ExpectQuery("SELECT session_id, filter_key").
@@ -3950,9 +3997,9 @@ func TestListSessions_WithTracks(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
-		).AddRow("sess1", stateBytes, now, now))
+		).AddRow("sess1", stateBytes, now, now, testSessionRowID))
 
 	// getEventsList - with user message.
 	evt := event.Event{
@@ -4039,9 +4086,9 @@ func TestListSessions_TrackEventsError(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
-		).AddRow("sess1", stateBytes, now, now))
+		).AddRow("sess1", stateBytes, now, now, testSessionRowID))
 
 	// Events.
 	mock.ExpectQuery("SELECT session_id, event").
@@ -4095,10 +4142,10 @@ func TestListSessions_InvalidStateJSON(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
 		).AddRow(
-			"sess1", []byte(`{invalid`), now, now,
+			"sess1", []byte(`{invalid`), now, now, testSessionRowID,
 		))
 
 	_, err := s.ListSessions(
@@ -4984,8 +5031,8 @@ func TestCreateSession_ExpiredSession_Cleanup(
 
 	// cleanupExpiredForUser - no TTLs set, no cleanup.
 	// Then INSERT new session.
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	// ListAppStates.
 	mock.ExpectQuery(
@@ -5047,8 +5094,8 @@ func TestCreateSession_NilStateValue(t *testing.T) {
 			sqlmock.NewRows([]string{"expires_at"}),
 		)
 
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -5086,8 +5133,8 @@ func TestCreateSession_ListAppStatesError(
 			sqlmock.NewRows([]string{"expires_at"}),
 		)
 
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -5117,8 +5164,8 @@ func TestCreateSession_ListUserStatesError(
 			sqlmock.NewRows([]string{"expires_at"}),
 		)
 
-	mock.ExpectExec("INSERT INTO session_states").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("INSERT INTO session_states.* RETURNING id").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -5370,9 +5417,9 @@ func TestGetSession_WithRefreshTTLError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(stateBytes, now, now))
+		).AddRow(stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery(
 		"SELECT key, value FROM app_states",
@@ -5442,9 +5489,9 @@ func TestListSessions_EventsListError(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
 				"session_id", "state",
-				"created_at", "updated_at",
+				"created_at", "updated_at", "id",
 			},
-		).AddRow("sess1", stateBytes, now, now))
+		).AddRow("sess1", stateBytes, now, now, testSessionRowID))
 
 	mock.ExpectQuery("SELECT session_id, event").
 		WillReturnError(fmt.Errorf("events error"))
@@ -5473,9 +5520,9 @@ func TestGetSession_ScanError(t *testing.T) {
 	mock.ExpectQuery("SELECT state, created_at").
 		WillReturnRows(sqlmock.NewRows(
 			[]string{
-				"state", "created_at", "updated_at",
+				"state", "created_at", "updated_at", "id",
 			},
-		).AddRow(nil, nil, nil).RowError(
+		).AddRow(nil, nil, nil, nil).RowError(
 			0, fmt.Errorf("scan error"),
 		))
 

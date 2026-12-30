@@ -289,6 +289,15 @@ Additional indexes:
 - `GIN(search_vector)` for the PostgreSQL full-text branch
 - `HNSW(embedding vector_cosine_ops)` for vector similarity recall
 
+Pass a session returned by `CreateSession`, `GetSession`, or `ListSessions`
+to `AppendEvent`. These handles identify a specific stored session instance.
+If a session is deleted and recreated with the same ID, appends from the old
+handle cannot persist events or state changes to the new instance.
+Synchronous persistence returns an error, and asynchronous persistence logs
+the error when the worker rejects the queued write.
+Manually constructed or JSON-restored handles use a legacy timestamp check.
+Load the session from the service to get instance isolation for those handles.
+
 ## Use Cases
 
 | Scenario | Recommended Configuration |

@@ -289,6 +289,13 @@ PGVector 会在事件落库之后继续建立检索索引：
 - `GIN(search_vector)`：服务 PostgreSQL 全文检索分支
 - `HNSW(embedding vector_cosine_ops)`：服务向量相似度召回
 
+调用 `AppendEvent` 时，请传入 `CreateSession`、`GetSession` 或 `ListSessions`
+返回的会话对象。这些对象对应数据库中的特定会话实例。删除会话后，即使新会话
+复用相同 ID，旧对象的追加操作也无法把事件或状态变更写入新会话。同步持久化会
+返回错误，异步持久化会在工作协程拒绝队列中的写入时记录错误。
+手工构造或从 JSON 恢复的对象沿用创建时间检查。重新从服务读取会话后，即可获得
+实例隔离。
+
 ## 使用场景
 
 | 场景 | 推荐配置 |
