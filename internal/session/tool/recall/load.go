@@ -96,6 +96,7 @@ func NewLoadTool() tool.CallableTool {
 		messages := loadedMessagesFromWindow(window, loadContentWindow{
 			AnchorEventID: anchorEventID,
 			ToolCallID:    toolCallID,
+			InferredID:    strings.TrimSpace(req.EventID) != anchorEventID,
 			Offset:        req.ContentOffset,
 			Limit:         req.ContentLimit,
 		})

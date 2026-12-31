@@ -457,6 +457,7 @@ func extractSessionMessageText(evt event.Event) (string, model.Role, bool) {
 type loadContentWindow struct {
 	AnchorEventID string
 	ToolCallID    string
+	InferredID    bool
 	Offset        int
 	Limit         int
 }
@@ -561,9 +562,9 @@ func loadedMessagesFromWindow(
 			batch.messages = append(batch.messages, loaded)
 			return true
 		})
-		// Only collapse single matches across entries, before slicing the body.
-		// Multiple matches inside one entry must still report ambiguity.
-		if callID == "" || len(batch.messages) != start+1 {
+		// A lookup by call ID may refer to a newer result outside this window.
+		// Only collapse single matches across rows for an explicit anchor.
+		if contentWindow.InferredID || callID == "" || len(batch.messages) != start+1 {
 			continue
 		}
 		if firstTarget < 0 {

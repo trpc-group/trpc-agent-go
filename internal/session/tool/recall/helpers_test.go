@@ -988,7 +988,7 @@ func TestMergeSearchResultsAndLexicalScore(t *testing.T) {
 			EventCreatedAt: time.Date(2025, 4, 7, 10, 2, 0, 0, time.UTC),
 		},
 	}
-	merged := mergeSearchResults(current, incoming, session.SearchModeHybrid)
+	merged := mergeSearchResults(current, incoming)
 	require.Len(t, merged, 2)
 	assert.Equal(t, "sess-a", merged[0].SessionKey.SessionID)
 	assert.Equal(t, 0.9, merged[0].Score)

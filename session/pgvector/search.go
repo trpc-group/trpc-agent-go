@@ -12,8 +12,8 @@ package pgvector
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -197,9 +197,9 @@ func (s *Service) queryEventSearchResults(
 					)
 				}
 				var evt event.Event
-				// Event.UnmarshalJSON validates the payload itself. Avoid an
-				// extra JSON scan for every candidate in both channels.
-				if err := evt.UnmarshalJSON(eventBytes); err != nil {
+				if err := json.Unmarshal(
+					eventBytes, &evt,
+				); err != nil {
 					return fmt.Errorf(
 						"unmarshal event: %w", err,
 					)
@@ -444,57 +444,61 @@ func truncateEventSearchResults(
 }
 
 func mergeHybridEventResults(
-	denseResults, keywordResults []session.EventSearchResult,
+	denseResults []session.EventSearchResult,
+	keywordResults []session.EventSearchResult,
 	k int,
 	maxResults int,
 ) []session.EventSearchResult {
 	if k <= 0 {
 		k = defaultHybridRRFK
 	}
-	type eventKey struct {
-		session.Key
-		id string
-	}
+
 	type hybridEntry struct {
-		result  *session.EventSearchResult
-		keyword *session.EventSearchResult
-		score   float64
+		result session.EventSearchResult
+		score  float64
 	}
-	size := len(denseResults) + len(keywordResults)
-	merged := make(map[eventKey][]*hybridEntry, size)
-	fused := make([]*hybridEntry, 0, size)
-	addResult := func(results []session.EventSearchResult, dense bool) {
-		rank := 0
-		for i := range results {
-			hit := &results[i]
-			key := eventKey{hit.SessionKey, hit.Event.ID}
-			var entry *hybridEntry
-			// Replays can have different JSON encodings or indexed text.
-			for _, candidate := range merged[key] {
-				if reflect.DeepEqual(&candidate.result.Event, &hit.Event) {
-					entry = candidate
-					break
-				}
-			}
-			if entry == nil {
-				entry = &hybridEntry{result: hit}
-				merged[key] = append(merged[key], entry)
-				fused = append(fused, entry)
-			} else if dense || entry.keyword != nil {
-				// Dense is processed first. Only the first keyword match
-				// can add another contribution to an existing event.
+
+	merged := make(map[string]*hybridEntry, len(denseResults)+len(keywordResults))
+	addResult := func(results []session.EventSearchResult) {
+		// A replayed event can occupy several rows in one channel.
+		// Count it once per channel and rank the remaining hits densely.
+		seen := make(map[string]struct{}, len(results))
+		for _, result := range results {
+			id := eventSearchResultID(result)
+			if _, ok := seen[id]; ok {
 				continue
 			}
-			if !dense {
-				entry.keyword = hit
+			seen[id] = struct{}{}
+			rrfScore := 1.0 / float64(k+len(seen))
+			if existing, ok := merged[id]; ok {
+				// Dense results are processed first, so this is a keyword hit.
+				existing.score += rrfScore
+				if existing.result.SparseScore == 0 {
+					existing.result.SparseScore = result.SparseScore
+				}
+				if strings.TrimSpace(existing.result.Text) == "" {
+					existing.result.Text = result.Text
+				}
+				if existing.result.Role == "" {
+					existing.result.Role = result.Role
+				}
+				continue
 			}
-			rank++
-			entry.score += 1.0 / float64(k+rank)
+			merged[id] = &hybridEntry{
+				result: result,
+				score:  rrfScore,
+			}
 		}
 	}
-	addResult(denseResults, true)
-	addResult(keywordResults, false)
 
+	addResult(denseResults)
+	addResult(keywordResults)
+
+	fused := make([]*hybridEntry, 0, len(merged))
+	for _, entry := range merged {
+		entry.result.Score = entry.score
+		fused = append(fused, entry)
+	}
 	sort.Slice(fused, func(i, j int) bool {
 		if fused[i].score == fused[j].score {
 			return fused[i].result.EventCreatedAt.After(
@@ -509,20 +513,36 @@ func mergeHybridEventResults(
 		if maxResults > 0 && i >= maxResults {
 			break
 		}
-		result := *entry.result
-		result.Score = entry.score
-		if keyword := entry.keyword; keyword != nil {
-			result.SparseScore = keyword.SparseScore
-			if strings.TrimSpace(result.Text) == "" {
-				result.Text = keyword.Text
-			}
-			if result.Role == "" {
-				result.Role = keyword.Role
-			}
-		}
-		results = append(results, result)
+		results = append(results, entry.result)
 	}
 	return results
+}
+
+func eventSearchResultID(
+	result session.EventSearchResult,
+) string {
+	keyParts := []string{
+		result.SessionKey.AppName,
+		result.SessionKey.UserID,
+		result.SessionKey.SessionID,
+	}
+	if id := strings.TrimSpace(result.Event.ID); id != "" {
+		return strings.Join(append(keyParts, id), "|")
+	}
+	if eventBytes, err := json.Marshal(result.Event); err == nil {
+		return strings.Join(
+			append(keyParts, string(eventBytes)),
+			"|",
+		)
+	}
+	return strings.Join(
+		append(keyParts,
+			result.EventCreatedAt.UTC().Format(time.RFC3339Nano),
+			strings.TrimSpace(result.Role.String()),
+			strings.TrimSpace(result.Text),
+		),
+		"|",
+	)
 }
 
 func compactStrings(values []string) []string {
