@@ -882,6 +882,66 @@ func TestProcessStreamingResponses_RepairsToolCallArgumentsWhenEnabled(t *testin
 	require.Equal(t, "{\"a\":2}", string(response.Choices[0].Message.ToolCalls[0].Function.Arguments))
 }
 
+func TestProcessStreamingResponses_StopsAtOversizedToolCallResponse(t *testing.T) {
+	f := New(nil, nil, Options{})
+	inv := agent.NewInvocation(agent.WithInvocationID("inv-tool-call-limit"))
+	inv.MaxToolCallsPerResponse = 2
+	toolCalls := []model.ToolCall{
+		{ID: "call-1", Function: model.FunctionDefinitionParam{Name: "lookup"}},
+		{ID: "call-2", Function: model.FunctionDefinitionParam{Name: "lookup"}},
+		{ID: "call-3", Function: model.FunctionDefinitionParam{Name: "lookup"}},
+	}
+	partial := &model.Response{
+		ID:        "response-1",
+		IsPartial: true,
+		Choices: []model.Choice{{Delta: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: toolCalls,
+		}}},
+	}
+	final := &model.Response{
+		ID:   partial.ID,
+		Done: true,
+		Choices: []model.Choice{{Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: toolCalls,
+		}}},
+	}
+	responseSeq := func(yield func(*model.Response) bool) {
+		if !yield(partial) {
+			return
+		}
+		if yield(final) {
+			t.Error("consumed responses after the oversized final response")
+		}
+	}
+
+	eventChan := make(chan *event.Event, 3)
+	lastEvent, err := f.processStreamingResponses(
+		context.Background(),
+		inv,
+		nil,
+		&model.Request{},
+		responseSeq,
+		eventChan,
+		nil,
+		false,
+	)
+	require.NoError(t, err)
+	require.True(t, inv.EndInvocation)
+	require.Len(t, eventChan, 2)
+	require.True(t, (<-eventChan).IsPartial)
+	rejection := <-eventChan
+	require.Same(t, rejection, lastEvent)
+	require.True(t, rejection.Done)
+	require.Equal(t, model.ObjectTypeError, rejection.Object)
+	require.Equal(t, &model.ResponseError{
+		Type:    model.ErrorTypeFlowError,
+		Message: "max tool calls per response (2) exceeded: got 3",
+	}, rejection.Error)
+	require.Empty(t, rejection.Choices)
+}
+
 func TestProcessStreamingResponses_RejectsEmptyCompletedToolCallNameBeforeEmit(t *testing.T) {
 	f := New(nil, nil, Options{})
 	inv := agent.NewInvocation(agent.WithInvocationID("inv-empty-tool-name"))
