@@ -719,3 +719,18 @@ func TestConvertHTMLToMarkdown(t *testing.T) {
 	assert.NotContains(t, result, "console.log")
 	assert.NotContains(t, result, "color: red")
 }
+
+func TestWikipediaAPIErrorWithSuccessfulHTTPStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"error":{"code":"maxlag","info":"Waiting for replicas"}}`))
+	}))
+	defer server.Close()
+
+	api := client.New(server.URL, "test-agent", server.Client())
+	search := createWikipediaSearchTool(api, &config{language: "en", maxResults: 5})
+	_, searchErr := search.Call(context.Background(), []byte(`{"query":"Go"}`))
+	if searchErr == nil || !strings.Contains(searchErr.Error(), "maxlag") {
+		t.Errorf("expected maxlag from the search tool, got %v", searchErr)
+	}
+}
