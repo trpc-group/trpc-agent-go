@@ -818,10 +818,21 @@ func persistFunctionResponseAfterDeadline(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	functionResponseEvent *event.Event,
-) error {
+) (err error) {
 	if functionResponseEvent == nil {
 		return nil
 	}
+	defer func() {
+		if rr := recover(); rr != nil {
+			log.ErrorfContext(
+				ctx,
+				log.PanicPrefix+" panic persisting tool response after deadline: %v\n%s",
+				rr,
+				string(debug.Stack()),
+			)
+			err = fmt.Errorf("persist tool response after deadline panicked: %v", rr)
+		}
+	}()
 	persistCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(ctx),
 		funcRespDeadlinePersistenceTimeout,
@@ -1365,6 +1376,16 @@ func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadlin
 	llmResponse *model.Response,
 	result toolResult,
 ) {
+	defer func() {
+		if rr := recover(); rr != nil {
+			log.ErrorfContext(
+				ctx,
+				log.PanicPrefix+" panic persisting parallel tool response after deadline: %v\n%s",
+				rr,
+				string(debug.Stack()),
+			)
+		}
+	}()
 	toolEvent := result.event
 	toolEvent.StateDelta = nil
 	clearSkipSummarization(toolEvent)

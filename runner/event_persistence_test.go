@@ -1144,3 +1144,80 @@ func TestRunner_RetainedAppenderPanicDoesNotMarkPersisted(t *testing.T) {
 		})
 	}
 }
+
+type pauseOnDoneCtx struct {
+	context.Context
+	once   sync.Once
+	arrive func()
+}
+
+func (c *pauseOnDoneCtx) Done() <-chan struct{} {
+	done := c.Context.Done()
+	c.once.Do(c.arrive)
+	return done
+}
+
+// TestRunner_DeduperWaitAndContextReadyTogether verifies that when an in-flight
+// deduper record finishes with failure at the exact moment ctx.Done() closes
+// (so select can choose <-done instead of <-ctx.Done()), startInNamespace
+// re-checks ctx.Err() before acquiring tool-result ownership:
+//   - "deadline": delegates to bounded WithoutCancel fallback and persists 32/32;
+//   - "cancel": never calls AppendEvent after explicit cancellation (0/32).
+func TestRunner_DeduperWaitAndContextReadyTogether(t *testing.T) {
+	for _, mode := range []string{"deadline", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			var late, live, commits, waits int
+			const runs = 32
+			for i := 0; i < runs; i++ {
+				sess, inv, e := newPersistenceDedupTestInput()
+				e.Response = &model.Response{
+					Object:  model.ObjectTypeToolResponse,
+					Done:    true,
+					Choices: []model.Choice{{Message: model.NewToolMessage("call", "work", "answer")}},
+				}
+				loop := &eventLoopContext{invocation: inv, sess: sess}
+				d := loop.persistenceDeduper()
+				first, status := d.startInNamespace(context.Background(), true, e.ID)
+				require.Equal(t, persistenceStartAcquired, status)
+
+				svc := &ctxCheckingSessionService{
+					Service: &mockSessionService{},
+					onAppend: func(c context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+						if c.Err() != nil {
+							late++
+						} else {
+							live++
+						}
+						return next()
+					},
+				}
+				r := &runner{sessionService: svc}
+				parent, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				ctx := &pauseOnDoneCtx{Context: parent}
+				ctx.arrive = func() {
+					waits++
+					if mode == "cancel" {
+						cancel()
+					} else {
+						<-parent.Done()
+					}
+					d.finishInNamespace(true, e.ID, first, false)
+				}
+				r.persistLoopEvent(ctx, loop, sess, e.ID, true, true, e, snapshotFallbackEventMetadata(e))
+				if d.isToolResultPersisted(e.ID) {
+					commits++
+				}
+				cancel()
+			}
+			require.Equal(t, runs, waits)
+			if mode == "deadline" {
+				require.Equal(t, runs, commits)
+				require.Equal(t, runs, live)
+			} else {
+				require.Zero(t, commits)
+				require.Zero(t, live)
+			}
+			require.Zero(t, late)
+		})
+	}
+}

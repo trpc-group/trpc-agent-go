@@ -1442,6 +1442,10 @@ func (d *eventPersistenceDeduper) startInNamespace(
 		records := d.recordsForLocked(isToolResult, true)
 		record, ok := records[eventID]
 		if !ok {
+			if isToolResult && ctx.Err() != nil {
+				d.mu.Unlock()
+				return nil, persistenceStartContextDone
+			}
 			record = &eventPersistenceRecord{}
 			records[eventID] = record
 			d.mu.Unlock()

@@ -233,4 +233,29 @@ func TestPersistParallelPerCallResultAfterDeadline_Helpers(t *testing.T) {
 	p.persistParallelPerCallResultAfterDeadline(retained, invOK, &model.Request{}, &model.Response{}, makeResult("e2"))
 	p.persistParallelPerCallResultAfterDeadline(retained, invOK, &model.Request{}, &model.Response{}, makeResult("e3"))
 	require.EqualValues(t, 2, okCalls.Load())
+
+	// Exercise panic recovery in both persistFunctionResponseAfterDeadline
+	// (storage panic) and persistParallelPerCallResultAfterDeadline (hook panic).
+	invPanicStore := agent.NewInvocation(agent.WithInvocationID("inv-panic-store"))
+	appender.Attach(invPanicStore, func(context.Context, *event.Event) error {
+		panic("storage panic")
+	})
+	require.NotPanics(t, func() {
+		err := persistFunctionResponseAfterDeadline(ctxDL, invPanicStore, makeResult("p1").event)
+		require.ErrorContains(t, err, "storage panic")
+	})
+
+	pmPanic, err := plugin.NewManager(&hookPlugin{
+		name: "after-tool-panic",
+		reg: func(r *plugin.Registry) {
+			r.AfterToolMessages(func(context.Context, *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+				panic("after-tool panic")
+			})
+		},
+	})
+	require.NoError(t, err)
+	invPanicHook := agent.NewInvocation(agent.WithInvocationID("inv-panic-hook"), agent.WithInvocationPlugins(pmPanic))
+	require.NotPanics(t, func() {
+		p.persistParallelPerCallResultAfterDeadline(ctxDL, invPanicHook, &model.Request{}, &model.Response{}, makeResult("p2"))
+	})
 }

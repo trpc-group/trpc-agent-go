@@ -1995,3 +1995,144 @@ func TestRunner_ConcurrentRedeliveryInFlightOverlap(t *testing.T) {
 		})
 	}
 }
+
+type extParallelThreeCallsModel struct{}
+
+func (extParallelThreeCallsModel) Info() model.Info { return model.Info{Name: "r11-parallel"} }
+
+func (extParallelThreeCallsModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	c := make(chan *model.Response, 1)
+	m := model.NewAssistantMessage("")
+	for _, id := range []string{"a", "b", "c"} {
+		m.ToolCalls = append(m.ToolCalls, model.ToolCall{
+			ID:       id,
+			Type:     "function",
+			Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+		})
+	}
+	c <- &model.Response{ID: "response", Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: m}}}
+	close(c)
+	return c, nil
+}
+
+type extStateDeltaTool struct{ tool.CallableTool }
+
+func (*extStateDeltaTool) StateDelta(id string, _, _ []byte) map[string][]byte {
+	return map[string][]byte{"done-" + id: []byte("yes")}
+}
+
+type extParallelFirstGatePlugin struct {
+	mu       sync.Mutex
+	first    string
+	failed   string
+	attempts []string
+}
+
+func (*extParallelFirstGatePlugin) Name() string { return "r11-stall-first" }
+
+func (g *extParallelFirstGatePlugin) Register(reg *plugin.Registry) {
+	reg.AfterToolMessages(func(ctx context.Context, args *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		g.mu.Lock()
+		first := g.first == ""
+		if first {
+			g.first = args.ToolResultEvent.Choices[0].Message.ToolID
+		}
+		g.mu.Unlock()
+		if first {
+			<-ctx.Done()
+		}
+		return nil, nil
+	})
+}
+
+// TestRunner_ParallelPerCallDeadlineIsolatesSingleSiblingPanic verifies that
+// when three parallel per-call tools finish before deadline and one sibling's
+// deadline fallback panics inside AppendEventHook, the panic is isolated so the
+// remaining sibling result and the full tool round's accumulated StateDelta are
+// still persisted.
+func TestRunner_ParallelPerCallDeadlineIsolatesSingleSiblingPanic(t *testing.T) {
+	for _, mode := range []string{"error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			gate := &extParallelFirstGatePlugin{}
+			var returned atomic.Int32
+			work := &extStateDeltaTool{function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+				if ctx.Err() == nil {
+					returned.Add(1)
+				}
+				return "ok", nil
+			}, function.WithName("work"), function.WithDescription("Record completion"))}
+			done := make(chan struct{})
+			cb := agent.NewCallbacks()
+			cb.RegisterAfterAgent(func(context.Context, *agent.AfterAgentArgs) (*agent.AfterAgentResult, error) {
+				close(done)
+				return nil, nil
+			})
+			ag := llmagent.New(
+				"worker",
+				llmagent.WithModel(extParallelThreeCallsModel{}),
+				llmagent.WithAgentCallbacks(cb),
+				llmagent.WithTools([]tool.Tool{work}),
+				llmagent.WithEnableParallelTools(true),
+			)
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if c.Event.IsToolResultResponse() {
+					id := c.Event.Choices[0].Message.ToolID
+					gate.mu.Lock()
+					gate.attempts = append(gate.attempts, id)
+					fail := id != gate.first && gate.failed == ""
+					if fail {
+						gate.failed = id
+					}
+					gate.mu.Unlock()
+					if fail {
+						if mode == "panic" {
+							panic("one failed tool-result append")
+						}
+						return errors.New("one failed tool-result append")
+					}
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			r := runner.NewRunner("app-r11-par", ag, runner.WithSessionService(svc), runner.WithPlugins(gate))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"), agent.WithToolResultEventPerCallEnabled(true))
+			require.NoError(t, err)
+			for range ch {
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("flow did not finish")
+			}
+
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			require.EqualValues(t, 3, returned.Load())
+
+			sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r11-par", UserID: "u", SessionID: "s"})
+			require.NoError(t, err)
+			var ids, deltas []string
+			for _, e := range sess.Events {
+				if e.IsToolResultResponse() {
+					ids = append(ids, e.Choices[0].Message.ToolID)
+				}
+			}
+			state := sess.SnapshotState()
+			for _, id := range []string{"a", "b", "c"} {
+				if string(state["done-"+id]) == "yes" {
+					deltas = append(deltas, id)
+				}
+			}
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			require.ElementsMatch(t, []string{"a", "b", "c"}, deltas)
+			require.NotEmpty(t, gate.failed)
+			require.NotContains(t, ids, gate.failed)
+			require.Len(t, ids, 2)
+		})
+	}
+}
