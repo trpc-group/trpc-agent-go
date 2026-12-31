@@ -161,6 +161,40 @@ func TestPendingProviderActionsKeepNativeSuffixBoundary(t *testing.T) {
 	}
 }
 
+func TestPendingProviderActionWithOrdinaryToolCallRespectsScope(t *testing.T) {
+	record := model.NewAssistantMessage("")
+	record.ToolCalls = []model.ToolCall{{
+		ID:       "ordinary",
+		Function: model.FunctionDefinitionParam{Name: "record", Arguments: []byte(`{}`)},
+	}}
+	record.ProviderData = &model.ProviderData{
+		Protocol: "test.native",
+		Model:    "native-model",
+		Payload:  json.RawMessage(`[{"type":"action","id":"a1"},{"type":"action","id":"a2"}]`),
+	}
+	pending := event.NewResponseEvent("old", "agent", &model.Response{
+		Choices: []model.Choice{{Message: record}},
+	})
+	result := event.NewResponseEvent("old", "agent", &model.Response{
+		Done:    true,
+		Choices: []model.Choice{{Message: savedActionResult("a1")}},
+	})
+	sess := &session.Session{Events: []event.Event{*pending, *result}}
+	inv := agent.NewInvocation(
+		agent.WithInvocationAgent(&mockAgentWithTools{name: "agent"}),
+		agent.WithInvocationSession(sess),
+		agent.WithInvocationRunOptions(agent.RunOptions{Resume: true}),
+	)
+	require.Same(t, pending.Response, pendingToolCallResponse(inv))
+
+	// Matching author and native scope are insufficient for an AgentTool child call.
+	sess.Events[0].ParentMetadata = &event.ParentInvocationMetadata{
+		TriggerType: event.TriggerTypeToolCall,
+		TriggerID:   "delegate",
+	}
+	require.Nil(t, pendingToolCallResponse(inv))
+}
+
 func (m *resumeActionModel) Info() model.Info {
 	return model.Info{Name: "native-model", ProviderDataProtocol: "test.native"}
 }

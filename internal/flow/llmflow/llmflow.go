@@ -527,12 +527,45 @@ func pendingToolCallResponse(invocation *agent.Invocation) *model.Response {
 	last := events[len(events)-1]
 	if last.Response != nil && !last.IsPartial && last.IsValidContent() &&
 		last.Response.IsToolCallResponse() {
+		if !ordinaryResumeEventMatches(invocation, &last) {
+			return nil
+		}
 		return last.Response
 	}
 	if isProviderActionResponse(last.Response) && nativeResumeEventMatches(invocation, &last) {
 		return last.Response
 	}
 	return pendingProviderActionBeforeNativeResults(invocation, events)
+}
+
+// History can include events from a related scope. Resuming a tool call
+// requires the event to belong to the invocation's own execution scope.
+func ordinaryResumeEventMatches(invocation *agent.Invocation, evt *event.Event) bool {
+	key := invocation.GetEventFilterKey()
+	eventKey := evt.FilterKey
+	if evt.Version != event.CurrentVersion {
+		eventKey = evt.Branch
+		// Legacy root events used the agent name as their default branch.
+		// The same branch could also contain events from other agents.
+		if key == invocation.Session.AppName && invocation.GetParentInvocation() == nil &&
+			evt.ParentInvocationID == "" && evt.Author == invocation.AgentName &&
+			eventKey == invocation.AgentName {
+			eventKey = key
+		}
+	}
+	if key != "" && eventKey != "" && key != eventKey {
+		return false
+	}
+	metadata := evt.ParentMetadata
+	if metadata == nil || metadata.TriggerType != event.TriggerTypeToolCall {
+		return true
+	}
+	parent := invocation.GetParentInvocation()
+	current := invocation.ParentMetadata
+	return parent != nil && evt.ParentInvocationID == parent.InvocationID &&
+		current != nil && current.TriggerType == event.TriggerTypeToolCall &&
+		metadata.TriggerID != "" && metadata.TriggerID == current.TriggerID &&
+		evt.Author == invocation.AgentName
 }
 
 // pendingProviderActionBeforeNativeResults recovers an unanswered provider
@@ -564,6 +597,9 @@ func pendingProviderActionBeforeNativeResults(
 			continue
 		}
 		if !isProviderActionResponse(current.Response) {
+			return nil
+		}
+		if current.Response.IsToolCallResponse() && !ordinaryResumeEventMatches(invocation, current) {
 			return nil
 		}
 		for _, choice := range current.Response.Choices {
