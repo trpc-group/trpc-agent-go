@@ -354,7 +354,15 @@ type CompletionTokensDetails struct {
 
 可运行示例见 `examples/model/requesty`。
 
-**5. 其他提供商**
+**5. MartLLM**
+
+- 基础 URL：`https://api.martllm.com/v1`
+- 鉴权：通过 `MARTLLM_API_KEY` 传入 bearer key（可在 <https://martllm.com/signup?ref=agent:trpc-agent-go&next=/dashboard/keys> 创建）
+- 模型名称：`provider/model`，例如 `deepseek/deepseek-v4.1-flash`（可在 <https://martllm.com/models?ref=agent:trpc-agent-go> 浏览可用模型，或调用 `GET https://api.martllm.com/v1/models`）
+
+可运行示例见 `examples/model/martllm`。
+
+**6. 其他提供商**
 
 - **Qwen**：基础 URL `https://dashscope.aliyuncs.com/compatible-mode/v1`，模型名称：各种 Qwen 模型
 

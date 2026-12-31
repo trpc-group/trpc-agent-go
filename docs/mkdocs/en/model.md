@@ -365,7 +365,15 @@ prefer the explicit DeepSeek v4 model names for new code.
 
 See the runnable example in `examples/model/requesty`.
 
-**5. Other Providers**
+**5. MartLLM**
+
+- Base URL: `https://api.martllm.com/v1`
+- Auth: bearer key from `MARTLLM_API_KEY` (create one at <https://martllm.com/signup?ref=agent:trpc-agent-go&next=/dashboard/keys>)
+- Model Names: `provider/model`, e.g. `deepseek/deepseek-v4.1-flash` (browse models at <https://martllm.com/models?ref=agent:trpc-agent-go>, or `GET https://api.martllm.com/v1/models`)
+
+See the runnable example in `examples/model/martllm`.
+
+**6. Other Providers**
 
 - **Qwen**: Base URL `https://dashscope.aliyuncs.com/compatible-mode/v1`, Model Names: various qwen models
 
