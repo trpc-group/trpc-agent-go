@@ -260,7 +260,7 @@ When `session_load` finds the requested `event_id` directly and each matching ro
 
 Upgrading does not rewrite existing indexes. To search previously omitted results, rebuild `content_text`, `role` and `embedding` from the stored events with the same text builder and embedding model. Include rows that already have a vector for only the first result. PostgreSQL regenerates `search_vector` when `content_text` changes.
 
-Within a session, hybrid search keeps the first occurrence of each `event_id` in each channel (dense and keyword) and ranks the remaining hits consecutively. An event that matches both channels receives the sum of both contributions. Duplicate rows can still take up candidate slots because the database limits results before deduplication.
+Within a session, hybrid search keeps the first occurrence of each `event_id` in each channel (dense and keyword) and ranks the remaining hits consecutively. Within each channel, ties on score and creation time prefer the newest row ID. An event that matches both channels receives the sum of both contributions. Duplicate rows can still take up candidate slots because the database limits results before deduplication.
 
 ## Database Initialization
 

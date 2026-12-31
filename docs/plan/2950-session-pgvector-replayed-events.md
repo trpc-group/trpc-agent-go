@@ -76,11 +76,12 @@
 
 #### 怎么做
 
-在 `mergeHybridEventResults` 合并向量和关键词结果时，给每一路单独加一个 `seen` 集合：
-1. 同一会话里相同的 `event_id`（沿用原有的 `app | user | session | event_id` 标识），在**同一路**里只认首次出现的那一条，后续副本直接跳过。
-2. 跳过副本后，有效排名按已收录的唯一事件数 `len(seen)` 连续递增，不再被副本拉大。
-3. 向量路先处理、关键词路后处理；同一事件两路都命中时，分数照常相加，并沿用跨通道补齐 `SparseScore`、`Text`、`Role` 的逻辑。
-4. 因为同一路不再重复进入合并分支，顺手删掉了会误覆写 `DenseScore == 0` 的旧判断。
+在 `mergeHybridEventResults` 合并向量和关键词结果时，给每一路单独加一个 `seen` 集合，并加固去重键与 SQL 排序：
+1. 同一会话里相同的 `event_id` 在**同一路**里只认首次出现的那一条，后续副本直接跳过。去重键改为可比较结构体（按 `session.Key` + 键类型 + 标识字段分别比较），避免旧实现用 `|` 拼接在字段含 `|` 时发生键碰撞。
+2. 向量与关键词查询的 `ORDER BY` 均在 `se.created_at DESC` 后补齐 `se.id DESC`，在得分和创建时间并列时稳定保留最新写入的行。
+3. 跳过副本后，有效排名按已收录的唯一事件数 `len(seen)` 连续递增，不再被副本拉大。
+4. 向量路先处理、关键词路后处理；同一事件两路都命中时，分数照常相加，并沿用跨通道补齐 `SparseScore`、`Text`、`Role` 的逻辑。
+5. 因为同一路不再重复进入合并分支，顺手删掉了会误覆写 `DenseScore == 0` 的旧判断。
 
 #### 效果对比（沿用上面的 `A, A, B, C` 例子）
 
@@ -102,7 +103,7 @@
 ## 三、已知边界（不做处理的部分）
 
 - **候选名额与窗口邻居名额**：数据库先执行 `LIMIT` 返回候选，再去重。如果同一事件被重放了很多次，副本仍会占用混合检索的候选名额或 `session_load` 的前后邻居名额（已在用户文档中注明）。
-- **纯向量模式与降级路径**：`SearchModeDense` 以及混合检索在关键词查询失败后降级为纯向量的路径，直接返回原始余弦分数，本次保持原样不做去重。
+- **纯向量模式与降级路径**：`SearchModeDense` 以及混合检索在关键词查询失败后降级为纯向量的路径仍不做去重，继续直接返回原始余弦分数（其中向量查询共用 `buildSearchEventsSQL` 的 `se.id DESC` 并列排序）。
 - **不改存储与历史数据**：不加唯一约束，也不自动清理已有重复行，保证升级平滑。
 
 ---
@@ -114,6 +115,6 @@
 | `internal/session/tool/recall/load.go` | 计算 `InferredID`，标记当前锚点是否为推断/回退得到 |
 | `internal/session/tool/recall/types.go` | 精确锚点加载时，在切片前比对 `(ToolName, Content)` 并折叠一致副本 |
 | `internal/session/tool/recall/tool_test.go` | 补充重放折叠、正文/工具名冲突、切片前比对、单行多匹配及推断锚点报错单测 |
-| `session/pgvector/search.go` | `mergeHybridEventResults` 按通道去重、连续 RRF 排名，修复 `DenseScore == 0` 覆写 |
-| `session/pgvector/search_test.go` | 补充跨版本 JSON 重放去重、按路计分、`DenseScore == 0` 保护及跨会话隔离单测 |
+| `session/pgvector/search.go` | `mergeHybridEventResults` 按通道去重、连续 RRF 排名、结构体防碰撞 key、修复 `DenseScore == 0` 覆写，并补充 SQL `se.id DESC` 稳定排序 |
+| `session/pgvector/search_test.go` | 补充跨版本 JSON 重放去重、按路计分、`DenseScore == 0` 保护、跨会话隔离、含 `\|` 碰撞及 SQL `se.id DESC` 排序单测 |
 | `docs/mkdocs/{en,zh}/session/pgvector.md` | 同步说明 `session_load` 折叠条件、混合检索去重规则及候选名额限制 |
