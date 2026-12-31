@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>trpc-agent-go Live Bridge Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 24px auto; padding: 0 16px; color: #1f2937; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; align-items: center; }
+    button { padding: 8px 14px; border-radius: 6px; border: 1px solid #d1d5db; background: #fff; cursor: pointer; }
+    button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+    button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+    input[type="text"] { flex: 1; padding: 8px; border: 1px solid #d1d5db; border-radius: 6px; }
+    video { width: 240px; border-radius: 8px; background: #111; }
+    #log { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; height: 320px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 13px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h2>trpc-agent-go Realtime WebSocket Bridge</h2>
+  <div class="row">
+    <button id="btnConnect" class="primary">Connect WS</button>
+    <button id="btnMic" disabled>Start Mic (16k PCM)</button>
+    <button id="btnCam" disabled>Start Camera (1 FPS JPEG)</button>
+    <button id="btnInterrupt" class="danger" disabled>Interrupt (Barge-in)</button>
+    <button id="btnDisconnect" disabled>Disconnect</button>
+  </div>
+  <div class="row">
+    <input id="txtMsg" type="text" placeholder="Type a message (e.g., What time is it? / What color do you see?)" />
+    <button id="btnSend" disabled>Send Text</button>
+  </div>
+  <div class="row">
+    <video id="preview" autoplay muted playsinline></video>
+  </div>
+  <div id="log"></div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    const preview = document.getElementById('preview');
+    let ws = null, micCtx = null, playCtx = null, nextPlayTime = 0, camTimer = null, camStream = null, micStream = null;
+
+    function appendLog(line) {
+      logEl.textContent += `[${new Date().toLocaleTimeString()}] ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function arrayBufferToBase64(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    function playPCM24k(b64) {
+      if (!playCtx) {
+        playCtx = new AudioContext({ sampleRate: 24000 });
+        nextPlayTime = playCtx.currentTime;
+      }
+      const bin = atob(b64);
+      const samples = new Float32Array(bin.length / 2);
+      for (let i = 0; i < samples.length; i++) {
+        let v = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8);
+        if (v >= 0x8000) v -= 0x10000;
+        samples[i] = v / 32768;
+      }
+      const buf = playCtx.createBuffer(1, samples.length, 24000);
+      buf.copyToChannel(samples, 0);
+      const src = playCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(playCtx.destination);
+      const start = Math.max(playCtx.currentTime, nextPlayTime);
+      src.start(start);
+      nextPlayTime = start + buf.duration;
+    }
+
+    function setConnectedUI(on) {
+      document.getElementById('btnConnect').disabled = on;
+      document.getElementById('btnMic').disabled = !on;
+      document.getElementById('btnCam').disabled = !on;
+      document.getElementById('btnInterrupt').disabled = !on;
+      document.getElementById('btnDisconnect').disabled = !on;
+      document.getElementById('btnSend').disabled = !on;
+    }
+
+    document.getElementById('btnConnect').onclick = () => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/v1/realtime`);
+      ws.onopen = () => { appendLog('WebSocket connected'); setConnectedUI(true); };
+      ws.onclose = () => { appendLog('WebSocket closed'); setConnectedUI(false); stopMedia(); };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'response.output_audio.delta' && msg.delta) {
+          playPCM24k(msg.delta);
+        } else {
+          appendLog(`${msg.type}: ${JSON.stringify(msg)}`);
+        }
+      };
+    };
+
+    document.getElementById('btnSend').onclick = () => {
+      const text = document.getElementById('txtMsg').value.trim();
+      if (!text || !ws) return;
+      ws.send(JSON.stringify({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
+      }));
+      appendLog(`you: ${text}`);
+      document.getElementById('txtMsg').value = '';
+    };
+
+    document.getElementById('btnInterrupt').onclick = () => {
+      if (ws) ws.send(JSON.stringify({ type: 'response.cancel' }));
+      nextPlayTime = playCtx ? playCtx.currentTime : 0;
+      appendLog('sent response.cancel (barge-in)');
+    };
+
+    document.getElementById('btnMic').onclick = async () => {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micCtx = new AudioContext({ sampleRate: 16000 });
+      const src = micCtx.createMediaStreamSource(micStream);
+      const proc = micCtx.createScriptProcessor(2048, 1, 1);
+      proc.onaudioprocess = (e) => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const f32 = e.inputBuffer.getChannelData(0);
+        const pcm = new Int16Array(f32.length);
+        for (let i = 0; i < f32.length; i++) pcm[i] = Math.max(-1, Math.min(1, f32[i])) * 32767;
+        ws.send(JSON.stringify({
+          type: 'input_audio_buffer.append',
+          sample_rate: 16000,
+          audio: arrayBufferToBase64(pcm.buffer)
+        }));
+      };
+      src.connect(proc);
+      proc.connect(micCtx.destination);
+      appendLog('microphone streaming started (16kHz PCM16)');
+    };
+
+    document.getElementById('btnCam').onclick = async () => {
+      camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
+      preview.srcObject = camStream;
+      const canvas = document.createElement('canvas');
+      canvas.width = 320; canvas.height = 240;
+      const ctx2d = canvas.getContext('2d');
+      camTimer = setInterval(() => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        ctx2d.drawImage(preview, 0, 0, 320, 240);
+        const b64 = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+        ws.send(JSON.stringify({ type: 'input_video_frame', mime_type: 'image/jpeg', data: b64 }));
+      }, 1000);
+      appendLog('camera streaming started (1 FPS JPEG)');
+    };
+
+    function stopMedia() {
+      if (camTimer) clearInterval(camTimer);
+      if (camStream) camStream.getTracks().forEach(t => t.stop());
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      if (micCtx) micCtx.close();
+    }
+
+    document.getElementById('btnDisconnect').onclick = () => { if (ws) ws.close(); };
+  </script>
+</body>
+</html>
