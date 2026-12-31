@@ -68,7 +68,9 @@ sequenceDiagram
 
 预览列表中 B 排第二，最终列表中 B 却排第一。按位置查找，B 缺少的 `"42"}` 就可能被拼到 A 上。因此 [AG-UI 翻译器](../../server/agui/translator/toolcall_delta.go)在同一条消息、同一个候选回答内，优先按调用编号匹配。只有已显示的内容是最终参数的前缀时，才补发缺少的后缀。
 
-[trpcagent 的消息收集器](../../server/trpcagent/messages.go)也使用最终消息里的整份调用列表。即使列表为空，也不会把之前的预览补回去。自行接收事件的应用也应以最终消息的 `Message.ToolCalls` 为准。
+收到最终消息后，[trpcagent 的消息收集器](../../server/trpcagent/messages.go)以其中的工具调用列表为准。即使列表为空，也不会把之前的预览补回去。自行接收事件的应用也应以最终消息的 `Message.ToolCalls` 为准。
+
+如果流式响应在最终消息到达前失败，`/runs` 返回的 `messages` 中可能仍有未完成的工具调用预览。业务应先检查运行状态 `status`，不能仅凭 `messages` 判断哪些调用已完成。
 
 ## 五、为什么有时只看到最终调用？
 
