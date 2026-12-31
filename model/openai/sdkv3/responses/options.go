@@ -39,6 +39,7 @@ type options struct {
 	store                     bool
 	crossModelReasoningPolicy CrossModelReasoningPolicy
 	channelBufferSize         int
+	showToolCallDelta         bool
 	httpClientOptions         []model.HTTPClientOption
 	openaiOptions             []option.RequestOption
 	extraFields               map[string]any
@@ -97,6 +98,15 @@ func WithChannelBufferSize(size int) Option {
 			size = defaultChannelBufferSize
 		}
 		o.channelBufferSize = size
+	}
+}
+
+// WithShowToolCallDelta enables streaming function argument previews in
+// Choices[].Delta.ToolCalls. It defaults to false. Each fragment may be
+// incomplete JSON. Only completed Message.ToolCalls are ready for execution.
+func WithShowToolCallDelta(show bool) Option {
+	return func(o *options) {
+		o.showToolCallDelta = show
 	}
 }
 

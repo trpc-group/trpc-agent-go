@@ -121,6 +121,47 @@ may still reject that history. Conversion to Chat Completions or Gemini
 remains strict and reports the offending call instead of inventing arguments.
 Manually imported non-native history keeps its existing validation.
 
+## Previewing function arguments
+
+To display arguments as the model generates them, enable streaming and opt in
+to `responses.WithShowToolCallDelta(true)`. The option is off by default.
+
+```go
+llm := responses.New("gpt-5", responses.WithShowToolCallDelta(true))
+a := llmagent.New("assistant",
+    llmagent.WithModel(llm),
+    llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
+    llmagent.WithTools(tools),
+)
+```
+
+Each matching `response.function_call_arguments.delta` yields a partial
+`Choices[0].Delta.ToolCalls` entry. Group fragments by `ToolCall.ID` (the
+provider's `call_id`). Each `Function.Arguments` holds just the new bytes,
+which can be incomplete JSON. A tool preview index counts announced functions.
+Completed calls may arrive in a different order or omit unfinished previews.
+
+Previews require a matching `response.output_item.added` event whose
+`function_call` item has nonblank JSON strings for both `call_id` and `name`.
+The adapter skips the preview if a top-level name refers only to a Tool Search
+execution key or if a namespaced name is ambiguous. An unregistered name
+alone does not prevent a preview. A later `response.output_item.done` can
+still supply a complete call but cannot recover skipped fragments.
+
+If the added item omits `item.id`, a later argument fragment or completion
+can supply it for the same `output_index`. If the added event omits
+`output_index`, later events can still match by item ID. An index first seen
+on a fragment or completion cannot identify subsequent fragments on its own.
+The adapter skips unmatched fragments and conflicting IDs. A completion with
+a conflicting item type or `call_id` leaves the preview open.
+
+Local tool execution and Responses history use the completed
+`Message.ToolCalls`. For live display in AG-UI, also enable
+`agui.WithToolCallDeltaStreamingEnabled(true)` on the server.
+If a client executes external tools from AG-UI events, leave this server
+option off (the default). Streamed arguments cannot be replaced, and
+`TOOL_CALL_END` can close a preview missing from the final message.
+
 ## Web search
 
 Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting

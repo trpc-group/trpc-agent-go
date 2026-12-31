@@ -88,3 +88,7 @@ curl -sS http://127.0.0.1:8080/trpc-agent/v1/apps/calculator/runs \
 ```
 
 The `profile` field is optional. When omitted, the runner executes with the current agent configuration. When provided, the server compiles the structured profile into runtime options before execution.
+
+In the `/runs` response, `events` retains streamed tool argument previews. When the model sends a completed assistant message for the same choice, `messages` uses its tool calls and omits unfinished previews. For streams that send only deltas, the server assembles the calls from those deltas.
+
+Check the run `status` first. If the run fails and the runner never sends the corresponding complete message, `messages` can still contain unconfirmed calls with incomplete JSON arguments. Do not execute or replay those previews.

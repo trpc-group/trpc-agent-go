@@ -662,12 +662,14 @@ RUN_STARTED
 → RUN_FINISHED
 ```
 
-Frontend handling only needs to follow two rules:
+Keep two rules in mind when assembling arguments in the frontend.
 
 - `TOOL_CALL_ARGS.delta` is the newly produced argument string fragment, not necessarily valid complete JSON. Accumulate it by `toolCallId` before parsing.
 - `TOOL_CALL_ARGS` events for the same tool call are not guaranteed to be contiguous in the event stream. Maintain frontend state by `toolCallId`, not by adjacent events.
 
 When the tool call ends, the AG-UI server emits `TOOL_CALL_END`. If the run is cancelled or ends with an error, the server also tries to close any still-open protocol events so the frontend does not remain in an unfinished state.
+
+When argument streaming is enabled, use `TOOL_CALL_ARGS` for display only. The server appends any missing suffix if the preview matches the start of the final arguments. It cannot replace fragments if the model revises them. A call omitted from the final message can still receive `TOOL_CALL_END` when the run ends, so this event alone does not confirm the call.
 
 The realtime route sends each `TOOL_CALL_ARGS` chunk to the frontend. If `SessionService` is configured, adjacent `TOOL_CALL_ARGS` events with the same `toolCallId` are aggregated before they are written into the session. The message snapshot route restores the accumulated tool arguments; it does not preserve the number or boundaries of realtime chunks.
 
@@ -855,6 +857,8 @@ When restoring historical messages, use `rawEvent.messages[messageId]` to get th
 ## External Tools
 
 External tools are used when tool calls are executed by the caller. The AG-UI server does not directly run these tools, but it still lets the agent generate tool calls, sends call information to the caller, receives tool results, and passes those results back to the agent to continue running.
+
+If the caller executes external tools directly from AG-UI events, leave argument streaming disabled on the server (`agui.WithToolCallDeltaStreamingEnabled(false)`, the default). The server then sends arguments only when it receives a complete call, so the caller avoids acting on previews the model later changes or drops.
 
 The general flow is:
 

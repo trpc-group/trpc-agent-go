@@ -40,7 +40,7 @@ func (c *messageCollector) addEvent(evt *event.Event) {
 	}
 	prefix := eventStreamPrefix(evt)
 	for _, choice := range evt.Response.Choices {
-		c.addChoice(streamChoiceKey(prefix, choice.Index), prefix, choice)
+		c.addChoice(prefix, evt.Response, choice)
 	}
 	if evt.Response.Done {
 		c.flushEvent(prefix)
@@ -69,15 +69,26 @@ func (c *messageCollector) flushEvent(prefix string) {
 }
 
 func (c *messageCollector) flush(key string) {
-	if c.streams == nil {
-		return
-	}
+	c.flushBefore(key, model.Message{})
+}
+
+func (c *messageCollector) flushBefore(key string, next model.Message) {
 	stream := c.streams[key]
 	if stream == nil {
 		return
 	}
 	delete(c.streams, key)
 	c.removeStreamKey(key)
+	// The completed message owns the whole call list, including omissions.
+	// Keep distinct streamed text, but prefer the final copy and its metadata
+	// when the rest of the message is repeated.
+	if len(stream.message.ToolCalls) > 0 && (next.Role == model.RoleAssistant || len(next.ToolCalls) > 0) {
+		stream.message.ToolCalls = nil
+		next.ToolCalls = nil
+		if model.MessagesEqual(stream.message, next) {
+			return
+		}
+	}
 	if !messageHasPayload(stream.message) {
 		return
 	}
@@ -93,15 +104,26 @@ func (c *messageCollector) removeStreamKey(key string) {
 	}
 }
 
-func (c *messageCollector) addChoice(key string, prefix string, choice model.Choice) {
+func (c *messageCollector) addChoice(prefix string, response *model.Response, choice model.Choice) {
+	key := streamChoiceKey(prefix, choice.Index)
 	if messageHasPayload(choice.Delta) {
 		if messageHasStreamingMetadata(choice.Message) {
 			c.addDelta(key, prefix, choice.Message)
 		}
 		c.addDelta(key, prefix, choice.Delta)
-	} else if messageHasPayload(choice.Message) {
-		c.flush(key)
-		c.appendMessage(choice.Message)
+	} else {
+		hasMessage := messageHasPayload(choice.Message)
+		// A completion may explicitly contain an empty assistant message.
+		// A chunk with only a finish reason still needs the accumulated calls.
+		assistantCompletion := response.Object == model.ObjectTypeChatCompletion && choice.Message.Role == model.RoleAssistant
+		if !response.IsPartial && (hasMessage || assistantCompletion) {
+			c.flushBefore(key, choice.Message)
+		} else if hasMessage {
+			c.flush(key)
+		}
+		if hasMessage {
+			c.appendMessage(choice.Message)
+		}
 	}
 	if choice.FinishReason != nil {
 		c.flush(key)
