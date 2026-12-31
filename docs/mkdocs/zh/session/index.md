@@ -21,7 +21,7 @@ Session 用于管理当前会话的上下文，隔离维度为 `<appName, userID
 - **并发安全**：内置读写锁保证并发访问安全
 - **自动管理**：集成 Runner 后自动处理会话创建、加载和更新
 - **软删除支持**：SQLite/PostgreSQL/PGVector/MySQL/ClickHouse/MongoDB 支持软删除，数据可恢复
-- **内容外存**：可选地将 session event 中的 inline image/audio/file payload 外存到 Artifact 存储
+- **内容外存**：可将会话事件中的图片、音频、视频和文件交给 Artifact 服务存储
 
 ## 快速开始
 
@@ -176,7 +176,7 @@ func main() {
 
 ### Session 内容外存
 
-Session event 可以包含 `model.ContentParts`，其中 image、audio、file 都可能携带 inline bytes。对于大 payload，直接写入 session backend 会增加存储体积、序列化成本和读取放大。
+会话事件可以通过 `model.Message.ContentParts` 携带图片、音频、视频和文件。将大文件直接保存在事件中会增加存储占用和历史消息的读写开销。
 
 Session 内容外存默认关闭。需要显式 wrap session service，并同时配置 Artifact service：
 
@@ -206,8 +206,11 @@ r := runner.NewRunner(
 - 标准 `ContentParts` 中的 inline payload 会在写入 `session.Events` 前外存：
     - `Image.Data`
     - `Audio.Data`
+    - `Video.Data`
     - `File.Data`
-    - 标准 image/file URL 字段中的 data URL
+    - 标准 image/video/file URL 字段中的 data URL
+- 视频的 data URL 优先于 `Video.Data`。读取历史时，框架将视频字节还原到 `Video.Data`，并将 URL 声明的 `video/*` MIME 类型及其参数写入 `Video.Format`。即使传入的格式与 URL 不一致，也以 URL 为准。直接传入视频字节时保留原格式。普通视频链接保持原样，框架不会下载链接指向的文件。
+- 图片、视频和文件的 data URL 支持百分号转义的 Base64，也支持省略末尾的补位符。编码无效时，写入会报错。
 - 持久化 event 保存轻量 `ContentRef`，指向固定版本的 `artifact://<name>@<version>` 引用。
 - 当前 runtime event 和活跃 session view 保留原始 bytes，因此当前轮模型请求不会被持久化减重影响。
 - `GetSession`、完整 `ListSessions`、`SearchEvents`、`GetEventWindow` 默认返回 hydrate 后的内容。
@@ -215,6 +218,8 @@ r := runner.NewRunner(
 - 通过 `runner.WithSessionService` 传入 wrapped service 后，runner callback、tool、plugin 都会看到同一份 wrapped service。业务代码如果直接调用 `AppendEvent`，也应使用这份 wrapped service，而不是 raw backend。
 - Artifact 生命周期不会自动继承 Session 生命周期。长期保留、TTL、随 Session 删除清理、孤儿 artifact 清理等，需要业务根据所选 Artifact backend 的能力和自身策略自行配置或处理。
 - 只要仍可能读取已经外存的历史 Session，就需要继续使用 wrapped session service。移除 wrapper 或使用不识别 `ContentRef` 的旧版本读取这些 Session，可能导致内容无法 hydrate；回滚前应先完成迁移、清理，或等待相关 Session 与 artifact 按策略过期。
+
+**已开启外存的服务升级时需注意**，视频沿用同一个 `Enabled` 配置。新版实例会自动外存新写入的视频，包括已有会话中的新视频。旧版实例无法还原这些视频。滚动升级期间，可先让旧版实例负责视频写入，等所有读取端升级完成后再切换，或让涉及视频的会话只访问新版实例。历史内联视频仍可读取，升级不会改写已有数据。
 
 以下内容不会被该能力默认重托管：
 

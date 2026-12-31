@@ -8,8 +8,8 @@ It uses an in-memory session backend, an in-memory artifact service, and a recor
 
 - Enabling session content externalization with `session/externalization.Wrap`.
 - Why an `artifact.Service` is required when the feature is enabled.
-- The model request still sees normal inline image/file payloads during the current turn.
-- The persisted session event stores `ContentRef` instead of inline image/file payloads.
+- The model request still sees normal inline image/video/file payloads during the current turn.
+- The persisted session event stores `ContentRef` instead of inline image/video/file payloads.
 - A later turn hydrates persisted `ContentRef` back into normal `ContentParts` before building the model request.
 
 ## How To Use In Your App
@@ -54,16 +54,20 @@ Step 1: enable session content externalization
 Step 2: first user turn stores compact session content
 First model request:
 - image bytes len: 15
+- video bytes len: 15
 - file data URL present: true
 - contains ContentRef: false
 Persisted session event:
 - image bytes len: 0
 - image artifact ref: artifact://sessionpart_<generated>.png@0
+- video bytes len: 0
+- video artifact ref: artifact://sessionpart_<generated>.<ext>@0
 - file URL len: 0
 - file artifact ref: artifact://sessionpart_<generated>.<ext>@0
 Step 3: second user turn hydrates history for model request
 Second model request after hydrate:
 - image bytes len: 15
+- video bytes len: 15
 - file data URL present: false
 - contains ContentRef: false
 ```
@@ -71,7 +75,8 @@ Second model request after hydrate:
 ## Notes
 
 - `artifact/inmemory` is used only for the demo. Production code should use an artifact backend that matches the application's persistence and lifecycle needs.
-- The feature is disabled by default. Existing applications keep inline session payloads unless they opt in.
+- The feature is disabled by default. If you already enabled it, upgrade readers before allowing new video references to be written. Older readers cannot restore these videos.
 - Pass the wrapped session service to `runner.WithSessionService`, and reuse the wrapped service for any direct session writes that should be governed.
 - Each `runner.Run` call represents one user turn. This example uses the same session ID for two turns so the second turn reloads session history and hydrates the persisted `ContentRef` before building the model request.
-- Standard `ContentParts` image/audio/file inline bytes and data URLs are governed. Ordinary remote URLs and provider file IDs are not re-hosted by this feature.
+- The wrapper handles inline bytes in images, audio, video and files, plus data URLs in image, video and file parts. It leaves remote URLs and provider file IDs in place.
+- For example, `msg.AddVideoURL("data:video/quicktime;base64,Y2xpcA%3D%3D", "")` restores the bytes `clip` with `Video.Format` set to `video/quicktime` on the next turn. Passing the same bytes with `msg.AddVideoData([]byte("clip"), "mov")` keeps `mov`.

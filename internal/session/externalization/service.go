@@ -585,7 +585,7 @@ func (s *Service) searchEvents(
 type textWindowKey struct{}
 
 // GetTextWindow reads a window for text recall. Text stays in the event, so
-// reading it never requires fetching an external image, audio clip or file.
+// reading it never requires fetching external media or files.
 func GetTextWindow(
 	ctx context.Context,
 	window session.WindowService,
@@ -797,6 +797,8 @@ func externalizeTargetForPart(part *model.ContentPart) (externalizeTarget, bool,
 				p.ContentRef = ref
 			},
 		}, true, nil
+	case model.ContentTypeVideo:
+		return externalizeTargetForVideo(part.Video)
 	case model.ContentTypeFile:
 		if part.File == nil {
 			return externalizeTarget{}, false, nil
@@ -831,6 +833,38 @@ func externalizeTargetForPart(part *model.ContentPart) (externalizeTarget, bool,
 		}
 	}
 	return externalizeTarget{}, false, nil
+}
+
+func externalizeTargetForVideo(video *model.Video) (externalizeTarget, bool, error) {
+	if video == nil {
+		return externalizeTarget{}, false, nil
+	}
+	// A data URL takes precedence over Data, just as it does for model.Video.
+	data, mimeType, fromDataURL, err := parseDataURLWithParams(video.URL)
+	if err != nil {
+		return externalizeTarget{}, false, err
+	}
+	if !fromDataURL {
+		if len(video.Data) == 0 {
+			return externalizeTarget{}, false, nil
+		}
+		data = video.Data
+		mimeType = videoMimeType(video.Format)
+	}
+	return externalizeTarget{
+		data:        data,
+		mimeType:    mimeType,
+		fromDataURL: fromDataURL,
+		apply: func(p *model.ContentPart, ref *model.ContentRef) {
+			p.Video.Data = nil
+			if fromDataURL {
+				// After clearing the URL, adapters use Format to label the bytes.
+				p.Video.Format = chooseNonEmpty(videoFormat(mimeType), p.Video.Format)
+				p.Video.URL = ""
+			}
+			p.ContentRef = ref
+		},
+	}, true, nil
 }
 
 func hydrateSession(
@@ -935,6 +969,13 @@ func hydrateMessage(
 			part.Audio.Data = data
 			part.Audio.Format = chooseNonEmpty(part.Audio.Format, audioFormat(ref.MimeType, art.MimeType))
 			hydrated = true
+		case model.ContentTypeVideo:
+			if part.Video == nil {
+				part.Video = &model.Video{}
+			}
+			part.Video.Data = data
+			part.Video.Format = chooseNonEmpty(part.Video.Format, videoFormat(ref.MimeType, art.MimeType))
+			hydrated = true
 		case model.ContentTypeFile:
 			if part.File == nil {
 				part.File = &model.File{}
@@ -987,6 +1028,10 @@ func hasExternalizableContent(msg model.Message) bool {
 			}
 		case model.ContentTypeAudio:
 			if part.Audio != nil && len(part.Audio.Data) > 0 {
+				return true
+			}
+		case model.ContentTypeVideo:
+			if part.Video != nil && (len(part.Video.Data) > 0 || isDataURL(part.Video.URL)) {
 				return true
 			}
 		case model.ContentTypeFile:
@@ -1056,7 +1101,10 @@ func sessionInfoFromKey(key session.Key) artifact.SessionInfo {
 }
 
 func isDataURL(raw string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "data:")
+	// Compare only the scheme to avoid copying a large inline payload.
+	const prefix = "data:"
+	raw = strings.TrimSpace(raw)
+	return len(raw) >= len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix)
 }
 
 func eventNeedsHydrate(evt *event.Event) bool {
@@ -1083,6 +1131,10 @@ func messageNeedsHydrate(msg model.Message) bool {
 			}
 		case model.ContentTypeAudio:
 			if part.Audio == nil || len(part.Audio.Data) == 0 {
+				return true
+			}
+		case model.ContentTypeVideo:
+			if part.Video == nil || len(part.Video.Data) == 0 {
 				return true
 			}
 		case model.ContentTypeFile:
@@ -1165,42 +1217,59 @@ func cloneContentPart(part model.ContentPart) model.ContentPart {
 }
 
 func parseDataURL(raw string) ([]byte, string, bool, error) {
+	// Image and file references have historically stored only the base type.
+	data, contentType, ok, err := parseDataURLWithParams(raw)
+	mimeType, _, _ := strings.Cut(contentType, ";")
+	return data, mimeType, ok, err
+}
+
+func parseDataURLWithParams(raw string) ([]byte, string, bool, error) {
 	if !isDataURL(raw) {
 		return nil, "", false, nil
 	}
-	payload := strings.TrimSpace(raw)[len("data:"):]
-	comma := strings.Index(payload, ",")
-	if comma < 0 {
+	meta, body, ok := strings.Cut(strings.TrimSpace(raw)[len("data:"):], ",")
+	if !ok {
 		return nil, "", true, fmt.Errorf("session content externalization: invalid data URL")
 	}
-	meta := payload[:comma]
-	body := payload[comma+1:]
-	parts := strings.Split(meta, ";")
-	mimeType := defaultMime
-	if parts[0] != "" {
-		mimeType = parts[0]
-	}
-	if hasDataURLFlag(parts[1:], "base64") {
-		data, err := base64.StdEncoding.DecodeString(body)
-		if err != nil {
-			return nil, "", true, fmt.Errorf("session content externalization: decode data URL: %w", err)
+	// Detach the metadata from the potentially large inline payload.
+	parts := strings.Split(strings.Clone(meta), ";")
+	parts[0] = normalizeMime(parts[0])
+	contentType := parts[:1]
+	encoded := false
+	for _, param := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(param), "base64") {
+			encoded = true
+			continue
 		}
-		return data, normalizeMime(mimeType), true, nil
+		contentType = append(contentType, param)
 	}
-	data, err := url.PathUnescape(body)
+	data, err := decodeDataURLBody(body, encoded)
 	if err != nil {
 		return nil, "", true, fmt.Errorf("session content externalization: decode data URL: %w", err)
 	}
-	return []byte(data), normalizeMime(mimeType), true, nil
+	return data, strings.Join(contentType, ";"), true, nil
 }
 
-func hasDataURLFlag(parts []string, flag string) bool {
-	for _, part := range parts {
-		if strings.EqualFold(strings.TrimSpace(part), flag) {
-			return true
+var stripBase64Whitespace = strings.NewReplacer(" ", "", "\t", "", "\n", "", "\f", "", "\r", "")
+
+func decodeDataURLBody(body string, encoded bool) ([]byte, error) {
+	// Percent-decode once, preserving literal '+' in the Base64 alphabet.
+	if strings.Contains(body, "%") {
+		var err error
+		body, err = url.PathUnescape(body)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return false
+	if !encoded {
+		return []byte(body), nil
+	}
+	// Data URLs allow ASCII whitespace and omitted (but not partial) padding.
+	body = stripBase64Whitespace.Replace(body)
+	if strings.HasSuffix(body, "=") {
+		return base64.StdEncoding.DecodeString(body)
+	}
+	return base64.RawStdEncoding.DecodeString(body)
 }
 
 func artifactName(data []byte, mimeType, originalName string) string {
@@ -1338,6 +1407,20 @@ func audioMimeType(format string) string {
 	return "audio/" + format
 }
 
+func videoMimeType(format string) string {
+	format = strings.TrimSpace(format)
+	if format == "" {
+		return defaultMime
+	}
+	if strings.Contains(format, "/") {
+		return format
+	}
+	if strings.EqualFold(format, "mov") {
+		return "video/quicktime"
+	}
+	return "video/" + format
+}
+
 func imageFormat(values ...string) string {
 	mimeType := chooseNonEmpty(values...)
 	if strings.HasPrefix(mimeType, "image/") {
@@ -1356,6 +1439,19 @@ func audioFormat(values ...string) string {
 		return strings.TrimPrefix(mimeType, "audio/")
 	}
 	return ""
+}
+
+func videoFormat(values ...string) string {
+	mimeType := chooseNonEmpty(values...)
+	mediaType, params, _ := strings.Cut(mimeType, ";")
+	mediaType = strings.ToLower(mediaType)
+	if !strings.HasPrefix(mediaType, "video/") {
+		return ""
+	}
+	if params != "" {
+		return mediaType + ";" + params
+	}
+	return mediaType
 }
 
 func mimeFromName(name string) string {
