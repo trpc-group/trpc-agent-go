@@ -34,34 +34,31 @@ type startupSessionSnapshotKey struct{}
 
 // flusherHolder holds a shared flusher so Clear can invalidate it for all clones.
 type flusherHolder struct {
-	mu       sync.RWMutex
-	fn       flusher
-	reserved bool
-	ready    chan struct{}
-	closed   bool
+	mu    sync.RWMutex
+	fn    flusher
+	ready chan struct{} // Non-nil while reserved.
 }
 
-func (h *flusherHolder) set(fn flusher) {
+func (h *flusherHolder) set(fn flusher, reserve bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fn = fn
+	if reserve {
+		if h.ready == nil {
+			h.ready = make(chan struct{})
+		}
+		return
+	}
+	if h.ready != nil {
+		close(h.ready)
+		h.ready = nil
+	}
 }
 
-func (h *flusherHolder) get() flusher {
+func (h *flusherHolder) snapshot() (flusher, <-chan struct{}) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.fn
-}
-
-func (h *flusherHolder) clear() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.fn = nil
-	h.reserved = false
-	if !h.closed && h.ready != nil {
-		close(h.ready)
-		h.closed = true
-	}
+	return h.fn, h.ready
 }
 
 // IsAttached reports whether a flush function has been attached to the invocation.
@@ -70,28 +67,18 @@ func IsAttached(inv *agent.Invocation) bool {
 	if !ok || holder == nil {
 		return false
 	}
-	holder.mu.RLock()
-	defer holder.mu.RUnlock()
-	return holder.reserved || holder.fn != nil
+	fn, ready := holder.snapshot()
+	return fn != nil || ready != nil
 }
 
-func attachHolder(inv *agent.Invocation, fn flusher, reserved bool) *flusherHolder {
+func attachHolder(inv *agent.Invocation, fn flusher, reserve bool) {
 	if holder, ok := agent.GetStateValue[*flusherHolder](inv, StateKeyFlushSession); ok && holder != nil {
-		holder.mu.Lock()
-		holder.fn = fn
-		holder.reserved = reserved
-		if reserved && holder.ready == nil {
-			holder.ready = make(chan struct{})
-		}
-		holder.mu.Unlock()
-		return holder
+		holder.set(fn, reserve)
+		return
 	}
-	holder := &flusherHolder{fn: fn, reserved: reserved}
-	if reserved {
-		holder.ready = make(chan struct{})
-	}
+	holder := &flusherHolder{}
+	holder.set(fn, reserve)
 	inv.SetState(StateKeyFlushSession, holder)
-	return holder
 }
 
 func newFlusher(ctx context.Context, ch chan *FlushRequest) flusher {
@@ -147,27 +134,12 @@ func Activate(ctx context.Context, inv *agent.Invocation, ch chan *FlushRequest)
 	if inv == nil {
 		return
 	}
-	holder, ok := agent.GetStateValue[*flusherHolder](inv, StateKeyFlushSession)
-	if !ok || holder == nil {
-		attachHolder(inv, newFlusher(ctx, ch), false)
-		return
-	}
-	holder.mu.Lock()
-	holder.fn = newFlusher(ctx, ch)
-	holder.reserved = false
-	if !holder.closed && holder.ready != nil {
-		close(holder.ready)
-		holder.closed = true
-	}
-	holder.mu.Unlock()
+	attachHolder(inv, newFlusher(ctx, ch), false)
 }
 
 // Attach binds a flush function to the given invocation and wires it to the provided flush channel.
 // When Invoke is called, the function will enqueue a FlushRequest on ch and wait for ACK to be closed by the runner.
 func Attach(ctx context.Context, inv *agent.Invocation, ch chan *FlushRequest) {
-	if inv == nil {
-		return
-	}
 	Activate(ctx, inv, ch)
 }
 
@@ -177,23 +149,12 @@ func Invoke(ctx context.Context, inv *agent.Invocation) error {
 	if !ok || holder == nil {
 		return nil
 	}
-	holder.mu.RLock()
-	reserved := holder.reserved
-	holder.mu.RUnlock()
-	if reserved && startupSessionSnapshotFromContext(ctx) {
-		return nil
-	}
 	for {
-		fn := holder.get()
+		fn, ready := holder.snapshot()
 		if fn != nil {
 			return fn(ctx)
 		}
-		holder.mu.RLock()
-		reserved := holder.reserved
-		ready := holder.ready
-		closed := holder.closed
-		holder.mu.RUnlock()
-		if !reserved || closed || ready == nil {
+		if ready == nil || startupSessionSnapshotFromContext(ctx) {
 			return nil
 		}
 		select {
@@ -211,7 +172,7 @@ func Clear(inv *agent.Invocation) {
 		return
 	}
 	if holder, ok := agent.GetStateValue[*flusherHolder](inv, StateKeyFlushSession); ok && holder != nil {
-		holder.clear()
+		holder.set(nil, false)
 	}
 	inv.DeleteState(StateKeyFlushSession)
 }

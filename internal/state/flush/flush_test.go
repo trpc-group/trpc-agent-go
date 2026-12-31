@@ -11,6 +11,7 @@ package flush
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,50 +51,139 @@ func TestInvokeNoFlusher(t *testing.T) {
 	require.NoError(t, Invoke(context.Background(), agent.NewInvocation()))
 }
 
+type flushWaitContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (ctx *flushWaitContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.entered) })
+	return ctx.Context.Done()
+}
+
+func invokeWhileReserved(t *testing.T, ctx context.Context, inv *agent.Invocation) <-chan error {
+	t.Helper()
+	waitCtx := &flushWaitContext{Context: ctx, entered: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		done <- Invoke(waitCtx, inv)
+	}()
+	select {
+	case <-waitCtx.entered:
+	case err := <-done:
+		t.Fatalf("Invoke returned instead of waiting for activation: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("Invoke did not enter the reserved wait: %v", ctx.Err())
+	}
+	return done
+}
+
 func TestReserveDefersFlushUntilActivate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
 	inv := agent.NewInvocation()
+	previous := make(chan *FlushRequest, 1)
+	Attach(ctx, inv, previous)
+	child := inv.Clone()
 	Reserve(inv)
-	require.True(t, IsAttached(inv))
-	done := make(chan error, 1)
-	go func() {
-		done <- Invoke(ctx, inv)
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("Invoke returned before activation: %v", err)
-	case <-time.After(10 * time.Millisecond):
-	}
+	require.True(t, IsAttached(child))
+	done := invokeWhileReserved(t, ctx, child)
 
 	ch := make(chan *FlushRequest, 1)
 	Activate(ctx, inv, ch)
-	go func() {
-		done <- Invoke(ctx, inv)
-	}()
-
-	req := <-ch
+	var req *FlushRequest
+	select {
+	case req = <-ch:
+	case err := <-done:
+		t.Fatalf("Invoke returned without sending a flush request: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("Invoke did not send a flush request after activation: %v", ctx.Err())
+	}
 	require.NotNil(t, req)
 	close(req.ACK)
 	require.NoError(t, <-done)
+	require.Empty(t, previous)
+}
+
+func TestInvokeCancelWhileReserved(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	inv := agent.NewInvocation()
+	Reserve(inv)
+	done := invokeWhileReserved(t, ctx, inv)
+
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestReserveAfterActivationWaitsForNewFlusher(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	parent := agent.NewInvocation()
+	previous := make(chan *FlushRequest, 1)
+	Reserve(parent)
+	Activate(ctx, parent, previous)
+	child := parent.Clone()
+
+	Reserve(parent)
+	done := invokeWhileReserved(t, ctx, child)
+	requests := make(chan *FlushRequest, 1)
+	Activate(ctx, parent, requests)
+	select {
+	case req := <-requests:
+		close(req.ACK)
+	case err := <-done:
+		t.Fatalf("Invoke returned without using the new flusher: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("Invoke did not send a request to the new flusher: %v", ctx.Err())
+	}
+	require.NoError(t, <-done)
+	require.Empty(t, previous)
+}
+
+func TestClearReleasesReservedChild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	parent := agent.NewInvocation()
+	Reserve(parent)
+	child := parent.Clone()
+	require.True(t, IsAttached(child))
+	done := invokeWhileReserved(t, ctx, child)
+
+	Clear(parent)
+	require.NoError(t, <-done)
+	require.False(t, IsAttached(child))
+	require.NoError(t, Invoke(ctx, child))
 }
 
 func TestStartupSessionSnapshotBypassesReservedFlush(t *testing.T) {
 	inv := agent.NewInvocation()
 	Reserve(inv)
 
-	ctx := WithStartupSessionSnapshot(context.Background())
+	ctx, cancel := context.WithTimeout(WithStartupSessionSnapshot(nil), time.Second)
+	defer cancel()
 	require.NoError(t, Invoke(ctx, inv))
 
 	activated := make(chan *FlushRequest, 1)
-	Activate(context.Background(), inv, activated)
+	Activate(ctx, inv, activated)
 	done := make(chan error, 1)
 	go func() {
-		done <- Invoke(context.Background(), inv)
+		done <- Invoke(ctx, inv)
 	}()
 
-	req := <-activated
+	var req *FlushRequest
+	select {
+	case req = <-activated:
+	case err := <-done:
+		t.Fatalf("startup snapshot bypassed an activated flusher: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("Invoke did not send a flush request: %v", ctx.Err())
+	}
 	require.NotNil(t, req)
 	close(req.ACK)
 	require.NoError(t, <-done)
