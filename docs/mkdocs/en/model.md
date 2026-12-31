@@ -2637,6 +2637,12 @@ saved the new user message and does not roll it back if conversion fails.
 Check the session before retrying to avoid duplicates. For a text-only
 follow-up on another adapter, you can start a new session with a text summary.
 
+To send video through the native Hunyuan adapter (`model/hunyuan`), provide
+`Video.URL` or `Video.Data`. The adapter silently skips video parts that contain
+only an `AssetID` or `FileID`. A question with such a reference reaches the
+model as text alone. A user message containing only the reference keeps just
+the `Role` field.
+
 Switching to the built-in Chat Completions adapter sends the visible history,
 matching tool results to calls by `call_id`. Conversion happens on the outgoing
 request, so switching back can replay the native items kept in the session.
