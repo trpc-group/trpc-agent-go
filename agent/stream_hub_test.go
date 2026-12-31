@@ -406,3 +406,33 @@ func TestStreamHub_ConcurrentWriteAndCloseDoesNotDropData(t *testing.T) {
 		require.Equal(t, want, string(res.data), "iteration %d dropped buffered tail data", i)
 	}
 }
+
+func TestStreamHub_DrainOnDone(t *testing.T) {
+	t.Run("normal close drains buffered chunk", func(t *testing.T) {
+		s := newStream("s", 1)
+		s.ch <- []byte("tail")
+		s.closeWithError(nil)
+
+		r := &StreamReader{ctx: context.Background(), s: s}
+		buf := make([]byte, 8)
+		n, err := r.drainOnDone(buf)
+		require.NoError(t, err)
+		require.Equal(t, "tail", string(buf[:n]))
+
+		n, err = r.drainOnDone(buf)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, 0, n)
+	})
+
+	t.Run("error close returns error without draining", func(t *testing.T) {
+		s := newStream("s", 1)
+		s.ch <- []byte("tail")
+		s.closeWithError(context.Canceled)
+
+		r := &StreamReader{ctx: context.Background(), s: s}
+		buf := make([]byte, 8)
+		n, err := r.drainOnDone(buf)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 0, n)
+	})
+}
