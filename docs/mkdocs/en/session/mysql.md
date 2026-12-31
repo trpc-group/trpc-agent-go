@@ -207,6 +207,59 @@ shard routing and require no additional tables or indexes.
   calls remove further history; do not blindly retry after an ambiguous commit
   failure.
 
+## Delete Conversations by Request ID
+
+Use `DeleteConversations` on the concrete MySQL service to remove specific
+requests from one session. Pass one ID for a single request or all relevant
+execution IDs together, including retries.
+
+```go
+ids := []string{"req-D", "req-B", "req-D"}
+result, err := sessionService.DeleteConversations(ctx, key, mysql.WithRequestIDs(ids))
+if err != nil {
+    return err
+}
+// If both requests had active events, result.MatchedRequestIDs is ["req-D", "req-B"].
+```
+
+- Only the last `WithRequestIDs` applies. The list must be nonempty. Nil options,
+  empty IDs and whitespace-only IDs are errors. Matching is case sensitive and
+  preserves surrounding whitespace.
+- Only the exact top-level JSON field `requestID` is used. Other spellings
+  such as `requestId` are ignored even when both fields exist. Missing or null
+  IDs and null events are kept. Any other non-string ID or non-object event
+  aborts the transaction, even in an unrelated turn of the same session.
+- The result lists only IDs with at least one event removed, once each in input
+  order. A missing or deleted session returns an empty list. Multiple undeleted
+  session rows for the key cause an error.
+- An expired session can still be renewed by an append before cleanup.
+  `DeleteConversations` removes matching events from that session without
+  renewing it or changing its timestamps. If cleanup deletes the session
+  first, there are no matches. `TrimConversations` still skips expired sessions.
+- The service locks the session and scans all active events in the current
+  lifecycle once, including interleaved events outside the read window.
+  MySQL returns only each row ID, JSON root type and request ID. This requires
+  `JSON_TYPE` and `JSON_EXTRACT`. Read hooks are bypassed. All batches (up to
+  500 rows each) share one transaction and honor `WithSoftDelete`. No schema
+  change is needed.
+- Wait for target requests and pending writes to finish. Avoid reusing IDs.
+  If `errors.Is(err, mysql.ErrCommitUnknown)`, the commit may have succeeded.
+  Verify the outcome or retry with the same key and IDs in the same session
+  lifecycle. A retry can remove later writes with a targeted ID. Recreating
+  the session resets the history boundary. An empty result only means this
+  call removed nothing. It cannot confirm a previous commit.
+- A custom storage client can roll back a successful callback and fail to
+  start its next attempt. The service cannot observe that rollback, so the
+  error matches both `mysql.ErrCommitUnknown` and the underlying storage
+  error via `errors.Is`. The default client makes a single attempt.
+
+**Summaries can still contain deleted information.** Global and branch summaries
+keep their text and progress. In-flight jobs can still write summaries. If the
+summary boundary event was removed, history selection can fall back to timestamps.
+Session state, tracks, timestamps, TTLs and previously loaded sessions stay
+unchanged. Reload to see the remaining events. Even if all events are removed,
+the session can accept new events and the summaries can be used again.
+
 ## With Summary
 
 ```go

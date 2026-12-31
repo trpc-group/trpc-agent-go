@@ -27,6 +27,35 @@ import (
 )
 
 func TestTrimConversationsIntegration(t *testing.T) {
+	runConversationIntegration(t, func(t *testing.T, svc *Service, db *sql.DB, soft bool) {
+		t.Run("event scope and unrelated data", func(t *testing.T) {
+			testTrimIntegrationScope(t, svc, db, soft)
+		})
+		t.Run("complete large turn", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			key := session.Key{AppName: "trim", UserID: "user", SessionID: "large"}
+			requests := make([]string, 1002)
+			requests[0] = "keep"
+			for i := 1; i < len(requests); i++ {
+				requests[i] = "trim"
+			}
+			_, events := seedTrimIntegrationSession(t, ctx, svc, key, requests...)
+			deleted, err := svc.TrimConversations(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, events[1:], deleted)
+			remaining, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, events[:1], remaining.Events)
+		})
+		t.Run("locking and cancellation", func(t *testing.T) {
+			testTrimIntegrationLocking(t, svc, db)
+		})
+	})
+}
+
+func runConversationIntegration(t *testing.T, run func(*testing.T, *Service, *sql.DB, bool)) {
+	t.Helper()
 	for _, backend := range []struct {
 		name, env string
 		tdsql     bool
@@ -45,29 +74,7 @@ func TestTrimConversationsIntegration(t *testing.T) {
 			for _, soft := range []bool{true, false} {
 				t.Run(fmt.Sprintf("soft=%t", soft), func(t *testing.T) {
 					svc, db := newTrimIntegrationService(t, cfg.FormatDSN(), backend.tdsql, soft)
-					t.Run("event scope and unrelated data", func(t *testing.T) {
-						testTrimIntegrationScope(t, svc, db, soft)
-					})
-					t.Run("complete large turn", func(t *testing.T) {
-						ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-						defer cancel()
-						key := session.Key{AppName: "trim", UserID: "user", SessionID: "large"}
-						requests := make([]string, 1002)
-						requests[0] = "keep"
-						for i := 1; i < len(requests); i++ {
-							requests[i] = "trim"
-						}
-						_, events := seedTrimIntegrationSession(t, ctx, svc, key, requests...)
-						deleted, err := svc.TrimConversations(ctx, key)
-						require.NoError(t, err)
-						require.Equal(t, events[1:], deleted)
-						remaining, err := svc.GetSession(ctx, key)
-						require.NoError(t, err)
-						require.Equal(t, events[:1], remaining.Events)
-					})
-					t.Run("locking and cancellation", func(t *testing.T) {
-						testTrimIntegrationLocking(t, svc, db)
-					})
+					run(t, svc, db, soft)
 				})
 			}
 		})
