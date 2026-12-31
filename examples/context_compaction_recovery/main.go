@@ -43,6 +43,7 @@ const (
 	userID            = "demo-user"
 	sessionID         = "demo-session"
 	largeToolName     = "emit_large_result"
+	compactionReason  = "reason: historical_compaction"
 	headSentinel      = "REQ3_HEAD_SENTINEL_A9F1"
 	tailSentinel      = "REQ3_TAIL_SENTINEL_Z7K3"
 	repeatedBlock     = "REQ3_PAYLOAD_BLOCK_"
@@ -155,7 +156,8 @@ func run(ctx context.Context) error {
 	if err := verifySessionLoadWasUsed(ctx, sessionService); err != nil {
 		return err
 	}
-	if err := verifyCapturedRequests(capture.snapshot()); err != nil {
+	toolCallID := toolEvent.Response.Choices[0].Message.ToolID
+	if err := verifyCapturedRequests(capture.snapshot(), toolEvent.ID, toolCallID); err != nil {
 		return err
 	}
 	if err := capture.writeErr(); err != nil {
@@ -164,7 +166,7 @@ func run(ctx context.Context) error {
 
 	fmt.Println("PASS: recovered compacted tool result with context compaction and token tailoring enabled")
 	fmt.Printf("tool_result_event_id=%s\n", toolEvent.ID)
-	fmt.Printf("tool_call_id=%s\n", toolEvent.Response.Choices[0].Message.ToolID)
+	fmt.Printf("tool_call_id=%s\n", toolCallID)
 	fmt.Printf("captured_model_requests=%d\n", len(capture.snapshot()))
 	return nil
 }
@@ -417,7 +419,7 @@ func verifyOriginalToolResult(
 		}
 	}
 	if strings.Contains(content, "characters truncated") ||
-		strings.Contains(content, "Historical tool result omitted") {
+		strings.Contains(content, compactionReason) {
 		return errors.New("original session event was unexpectedly compacted")
 	}
 	return nil
@@ -459,11 +461,10 @@ func verifySessionLoadWasUsed(
 	return errors.New("model did not call session_load")
 }
 
-func verifyCapturedRequests(raws []string) error {
+func verifyCapturedRequests(raws []string, eventID, toolCallID string) error {
 	if len(raws) < 4 {
 		return fmt.Errorf("expected at least 4 model requests, got %d", len(raws))
 	}
-	all := strings.Join(raws, "\n")
 	if *fillerMessages > 0 {
 		firstReq := raws[0]
 		if !strings.Contains(firstReq, tailorHeadMarker) ||
@@ -473,12 +474,6 @@ func verifyCapturedRequests(raws []string) error {
 		if strings.Contains(firstReq, tailorMidMarker) {
 			return errors.New("token tailoring did not remove middle filler marker")
 		}
-	}
-	if !strings.Contains(all, "Historical tool result omitted to save context") {
-		return errors.New("captured requests never contained historical compaction placeholder")
-	}
-	if !strings.Contains(all, "event_id") || !strings.Contains(all, "tool_call_id") {
-		return errors.New("captured placeholder did not expose recovery references")
 	}
 	postRecoveryIdx := -1
 	for i := len(raws) - 1; i >= 0; i-- {
@@ -491,6 +486,15 @@ func verifyCapturedRequests(raws []string) error {
 		return errors.New("could not locate post-session_load request")
 	}
 	preRecoveryReq := raws[postRecoveryIdx-1]
+	for _, marker := range []string{
+		compactionReason,
+		"event_id: " + eventID,
+		"tool_call_id: " + toolCallID,
+	} {
+		if !strings.Contains(preRecoveryReq, marker) {
+			return fmt.Errorf("pre-recovery model request missing %q", marker)
+		}
+	}
 	if strings.Contains(preRecoveryReq, repeatedBlock) {
 		return errors.New("pre-recovery model request still contained raw large payload")
 	}
