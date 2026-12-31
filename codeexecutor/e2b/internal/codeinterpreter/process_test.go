@@ -106,6 +106,8 @@ func TestRunProcessSandboxConnection(t *testing.T) {
 			{name: "refresh version", refreshedVersion: "0.5.2", stdin: "data", wantAuthorization: "Basic cm9vdDo="},
 			{name: "refresh version and port", refreshedVersion: "0.5.2", stdin: "data", port: 49984, refreshedPort: 49985, wantAuthorization: "Basic cm9vdDo="},
 			{name: "unknown version", stdin: "data", wantError: "known envd version"},
+			{name: "unknown version before invalid port", stdin: "data", refreshedPort: -1, wantError: "known envd version"},
+			{name: "known version with invalid port", version: "0.5.2", stdin: "data", port: -1, wantError: "invalid envd port"},
 			{name: "unknown without stdin", wantAuthorization: "Basic cm9vdDo="},
 			{name: "invalid version", version: "bad", wantError: "invalid envd version"},
 		} {
