@@ -134,3 +134,20 @@ func TestHostedSearchSupersedesOnlyEarlierBindingsForReportedIdentities(t *testi
 	require.Equal(t, "other", bindings[1].CallID)
 	require.Equal(t, "old", bindings[1].ActionID)
 }
+
+func TestUnfinishedHostedResultDoesNotLoadToolsOrReplaceClientBindings(t *testing.T) {
+	const hosted = `{"type":"tool_search_output","execution":"server","status":"incomplete","tools":[{"type":"function","name":"lookup"},{"type":"function","name":"new_tool"}]}`
+	const call = `{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}`
+	req := &model.Request{Messages: []model.Message{bindingSearchResult("old", `[{"type":"function","name":"lookup"}]`)}}
+	msg := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage("[" + hosted + "," + call + "]"),
+	}}
+	bindings, err := providerdata.ResolveActionBindings(req, msg)
+	require.NoError(t, err)
+	require.Len(t, bindings, 1)
+	require.Equal(t, "old", bindings[0].ActionID)
+
+	history := scanToolSearchHistory(append(req.Messages, msg))
+	require.Equal(t, "old", history.origins[wireFunction{name: "lookup"}])
+	require.False(t, history.loaded[wireFunction{name: "new_tool"}])
+}

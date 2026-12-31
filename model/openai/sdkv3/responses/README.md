@@ -249,7 +249,12 @@ every definition up front. It is opt-in and requires a model that supports
 
 - `WithHostedToolSearch()` declares deferred tools with `defer_loading: true`
   and adds `{"type":"tool_search"}`. The API searches and loads tools inside
-  the same response, which stays `Done`.
+  the same response, which stays `Done`. A server `tool_search_call` or
+  `tool_search_output` can report a failure or an intermediate status in a
+  successful response. Both records replay unchanged. Only outputs with
+  `status: "completed"` or an omitted status can load tools or replace a
+  client binding. Client searches and local function calls still reject
+  non-empty statuses other than `completed`.
 - `WithClientToolSearch(handler)` leaves deferred tools out of the request and
   adds a client `tool_search` tool whose arguments have a `query` string. When
   the model searches, `handler` returns tool entries to load and execute. It
@@ -780,6 +785,13 @@ reject newer history. Consider session retention and the receiving endpoint
 when records contain sensitive data or large results.
 
 ## Native history and ownership
+
+In a successful response, `message` and `reasoning` items can omit `id`.
+Replay leaves missing IDs absent. An assistant message can also omit
+`status`. Non-streaming replay preserves the omission, while a streamed
+done message records `completed`. An explicit message status must be
+`completed`. Reasoning status is provider metadata and does not block
+the answer or the reasoning summary.
 
 For streaming replay, the provider must send encrypted reasoning in
 `response.output_item.done`. The adapter preserves each reasoning item

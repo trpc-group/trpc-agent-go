@@ -45,9 +45,10 @@ func TestReadCompletedRejectsInvalidHistory(t *testing.T) {
 		{"object instead of array", "{}", "must be an item array"},
 		{"invalid second item", `[{"type":"reasoning","id":"r"},42]`, "item 1: decode:"},
 		{"unknown type", `[{"type":"other"}]`, "unsupported native item type"},
-		{"missing reasoning id", `[{"type":"reasoning"}]`, "empty id"},
 		{"unfinished call", `[{"type":"function_call","status":"in_progress"}]`, "want completed"},
-		{"missing message status", `[{"type":"message","id":"m","role":"assistant"}]`, "want completed"},
+		{"unfinished message", `[{"type":"message","role":"assistant","status":"incomplete","content":[]}]`, "want completed"},
+		{"null message status", `[{"type":"message","role":"assistant","status":null,"content":[]}]`, "want completed"},
+		{"empty message status", `[{"type":"message","role":"assistant","status":"","content":[]}]`, "want completed"},
 		{"wrong role", `[{"type":"message","id":"m","status":"completed","role":"user"}]`, "want assistant"},
 		{"unsupported content", `[{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"other"}]}]`, "unsupported content type"},
 		{"missing call id", `[{"type":"function_call","id":"item","name":"f","arguments":"{}"}]`, "empty call_id"},
@@ -88,4 +89,25 @@ func TestReadToolSearchRequiresConsumerSupport(t *testing.T) {
 	require.Equal(t, call, string(items[0].Raw))
 	require.JSONEq(t, `{"query":"invoice"}`, string(items[0].SearchArguments()))
 	require.Equal(t, result, string(items[1].Raw))
+}
+
+func TestHostedSearchOnlyExposesToolsFromUsableResults(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		count  int
+	}{
+		{``, 1},
+		{`"status":"completed",`, 1},
+		{`"status":"failed",`, 0},
+		{`"status":"in_progress",`, 0},
+		{`"status":"vendor_status",`, 0},
+		{`"status":null,`, 0},
+		{`"status":"",`, 0},
+	} {
+		raw := `{"type":"tool_search_output","execution":"server",` + tc.status + `"tools":[{"type":"function","name":"lookup"}]}`
+		item, err := ReadCompletedItem(json.RawMessage(raw))
+		require.NoError(t, err, raw)
+		require.Equal(t, raw, string(item.Raw))
+		require.Len(t, item.Tools, tc.count, raw)
+	}
 }
