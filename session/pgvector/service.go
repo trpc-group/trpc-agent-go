@@ -27,6 +27,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/internal/sessionopt"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
 	storage "trpc.group/trpc-go/trpc-agent-go/storage/postgres"
 )
@@ -1048,17 +1049,25 @@ func (s *Service) GetTrackEvents(
 		return nil, err
 	}
 	opt := applyOptions(opts...)
-	trackEvents, err := s.getTrackEventsByTrackLists(
-		ctx,
-		[]session.Key{key},
-		[][]session.Track{{track}},
-		opt.EventNum,
-		opt.EventTime,
-	)
+	load := func(limit int, after time.Time) ([]session.TrackEvent, error) {
+		// Match the UTC index written by trackEventCreatedAtUTC for strict
+		// reads only. WithEventTime keeps its original query semantics.
+		if opt.TrackEventTimeExclusive {
+			after = after.UTC()
+		}
+		tracks, err := s.getTrackEventsByTrackLists(
+			ctx, []session.Key{key}, [][]session.Track{{track}}, limit, after,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return tracks[0][track], nil
+	}
+	events, err := sessionopt.ReadTrackEvents(opt, time.Microsecond, load)
 	if err != nil {
 		return nil, fmt.Errorf("pgvector session service get track events failed: %w", err)
 	}
-	return &session.TrackEvents{Track: track, Events: trackEvents[0][track]}, nil
+	return &session.TrackEvents{Track: track, Events: events}, nil
 }
 
 // Close closes the service.

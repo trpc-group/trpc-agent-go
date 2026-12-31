@@ -29,6 +29,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/sqldb"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/internal/sessionopt"
 	isummary "trpc.group/trpc-go/trpc-agent-go/session/internal/summary"
 	storage "trpc.group/trpc-go/trpc-agent-go/storage/mongodb"
 )
@@ -1063,17 +1064,19 @@ func (s *Service) GetTrackEvents(
 		return nil, err
 	}
 	opt := applyOptions(opts...)
-	trackEvents, err := s.getTrackEventsByTrackLists(
-		ctx,
-		[]session.Key{key},
-		[][]session.Track{{track}},
-		opt.EventNum,
-		opt.EventTime,
-	)
+	load := func(limit int, after time.Time) ([]session.TrackEvent, error) {
+		tracks, err := s.getTrackEventsByTrackLists(
+			ctx, []session.Key{key}, [][]session.Track{{track}}, limit, after,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return tracks[0][track], nil
+	}
+	events, err := sessionopt.ReadTrackEvents(opt, time.Millisecond, load)
 	if err != nil {
 		return nil, fmt.Errorf("mongodb session service get track events failed: %w", err)
 	}
-	events := trackEvents[0][track]
 	if events == nil {
 		events = []session.TrackEvent{}
 	}

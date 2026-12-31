@@ -746,6 +746,17 @@ trackEvents, err := sess.GetTrackEvents("ui-events")
 把 session 当作历史快照使用前，需要先重新加载 session。AG-UI 历史记录会在配置的
 session service 支持时内部使用持久化 Track 历史，否则回退到 session 快照。
 
+如果存储服务支持直接读取持久化轨迹，可以用 `session.WithTrackEventsAfter(t)` 获取时间戳严格晚于 `t` 的事件。下面的 `reader` 是提供 `GetTrackEvents` 方法的存储服务。
+
+```go
+batch, err := reader.GetTrackEvents(ctx, key, "ui-events",
+    session.WithTrackEventsAfter(lastSeen))
+```
+
+指定非零时间下界时，`WithEventNum(n)` 按事件时间戳取满足条件的最近 n 条。零时间会清除下界，并沿用存储后端原有的排序方式。`WithTrackEventsAfter` 和 `WithEventTime` 同时传入时，最后一项生效。原有 `WithEventTime` 的边界行为保持不变。如果需要连续消费所有新增事件，请省略条数限制。迟到且时间戳不晚于 `lastSeen` 的记录无法通过这次查询找回。
+
+续传时请直接使用上一批事件中最晚的 `Timestamp`，保留原始时区偏移。AG-UI Runner 会自动保留这个偏移。PostgreSQL 的默认轨迹表用不含时区的 `TIMESTAMP` 存储本地时间，写入方应使用一致的时区，手动转换查询时间的时区可能漏读。PGVector 的轨迹索引使用 UTC，调用 `WithTrackEventsAfter` 时，框架会自动把查询下界转换为 UTC。
+
 ## 语义召回（仅 PGVector）
 
 `session/pgvector` 后端额外实现了 `session.SearchableService`，可以按语义相似度在某个用户的一个或多个会话里检索历史消息。索引包含用户和助手的文本以及可读取的工具结果。同一事件的多个并行工具结果共用一条索引记录。

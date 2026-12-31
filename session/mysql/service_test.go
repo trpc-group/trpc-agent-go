@@ -4732,7 +4732,7 @@ func TestServiceGetTrackEventsReadsTrackStorage(t *testing.T) {
 	ctx := context.Background()
 	key := session.Key{AppName: "app", UserID: "user", SessionID: "sess"}
 	track := session.Track("agui")
-	base := time.Now().Add(-time.Hour)
+	base := time.Date(2026, time.January, 2, 3, 4, 5, 123456789, time.FixedZone("UTC+8", 8*60*60))
 	oldEvent := session.TrackEvent{Track: track, Payload: json.RawMessage(`"old"`), Timestamp: base}
 	newEvent := session.TrackEvent{Track: track, Payload: json.RawMessage(`"new"`), Timestamp: base.Add(time.Second)}
 	oldBytes, err := json.Marshal(oldEvent)
@@ -4748,6 +4748,19 @@ func TestServiceGetTrackEventsReadsTrackStorage(t *testing.T) {
 	require.Len(t, got.Events, 2)
 	require.Equal(t, oldEvent.Payload, got.Events[0].Payload)
 	require.Equal(t, newEvent.Payload, got.Events[1].Payload)
+	// Both rows can have the same created_at at database precision.
+	after := newEvent.Timestamp.Truncate(time.Microsecond).Add(-time.Microsecond)
+	later := session.TrackEvent{Track: track, Payload: json.RawMessage(`"later"`), Timestamp: newEvent.Timestamp.Add(time.Nanosecond)}
+	laterBytes, err := json.Marshal(later)
+	require.NoError(t, err)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT event FROM session_track_events")).
+		WithArgs(key.AppName, key.UserID, key.SessionID, track, sqlmock.AnyArg(), after).
+		WillReturnRows(sqlmock.NewRows([]string{"event"}).AddRow(laterBytes).AddRow(newBytes))
+	resumed, err := svc.GetTrackEvents(ctx, key, track, session.WithTrackEventsAfter(newEvent.Timestamp))
+	require.NoError(t, err)
+	require.Len(t, resumed.Events, 1)
+	require.Equal(t, later.Payload, resumed.Events[0].Payload)
+
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT event FROM session_track_events")).
 		WithArgs(key.AppName, key.UserID, key.SessionID, session.Track("missing"), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"event"}))

@@ -118,6 +118,12 @@ func applyTrackFiltering(sess *session.Session, opt *session.Options) {
 		if history == nil {
 			continue
 		}
+		if opt.TrackEventTimeExclusive && !opt.EventTime.IsZero() {
+			// Apply the final limit in timestamp order, before any truncation
+			// by insertion order can discard a newer event.
+			history.Events = sessionopt.FilterTrackEvents(history.Events, opt)
+			continue
+		}
 		history.Events = filterTrackEvents(history.Events, opt.EventTime, opt.EventNum)
 	}
 }

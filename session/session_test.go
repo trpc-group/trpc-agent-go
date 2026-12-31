@@ -90,6 +90,23 @@ func TestWithEventTime(t *testing.T) {
 	}
 }
 
+func TestTrackEventTimeExclusiveJSON(t *testing.T) {
+	boundary := time.Unix(1, 0).UTC()
+	var opts Options
+	WithEventTime(boundary)(&opts)
+	raw, err := json.Marshal(opts)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), `"TrackEventTimeExclusive"`)
+
+	WithTrackEventsAfter(boundary)(&opts)
+	raw, err = json.Marshal(opts)
+	require.NoError(t, err)
+	var decoded Options
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.True(t, decoded.TrackEventTimeExclusive)
+	require.Equal(t, boundary, decoded.EventTime)
+}
+
 func TestWithGetSessionEventPage(t *testing.T) {
 	option := WithGetSessionEventPage(20, 50)
 	opts := &Options{}

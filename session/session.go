@@ -776,10 +776,13 @@ func (s *Summary) Clone() *Summary {
 // Not every field applies to every service method.
 type Options struct {
 	EventNum            int              // EventNum is the number of recent events (context-window mode).
-	EventTime           time.Time        // EventTime is the after time.
+	EventTime           time.Time        // EventTime is the lower time bound.
 	EventPage           *EventPage       // EventPage enables GetSession-only offset pagination when non-nil.
 	ListSessionOnlyMeta bool             // ListSessionOnlyMeta is only honored by ListSessions.
 	ListSessionPage     *ListSessionPage // ListSessionPage enables ListSessions offset pagination when non-nil.
+
+	// TrackEventTimeExclusive restricts GetTrackEvents to events strictly after EventTime.
+	TrackEventTimeExclusive bool `json:",omitempty"`
 }
 
 // ListSessionPage specifies offset-based pagination for ListSessions.
@@ -811,6 +814,22 @@ func WithEventNum(num int) Option {
 func WithEventTime(time time.Time) Option {
 	return func(o *Options) {
 		o.EventTime = time
+		o.TrackEventTimeExclusive = false
+	}
+}
+
+// WithTrackEventsAfter asks GetTrackEvents for events strictly later than after.
+// For a nonzero bound, WithEventNum selects the most recent matches by event
+// timestamp. A zero time clears the bound and uses the store's usual ordering.
+// The last WithEventTime or WithTrackEventsAfter option wins.
+// Use the latest returned timestamp with its original UTC offset for stores
+// that index local time. A timestamp cannot recover late writes at or before
+// the boundary.
+func WithTrackEventsAfter(after time.Time) Option {
+	return func(o *Options) {
+		// Existing history wrappers use EventTime to identify incremental reads.
+		o.EventTime = after
+		o.TrackEventTimeExclusive = !after.IsZero()
 	}
 }
 

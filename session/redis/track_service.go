@@ -12,9 +12,11 @@ package redis
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/internal/sessionopt"
 	"trpc.group/trpc-go/trpc-agent-go/session/redis/internal/util"
 )
 
@@ -100,11 +102,15 @@ func (s *Service) getZSetTrackEvents(
 	track session.Track,
 	opt *session.Options,
 ) (*session.TrackEvents, error) {
-	events, err := s.zsetClient.GetTrackEvents(ctx, key, []session.Track{track}, opt.EventNum, opt.EventTime)
+	load := func(limit int, after time.Time) ([]session.TrackEvent, error) {
+		tracks, err := s.zsetClient.GetTrackEvents(ctx, key, []session.Track{track}, limit, after)
+		return tracks[track], err
+	}
+	events, err := sessionopt.ReadTrackEvents(opt, 0, load)
 	if err != nil {
 		return nil, fmt.Errorf("get track events (zset): %w", err)
 	}
-	return &session.TrackEvents{Track: track, Events: events[track]}, nil
+	return &session.TrackEvents{Track: track, Events: events}, nil
 }
 
 func (s *Service) getHashIdxTrackEvents(
@@ -113,11 +119,15 @@ func (s *Service) getHashIdxTrackEvents(
 	track session.Track,
 	opt *session.Options,
 ) (*session.TrackEvents, error) {
-	events, err := s.hashidxClient.GetTrackEvents(ctx, key, []session.Track{track}, opt.EventNum, opt.EventTime)
+	load := func(limit int, after time.Time) ([]session.TrackEvent, error) {
+		tracks, err := s.hashidxClient.GetTrackEvents(ctx, key, []session.Track{track}, limit, after)
+		return tracks[track], err
+	}
+	events, err := sessionopt.ReadTrackEvents(opt, 0, load)
 	if err != nil {
 		return nil, fmt.Errorf("get track events (hashidx): %w", err)
 	}
-	return &session.TrackEvents{Track: track, Events: events[track]}, nil
+	return &session.TrackEvents{Track: track, Events: events}, nil
 }
 
 // enqueueTrackEvent enqueues a track event for async persistence.
