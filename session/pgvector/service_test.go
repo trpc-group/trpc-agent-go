@@ -1107,8 +1107,16 @@ type indexLimitError struct{ error }
 func (indexLimitError) SQLState() string { return "54000" }
 
 func TestAppendEvent_ReuseParallelResultsAfterReturn(t *testing.T) {
-	for _, queued := range []bool{false, true} {
-		t.Run(fmt.Sprintf("asyncPersist=%t", queued), func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		asyncPersist bool
+		syncIndexing bool
+	}{
+		{name: "default"},
+		{name: "asyncPersist", asyncPersist: true},
+		{name: "syncIndexing", syncIndexing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			part := "gamma"
 			third := model.NewToolMessage("c", "third", "")
 			third.ContentParts = []model.ContentPart{{Text: &part}}
@@ -1122,11 +1130,12 @@ func TestAppendEvent_ReuseParallelResultsAfterReturn(t *testing.T) {
 
 			emb := &mockEmbedder{embedding: []float64{1, 2}}
 			s, mock, _ := newTestService(t, emb)
-			if queued {
+			if tc.asyncPersist {
 				s.opts.enableAsyncPersist = true
 				s.opts.asyncPersisterNum = 1
 				s.startAsyncPersistWorker()
 			}
+			s.opts.syncIndexing = tc.syncIndexing
 			const want = "second: beta\nthird: gamma"
 			expectEventInsert(mock).
 				WithArgs("app", "user", "sess", payload, utcTimeArg{}, utcTimeArg{}, nil).
@@ -1138,9 +1147,25 @@ func TestAppendEvent_ReuseParallelResultsAfterReturn(t *testing.T) {
 			mock.ExpectClose()
 
 			sess := session.NewSession("app", "user", "sess")
+			sess.Events = []event.Event{{
+				Response: &model.Response{
+					Choices: []model.Choice{{
+						Message: model.NewUserMessage("seed"),
+					}},
+				},
+			}}
 			err = s.AppendEvent(context.Background(), sess, evt)
+			history := sess.GetEvents()
+			require.Len(t, history, 2)
+			require.Equal(t, "beta", history[1].Choices[1].Message.Content)
+			require.NotNil(t, history[1].Choices[2].Message.ContentParts[0].Text)
+			require.Equal(t, "gamma", *history[1].Choices[2].Message.ContentParts[0].Text)
 			evt.Choices[1].Message.Content = "replacement"
 			part = "replacement"
+			require.Equal(t, "beta", history[1].Choices[1].Message.Content)
+			require.Equal(t, "gamma", *history[1].Choices[2].Message.ContentParts[0].Text)
+			history[1].Choices[1].Message.Content = "history replacement"
+			*history[1].Choices[2].Message.ContentParts[0].Text = "history replacement"
 			require.NoError(t, s.Close())
 			require.NoError(t, err)
 			require.Equal(t, want, emb.lastText)
