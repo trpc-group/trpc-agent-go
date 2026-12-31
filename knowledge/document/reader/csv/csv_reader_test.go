@@ -173,6 +173,20 @@ func TestCSVReader_ParsesQuotedFieldsAndEmbeddedNewlines(t *testing.T) {
 	)
 }
 
+func TestCSVReader_IgnoresLeadingUTF8BOM(t *testing.T) {
+	rdr := New(reader.WithChunk(false))
+	for _, header := range []string{"name", "\"name\""} {
+		t.Run(header, func(t *testing.T) {
+			data := "\uFEFF" + header + ",note\r\nAlice,\uFEFFtext\r\n"
+			docs, err := rdr.ReadFromReader("people", strings.NewReader(data))
+
+			require.NoError(t, err)
+			require.Len(t, docs, 1)
+			require.Equal(t, "name | note\nAlice | \uFEFFtext", docs[0].Content)
+		})
+	}
+}
+
 func TestCSVReader_PreservesFieldInternalWhitespace(t *testing.T) {
 	rdr := New(reader.WithChunk(false)).(*Reader)
 

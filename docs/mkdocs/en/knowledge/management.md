@@ -72,12 +72,49 @@ With sync mode enabled, the following operations trigger sync validation:
 | `RemoveSource()` | Delete sync: Precisely delete all documents for specified Source, update cache state |
 | `AddSource()` | Incremental sync: Detect and load document changes in new Source, update cache state (no orphan cleanup triggered) |
 
-
 **Sync Mode Behavior**:
 
 1. **Pre-load Preparation**: Refresh document info cache, establish sync state tracking
 2. **Intelligent Incremental Processing**: Detect document changes, only process new or modified documents
 3. **Post-load Cleanup**: Automatically delete orphan documents no longer belonging to any configured Source
+
+### Upgrading an existing CSV index
+
+The CSV reader now ignores a leading UTF-8 byte order mark (BOM). If you
+previously indexed a CSV with a BOM before an unquoted first field, the
+first chunk changes even when the file is unchanged.
+
+- **Source sync disabled (default).** Calling `kb.Load(ctx)` again appends
+  records and keeps the old chunks.
+- **Source sync enabled.** The first chunk gets a new ID. After a restart,
+  `AddSource()` can leave both versions in the vector store. A full sync
+  removes stale chunks and records from unconfigured sources. A directory
+  source can skip a file with a warning and still return success. Cleanup
+  can then delete that file's existing chunks.
+
+**For either mode, rebuild in a separate, empty index or collection.**
+Pass the new vector store to `knowledge.WithVectorStore`, configure all
+sources you want to keep and run `kb.Load(ctx)` once. Before switching
+queries, check for skipped-file warnings and verify the first field,
+expected records and counts for each source. If any files were skipped,
+fix the errors and rebuild in an empty index before switching.
+
+If you choose to **sync in place**, follow these steps.
+
+1. Pass `knowledge.WithEnableSourceSync(true)` to `knowledge.New`. By
+   default, `kb.Load(ctx)` appends new chunks without removing old ones.
+   Confirm that all sources you want to keep are configured and their
+   files are readable.
+2. **Pause all other writes to the index before backing it up.** Keep
+   them paused through validation and any restore. The `kb.Load` lock
+   cannot block other instances or direct writes to the vector store.
+   Restoring the backup can discard later writes. If you cannot pause
+   all other writers, capture their writes throughout this period and
+   replay them after any restore.
+3. Back up the index, then run `kb.Load(ctx)`. Even if the load succeeds,
+   check for skipped-file warnings and verify the first field, expected
+   records and record counts for each source. If the load fails, any files
+   were skipped or the data doesn't match, restore the backup before retrying.
 
 ### Mode Comparison
 
