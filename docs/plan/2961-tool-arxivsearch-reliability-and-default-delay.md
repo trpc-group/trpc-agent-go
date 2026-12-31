@@ -45,7 +45,7 @@
 #### 怎么做
 
 1. **搜索与重试链路**：`ToolSet.search` 将 `ctx` 透传给 `t.client.Search(ctx, req.Search)`；`Search` 和 `fetchPage` 均对 `nil` context 兜底为 `context.Background()`，并在进入重试循环前优先检查 `ctx.Err()`。
-2. **拆分单次请求 `fetchOnce`**：改用 `http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)`，将 `defer resp.Body.Close()` 收敛在单次请求作用域内；重试退避改用可取消的 `sleepContext(ctx, backoff)`，并仅在 `i+1 < c.config.NumRetries` 时退避，消除最后一次失败后的多余 sleep。
+2. **拆分单次请求 `fetchOnce` 并将 `http.NewRequestWithContext` 前置**：在 `waitRateLimit(ctx)` 之前构造带 `ctx` 的 `*http.Request`（非法 URL 会直接快速失败，不会空占限流槽位或无意义重试），`fetchOnce` 负责执行 `httpClient.Do(req)` 并将 `defer resp.Body.Close()` 收敛在单次请求作用域内；重试退避改用可取消的 `sleepContext(ctx, backoff)`，并仅在 `i+1 < c.config.NumRetries` 时退避，消除最后一次失败后的多余 sleep。
 3. **统一封装 `contextCauseError(ctx, err)`**：在 `fetchPage` 及后续分页分支中，当 `fetchOnce`/`fetchPage` 返回非 context 错误（例如 `HTTP error: 500` 或传输层错误）而 `ctx` 恰好在此时取消/超时时：
    - 若 `err` 已经包含 `ctx.Err()`，直接返回 `err` 不重复包装；
    - 否则通过 `fmt.Errorf("%w: %w", ctxErr, err)` 同时保留 `ctx.Err()` 与原始错误，保证调用方 `errors.Is(err, context.Canceled)` / `errors.Is(err, context.DeadlineExceeded)` 始终成立。
@@ -123,7 +123,8 @@
 ## 三、已知边界（不做处理的部分）
 
 - **`WithDelaySeconds(0)` 的既有回退语义**：`arxiv.NewClient` 会将 `DelaySeconds <= 0` 回退为 `3 * time.Second`，本次保持不变；单测如需跳过限流等待，仍需传入极小正值（如 `time.Nanosecond`）。
-- **`pdf.Reader` 内部 HTTP 客户端**：`ReadFromURLWithContext` 已支持 `ctx` 取消与超时，但 `knowledge/document/reader/pdf` 内部仍独立创建 `&http.Client{}`，不复用 `ToolSet` 的 `WithHTTPClient`/`WithTimeout` 配置（属 `reader/pdf` 模块职责，本次不跨模块改接口）。
+- **限流放行边界（不持锁跨网络 I/O，不引入后台调度 goroutine）**：`waitRateLimit` 仅在排队等待与提交放行时刻持有 `rateGate`，释放后紧接着执行 `httpClient.Do(req)`（与 `golang.org/x/time/rate.Limiter.Wait(ctx)` 语义一致）。这样可避免慢请求造成同 `ToolSet` 其他并发请求的队头阻塞，也无需为支持零值构造的 `internal/arxiv.Client` 引入后台 goroutine 及额外关闭生命周期；已将 `http.NewRequestWithContext` 提前到 `waitRateLimit` 之前，进一步把放行后的窗口收缩到直接进入 `httpClient.Do`。
+- **PDF 取消范围与 `pdf.Reader` 边界**：`ReadFromURLWithContext` 已支持在 **HTTP 请求与 PDF 响应体下载阶段（`io.ReadAll(resp.Body)`）** 响应 `ctx` 取消与超时；但下载完成后，`knowledge/document/reader/pdf` 的无 OCR 文本提取路径（`extractTextFromReader` → `extractTextFromPDFReader`）当前不接收 `ctx`、也不在逐页循环中检查 `ctx.Err()`，且其内部独立创建 `&http.Client{}` 不复用 `ToolSet` 的 `WithHTTPClient`/`WithTimeout` 配置。上述能力属于独立 Go module `knowledge/document/reader/pdf` 的职责，本次不跨模块改动，后续可在 `reader/pdf` 中单独跟进。
 - **`WithPageSize` 与 `MaxResults` 语义**：当请求指定了 `MaxResults`（或由 `ToolSet.search` 补默认 `5`）时，首页仍按 `*search.MaxResults` 请求，保持原有行为不变。
 - **重试与限流叠加**：重试时先等待退避时间，下一轮尝试前仍会经过 `waitRateLimit(ctx)`，确保包括重试在内的任意相邻请求都不会突破 `DelaySeconds` 下限。
 

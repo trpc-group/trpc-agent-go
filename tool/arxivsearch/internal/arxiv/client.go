@@ -287,11 +287,15 @@ func (c *Client) fetchPage(ctx context.Context, pageURL string, firstPage bool) 
 
 	var lastErr error
 	for i := 0; i < c.config.NumRetries; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, err
+		}
 		if err := c.waitRateLimit(ctx); err != nil {
 			return nil, err
 		}
 
-		feed, err := c.fetchOnce(ctx, pageURL, firstPage)
+		feed, err := c.fetchOnce(req, firstPage)
 		if err == nil {
 			c.recordLastRequest()
 			return feed, nil
@@ -312,12 +316,7 @@ func (c *Client) fetchPage(ctx context.Context, pageURL string, firstPage bool) 
 	return nil, fmt.Errorf("failed to get feed after %d retries: %w", c.config.NumRetries, lastErr)
 }
 
-func (c *Client) fetchOnce(ctx context.Context, pageURL string, firstPage bool) (*AtomFeed, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
+func (c *Client) fetchOnce(req *http.Request, firstPage bool) (*AtomFeed, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err

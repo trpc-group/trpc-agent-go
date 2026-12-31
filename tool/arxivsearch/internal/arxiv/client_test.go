@@ -1206,9 +1206,16 @@ func TestClient_SearchContextCancellation(t *testing.T) {
 	})
 
 	t.Run("invalid base URL and malformed XML return errors", func(t *testing.T) {
-		badURLClient := &Client{BaseURL: "://bad-url", config: ClientConfig{NumRetries: 1}, httpClient: http.DefaultClient}
+		badURLClient := &Client{
+			BaseURL:    "://bad-url",
+			config:     ClientConfig{DelaySeconds: 5 * time.Second, NumRetries: 3},
+			httpClient: http.DefaultClient,
+		}
+		start := time.Now()
 		_, err := badURLClient.Search(context.Background(), NewSearch("test", WithMaxResults(1)))
 		require.Error(t, err)
+		assert.Less(t, time.Since(start), 500*time.Millisecond)
+		assert.True(t, badURLClient.nextRequest.IsZero(), "invalid URL should not consume a rate-limit slot")
 
 		xmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("<feed><broken"))
