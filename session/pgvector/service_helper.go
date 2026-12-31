@@ -30,8 +30,9 @@ func (s *Service) getSession(
 ) (*session.Session, error) {
 	// Query session state.
 	var sessState *SessionState
+	var rowID int64
 	stateQuery := fmt.Sprintf(
-		`SELECT state, created_at, updated_at
+		`SELECT state, created_at, updated_at, id
 		FROM %s
 		WHERE app_name = $1 AND user_id = $2
 		AND session_id = $3
@@ -50,7 +51,7 @@ func (s *Service) getSession(
 				var stateBytes []byte
 				var createdAt, updatedAt time.Time
 				if err := rows.Scan(
-					&stateBytes, &createdAt, &updatedAt,
+					&stateBytes, &createdAt, &updatedAt, &rowID,
 				); err != nil {
 					return err
 				}
@@ -121,6 +122,7 @@ func (s *Service) getSession(
 		session.WithSessionSummaries(summaries),
 		session.WithSessionCreatedAt(sessState.CreatedAt),
 		session.WithSessionUpdatedAt(sessState.UpdatedAt),
+		withSessionRowID(rowID),
 	)
 
 	trackEventsList, err := s.getTrackEvents(
@@ -167,9 +169,10 @@ func (s *Service) listSessions(
 	}
 
 	var sessStates []*SessionState
+	var rowIDs []int64
 	listQuery := fmt.Sprintf(
 		`SELECT session_id, state,
-		created_at, updated_at
+		created_at, updated_at, id
 		FROM %s
 		WHERE app_name = $1 AND user_id = $2
 		AND (expires_at IS NULL OR expires_at > $3)
@@ -191,9 +194,10 @@ func (s *Service) listSessions(
 				var sessionID string
 				var stateBytes []byte
 				var createdAt, updatedAt time.Time
+				var rowID int64
 				if err := rows.Scan(
 					&sessionID, &stateBytes,
-					&createdAt, &updatedAt,
+					&createdAt, &updatedAt, &rowID,
 				); err != nil {
 					return err
 				}
@@ -210,6 +214,7 @@ func (s *Service) listSessions(
 				state.CreatedAt = createdAt
 				state.UpdatedAt = updatedAt
 				sessStates = append(sessStates, &state)
+				rowIDs = append(rowIDs, rowID)
 			}
 			return nil
 		}, listQuery, listArgs...)
@@ -223,12 +228,13 @@ func (s *Service) listSessions(
 		sessions := make(
 			[]*session.Session, 0, len(sessStates),
 		)
-		for _, st := range sessStates {
+		for i, st := range sessStates {
 			sess := session.NewSession(
 				key.AppName, key.UserID, st.ID,
 				session.WithSessionState(st.State),
 				session.WithSessionCreatedAt(st.CreatedAt),
 				session.WithSessionUpdatedAt(st.UpdatedAt),
+				withSessionRowID(rowIDs[i]),
 			)
 			sessions = append(sessions,
 				mergeState(appState, userState, sess),
@@ -303,6 +309,7 @@ func (s *Service) listSessions(
 			session.WithSessionSummaries(summaries),
 			session.WithSessionCreatedAt(st.CreatedAt),
 			session.WithSessionUpdatedAt(st.UpdatedAt),
+			withSessionRowID(rowIDs[i]),
 		)
 		if len(trackEvents[i]) > 0 {
 			sess.Tracks = make(
@@ -353,9 +360,14 @@ func (s *Service) addEvent(
 				currentExpiresAt *time.Time
 				sessState        SessionState
 			)
-			// An async append may still be queued when the session is
-			// recreated. Match the timestamp from the same SQL column.
-			createdAt := sql.NullTime{Time: pair.sessionCreatedAt.UTC(), Valid: !pair.sessionCreatedAt.IsZero()}
+			// Lock the same session instance for both the state update and
+			// the event insert. Older handles lack a row ID.
+			instanceFilter := "id = $4"
+			var instanceArg any = pair.sessionRowID.Int64
+			if !pair.sessionRowID.Valid {
+				instanceFilter = "($4::timestamp IS NULL OR created_at <= $4)"
+				instanceArg = sql.NullTime{Time: pair.sessionCreatedAt.UTC(), Valid: !pair.sessionCreatedAt.IsZero()}
+			}
 			row := tx.QueryRowContext(
 				ctx,
 				fmt.Sprintf(
@@ -363,11 +375,11 @@ func (s *Service) addEvent(
 					WHERE app_name = $1 AND user_id = $2
 					AND session_id = $3
 					AND deleted_at IS NULL
-					AND ($4::timestamp IS NULL OR created_at <= $4)
+					AND %s
 					FOR UPDATE`,
-					s.tableSessionStates,
+					s.tableSessionStates, instanceFilter,
 				),
-				key.AppName, key.UserID, key.SessionID, createdAt,
+				key.AppName, key.UserID, key.SessionID, instanceArg,
 			)
 			if err := row.Scan(
 				&stateBytes, &currentExpiresAt,

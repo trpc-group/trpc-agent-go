@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,8 @@ var errServiceClosing = errors.New("service is closing")
 var errEmbedderRequired = errors.New("pgvector session embedder is required")
 var errEmbedderDimensionMismatch = errors.New("pgvector session embedder dimension mismatch")
 
+const sessionRowIDMetaKey = "pgvector.session_row_id"
+
 // SessionState is the state of a session.
 type SessionState struct {
 	ID        string           `json:"id"`
@@ -53,7 +56,14 @@ type SessionState struct {
 type sessionEventPair struct {
 	key              session.Key
 	event            *event.Event
+	sessionRowID     sql.NullInt64
 	sessionCreatedAt time.Time
+}
+
+func withSessionRowID(rowID int64) session.SessionOptions {
+	return func(sess *session.Session) {
+		sess.ServiceMeta = map[string]string{sessionRowIDMetaKey: strconv.FormatInt(rowID, 10)}
+	}
 }
 
 // trackEventPair holds a session key and track event
@@ -362,12 +372,20 @@ func (s *Service) CreateSession(
 		)
 	}
 
-	_, err = s.pgClient.ExecContext(ctx,
+	var rowID int64
+	err = s.pgClient.Query(ctx,
+		func(rows *sql.Rows) error {
+			if !rows.Next() {
+				return sql.ErrNoRows
+			}
+			return rows.Scan(&rowID)
+		},
 		fmt.Sprintf(
 			`INSERT INTO %s
 			(app_name, user_id, session_id, state,
 			 created_at, updated_at, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			RETURNING id`,
 			s.tableSessionStates,
 		),
 		key.AppName, key.UserID, key.SessionID,
@@ -403,6 +421,7 @@ func (s *Service) CreateSession(
 		session.WithSessionState(sessState.State),
 		session.WithSessionCreatedAt(sessState.CreatedAt),
 		session.WithSessionUpdatedAt(sessState.UpdatedAt),
+		withSessionRowID(rowID),
 	)
 	return mergeState(appState, userState, sess), nil
 }
@@ -887,8 +906,10 @@ func (s *Service) UpdateSessionState(
 // For parallel tool results, asynchronous persistence or indexing
 // snapshots the result text before returning. An IndexTextBuilder
 // may therefore receive a copy of the event.
-// With synchronous persistence, it returns an error if the stored
-// session was created after a nonzero sess.CreatedAt.
+// Sessions returned by this service are bound to the stored session instance.
+// If that instance no longer exists, synchronous persistence returns an error,
+// and asynchronous persistence discards the queued write and logs the error.
+// Sessions without instance metadata use the legacy creation-time check.
 func (s *Service) AppendEvent(
 	ctx context.Context,
 	sess *session.Session,
@@ -933,12 +954,21 @@ func (s *Service) appendEventInternal(
 	key session.Key,
 	opts ...session.Option,
 ) (retErr error) {
+	pair := &sessionEventPair{key: key, sessionCreatedAt: sess.CreatedAt}
+	if value, ok := sess.ServiceMeta[sessionRowIDMetaKey]; ok {
+		rowID, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid pgvector session instance metadata: %w", err)
+		}
+		pair.sessionRowID = sql.NullInt64{Int64: rowID, Valid: true}
+	}
 	sess.UpdateUserSession(e, opts...)
 
 	// Both the persistence queue and the indexer can outlive AppendEvent.
 	if (s.opts.enableAsyncPersist || !s.opts.syncIndexing) && hasParallelToolResults(e) {
 		e = snapshotToolResultText(e)
 	}
+	pair.event = e
 
 	if s.opts.enableAsyncPersist {
 		defer func() {
@@ -953,18 +983,14 @@ func (s *Service) appendEventInternal(
 
 		index := sess.Hash % len(s.eventPairChans)
 		select {
-		case s.eventPairChans[index] <- &sessionEventPair{
-			key: key, event: e, sessionCreatedAt: sess.CreatedAt,
-		}:
+		case s.eventPairChans[index] <- pair:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		return nil
 	}
 
-	rowID, err := s.addEvent(ctx, &sessionEventPair{
-		key: key, event: e, sessionCreatedAt: sess.CreatedAt,
-	})
+	rowID, err := s.addEvent(ctx, pair)
 	if err != nil {
 		return fmt.Errorf(
 			"pgvector session service append event "+
