@@ -547,6 +547,9 @@ func (s *SessionService) UpdateAppState(ctx context.Context, appName string, sta
 	app.mu.Lock()
 	defer app.mu.Unlock()
 
+	if getValidState(app.appState) == nil {
+		app.appState.data = make(session.StateMap)
+	}
 	for k, v := range state {
 		copiedValue := make([]byte, len(v))
 		copy(copiedValue, v)
@@ -620,13 +623,6 @@ func (s *SessionService) UpdateUserState(ctx context.Context, userKey session.Us
 	app.mu.Lock()
 	defer app.mu.Unlock()
 
-	if app.userState[userKey.UserID] == nil {
-		app.userState[userKey.UserID] = &stateWithTTL{
-			data:      make(session.StateMap),
-			expiredAt: calculateExpiredAt(s.opts.userStateTTL),
-		}
-	}
-
 	for k := range state {
 		if strings.HasPrefix(k, session.StateAppPrefix) {
 			return fmt.Errorf("memory session service update user state failed: %s is not allowed", k)
@@ -636,6 +632,9 @@ func (s *SessionService) UpdateUserState(ctx context.Context, userKey session.Us
 		}
 	}
 
+	if getValidState(app.userState[userKey.UserID]) == nil {
+		app.userState[userKey.UserID] = &stateWithTTL{data: make(session.StateMap)}
+	}
 	for k, v := range state {
 		copiedValue := make([]byte, len(v))
 		copy(copiedValue, v)

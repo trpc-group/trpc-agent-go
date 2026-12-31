@@ -209,6 +209,53 @@ func TestStateTTLBehavior(t *testing.T) {
 	}
 }
 
+func TestStateUpdateBeforeCleanup(t *testing.T) {
+	ctx := context.Background()
+	user := session.UserKey{AppName: "app", UserID: "user"}
+	for _, scenario := range []struct {
+		name    string
+		expired bool
+	}{
+		{name: "live state retains previous keys"},
+		{name: "expired state drops previous keys", expired: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			service := NewSessionService(
+				WithAppStateTTL(time.Hour),
+				WithUserStateTTL(time.Hour),
+				WithCleanupInterval(24*time.Hour),
+			)
+			t.Cleanup(func() { require.NoError(t, service.Close()) })
+			previous := session.StateMap{"old": []byte("previous")}
+			require.NoError(t, service.UpdateAppState(ctx, user.AppName, previous))
+			require.NoError(t, service.UpdateUserState(ctx, user, previous))
+
+			if scenario.expired {
+				app, ok := service.getAppSessions(user.AppName)
+				require.True(t, ok)
+				app.mu.Lock()
+				app.appState.expiredAt = time.Now().Add(-time.Hour)
+				app.userState[user.UserID].expiredAt = app.appState.expiredAt
+				app.mu.Unlock()
+			}
+
+			update := session.StateMap{"new": []byte("current")}
+			require.NoError(t, service.UpdateAppState(ctx, user.AppName, update))
+			require.NoError(t, service.UpdateUserState(ctx, user, update))
+			want := session.StateMap{"new": []byte("current")}
+			if !scenario.expired {
+				want["old"] = []byte("previous")
+			}
+			appState, err := service.ListAppStates(ctx, user.AppName)
+			require.NoError(t, err)
+			assert.Equal(t, want, appState)
+			userState, err := service.ListUserStates(ctx, user)
+			require.NoError(t, err)
+			assert.Equal(t, want, userState)
+		})
+	}
+}
+
 func TestTTLCleanupBehavior(t *testing.T) {
 	service := NewSessionService(
 		WithSessionTTL(50*time.Millisecond),
