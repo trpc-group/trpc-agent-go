@@ -1569,4 +1569,39 @@ func TestRunner_DirectAppenderDynamicWorkflowPartialsDoNotLeakDeduper(t *testing
 		require.Equal(t, 1, appends)
 		require.True(t, d.isPersisted("partial-delta-1"))
 	})
+
+	t.Run("isPersistableToolResultEvent_branches", func(t *testing.T) {
+		require.False(t, isPersistableToolResultEvent(nil))
+		require.False(t, isPersistableToolResultEvent(&event.Event{}))
+		require.False(t, isPersistableToolResultEvent(&event.Event{
+			Response: &model.Response{
+				Object:    model.ObjectTypeToolResponse,
+				IsPartial: true,
+				Choices:   []model.Choice{{Message: model.Message{Role: model.RoleTool, Content: "chunk"}}},
+			},
+		}))
+		require.False(t, isPersistableToolResultEvent(&event.Event{
+			Response: &model.Response{
+				Object:  model.ObjectTypeChatCompletion,
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("hi")}},
+			},
+		}))
+		require.False(t, isPersistableToolResultEvent(&event.Event{
+			Response: &model.Response{
+				Object:  model.ObjectTypeToolResponse,
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("not-tool-role")}},
+			},
+		}))
+		require.True(t, isPersistableToolResultEvent(&event.Event{
+			Response: &model.Response{
+				Object:  model.ObjectTypeToolResponse,
+				Choices: []model.Choice{{Message: model.Message{Role: model.RoleTool, Content: "answer"}}},
+			},
+		}))
+		require.True(t, isPersistableToolResultEvent(&event.Event{
+			Response: &model.Response{
+				Choices: []model.Choice{{Message: model.NewToolMessage("call-1", "work", "answer")}},
+			},
+		}))
+	})
 }

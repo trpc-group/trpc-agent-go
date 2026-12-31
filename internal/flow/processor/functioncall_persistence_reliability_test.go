@@ -258,4 +258,46 @@ func TestPersistParallelPerCallResultAfterDeadline_Helpers(t *testing.T) {
 	require.NotPanics(t, func() {
 		p.persistParallelPerCallResultAfterDeadline(ctxDL, invPanicHook, &model.Request{}, &model.Response{}, makeResult("p2"))
 	})
+
+	// Exercise isPersistableToolResultEvent and Flow fallback WithDedupeKey
+	// propagation when provider omitted ToolCall.ID (ToolID == "").
+	require.False(t, isPersistableToolResultEvent(nil))
+	require.False(t, isPersistableToolResultEvent(&event.Event{}))
+	require.False(t, isPersistableToolResultEvent(&event.Event{
+		Response: &model.Response{
+			Object:    model.ObjectTypeToolResponse,
+			IsPartial: true,
+			Choices:   []model.Choice{{Message: model.Message{Role: model.RoleTool, Content: "chunk"}}},
+		},
+	}))
+	require.False(t, isPersistableToolResultEvent(&event.Event{
+		Response: &model.Response{
+			Object:  model.ObjectTypeChatCompletion,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("hi")}},
+		},
+	}))
+	require.False(t, isPersistableToolResultEvent(&event.Event{
+		Response: &model.Response{
+			Object:  model.ObjectTypeToolResponse,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("not-tool-role")}},
+		},
+	}))
+	emptyIDToolEvt := event.NewResponseEvent("inv-empty-tid", "worker", &model.Response{
+		Object: model.ObjectTypeToolResponse,
+		Done:   true,
+		Choices: []model.Choice{{
+			Message: model.Message{Role: model.RoleTool, ToolName: "work", Content: "answer"},
+		}},
+	})
+	emptyIDToolEvt.ID = "orig-empty-tid"
+	require.True(t, isPersistableToolResultEvent(emptyIDToolEvt))
+
+	invEmptyTID := agent.NewInvocation(agent.WithInvocationID("inv-empty-tid"))
+	var capturedKey string
+	appender.Attach(invEmptyTID, func(callCtx context.Context, _ *event.Event) error {
+		capturedKey = appender.DedupeKey(callCtx)
+		return nil
+	})
+	require.NoError(t, persistFunctionResponseAfterDeadline(ctxDL, invEmptyTID, emptyIDToolEvt))
+	require.Equal(t, "orig-empty-tid", capturedKey)
 }

@@ -814,6 +814,24 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendPerCallResultE
 	return nil, err
 }
 
+func isPersistableToolResultEvent(evt *event.Event) bool {
+	if evt == nil || evt.Response == nil || evt.Response.IsPartial {
+		return false
+	}
+	if evt.IsToolResultResponse() {
+		return true
+	}
+	if evt.Object != model.ObjectTypeToolResponse {
+		return false
+	}
+	for _, choice := range evt.Choices {
+		if choice.Message.Role == model.RoleTool {
+			return true
+		}
+	}
+	return false
+}
+
 func persistFunctionResponseAfterDeadline(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -840,8 +858,7 @@ func persistFunctionResponseAfterDeadline(
 	defer cancel()
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
 	originalID := functionResponseEvent.ID
-	isToolResult := functionResponseEvent.IsToolResultResponse() &&
-		(functionResponseEvent.Response == nil || !functionResponseEvent.Response.IsPartial)
+	isToolResult := isPersistableToolResultEvent(functionResponseEvent)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
 	toolResultRoundIncomplete :=

@@ -22,6 +22,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/log"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -71,10 +72,21 @@ func restoreFallbackRoutingMetadata(
 }
 
 func isPersistableToolResultEvent(evt *event.Event) bool {
-	if evt == nil || !evt.IsToolResultResponse() {
+	if evt == nil || evt.Response == nil || evt.Response.IsPartial {
 		return false
 	}
-	return evt.Response == nil || !evt.Response.IsPartial
+	if evt.IsToolResultResponse() {
+		return true
+	}
+	if evt.Object != model.ObjectTypeToolResponse {
+		return false
+	}
+	for _, choice := range evt.Choices {
+		if choice.Message.Role == model.RoleTool {
+			return true
+		}
+	}
+	return false
 }
 
 func toolResultDedupeKey(originalID string, isToolResult bool) string {

@@ -2324,3 +2324,131 @@ func TestRunner_DrainPostCommitSummaryPanicDoesNotDuplicate(t *testing.T) {
 	require.Equal(t, []string{"gate", "retry", "tail"}, ids)
 	require.EqualValues(t, 1, retrySuccesses.Load())
 }
+
+type extEmptyToolCallIDModel struct {
+	toolID string
+	turns  atomic.Int32
+}
+
+func (m *extEmptyToolCallIDModel) Info() model.Info { return model.Info{Name: "r14-empty-tid"} }
+
+func (m *extEmptyToolCallIDModel) GenerateContent(
+	_ context.Context,
+	_ *model.Request,
+) (<-chan *model.Response, error) {
+	c := make(chan *model.Response, 1)
+	msg := model.NewAssistantMessage("done")
+	if m.turns.Add(1) == 1 {
+		msg = model.NewAssistantMessage("")
+		msg.ToolCalls = []model.ToolCall{{
+			Type: "function",
+			ID:   m.toolID,
+			Function: model.FunctionDefinitionParam{
+				Name:      "work",
+				Arguments: []byte("{}"),
+			},
+		}}
+	}
+	c <- &model.Response{
+		Object:  model.ObjectTypeChatCompletion,
+		Done:    true,
+		Choices: []model.Choice{{Message: msg}},
+	}
+	close(c)
+	return c, nil
+}
+
+func isExtToolResultEvent(e *event.Event) bool {
+	return e != nil &&
+		e.Response != nil &&
+		e.Object == model.ObjectTypeToolResponse &&
+		!e.IsPartial &&
+		len(e.Choices) > 0 &&
+		e.Choices[0].Message.Role == model.RoleTool
+}
+
+type extEmptyToolCallIDPlugin struct{ mode string }
+
+func (p extEmptyToolCallIDPlugin) Name() string { return "r14-plugin" }
+
+func (p extEmptyToolCallIDPlugin) Register(r *plugin.Registry) {
+	r.OnEvent(func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if p.mode == "buffered" && e.IsToolCallResponse() {
+			<-ctx.Done()
+		}
+		if isExtToolResultEvent(e) {
+			switch p.mode {
+			case "deadline":
+				<-ctx.Done()
+			case "rewrite":
+				e.ID = "public-result"
+			}
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_EmptyToolCallIDToolResultPersistenceAndNotice verifies that
+// complete tool results whose provider omitted ToolCall.ID (ToolID == "") still
+// receive full deadline drain, in-flight OnEvent deadline persistence, and
+// original-ID completion notice behavior identical to non-empty ToolCall.ID.
+func TestRunner_EmptyToolCallIDToolResultPersistenceAndNotice(t *testing.T) {
+	for _, id := range []string{"call-1", ""} {
+		for _, mode := range []string{"normal", "deadline", "rewrite", "buffered"} {
+			t.Run("id="+id+"/"+mode, func(t *testing.T) {
+				var finished, expired atomic.Int32
+				work := function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+					if ctx.Err() == nil {
+						finished.Add(1)
+					}
+					return "answer", nil
+				}, function.WithName("work"), function.WithDescription("Work tool"))
+				m := &extEmptyToolCallIDModel{toolID: id}
+				a := llmagent.New("child", llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{work}))
+				svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+					if isExtToolResultEvent(c.Event) && c.Context.Err() != nil {
+						expired.Add(1)
+						return c.Context.Err()
+					}
+					return next()
+				}))
+				defer svc.Close()
+
+				r := runner.NewRunner(
+					"app-r14",
+					a,
+					runner.WithSessionService(svc),
+					runner.WithPlugins(extEmptyToolCallIDPlugin{mode: mode}),
+				)
+				defer r.Close()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+				defer cancel()
+				ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+				require.NoError(t, err)
+				for range ch {
+				}
+
+				sess, err := svc.GetSession(context.Background(), session.Key{
+					AppName:   "app-r14",
+					UserID:    "u",
+					SessionID: "s",
+				})
+				require.NoError(t, err)
+				results := 0
+				for _, e := range sess.GetEvents() {
+					if isExtToolResultEvent(&e) {
+						results++
+					}
+				}
+				require.EqualValues(t, 1, finished.Load())
+				require.Zero(t, expired.Load())
+				require.Equal(t, 1, results)
+				if mode != "deadline" && mode != "buffered" {
+					require.EqualValues(t, 2, m.turns.Load())
+					require.NoError(t, ctx.Err())
+				}
+			})
+		}
+	}
+}
