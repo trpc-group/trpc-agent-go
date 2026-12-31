@@ -25,6 +25,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	sessioninmemory "trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+	"trpc.group/trpc-go/trpc-agent-go/skill"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -157,6 +158,111 @@ func TestRunner_Run_AwaitUserReplyRoutingConsumesRoute(t *testing.T) {
 	_, ok, err := agent.PendingAwaitUserReplyRoute(sess)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingRestoresBeforePersistenceErrors(t *testing.T) {
+	ctx := context.Background()
+	route := agent.AwaitUserReplyRoute{AgentName: "child", LookupPath: "parent/child"}
+	rewriteErr := errors.New("rewrite failed")
+	cases := []struct {
+		name    string
+		opt     agent.RunOption
+		wantErr error
+	}{
+		{
+			name:    "agent selection",
+			opt:     agent.WithSkillLoads(skill.LoadRequest{Name: "review"}),
+			wantErr: agent.ErrSkillLoadingUnsupported,
+		},
+		{
+			name: "message rewrite",
+			opt: agent.WithUserMessageRewriter(func(
+				context.Context, *agent.UserMessageRewriteArgs,
+			) ([]model.Message, error) {
+				return nil, rewriteErr
+			}),
+			wantErr: rewriteErr,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := session.Key{AppName: "app", UserID: "user", SessionID: tc.name}
+			state, err := route.State()
+			require.NoError(t, err)
+			svc := sessioninmemory.NewSessionService()
+			_, err = svc.CreateSession(ctx, key, state)
+			require.NoError(t, err)
+			child := &awaitReplyTrackingAgent{name: "child"}
+			parent := &awaitReplyTrackingAgent{name: "parent", subAgents: []agent.Agent{child}}
+			r := NewRunner(
+				key.AppName,
+				parent,
+				WithSessionService(svc),
+				WithAwaitUserReplyRouting(true),
+			)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+			reply := model.NewUserMessage("reply")
+			events, err := r.Run(ctx, key.UserID, key.SessionID, reply, tc.opt)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Nil(t, events)
+			sess, err := svc.GetSession(ctx, key)
+			require.NoError(t, err)
+			pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, route, pending)
+
+			events, err = r.Run(ctx, key.UserID, key.SessionID, reply)
+			require.NoError(t, err)
+			for range events {
+			}
+			require.Equal(t, 1, child.calls)
+			require.Zero(t, parent.calls)
+		})
+	}
+}
+
+func TestRunner_Run_AwaitUserReplyRoutingRestoresAfterTurnSessionResolutionFailure(t *testing.T) {
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "resolve-failure"}
+	memberKey := key
+	memberKey.SessionID = "member"
+	route := agent.AwaitUserReplyRoute{AgentName: "child", LookupPath: "parent/child"}
+	state, err := route.State()
+	require.NoError(t, err)
+	var failMemberRead bool
+	svc := sessioninmemory.NewSessionService(sessioninmemory.WithGetSessionHook(
+		func(c *session.GetSessionContext, next func() (*session.Session, error)) (*session.Session, error) {
+			if failMemberRead && c.Key == memberKey {
+				return nil, errors.New("member session unavailable")
+			}
+			return next()
+		},
+	))
+	root, err := svc.CreateSession(ctx, key, state)
+	require.NoError(t, err)
+	member, err := svc.CreateSession(ctx, memberKey, nil)
+	require.NoError(t, err)
+	turnState, err := sessionroute.CurrentTurnRouteState("child", "member", root, member)
+	require.NoError(t, err)
+	require.NoError(t, svc.UpdateSessionState(ctx, key, turnState))
+	failMemberRead = true
+
+	memberAgent := &awaitReplyTrackingAgent{name: "member"}
+	child := &awaitReplyTrackingAgent{name: "child", subAgents: []agent.Agent{memberAgent}}
+	parent := &awaitReplyTrackingAgent{name: "parent", subAgents: []agent.Agent{child}}
+	r := NewRunner(key.AppName, parent, WithSessionService(svc), WithAwaitUserReplyRouting(true))
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	events, err := r.Run(ctx, key.UserID, key.SessionID, model.NewUserMessage("reply"))
+	require.ErrorContains(t, err, "member session unavailable")
+	require.Nil(t, events)
+	sess, err := svc.GetSession(ctx, key)
+	require.NoError(t, err)
+	pending, ok, err := agent.PendingAwaitUserReplyRoute(sess)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, route, pending)
 }
 
 func TestRunner_Run_AwaitUserReplyRoutingRetriesFailedAppend(t *testing.T) {
