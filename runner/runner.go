@@ -558,14 +558,23 @@ func (r *runner) Run(
 	sessionID string,
 	message model.Message,
 	runOpts ...agent.RunOption,
-) (out <-chan *event.Event, err error) {
+) (<-chan *event.Event, error) {
 	r.runsMu.RLock()
 	closed := r.closed
 	r.runsMu.RUnlock()
 	if closed {
 		return nil, errRunnerClosed
 	}
+	return r.run(ctx, userID, sessionID, message, runOpts...)
+}
 
+func (r *runner) run(
+	ctx context.Context,
+	userID string,
+	sessionID string,
+	message model.Message,
+	runOpts ...agent.RunOption,
+) (out <-chan *event.Event, err error) {
 	requestStartedAt := time.Now().UTC()
 	if message.Role == "" && model.HasPayload(message) {
 		log.WarnfContext(
