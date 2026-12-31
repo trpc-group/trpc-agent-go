@@ -2590,6 +2590,7 @@ billing := staticToolSet{
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
 - 整轮响应成功时，`message` 和 `reasoning` 可以省略 `id`，回放时不会补造 ID。省略 `message.status` 时，非流式记录保留原样，流式完成事件中的消息会补上 `completed`。显式提供的消息状态必须是 `completed`。
 - 推理和服务端工具搜索的状态不影响整轮成功判定，适配器会原样回放这些记录。服务端 `tool_search_output` 或对应的 `tool_search_call` 只要有一方状态非空且不是 `completed`，该结果就不能加载工具或替换已有的客户端绑定。工具搜索的状态为 `null` 或空字符串时，按省略状态处理。
+- 服务端搜索失败时，重复到达或先于调用到达的结果也不能替换客户端选定的工具。适配器在单次响应内优先按 `call_id` 匹配，结果先到时也会检查后续能与其配对的未完成调用。回放保留重复记录和到达顺序。
 - 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
 - 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
 - 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。

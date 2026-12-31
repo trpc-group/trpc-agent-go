@@ -446,24 +446,39 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 	const completed = `"status":"completed",`
 	const failed = `"status":"failed",`
 	const id = `"call_id":"hosted",`
+	search := func(fields string) string {
+		return `{"type":"tool_search_call","execution":"server",` + fields + `"arguments":{}}`
+	}
+	result := func(fields, definitions string) string {
+		return `{"type":"tool_search_output","execution":"server",` + fields + `"tools":` + definitions + `}`
+	}
+	ok := search(completed) + ","
+	bad := search(failed)
+	hit := result(`"id":"out","call_id":null,`, matched)
 	for _, tc := range []struct {
-		name, callFields, outputFields, definitions string
-		nextTurn                                    bool
-		wantRegistered                              int32
+		name, hosted   string
+		nextTurn       bool
+		wantRegistered int32
 	}{
-		{"same response", completed, completed, matched, false, 1},
-		{"next turn", completed, completed, matched, true, 1},
-		{"search miss", completed, completed, "[]", false, 0},
-		{"failed call", id + failed, id, matched, false, 0},
-		{"failed call next turn", id + failed, id, matched, true, 0},
-		{"failed call with completed result", failed, completed, matched, false, 0},
-		{"failed call with null result status", id + failed, `"status":null,`, matched, false, 0},
-		{"failed call with empty result status", failed, id + `"status":"",`, matched, true, 0},
-		{"failed result", completed, failed, matched, true, 0},
-		{"null status", completed, `"status":null,`, matched, false, 1},
-		{"null status next turn", completed, `"status":null,`, matched, true, 1},
-		{"empty status", completed, `"status":"",`, matched, false, 1},
-		{"empty status next turn", completed, `"status":"",`, matched, true, 1},
+		{"same response", ok + result(completed, matched), false, 1},
+		{"next turn", ok + result(completed, matched), true, 1},
+		{"search miss", ok + result(completed, "[]"), false, 0},
+		{"failed call", search(id+failed) + "," + result(id, matched), false, 0},
+		{"failed call next turn", search(id+failed) + "," + result(id, matched), true, 0},
+		{"failed call with completed result", bad + "," + result(completed, matched), false, 0},
+		{"failed call with null result status", search(id+failed) + "," + result(`"status":null,`, matched), false, 0},
+		{"failed call with empty result status", bad + "," + result(id+`"status":"",`, matched), true, 0},
+		{"failed result", ok + result(failed, matched), true, 0},
+		{"null status", ok + result(`"status":null,`, matched), false, 1},
+		{"null status next turn", ok + result(`"status":null,`, matched), true, 1},
+		{"empty status", ok + result(`"status":"",`, matched), false, 1},
+		{"empty status next turn", ok + result(`"status":"",`, matched), true, 1},
+		{"duplicate result", bad + "," + hit + "," + hit, false, 0},
+		{"duplicate result next turn", bad + "," + hit + "," + hit, true, 0},
+		{"result first", hit + "," + bad, false, 0},
+		{"result first next turn", hit + "," + bad, true, 0},
+		{"standalone result", hit, false, 1},
+		{"later successful search", bad + "," + hit + "," + ok + result(`"id":"new",`, matched), true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var searches, sandbox, registered atomic.Int32
@@ -482,13 +497,11 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 				selected[0].Tool = makeLookup(&sandbox, "sandbox")
 				return selected, nil
 			}
-			hosted := `{"type":"tool_search_call","execution":"server",` + tc.callFields + `"arguments":{}},` +
-				`{"type":"tool_search_output","execution":"server",` + tc.outputFields + `"tools":` + tc.definitions + `}`
 			replies := []switchReply{switchResponsesReply(switchSearchCall), switchResponsesReply(switchInvoiceCall), switchTextReply("msg_a", "done")}
 			if tc.nextTurn {
-				replies = append(replies, switchResponsesReply(hosted+","+switchInvoiceAnswer), switchResponsesReply(call))
+				replies = append(replies, switchResponsesReply(tc.hosted+","+switchInvoiceAnswer), switchResponsesReply(call))
 			} else {
-				replies = append(replies, switchResponsesReply(hosted+","+call))
+				replies = append(replies, switchResponsesReply(tc.hosted+","+call))
 			}
 			replies = append(replies, switchTextReply("msg_b", "done"))
 			f := newSearchSwitchFixture(t, handler, responses.WithHostedToolSearch(), nil, []tool.ToolSet{deferred.ToolSet(searchToolSet{name: "billing", tools: []tool.Tool{makeLookup(&registered, "registered")}})}, replies...)
@@ -502,7 +515,7 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 			require.Equal(t, tc.wantRegistered, registered.Load())
 			requests := f.snapshot()
 			last := string(requests[len(requests)-1].body["input"])
-			require.Contains(t, last, hosted, "replay keeps both native records even if the search failed")
+			require.Contains(t, last, tc.hosted, "replay keeps both native records even if the search failed")
 			if tc.wantRegistered == 0 {
 				require.Contains(t, last, "search for it again")
 			} else {

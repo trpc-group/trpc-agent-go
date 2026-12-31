@@ -254,11 +254,8 @@ every definition up front. It is opt-in and requires a model that supports
   successful response. Both records replay unchanged. A non-empty status
   other than `completed` on either record prevents the result from loading
   tools or replacing a client binding. A null or empty status has the same
-  effect as omitting it. Within a response, the adapter matches
-  `call_id` first. If either ID is missing, it uses the earliest unmatched
-  compatible call before the result. A standalone result uses its own
-  status. Client searches and local function calls still reject non-empty
-  statuses other than `completed`.
+  effect as omitting it. Client searches and local function calls still
+  reject non-empty statuses other than `completed`.
 - `WithClientToolSearch(handler)` leaves deferred tools out of the request and
   adds a client `tool_search` tool whose arguments have a `query` string. When
   the model searches, `handler` returns tool entries to load and execute. It
@@ -542,6 +539,16 @@ same function (namespace and name) supersedes its earlier client
 selection. Later calls in that response and subsequent turns use the current
 registered tool. An empty result or a result for another function preserves
 the previous binding.
+
+Within one response, the adapter pairs matching `call_id` values first.
+If either side lacks one, it uses the earliest compatible preceding call.
+A result with no such call keeps its own status unless a compatible
+unfinished call arrives later. A repeated result cannot consume a second
+call or revive a failed search. The adapter recognizes repeats by
+`call_id`, then by the output item's `id`. With neither ID, identical
+records count as repeats until another unmatched server search begins.
+These checks only affect local tool loading and binding. Replay includes
+all records in their original order.
 
 #### Semantic search handler
 

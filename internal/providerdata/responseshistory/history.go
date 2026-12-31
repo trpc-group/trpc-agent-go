@@ -204,8 +204,8 @@ func (item *Item) validateToolSearch() error {
 // FilterHostedSearchTools clears Tools in place for results of unfinished
 // server calls after the individual items of one response have been read.
 // Raw records remain intact for replay.
-// Match call IDs first. If either ID is missing, take the earliest compatible
-// preceding call. Standalone results retain their own status semantics.
+// Exact call IDs take precedence. Without an exact match, repeated or
+// out-of-order results cannot establish that a failed search succeeded.
 func FilterHostedSearchTools(items []Item) {
 	// Reserve exact matches before pairing records that omit a call ID.
 	unfinished := make(map[string]bool)
@@ -233,9 +233,11 @@ func FilterHostedSearchTools(items []Item) {
 }
 
 func filterHostedResults(items []Item, unfinished, outputs map[string]bool) {
-	// A result with a different explicit ID can only consume an anonymous
-	// call. Keep both queues in response order for results without an ID.
-	var named, anonymous []int
+	// A repeated output must not consume another call. Keep the decision
+	// separate from the raw items so replay retains their arrival order.
+	calls := unmatchedHostedCalls(items, outputs)
+	seen := make(map[hostedResultKey]bool)
+	lastCall := -1
 	for i := range items {
 		item := &items[i]
 		if item.Execution != "server" {
@@ -243,25 +245,89 @@ func filterHostedResults(items []Item, unfinished, outputs map[string]bool) {
 		}
 		switch item.Type {
 		case ToolSearchCall:
-			if item.CallID == "" {
-				anonymous = append(anonymous, i)
-			} else if !outputs[item.CallID] {
-				named = append(named, i)
+			if item.CallID == "" || !outputs[item.CallID] {
+				lastCall = i
 			}
 		case ToolSearchOutput:
 			blocked, exact := unfinished[item.CallID]
-			if item.CallID == "" && len(named) > 0 && (len(anonymous) == 0 || named[0] < anonymous[0]) {
-				blocked = items[named[0]].hasUnfinishedStatus()
-				named = named[1:]
-			} else if !exact && len(anonymous) > 0 {
-				blocked = items[anonymous[0]].hasUnfinishedStatus()
-				anonymous = anonymous[1:]
+			if !exact {
+				key := item.hostedResultKey(lastCall)
+				if prior, repeated := seen[key]; repeated {
+					blocked = prior
+				} else if call := calls.takeBefore(i, item.CallID); call >= 0 {
+					blocked = items[call].hasUnfinishedStatus()
+					seen[key] = blocked
+				} else {
+					// An early result is unsafe if a compatible unfinished
+					// call arrives later. Its own result may still arrive.
+					blocked = calls.lastAnonymousFailure > i || item.CallID == "" && calls.lastFailure > i
+				}
 			}
 			if blocked {
 				item.Tools = nil
 			}
 		}
 	}
+}
+
+type hostedCalls struct {
+	named, anonymous                  []int
+	lastFailure, lastAnonymousFailure int
+}
+
+func unmatchedHostedCalls(items []Item, outputs map[string]bool) hostedCalls {
+	var calls hostedCalls
+	for i := range items {
+		item := &items[i]
+		if item.Type != ToolSearchCall || item.Execution != "server" {
+			continue
+		}
+		if item.CallID == "" {
+			calls.anonymous = append(calls.anonymous, i)
+			if item.hasUnfinishedStatus() {
+				calls.lastAnonymousFailure = i
+			}
+		} else if !outputs[item.CallID] {
+			calls.named = append(calls.named, i)
+		} else {
+			continue
+		}
+		if item.hasUnfinishedStatus() {
+			calls.lastFailure = i
+		}
+	}
+	return calls
+}
+
+// takeBefore consumes the earliest compatible preceding call, if any.
+func (c *hostedCalls) takeBefore(i int, callID string) int {
+	if callID == "" && len(c.named) > 0 && c.named[0] < i && (len(c.anonymous) == 0 || c.named[0] < c.anonymous[0]) {
+		call := c.named[0]
+		c.named = c.named[1:]
+		return call
+	}
+	if len(c.anonymous) > 0 && c.anonymous[0] < i {
+		call := c.anonymous[0]
+		c.anonymous = c.anonymous[1:]
+		return call
+	}
+	return -1
+}
+
+type hostedResultKey struct {
+	callID, id, raw string
+	after           int
+}
+
+func (item *Item) hostedResultKey(lastCall int) hostedResultKey {
+	if item.CallID != "" {
+		return hostedResultKey{callID: item.CallID}
+	}
+	if item.ID != "" {
+		return hostedResultKey{id: item.ID}
+	}
+	// Without either ID, identical output may be fresh after a new call.
+	return hostedResultKey{raw: string(item.Raw), after: lastCall}
 }
 
 // FunctionArguments decodes the JSON string carried by a native function call.

@@ -172,3 +172,29 @@ func TestHostedSearchCallStatusIsScopedToOneResponse(t *testing.T) {
 	require.True(t, history.loaded[wireFunction{name: "usable"}])
 	require.True(t, history.loaded[wireFunction{name: "later"}])
 }
+
+func TestStreamHostedSearchFailedCallWithRepeatedOrEarlyResult(t *testing.T) {
+	const call = `{"type":"tool_search_call","execution":"server","status":"failed","call_id":null}`
+	const result = `{"type":"tool_search_output","execution":"server","id":"out","call_id":null,"tools":[{"type":"function","name":"partial"}]}`
+	const callDone = `{"type":"response.output_item.done","output_index":0,"item":` + call + `}`
+	const resultDone = `{"type":"response.output_item.done","output_index":1,"item":` + result + `}`
+	const terminal = `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + call + "," + result + `]}}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{"duplicate", []string{callDone, resultDone, resultDone, terminal}, call + "," + result + "," + result},
+		{"result first", []string{resultDone, callDone, terminal}, result + "," + call},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectStream(t, tc.events...)
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			msg := got[0].Choices[0].Message
+			require.JSONEq(t, "["+tc.want+"]", string(msg.ProviderData.Payload))
+			history := scanToolSearchHistory([]model.Message{msg})
+			require.False(t, history.loaded[wireFunction{name: "partial"}])
+		})
+	}
+}

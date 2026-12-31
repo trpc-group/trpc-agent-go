@@ -11,6 +11,7 @@ package responseshistory
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -153,4 +154,46 @@ func TestHostedSearchReservesExactMatchesBeforeUsingOrder(t *testing.T) {
 	require.Len(t, items[4].Tools, 1)
 	require.Empty(t, items[5].Tools)
 	require.Len(t, items[6].Tools, 1)
+}
+
+func TestHostedSearchRepeatedAndEarlyResults(t *testing.T) {
+	const failed = `{"type":"tool_search_call","execution":"server","status":"failed"}`
+	const named = `{"type":"tool_search_call","execution":"server","status":"in_progress","call_id":"a"}`
+	const success = `{"type":"tool_search_call","execution":"server","status":"completed"}`
+	const result = `{"type":"tool_search_output","execution":"server","tools":[{"name":"partial"}]}`
+	const identified = `{"type":"tool_search_output","execution":"server","id":"out","tools":[{"name":"partial"}]}`
+	const repeated = `{"type":"tool_search_output","execution":"server","id":"out","status":"completed","tools":[{"name":"partial"}]}`
+	const other = `{"type":"tool_search_output","execution":"server","call_id":"b","tools":[{"name":"other"}]}`
+	for _, tc := range []struct {
+		name  string
+		items []string
+		want  []int
+	}{
+		{"no IDs", []string{failed, result, result}, []int{0, 0}},
+		{"anonymous duplicate while another call is pending", []string{failed, success, result, result, other}, []int{0, 0, 1}},
+		{"fresh call with identical payload", []string{failed, result, success, result}, []int{0, 1}},
+		{"early result must not steal a failure", []string{other, failed, result}, []int{0, 0}},
+		{"same output ID", []string{failed, identified, repeated}, []int{0, 0}},
+		{"duplicate before another result", []string{failed, success, identified, repeated, other}, []int{0, 0, 1}},
+		{"result before call", []string{result, failed}, []int{0}},
+		{"early duplicate", []string{identified, failed, repeated}, []int{0, 0}},
+		{"result alone has ID", []string{other, failed}, []int{0}},
+		{"call alone has ID", []string{result, named}, []int{0}},
+		{"different call IDs", []string{other, named}, []int{1}},
+		{"separate success", []string{identified, failed, success, repeated, other}, []int{0, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, err := ReadCompletedWithToolSearch(json.RawMessage("[" + strings.Join(tc.items, ",") + "]"))
+			require.NoError(t, err)
+			require.Len(t, items, len(tc.items))
+			var got []int
+			for i, item := range items {
+				require.Equal(t, tc.items[i], string(item.Raw))
+				if item.Type == ToolSearchOutput {
+					got = append(got, len(item.Tools))
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
