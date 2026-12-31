@@ -1221,3 +1221,224 @@ func TestRunner_DeduperWaitAndContextReadyTogether(t *testing.T) {
 		})
 	}
 }
+
+// TestRunner_DirectAppenderDeadlineFallbackAndBoundaries verifies that
+// attachSessionAppenderWithDeduper uses a single bounded WithoutCancel context
+// when a direct tool-result caller (such as AgentTool) encounters
+// DeadlineExceeded before acquiring deduper ownership, while preserving:
+//   - no write on explicit context.Canceled,
+//   - no duplicate write when already persisted or when an in-flight write succeeds,
+//   - takeover persistence when an in-flight write fails,
+//   - no second budget allocation for Flow fallback calls carrying WithDedupeKey.
+func TestRunner_DirectAppenderDeadlineFallbackAndBoundaries(t *testing.T) {
+	newToolEvent := func(invID, id string) *event.Event {
+		e := event.NewResponseEvent(invID, "child", &model.Response{
+			Object:  model.ObjectTypeToolResponse,
+			Done:    true,
+			Choices: []model.Choice{{Message: model.NewToolMessage("call-1", "work", "answer")}},
+		})
+		e.ID = id
+		return e
+	}
+
+	expiredDeadlineCtx := func() (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		return ctx, cancel
+	}
+
+	t.Run("deadline_first_write_uses_live_context", func(t *testing.T) {
+		var appends, expired int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(c context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				if c.Err() != nil {
+					expired++
+				}
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		ctx, cancel := expiredDeadlineCtx()
+		defer cancel()
+		evt := newToolEvent(inv.InvocationID, "tool-deadline-1")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Equal(t, 1, appends)
+		require.Zero(t, expired)
+		require.True(t, d.isToolResultPersisted("tool-deadline-1"))
+	})
+
+	t.Run("explicit_cancel_skips_write", func(t *testing.T) {
+		var appends int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(_ context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		evt := newToolEvent(inv.InvocationID, "tool-cancel-1")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, appends)
+		require.False(t, d.isToolResultPersisted("tool-cancel-1"))
+	})
+
+	t.Run("already_persisted_skips_duplicate", func(t *testing.T) {
+		var appends int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(_ context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		rec, status := d.startInNamespace(context.Background(), true, "tool-dup-1")
+		require.Equal(t, persistenceStartAcquired, status)
+		d.finishInNamespace(true, "tool-dup-1", rec, true)
+
+		ctx, cancel := expiredDeadlineCtx()
+		defer cancel()
+		evt := newToolEvent(inv.InvocationID, "tool-dup-1")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Zero(t, appends)
+	})
+
+	t.Run("in_flight_succeeds_no_duplicate", func(t *testing.T) {
+		var appends int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(_ context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		rec, status := d.startInNamespace(context.Background(), true, "tool-inflight-ok")
+		require.Equal(t, persistenceStartAcquired, status)
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			d.finishInNamespace(true, "tool-inflight-ok", rec, true)
+		}()
+
+		ctx, cancel := expiredDeadlineCtx()
+		defer cancel()
+		evt := newToolEvent(inv.InvocationID, "tool-inflight-ok")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Zero(t, appends)
+	})
+
+	t.Run("in_flight_fails_takes_over_with_live_context", func(t *testing.T) {
+		var appends, expired int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(c context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				if c.Err() != nil {
+					expired++
+				}
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		rec, status := d.startInNamespace(context.Background(), true, "tool-inflight-fail")
+		require.Equal(t, persistenceStartAcquired, status)
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			d.finishInNamespace(true, "tool-inflight-fail", rec, false)
+		}()
+
+		ctx, cancel := expiredDeadlineCtx()
+		defer cancel()
+		evt := newToolEvent(inv.InvocationID, "tool-inflight-fail")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Equal(t, 1, appends)
+		require.Zero(t, expired)
+		require.True(t, d.isToolResultPersisted("tool-inflight-fail"))
+	})
+
+	t.Run("flow_fallback_with_dedupe_key_does_not_reallocate_budget", func(t *testing.T) {
+		var appends int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(_ context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		ctx, cancel := expiredDeadlineCtx()
+		defer cancel()
+		ctx = appender.WithDedupeKey(ctx, inv, "tool-flow-budget")
+		evt := newToolEvent(inv.InvocationID, "tool-flow-budget")
+		attached, err := appender.Invoke(ctx, inv, evt)
+		require.True(t, attached)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Zero(t, appends)
+		require.False(t, d.isToolResultPersisted("tool-flow-budget"))
+	})
+
+	t.Run("nil_deduper_passes_through", func(t *testing.T) {
+		var appends int
+		svc := &ctxCheckingSessionService{
+			Service: &mockSessionService{},
+			onAppend: func(_ context.Context, _ *session.Session, _ *event.Event, next func() error) error {
+				appends++
+				return next()
+			},
+		}
+		r := &runner{sessionService: svc}
+		sess := session.NewSession("app", "u", "s")
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		r.attachSessionAppenderWithDeduper(inv, sess, nil)
+
+		evt := newToolEvent(inv.InvocationID, "tool-nil-deduper")
+		attached, err := appender.Invoke(context.Background(), inv, evt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Equal(t, 1, appends)
+	})
+}

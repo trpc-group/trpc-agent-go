@@ -130,20 +130,23 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		// Strip the internal dedupe key before passing ctx to storage services
 		// or user AppendEventHooks so nested Runs never inherit outer keys.
 		ctx = appender.WithoutDedupeKey(ctx)
+		ctx, cancel, record, status := startAppenderPersistence(
+			ctx, deduper, isToolResult, dedupeKey, eventID,
+		)
+		if cancel != nil {
+			defer cancel()
+		}
+		switch status {
+		case persistenceStartAlreadyPersisted:
+			return nil
+		case persistenceStartContextDone:
+			return ctx.Err()
+		}
 		persisted := false
-		if deduper != nil && eventID != "" {
-			record, status := deduper.startInNamespace(ctx, isToolResult, eventID)
-			switch status {
-			case persistenceStartAlreadyPersisted:
-				return nil
-			case persistenceStartContextDone:
-				return ctx.Err()
-			}
-			if record != nil {
-				defer func() {
-					deduper.finishInNamespace(isToolResult, eventID, record, persisted)
-				}()
-			}
+		if record != nil {
+			defer func() {
+				deduper.finishInNamespace(isToolResult, eventID, record, persisted)
+			}()
 		}
 		persistSession, ok := sessionroute.RouteEvent(invocation, e)
 		if !ok || persistSession == nil {
@@ -160,6 +163,38 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		persisted = err == nil
 		return err
 	})
+}
+
+// startAppenderPersistence acquires deduplication ownership for an appender
+// write. When a direct tool-result caller (such as AgentTool or
+// dynamicworkflow, which does not carry a Flow fallback dedupe key) hits
+// context.DeadlineExceeded before acquiring ownership, it retries once with a
+// single bounded WithoutCancel budget so already-completed tool results still
+// persist while explicit cancellations, already-persisted duplicates, and
+// Flow fallback calls that already allocated a budget are preserved unchanged.
+func startAppenderPersistence(
+	ctx context.Context,
+	deduper *eventPersistenceDeduper,
+	isToolResult bool,
+	dedupeKey string,
+	eventID string,
+) (context.Context, context.CancelFunc, *eventPersistenceRecord, persistenceStartStatus) {
+	if deduper == nil || eventID == "" {
+		return ctx, nil, nil, persistenceStartAcquired
+	}
+	record, status := deduper.startInNamespace(ctx, isToolResult, eventID)
+	if status == persistenceStartContextDone &&
+		isToolResult &&
+		dedupeKey == "" &&
+		errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		persistCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx),
+			deadlineToolPersistTimeout,
+		)
+		record, status = deduper.startInNamespace(persistCtx, isToolResult, eventID)
+		return persistCtx, cancel, record, status
+	}
+	return ctx, nil, record, status
 }
 
 func notifyEventCompletion(

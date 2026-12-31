@@ -2136,3 +2136,129 @@ func TestRunner_ParallelPerCallDeadlineIsolatesSingleSiblingPanic(t *testing.T) 
 		})
 	}
 }
+
+type extChildDeadlineModel struct {
+	name  string
+	calls atomic.Int32
+}
+
+func (m *extChildDeadlineModel) Info() model.Info { return model.Info{Name: m.name} }
+
+func (m *extChildDeadlineModel) GenerateContent(
+	_ context.Context,
+	_ *model.Request,
+) (<-chan *model.Response, error) {
+	c := make(chan *model.Response, 1)
+	msg := model.NewAssistantMessage("done")
+	if m.calls.Add(1) == 1 {
+		msg = model.NewAssistantMessage("")
+		msg.ToolCalls = []model.ToolCall{{
+			ID:   m.name + "-id",
+			Type: "function",
+			Function: model.FunctionDefinitionParam{
+				Name:      "work-" + m.name,
+				Arguments: []byte("{}"),
+			},
+		}}
+	}
+	c <- &model.Response{
+		Object:  model.ObjectTypeChatCompletion,
+		Done:    true,
+		Choices: []model.Choice{{Message: msg}},
+	}
+	close(c)
+	return c, nil
+}
+
+// TestRunner_AgentToolChildDeadlinePersistsCompletedToolResult verifies that
+// when a parent Run stays healthy while a child AgentTool call has a shorter
+// independent deadline, and a slow append of the child's tool-call request
+// causes the child context to expire before AgentTool appends the already
+// completed child tool result, attachSessionAppenderWithDeduper still persists
+// the completed child tool result once with a live bounded context.
+func TestRunner_AgentToolChildDeadlinePersistsCompletedToolResult(t *testing.T) {
+	for _, mode := range []string{"fast", "subdeadline"} {
+		t.Run(mode, func(t *testing.T) {
+			var completed, delayed atomic.Bool
+			var childAttempts, childExpired atomic.Int32
+
+			work := function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+				completed.Store(ctx.Err() == nil)
+				return "answer", nil
+			}, function.WithName("work-child"), function.WithDescription("Child work"))
+			child := llmagent.New(
+				"child",
+				llmagent.WithModel(&extChildDeadlineModel{name: "child"}),
+				llmagent.WithTools([]tool.Tool{work}),
+			)
+			at := agenttool.NewTool(child)
+			delegate := function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+				subCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+				defer cancel()
+				_, err := at.Call(subCtx, []byte("{}"))
+				return "delegated", err
+			}, function.WithName("work-root"), function.WithDescription("Delegate to child"))
+			root := llmagent.New(
+				"root",
+				llmagent.WithModel(&extChildDeadlineModel{name: "root"}),
+				llmagent.WithTools([]tool.Tool{delegate}),
+			)
+
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				e := c.Event
+				if e.IsToolCallResponse() &&
+					len(e.Choices) > 0 &&
+					len(e.Choices[0].Message.ToolCalls) > 0 &&
+					e.Choices[0].Message.ToolCalls[0].ID == "child-id" &&
+					mode == "subdeadline" {
+					err := next()
+					<-c.Context.Done()
+					delayed.Store(errors.Is(c.Context.Err(), context.DeadlineExceeded))
+					return err
+				}
+				if e.IsToolResultResponse() &&
+					len(e.Choices) > 0 &&
+					e.Choices[0].Message.ToolID == "child-id" {
+					childAttempts.Add(1)
+					if c.Context.Err() != nil {
+						childExpired.Add(1)
+						return c.Context.Err()
+					}
+				}
+				return next()
+			}))
+			defer svc.Close()
+
+			r := runner.NewRunner("app-r12-child", root, runner.WithSessionService(svc))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			for range ch {
+			}
+			require.NoError(t, ctx.Err())
+
+			sess, err := svc.GetSession(ctx, session.Key{
+				AppName:   "app-r12-child",
+				UserID:    "u",
+				SessionID: "s",
+			})
+			require.NoError(t, err)
+
+			stored := map[string]int{}
+			for _, e := range sess.GetEvents() {
+				if e.IsToolResultResponse() && len(e.Choices) > 0 {
+					stored[e.Choices[0].Message.ToolID]++
+				}
+			}
+			require.Equal(t, mode == "subdeadline", delayed.Load())
+			require.True(t, completed.Load())
+			require.EqualValues(t, 1, childAttempts.Load())
+			require.Zero(t, childExpired.Load())
+			require.Equal(t, 1, stored["root-id"])
+			require.Equal(t, 1, stored["child-id"])
+		})
+	}
+}
