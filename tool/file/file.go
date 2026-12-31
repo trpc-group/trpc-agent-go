@@ -37,6 +37,13 @@ const (
 	defaultCreateFileMode = os.FileMode(0644)
 	// defaultMaxFileSize is the default maximum file size to read, which is 1MB.
 	defaultMaxFileSize = 1024 * 1024
+	// defaultMaxLinesPerRead caps unranged read_file calls (when num_lines is
+	// omitted) so large log or data files do not dump tens of thousands of tokens
+	// into the model context in a single call.
+	defaultMaxLinesPerRead = 100
+	// defaultMaxMatchesPerFile caps search_content matches returned per file so
+	// broad patterns on large log files stay bounded.
+	defaultMaxMatchesPerFile = 40
 	// missingFileHintMaxEntries limits how many top-level entries are
 	// suggested when a requested file is missing.
 	missingFileHintMaxEntries = 6
@@ -155,6 +162,22 @@ func WithMaxFileSize(s int64) Option {
 	}
 }
 
+// WithMaxLinesPerRead sets the default maximum number of lines returned by
+// read_file when num_lines is omitted. Pass <= 0 to disable line truncation.
+func WithMaxLinesPerRead(maxLines int) Option {
+	return func(f *fileToolSet) {
+		f.maxLinesPerRead = maxLines
+	}
+}
+
+// WithMaxMatchesPerFile sets the maximum number of regex line matches returned
+// per file by search_content. Pass <= 0 to disable per-file match capping.
+func WithMaxMatchesPerFile(maxMatches int) Option {
+	return func(f *fileToolSet) {
+		f.maxMatchesPerFile = maxMatches
+	}
+}
+
 // WithReadOnlyDirs allows read_file and read_multiple_files to read absolute
 // paths under the given directories. It does not expand write, replace, list,
 // or search permissions.
@@ -186,6 +209,9 @@ type fileToolSet struct {
 	createDirMode            os.FileMode
 	createFileMode           os.FileMode
 	maxFileSize              int64
+	maxLinesPerRead          int
+	maxMatchesPerFile        int
+	engineV2                 bool
 	tools                    []tool.Tool
 	name                     string
 }
@@ -222,6 +248,8 @@ func NewToolSet(opts ...Option) (tool.ToolSet, error) {
 		createDirMode:            defaultCreateDirMode,
 		createFileMode:           defaultCreateFileMode,
 		maxFileSize:              defaultMaxFileSize,
+		maxLinesPerRead:          defaultMaxLinesPerRead,
+		maxMatchesPerFile:        defaultMaxMatchesPerFile,
 		name:                     "file",
 	}
 	// Apply user-provided options.
@@ -510,6 +538,9 @@ func (f *fileToolSet) matchFiles(
 	if pattern == "" {
 		return nil, errors.New("pattern cannot be empty")
 	}
+	if f != nil && f.engineV2 {
+		return f.matchFilesV2(targetPath, pattern, caseSensitive)
+	}
 	opts := []doublestar.GlobOption{}
 	if !caseSensitive {
 		opts = append(opts, doublestar.WithCaseInsensitive())
@@ -525,6 +556,10 @@ func (f *fileToolSet) matchFiles(
 	files := matches[:0]
 	for _, match := range matches {
 		if match == "" || match == "." || match == ".." {
+			continue
+		}
+		slashed := filepath.ToSlash(match)
+		if isGitPath(slashed) {
 			continue
 		}
 		files = append(files, match)
