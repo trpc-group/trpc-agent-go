@@ -442,16 +442,28 @@ func TestRunnerClientToolSearchReplacementAcrossModelSwitch(t *testing.T) {
 
 func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 	const call = `{"type":"function_call","call_id":"target-call","namespace":"billing","name":"lookup","arguments":"{}"}`
-	const search = `{"type":"tool_search_call","execution":"server","status":"completed","arguments":{}},`
 	const matched = `[{"type":"namespace","name":"billing","tools":[{"type":"function","name":"lookup"}]}]`
+	const completed = `"status":"completed",`
+	const failed = `"status":"failed",`
+	const id = `"call_id":"hosted",`
 	for _, tc := range []struct {
-		name, definitions string
-		nextTurn          bool
-		wantRegistered    int32
+		name, callFields, outputFields, definitions string
+		nextTurn                                    bool
+		wantRegistered                              int32
 	}{
-		{"same response", matched, false, 1},
-		{"next turn", matched, true, 1},
-		{"search miss", "[]", false, 0},
+		{"same response", completed, completed, matched, false, 1},
+		{"next turn", completed, completed, matched, true, 1},
+		{"search miss", completed, completed, "[]", false, 0},
+		{"failed call", id + failed, id, matched, false, 0},
+		{"failed call next turn", id + failed, id, matched, true, 0},
+		{"failed call with completed result", failed, completed, matched, false, 0},
+		{"failed call with null result status", id + failed, `"status":null,`, matched, false, 0},
+		{"failed call with empty result status", failed, id + `"status":"",`, matched, true, 0},
+		{"failed result", completed, failed, matched, true, 0},
+		{"null status", completed, `"status":null,`, matched, false, 1},
+		{"null status next turn", completed, `"status":null,`, matched, true, 1},
+		{"empty status", completed, `"status":"",`, matched, false, 1},
+		{"empty status next turn", completed, `"status":"",`, matched, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var searches, sandbox, registered atomic.Int32
@@ -470,7 +482,8 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 				selected[0].Tool = makeLookup(&sandbox, "sandbox")
 				return selected, nil
 			}
-			hosted := search + `{"type":"tool_search_output","execution":"server","status":"completed","tools":` + tc.definitions + `}`
+			hosted := `{"type":"tool_search_call","execution":"server",` + tc.callFields + `"arguments":{}},` +
+				`{"type":"tool_search_output","execution":"server",` + tc.outputFields + `"tools":` + tc.definitions + `}`
 			replies := []switchReply{switchResponsesReply(switchSearchCall), switchResponsesReply(switchInvoiceCall), switchTextReply("msg_a", "done")}
 			if tc.nextTurn {
 				replies = append(replies, switchResponsesReply(hosted+","+switchInvoiceAnswer), switchResponsesReply(call))
@@ -489,6 +502,7 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 			require.Equal(t, tc.wantRegistered, registered.Load())
 			requests := f.snapshot()
 			last := string(requests[len(requests)-1].body["input"])
+			require.Contains(t, last, hosted, "replay keeps both native records even if the search failed")
 			if tc.wantRegistered == 0 {
 				require.Contains(t, last, "search for it again")
 			} else {

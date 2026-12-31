@@ -40,6 +40,7 @@ func readOutputItems(payload json.RawMessage) ([]nativeItem, error) {
 		}
 		items[i] = item
 	}
+	responseshistory.FilterHostedSearchTools(items)
 	return items, nil
 }
 

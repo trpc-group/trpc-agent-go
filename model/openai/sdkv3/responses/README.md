@@ -251,10 +251,14 @@ every definition up front. It is opt-in and requires a model that supports
   and adds `{"type":"tool_search"}`. The API searches and loads tools inside
   the same response, which stays `Done`. A server `tool_search_call` or
   `tool_search_output` can report a failure or an intermediate status in a
-  successful response. Both records replay unchanged. Only outputs with
-  `status: "completed"` or an omitted status can load tools or replace a
-  client binding. Client searches and local function calls still reject
-  non-empty statuses other than `completed`.
+  successful response. Both records replay unchanged. A non-empty status
+  other than `completed` on either record prevents the result from loading
+  tools or replacing a client binding. A null or empty status has the same
+  effect as omitting it. Within a response, the adapter matches
+  `call_id` first. If either ID is missing, it uses the earliest unmatched
+  compatible call before the result. A standalone result uses its own
+  status. Client searches and local function calls still reject non-empty
+  statuses other than `completed`.
 - `WithClientToolSearch(handler)` leaves deferred tools out of the request and
   adds a client `tool_search` tool whose arguments have a `query` string. When
   the model searches, `handler` returns tool entries to load and execute. It
@@ -532,8 +536,9 @@ To let the model continue without the tools, return an empty result instead
 of an error. Canceling the run context stops the search without an output or a
 search error. The handler may be called concurrently for different requests.
 
-When switching from client search to hosted search on a different configured model, a hosted result that explicitly
-lists the same function (namespace and name) supersedes its earlier client
+When switching from client search to hosted search on a different configured
+model, a [usable hosted result](#tool-search) that explicitly lists the
+same function (namespace and name) supersedes its earlier client
 selection. Later calls in that response and subsequent turns use the current
 registered tool. An empty result or a result for another function preserves
 the previous binding.
@@ -1121,8 +1126,9 @@ that validate arguments before running tool callbacks. Older workers may
 run callbacks or execute tools with malformed arguments. Before a full
 rollback, let compatible workers finish processing these calls.
 
-This adapter requires a root module version containing `Message.ProviderData` and
-`Info.ProviderDataProtocol`. Tool search additionally requires a root version
+This adapter requires a root module version containing `Message.ProviderData`,
+`Info.ProviderDataProtocol` and the shared history reader's
+`responseshistory.FilterHostedSearchTools`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
 and `tool.ToolSetDescriber`. The keyword handler uses the shared lexical scoring
 package `internal/toolsearch/lexical` from the root module. The examples above also

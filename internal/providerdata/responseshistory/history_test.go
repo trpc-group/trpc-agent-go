@@ -101,8 +101,8 @@ func TestHostedSearchOnlyExposesToolsFromUsableResults(t *testing.T) {
 		{`"status":"failed",`, 0},
 		{`"status":"in_progress",`, 0},
 		{`"status":"vendor_status",`, 0},
-		{`"status":null,`, 0},
-		{`"status":"",`, 0},
+		{`"status":null,`, 1},
+		{`"status":"",`, 1},
 	} {
 		raw := `{"type":"tool_search_output","execution":"server",` + tc.status + `"tools":[{"type":"function","name":"lookup"}]}`
 		item, err := ReadCompletedItem(json.RawMessage(raw))
@@ -110,4 +110,47 @@ func TestHostedSearchOnlyExposesToolsFromUsableResults(t *testing.T) {
 		require.Equal(t, raw, string(item.Raw))
 		require.Len(t, item.Tools, tc.count, raw)
 	}
+}
+
+func TestHostedSearchCallsLimitOnlyTheirOwnResults(t *testing.T) {
+	const definitions = `"tools":[{"type":"function","name":"lookup"}]`
+	const payload = `[
+		{"type":"tool_search_call","execution":"server","call_id":"bad","status":"in_progress"},
+		{"type":"tool_search_call","execution":"server","call_id":"ok","status":null},
+		{"type":"tool_search_output","execution":"server","call_id":"ok",` + definitions + `},
+		{"type":"tool_search_output","execution":"server","call_id":"bad","status":"completed",` + definitions + `},
+		{"type":"tool_search_call","execution":"server","call_id":null,"status":"failed"},
+		{"type":"tool_search_call","execution":"client","call_id":"bad","arguments":{}},
+		{"type":"tool_search_call","execution":"server","status":""},
+		{"type":"tool_search_output","execution":"server",` + definitions + `},
+		{"type":"tool_search_output","execution":"server","call_id":null,` + definitions + `},
+		{"type":"tool_search_output","execution":"client","call_id":"bad",` + definitions + `}
+	]`
+	items, err := ReadCompletedWithToolSearch(json.RawMessage(payload))
+	require.NoError(t, err)
+	require.Len(t, items[2].Tools, 1)
+	require.Empty(t, items[3].Tools)
+	require.Empty(t, items[7].Tools)
+	require.Len(t, items[8].Tools, 1)
+	require.Len(t, items[9].Tools, 1)
+	require.Contains(t, string(items[3].Raw), definitions)
+	require.Contains(t, string(items[7].Raw), definitions)
+}
+
+func TestHostedSearchReservesExactMatchesBeforeUsingOrder(t *testing.T) {
+	const payload = `[
+		{"type":"tool_search_call","execution":"server","call_id":"exact","status":"failed"},
+		{"type":"tool_search_call","execution":"server","call_id":"other","status":"completed"},
+		{"type":"tool_search_call","execution":"server","status":"incomplete"},
+		{"type":"tool_search_output","execution":"server","call_id":"result","tools":[{"name":"partial"}]},
+		{"type":"tool_search_output","execution":"server","tools":[{"name":"usable"}]},
+		{"type":"tool_search_output","execution":"server","call_id":"exact","tools":[{"name":"failed"}]},
+		{"type":"tool_search_output","execution":"server","tools":[{"name":"standalone"}]}
+	]`
+	items, err := ReadCompletedWithToolSearch(json.RawMessage(payload))
+	require.NoError(t, err)
+	require.Empty(t, items[3].Tools)
+	require.Len(t, items[4].Tools, 1)
+	require.Empty(t, items[5].Tools)
+	require.Len(t, items[6].Tools, 1)
 }

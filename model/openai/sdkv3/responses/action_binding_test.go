@@ -151,3 +151,24 @@ func TestUnfinishedHostedResultDoesNotLoadToolsOrReplaceClientBindings(t *testin
 	require.Equal(t, "old", history.origins[wireFunction{name: "lookup"}])
 	require.False(t, history.loaded[wireFunction{name: "new_tool"}])
 }
+
+func TestHostedSearchCallStatusIsScopedToOneResponse(t *testing.T) {
+	first := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage(`[
+			{"type":"tool_search_call","execution":"server","call_id":"s","status":"failed"},
+			{"type":"future_item","status":{"opaque":true}},
+			{"type":"tool_search_call","execution":"server","status":"completed"},
+			{"type":"tool_search_output","execution":"server","status":null,"tools":[{"type":"function","name":"usable"}]},
+			{"type":"tool_search_output","execution":"server","call_id":"s","tools":[{"type":"function","name":"partial"}]}
+		]`),
+	}}
+	second := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage(`[
+			{"type":"tool_search_output","execution":"server","call_id":"s","status":"","tools":[{"type":"function","name":"later"}]}
+		]`),
+	}}
+	history := scanToolSearchHistory([]model.Message{first, second})
+	require.False(t, history.loaded[wireFunction{name: "partial"}])
+	require.True(t, history.loaded[wireFunction{name: "usable"}])
+	require.True(t, history.loaded[wireFunction{name: "later"}])
+}

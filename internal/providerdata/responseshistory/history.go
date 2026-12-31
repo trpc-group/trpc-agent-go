@@ -35,7 +35,8 @@ const (
 
 // Item exposes the fields used to interpret an output item. Raw retains the
 // original JSON, including fields that are only meaningful to the producer.
-// Tools excludes definitions from unfinished server search results.
+// Tools excludes definitions from unfinished server search results. Array
+// readers also check the status of the corresponding server search call.
 type Item struct {
 	Raw       json.RawMessage   `json:"-"`
 	Type      string            `json:"type"`
@@ -97,6 +98,7 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 		}
 		items[i] = item
 	}
+	FilterHostedSearchTools(items)
 	return items, nil
 }
 
@@ -126,6 +128,11 @@ func (item *Item) completedOrOmitted() bool {
 	return json.Unmarshal(item.Raw, &fields) == nil && fields.Status == nil
 }
 
+// Tools historically accept omitted, null and empty statuses.
+func (item *Item) hasUnfinishedStatus() bool {
+	return item.Status != "" && item.Status != "completed"
+}
+
 func (item *Item) statusError() error {
 	return fmt.Errorf("%s item %q has status %q, want completed", item.Type, item.ID, item.Status)
 }
@@ -148,7 +155,7 @@ func (item *Item) validate() error {
 			}
 		}
 	case FunctionCall:
-		if item.Status != "" && item.Status != "completed" {
+		if item.hasUnfinishedStatus() {
 			return item.statusError()
 		}
 		if strings.TrimSpace(item.CallID) == "" {
@@ -175,11 +182,11 @@ func (item *Item) validateToolSearch() error {
 	case "server":
 		// Replay the original record, but do not load partial definitions
 		// or let them supersede an existing client tool binding.
-		if item.Type == ToolSearchOutput && !item.completedOrOmitted() {
+		if item.Type == ToolSearchOutput && item.hasUnfinishedStatus() {
 			item.Tools = nil
 		}
 	case "client":
-		if item.Status != "" && item.Status != "completed" {
+		if item.hasUnfinishedStatus() {
 			return item.statusError()
 		}
 		if strings.TrimSpace(item.CallID) == "" {
@@ -192,6 +199,69 @@ func (item *Item) validateToolSearch() error {
 		return fmt.Errorf("%s item %q has unsupported execution %q", item.Type, item.ID, item.Execution)
 	}
 	return nil
+}
+
+// FilterHostedSearchTools clears Tools in place for results of unfinished
+// server calls after the individual items of one response have been read.
+// Raw records remain intact for replay.
+// Match call IDs first. If either ID is missing, take the earliest compatible
+// preceding call. Standalone results retain their own status semantics.
+func FilterHostedSearchTools(items []Item) {
+	// Reserve exact matches before pairing records that omit a call ID.
+	unfinished := make(map[string]bool)
+	outputs := make(map[string]bool)
+	var hasUnfinishedCall bool
+	for i := range items {
+		item := &items[i]
+		if item.Execution != "server" {
+			continue
+		}
+		switch item.Type {
+		case ToolSearchCall:
+			blocked := item.hasUnfinishedStatus()
+			hasUnfinishedCall = hasUnfinishedCall || blocked
+			if item.CallID != "" {
+				unfinished[item.CallID] = unfinished[item.CallID] || blocked
+			}
+		case ToolSearchOutput:
+			outputs[item.CallID] = true
+		}
+	}
+	if hasUnfinishedCall {
+		filterHostedResults(items, unfinished, outputs)
+	}
+}
+
+func filterHostedResults(items []Item, unfinished, outputs map[string]bool) {
+	// A result with a different explicit ID can only consume an anonymous
+	// call. Keep both queues in response order for results without an ID.
+	var named, anonymous []int
+	for i := range items {
+		item := &items[i]
+		if item.Execution != "server" {
+			continue
+		}
+		switch item.Type {
+		case ToolSearchCall:
+			if item.CallID == "" {
+				anonymous = append(anonymous, i)
+			} else if !outputs[item.CallID] {
+				named = append(named, i)
+			}
+		case ToolSearchOutput:
+			blocked, exact := unfinished[item.CallID]
+			if item.CallID == "" && len(named) > 0 && (len(anonymous) == 0 || named[0] < anonymous[0]) {
+				blocked = items[named[0]].hasUnfinishedStatus()
+				named = named[1:]
+			} else if !exact && len(anonymous) > 0 {
+				blocked = items[anonymous[0]].hasUnfinishedStatus()
+				anonymous = anonymous[1:]
+			}
+			if blocked {
+				item.Tools = nil
+			}
+		}
+	}
 }
 
 // FunctionArguments decodes the JSON string carried by a native function call.
