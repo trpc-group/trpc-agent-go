@@ -325,6 +325,54 @@ func TestToolPipePreservesToolPolicy(t *testing.T) {
 	}
 }
 
+func TestToolPipeSkipsProfiledFrameworkTools(t *testing.T) {
+	on, off := true, false
+	external := &mockNamedToolLike{
+		original: &mockStateDeltaTool{pipeTestTool("task")},
+		decl:     pipeTestTool("task").decl,
+	}
+	for _, tc := range []struct {
+		name     string
+		original tool.Tool
+		strict   *bool
+	}{
+		{"state delta", &mockStateDeltaTool{pipeTestTool("task")}, &on},
+		{"invocation state delta", &mockStateDeltaForInvocationTool{pipeTestTool("task")}, nil},
+		{"long running", &mockLongRunningTool{pipeTestTool("task")}, &off},
+		{"agent streaming", &mockFrameworkTool{pipeTestTool("task")}, &on},
+		{"external wrapper", external, &on},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decl := tc.original.Declaration()
+			decl.Strict = tc.strict
+			decl.OutputSchema = &tool.Schema{Type: "string"}
+			patch := *decl
+			patch.Strict = nil
+			patch.Description = "profile override"
+			member := itool.ApplyDeclarations([]tool.Tool{tc.original}, []tool.Declaration{patch})[0]
+			req := &model.Request{Tools: map[string]tool.Tool{"task": member}}
+			tp := New(WithToolNames("task"), WithMaxOutputBytes(1024))
+			ctx := context.Background()
+			bm, err := tp.beforeModel(ctx, &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			got := req.Tools["task"].Declaration()
+			require.Equal(t, patch.Description, got.Description)
+			require.Equal(t, tc.strict, got.Strict)
+			require.Equal(t, patch.OutputSchema, got.OutputSchema)
+			require.NotContains(t, got.InputSchema.Properties, "result_filter")
+
+			if bm != nil && bm.Context != nil {
+				ctx = bm.Context
+			}
+			result, err := tp.afterTool(ctx, &tool.AfterToolArgs{
+				ToolName: "task", Result: strings.Repeat("x", 2048),
+			})
+			require.NoError(t, err)
+			require.Nil(t, result, "framework results must bypass output limits")
+		})
+	}
+}
+
 func TestToolPipeMetadataOnlyTool(t *testing.T) {
 	original := &pipeMetadataTool{pipeTestTool("lookup")}
 	wrapped := newDeclaredCallableTool(original, original.decl)

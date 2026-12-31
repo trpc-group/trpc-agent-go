@@ -74,9 +74,10 @@ func newDeclaredCallableTool(inner tool.CallableTool, decl *tool.Declaration) to
 	return &base
 }
 
-// unwrapOriginal recursively unwraps tool wrappers that implement
-// Original() tool.Tool (e.g. NamedTool) to find the true underlying tool.
+// unwrapOriginal resolves framework wrappers, including profile declaration
+// overrides, and follows Original on third-party wrappers in the same chain.
 func unwrapOriginal(t tool.Tool) tool.Tool {
+	t = itool.ResolveSemantic(t)
 	type originator interface{ Original() tool.Tool }
 	if o, ok := t.(originator); ok {
 		return unwrapOriginal(o.Original())
@@ -171,7 +172,7 @@ func (t *declaredStreamableCallableTool) StreamableCall(ctx context.Context, jso
 // This is a CONSERVATIVE heuristic: matching tools are skipped even if
 // explicitly in the allowlist.
 //
-// This check uses the REAL underlying tool (unwrapped from NamedTool).
+// Check the underlying tool even when a profile overrides its declaration.
 func isFrameworkTool(t tool.Tool) bool {
 	real := unwrapOriginal(t)
 
