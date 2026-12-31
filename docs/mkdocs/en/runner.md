@@ -1778,6 +1778,12 @@ See runnable demos:
 
 **You MUST call `Close()` when the Runner is no longer needed to prevent goroutine leaks(`trpc-agent-go >= v0.5.0`).**
 
+Once `Close()` begins, runners created by `NewRunner` or
+`NewRunnerWithAgentFactory` reject new `Run` calls. They cancel registered
+runs and reject runs that are still preparing their invocation when those
+runs try to register. Startup callbacks that are already running can still
+finish after `Close()` returns.
+
 **Runner Only Closes Resources It Created**
 
 When a Runner is created without providing a Session Service, it automatically creates a default inmemory Session Service. This service starts background goroutines internally (for asynchronous summary processing, TTL-based session cleanup, etc.). **Runner only manages the lifecycle of this self-created inmemory Session Service.** If you provide your own Session Service via `WithSessionService()`, you are responsible for managing its lifecycle—Runner won't close it.

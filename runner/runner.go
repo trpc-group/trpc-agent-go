@@ -85,6 +85,7 @@ var (
 	ErrInvalidQueuedUserMessage = errors.New(
 		"runner: queued message must be a non-empty user message",
 	)
+	errRunnerClosed = errors.New("runner is closed")
 )
 
 // Option is a function that configures a Runner.
@@ -246,6 +247,8 @@ type Runner interface {
 	) (<-chan *event.Event, error)
 
 	// Close closes the runner and releases owned resources.
+	// A runner created by NewRunner or NewRunnerWithAgentFactory rejects new
+	// runs once shutdown begins.
 	// It's safe to call Close multiple times.
 	// Only resources created by the runner (not provided by user) will be closed.
 	Close() error
@@ -356,6 +359,7 @@ type runner struct {
 
 	runsMu sync.RWMutex
 	runs   map[string]*runHandle
+	closed bool
 }
 
 type runHandle struct {
@@ -508,7 +512,7 @@ func NewRunnerWithAgentFactory(
 func (r *runner) Close() error {
 	var closeErr error
 	r.closeOnce.Do(func() {
-		r.cancelAllRuns()
+		r.closeRuns()
 		if r.pluginManager != nil {
 			if err := r.pluginManager.Close(context.Background()); err != nil {
 				closeErr = err
@@ -526,8 +530,9 @@ func (r *runner) Close() error {
 	return closeErr
 }
 
-func (r *runner) cancelAllRuns() {
+func (r *runner) closeRuns() {
 	r.runsMu.Lock()
+	r.closed = true
 	if len(r.runs) == 0 {
 		r.runsMu.Unlock()
 		return
@@ -548,6 +553,22 @@ func (r *runner) cancelAllRuns() {
 
 // Run runs the agent.
 func (r *runner) Run(
+	ctx context.Context,
+	userID string,
+	sessionID string,
+	message model.Message,
+	runOpts ...agent.RunOption,
+) (<-chan *event.Event, error) {
+	r.runsMu.RLock()
+	closed := r.closed
+	r.runsMu.RUnlock()
+	if closed {
+		return nil, errRunnerClosed
+	}
+	return r.run(ctx, userID, sessionID, message, runOpts...)
+}
+
+func (r *runner) run(
 	ctx context.Context,
 	userID string,
 	sessionID string,
@@ -1156,6 +1177,9 @@ func (r *runner) registerRun(
 
 	r.runsMu.Lock()
 	defer r.runsMu.Unlock()
+	if r.closed {
+		return nil, errRunnerClosed
+	}
 	if r.runs == nil {
 		r.runs = make(map[string]*runHandle)
 	}

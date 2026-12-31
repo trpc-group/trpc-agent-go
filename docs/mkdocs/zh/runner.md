@@ -1676,6 +1676,11 @@ for range eventCh {
 
 **Runner 在不使用时必须调用 `Close()` 方法，否则会导致 goroutine 泄漏（要求 `trpc-agent-go >= v0.5.0`）。**
 
+对 `NewRunner` 或 `NewRunnerWithAgentFactory` 创建的 Runner，`Close()`
+开始后会拒绝新的 `Run` 调用，并取消已登记的运行。仍在准备 Invocation
+的运行会在尝试登记时收到错误。已经开始执行的启动回调仍可在 `Close()`
+返回后完成。
+
 **Runner 只关闭它自己创建的资源**
 
 当 Runner 创建时如果未提供 Session Service，会自动创建默认的 inmemory Session Service。该 Service 内部会启动后台 goroutines（用于异步处理 summary、基于 TTL 的会话清理等任务）。**Runner 只管理这个自己创建的 inmemory Session Service 的生命周期。** 如果你通过 `WithSessionService()` 提供了自己的 Session Service，你需要自己管理它的生命周期——Runner 不会关闭它。
