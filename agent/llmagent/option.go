@@ -433,6 +433,11 @@ type Options struct {
 	//   - > 0: the limit is enforced per invocation.
 	//   - <= 0: no limit is applied (default, preserves existing behavior).
 	MaxToolIterations int
+
+	// MaxToolCallsPerResponse is an optional upper bound on the number of tool
+	// calls accepted from one model response. Responses above the limit are
+	// rejected before tool execution. Non-positive values disable the limit.
+	MaxToolCallsPerResponse int
 	// llmCallLimitFinalizationInstruction enables proactive finalization at
 	// MaxLLMCalls when non-nil. An empty value selects the framework default.
 	llmCallLimitFinalizationInstruction *string
@@ -831,6 +836,15 @@ func WithMaxLLMCalls(limit int) Option {
 func WithMaxToolIterations(limit int) Option {
 	return func(opts *Options) {
 		opts.MaxToolIterations = limit
+	}
+}
+
+// WithMaxToolCallsPerResponse sets the optional upper bound on the number of
+// tool calls accepted from one model response. Non-positive values disable the
+// limit.
+func WithMaxToolCallsPerResponse(limit int) Option {
+	return func(opts *Options) {
+		opts.MaxToolCallsPerResponse = limit
 	}
 }
 

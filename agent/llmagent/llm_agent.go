@@ -1771,6 +1771,7 @@ func (a *LLMAgent) setupInvocation(invocation *agent.Invocation) {
 	// treat them as "no limit", preserving existing behavior.
 	invocation.MaxLLMCalls = a.option.MaxLLMCalls
 	invocation.MaxToolIterations = a.option.MaxToolIterations
+	invocation.MaxToolCallsPerResponse = a.option.MaxToolCallsPerResponse
 	calllimit.Configure(
 		invocation,
 		a.option.llmCallLimitFinalizationInstruction,
