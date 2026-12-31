@@ -1176,6 +1176,8 @@ func (s stubTool) Declaration() *tool.Declaration                { return s.decl
 type stubLogger struct {
 	errorfCalled bool
 	errorfMsg    string
+	warnfCalled  bool
+	warnfMsg     string
 }
 
 func (stubLogger) Debug(args ...any)                 {}
@@ -1183,8 +1185,11 @@ func (stubLogger) Debugf(format string, args ...any) {}
 func (stubLogger) Info(args ...any)                  {}
 func (stubLogger) Infof(format string, args ...any)  {}
 func (stubLogger) Warn(args ...any)                  {}
-func (stubLogger) Warnf(format string, args ...any)  {}
-func (stubLogger) Error(args ...any)                 {}
+func (l *stubLogger) Warnf(format string, args ...any) {
+	l.warnfCalled = true
+	l.warnfMsg = fmt.Sprintf(format, args...)
+}
+func (stubLogger) Error(args ...any) {}
 func (l *stubLogger) Errorf(format string, args ...any) {
 	l.errorfCalled = true
 	l.errorfMsg = fmt.Sprintf(format, args...)

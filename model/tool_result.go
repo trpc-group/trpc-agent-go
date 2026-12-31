@@ -33,5 +33,6 @@ package model
 // Provider-specific validation belongs to the adapter. Content bytes and
 // ContentRef values are passed through without network access, hydration, or
 // encoding changes. Chat Completions does not automatically inject this result
-// as a separate user message.
+// as a separate user message; its tool messages carry text only, so the Chat
+// Completions adapter keeps text parts and drops non-text parts with a warning.
 type ToolResultContent []ContentPart

@@ -506,8 +506,9 @@ Graph 工具返回 `InterruptError` 时，调用暂停等待恢复，`complete` 
 
 [Responses API](https://developers.openai.com/api/docs/guides/function-calling#formatting-results)
 支持在工具结果中返回图片，需配合支持此能力的适配器版本和模型服务。
-Chat Completions 请使用纯文本工具结果。默认流程中的图文混合结果会发送空回执，
-其中的文字和图片都不会传给模型，也不会自动转为 user message。
+Chat Completions 请使用纯文本工具结果。它的 tool 消息只接受文本：图文混合结果会
+按原顺序保留并发送文本 part，其他 part 会被丢弃并记录 warning，不会传给模型，
+也不会自动转为 user message。
 
 下面的工具按图片 ID 返回文字和图片；`loadPNG` 由业务实现，返回 PNG 原始字节。
 
