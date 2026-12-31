@@ -18,8 +18,8 @@ Model 模块具有以下核心特性：
 
 下面的 Agent 最多执行 5 轮工具调用。达到上限进入收尾时，Agent 会再请模型基于已有结果回答。如果模型仍提出工具调用，框架会拒绝执行。
 
-- 默认情况下，收尾请求不发送工具定义（`tools`）。
-- 开启此选项后，收尾请求按平时的规则生成 `tools`，并发送 `tool_choice: "none"`。保留工具定义有机会复用前面请求的提示词缓存。
+- **Responses API** 默认保留收尾请求按正常规则选出的工具定义，并发送 `tool_choice: "none"` 禁止调用。无需额外的模型选项。如果只有回放历史声明了工具，仍会发送 `"none"`。请求和历史都没有工具时省略 `tool_choice`。
+- **Chat Completions** 默认省略工具定义（`tools`）。下面的 `openai.WithPreserveToolsWhenDisabled(true)` 可保留定义，并发送 `tool_choice: "none"`，以便复用提示词缓存。
 
 请先验证模型和网关支持 `tool_choice: "none"`，再启用这个选项。
 
@@ -2354,6 +2354,132 @@ go run ./tools -streaming=false
 
 输入 `/exit` 结束对话。在 `tools` 中，于同一进程里分两轮提问，例如先说 `Calculate 123 * 456.`，再说 `Add 789 to that result.`。同一会话会保留第一轮结果供第二轮使用，进程退出后即丢弃。示例 README 给出了示意交互。
 
+<a id="audio-input-and-video-understanding"></a>
+
+### 音频输入和视频理解
+
+用户可以通过 `msg.AddAudioData(wavBytes, "wav")` 或 `msg.AddAudioFilePath(path)` 传入 WAV、MP3。
+普通工具按值返回 `model.ToolResultContent`，将音频放在 `ContentTypeAudio` 对应的 `Audio` 字段。
+两条路径都使用 `input_audio`。工具音频保留在原 `function_call_output` 内。
+
+工具通过 `model.ToolResultContent` 返回音频或视频引用时，建议省去 `function.WithResultFormatter`。
+`LLMAgent` 会优先使用格式化器，默认工具消息里只剩格式化后的文本。
+如果需要保留格式化器，可在 `ToolResultMessages` 回调中从 `in.Result` 取出媒体片段，
+放入 `model.RoleTool` 消息的 `ContentParts`，并将 `ToolID` 设为 `in.ToolCallID`。
+
+当前消息和保留的历史消息只能使用同一种视频读取方式。模型、项目和网关需要开通对应能力。
+即使模型还没读取视频，视频引用也会限制[模型切换](#switching-models-and-resuming-tools)。
+
+| 素材来源 | 业务写法 | 读取方 |
+| --- | --- | --- |
+| 业务素材库 | `msg.AddVideoAssetID("render-v1")` | 应用实现 `video.Reader`，可与普通函数一起使用 |
+| 已上传到 Files API 的文件 | `msg.AddVideoFileID("file-abc123")` | 提供方托管读取，同次请求不能带需要客户端执行的工具 |
+
+```go
+// reader implements responses/video.Reader for the caller's authorized assets.
+llm := responses.New("gpt-6.3-astra", responses.WithClientVideoRead(reader))
+msg := model.NewUserMessage("检查画面和声音是否同步，给出时间点。")
+msg.AddVideoAssetID("render-v1")
+```
+
+通过 `WithClientVideoRead(reader)` 配置非空 Reader 后，适配器从首次模型请求起就声明
+客户端 `video_read`，即使首轮只有文字。这样用户或工具随后提供视频时，工具列表保持不变。
+每次读取都需要请求中的用户消息或工具结果带有匹配的结构化视频引用 `AssetID`，
+并由 Reader 鉴权。指定 `FileID` 时仍走托管读取。
+
+把 `llm` 交给 `LLMAgent`，在原会话调用一次 `Runner.Run`。模型按需请求元数据和区间，
+`Reader.Metadata` 与 `Reader.Read` 分别返回视频信息、带时间戳的画面和音轨。
+客户端读取使用默认的 `store=false`。托管方式只需文件 ID，无需注册 Reader。
+框架不会自动下载或上传视频。
+
+同一次请求里，同一 `AssetID` 或 `FileID` 只能挂载一次，保留的历史消息也算在内。
+例如，用户先提交了成片 A 和 B，追问时可以写“把成片 A 剪到 10 秒”，无需再次附上 A。
+如果历史已经裁掉 A 的引用，需要重新附上。业务可在 `BeforeModel` 回调中检查
+`args.Request.Messages`，根据用户明确选择的素材调整本次请求的消息副本。
+框架保留用户原始附件，不会替用户改写指代。新版成片应使用新的 ID。
+
+如果模型已在本次 `Runner.Run` 中读取了摘要里的 `v1`，用 `runner.EnqueueUserMessage`
+追加追问时，只发文字即可，例如“再看一下 v1 的最后一秒”。再次附上 `v1` 会让框架跳过
+摘要里的同一引用。此时附件排在已有读取调用之后，下一次请求可能在发送前就失败。
+如果业务必须保留用户附件，可在 `BeforeModel` 中只调整本次请求的副本，
+把唯一的 `v1` 引用放在第一次读取之前，并在追问文字中指明 `v1`。
+
+删除附件或调整顺序前，先用 `slices.Clone` 复制 `args.Request.Messages`，
+再复制要修改的每条消息的 `ContentParts`。如果只复制消息列表，原地移动附件可能
+覆盖会话里保存的附件。复制后的内容仍共享 `Video` 指针，若要修改 `part.Video.AssetID`，
+还需先复制它指向的 `Video` 结构体。
+
+需要反复生成、检查和修改成片的 Agent 建议使用客户端模式。托管分析建议单独开会话。
+历史函数调用和结果本身可以回放，但 Tool Search 曾加载的客户端函数定义可能仍然生效。
+即使移除当前工具列表里的普通函数，服务端仍可能拒绝托管读取。
+
+视频请求中的内联图片和音频 data URL 合计必须小于 512 MiB，包含 URL 前缀。
+适配器在发送前统计输入、普通工具结果和实际回放的读段，远程 URL 和省略的读段不计入。
+超限时请减少媒体或缩短历史，框架不会自动丢帧。
+
+如果托管读取缺少结果，或只返回了时间戳，会话仍会保留模型答案和原始响应。
+下次请求只略过无法回放的这次读取及其结果。模型仍可通过文件引用重新读取视频。
+
+如果在 `AfterModel` 中修改 `Message.ProviderData.Payload`，把最终文本回答替换为
+客户端的 `video_metadata_call` 或 `video_read_call`，请在同一回调中设置
+`args.Response.Done = false`。只改调用内容会保留 `Done=true`，LLMAgent 会跳过 Reader。
+
+如果 Reader 返回错误，本轮运行会停止。通过 Runner 运行 LLMAgent 时，有两种继续方式。
+
+- **重试本轮**。发送新问题前，用 `model.Message{}` 和 `agent.WithResume(true)`
+  恢复同一会话。已保存的结果可以复用。同批读取 A 和 B 时，如果 A 成功、B 报错，
+  两个结果都可能尚未保存，恢复时会重读 A。Reader 应允许重复读取，每次都要鉴权。
+- **发送新问题**。使用同一 Responses 模型时，框架只在发给模型的历史中略过上轮
+  没有结果的客户端视频元数据和读段调用。Session 保留原始记录，视频引用和已有结果
+  仍按原有历史策略回放。即使新问题带有 `WithResume(true)`，也不会自动补读旧调用。
+  模型仍可按新问题请求读取视频。
+
+重试时，框架从本次选中的[会话摘要](session/summary.md#video-references)和保留历史中查找结构化 `AssetID`。
+只在 `BeforeModel` 中临时添加的 ID 无法用于重试，因为恢复检查发生在该回调之前。
+
+视频跟随现有的历史策略。
+
+- 启用 `llmagent.WithAddSessionSummary(true)` 且选中含引用的摘要时，
+  框架在保留历史前补充视频引用。用户已附上的视频保持原位，不重复补入。
+  例如，模型先读取摘要中的 `v1`，再调用工具查询成片状态。即使工具也返回 `v1`，
+  读取前的引用仍保留，工具结果通过 `video_ids` 标明素材，整个请求只声明一次 `v1`。
+- 关闭摘要注入时，`WithMaxHistoryRuns` 按消息条数限制历史。视频不会额外扩大窗口。
+  如果本轮读取途中或重试时丢了来源，请求会报错。窗口要能容纳引用、调用和结果。
+- 普通工具结果超过压缩阈值时，恢复占位文字旁仍会保留 `AssetID`。
+  如果命中 `ForceCleanToolNames`，整条工具结果都会被替换。
+- 收到新的真实用户消息后，框架在本次请求里省略找不到前置引用的旧视频调用及结果，
+  保留文字答案和无关工具记录。比如可以依据旧答案写标题。要核对新细节，
+  请重新附上视频或让业务工具再次提供 `AssetID`。新附件仅用于后续读取。
+
+客户端 Tool Search 仍须有匹配结果。直接调用 `GenerateContent` 时，调用方自行维护调用和结果的配对。
+
+使用 `llmagent.WithLLMCallLimitFinalization` 或 `llmagent.WithToolIterationLimitFinalization`
+时，收尾请求保留 `video_read` 声明、视频引用和已有结果，并用 `tool_choice: "none"`
+禁止新读取。客户端模式下，如果模型分两次请求元数据和视频片段，再根据结果回答，
+这条路径共需三次模型调用。生成和修改成片可能需要更多次调用。收尾也计入
+`MaxLLMCalls`，如果工具刚返回成片就进入收尾，模型可能还没有看过它。
+
+如果生成工具刚产出成片，确认可读并鉴权后，工具可以直接返回带版本的素材引用。
+
+```go
+return model.ToolResultContent{
+    {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
+}, nil
+```
+
+适配器会在对应的函数结果中写入 `{"video_ids":["render-v1"]}`，业务无需在状态文本里重复填写素材 ID。
+只返回视频时，函数结果就是这个 JSON 字符串。如果同时返回文本、图片或音频，
+适配器会在原有内容后追加一个独立的 `input_text` 项来存放这段 JSON。
+
+普通函数结果无法直接容纳视频引用。适配器先按调用顺序发送本批工具结果，
+再在同一次请求中追加一条仅含新视频引用的用户媒体消息。主模型可以在原上下文中检查成片，
+会话仍记录原工具和调用 ID。纯文本或 JSON 中的 ID 不会触发挂载。
+过往画面和音轨可能已保存在 `ProviderData` 中，回放前也要检查权限、历史大小和有效期。
+
+参见[可运行示例](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/openairesponses#audio-and-video)、
+[视频读取接口](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses/video)
+和[视频历史与限制](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#video-input)。
+
 ### 工具返回图片
 
 自定义 ReadImage 工具可以通过 `ToolResultMessages` 返回一条 `RoleTool` 消息，
@@ -2383,10 +2509,27 @@ go run ./tools -streaming=false
 需要恢复未完成的工具轮时，保留该轮的 ProviderData。完整示例和模型包装器要求见
 [适配器 README](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#editing-native-output)。
 
+<a id="switching-models-and-resuming-tools"></a>
+
 ### 切换模型与恢复工具调用
 
 在 Responses 模型之间切换时，框架按原顺序发送已完成的原生记录，包括加密推理，由目标服务决定能否复用。
 在目标模型上设置 `responses.WithCrossModelReasoningPolicy(responses.CrossModelReasoningPolicyOmitEncryptedContent)` 后，每次请求都会省略其他配置模型的历史推理项中的 `encrypted_content`，会话仍保留原始记录。目标服务收到的推理项仍包含原有的 ID 和摘要。如果目标服务需要按 ID 查找该项，而生成该项时使用了默认的 `store=false`，请求仍可能返回 HTTP 400。
+
+**视频历史。** 如需保留视频上下文，请继续使用支持相同视频读取方式的 Responses 模型。
+切换到内置的 Chat Completions 或 Gemini 适配器时，只要保留的 Responses 历史中有以下任一内容，适配器就会在发送请求前报错。
+
+- 用户消息中的视频引用（`AssetID` 或 `FileID`），即使模型尚未读取视频。
+- 获取视频元数据（`video_metadata_call`）或读取视频（`video_read_call`）的调用，或任一调用的结果。
+- 普通工具结果中的音频或视频片段，即使同时返回了文本。
+
+适配器不会改写已有历史，但 `Runner.Run` 可能已保存本次用户消息。切换失败时不会回滚这条消息。
+重试前请先检查会话，避免重复发送。如果只需在其他适配器上继续文字对话，可以把文字摘要带到新会话中。
+
+使用混元原生适配器（`model/hunyuan`）发送视频时，请提供 `Video.URL` 或 `Video.Data`。
+适配器会跳过只含 `AssetID` 或 `FileID` 的视频片段，不会因此报错。
+例如，用户发送“分析这段视频”和一个视频引用时，模型只会收到文字。单独发送引用时，用户消息只剩 `Role` 字段。
+
 切到内置 Chat Completions 适配器时，本次请求携带可见历史，并按 `call_id` 匹配工具调用和结果。
 原生正文与可见正文一致时，URL 引用中尚未出现的链接会作为普通文本附在本次请求中。回调改写正文后，使用改写后的内容；清空纯文本回复时，Chat 也会省略该回复的引用。切回 Responses 后仍可使用会话中保存的原生记录。Chat 跳过已配对的原生工具搜索调用和结果，保留普通函数调用及结果。Chat 会发送当前请求过滤后允许使用的工具，包括注册为延迟加载的工具。只有旧搜索结果里才有的工具不会加入 Chat 工具列表。切回 Responses 时会重放保存的搜索记录；后续调用已过期的临时工具时，需要重新搜索。
 
@@ -2422,10 +2565,10 @@ llm := responses.New("gpt-5.4",
 处理新消息和回放历史消息都需要根模块支持 `web_search_call`。
 
 内置摘要器复用主请求前缀时，Responses 适配器会保留工具定义，并将 `tool_choice` 设为
-`"none"`，覆盖主请求或模型配置的强制搜索。如果摘要器为满足输入预算移除了工具定义，
-适配器也会移除服务端工具。独立摘要和上下文超限后的重试都会省略顶层 `tools`。
-如果回放的历史中仍有工具声明，这些请求和达到调用上限后的收尾请求都会保留历史，
-并设置 `tool_choice: "none"`，禁止本次调用工具。
+`"none"`，覆盖主请求或模型配置的强制搜索。独立摘要、上下文超限后的重试，以及为满足
+输入预算而移除工具的摘要请求，都会省略网页搜索等可选声明。如果输入仍有视频引用，
+适配器会保留必需的 `video_read` 声明。只要请求或回放历史中仍有工具声明，
+适配器就会发送 `tool_choice: "none"` 禁止调用。
 
 即使禁止调用，保留的工具定义仍可能占用上下文。[摘要输入预算](session/summary.md)
 的估算不包含适配器随后添加的服务端工具。可根据所用模型和端点的实际开销，
@@ -2592,7 +2735,7 @@ billing := staticToolSet{
 - 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
 - 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。
 - 如果下一轮端点拒绝回放，框架会将错误返回给调用方。切换到其他协议时，仍按目标适配器的规则转换。
-- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索和工具搜索以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
+- 通过 `previous_response_id` 或 `conversation` 做服务端续接、网页搜索、工具搜索和视频读取以外的托管工具、后台执行、审批交互和提供方侧历史压缩都不在此适配器内。此适配器不是完整的 Responses API 客户端。`openai.WithShowToolCallDelta` 不是 Responses 的选项。`Stop`、presence penalty、frequency penalty 和 logprobs 会被拒绝。请求设置了 `MaxTokens`、`Temperature` 或 `TopP` 时，这些字段会被发送。示例只设置 `GenerationConfig.Stream`。
 - 本地函数调用由框架中的工具执行器处理。`Runner` 等流成功结束后才执行工具。没有合法的完成事件就报错，不执行部分调用。流式示例会显示 assistant 文本增量，工具调用只取完成消息里的 `Message.ToolCalls`，工具结果只取已提交的工具消息。
 - 流式响应按 `response.output_item.done` 的到达顺序收集各条输出，包括网页搜索记录和框架未识别的顶层记录。增量只用于预览。假设 A 已完成，B 只有参数片段，收到成功的 `response.completed` 后只执行 A。框架忽略终帧的 `output`。只在终帧出现的正文、工具调用、加密推理内容和未识别的记录都不会进入后续请求。如果网关只在终帧返回这些记录，可以改用非流式模式，适配器会读取完整的 `output` 数组。
 - 无法解码的 SSE 帧会被跳过。这样可以兼容非 JSON 心跳，也可能丢失文本或个别工具调用。遇到已解码的错误或完成前断流，仍然不会执行工具。

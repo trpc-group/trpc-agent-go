@@ -248,7 +248,7 @@ func TestWebSearchSummaryBudget(t *testing.T) {
 	}
 }
 
-func TestRunnerWebSearchWithLocalCallAndToolFreeFinalization(t *testing.T) {
+func TestRunnerWebSearchWithLocalCallAndFinalization(t *testing.T) {
 	const mixed = `[
 		{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"weather"}},
 		{"type":"function_call","id":"fc","status":"completed","call_id":"c","name":"weather","arguments":"{\"id\":\"SZ\"}"}
@@ -270,8 +270,8 @@ func TestRunnerWebSearchWithLocalCallAndToolFreeFinalization(t *testing.T) {
 	require.Contains(t, toolSummary(t, requests[0]["tools"]), "web_search")
 	require.JSONEq(t, `"required"`, string(requests[0]["tool_choice"]))
 	require.JSONEq(t, `false`, string(requests[0]["parallel_tool_calls"]))
-	require.NotContains(t, requests[1], "tools")
-	require.NotContains(t, requests[1], "tool_choice")
+	require.JSONEq(t, string(requests[0]["tools"]), string(requests[1]["tools"]))
+	require.JSONEq(t, `"none"`, string(requests[1]["tool_choice"]))
 	require.NotContains(t, requests[1], "parallel_tool_calls")
 	require.Equal(t, []string{"message:user", "web_search_call", "function_call", "function_call_output", "message:user"},
 		inputTypes(inputItems(t, requests[1]["input"])))

@@ -702,8 +702,13 @@ eventChan, err := r.Run(ctx, userID, sessionID, model.NewUserMessage("刚才发�
 使用自定义模型包装器时，如果发新消息仍报 `function call "..." has no tool result`，
 请检查包装器是否将 `model.ProviderDataProjector` 转发给底层 Responses 模型，以便 Runner 匹配原生调用 ID。
 使用工具命名空间时，还需要转发
-`model.ProviderDataRequestProjector` 以解析注册的工具名。Chat、`tool_search` 和其他
-provider action 保持原有行为。
+`model.ProviderDataRequestProjector` 以解析注册的工具名。
+
+对 Responses 客户端视频，新的用户轮次会让 LLMAgent 仅在请求历史中略过旧轮次中
+没有结果的元数据和读段调用，Session 保留原始事件。如需重试，请先按下文用空消息恢复。
+重试发生在再次执行 `BeforeModel` 之前，因此保留的历史消息或本次选中的会话摘要中
+必须有对应的视频引用。
+Chat 和 `tool_search` 保持原有行为。
 
 Runner 默认合并保存并行工具的结果。如果 A 已返回、B 仍在运行，停止时整批结果还没写入
 Session，模型会看到 A 和 B 都是未知。开启 `agent.WithToolResultEventPerCallEnabled(true)`

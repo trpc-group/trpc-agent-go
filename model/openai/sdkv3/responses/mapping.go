@@ -107,13 +107,32 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err := validateExtraFields(m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	items, err := m.convertMessages(request.Messages)
+	calls := newCallTracker()
+	items, err := m.convertInput(request.Messages, calls)
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	plan, err := m.planTools(ctx, request)
-	if err != nil {
-		return responses.ResponseNewParams{}, nil, err
+	// Finalization keeps the normal tool selection. A summary can explicitly
+	// drop optional tools to fit its budget, including model-level tools.
+	preserve, summary := modelrequest.SummaryToolsFromContext(ctx)
+	keepTools := !summary || preserve
+	var plan *toolPlan
+	if keepTools {
+		plan, err = m.planTools(ctx, request)
+		if err != nil {
+			return responses.ResponseNewParams{}, nil, err
+		}
+	} else {
+		plan = &toolPlan{videos: &videoSources{}}
+	}
+	// A retained video reference always requires a matching declaration.
+	if keepTools || calls.sources.execution != "" {
+		if err := m.planVideo(ctx, plan, calls.sources); err != nil {
+			return responses.ResponseNewParams{}, nil, err
+		}
+	}
+	if keepTools {
+		plan.params = append(plan.params, m.hostedTools.params...)
 	}
 	params, err := m.buildRequestParams(ctx, request, items, plan)
 	if err != nil {
@@ -159,13 +178,12 @@ func (m *Model) buildRequestParams(
 		}
 		params.Text.Format = format
 	}
-	// A tool-free finalization must also suppress model-level declarations
-	// and forced choices, which are absent from request.Tools.
+	if len(plan.params) > 0 {
+		params.Tools = plan.params
+	}
+	// The final SDK options override any forced choice on a disabled call.
 	if modelrequest.ToolsDisabled(ctx) {
 		return params, nil
-	}
-	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
-		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err
@@ -365,43 +383,35 @@ func allowedToolsParam(choice map[string]any) (*responses.ToolChoiceAllowedParam
 	return &responses.ToolChoiceAllowedParam{Mode: mode, Tools: refs}, nil
 }
 
-func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInputParam, error) {
+func (m *Model) convertInput(messages []model.Message, calls *callTracker) (responses.ResponseInputParam, error) {
+	calls.sources = &videoSources{}
 	items := make(responses.ResponseInputParam, 0, len(messages)*2)
-	calls := newCallTracker()
-	for messageIndex, msg := range messages {
+	for messageIndex := 0; messageIndex < len(messages); {
+		msg := messages[messageIndex]
+		if msg.Role == model.RoleTool {
+			end := messageIndex + 1
+			for end < len(messages) && messages[end].Role == model.RoleTool {
+				end++
+			}
+			batch, err := m.toolInputs(messages[messageIndex:end], messageIndex, calls)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, batch...)
+			messageIndex = end
+			continue
+		}
 		if msg.ProviderData != nil {
 			converted, err := m.convertProviderDataMessage(msg, messageIndex, calls)
 			if err != nil {
 				return nil, err
 			}
 			items = append(items, converted...)
+			messageIndex++
 			continue
 		}
 
 		switch msg.Role {
-		case model.RoleTool:
-			callID := msg.ToolID
-			if strings.TrimSpace(callID) == "" {
-				return nil, fmt.Errorf("openai/responses: tool result at message %d has an empty call_id", messageIndex)
-			}
-			if _, ok := calls.called[callID]; !ok {
-				return nil, fmt.Errorf("openai/responses: tool result %q has no preceding function call", callID)
-			}
-			if _, ok := calls.completed[callID]; ok {
-				return nil, fmt.Errorf("openai/responses: duplicate tool result for call_id %q", callID)
-			}
-			output, err := convertToolOutput(msg)
-			if err != nil {
-				return nil, fmt.Errorf("openai/responses: tool result %q: %w", callID, err)
-			}
-			item := responses.ResponseInputItemUnionParam{
-				OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-					CallID: openai.String(callID),
-					Output: output,
-				},
-			}
-			items = append(items, item)
-			calls.completed[callID] = struct{}{}
 		case model.RoleAssistant:
 			converted, err := convertAssistantMessage(msg, calls)
 			if err != nil {
@@ -409,7 +419,10 @@ func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInp
 			}
 			items = append(items, converted...)
 		case model.RoleSystem, model.RoleUser:
-			item, _, err := messageInputItem(msg)
+			if err := calls.sources.collect(msg); err != nil {
+				return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
+			}
+			item, _, err := calls.messageInputItem(msg)
 			if err != nil {
 				return nil, err
 			}
@@ -417,25 +430,20 @@ func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInp
 		default:
 			return nil, fmt.Errorf("openai/responses: unsupported message role %q at message %d", msg.Role, messageIndex)
 		}
+		messageIndex++
 	}
 	for callID := range calls.called {
 		if _, ok := calls.completed[callID]; !ok {
 			return nil, fmt.Errorf("openai/responses: function call %q has no tool result", callID)
 		}
 	}
-	if err := calls.checkSearchResults(); err != nil {
+	if err := calls.checkActionResults(true); err != nil {
 		return nil, fmt.Errorf("openai/responses: %w", err)
 	}
-	return items, nil
-}
-
-func (t *callTracker) checkSearchResults() error {
-	for _, id := range t.searchOrder {
-		if !t.searches[id].answered {
-			return fmt.Errorf("client tool_search_call %q has no tool_search_output", id)
-		}
+	if calls.sources.execution != "" && calls.inlineBytes >= maxInlineMediaBytes {
+		return nil, fmt.Errorf("openai/responses: inline image and audio data must total less than %d bytes per video request (got %d)", maxInlineMediaBytes, calls.inlineBytes)
 	}
-	return nil
+	return items, nil
 }
 
 func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, calls *callTracker) (responses.ResponseInputParam, error) {
@@ -449,14 +457,25 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
 	omit := m.crossModelReasoningPolicy == CrossModelReasoningPolicyOmitEncryptedContent && msg.ProviderData.Model != m.name
-	if msg.Role == model.RoleTool && !isClientSearchResult(native, msg.ToolID) {
-		return nil, fmt.Errorf("openai/responses: tool message %d may only record the client tool_search_output for call_id %q", messageIndex, msg.ToolID)
+	if msg.Role == model.RoleTool && !isClientActionResult(native, msg.ToolID) {
+		return nil, fmt.Errorf("openai/responses: tool message %d may only record the client tool_search_output or video result for call_id %q", messageIndex, msg.ToolID)
 	}
 	for _, item := range native {
 		if err := calls.track(item, msg.Role, msg.ProviderData.Model); err != nil {
 			return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
 		}
+	}
+	if err := calls.checkActionResults(false); err != nil {
+		return nil, fmt.Errorf("openai/responses: message %d: %w", messageIndex, err)
+	}
+	// Decide whether to replay a hosted read only after matching all its
+	// results. The original ProviderData remains intact in the session.
+	for _, item := range native {
 		rawItem := item.Raw
+		if (item.IsVideoCall() || item.IsVideoOutput()) && calls.actions[item.CallID].omitReplay {
+			continue
+		}
+		calls.inlineBytes += item.InlineMediaBytes
 		if omit && item.Type == outputTypeReasoning {
 			// Preserve unknown fields and numeric precision without changing history.
 			var fields map[string]json.RawMessage
@@ -480,7 +499,7 @@ func convertAssistantMessage(msg model.Message, calls *callTracker) (responses.R
 	var items responses.ResponseInputParam
 	// Legacy reasoning has no native Responses representation.
 	if len(msg.ContentParts) > 0 || msg.Content != "" {
-		item, hasContent, err := messageInputItem(msg)
+		item, hasContent, err := calls.messageInputItem(msg)
 		if err != nil {
 			return nil, err
 		}
@@ -522,28 +541,24 @@ func validateLegacyToolCall(call model.ToolCall) error {
 // callTracker pairs calls with their results across replayed history and
 // within one model output.
 type callTracker struct {
-	called    map[string]struct{}
-	completed map[string]struct{}
-	// searches records each client search's producer and whether it was answered.
-	searches    map[string]trackedSearch
-	searchOrder []string
-}
-
-type trackedSearch struct {
-	producer string
-	answered bool
+	sources     *videoSources
+	inlineBytes int64
+	called      map[string]int
+	completed   map[string]struct{}
+	actions     map[string]*trackedAction
+	actionOrder []string
 }
 
 func newCallTracker() *callTracker {
 	return &callTracker{
-		called:    make(map[string]struct{}),
+		called:    make(map[string]int),
 		completed: make(map[string]struct{}),
-		searches:  make(map[string]trackedSearch),
+		actions:   make(map[string]*trackedAction),
 	}
 }
 
 // track records item from a message with role. Model output records are
-// assistant messages; client tool search results are tool messages.
+// assistant messages. Client action results are tool messages.
 func (t *callTracker) track(item nativeItem, role model.Role, producer string) error {
 	switch item.Type {
 	case outputTypeFunctionCall:
@@ -551,10 +566,10 @@ func (t *callTracker) track(item nativeItem, role model.Role, producer string) e
 		if strings.TrimSpace(callID) == "" {
 			return fmt.Errorf("function call has an empty call_id")
 		}
-		if _, ok := t.called[callID]; ok {
+		if _, ok := t.called[callID]; ok || t.actions[callID] != nil {
 			return fmt.Errorf("duplicate function call call_id %q", callID)
 		}
-		t.called[callID] = struct{}{}
+		t.called[callID] = len(t.called) + len(t.actions)
 	case "function_call_output":
 		callID := item.CallID
 		if strings.TrimSpace(callID) == "" {
@@ -567,40 +582,10 @@ func (t *callTracker) track(item nativeItem, role model.Role, producer string) e
 			return fmt.Errorf("duplicate function_call_output for call_id %q", callID)
 		}
 		t.completed[callID] = struct{}{}
-	case outputTypeToolSearchCall:
-		if role != model.RoleAssistant {
-			return fmt.Errorf("tool_search_call %q must be recorded in model output", item.CallID)
-		}
-		if item.Execution != executionClient {
-			return nil
-		}
-		if _, ok := t.searches[item.CallID]; ok {
-			return fmt.Errorf("duplicate tool_search_call call_id %q", item.CallID)
-		}
-		t.searches[item.CallID] = trackedSearch{producer: producer}
-		t.searchOrder = append(t.searchOrder, item.CallID)
-	case outputTypeToolSearchOutput:
-		if item.Execution != executionClient {
-			if role != model.RoleAssistant {
-				return fmt.Errorf("hosted tool_search_output must be recorded in model output")
-			}
-			return nil
-		}
-		if role != model.RoleTool {
-			return fmt.Errorf("client tool_search_output %q must be recorded on a tool message", item.CallID)
-		}
-		search, ok := t.searches[item.CallID]
-		if !ok {
-			return fmt.Errorf("tool_search_output %q has no preceding tool_search_call", item.CallID)
-		}
-		if search.producer != producer {
-			return fmt.Errorf("tool_search_output %q belongs to model %q, but its call belongs to model %q", item.CallID, producer, search.producer)
-		}
-		if search.answered {
-			return fmt.Errorf("duplicate tool_search_output for call_id %q", item.CallID)
-		}
-		search.answered = true
-		t.searches[item.CallID] = search
+	case outputTypeToolSearchCall, responseshistory.VideoMetadataCall, responseshistory.VideoReadCall:
+		return t.trackAction(item, role, producer)
+	case outputTypeToolSearchOutput, responseshistory.VideoMetadataOutput, responseshistory.VideoReadOutput:
+		return t.trackResult(item, role, producer)
 	}
 	return nil
 }
@@ -616,8 +601,8 @@ func roleToEasyInput(role model.Role) responses.EasyInputMessageRole {
 	}
 }
 
-func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
-	parts, err := convertContentParts(msg)
+func (t *callTracker) messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam, bool, error) {
+	parts, err := t.convertContentParts(msg)
 	if err != nil {
 		return responses.ResponseInputItemUnionParam{}, false, err
 	}
@@ -626,7 +611,7 @@ func messageInputItem(msg model.Message) (responses.ResponseInputItemUnionParam,
 	return item, len(parts) > 0, nil
 }
 
-func convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
+func (t *callTracker) convertContentParts(msg model.Message) (responses.ResponseInputMessageContentListParam, error) {
 	// Image and file parts are input-only. Keep their text siblings in the same input schema.
 	outputText := msg.Role == model.RoleAssistant && !slices.ContainsFunc(msg.ContentParts, func(p model.ContentPart) bool {
 		return p.Type == model.ContentTypeImage || p.Type == model.ContentTypeFile
@@ -636,7 +621,10 @@ func convertContentParts(msg model.Message) (responses.ResponseInputMessageConte
 		parts = append(parts, messageTextPart(outputText, msg.Content))
 	}
 	for _, part := range msg.ContentParts {
-		converted, err := convertContentPart(outputText, part)
+		if (part.Type == model.ContentTypeAudio || part.Type == model.ContentTypeVideo) && msg.Role != model.RoleUser {
+			return nil, fmt.Errorf("openai/responses: %s input is not supported for role %q", part.Type, msg.Role)
+		}
+		converted, err := t.convertContentPart(outputText, part)
 		if err != nil {
 			return nil, err
 		}
@@ -659,7 +647,7 @@ func messageTextPart(outputText bool, text string) responses.ResponseInputConten
 	return responses.ResponseInputContentParamOfInputText(text)
 }
 
-func convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
+func (t *callTracker) convertContentPart(outputText bool, part model.ContentPart) (*responses.ResponseInputContentUnionParam, error) {
 	switch part.Type {
 	case model.ContentTypeText:
 		if part.Text == nil {
@@ -668,7 +656,7 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 		p := messageTextPart(outputText, *part.Text)
 		return &p, nil
 	case model.ContentTypeImage:
-		p, err := convertImagePart(part.Image)
+		p, err := t.convertImagePart(part.Image)
 		if err != nil {
 			return nil, err
 		}
@@ -679,8 +667,21 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 			return nil, err
 		}
 		return &p, nil
-	case model.ContentTypeAudio, model.ContentTypeVideo:
-		return nil, fmt.Errorf("openai/responses: %s content parts are not supported", part.Type)
+	case model.ContentTypeAudio:
+		audio, err := audioPart(part.Audio)
+		if err != nil {
+			return nil, err
+		}
+		t.inlineBytes += int64(len(audio.AudioURL))
+		p := param.Override[responses.ResponseInputContentUnionParam](audio)
+		return &p, nil
+	case model.ContentTypeVideo:
+		ref, err := videoPart(part.Video)
+		if err != nil {
+			return nil, fmt.Errorf("openai/responses: %w", err)
+		}
+		p := param.Override[responses.ResponseInputContentUnionParam](ref)
+		return &p, nil
 	default:
 		if part.Type == "" {
 			return nil, nil
@@ -689,7 +690,7 @@ func convertContentPart(outputText bool, part model.ContentPart) (*responses.Res
 	}
 }
 
-func convertImagePart(image *model.Image) (responses.ResponseInputContentUnionParam, error) {
+func (t *callTracker) convertImagePart(image *model.Image) (responses.ResponseInputContentUnionParam, error) {
 	if image == nil {
 		return responses.ResponseInputContentUnionParam{}, fmt.Errorf("openai/responses: image content part is empty")
 	}
@@ -707,6 +708,9 @@ func convertImagePart(image *model.Image) (responses.ResponseInputContentUnionPa
 		detail = responses.ResponseInputImageDetailOriginal
 	}
 	p := responses.ResponseInputContentParamOfInputImage(detail)
+	if len(url) >= 5 && strings.EqualFold(url[:5], "data:") {
+		t.inlineBytes += int64(len(url))
+	}
 	p.OfInputImage.ImageURL = openai.String(url)
 	return p, nil
 }
@@ -758,19 +762,16 @@ func imageToURLOrBase64(image *model.Image) string {
 	return "data:image/" + format + ";base64," + base64.StdEncoding.EncodeToString(image.Data)
 }
 
-// convertToolOutput keeps text-only results in their original string form.
-// Only explicit image parts opt into the native content array; JSON in Content
-// is ordinary tool text, even when it resembles a provider content array.
-func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCallOutputOutputUnionParam, error) {
+// convertToolOutput keeps text-only results as strings. Only typed media
+// parts can attach content. Tool text, including JSON, is never parsed.
+func (t *callTracker) convertToolOutput(
+	msg model.Message, attachments *model.Message,
+) (responses.ResponseInputItemFunctionCallOutputOutputUnionParam, error) {
 	var output responses.ResponseInputItemFunctionCallOutputOutputUnionParam
-	hasImage := false
-	for _, part := range msg.ContentParts {
-		if part.Type == model.ContentTypeImage {
-			hasImage = true
-			break
-		}
-	}
-	if !hasImage {
+	hasMedia := slices.ContainsFunc(msg.ContentParts, func(part model.ContentPart) bool {
+		return part.Type == model.ContentTypeImage || part.Type == model.ContentTypeAudio || part.Type == model.ContentTypeVideo
+	})
+	if !hasMedia {
 		text, err := messageText(msg)
 		if err != nil {
 			return output, err
@@ -779,6 +780,7 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 		return output, nil
 	}
 
+	var videoIDs []string
 	parts := make(responses.ResponseFunctionCallOutputItemListParam, 0, len(msg.ContentParts)+1)
 	if msg.Content != "" {
 		parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(msg.Content))
@@ -789,8 +791,26 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 			if part.Text != nil {
 				parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(*part.Text))
 			}
+		case model.ContentTypeVideo:
+			// References travel separately after the batch. Keep the IDs on
+			// every producing call, even for assets already in the request.
+			fresh, err := t.sources.add(part, model.RoleTool)
+			if err != nil {
+				return output, err
+			}
+			videoIDs = append(videoIDs, part.Video.AssetID)
+			if fresh {
+				attachments.ContentParts = append(attachments.ContentParts, part)
+			}
+		case model.ContentTypeAudio:
+			audio, err := audioPart(part.Audio)
+			if err != nil {
+				return output, err
+			}
+			t.inlineBytes += int64(len(audio.AudioURL))
+			parts = append(parts, param.Override[responses.ResponseFunctionCallOutputItemUnionParam](audio))
 		case model.ContentTypeImage:
-			image, err := convertImagePart(part.Image)
+			image, err := t.convertImagePart(part.Image)
 			if err != nil {
 				return output, err
 			}
@@ -802,8 +822,16 @@ func convertToolOutput(msg model.Message) (responses.ResponseInputItemFunctionCa
 			})
 		case "":
 		default:
-			return output, fmt.Errorf("tool messages only support text and image content, got %s", part.Type)
+			return output, fmt.Errorf("tool messages only support text, image, audio and video content, got %s", part.Type)
 		}
+	}
+	if len(videoIDs) > 0 {
+		ids, _ := json.Marshal(map[string][]string{"video_ids": videoIDs})
+		if len(parts) == 0 {
+			output.OfString = openai.String(string(ids))
+			return output, nil
+		}
+		parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(string(ids)))
 	}
 	output.OfResponseFunctionCallOutputItemArray = parts
 	return output, nil
@@ -826,8 +854,8 @@ func messageText(msg model.Message) (string, error) {
 	return b.String(), nil
 }
 
-func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error) {
-	result := make([]responses.ToolUnionParam, 0, len(tools))
+func (p *toolPlan) addFunctions(tools map[string]tool.Tool) error {
+	p.params = slices.Grow(p.params, len(tools))
 	for _, key := range sortedToolKeys(tools) {
 		decl := toolDeclaration(tools[key])
 		if decl == nil {
@@ -835,11 +863,11 @@ func convertTools(tools map[string]tool.Tool) ([]responses.ToolUnionParam, error
 		}
 		fn, err := functionToolParam(decl)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		result = append(result, responses.ToolUnionParam{OfFunction: &fn})
+		p.addTool(responses.ToolUnionParam{OfFunction: &fn}, executionClient)
 	}
-	return result, nil
+	return nil
 }
 
 func toolDeclaration(t tool.Tool) *tool.Declaration {
@@ -916,7 +944,7 @@ func projectResponse(resp *responses.Response, modelName string) (*model.Respons
 }
 
 // projectRequestResponse projects a completed response to the request that
-// tools describes. A response that delegates client tool searches is not
+// tools describes. A response that delegates client actions is not
 // Done: the caller completes them through CompleteProviderActions.
 func projectRequestResponse(resp *responses.Response, modelName string, tools *toolPlan) (*model.Response, error) {
 	if resp == nil {
@@ -942,7 +970,7 @@ func projectRequestResponse(resp *responses.Response, modelName string, tools *t
 			Payload:  payload,
 		}
 	}
-	done := !projected.pendingSearch
+	done := !projected.pendingAction
 	return &model.Response{
 		ID:        resp.ID,
 		Object:    model.ObjectTypeChatCompletion,
@@ -963,9 +991,9 @@ type projectedOutput struct {
 	text      string
 	reasoning string
 	toolCalls []model.ToolCall
-	// pendingSearch reports a client tool search call that the caller must
+	// pendingAction reports a client action that the caller must
 	// answer before the next model step.
-	pendingSearch bool
+	pendingAction bool
 }
 
 // projectOutput projects native output items. tools maps namespaced function
@@ -976,6 +1004,9 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 	var text strings.Builder
 	var reasoning strings.Builder
 	calls := newCallTracker()
+	if tools != nil {
+		calls.sources = tools.videos
+	}
 	for index, item := range output {
 		raw := item.RawJSON()
 		if raw == "" {
@@ -993,6 +1024,8 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 		if err := calls.track(native, model.RoleAssistant, ""); err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}
+		// Keep the provider's output unchanged in the session. An omitted
+		// video execution mode is filled in on the replay copy only.
 		items = append(items, encoded)
 		switch native.Type {
 		case outputTypeMessage:
@@ -1021,15 +1054,18 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 				},
 			}
 			out.toolCalls = append(out.toolCalls, call)
-		case outputTypeToolSearchCall:
+		case outputTypeToolSearchCall, responseshistory.VideoMetadataCall, responseshistory.VideoReadCall:
 			if native.Execution == executionClient {
-				out.pendingSearch = true
+				out.pendingAction = true
 			}
 		case outputTypeReasoning:
 			for _, part := range native.Summary {
 				reasoning.WriteString(part.Text)
 			}
 		}
+	}
+	if err := calls.checkActionResults(false); err != nil {
+		return out, nil, fmt.Errorf("openai/responses: %w", err)
 	}
 	out.text = text.String()
 	out.reasoning = reasoning.String()

@@ -839,10 +839,10 @@ func WithMaxToolIterations(limit int) Option {
 // call counts toward the configured limit. An empty instruction uses the framework
 // default. This option has no effect when the LLM call limit is not positive.
 // The instruction is appended as a transient tail user message for the final
-// model request; it is not emitted or persisted as a user event. By default,
-// BeforeModel callbacks see a final request without tool definitions. Configure
-// openai.WithPreserveToolsWhenDisabled to keep the definitions for a compatible
-// OpenAI model.
+// model request and is not emitted or persisted as a user event. BeforeModel
+// callbacks see tool definitions if the selected model preserves them. OpenAI
+// Responses does so by default. For compatible Chat Completions endpoints,
+// enable openai.WithPreserveToolsWhenDisabled.
 //
 // When this option is not set, exceeding MaxLLMCalls preserves the default
 // terminal StopError behavior.
@@ -864,10 +864,8 @@ func WithLLMCallLimitFinalization(instruction string) Option {
 // instruction uses the framework default. This option has no effect when the
 // tool iteration limit is not positive.
 // The instruction is appended as a transient tail user message for the final
-// model request; it is not emitted or persisted as a user event. By default,
-// BeforeModel callbacks see a final request without tool definitions. Configure
-// openai.WithPreserveToolsWhenDisabled to keep the definitions for a compatible
-// OpenAI model.
+// model request and is not emitted or persisted as a user event. Tool
+// definitions follow the same model policy as WithLLMCallLimitFinalization.
 //
 // When this option is not set, exceeding MaxToolIterations preserves the
 // default terminal flow_error behavior.

@@ -25,6 +25,10 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
+func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInputParam, error) {
+	return m.convertInput(messages, newCallTracker())
+}
+
 const orderedOutput = `[
   {"type":"reasoning","id":"rs_1","status":"completed","summary":[{"type":"summary_text","text":"first"}],"encrypted_content":"opaque-1","future_reasoning":"kept"},
   {"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","name":"calculator","arguments":"{\"a\":1}","future_call":true},

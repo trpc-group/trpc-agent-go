@@ -116,7 +116,7 @@ llmAgent := llmagent.New(
     "my-agent",
     llmagent.WithModel(summaryModel),
     llmagent.WithAddSessionSummary(true),   // 启用摘要注入
-    llmagent.WithMaxHistoryRuns(10),        // 当AddSessionSummary=false时限制历史轮次
+    llmagent.WithMaxHistoryRuns(10),        // 仅在关闭摘要注入时限制历史消息条数
 )
 
 // 创建 Runner
@@ -138,11 +138,40 @@ llmAgent := llmagent.New(
     llmagent.WithModel(summaryModel),
     llmagent.WithAddSessionSummary(true),   // 启用摘要注入
     llmagent.WithSyncSummaryIntraRun(true),
-    llmagent.WithMaxHistoryRuns(10),        // 当AddSessionSummary=false时限制历史轮次
+    llmagent.WithMaxHistoryRuns(10),        // 仅在关闭摘要注入时限制历史消息条数
 )
 ```
 
 完成以上配置后，摘要功能即可自动运行。
+
+<a id="video-references"></a>
+
+## 视频引用
+
+使用 Responses 视频读取时，`session.Summary.VideoRefs` 随摘要保存已覆盖的视频引用。
+`session.VideoReference` 只记录一个 `AssetID`（用户或普通工具提供）或 `FileID`（用户提供）。
+例如，工具生成了成片 v1，随后又生成了 v2。两次摘要后，用户仍可以要求模型重新检查 v1。
+
+- 同一范围的滚动摘要继承已有引用，并按类型和 ID 去重。未被摘要覆盖的消息仍留在历史里。
+  摘要不会保存原片、画面或音轨。原始 Session 中的读取结果仍受原有存储策略管理。
+- 在构建请求所用的历史范围内，自动摘要只收录已存入会话且模型仍能看到的引用。
+  `ForceClean` 清理过的工具结果不能提供新引用。已收录的 ID 和用户另行提供的引用仍然有效。
+  仅出现在文本、模型输出或 `BeforeModel` 临时改写里的 ID 不会成为新来源。
+- 请求发出后，工具可能又返回了新成片。即使上次摘要已覆盖请求的最后一条事件，
+  只要能从存储的事件确认先后顺序，下一次摘要仍会收录新覆盖的成片引用。
+  单独生成的全会话摘要还可以收录当前请求按分支规则排除的视频。
+  这些引用不会因此进入当前分支的摘要。
+- 无请求视图时，手动调用 `CreateSessionSummary` 使用存储的原始事件，
+  可能重新收录已从请求隐藏的引用。
+- 开启 `WithAddSessionSummary(true)` 后，框架从本次选中的摘要补充引用，跳过用户已附上的视频。
+  默认顺序是系统摘要、只含引用的一条用户消息、保留历史。补充消息不写入会话，不开启新轮次。
+  没有要补的引用时不会增加消息。普通工具再次返回同一 `AssetID` 时，摘要中的引用仍保留在
+  读取调用之前。Responses 在工具结果中记录 ID，不重复发送引用。
+  Reader 仍须逐次鉴权，文件有效期由业务管理。
+
+旧摘要没有 `video_refs` 字段时仍可读取。旧版本重写摘要可能丢掉该字段。
+需要重新访问已丢失的素材时，请[重新提供视频引用](../model.md#audio-input-and-video-understanding)。
+自定义会话存储应保留 `video_refs`，复制摘要时可使用 `Summary.Clone()`。
 
 ## Cache-Safe 摘要 Forking
 

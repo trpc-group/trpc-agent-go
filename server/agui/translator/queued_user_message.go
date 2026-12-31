@@ -129,7 +129,21 @@ func inputContentFromVideo(video *model.Video) (aguitypes.InputContent, error) {
 	if len(video.Data) > 0 {
 		content.Data = base64.StdEncoding.EncodeToString(video.Data)
 	}
-	if content.URL == "" && content.Data == "" {
+	if content.URL != "" || content.Data != "" {
+		return content, nil
+	}
+	// The consumed event has one binary ID. Keep the original reference
+	// intact and leave its source in the session message.
+	hasAssetID := strings.TrimSpace(video.AssetID) != ""
+	hasFileID := strings.TrimSpace(video.FileID) != ""
+	switch {
+	case hasAssetID && hasFileID:
+		return aguitypes.InputContent{}, errors.New("queued user message video has multiple references")
+	case hasAssetID:
+		content.ID = video.AssetID
+	case hasFileID:
+		content.ID = video.FileID
+	default:
 		return aguitypes.InputContent{}, errors.New("queued user message video content part is empty")
 	}
 	return content, nil

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	iflow "trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageprojection"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
@@ -92,18 +94,18 @@ const (
 // Content inclusion options.
 const (
 	// BranchFilterModePrefix Prefix matching pattern
-	BranchFilterModePrefix = "prefix"
+	BranchFilterModePrefix = messageprojection.BranchFilterModePrefix
 	// BranchFilterModeSubtree includes only events whose FilterKey is the
 	// same as the current filter key or is a descendant of it.
 	//
 	// Unlike BranchFilterModePrefix, it does not include ancestor FilterKeys.
 	// This is useful for isolating history across independent scopes
 	// (e.g., permission/tenant views) within the same session.
-	BranchFilterModeSubtree = "subtree"
+	BranchFilterModeSubtree = messageprojection.BranchFilterModeSubtree
 	// BranchFilterModeAll include all
-	BranchFilterModeAll = "all"
+	BranchFilterModeAll = messageprojection.BranchFilterModeAll
 	// BranchFilterModeExact exact match
-	BranchFilterModeExact = "exact"
+	BranchFilterModeExact = messageprojection.BranchFilterModeExact
 
 	// TimelineFilterAll includes all historical message records
 	// Suitable for scenarios requiring full conversation context
@@ -245,8 +247,10 @@ type contentRequestRuntimeConfig struct {
 }
 
 type projectedHistory struct {
-	messages []model.Message
-	items    []summaryview.Item
+	inputScope  summaryview.ProjectionScope
+	videoPrefix []model.Message // request-only selectors, outside the session event view
+	messages    []model.Message
+	items       []summaryview.Item
 }
 
 // EventMessageProjector projects one event-derived message into the
@@ -815,7 +819,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		req,
 		skipHistory,
 		includeInvocationMessage,
-		summaryCutoff,
+		summarySelection,
 	)
 	messages := history.messages
 
@@ -834,6 +838,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		)
 	}
 
+	req.Messages = append(req.Messages, history.videoPrefix...)
 	messageStart := len(req.Messages)
 	req.Messages = append(req.Messages, messages...)
 	summarySelection.record(invocation)
@@ -886,6 +891,7 @@ func modelVisibleHistoryView(
 	}
 	return &summaryview.View{
 		SessionID:              invocation.Session.ID,
+		InputScope:             history.inputScope,
 		FilterKey:              invocation.GetEventFilterKey(),
 		Items:                  items,
 		PreviousSummary:        previousSummary,
@@ -897,6 +903,7 @@ func modelVisibleHistoryView(
 // requestSummarySelection is the per-request session summary selection and the
 // diagnostics needed to explain it at the final request boundary.
 type requestSummarySelection struct {
+	videoRefs       []session.VideoReference
 	enabled         bool
 	text            string
 	cutoff          summaryHistoryCutoff
@@ -939,14 +946,10 @@ func (p *ContentRequestProcessor) sessionSummaryForRequest(
 	}
 	// Fetch session summary early so we can insert it after other semi-stable
 	// system blocks (for example, preloaded memories).
-	text, cutoff, diagnostics := p.lookUpSessionSummary(invocation)
-	return requestSummarySelection{
-		enabled:       true,
-		text:          text,
-		cutoff:        cutoff,
-		diagnostics:   diagnostics,
-		sessionEvents: sessionEventCount(invocation),
-	}
+	selection := p.lookUpSessionSummary(invocation)
+	selection.enabled = true
+	selection.sessionEvents = sessionEventCount(invocation)
+	return selection
 }
 
 // sessionEventCount reports how many events the session currently stores.
@@ -1030,7 +1033,7 @@ func (p *ContentRequestProcessor) sessionHistoryAfterCutoff(
 	req *model.Request,
 	skipHistory bool,
 	includeInvocationMessage bool,
-	summaryCutoff summaryHistoryCutoff,
+	selection requestSummarySelection,
 ) projectedHistory {
 	if skipHistory {
 		// When include_contents=none, only get events from current invocation to
@@ -1045,9 +1048,9 @@ func (p *ContentRequestProcessor) sessionHistoryAfterCutoff(
 	history := p.getIncrementHistoryAfterCutoff(
 		invocation,
 		req,
-		summaryCutoff,
+		selection,
 	)
-	if p.hasCompactedCurrentInvocationToolResultsAfterCutoff(invocation, summaryCutoff) {
+	if p.hasCompactedCurrentInvocationToolResultsAfterCutoff(invocation, selection.cutoff) {
 		invocation.SetState(contentHasCompactedToolResultsStateKey, true)
 	}
 	return history
@@ -1066,7 +1069,11 @@ func (p *ContentRequestProcessor) ProviderActionResumeHistory(
 	cfg := p.runtimeConfigFromInvocation(invocation)
 	skipHistory := cfg.includeMode == "none"
 	selection := p.sessionSummaryForRequest(invocation, skipHistory)
-	return p.sessionHistoryAfterCutoff(invocation, req, skipHistory, true, selection.cutoff).messages
+	history := p.sessionHistoryAfterCutoff(invocation, req, skipHistory, true, selection)
+	if len(history.videoPrefix) == 0 {
+		return history.messages
+	}
+	return append(history.videoPrefix, history.messages...)
 }
 
 // injectSystemContextMessage injects summary or memory context into request.
@@ -1216,8 +1223,8 @@ func (c eventHistoryCutoff) excludesEvent(index int, evt event.Event) bool {
 // cutoff for the current branch. It does not format or assign
 // a role — callers decide how to inject the text into the request.
 func (p *ContentRequestProcessor) getSessionSummaryText(inv *agent.Invocation) (string, summaryHistoryCutoff) {
-	text, cutoff, _ := p.lookUpSessionSummary(inv)
-	return text, cutoff
+	selection := p.lookUpSessionSummary(inv)
+	return selection.text, selection.cutoff
 }
 
 // summarySelectionDiagnostics reports how a stored summary lookup resolved. It
@@ -1236,13 +1243,15 @@ type summarySelectionDiagnostics struct {
 // reports how the lookup resolved.
 func (p *ContentRequestProcessor) lookUpSessionSummary(
 	inv *agent.Invocation,
-) (string, summaryHistoryCutoff, summarySelectionDiagnostics) {
-	diagnostics := summarySelectionDiagnostics{
+) requestSummarySelection {
+	var selection requestSummarySelection
+	selection.diagnostics = summarySelectionDiagnostics{
 		strategy: p.summaryLookupStrategy(),
 		result:   summaryinject.LookupResultNone,
 	}
+	diagnostics := &selection.diagnostics
 	if inv.Session == nil {
-		return "", summaryHistoryCutoff{}, diagnostics
+		return selection
 	}
 
 	// Acquire read lock to protect Summaries access.
@@ -1250,7 +1259,7 @@ func (p *ContentRequestProcessor) lookUpSessionSummary(
 	defer inv.Session.SummariesMu.RUnlock()
 
 	if inv.Session.Summaries == nil {
-		return "", summaryHistoryCutoff{}, diagnostics
+		return selection
 	}
 	filter := inv.GetEventFilterKey()
 	// For BranchFilterModeAll, prefer the full-session summary under empty filter key.
@@ -1270,20 +1279,20 @@ func (p *ContentRequestProcessor) lookUpSessionSummary(
 	sum := inv.Session.Summaries[filter]
 	if sum != nil && sum.Summary != "" {
 		diagnostics.result = summaryinject.LookupResultExact
-		return sum.Summary,
-			summaryHistoryCutoffFromBoundary(sum.CutoffBoundary()),
-			diagnostics
+		selection.text = sum.Summary
+		selection.cutoff = summaryHistoryCutoffFromBoundary(sum.CutoffBoundary())
+		selection.videoRefs = slices.Clone(sum.VideoRefs)
+		return selection
 	}
 
 	// For BranchFilterModePrefix, aggregate summaries with matching prefix.
 	if p.BranchFilterMode == BranchFilterModePrefix && filter != "" {
-		text, cutoff := p.aggregatePrefixSummaries(inv.Session.Summaries, filter)
-		if text != "" {
+		selection.text, selection.cutoff, selection.videoRefs = p.aggregatePrefixSummaries(inv.Session.Summaries, filter)
+		if selection.text != "" {
 			diagnostics.result = summaryinject.LookupResultPrefix
 		}
-		return text, cutoff, diagnostics
 	}
-	return "", summaryHistoryCutoff{}, diagnostics
+	return selection
 }
 
 // summaryLookupStrategy reports the summary scope this processor searches.
@@ -1451,7 +1460,8 @@ func (p *ContentRequestProcessor) formatSummaryForUser(summary string) string {
 func (p *ContentRequestProcessor) aggregatePrefixSummaries(
 	summaries map[string]*session.Summary,
 	prefix string,
-) (string, summaryHistoryCutoff) {
+) (string, summaryHistoryCutoff, []session.VideoReference) {
+	var refs []session.VideoReference
 	var parts []string
 
 	keys := make([]string, 0, len(summaries))
@@ -1468,13 +1478,14 @@ func (p *ContentRequestProcessor) aggregatePrefixSummaries(
 		// Check if key matches prefix (key starts with "prefix/" or key equals prefix).
 		if session.SummaryFilterKeyMatchesPrefix(key, prefix) {
 			parts = append(parts, sum.Summary)
+			refs = append(refs, sum.VideoRefs...)
 		}
 	}
 	if len(parts) == 0 {
-		return "", summaryHistoryCutoff{}
+		return "", summaryHistoryCutoff{}, nil
 	}
 	boundary, _ := session.SummaryPrefixBoundary(summaries, prefix)
-	return strings.Join(parts, "\n\n"), summaryHistoryCutoffFromBoundary(boundary)
+	return strings.Join(parts, "\n\n"), summaryHistoryCutoffFromBoundary(boundary), refs
 }
 
 // formatSummary applies custom formatter if available, otherwise uses default.
@@ -1504,14 +1515,15 @@ func (p *ContentRequestProcessor) getIncrementMessagesAfterCutoff(
 	req *model.Request,
 	cutoff summaryHistoryCutoff,
 ) []model.Message {
-	return p.getIncrementHistoryAfterCutoff(inv, req, cutoff).messages
+	return p.getIncrementHistoryAfterCutoff(inv, req, requestSummarySelection{cutoff: cutoff}).messages
 }
 
 func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	inv *agent.Invocation,
 	req *model.Request,
-	cutoff summaryHistoryCutoff,
+	selection requestSummarySelection,
 ) projectedHistory {
+	cutoff := selection.cutoff
 	if inv.Session == nil {
 		return projectedHistory{}
 	}
@@ -1521,7 +1533,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	var events []event.Event
 	sessionEvents := sessionEventsSnapshot(inv.Session)
 	projector := responsesHistoryProjector(inv.Model, req)
-	rounds := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
+	rounds, superseded := p.bindNativeToolRounds(inv, filter, sessionEvents, projector)
 	eventCutoff := newEventHistoryCutoff(sessionEvents, cutoff)
 	toolCallIDsToRestoreByEvent := p.toolCallIDsToRestoreByEvent(
 		sessionEvents,
@@ -1636,15 +1648,12 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 	rounds.useNativeCalls(history, projector)
 	history = history.withLateToolResults(rounds)
 
-	// Apply MaxHistoryRuns limit when AddSessionSummary is false.
-	if !p.AddSessionSummary && p.MaxHistoryRuns > 0 {
-		startIdx := projectedHistoryStartIndex(history, inv, p.MaxHistoryRuns)
-		if len(history.items) == len(history.messages) {
-			history.items = history.items[startIdx:]
-		}
-		history.messages = history.messages[startIdx:]
-	}
+	history = p.applyHistoryWindow(history, inv)
 	history = history.withInterruptedToolResults(rounds)
+	if projector != nil {
+		history = history.withVideoHistory(req, selection.videoRefs, superseded)
+	}
+	history.inputScope = p.projectionScope(sessionEvents, filter)
 	history.messages = annotateUserMessagesWithAttachedFiles(history.messages)
 	for i := range history.items {
 		if _, ok := rounds[history.items[i].EffectiveEvent.ID]; ok {
@@ -1658,6 +1667,46 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 			history.items[i].Message,
 		)
 	}
+	return history
+}
+
+// A hidden tail still belongs to the snapshot. Use the stored input
+// before timeline filtering, compaction and message merging.
+func (p *ContentRequestProcessor) projectionScope(
+	events []event.Event, filter string,
+) summaryview.ProjectionScope {
+	switch p.BranchFilterMode {
+	case BranchFilterModePrefix, BranchFilterModeExact, BranchFilterModeSubtree:
+		// Event.Filter includes ancestors and descendants for summary selection.
+	default:
+		filter = ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := &events[i]
+		if e.Filter(filter) {
+			return summaryview.ProjectionScope{
+				FilterKey:        filter,
+				BranchFilterMode: p.BranchFilterMode,
+				Through:          summaryview.Boundary{EventID: e.ID, Timestamp: e.Timestamp},
+			}
+		}
+	}
+	return summaryview.ProjectionScope{}
+}
+
+// Window the selected messages before repairing old rounds. A video source
+// outside this window does not extend it or displace retained messages.
+func (p *ContentRequestProcessor) applyHistoryWindow(
+	history projectedHistory, inv *agent.Invocation,
+) projectedHistory {
+	if p.AddSessionSummary || p.MaxHistoryRuns <= 0 {
+		return history
+	}
+	start := projectedHistoryStartIndex(history, inv, p.MaxHistoryRuns)
+	if len(history.items) == len(history.messages) {
+		history.items = history.items[start:]
+	}
+	history.messages = history.messages[start:]
 	return history
 }
 
@@ -1981,18 +2030,15 @@ func appendProjectedHistory(
 	var mergedCurrentUser model.Message
 	var merged bool
 	for i, msg := range messages {
-		if i == 0 && mergeFirstUser &&
-			mergeLastProjectedUser(history, msg, boundary) {
+		item := summaryview.Item{Message: msg, EffectiveEvent: evt, Boundary: boundary}
+		if i == 0 && mergeFirstUser && mergeLastProjectedUser(history, &item) {
 			mergedCurrentUser = msg
 			merged = true
 			continue
 		}
+		item.EffectiveEvent = effectiveEventForMessage(evt, msg)
 		history.messages = append(history.messages, msg)
-		history.items = append(history.items, summaryview.Item{
-			Message:        msg,
-			EffectiveEvent: effectiveEventForMessage(evt, msg),
-			Boundary:       boundary,
-		})
+		history.items = append(history.items, item)
 	}
 	return mergedCurrentUser, merged
 }
@@ -2011,38 +2057,37 @@ func (p *ContentRequestProcessor) observeSyntheticErrorUserMerge(
 
 func mergeLastProjectedUser(
 	history *projectedHistory,
-	next model.Message,
-	boundary summaryview.Boundary,
+	next *summaryview.Item,
 ) bool {
 	if history == nil || len(history.messages) == 0 ||
 		len(history.messages) != len(history.items) ||
-		next.Role != model.RoleUser {
+		next.Message.Role != model.RoleUser {
 		return false
 	}
 	lastIndex := len(history.messages) - 1
 	if history.messages[lastIndex].Role != model.RoleUser {
 		return false
 	}
-	last := &history.messages[lastIndex]
-	if next.Content != "" {
-		if last.Content == "" {
-			last.Content = next.Content
+	item := &history.items[lastIndex]
+	mergeUserItems(item, next)
+	item.EffectiveEvent = effectiveEventForMessage(item.EffectiveEvent, item.Message)
+	history.messages[lastIndex] = item.Message
+	return true
+}
+
+func mergeUserItems(current, next *summaryview.Item) {
+	if next.Message.Content != "" {
+		if current.Message.Content == "" {
+			current.Message.Content = next.Message.Content
 		} else {
-			last.Content += mergedUserSeparator + next.Content
+			current.Message.Content += mergedUserSeparator + next.Message.Content
 		}
 	}
-	last.ContentParts = append(last.ContentParts, next.ContentParts...)
-	item := &history.items[lastIndex]
-	item.CoveredUserAnchor = false
-	item.Message = *last
-	item.EffectiveEvent = effectiveEventForMessage(
-		item.EffectiveEvent,
-		*last,
-	)
-	if !boundary.IsZero() {
-		item.Boundary = boundary
+	current.AppendUserParts(next)
+	current.CoveredUserAnchor = false
+	if !next.Boundary.IsZero() {
+		current.Boundary = next.Boundary
 	}
-	return true
 }
 
 func effectiveEventForMessage(
@@ -2107,23 +2152,7 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 			current = &cloned
 			continue
 		}
-		current.CoveredUserAnchor = false
-		if msg.Content != "" {
-			if current.Message.Content == "" {
-				current.Message.Content = msg.Content
-			} else {
-				current.Message.Content += mergedUserSeparator + msg.Content
-			}
-		}
-		if len(msg.ContentParts) > 0 {
-			current.Message.ContentParts = append(
-				current.Message.ContentParts,
-				msg.ContentParts...,
-			)
-		}
-		if !item.Boundary.IsZero() {
-			current.Boundary = item.Boundary
-		}
+		mergeUserItems(current, &item)
 	}
 	appendCurrent()
 	return merged
@@ -2430,7 +2459,7 @@ func compactResumeToolRound(
 					"current_invocation_summary",
 				),
 			)
-			compactedMessage.ContentParts = nil
+			compactedMessage.ContentParts = compactedToolResultParts(message)
 			compactedMessage.ReasoningContent = ""
 			compactedMessage.ReasoningSignature = ""
 			changed = true
@@ -3686,28 +3715,7 @@ func (p *ContentRequestProcessor) passTimelineFilter(evt event.Event, inv *agent
 
 // passBranchFilter applies branch-scoping constraints.
 func (p *ContentRequestProcessor) passBranchFilter(evt event.Event, filter string) bool {
-	switch p.BranchFilterMode {
-	case BranchFilterModeExact:
-		return evt.FilterKey == filter
-	case BranchFilterModePrefix:
-		return evt.Filter(filter)
-	case BranchFilterModeSubtree:
-		return filterSubtree(evt.FilterKey, filter)
-	default:
-		return true
-	}
-}
-
-func filterSubtree(eventFilterKey, filterKey string) bool {
-	if filterKey == "" || eventFilterKey == "" {
-		return true
-	}
-	if eventFilterKey == filterKey {
-		return true
-	}
-	filterKey += agent.EventFilterKeyDelimiter
-	eventFilterKey += agent.EventFilterKeyDelimiter
-	return strings.HasPrefix(eventFilterKey, filterKey)
+	return messageprojection.MatchesBranch(&evt, p.BranchFilterMode, filter)
 }
 
 func invocationMessageEqual(invMsg model.Message, evtMsg model.Message) bool {

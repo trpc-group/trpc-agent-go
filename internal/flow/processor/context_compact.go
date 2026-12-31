@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const (
@@ -961,6 +963,16 @@ func compactHistoricalToolResultMessageWithCounter(
 	)
 }
 
+// Size-based placeholders retain only valid video selectors. Explicit
+// policy cleaning replaces the entire result and does not use this helper.
+func compactedToolResultParts(msg model.Message) []model.ContentPart {
+	var parts []model.ContentPart
+	videoref.Visit(msg, func(id session.VideoReference) {
+		parts = append(parts, videoref.Part(id))
+	})
+	return parts
+}
+
 func compactHistoricalToolResultMessageWithCounterAndRef(
 	ctx context.Context,
 	msg model.Message,
@@ -971,7 +983,8 @@ func compactHistoricalToolResultMessageWithCounterAndRef(
 	if msg.Role != model.RoleTool || msg.ToolID == "" || msg.ProviderData != nil || maxTokens <= 0 {
 		return msg, false, 0
 	}
-	if isRecoverablePlaceholderContent(msg.Content) && len(msg.ContentParts) == 0 {
+	parts := compactedToolResultParts(msg)
+	if isRecoverablePlaceholderContent(msg.Content) && len(msg.ContentParts) == len(parts) {
 		return msg, false, 0
 	}
 
@@ -984,10 +997,11 @@ func compactHistoricalToolResultMessageWithCounterAndRef(
 	}
 
 	compacted := model.Message{
-		Role:     msg.Role,
-		Content:  recoverableToolResultPlaceholder(ref),
-		ToolID:   msg.ToolID,
-		ToolName: msg.ToolName,
+		Role:         msg.Role,
+		Content:      recoverableToolResultPlaceholder(ref),
+		ContentParts: parts,
+		ToolID:       msg.ToolID,
+		ToolName:     msg.ToolName,
 	}
 	compactedTokens, err := counter.CountTokens(ctx, compacted)
 	if err != nil || compactedTokens >= originalTokens {

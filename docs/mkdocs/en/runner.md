@@ -741,8 +741,15 @@ If a new user message still fails with `function call "..." has no tool result`
 when using a custom model wrapper, check that the wrapper forwards
 `model.ProviderDataProjector` to the underlying Responses model so Runner can
 match the native call IDs. For tool namespaces, also forward `model.ProviderDataRequestProjector` to resolve
-registered tool names. Chat, `tool_search`, and other provider actions retain
-their existing behavior.
+registered tool names.
+
+For Responses client video, a new user turn makes LLMAgent omit unanswered
+metadata and read calls from earlier turns in the outgoing request only.
+The session keeps the original events. To retry, resume with an empty message
+first as described below. LLMAgent retries pending reads before `BeforeModel`
+runs again, so the matching video reference must be in the retained history
+or the session summary selected for this request.
+Chat and `tool_search` keep their existing behavior.
 
 By default, Runner saves parallel tool results together. If A returns while B
 is running and the run stops before the combined result is saved, both appear

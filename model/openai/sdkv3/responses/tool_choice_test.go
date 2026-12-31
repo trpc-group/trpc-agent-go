@@ -197,6 +197,18 @@ func TestSummaryToolChoiceOverridesExtraFieldsAndSDKOptions(t *testing.T) {
 	require.NotContains(t, got.body, "tool_choice")
 }
 
+func TestNoDeclaredToolsOmitsToolFields(t *testing.T) {
+	req := &model.Request{
+		Messages: []model.Message{model.NewUserMessage("hi")},
+		Tools:    map[string]tool.Tool{"missing": nil, "empty": toolWithoutDeclaration{}},
+	}
+	for _, ctx := range []context.Context{t.Context(), modelrequest.WithToolsDisabled(t.Context())} {
+		got := captureRequestWithContext(ctx, t, req).body
+		require.NotContains(t, got, "tools")
+		require.NotContains(t, got, "tool_choice")
+	}
+}
+
 func TestToolChoiceWithReplayedDeclarations(t *testing.T) {
 	const tool = `{"type":"function","name":"lookup","parameters":{"type":"object"}}`
 	for _, tc := range []struct {
@@ -217,7 +229,8 @@ func TestToolChoiceWithReplayedDeclarations(t *testing.T) {
 			msg.ProviderData = &model.ProviderData{Protocol: responseProvider, Model: "gpt-5",
 				Payload: json.RawMessage("[" + tc.item + "]")}
 			req := &model.Request{Messages: []model.Message{msg, model.NewUserMessage("finish")}}
-			sdk := WithOpenAIOptions(option.WithJSONSet("tool_choice", "required"))
+			sdk := WithOpenAIOptions(option.WithJSONSet("tool_choice", "required"),
+				option.WithJSONSet("tools", []map[string]any{{"type": "web_search"}}))
 			ctx := modelrequest.WithToolsDisabled(context.Background())
 			got := captureRequestWithContext(ctx, t, req, sdk)
 			require.NotContains(t, got.body, "tools")
@@ -233,7 +246,7 @@ func TestToolChoiceWithReplayedDeclarations(t *testing.T) {
 	}
 }
 
-func TestDisabledToolsOverrideChoiceAndSDKOptions(t *testing.T) {
+func TestFinalizationPreservesOnlyPlannedToolsAndOverridesChoice(t *testing.T) {
 	ctx := modelrequest.WithToolsDisabled(context.Background())
 	req := &model.Request{
 		Messages:    []model.Message{model.NewUserMessage("hi")},
@@ -247,18 +260,16 @@ func TestDisabledToolsOverrideChoiceAndSDKOptions(t *testing.T) {
 		},
 		"parallel_tool_calls": true,
 	}
-	params, _, err := New("gpt-5", WithExtraFields(defaults)).buildParams(ctx, req)
-	require.NoError(t, err)
-	require.Empty(t, params.Tools)
-	require.Zero(t, params.ToolChoice)
+	normal := captureRequest(t, req, WithExtraFields(defaults)).body
+	require.Len(t, normal["tools"], 1)
 	for _, stream := range []bool{false, true} {
 		req.Stream = stream
 		got := captureRequestWithContext(ctx, t, req, WithExtraFields(defaults),
 			WithOpenAIOptions(option.WithJSONSet("tool_choice", "required"),
 				option.WithJSONSet("parallel_tool_calls", true),
 				option.WithJSONSet("tools", []map[string]any{{"type": "web_search"}})))
-		require.NotContains(t, got.body, "tools")
-		require.NotContains(t, got.body, "tool_choice")
+		require.Equal(t, normal["tools"], got.body["tools"])
+		require.Equal(t, "none", got.body["tool_choice"])
 		require.NotContains(t, got.body, "parallel_tool_calls")
 		requireJSONField(t, `{"source":"caller"}`, got.body["metadata"])
 	}

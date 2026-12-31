@@ -1033,6 +1033,9 @@ func TestBoundedAsyncSummaryMySQLExpectedCheckpoint(t *testing.T) {
 	wrongTopics := first.Clone()
 	wrongTopics.Topics[1] = "changed"
 	write(wrongTopics, second, isummary.PersistStale)
+	wrongRefs := first.Clone()
+	wrongRefs.VideoRefs = []session.VideoReference{{AssetID: "concurrent"}}
+	write(wrongRefs, second, isummary.PersistStale)
 	wrongBoundary := *first
 	wrongBoundary.Boundary = first.Boundary.Clone()
 	wrongBoundary.Boundary.LastEventID = "other-id"

@@ -728,3 +728,61 @@ func TestMessageIdentityMatchesStableFields(t *testing.T) {
 		toolCallIDs([]model.ToolCall{{ID: "first"}, {ID: "second"}}),
 	)
 }
+
+func TestMergedVideoSourcesFollowFinalRequest(t *testing.T) {
+	user := func(eventID, assetID string) *Item {
+		msg := model.NewUserMessage(eventID)
+		msg.AddVideoAssetID(assetID)
+		return &Item{Message: msg, EffectiveEvent: event.Event{ID: eventID}}
+	}
+	merged := user("u1", "shared")
+	for _, eventID := range []string{"u2", "u3", "u4"} {
+		merged.AppendUserParts(user(eventID, "shared"))
+	}
+	merged.AppendUserParts(user("u5", "removed"))
+	require.Len(t, merged.mergedVideos, 5)
+
+	// A request transform removed one selector and introduced another.
+	merged.Message.ContentParts = merged.Message.ContentParts[:1]
+	merged.Message.AddVideoAssetID("temporary")
+	ctx := ContextWithView(context.Background(), &View{
+		SessionID: "s", Bound: true, Items: []Item{*merged},
+	})
+	sources, present := VideoSources(ctx, "s")
+	require.True(t, present)
+	var events []string
+	for src := range sources {
+		require.Equal(t, "shared", src.Reference.AssetID)
+		events = append(events, src.EventID)
+	}
+	require.ElementsMatch(t, []string{"u1", "u2", "u3", "u4"}, events)
+}
+
+func TestVideoSourcesRequireBoundEventsAndExcludeCoveredAnchors(t *testing.T) {
+	msg := model.NewUserMessage("watch")
+	msg.AddVideoAssetID("clip")
+	view := &View{SessionID: "s", Bound: true, Items: []Item{
+		{Message: msg, EffectiveEvent: event.Event{ID: "anchor"}, CoveredUserAnchor: true},
+		{Message: msg},
+		{Message: msg, EffectiveEvent: event.Event{ID: "current"}},
+	}}
+	ctx := ContextWithView(context.Background(), view)
+	sources, present := VideoSources(ctx, "s")
+	require.True(t, present)
+	require.Len(t, sources, 1)
+	for src := range sources {
+		require.Equal(t, "current", src.EventID)
+		require.Equal(t, "clip", src.Reference.AssetID)
+	}
+	sources, present = VideoSources(ctx, "other")
+	require.True(t, present)
+	require.Empty(t, sources)
+	view.Bound = false
+	sources, present = VideoSources(ContextWithView(context.Background(), view), "s")
+	require.True(t, present)
+	require.Empty(t, sources)
+	for _, ctx := range []context.Context{nil, context.Background()} {
+		_, present = VideoSources(ctx, "s")
+		require.False(t, present)
+	}
+}

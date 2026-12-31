@@ -73,10 +73,13 @@ When the agent reaches the limit and enters finalization, it asks the model for
 an answer based on the results so far. If the model still returns a tool call,
 the framework rejects it.
 
-- By default, the final request omits tool definitions (`tools`).
-- With this option enabled, the final request builds `tools` as usual and sends
-  `tool_choice: "none"`. Keeping the definitions can help reuse the prompt cache
-  from earlier requests.
+- **Responses API** keeps the tools selected for the final request and sends
+  `tool_choice: "none"` by default. No extra model option is needed. This
+  also applies when only history declares tools. Without declarations in
+  either place, the adapter omits `tool_choice`.
+- **Chat Completions** omits tool definitions (`tools`) by default. The
+  `openai.WithPreserveToolsWhenDisabled(true)` option below keeps them
+  and sends `tool_choice: "none"` to help reuse the prompt cache.
 
 Verify that your model and endpoint honor `tool_choice: "none"` before enabling
 the option.
@@ -2419,6 +2422,162 @@ go run ./tools -streaming=false
 
 Type `/exit` to quit. In `tools`, use two turns in the same process, such as `Calculate 123 * 456.` and then `Add 789 to that result.` The session retains the first result for the second turn and is discarded when the process exits. The example README shows an illustrative transcript.
 
+### Audio input and video understanding
+
+Use `msg.AddAudioData(wavBytes, "wav")` or `msg.AddAudioFilePath(path)`
+for WAV or MP3. A function can return `model.ToolResultContent` by value
+with a `ContentTypeAudio` part. Both paths send `input_audio`.
+Function audio stays in the original `function_call_output`.
+
+For tools that return audio or video, omit `function.WithResultFormatter`
+to preserve the media in `model.ToolResultContent`. In `LLMAgent`, a formatter
+takes precedence and produces a text-only default message. To keep the
+formatter, use `ToolResultMessages` to return a `model.RoleTool` message with
+the media parts from `in.Result` and `ToolID` set to `in.ToolCallID`.
+
+Use one video mode across the current message and retained history. The
+model, project and endpoint need access to the video tool. Even an unread
+video reference limits [model switching](#switching-models-and-resuming-tools).
+
+| Video source | User message | Reader |
+| --- | --- | --- |
+| Application asset | `msg.AddVideoAssetID("render-v1")` | An application `video.Reader`, compatible with ordinary functions |
+| File already uploaded to the Files API | `msg.AddVideoFileID("file-abc123")` | The provider, with no client-executed tools in that request |
+
+```go
+// reader implements responses/video.Reader for the caller's authorized assets.
+llm := responses.New("gpt-6.3-astra", responses.WithClientVideoRead(reader))
+msg := model.NewUserMessage("Check audio sync and give timestamps.")
+msg.AddVideoAssetID("render-v1")
+```
+
+With a non-nil reader, `WithClientVideoRead` declares `video_read` in client
+mode from the first model request, even before a user or tool
+provides a video. This keeps the tool list stable when a video arrives.
+Each read requires a matching structured `AssetID` in the request and
+authorization by the reader. A `FileID` selects hosted reads instead.
+
+Pass `llm` to `LLMAgent` and call `Runner.Run` once. The model requests
+metadata or intervals as needed. `Reader.Metadata` returns source properties
+and `Reader.Read` supplies timestamped frames and audio. Client reads use
+the default `store=false`. Hosted reads require only the uploaded file ID.
+The adapter leaves downloads and uploads to the application.
+
+Choose client video for a generation and revision loop. Use a separate
+session for hosted analysis. Past function calls and results can be replayed,
+but client functions loaded by a retained Tool Search output may remain
+active and cause the provider to reject hosted reads.
+
+A video request must contain less than 512 MiB of inline image and audio
+data URLs, including prefixes. The adapter counts inputs, tool results
+and retained reads before sending. It excludes remote URLs and omitted
+reads. Reduce the media or history if needed. The adapter never drops
+frames automatically.
+
+If a hosted read omits its result or returns timestamps without media,
+the session keeps the answer and the original response. Follow-up requests
+skip only the affected read and its result. The model can read the file again.
+
+If `AfterModel` replaces a final text answer in `Message.ProviderData.Payload`
+with a client `video_metadata_call` or `video_read_call`, also set
+`args.Response.Done = false` in the callback. Editing the payload alone leaves
+`Done=true`, so LLMAgent skips the reader.
+
+If the reader returns an error, the run stops. With Runner and LLMAgent,
+choose how to continue in the same session.
+
+- **Retry the current turn.** Pass `model.Message{}` and `agent.WithResume(true)`
+  before sending a new question. Saved results are reused. If reading A
+  succeeds and B fails in the same batch, neither result may have been saved.
+  The reader must allow repeated reads and check authorization each time.
+- **Ask a new question.** With the same Responses model, LLMAgent omits
+  unanswered client metadata and read calls from superseded turns only in
+  the outgoing request. The session retains the original events. References
+  and saved results follow the usual history policy. Even with `WithResume(true)`,
+  a new question does not retry those calls. The model can request new reads.
+
+Resume looks for a structured `AssetID` in the selected
+[session summary](session/summary.md#video-references) and retained history.
+A reference supplied only by `BeforeModel` is unavailable on retry because
+the check runs before the callback.
+
+Video follows the agent's existing history policy.
+
+- With `llmagent.WithAddSessionSummary(true)` and a summary containing
+  references, LLMAgent adds a reference-only user message before the retained
+  history as needed. Videos already attached by the user stay in place.
+  For example, the model can read `v1` from the summary and then call a tool
+  to refresh its status. If the tool also returns `v1`, the reference stays
+  before the read. The tool result lists `v1` in `video_ids` without adding
+  another reference.
+- When summary injection is off, `WithMaxHistoryRuns` limits history by
+  message count. Video does not expand the window. An active read or retry
+  fails if its source drops out. Allow room for references, calls and results.
+- Size-based compaction keeps the `AssetID` alongside the tool-result
+  placeholder. A matching `ForceCleanToolNames` policy replaces the entire result.
+- On a new user turn, the outgoing history omits old video calls and results
+  without a preceding reference. Text answers and unrelated tools remain.
+  A saved answer can still support a caption. To check a new detail, reattach
+  the clip or have a tool return its `AssetID` again. New attachments apply
+  only to subsequent reads.
+
+Client tool search still requires a matching result. Direct callers of
+`GenerateContent` manage call and result pairing themselves.
+
+Attach each `AssetID` or `FileID` only once per request, including retained
+history. For example, after attaching cuts A and B, ask to shorten cut A
+by name. Attach A again if its reference has left the context. Applications
+can inspect `args.Request.Messages` in a `BeforeModel` callback and edit
+a copy for this request based on the user's selection. The adapter preserves
+user attachments as supplied. Use a new ID for a new cut.
+
+If the model has already read `v1` from a summary during this `Runner.Run`,
+queue a text-only follow-up with `runner.EnqueueUserMessage`, for example
+“Check the last second of v1 again.” Attaching `v1` again suppresses the
+summary reference. The only reference then follows the earlier read, so
+the next request can fail before it is sent. To keep the original attachment,
+use `BeforeModel` to edit only the request copy. Place the single reference
+before the first read and name `v1` in the follow-up text.
+
+Before removing or reordering attachments, use `slices.Clone` to copy
+`args.Request.Messages` and each affected message's `ContentParts`.
+Copying the messages alone can leave the parts shared with the session.
+If you also need to change a field such as `part.Video.AssetID`, copy the
+`Video` struct first because the cloned parts still share that pointer.
+
+With `llmagent.WithLLMCallLimitFinalization` or
+`llmagent.WithToolIterationLimitFinalization`, the finalization request
+keeps the `video_read` declaration, references and available results.
+It sets `tool_choice: "none"` to prevent new reads. In client mode, separate
+requests for metadata, a segment and a final answer use three model calls.
+Generating and revising the clip can require more calls. Finalization counts
+toward `MaxLLMCalls`. A clip returned just before the final call may be unread.
+
+A render tool can return a versioned reference when the asset is ready
+and authorized.
+
+```go
+return model.ToolResultContent{
+    {Type: model.ContentTypeVideo, Video: &model.Video{AssetID: "render-v1"}},
+}, nil
+```
+
+The adapter includes `{"video_ids":["render-v1"]}` in the corresponding
+function output. For video alone this is a string. When the tool also
+returns text, images or audio, the adapter appends the JSON as a separate
+`input_text` item. The tool can omit the ID from its status text.
+
+Function outputs cannot contain video references. The adapter sends
+the batch of results in call order followed in the same request by a
+media-only user item for new references. The same model can inspect the
+render. Session history retains the tool origin and call ID. Plain IDs
+in text or JSON do not attach assets. Check access, retention and size
+before replay because frames and audio may be stored in `ProviderData`.
+
+See the [runnable example](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/openairesponses#audio-and-video),
+[reader contract](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses/video)
+and [video history and limits](https://github.com/trpc-group/trpc-agent-go/tree/main/model/openai/sdkv3/responses#video-input).
+
 ### Images returned by tools
 
 For a custom ReadImage tool, use `ToolResultMessages` to return one `RoleTool`
@@ -2463,6 +2622,27 @@ only the encrypted reasoning field from other configured models on each request.
 The session retains the original records. The target still receives the reasoning
 item with its ID and summary. If it looks up that ID, it may return HTTP 400
 when the original response used `store=false` (the adapter default).
+
+**Video history.** To keep video context, continue with a Responses model
+that supports the same video mode. When converting Responses history, the
+built-in Chat Completions and Gemini adapters reject these items before
+sending a request.
+
+- A user video reference (`AssetID` or `FileID`), even if the model never read it.
+- A `video_metadata_call`, a `video_read_call`, or the output of either call.
+- An audio or video part in a function result, even alongside text.
+
+The adapter leaves earlier messages intact. `Runner.Run` may have already
+saved the new user message and does not roll it back if conversion fails.
+Check the session before retrying to avoid duplicates. For a text-only
+follow-up on another adapter, you can start a new session with a text summary.
+
+To send video through the native Hunyuan adapter (`model/hunyuan`), provide
+`Video.URL` or `Video.Data`. The adapter silently skips video parts that contain
+only an `AssetID` or `FileID`. A question with such a reference reaches the
+model as text alone. A user message containing only the reference keeps just
+the `Role` field.
+
 Switching to the built-in Chat Completions adapter sends the visible history,
 matching tool results to calls by `call_id`. Conversion happens on the outgoing
 request, so switching back can replay the native items kept in the session.
@@ -2520,11 +2700,11 @@ shows how to read them with `-web-search`. Web search does not produce local
 Use a root module that recognizes `web_search_call` for both new and saved messages.
 
 A cache-safe summary fork keeps tool definitions for prefix caching and sets
-`tool_choice` to `"none"`, overriding any forced search. If the fork drops tools
-to fit the input budget, the adapter also omits hosted tools. Standalone summaries
-and retries after a context overflow omit top-level tools. If the replayed
-history still declares tools, these requests and call-limit finalization
-send `tool_choice: "none"` while preserving the history.
+`tool_choice` to `"none"`, overriding any forced search. Standalone summaries,
+retries after a context overflow and forks that drop tools to fit the budget
+omit optional tools such as web search. A retained video reference requires
+its matching `video_read` declaration. If the request or its history still
+declares tools, the adapter sends `tool_choice: "none"`.
 
 The [summary input budget](session/summary.md) excludes hosted tools added by the
 adapter. Retained definitions can consume context even with `tool_choice: "none"`.
@@ -2715,7 +2895,7 @@ the [adapter README](https://github.com/trpc-group/trpc-agent-go/tree/main/model
 - The adapter does not invoke local tools or grant approval based on an unknown item. If a provider returns a `computer_call_output` with `acknowledged_safety_checks`, the adapter replays those IDs unchanged. The receiving endpoint may interpret them as confirmation from your application.
 - Automatic replay assumes you trust both the provider and the receiving endpoint. If your application handles approvals or other client actions, you can inspect `Message.ProviderData.Payload` in an `AfterModel` callback.
 - The receiving endpoint decides whether it accepts replayed records. Its errors are returned to the caller. Other protocols keep their own conversion checks.
-- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than web search and tool search, background execution, approval interactions, and provider compaction are outside this adapter. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
+- Server-managed continuation through `previous_response_id` or `conversation`, hosted tools other than web search, tool search and video reads, background execution, approval interactions, and provider compaction are outside this adapter. This is not a complete Responses API client. `openai.WithShowToolCallDelta` is not a Responses option. `Stop`, presence penalty, frequency penalty, and logprobs are rejected. `MaxTokens`, `Temperature`, and `TopP` are sent when set. The examples set only `GenerationConfig.Stream`.
 - Local function calls run through the framework's tool executor. `Runner` waits for a successful completion. Without one, the stream fails and no partial calls run. Streaming examples display assistant text deltas, calls from the completed `Message.ToolCalls`, and results from committed tool messages.
 - In streaming mode, the adapter collects output items, including web search records and unknown types, from `response.output_item.done` events in arrival order. Deltas are previews. If A is complete and B only has an argument delta, only A runs after a successful `response.completed`. The adapter ignores its `output` field. Text, calls, encrypted reasoning, and unknown records sent only there are omitted from replay. If your provider sends records only in the terminal event, use non-streaming mode to read the full `output` array.
 - The adapter skips undecodable SSE payloads. This tolerates non-JSON keepalives but can also lose text or individual calls. A decoded error or a disconnect before completion still prevents execution.

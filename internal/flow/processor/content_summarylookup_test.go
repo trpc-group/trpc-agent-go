@@ -193,7 +193,8 @@ func TestGetSessionSummaryTextMatchesBaseLookup(t *testing.T) {
 			require.Equal(t, wantText, gotText)
 			require.Equal(t, wantCutoff, gotCutoff)
 
-			lookupText, lookupCutoff, _ := p.lookUpSessionSummary(inv)
+			selection := p.lookUpSessionSummary(inv)
+			lookupText, lookupCutoff := selection.text, selection.cutoff
 			require.Equal(t, wantText, lookupText,
 				"diagnostics lookup must return the same text")
 			require.Equal(t, wantCutoff, lookupCutoff,

@@ -136,7 +136,7 @@ func TestRunnerDisablesReplayedToolsOnFinalCall(t *testing.T) {
 				final := requests[1]
 				require.Contains(t, string(final["input"]), tc.item)
 				require.Contains(t, string(final["input"]), "Finish now")
-				require.NotContains(t, final, "tools")
+				require.JSONEq(t, string(requests[0]["tools"]), string(final["tools"]))
 				require.NotContains(t, final, "parallel_tool_calls")
 				require.JSONEq(t, `"none"`, string(final["tool_choice"]))
 			})

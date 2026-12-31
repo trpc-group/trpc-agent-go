@@ -160,8 +160,8 @@ func TestInvalidImageToolOutputFailsBeforeHTTP(t *testing.T) {
 			want:  "image content part has no url or data",
 		},
 		{name: "file", parts: []model.ContentPart{image, {Type: model.ContentTypeFile}}, want: "got file"},
-		{name: "audio", parts: []model.ContentPart{image, {Type: model.ContentTypeAudio}}, want: "got audio"},
-		{name: "video", parts: []model.ContentPart{image, {Type: model.ContentTypeVideo}}, want: "got video"},
+		{name: "audio", parts: []model.ContentPart{image, {Type: model.ContentTypeAudio}}, want: "audio content part is empty"},
+		{name: "video", parts: []model.ContentPart{image, {Type: model.ContentTypeVideo}}, want: "video content part is empty"},
 		{name: "unknown before image", parts: []model.ContentPart{{Type: "hologram"}, image}, want: "got hologram"},
 		{
 			name:  "legacy unsupported type",

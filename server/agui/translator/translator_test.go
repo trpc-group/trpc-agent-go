@@ -492,6 +492,14 @@ func TestQueuedUserMessageContentPartsConversionErrors(t *testing.T) {
 			want: "queued user message video content part is empty",
 		},
 		{
+			name: "ambiguous video reference",
+			message: model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{{
+				Type:  model.ContentTypeVideo,
+				Video: &model.Video{AssetID: "clip", FileID: "file-123"},
+			}}},
+			want: "queued user message video has multiple references",
+		},
+		{
 			name: "nil file",
 			message: model.Message{Role: model.RoleUser, ContentParts: []model.ContentPart{{
 				Type: model.ContentTypeFile,
@@ -522,6 +530,21 @@ func TestQueuedUserMessageContentPartsConversionErrors(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.want)
 		})
 	}
+}
+
+func TestQueuedVideoPrefersURLOrDataOverReferences(t *testing.T) {
+	video := &model.Video{AssetID: "clip", FileID: "file-123", URL: " https://example.com/clip "}
+	content, err := inputContentFromVideo(video)
+	require.NoError(t, err)
+	assert.Equal(t, "https://example.com/clip", content.URL)
+	assert.Empty(t, content.ID)
+
+	video.URL = ""
+	video.Data = []byte("clip")
+	content, err = inputContentFromVideo(video)
+	require.NoError(t, err)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(video.Data), content.Data)
+	assert.Empty(t, content.ID)
 }
 
 func TestQueuedUserMessageContentPartsConversionDefaults(t *testing.T) {

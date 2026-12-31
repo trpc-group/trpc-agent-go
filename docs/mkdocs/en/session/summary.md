@@ -139,6 +139,44 @@ llmAgent := llmagent.New(
 
 After completing the above configuration, the summary feature runs automatically.
 
+## Video references
+
+For Responses video reads, `session.Summary.VideoRefs` carries references
+covered by the selected summary. Each `session.VideoReference` holds one
+`AssetID` from a user or function result, or one `FileID` from a user.
+For example, after an agent renders cuts v1 and v2, the user can ask to
+look at v1 again even after two summaries.
+
+- A rolling summary inherits references from the same scope and adds new
+  ones once per kind and ID. Uncovered messages stay in the live history.
+  The summary stores no video, frames or audio. Original read results
+  remain subject to session retention.
+- Within the history used to build a request, automatic summaries only add
+  stored references that remain visible to the model. If `ForceClean`
+  removes a tool result, that result cannot add a reference. Previously
+  summarized references and independent user attachments remain available.
+  Text, model outputs and temporary `BeforeModel` additions cannot introduce IDs.
+- A tool may return a clip after the request was sent. Even if the previous
+  summary covered the request's last event, the next summary can include
+  the new clip once it covers the result and can verify the order from
+  stored events. A separately generated full-session summary can also
+  include clips from branches excluded by the request's branch filter.
+  This does not add them to the current branch's summary.
+- A manual `CreateSessionSummary` without a request view uses stored events
+  and can reintroduce a reference hidden from the request.
+- With `WithAddSessionSummary(true)`, the default order is the system
+  summary, one reference-only user message, then the retained history.
+  The extra message skips videos already attached by the user and is
+  omitted when empty. It creates no turn or event. If a tool returns the
+  same `AssetID` after a read, the summary reference stays before the read.
+  Responses records the ID on the tool result without repeating the reference.
+  The reader still checks access on each read. Manage file lifetimes separately.
+
+Older summaries without `video_refs` remain readable. Writers using an older
+version may discard the field on update. [Reattach a clip](../model.md#audio-input-and-video-understanding) to
+restore a missing reference. Custom session stores should round-trip
+`video_refs` and can use `Summary.Clone()` for independent copies.
+
 ## Cache-Safe Summary Forking
 
 The summarizer has two request-construction modes.

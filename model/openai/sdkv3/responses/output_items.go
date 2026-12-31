@@ -88,8 +88,10 @@ func readOutputItem(raw json.RawMessage) (nativeItem, error) {
 	}
 	switch typ {
 	case outputTypeMessage, outputTypeReasoning, outputTypeFunctionCall,
-		outputTypeToolSearchCall, outputTypeToolSearchOutput:
-		return responseshistory.ReadCompletedItem(raw)
+		outputTypeToolSearchCall, outputTypeToolSearchOutput,
+		responseshistory.VideoMetadataCall, responseshistory.VideoMetadataOutput,
+		responseshistory.VideoReadCall, responseshistory.VideoReadOutput:
+		return responseshistory.ReadCompletedActionItem(raw)
 	case "function_call_output", "mcp_approval_response":
 		// Local function results and MCP approval decisions belong to the application.
 		return nativeItem{}, fmt.Errorf("unsupported native item type %q", typ)
@@ -97,8 +99,8 @@ func readOutputItem(raw json.RawMessage) (nativeItem, error) {
 	return nativeItem{Type: typ, Raw: raw}, nil
 }
 
-// historyDeclaresTools checks the validated input only when removing top-level
-// tools. Keep provider records intact and disable their use for this request.
+// historyDeclaresTools checks whether the validated input supplies tools
+// even when the request has no top-level declarations.
 func historyDeclaresTools(messages []model.Message) bool {
 	for _, msg := range messages {
 		if msg.ProviderData == nil {

@@ -1559,6 +1559,44 @@ func TestAudioToURLOrBase64(t *testing.T) {
 	}))
 }
 
+func TestVideoReferencesAreNotEncodedAsEmptyUploads(t *testing.T) {
+	for _, msg := range []model.Message{
+		model.NewUserMessage("look"),
+		model.NewUserMessage(""),
+		model.NewToolMessage("call-1", "render", `{"status":"done"}`),
+	} {
+		msg.AddVideoAssetID("asset")
+		msg.AddVideoFileID("file-123")
+		got, err := convertMessage(msg)
+		require.NoError(t, err)
+		assert.Equal(t, msg.Content, got.Content)
+		assert.Empty(t, got.Contents)
+	}
+}
+
+func TestConvertMessageUsesAvailableVideoContent(t *testing.T) {
+	msg := model.NewToolMessage("call-1", "render", "")
+	status := `{"status":"done"}`
+	msg.ContentParts = []model.ContentPart{
+		{Type: model.ContentTypeText, Text: &status},
+		{Type: model.ContentTypeVideo, Video: &model.Video{Format: "mp4"}},
+		{Type: model.ContentTypeVideo, Video: &model.Video{
+			URL: "https://example.com/clip.mp4", Data: []byte("ignored"), AssetID: "asset",
+		}},
+		{Type: model.ContentTypeVideo, Video: &model.Video{
+			Data: []byte("clip"), Format: "mp4", FileID: "file-123",
+		}},
+	}
+	got, err := convertMessage(msg)
+	require.NoError(t, err)
+	require.Len(t, got.Contents, 3)
+	assert.Equal(t, status, got.Contents[0].Text)
+	require.Equal(t, "video_url", got.Contents[1].Type)
+	assert.Equal(t, "https://example.com/clip.mp4", got.Contents[1].VideoUrl.Url)
+	require.Equal(t, "video_url", got.Contents[2].Type)
+	assert.Equal(t, "data:video/mp4;base64,Y2xpcA==", got.Contents[2].VideoUrl.Url)
+}
+
 func TestVideoToURLOrBase64(t *testing.T) {
 	assert.Equal(t, "https://example.com/video.mp4", videoToURLOrBase64(&model.Video{
 		URL:  "https://example.com/video.mp4",

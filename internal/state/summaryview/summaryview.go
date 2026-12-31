@@ -15,13 +15,16 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/statecopy"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarydiag"
+	"trpc.group/trpc-go/trpc-agent-go/internal/videoref"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
 const stateKey = "trpc_agent.summary.model_visible_view"
@@ -87,6 +90,35 @@ type Item struct {
 	// CoveredUserAnchor marks a standalone user message already covered by
 	// the current summary, restored only to anchor a model-visible tail.
 	CoveredUserAnchor bool
+	// A merged user message has one effective event but may contain
+	// attachments from several events. Keep only their original selectors.
+	mergedVideos []videoref.Source
+}
+
+// AppendUserParts preserves the event that supplied each video when two
+// projected user messages share one position in the outgoing request.
+func (i *Item) AppendUserParts(next *Item) {
+	if len(next.Message.ContentParts) == 0 {
+		return
+	}
+	if sources := next.originalVideos(); len(sources) > 0 {
+		i.mergedVideos = append(i.originalVideos(), sources...)
+	}
+	i.Message.ContentParts = append(i.Message.ContentParts, next.Message.ContentParts...)
+}
+
+func (i *Item) originalVideos() []videoref.Source {
+	if i.CoveredUserAnchor {
+		return nil
+	}
+	if i.mergedVideos != nil || i.EffectiveEvent.ID == "" {
+		return i.mergedVideos
+	}
+	var sources []videoref.Source
+	videoref.Visit(i.Message, func(id session.VideoReference) {
+		sources = append(sources, videoref.Source{EventID: i.EffectiveEvent.ID, Reference: id})
+	})
+	return sources
 }
 
 // View is a snapshot of the session-derived history in one model request.
@@ -94,6 +126,7 @@ type Item struct {
 // the request, so asynchronous summary checks use only content the model has
 // actually seen.
 type View struct {
+	InputScope             ProjectionScope
 	SessionID              string
 	FilterKey              string
 	Items                  []Item
@@ -779,6 +812,66 @@ func FromContext(ctx context.Context) (*View, bool) {
 	return cloneView(view), true
 }
 
+// ProjectionScope describes the stored input before filtering and compaction.
+// Through may be later than the last visible item. BranchFilterMode records
+// which branches the request considered within this range.
+type ProjectionScope struct {
+	FilterKey        string
+	BranchFilterMode string
+	Through          Boundary
+}
+
+// VideoScope returns the input range for a bound request when summarizing
+// its branch or the full session. A zero range proves no additional sources.
+func VideoScope(ctx context.Context, sessionID, target string) ProjectionScope {
+	if ctx == nil {
+		return ProjectionScope{}
+	}
+	v, _ := ctx.Value(contextKey{}).(*View)
+	if v == nil || !v.Bound || v.SessionID != sessionID || v.preTailoring {
+		return ProjectionScope{}
+	}
+	if target != "" && target != v.FilterKey {
+		return ProjectionScope{}
+	}
+	return v.InputScope
+}
+
+// VideoSources returns only the structured references visible in the bound
+// request. Read the immutable view in place so matching IDs never clones
+// frames, audio or native results. A missing view denotes a manual summary.
+func VideoSources(ctx context.Context, sessionID string) (map[videoref.Source]bool, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	view, _ := ctx.Value(contextKey{}).(*View)
+	if view == nil {
+		return nil, false
+	}
+	if !view.Bound || view.SessionID != sessionID {
+		return nil, true
+	}
+	visible := make(map[videoref.Source]bool)
+	for i := range view.Items {
+		item := &view.Items[i]
+		if item.mergedVideos == nil {
+			for _, src := range item.originalVideos() {
+				visible[src] = true
+			}
+			continue
+		}
+		// A later request transform may have removed an attachment.
+		remaining := make(map[session.VideoReference]bool)
+		videoref.Visit(item.Message, func(id session.VideoReference) { remaining[id] = true })
+		for _, src := range item.originalVideos() {
+			if remaining[src.Reference] {
+				visible[src] = true
+			}
+		}
+	}
+	return visible, true
+}
+
 // Binding describes the model-visible view state used by summary diagnostics.
 // It carries only counts and stable reason values, never message content.
 type Binding struct {
@@ -1038,6 +1131,7 @@ func cloneViewWithExtensions(view *View, extensions extensionCopies) *View {
 	cloned.Items = make([]Item, len(view.Items))
 	for i := range view.Items {
 		cloned.Items[i] = view.Items[i]
+		cloned.Items[i].mergedVideos = slices.Clone(view.Items[i].mergedVideos)
 		cloned.Items[i].Message = statecopy.Message(view.Items[i].Message)
 		cloned.Items[i].EffectiveEvent = cloneEventWithExtensions(
 			view.Items[i].EffectiveEvent, extensions,

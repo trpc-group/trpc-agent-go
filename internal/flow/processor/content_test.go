@@ -120,12 +120,17 @@ func TestFilterSubtree(t *testing.T) {
 		filterB    = "filter/b"
 	)
 
+	p := NewContentRequestProcessor(WithBranchFilterMode(BranchFilterModeSubtree))
+	filterSubtree := func(key, filter string) bool {
+		return p.passBranchFilter(event.Event{FilterKey: key}, filter)
+	}
 	assert.True(t, filterSubtree(filterA, ""))
 	assert.True(t, filterSubtree("", filterA))
 	assert.True(t, filterSubtree(filterA, filterA))
 	assert.True(t, filterSubtree(filterA+"/x", filterA))
 	assert.False(t, filterSubtree(filterRoot, filterA))
 	assert.False(t, filterSubtree(filterB, filterA))
+	assert.False(t, filterSubtree(filterA+"b", filterA))
 }
 
 func TestContentRequestProcessor_ToolCalls(t *testing.T) {

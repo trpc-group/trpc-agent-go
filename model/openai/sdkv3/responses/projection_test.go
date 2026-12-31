@@ -83,7 +83,7 @@ func TestCallbackEditsCannotIntroduceMalformedArguments(t *testing.T) {
 			}
 			after, err := adapter.ProjectProviderData(tc.after)
 			require.NoError(t, err)
-			err = reconcileProjectedToolNames(nil, tc.before, tc.after, before.ToolCalls, after.ToolCalls)
+			err = reconcileProjectedTools(nil, tc.before, tc.after, before.ToolCalls, after.ToolCalls)
 			if tc.wantError {
 				require.ErrorContains(t, err, "call_1")
 				return

@@ -135,6 +135,18 @@ File URL request body example:
 }
 ```
 
+### Video references in queued messages
+
+When you queue a video without a URL or inline data through
+`runner.EnqueueUserMessage`, set either `model.Video.AssetID` or
+`model.Video.FileID`. Setting both causes the runner to reject the message.
+The `trpc-agent-go.user_message` event and the message snapshot expose the
+reference as a binary part such as
+`{"type":"binary","mimeType":"video/*","id":"render-v1"}`.
+For follow-up questions, reuse the session so the model receives the original
+video reference. Sending the binary ID again as a new user attachment creates
+a generic file reference.
+
 ### External Tool Result Input
 
 After the previous event stream returns a tool call that needs external execution, the caller can request the real-time conversation route again and put one or more `role=tool` messages at the tail of `messages`. The server treats these consecutive tail tool messages as the current tool result input and passes them to the agent to continue the run.

@@ -109,13 +109,9 @@ func TestWebSearchWithLocalToolsAndToolChoice(t *testing.T) {
 	got = captureRequest(t, req, web)
 	requireJSONField(t, `{"type":"web_search"}`, got.body["tool_choice"])
 
-	m := New("gpt-5.4", web, force)
-	params, _, err := m.buildParams(modelrequest.WithToolsDisabled(context.Background()), req)
-	require.NoError(t, err)
-	body, err := json.Marshal(params)
-	require.NoError(t, err)
-	require.NotContains(t, string(body), `"tools"`)
-	require.NotContains(t, string(body), `"tool_choice"`)
+	final := captureRequestWithContext(modelrequest.WithToolsDisabled(t.Context()), t, req, web, force)
+	require.Equal(t, got.body["tools"], final.body["tools"])
+	require.Equal(t, "none", final.body["tool_choice"])
 }
 
 func TestWebSearchStreamUsesDoneItems(t *testing.T) {

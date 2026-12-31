@@ -2114,7 +2114,7 @@ func TestContentRequestProcessor_AggregatePrefixSummaries_Sorted(
 		},
 	}
 
-	got, updatedAt := p.aggregatePrefixSummaries(summaries, "app")
+	got, updatedAt, _ := p.aggregatePrefixSummaries(summaries, "app")
 	require.Equal(t, "root\n\na\n\nb", got)
 	require.Equal(t,
 		time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC),

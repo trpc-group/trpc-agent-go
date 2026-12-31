@@ -14,21 +14,18 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Request-only unknown outputs currently apply to Responses function calls.
-// A matching protocol and model name alone do not define how another adapter
-// represents a missing result.
-const responsesHistoryProtocol = "openai.responses"
-
 type projectNativeCalls func(*model.ProviderData) (model.Message, error)
 
 func responsesHistoryProjector(m model.Model, req *model.Request) projectNativeCalls {
 	projector, ok := m.(model.ProviderDataProjector)
-	if !ok || m.Info().ProviderDataProtocol != responsesHistoryProtocol {
+	if !ok || m.Info().ProviderDataProtocol != responseshistory.Protocol {
 		return nil
 	}
 	if projector, ok := m.(model.ProviderDataRequestProjector); ok && req != nil {
@@ -48,13 +45,14 @@ type nativeToolRoundBinding struct {
 type nativeToolRoundBindings map[string]nativeToolRoundBinding
 
 // Bind the last native assistant reply of each superseded invocation if it
-// contains function calls. The detached snapshot uses wire IDs for result
-// matching and summary boundaries. Keep the stored display for projection.
+// contains functions or client actions. Use wire IDs for result matching
+// and summary boundaries. Video replay also needs earlier records in the
+// same superseded invocation, even if the final answer has no calls.
 func (p *ContentRequestProcessor) bindNativeToolRounds(
 	inv *agent.Invocation, filter string, events []event.Event, project projectNativeCalls,
-) nativeToolRoundBindings {
+) (nativeToolRoundBindings, map[string]bool) {
 	if project == nil {
-		return nil
+		return nil, nil
 	}
 	// Only a Runner user turn can supersede a pending round. In particular,
 	// an AgentTool's input is not evidence that its parent was interrupted.
@@ -64,9 +62,10 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 	}
 	latestUserIndex, latestUserInvocation, userInvocations := p.visibleUserTurns(inv, filter, events)
 	if latestUserInvocation == "" {
-		return nil
+		return nil, nil
 	}
 	rounds := make(nativeToolRoundBindings)
+	var superseded map[string]bool
 	seenNativeReply := make(map[string]bool)
 	for i := len(events) - 1; i >= 0; i-- {
 		evt := &events[i]
@@ -74,12 +73,24 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 			continue
 		}
 		if evt.ID == "" || evt.InvocationID == "" || evt.ParentInvocationID != "" || evt.InvocationID == root.InvocationID ||
-			evt.InvocationID == latestUserInvocation || seenNativeReply[evt.InvocationID] {
+			evt.InvocationID == latestUserInvocation {
 			continue
 		}
 		// A call can arrive after a newer user message. Its own user turn
 		// must be visible to identify it as an earlier invocation in that case.
 		if i > latestUserIndex && !userInvocations[evt.InvocationID] {
+			continue
+		}
+		// Any read in an older turn can lose its reference, even if the
+		// final reply was a normal answer. Restrict function repair to the
+		// last native reply as before.
+		if eventHasProviderData(*evt) {
+			if superseded == nil {
+				superseded = make(map[string]bool)
+			}
+			superseded[evt.ID] = true
+		}
+		if seenNativeReply[evt.InvocationID] {
 			continue
 		}
 		msg := responsesAssistantMessage(evt)
@@ -92,13 +103,15 @@ func (p *ContentRequestProcessor) bindNativeToolRounds(
 			log.Debugf("Interrupted tool history projection failed: stage=bind event_id=%q protocol=%q", evt.ID, msg.ProviderData.Protocol)
 			continue
 		}
-		if len(native.ToolCalls) == 0 {
+		if len(native.ToolCalls) == 0 && !providerdata.ResponseRequestsActions(evt.Response) {
 			continue
 		}
-		rounds[evt.ID] = nativeToolRoundBinding{source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls}
+		rounds[evt.ID] = nativeToolRoundBinding{
+			source: msg.ProviderData, display: msg.ToolCalls, native: native.ToolCalls,
+		}
 		msg.ToolCalls = native.ToolCalls
 	}
-	return rounds
+	return rounds, superseded
 }
 
 // A completed Responses record is a single assistant choice. Native tool
@@ -108,7 +121,7 @@ func responsesAssistantMessage(evt *event.Event) *model.Message {
 		return nil
 	}
 	msg := &evt.Choices[0].Message
-	if msg.Role != model.RoleAssistant || msg.ProviderData == nil || msg.ProviderData.Protocol != responsesHistoryProtocol {
+	if msg.Role != model.RoleAssistant || msg.ProviderData == nil || msg.ProviderData.Protocol != responseshistory.Protocol {
 		return nil
 	}
 	return msg
@@ -255,9 +268,8 @@ func uniqueToolCallPositions(messages []model.Message) map[string]int {
 	return callSites
 }
 
-// Add missing outputs only to the selected request history, after windowing and
-// compaction. They must neither evict a real message nor be reported as
-// compacted successful results.
+// Repair only the selected request, after windowing and compaction. Synthetic
+// outputs must not evict real messages or count as compacted results.
 func (history projectedHistory) withInterruptedToolResults(
 	rounds nativeToolRoundBindings,
 ) projectedHistory {

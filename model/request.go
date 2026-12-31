@@ -299,6 +299,22 @@ func (m *Message) AddVideoData(data []byte, format string) {
 	})
 }
 
+// AddVideoAssetID appends an application-managed video reference. Supply a
+// stable ID that the selected model's video reader can resolve and authorize.
+func (m *Message) AddVideoAssetID(assetID string) {
+	m.ContentParts = append(m.ContentParts, ContentPart{
+		Type: ContentTypeVideo, Video: &Video{AssetID: assetID},
+	})
+}
+
+// AddVideoFileID appends a reference to a video already uploaded to the
+// model provider. The caller manages the uploaded file's lifetime.
+func (m *Message) AddVideoFileID(fileID string) {
+	m.ContentParts = append(m.ContentParts, ContentPart{
+		Type: ContentTypeVideo, Video: &Video{FileID: fileID},
+	})
+}
+
 // ContentType represents the type of content.
 type ContentType string
 
@@ -418,7 +434,8 @@ type Audio struct {
 	Format string `json:"format"`
 }
 
-// Video represents video input for multimodal models.
+// Video represents video input for multimodal models. Reference-based
+// adapters accept one of AssetID and FileID, without URL or Data.
 type Video struct {
 	// URL is the URL of the video. When URL and Data are both set, URL takes
 	// precedence.
@@ -429,6 +446,10 @@ type Video struct {
 	// Data-backed video usually uses a subtype such as "mp4".
 	// URL-backed video may use a full MIME type such as "video/mp4".
 	Format string `json:"format,omitempty"`
+	// AssetID identifies one version of a video managed by the application.
+	AssetID string `json:"asset_id,omitempty"`
+	// FileID identifies a video file managed by the provider.
+	FileID string `json:"file_id,omitempty"`
 }
 
 // NewSystemMessage creates a new system message.
