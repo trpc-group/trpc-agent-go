@@ -256,9 +256,11 @@ This means semantic recall is **eventually consistent** by default.
 
 Use `session_load` with both `event_id` and `tool_call_id` to read a specific parallel result. If the indexed anchor lookup misses, the service looks up the stored parallel tool event by ID in the same session. Surrounding events still require indexed text.
 
+When `session_load` finds the requested `event_id` directly and each matching row in the window has one matching result, it compares the tool name and full text before slicing. It returns identical matches only once. Conflicting results, multiple matches in one row, or multiple matches after inferring the event ID from `tool_call_id` still produce an ambiguity error.
+
 Upgrading does not rewrite existing indexes. To search previously omitted results, rebuild `content_text`, `role` and `embedding` from the stored events with the same text builder and embedding model. Include rows that already have a vector for only the first result. PostgreSQL regenerates `search_vector` when `content_text` changes.
 
-Before rebuilding, check for duplicate `event_id` values within each application, user and session. If an event was replayed, decide which copy should be searchable. Indexing multiple copies can inflate hybrid search scores. If copies in the same window also share a `tool_call_id`, `session_load` may report an ambiguous match.
+Within a session, hybrid search keeps the first occurrence of each `event_id` in each channel (dense and keyword) and ranks the remaining hits consecutively. Within each channel, ties on score and creation time prefer the newest row ID. An event that matches both channels receives the sum of both contributions. Duplicate rows can still take up candidate slots because the database limits results before deduplication.
 
 ## Database Initialization
 

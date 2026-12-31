@@ -321,6 +321,36 @@ func TestSearchEvents_HybridSuccess(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestSearchEvents_HybridReplayAcrossVersions(t *testing.T) {
+	s, mock, db := newTestService(t, &mockEmbedder{embedding: []float64{0.1, 0.2, 0.3}})
+	defer db.Close()
+	columns := []string{
+		"app_name", "user_id", "session_id", "session_created_at", "event_created_at",
+		"event", "content_text", "role", "similarity",
+	}
+	// Older rows omit completion_tokens_details even when the decoded usage is identical.
+	old := `{"id":"A","usage":{"total_tokens":10}}`
+	current := `{"id":"A","usage":{"total_tokens":10,"completion_tokens_details":{}}}`
+	now := time.Now()
+	mock.ExpectQuery(`SELECT se\.app_name`).WillReturnRows(sqlmock.NewRows(columns).
+		AddRow("app", "user", "sess", now, now, old, "A", "assistant", 0.9).
+		AddRow("app", "user", "sess", now, now, current, "A", "assistant", 0.9).
+		AddRow("app", "user", "sess", now, now, `{"id":"B"}`, "B", "assistant", 0.8))
+	mock.ExpectQuery(`ts_rank`).WillReturnRows(sqlmock.NewRows(columns))
+
+	got, err := s.SearchEvents(context.Background(), session.EventSearchRequest{
+		Query: "hello", UserKey: session.UserKey{AppName: "app", UserID: "user"},
+		SearchMode: session.SearchModeHybrid, MaxResults: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "A", got[0].Event.ID)
+	assert.Equal(t, "B", got[1].Event.ID)
+	assert.InDelta(t, 1.0/61, got[0].Score, 1e-9)
+	assert.InDelta(t, 1.0/62, got[1].Score, 1e-9)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSearchEvents_HybridKeywordErrorFallsBackToDense(t *testing.T) {
 	emb := &mockEmbedder{
 		embedding: []float64{0.1, 0.2, 0.3},
@@ -657,6 +687,7 @@ func TestBuildSearchEventsSQL_Filters(t *testing.T) {
 	assert.Contains(t, sql, "se.created_at <= ")
 	assert.Contains(t, sql, "1 - (se.embedding <=> $1) >=")
 	assert.Contains(t, sql, "filterKey")
+	assert.Contains(t, sql, "ORDER BY se.embedding <=> $1, se.created_at DESC, se.id DESC")
 	assert.Contains(t, sql, "LIMIT 7")
 	assert.NotContains(t, sql, "localtime")
 	assert.Contains(t, sql, "ss.expires_at > $4")
@@ -734,6 +765,7 @@ func TestBuildKeywordSearchEventsSQL_Filters(t *testing.T) {
 	assert.Contains(t, sql, "se.created_at >= ")
 	assert.Contains(t, sql, "se.created_at <= ")
 	assert.NotContains(t, sql, "embedding <=>")
+	assert.Contains(t, sql, "ORDER BY similarity DESC, se.created_at DESC, se.id DESC")
 	assert.Contains(t, sql, "LIMIT 9")
 	assert.NotContains(t, sql, "localtime")
 	assert.Contains(t, sql, "ss.expires_at > $4")
@@ -798,6 +830,115 @@ func TestMergeHybridEventResults(t *testing.T) {
 	assert.Equal(t, "inv-c", results[2].Event.InvocationID)
 	assert.InDelta(t, 0.8, results[0].DenseScore, 1e-9)
 	assert.InDelta(t, 0.7, results[0].SparseScore, 1e-9)
+}
+
+func TestMergeHybridEventResults_CountsReplayOncePerChannel(t *testing.T) {
+	now := time.Now()
+	hit := func(id string, at time.Duration, score float64) session.EventSearchResult {
+		return session.EventSearchResult{
+			SessionKey:     session.Key{AppName: "app", UserID: "user", SessionID: "s"},
+			Event:          event.Event{ID: id},
+			EventCreatedAt: now.Add(at),
+			DenseScore:     score,
+		}
+	}
+	// Zero is a valid dense score and must not be replaced by a later hit.
+	a, b := hit("A", 0, 0.9), hit("B", time.Second, 0)
+	replay, c := hit("B", 2*time.Second, -0.1), hit("C", 3*time.Second, -0.2)
+
+	results := mergeHybridEventResults(
+		[]session.EventSearchResult{a, b, replay, c}, nil, 60, 3,
+	)
+	require.Len(t, results, 3)
+	assert.Equal(t, "A", results[0].Event.ID)
+	assert.InDelta(t, 1.0/61, results[0].Score, 1e-12)
+	assert.Equal(t, "B", results[1].Event.ID)
+	assert.InDelta(t, 1.0/62, results[1].Score, 1e-12)
+	assert.Equal(t, "C", results[2].Event.ID)
+	assert.InDelta(t, 1.0/63, results[2].Score, 1e-12)
+
+	keyword, keywordReplay := b, replay
+	keyword.DenseScore, keyword.SparseScore = 0, 0.5
+	keywordReplay.DenseScore, keywordReplay.SparseScore = 0, 0.4
+	results = mergeHybridEventResults(
+		[]session.EventSearchResult{a, b, replay},
+		[]session.EventSearchResult{keyword, keywordReplay}, 60, 3,
+	)
+	require.Len(t, results, 2)
+	assert.Equal(t, "B", results[0].Event.ID)
+	assert.InDelta(t, 1.0/62+1.0/61, results[0].Score, 1e-12)
+	assert.Equal(t, b.DenseScore, results[0].DenseScore)
+	assert.Equal(t, keyword.SparseScore, results[0].SparseScore)
+
+	other := b
+	other.SessionKey.SessionID = "other"
+	results = mergeHybridEventResults(
+		[]session.EventSearchResult{a, b, other}, nil, 60, 3,
+	)
+	require.Len(t, results, 3)
+	assert.Equal(t, "other", results[2].SessionKey.SessionID)
+	assert.InDelta(t, 1.0/63, results[2].Score, 1e-12)
+}
+
+func TestMergeHybridEventResults_DelimiterSafeKeys(t *testing.T) {
+	now := time.Now()
+	makeHit := func(app, user, sess, eventID string, at time.Duration, score float64) session.EventSearchResult {
+		return session.EventSearchResult{
+			SessionKey:     session.Key{AppName: app, UserID: user, SessionID: sess},
+			Event:          event.Event{ID: eventID},
+			EventCreatedAt: now.Add(at),
+			DenseScore:     score,
+		}
+	}
+
+	first := makeHit("app", "user", "a|b", "c", 0, 0.9)
+	second := makeHit("app", "user", "a", "b|c", time.Second, 0.8)
+	third := makeHit("app|x", "y", "s", "id", 2*time.Second, 0.7)
+	fourth := makeHit("app", "x|y", "s", "id", 3*time.Second, 0.6)
+
+	emptyID := session.EventSearchResult{
+		SessionKey:     session.Key{AppName: "app", UserID: "user", SessionID: "s"},
+		Event:          event.Event{InvocationID: "inv-empty"},
+		EventCreatedAt: now.Add(4 * time.Second),
+		DenseScore:     0.5,
+	}
+	rawJSON, err := json.Marshal(emptyID.Event)
+	require.NoError(t, err)
+	literalJSONID := makeHit("app", "user", "s", string(rawJSON), 5*time.Second, 0.4)
+
+	results := mergeHybridEventResults(
+		[]session.EventSearchResult{first, second, third, fourth, emptyID, literalJSONID},
+		nil, 60, 10,
+	)
+	require.Len(t, results, 6)
+	assert.Equal(t, "a|b", results[0].SessionKey.SessionID)
+	assert.Equal(t, "c", results[0].Event.ID)
+	assert.InDelta(t, 1.0/61, results[0].Score, 1e-12)
+	assert.Equal(t, "a", results[1].SessionKey.SessionID)
+	assert.Equal(t, "b|c", results[1].Event.ID)
+	assert.InDelta(t, 1.0/62, results[1].Score, 1e-12)
+	assert.Equal(t, "app|x", results[2].SessionKey.AppName)
+	assert.InDelta(t, 1.0/63, results[2].Score, 1e-12)
+	assert.Equal(t, "x|y", results[3].SessionKey.UserID)
+	assert.InDelta(t, 1.0/64, results[3].Score, 1e-12)
+	assert.Empty(t, results[4].Event.ID)
+	assert.InDelta(t, 1.0/65, results[4].Score, 1e-12)
+	assert.Equal(t, string(rawJSON), results[5].Event.ID)
+	assert.InDelta(t, 1.0/66, results[5].Score, 1e-12)
+
+	keywordFirst := first
+	keywordFirst.DenseScore, keywordFirst.SparseScore = 0, 0.5
+	results = mergeHybridEventResults(
+		[]session.EventSearchResult{first, second},
+		[]session.EventSearchResult{keywordFirst}, 60, 5,
+	)
+	require.Len(t, results, 2)
+	assert.Equal(t, "a|b", results[0].SessionKey.SessionID)
+	assert.Equal(t, "c", results[0].Event.ID)
+	assert.InDelta(t, 1.0/61+1.0/61, results[0].Score, 1e-12)
+	assert.Equal(t, "a", results[1].SessionKey.SessionID)
+	assert.Equal(t, "b|c", results[1].Event.ID)
+	assert.InDelta(t, 1.0/62, results[1].Score, 1e-12)
 }
 
 func TestMergeHybridEventResults_DistinctEventIDs(t *testing.T) {

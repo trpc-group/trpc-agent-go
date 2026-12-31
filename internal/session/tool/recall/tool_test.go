@@ -1326,6 +1326,82 @@ func TestLoadTool_AmbiguousContinuation(t *testing.T) {
 	require.ErrorContains(t, err, "ambiguous")
 }
 
+func TestLoadTool_ReplayedToolResult(t *testing.T) {
+	tools := func(a, b string) event.Event {
+		return historyEvent("tools",
+			model.NewToolMessage("a", "first", a),
+			model.NewToolMessage("b", "second", b),
+		)
+	}
+	renamed := historyEvent("tools",
+		model.NewToolMessage("a", "first", "alpha"),
+		model.NewToolMessage("b", "other", "beta"),
+	)
+	repeated := historyEvent("tools",
+		model.NewToolMessage("b", "second", "beta"),
+		model.NewToolMessage("b", "second", "beta"),
+	)
+	for name, tc := range map[string]struct {
+		rows    []event.Event
+		wantErr bool
+	}{
+		"identical":             {rows: []event.Event{tools("alpha", "beta"), tools("alpha", "beta")}},
+		"first a empty":         {rows: []event.Event{tools("", "beta"), tools("alpha", "beta")}},
+		"both a empty":          {rows: []event.Event{tools("", "beta"), tools("", "beta")}},
+		"three copies":          {rows: []event.Event{tools("alpha", "beta"), tools("x", "beta"), tools("alpha", "beta")}},
+		"conflicting b":         {rows: []event.Event{tools("alpha", "beta"), tools("alpha", "betZ")}, wantErr: true},
+		"same then conflict":    {rows: []event.Event{tools("alpha", "beta"), tools("alpha", "beta"), tools("alpha", "betZ")}, wantErr: true},
+		"different tool name":   {rows: []event.Event{tools("alpha", "beta"), renamed}, wantErr: true},
+		"multiple b in one row": {rows: []event.Event{repeated, tools("alpha", "beta")}, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := append([]event.Event{historyEvent("question", model.NewUserMessage("run both"))}, tc.rows...)
+			ctx, _ := historyContext(t, events...)
+			if tc.wantErr {
+				// beta and betZ share the returned prefix, so this also checks
+				// that the comparison happens before slicing.
+				_, err := NewLoadTool().Call(ctx, []byte(`{"event_id":"tools","tool_call_id":"b","after":3,"content_limit":2}`))
+				require.ErrorContains(t, err, "ambiguous")
+				return
+			}
+			got := loadHistory(t, ctx, LoadSessionRequest{EventID: "tools", ToolCallID: "b"})
+			require.Len(t, got, 2)
+			assert.Equal(t, "question", got[0].EventID)
+			assert.Equal(t, "tools", got[1].EventID)
+			assert.Equal(t, "b", got[1].ToolCallID)
+			assert.Equal(t, "second: beta", got[1].Content)
+			assert.False(t, got[1].ContentTruncated)
+
+			// Include all copies and apply the byte range to the result once.
+			got = loadHistory(t, ctx, LoadSessionRequest{
+				EventID: "tools", ToolCallID: "b", After: 3, ContentOffset: 1, ContentLimit: 2,
+			})
+			require.Len(t, got, 1)
+			assert.Equal(t, "et", got[0].Content)
+			assert.Equal(t, 4, got[0].ContentBytes)
+			assert.True(t, got[0].ContentTruncated)
+		})
+	}
+}
+
+func TestLoadTool_InferredAnchorWithReplayedResults(t *testing.T) {
+	// The default window starts at the first copy and misses the latest result.
+	first := historyEvent("tools", model.NewToolMessage("b", "report", "old"))
+	last := historyEvent("tools", model.NewToolMessage("b", "report", "new"))
+	question := historyEvent("question", model.NewUserMessage("status"))
+	question.Timestamp = time.Unix(100, 0).UTC()
+	first.Timestamp = question.Timestamp.Add(time.Second)
+	last.Timestamp = first.Timestamp.Add(time.Second)
+	ctx, _ := historyContext(t, question, first, first, last)
+	for _, args := range []string{
+		`{"tool_call_id":"b"}`,
+		`{"event_id":"stale","tool_call_id":"b"}`,
+	} {
+		_, err := NewLoadTool().Call(ctx, []byte(args))
+		assert.ErrorContains(t, err, "ambiguous", "request %s", args)
+	}
+}
+
 func TestLoadAndSearchTool_ImageCaption(t *testing.T) {
 	caption := model.Message{Role: model.RoleUser, ToolID: "a", Content: "Image sample"}
 	ctx, _ := historyContext(t,

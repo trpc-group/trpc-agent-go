@@ -283,7 +283,7 @@ func (s *Service) buildSearchEventsSQL(
 		`1 - (se.embedding <=> $1)`,
 	)
 	parts = append(parts,
-		`ORDER BY se.embedding <=> $1, se.created_at DESC`,
+		`ORDER BY se.embedding <=> $1, se.created_at DESC, se.id DESC`,
 		fmt.Sprintf(`LIMIT %d`, topK),
 	)
 	return strings.Join(parts, " "), args
@@ -327,7 +327,7 @@ func (s *Service) buildKeywordSearchEventsSQL(
 		"",
 	)
 	parts = append(parts,
-		`ORDER BY similarity DESC, se.created_at DESC`,
+		`ORDER BY similarity DESC, se.created_at DESC, se.id DESC`,
 		fmt.Sprintf(`LIMIT %d`, topK),
 	)
 	return strings.Join(parts, " "), args
@@ -458,20 +458,22 @@ func mergeHybridEventResults(
 		score  float64
 	}
 
-	merged := make(map[string]*hybridEntry, len(denseResults)+len(keywordResults))
-	addResult := func(
-		results []session.EventSearchResult,
-		dense bool,
-	) {
-		for rank, result := range results {
+	merged := make(map[eventSearchResultKey]*hybridEntry, len(denseResults)+len(keywordResults))
+	addResult := func(results []session.EventSearchResult) {
+		// A replayed event can occupy several rows in one channel.
+		// Count it once per channel and rank the remaining hits densely.
+		seen := make(map[eventSearchResultKey]struct{}, len(results))
+		for _, result := range results {
 			id := eventSearchResultID(result)
-			rrfScore := 1.0 / float64(k+rank+1)
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			rrfScore := 1.0 / float64(k+len(seen))
 			if existing, ok := merged[id]; ok {
+				// Dense results are processed first, so this is a keyword hit.
 				existing.score += rrfScore
-				if dense && existing.result.DenseScore == 0 {
-					existing.result.DenseScore = result.DenseScore
-				}
-				if !dense && existing.result.SparseScore == 0 {
+				if existing.result.SparseScore == 0 {
 					existing.result.SparseScore = result.SparseScore
 				}
 				if strings.TrimSpace(existing.result.Text) == "" {
@@ -489,8 +491,8 @@ func mergeHybridEventResults(
 		}
 	}
 
-	addResult(denseResults, true)
-	addResult(keywordResults, false)
+	addResult(denseResults)
+	addResult(keywordResults)
 
 	fused := make([]*hybridEntry, 0, len(merged))
 	for _, entry := range merged {
@@ -516,31 +518,41 @@ func mergeHybridEventResults(
 	return results
 }
 
+const (
+	eventSearchKeyByID uint8 = iota
+	eventSearchKeyByJSON
+	eventSearchKeyByMetadata
+)
+
+type eventSearchResultKey struct {
+	sessionKey session.Key
+	kind       uint8
+	value      string
+	role       string
+	text       string
+}
+
 func eventSearchResultID(
 	result session.EventSearchResult,
-) string {
-	keyParts := []string{
-		result.SessionKey.AppName,
-		result.SessionKey.UserID,
-		result.SessionKey.SessionID,
+) eventSearchResultKey {
+	key := eventSearchResultKey{
+		sessionKey: result.SessionKey,
 	}
 	if id := strings.TrimSpace(result.Event.ID); id != "" {
-		return strings.Join(append(keyParts, id), "|")
+		key.kind = eventSearchKeyByID
+		key.value = id
+		return key
 	}
 	if eventBytes, err := json.Marshal(result.Event); err == nil {
-		return strings.Join(
-			append(keyParts, string(eventBytes)),
-			"|",
-		)
+		key.kind = eventSearchKeyByJSON
+		key.value = string(eventBytes)
+		return key
 	}
-	return strings.Join(
-		append(keyParts,
-			result.EventCreatedAt.UTC().Format(time.RFC3339Nano),
-			strings.TrimSpace(result.Role.String()),
-			strings.TrimSpace(result.Text),
-		),
-		"|",
-	)
+	key.kind = eventSearchKeyByMetadata
+	key.value = result.EventCreatedAt.UTC().Format(time.RFC3339Nano)
+	key.role = strings.TrimSpace(result.Role.String())
+	key.text = strings.TrimSpace(result.Text)
+	return key
 }
 
 func compactStrings(values []string) []string {
