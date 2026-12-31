@@ -453,7 +453,7 @@ _ = ok
 managed.Cancel(requestID)
 ```
 
-#### Queue a New User Message into the Same Run
+#### Queue a New User Message into the Same Run (Default Behavior)
 
 Sometimes you do not want to start a second run. You want to keep the current
 `requestID`, queue a new `role=user` message, and insert it only after the
@@ -547,6 +547,31 @@ If you want the implementation-level mapping, this happens after one
 `runOneStep()` finishes and before the next `runOneStep()` starts.
 
 Runnable example: `examples/steer/`
+
+#### Interrupt Model Generation with New Input (Active Steering)
+
+To react to new user input during request preparation or uncommitted model
+generation on a Runner-managed non-graph `LLMAgent`, opt in to active steering:
+
+```go
+ag := llmagent.New(
+    "assistant",
+    llmagent.WithModel(modelInstance),
+    llmagent.WithInterruptOnUserMessage(true),
+)
+r := runner.NewRunner("app", ag)
+// While r.Run is active, call runner.EnqueueUserMessage(r, requestID, message).
+```
+
+Queued mode remains the default. With active steering enabled, timing determines how new input takes effect.
+
+- During preparation, Flow rebuilds the request without using an extra `MaxLLMCalls` slot or emitting `model.interrupted`.
+- During generation, before the response is committed, Flow cancels only the current model call. If the Run can continue, the client receives `model.interrupted` and the model generates a new response with the additional input in the same Run.
+- Once Flow accepts a tool batch or provider-native action, it waits for the batch to finish and the results to be saved before consuming new input.
+
+`runner.WithPersistInterruptedAssistant(true)` saves the assistant draft after plugin processing with reason `user_input`. Even without new input, active mode stops inference if a required event fails processing or storage. Check `Error` and `RunOutcome` on `runner.completion`.
+
+See the [steering guide](steering.md), [tool results after a timeout](steering.md#tool-result-timeout), and [runnable examples](steering.md#steering-examples).
 
 #### Receive a Result Event for Each Tool Call
 
@@ -1279,7 +1304,8 @@ eventChan, err := r.Run(
 
 Supported modes (graph-specific events require a graph workflow):
 
-- `messages`: model output events (for example, `chat.completion.chunk`)
+- `messages`: model output events (for example, `chat.completion.chunk`) and
+  `model.interrupted` lifecycle markers
 - `latency_diagnostics`: `preprocessing.status` events carrying a decodable, non-null
   `event.LatencyDiagnostic` extension
 - `updates`: `graph.state.update` / `graph.channel.update` / `graph.execution`

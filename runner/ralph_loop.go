@@ -23,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -218,6 +219,13 @@ func (a *ralphLoopAgent) SupportsInvocationSkillLoads() bool {
 	return ok && support.SupportsInvocationSkillLoads()
 }
 
+func (a *ralphLoopAgent) InterruptOnUserMessageEnabled() bool {
+	if a == nil || a.inner == nil {
+		return false
+	}
+	return steer.AgentEnablesInterrupt(a.inner)
+}
+
 func (a *ralphLoopAgent) Run(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -332,6 +340,10 @@ func (a *ralphLoopAgent) newInnerInvocation(
 	if queue, ok := agent.GetStateValue[*steer.Queue](base, steer.StateKeyQueuedUserMessages); ok && queue != nil {
 		steer.AttachBorrowed(inner, queue)
 	}
+	if tracker := receipt.FromInvocation(base); tracker != nil {
+		receipt.AttachBorrowed(inner, tracker)
+	}
+	steer.CopyInitialInputVerifier(base, inner)
 	return inner
 }
 

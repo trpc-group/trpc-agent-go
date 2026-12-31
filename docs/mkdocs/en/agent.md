@@ -1631,3 +1631,13 @@ Each recorded step carries stable fields such as:
 - `Error`: the terminal step error, when the step fails
 
 For a complete example, see [examples/graph/execution_trace](https://github.com/trpc-group/trpc-agent-go/tree/main/examples/graph/execution_trace).
+
+### Interrupt Generation on Queued User Input (Active Steering)
+
+`llmagent.WithInterruptOnUserMessage(true)` lets a Runner-managed non-graph
+`LLMAgent` rebuild an unsent request or cancel an uncommitted model generation
+when `runner.EnqueueUserMessage` accepts new input, continuing within the same
+Run. It defaults to `false`; accepted tool batches and provider-native actions
+still finish and persist before queued input is consumed. See
+[Mid-Run Steering Design & Guide](steering.md) and
+[Runner](runner.md#interrupt-model-generation-with-new-input-active-steering).

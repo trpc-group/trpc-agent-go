@@ -33,7 +33,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	itelemetry "trpc.group/trpc-go/trpc-agent-go/internal/telemetry"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
@@ -623,6 +625,11 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendEventWithReque
 	)
 }
 
+// emitFunctionResponseEventAndWait publishes a tool-result or provider-action
+// result event and waits for Runner processing. Active steering runs require an
+// error-bearing persistence receipt and retain Runner's deduplicated appender
+// before exposing the event to Runner so detached deadline fallbacks stay
+// deduplicated even after invocation cleanup.
 func emitFunctionResponseEventAndWait(
 	ctx context.Context,
 	invocation *agent.Invocation,
@@ -633,6 +640,50 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
+	tracker := receipt.FromInvocation(invocation)
+	if (steer.Enabled(invocation) && tracker != nil) || appender.IsActiveFallback(ctx, invocation) {
+		// Freeze both the retained Runner appender and active-steering
+		// fail-closed policy before handing the event to Runner so detached
+		// deadline persistence retains them even after invocation cleanup.
+		persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
+		deadlineEvent := steer.CloneEventPreservingID(functionResponseEvent)
+		var err error
+		if tracker != nil {
+			err = tracker.EmitAndWait(
+				ctx,
+				invocation,
+				eventChan,
+				functionResponseEvent,
+				funcRespWaitTimeout(ctx),
+			)
+		} else {
+			err = receipt.ErrTrackerClosed
+		}
+		if err != nil {
+			steer.Fail(invocation, err)
+			// Only trigger Run-deadline fallback when the Run context itself
+			// actually expired (not on plugin or storage-internal timeouts while
+			// the Run context is still live). If Runner already closed the
+			// tracker upon Run expiration before EmitAndWait ran, allow the
+			// single active fail-closed fallback as well.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+				(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, receipt.ErrTrackerClosed)) {
+				if persistErr := persistFunctionResponseAfterDeadline(
+					persistCtx,
+					invocation,
+					deadlineEvent,
+				); persistErr != nil {
+					log.WarnfContext(
+						ctx,
+						"Persist tool response after deadline failed: %v",
+						persistErr,
+					)
+				}
+			}
+			return nil, err
+		}
+		return functionResponseEvent, nil
+	}
 	emitErr := agent.EmitEvent(
 		ctx,
 		invocation,
@@ -772,10 +823,14 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendPerCallResultE
 		}
 	}
 	toolresultround.Mark(errorEvent, true)
+	fallbackCtx := ctx
+	if steer.Enabled(invocation) || appender.IsActiveFallback(ctx, invocation) {
+		fallbackCtx = appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
+	}
 	emitErr := agent.EmitEvent(ctx, invocation, eventChan, errorEvent)
 	if emitErr != nil {
 		if persistErr := persistFunctionResponseAfterDeadline(
-			ctx,
+			fallbackCtx,
 			invocation,
 			errorEvent,
 		); persistErr != nil {
@@ -802,6 +857,7 @@ func persistFunctionResponseAfterDeadline(
 		funcRespDeadlinePersistenceTimeout,
 	)
 	defer cancel()
+	originalID := functionResponseEvent.ID
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
@@ -811,6 +867,35 @@ func persistFunctionResponseAfterDeadline(
 	if functionResponseEvent.ParentMetadata != nil {
 		metadata := *functionResponseEvent.ParentMetadata
 		parentMetadata = &metadata
+	}
+	// In active steering mode, Runner's retained appender coordinates single-
+	// flight OnEvent plugin execution, snapshot reuse, and B1 first-write
+	// dedup in one place. Hand it the pre-plugin event directly without
+	// re-running plugins eagerly.
+	if appender.IsActiveFallback(ctx, invocation) {
+		activeCtx := appender.WithDedupeKey(persistCtx, originalID, originalID)
+		attached, err := appender.Invoke(activeCtx, invocation, functionResponseEvent)
+		if attached {
+			return err
+		}
+		// Direct SessionService fallback without Runner appender still enforces
+		// active fail-closed plugin semantics (never persisting raw original on
+		// plugin error or panic).
+		var pluginErr error
+		functionResponseEvent, pluginErr = applyEventPluginsStrictAfterDeadline(
+			persistCtx,
+			invocation,
+			functionResponseEvent,
+		)
+		if pluginErr != nil {
+			return pluginErr
+		}
+		restoreEventRoutingFields(functionResponseEvent, routeEvent)
+		functionResponseEvent.ParentMetadata = parentMetadata
+		if hasToolResultRoundMarker {
+			toolresultround.Mark(functionResponseEvent, toolResultRoundIncomplete)
+		}
+		return appendEventDirectlyAfterDeadline(persistCtx, invocation, routeEvent, functionResponseEvent)
 	}
 	functionResponseEvent = applyEventPluginsAfterDeadline(
 		persistCtx,
@@ -826,6 +911,11 @@ func persistFunctionResponseAfterDeadline(
 		)
 	}
 
+	persistCtx = appender.WithDedupeKey(
+		persistCtx,
+		functionResponseEvent.ID,
+		originalID,
+	)
 	attached, err := appender.Invoke(
 		persistCtx,
 		invocation,
@@ -837,6 +927,15 @@ func persistFunctionResponseAfterDeadline(
 	if attached {
 		return nil
 	}
+	return appendEventDirectlyAfterDeadline(persistCtx, invocation, routeEvent, functionResponseEvent)
+}
+
+func appendEventDirectlyAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	routeEvent *event.Event,
+	evt *event.Event,
+) error {
 	if invocation == nil || invocation.SessionService == nil {
 		return errors.New("session service unavailable after deadline")
 	}
@@ -851,10 +950,36 @@ func persistFunctionResponseAfterDeadline(
 		return errors.New("session unavailable after deadline")
 	}
 	return invocation.SessionService.AppendEvent(
-		persistCtx,
+		ctx,
 		persistSession,
-		functionResponseEvent,
+		evt,
 	)
+}
+
+func applyEventPluginsStrictAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	evt *event.Event,
+) (result *event.Event, err error) {
+	if evt == nil || invocation == nil || invocation.Plugins == nil {
+		return evt, nil
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			log.ErrorfContext(ctx, log.PanicPrefix+" panic in plugin OnEvent: %v\n%s", v, debug.Stack())
+			result = nil
+			err = fmt.Errorf("event plugin panicked: %v", v)
+		}
+	}()
+	updated, pluginErr := invocation.Plugins.OnEvent(ctx, invocation, evt)
+	if pluginErr != nil {
+		log.ErrorfContext(ctx, "plugin OnEvent failed: %v", pluginErr)
+		return nil, fmt.Errorf("event plugin: %w", pluginErr)
+	}
+	if updated == nil {
+		return evt, nil
+	}
+	return updated, nil
 }
 
 func applyEventPluginsAfterDeadline(
@@ -1216,6 +1341,20 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 			if result.event != nil {
 				stateResults[result.index] =
 					cloneToolResultForStateFinalization(result)
+				if shouldPersistParallelPerCallResultAfterDeadline(
+					ctx,
+					invocation,
+					processingErr,
+					result,
+				) {
+					p.persistParallelPerCallResultAfterDeadline(
+						ctx,
+						invocation,
+						req,
+						llmResponse,
+						result,
+					)
+				}
 			}
 			continue
 		}
@@ -1291,6 +1430,68 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 		nil,
 	)
 	return lastEvent, nil
+}
+
+func shouldPersistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	processingErr error,
+	result toolResult,
+) bool {
+	if result.unstarted || result.event == nil {
+		return false
+	}
+	if !steer.Enabled(invocation) && !appender.IsActiveFallback(ctx, invocation) {
+		return false
+	}
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		(errors.Is(processingErr, context.DeadlineExceeded) ||
+			errors.Is(processingErr, receipt.ErrTrackerClosed))
+}
+
+func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	llmResponse *model.Response,
+	result toolResult,
+) {
+	toolEvent := result.event
+	toolEvent.StateDelta = nil
+	clearSkipSummarization(toolEvent)
+	hookCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		funcRespDeadlinePersistenceTimeout,
+	)
+	defer cancel()
+	if err := p.applyAfterToolMessagesHooks(
+		hookCtx,
+		invocation,
+		req,
+		llmResponse,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"AfterToolMessages failed during parallel deadline fallback: %v",
+			err,
+		)
+		return
+	}
+	toolresultround.Mark(toolEvent, true)
+	toolEvent.RequiresCompletion = true
+	persistCtx := appender.WithActiveFallback(appender.Retain(ctx, invocation), invocation)
+	if err := persistFunctionResponseAfterDeadline(
+		persistCtx,
+		invocation,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"Persist parallel tool response after deadline failed: %v",
+			err,
+		)
+	}
 }
 
 func cloneToolResultForStateFinalization(result toolResult) toolResult {

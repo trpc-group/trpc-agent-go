@@ -338,8 +338,21 @@ Some “after” hooks can override:
 
 - If a plugin returns an error from agent/model/tool hooks, the run fails (the
   error is returned to the caller).
-- If an `OnEvent` hook returns an error or panics, Runner logs the failure and
-  continues with the original event.
+- In default mode, if an `OnEvent` hook returns an error or panics, Runner logs
+  the failure and continues with the original event (including the existing
+  default deadline-fallback behavior).
+- With `llmagent.WithInterruptOnUserMessage(true)` on a Runner-managed
+  `LLMAgent`, an `OnEvent` error or panic on a required event stops further
+  inference, even without queued input. Runner never falls back to saving the
+  unredacted original. This also applies when saving completed tool results
+  after the Run deadline.
+
+If a plugin rejects the last error and the caller has received no terminal
+error, Runner reports a generic failure on `runner.completion`. If a plugin
+processing a normal event only returns `ctx.Err()` because the whole Run was
+cancelled or timed out, Runner preserves that outcome. See
+[required events and errors](steering.md#steering-errors) and
+[tool results after a timeout](steering.md#tool-result-timeout).
 
 ### Concurrency (important)
 
@@ -385,6 +398,21 @@ the appropriate time in the caller.
   Rewriting a terminal model error as a user-facing reply in `OnEvent`
   leaves the original error intact. The LLM flow stops without consuming
   queued follow-ups or calling the model again.
+
+In active mode, `OnEvent` can redact text `Content` or tool `Arguments` for
+display. Tools still receive the arguments that Flow accepted. Follow these
+rules to keep history usable for the next model call.
+
+- Preserve required message content, the role of each `Choice`, and the state
+  keys required by `WithOutputKey`.
+- Keep the number, IDs, types, names, and order of tool calls and results.
+  Do not add or modify native `ProviderData` or its source extension. Edit
+  `ProviderData.Payload` in `AfterModel` before the response is committed.
+- Keep public event IDs nonempty and unique in the session. Preserve all
+  correlation fields on `model.interrupted`, including empty fields.
+- If a plugin removes the `consumed` marker from an otherwise valid queued user
+  message, Runner restores it. A conflicting status such as `pending` or
+  invalid JSON causes Runner to reject the event and stop inference.
 
 ### Runner completion hooks
 

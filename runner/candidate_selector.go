@@ -23,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -159,6 +160,13 @@ func (a *candidateSelectorAgent) SupportsInvocationSkillLoads() bool {
 	}
 	support, ok := a.inner.(agent.InvocationSkillLoadSupport)
 	return ok && support.SupportsInvocationSkillLoads()
+}
+
+func (a *candidateSelectorAgent) InterruptOnUserMessageEnabled() bool {
+	if a == nil || a.inner == nil {
+		return false
+	}
+	return steer.AgentEnablesInterrupt(a.inner)
 }
 
 func (a *candidateSelectorAgent) Run(
@@ -431,6 +439,9 @@ func (a *candidateSelectorAgent) bypassReason(
 	if runOptionsResumeCheckpoint(invocation.RunOptions) {
 		return "runtime state resumes a graph checkpoint"
 	}
+	if steer.Enabled(invocation) || steer.AgentEnablesInterrupt(a.inner) {
+		return "active steering is enabled"
+	}
 	return ""
 }
 
@@ -479,6 +490,7 @@ func (a *candidateSelectorAgent) newAttemptInvocation(
 	innerInv.MaxLLMCalls = base.MaxLLMCalls
 	innerInv.MaxToolIterations = base.MaxToolIterations
 	barrier.Enable(innerInv)
+	steer.CopyInitialInputVerifier(base, innerInv)
 	return innerInv
 }
 

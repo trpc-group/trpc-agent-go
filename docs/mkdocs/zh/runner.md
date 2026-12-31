@@ -437,7 +437,7 @@ _ = ok
 managed.Cancel(requestID)
 ```
 
-#### 在同一轮 run 中排队插入新的用户消息
+#### 在同一轮 run 中排队插入新的用户消息（默认行为）
 
 有些场景下，你并不想启动第二轮 run，而是希望继续使用当前的
 `requestID`，把新的 `role=user` 消息排队，等当前这一轮 assistant 处理完后，
@@ -526,6 +526,32 @@ tool(result B)
 `runOneStep()` 开始之前。
 
 可运行示例：`examples/steer/`
+
+<a id="active-steering"></a>
+
+#### 用新输入打断模型生成（主动 Steering）
+
+如果希望在**准备请求阶段**或**模型生成尚未提交阶段**立即响应新输入，可以在 Runner 管理的非 Graph `LLMAgent` 上显式开启主动模式：
+
+```go
+ag := llmagent.New(
+    "assistant",
+    llmagent.WithModel(modelInstance),
+    llmagent.WithInterruptOnUserMessage(true),
+)
+r := runner.NewRunner("app", ag)
+// r.Run 活跃期间，调用 runner.EnqueueUserMessage(r, requestID, message)。
+```
+
+默认使用排队模式。开启主动模式后，新输入何时生效取决于框架是否已经接受模型响应。
+
+- 准备请求期间收到新输入时，框架重新构建请求，不额外消耗 `MaxLLMCalls` 额度，也不发送 `model.interrupted`。
+- 模型生成期间、响应提交前收到新输入时，框架只取消当前模型调用。若 Run 仍能继续，客户端会收到 `model.interrupted`，模型在同一次 Run 中带着新输入重新生成。
+- 接受整批工具调用或模型提供方的原生操作后，框架先完成该批次并保存结果，再处理新输入。
+
+`runner.WithPersistInterruptedAssistant(true)` 可保存插件处理后的助手草稿，中断原因记为 `user_input`。即使没有插话，主动模式也会在关键事件处理或保存失败时停止后续推理。客户端应检查 `runner.completion` 上的 `Error` 和 `RunOutcome`。
+
+详见[插话指南](steering.md)、[超时后的工具结果保存规则](steering.md#tool-result-timeout)和[运行示例](steering.md#steering-examples)。
 
 #### 逐个接收工具结果事件
 
@@ -1195,7 +1221,7 @@ eventChan, err := r.Run(
 
 支持的模式（图相关事件需要图式工作流）：
 
-- `messages`：模型输出事件（例如 `chat.completion.chunk`）
+- `messages`：模型输出事件（例如 `chat.completion.chunk`）及 `model.interrupted` 生命周期标记
 - `latency_diagnostics`：携带可解析、非 null 的 `event.LatencyDiagnostic` 扩展的
   `preprocessing.status` 事件
 - `updates`：`graph.state.update` / `graph.channel.update` / `graph.execution`

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 )
 
@@ -227,14 +228,19 @@ func (c *Callbacks) processBeforeModelResult(
 	ctx *context.Context,
 	acc *BeforeModelResult,
 	hasResult *bool,
+	rebind callbackctx.RebindFunc,
 ) (shouldStop bool) {
 	if result == nil {
 		return false
 	}
 	*hasResult = true
 	if result.Context != nil {
-		*ctx = result.Context
-		acc.Context = result.Context
+		nextCtx := result.Context
+		if rebind != nil {
+			nextCtx = rebind(nextCtx)
+		}
+		*ctx = nextCtx
+		acc.Context = nextCtx
 	}
 	if result.CustomResponse != nil {
 		acc.CustomResponse = result.CustomResponse
@@ -306,6 +312,10 @@ func (c *Callbacks) RunBeforeModel(ctx context.Context, args *BeforeModelArgs) (
 	var acc BeforeModelResult
 	var hasResult bool
 	var firstErr error
+	// Capture any model-cycle context rebinder before iterating so even if an
+	// earlier callback replaces ctx with context.Background() or WithoutCancel,
+	// subsequent callbacks still observe preemption cancellation.
+	rebind := callbackctx.Rebinder(ctx)
 
 	for _, cb := range c.BeforeModel {
 		result, err := c.runBeforeModelCallback(ctx, cb, args)
@@ -314,7 +324,7 @@ func (c *Callbacks) RunBeforeModel(ctx context.Context, args *BeforeModelArgs) (
 			return nil, err
 		}
 
-		if c.processBeforeModelResult(result, &ctx, &acc, &hasResult) {
+		if c.processBeforeModelResult(result, &ctx, &acc, &hasResult, rebind) {
 			out := acc
 			if c.continueOnError && firstErr != nil {
 				return &out, firstErr
@@ -333,14 +343,19 @@ func (c *Callbacks) processAfterModelResult(
 	ctx *context.Context,
 	acc *AfterModelResult,
 	hasResult *bool,
+	rebind callbackctx.RebindFunc,
 ) (shouldStop bool) {
 	if result == nil {
 		return false
 	}
 	*hasResult = true
 	if result.Context != nil {
-		*ctx = result.Context
-		acc.Context = result.Context
+		nextCtx := result.Context
+		if rebind != nil {
+			nextCtx = rebind(nextCtx)
+		}
+		*ctx = nextCtx
+		acc.Context = nextCtx
 	}
 	if result.CustomResponse != nil {
 		acc.CustomResponse = result.CustomResponse
@@ -391,6 +406,10 @@ func (c *Callbacks) RunAfterModel(ctx context.Context, args *AfterModelArgs) (*A
 	var acc AfterModelResult
 	var hasResult bool
 	var firstErr error
+	// Capture any model-cycle context rebinder before iterating so even if an
+	// earlier callback replaces ctx with context.Background() or WithoutCancel,
+	// subsequent callbacks still observe preemption cancellation.
+	rebind := callbackctx.Rebinder(ctx)
 
 	for _, cb := range c.AfterModel {
 		result, err := c.runAfterModelCallback(ctx, cb, args)
@@ -399,7 +418,7 @@ func (c *Callbacks) RunAfterModel(ctx context.Context, args *AfterModelArgs) (*A
 			return nil, err
 		}
 
-		if c.processAfterModelResult(result, &ctx, &acc, &hasResult) {
+		if c.processAfterModelResult(result, &ctx, &acc, &hasResult, rebind) {
 			out := acc
 			if c.continueOnError && firstErr != nil {
 				return &out, firstErr

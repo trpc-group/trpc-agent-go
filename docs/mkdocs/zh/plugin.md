@@ -363,7 +363,10 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
 ### 错误处理
 
 - agent/model/tool 回调返回 error 会让本次运行失败（错误返回给调用方）。
-- `OnEvent` 返回 error 或发生 panic 时，Runner 会记录日志并继续使用原始事件。
+- 默认模式下，`OnEvent` 返回错误或发生 panic 时，Runner 记录日志并继续使用原始事件。超时保存工具结果时也沿用这一行为。
+- Runner 管理的 `LLMAgent` 开启 `llmagent.WithInterruptOnUserMessage(true)` 后，即使没有插话，关键事件的 `OnEvent` 报错或发生 panic 也会停止后续推理。Runner 不会回退写入未经脱敏的原文。该规则也适用于 Run 超时后保存已完成的工具结果。
+
+如果插件拒绝最后一条错误且调用方尚未收到终态错误，Runner 会在 `runner.completion` 中提供通用失败信息。若插件处理普通事件时只因整个 Run 取消或到期而返回 `ctx.Err()`，则保留取消或到期结果。详见[关键事件与错误处理](steering.md#steering-errors)和[超时后的工具结果保存规则](steering.md#tool-result-timeout)。
 
 ### 并发（很重要）
 
@@ -405,6 +408,13 @@ if toolCallID, ok := tool.ToolCallIDFromContext(ctx); ok {
   原地修改事件，或者返回一个新的事件作为替代。
   在 `OnEvent` 中将模型的终态错误改写为面向用户的回复，不会改变上游持有的原始错误。
   LLM 流程会结束，不会消费队列中的追问或再次调用模型。
+
+主动插话模式下，`OnEvent` 可以对展示用的文本 `Content` 或工具参数 `Arguments` 做脱敏。工具仍使用框架已接受的参数。以下约束用于保证后续推理能读到完整、匹配的历史。
+
+- 保留必需的消息内容、每个 `Choice` 的角色和 `WithOutputKey` 要求写入的状态键。
+- 保留工具调用与结果的数量、ID、类型、名称和顺序。不要添加或修改原生 `ProviderData` 及其来源扩展。需要编辑 `ProviderData.Payload` 时，请在提交前的 `AfterModel` 中处理。
+- 公开事件 ID 必须非空，且不能与会话已有事件冲突。`model.interrupted` 的关联字段必须保持原值，原本为空的字段也应保留为空。
+- 对于内容有效的排队用户消息，如果插件移除了 `consumed` 标记，Runner 会恢复该标记。如果插件写入了冲突状态（例如 `pending`）或非法 JSON，Runner 会拒绝事件并停止推理。
 
 ### Runner 完成 Hook
 

@@ -16,6 +16,8 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/receipt"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/steer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -177,6 +179,25 @@ func (p *OutputResponseProcessor) handleOutputKey(ctx context.Context, invocatio
 		"Emitted state delta event with key '%s'.",
 		p.outputKey,
 	)
+	if tracker := receipt.FromInvocation(invocation); steer.Enabled(invocation) && tracker != nil {
+		if err := tracker.EmitStateAndWait(
+			ctx,
+			invocation,
+			ch,
+			stateEvent,
+			funcRespWaitTimeout(ctx),
+			p.outputKey,
+		); err != nil {
+			steer.Fail(invocation, err)
+			log.WarnfContext(
+				ctx,
+				"Wait for state delta event receipt failed for key '%s': %v",
+				p.outputKey,
+				err,
+			)
+		}
+		return
+	}
 	if err := agent.EmitEvent(ctx, invocation, ch, stateEvent); err != nil {
 		return
 	}

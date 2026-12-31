@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"trpc.group/trpc-go/trpc-agent-go/internal/callbackctx"
 )
 
 func TestModelCallbacks_BeforeModel(t *testing.T) {
@@ -887,4 +889,34 @@ func TestCallbacks_AfterModel_ContinueOnError(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, "error 1", err.Error())
 	require.Equal(t, []int{1, 2}, executed) // All callbacks executed
+}
+
+func TestCallbacks_RebindBeforeAndAfterModel(t *testing.T) {
+	type key struct{}
+	var beforeRebound, afterRebound bool
+	cbs := NewCallbacks()
+	cbs.RegisterBeforeModel(func(_ context.Context, _ *BeforeModelArgs) (*BeforeModelResult, error) {
+		return &BeforeModelResult{Context: context.Background()}, nil
+	})
+	cbs.RegisterAfterModel(func(_ context.Context, _ *AfterModelArgs) (*AfterModelResult, error) {
+		return &AfterModelResult{Context: context.Background()}, nil
+	})
+
+	beforeCtx := callbackctx.WithRebinder(context.Background(), func(cbCtx context.Context) context.Context {
+		beforeRebound = true
+		return context.WithValue(cbCtx, key{}, "before")
+	})
+	resB, err := cbs.RunBeforeModel(beforeCtx, &BeforeModelArgs{Request: &Request{}})
+	require.NoError(t, err)
+	require.True(t, beforeRebound)
+	require.Equal(t, "before", resB.Context.Value(key{}))
+
+	afterCtx := callbackctx.WithRebinder(context.Background(), func(cbCtx context.Context) context.Context {
+		afterRebound = true
+		return context.WithValue(cbCtx, key{}, "after")
+	})
+	resA, err := cbs.RunAfterModel(afterCtx, &AfterModelArgs{Request: &Request{}, Response: &Response{}})
+	require.NoError(t, err)
+	require.True(t, afterRebound)
+	require.Equal(t, "after", resA.Context.Value(key{}))
 }
