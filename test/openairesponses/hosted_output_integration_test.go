@@ -42,33 +42,14 @@ func TestUnknownOutputSurvivesSessionReopen(t *testing.T) {
     ]`
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
-			server, srv := newSearchServer(t, output, messageOutput("next", "done"))
-			db := filepath.Join(t.TempDir(), "history.db")
-			executions := &searchExecutions{}
-			run := func(prompt string) string {
-				t.Helper()
-				svc := openNativeRoutingSQLite(t, db)
-				defer svc.Close()
-				a := newSearchAgent(newSearchModel(srv), executions, stream)
-				r := runner.NewRunner("hosted", a, runner.WithSessionService(svc))
-				defer r.Close()
-				events, failures := runSearch(t, r, model.NewUserMessage(prompt))
-				require.Empty(t, failures)
-				return finalText(events)
-			}
-			require.Equal(t, "Sunny", run("Read the forecast"))
-			require.Len(t, server.requests(), 1)
-			require.Equal(t, "done", run("Summarize it"))
-			require.Empty(t, executions.executed())
-			requests := server.requests()
-			require.Len(t, requests, 2)
+			raw := forecastInputAfterSessionReopen(t, output, stream)
 			var input []json.RawMessage
-			require.NoError(t, json.Unmarshal(requests[1]["input"], &input))
+			require.NoError(t, json.Unmarshal(raw, &input))
 			require.Equal(t, []string{
 				"message:user", "reasoning", "item_reference", "vendor_future_call",
 				"file_search_call", "code_interpreter_call", "image_generation_call",
 				"web_search_call", "message:assistant", "message:user",
-			}, inputTypes(inputItems(t, requests[1]["input"])))
+			}, inputTypes(inputItems(t, raw)))
 			// The runner may prepend its own instructions before the user message.
 			var want []json.RawMessage
 			require.NoError(t, json.Unmarshal([]byte(output), &want))
@@ -78,6 +59,58 @@ func TestUnknownOutputSurvivesSessionReopen(t *testing.T) {
 			var compact bytes.Buffer
 			require.NoError(t, json.Compact(&compact, []byte(output)))
 			require.Equal(t, compact.String(), string(replayed))
+		})
+	}
+}
+
+func forecastInputAfterSessionReopen(t *testing.T, output string, stream bool) json.RawMessage {
+	t.Helper()
+	server, srv := newSearchServer(t, output, messageOutput("next", "done"))
+	db := filepath.Join(t.TempDir(), "history.db")
+	executions := &searchExecutions{}
+	run := func(prompt string) string {
+		t.Helper()
+		svc := openNativeRoutingSQLite(t, db)
+		defer svc.Close()
+		a := newSearchAgent(newSearchModel(srv), executions, stream)
+		r := runner.NewRunner("hosted", a, runner.WithSessionService(svc))
+		defer r.Close()
+		events, failures := runSearch(t, r, model.NewUserMessage(prompt))
+		require.Empty(t, failures)
+		return finalText(events)
+	}
+	require.Equal(t, "Sunny", run("Read the forecast"))
+	require.Len(t, server.requests(), 1)
+	require.Equal(t, "done", run("Summarize it"))
+	require.Empty(t, executions.executed())
+	requests := server.requests()
+	require.Len(t, requests, 2)
+	return requests[1]["input"]
+}
+
+func TestOptionalOutputMetadataSurvivesSessionReopen(t *testing.T) {
+	const records = `[
+		{"type":"reasoning","status":"in_progress","summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"opaque"},
+		{"type":"tool_search_call","execution":"server","status":"failed","arguments":{}},
+		{"type":"tool_search_output","execution":"server","status":"failed","tools":[{"type":"function","name":"eta"}]},`
+	const message = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sunny"}]}`
+	const output = records + message + "]"
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			raw := forecastInputAfterSessionReopen(t, output, stream)
+			require.Equal(t, []string{
+				"message:user", "reasoning", "tool_search_call", "tool_search_output", "message:assistant", "message:user",
+			}, inputTypes(inputItems(t, raw)))
+			var input []json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &input))
+			replayed, err := json.Marshal(input[len(input)-5 : len(input)-1])
+			require.NoError(t, err)
+			want := output
+			if stream {
+				// Only streamed done messages acquire the implied completion status.
+				want = records + `{"status":"completed",` + message[1:] + "]"
+			}
+			require.JSONEq(t, want, string(replayed))
 		})
 	}
 }

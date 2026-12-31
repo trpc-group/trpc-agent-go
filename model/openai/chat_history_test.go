@@ -74,6 +74,21 @@ func TestPrepareChatMessagesUsesVisibleProjectionAndPreservesSession(t *testing.
 	require.JSONEq(t, string(before), string(after))
 }
 
+func TestChatProjectsVisibleAnswerWithOptionalResponsesMetadata(t *testing.T) {
+	message := responsesHistory(`[
+		{"type":"reasoning","status":"in_progress","encrypted_content":"opaque"},
+		{"type":"tool_search_call","execution":"server","status":"failed"},
+		{"type":"tool_search_output","execution":"server","status":"failed","tools":[]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}
+	]`)
+	got, _, err := New("chat").prepareProviderHistory([]model.Message{message})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, message.Content, got[0].Content)
+	require.Empty(t, got[0].ReasoningContent)
+	require.Nil(t, got[0].ProviderData)
+}
+
 func TestPrepareChatMessagesRejectsIncompleteOrLossyHistory(t *testing.T) {
 	call := responsesHistory(`[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]`)
 	call.ToolCalls = []model.ToolCall{{Type: "function", ID: "call_1", Function: model.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}}}
@@ -135,9 +150,8 @@ func TestPrepareChatMessagesValidatesNativeHistory(t *testing.T) {
 		{"unsupported protocol", []model.Message{wrongProtocol}, "unsupported provider data protocol"},
 		{"native record on user", []model.Message{wrongRole}, "assistant message"},
 		{"object instead of native items", []model.Message{responsesHistory(`{}`)}, "item array"},
-		{"reasoning without id", []model.Message{responsesHistory(`[{"type":"reasoning"}]`)}, "empty id"},
 		{"call without name", []model.Message{responsesHistory(`[{"type":"function_call","call_id":"call_1","arguments":"{}"}]`)}, "has an empty name"},
-		{"incomplete assistant message", []model.Message{responsesHistory(`[{"type":"message","id":"msg_1","role":"assistant"}]`)}, `has status "", want completed`},
+		{"incomplete assistant message", []model.Message{responsesHistory(`[{"type":"message","id":"msg_1","role":"assistant","status":"incomplete"}]`)}, `has status "incomplete", want completed`},
 		{"assistant message after call", []model.Message{responsesHistory(`[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"type":"message","id":"msg_1","status":"completed","role":"assistant"}]`)}, "follows a function call"},
 		{"unknown assistant content", []model.Message{responsesHistory(`[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"unknown"}]}]`)}, "unsupported content type"},
 		{"missing call projection", []model.Message{responsesHistory(callPayload)}, "do not match the message projection"},
@@ -263,7 +277,7 @@ func TestChatSearchProjectionRejectsInvalidOrUnpairedHistory(t *testing.T) {
 		{"client invalid arguments", []model.Message{search(`[{"type":"tool_search_call","execution":"client","call_id":"s","arguments":"[]"}]`)}, "invalid JSON arguments"},
 		{"client null arguments", []model.Message{search(`[{"type":"tool_search_call","execution":"client","call_id":"s","arguments":null}]`)}, "invalid JSON arguments"},
 		{"unknown execution", []model.Message{search(`[{"type":"tool_search_call","execution":"future","arguments":{}}]`)}, "unsupported execution"},
-		{"unfinished search", []model.Message{search(`[{"type":"tool_search_call","execution":"server","status":"in_progress"}]`)}, "want completed"},
+		{"unfinished search", []model.Message{search(`[{"type":"tool_search_call","execution":"server","status":"in_progress"}]`)}, "has no tool_search_output"},
 		{"hosted orphan", []model.Message{search(`[{"type":"tool_search_output","execution":"server","tools":[]}]`)}, "no preceding tool_search_call"},
 		{"hosted incomplete", []model.Message{search(`[{"type":"tool_search_call","execution":"server","arguments":{}}]`)}, "has no tool_search_output"},
 		{"malformed tools", []model.Message{call, {Role: model.RoleTool, ToolID: "s", ProviderData: &model.ProviderData{Protocol: "openai.responses", Model: "first", Payload: json.RawMessage(`[{"type":"tool_search_output","execution":"client","call_id":"s","tools":{}}]`)}}}, "decode"},

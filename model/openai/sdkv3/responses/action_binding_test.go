@@ -11,6 +11,8 @@ package responses
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -133,4 +135,83 @@ func TestHostedSearchSupersedesOnlyEarlierBindingsForReportedIdentities(t *testi
 	require.Equal(t, "before", bindings[0].CallID)
 	require.Equal(t, "other", bindings[1].CallID)
 	require.Equal(t, "old", bindings[1].ActionID)
+}
+
+func TestUnfinishedHostedResultDoesNotLoadToolsOrReplaceClientBindings(t *testing.T) {
+	const hosted = `{"type":"tool_search_output","execution":"server","status":"incomplete","tools":[{"type":"function","name":"lookup"},{"type":"function","name":"new_tool"}]}`
+	const call = `{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}`
+	req := &model.Request{Messages: []model.Message{bindingSearchResult("old", `[{"type":"function","name":"lookup"}]`)}}
+	msg := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage("[" + hosted + "," + call + "]"),
+	}}
+	bindings, err := providerdata.ResolveActionBindings(req, msg)
+	require.NoError(t, err)
+	require.Len(t, bindings, 1)
+	require.Equal(t, "old", bindings[0].ActionID)
+
+	history := scanToolSearchHistory(append(req.Messages, msg))
+	require.Equal(t, "old", history.origins[wireFunction{name: "lookup"}])
+	require.False(t, history.loaded[wireFunction{name: "new_tool"}])
+}
+
+func TestHostedSearchCallStatusIsScopedToOneResponse(t *testing.T) {
+	first := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage(`[
+			{"type":"tool_search_call","execution":"server","call_id":"s","status":"failed"},
+			{"type":"future_item","status":{"opaque":true}},
+			{"type":"tool_search_call","execution":"server","status":"completed"},
+			{"type":"tool_search_output","execution":"server","status":null,"tools":[{"type":"function","name":"usable"}]},
+			{"type":"tool_search_output","execution":"server","call_id":"s","tools":[{"type":"function","name":"partial"}]}
+		]`),
+	}}
+	second := model.Message{Role: model.RoleAssistant, ProviderData: &model.ProviderData{
+		Protocol: responseProvider, Model: "target", Payload: json.RawMessage(`[
+			{"type":"tool_search_output","execution":"server","call_id":"s","status":"","tools":[{"type":"function","name":"later"}]}
+		]`),
+	}}
+	history := scanToolSearchHistory([]model.Message{first, second})
+	require.False(t, history.loaded[wireFunction{name: "partial"}])
+	require.True(t, history.loaded[wireFunction{name: "usable"}])
+	require.True(t, history.loaded[wireFunction{name: "later"}])
+}
+
+func TestStreamHostedSearchFailedCallWithRepeatedOrEarlyResult(t *testing.T) {
+	const call = `{"type":"tool_search_call","execution":"server","id":"ts","status":"failed","call_id":null}`
+	const tools = `"tools":[{"type":"function","name":"partial"}]`
+	const result = `{"type":"tool_search_output","execution":"server","id":"out","call_id":null,` + tools + `}`
+	const linked = `{"type":"tool_search_output","execution":"server","id":"out","call_id":"a",` + tools + `}`
+	const success = `{"type":"tool_search_call","execution":"server","id":"ok","status":"completed"}`
+	const usable = `{"type":"tool_search_output","execution":"server","id":"other","tools":[{"type":"function","name":"usable"}]}`
+	const anonymous = `{"type":"tool_search_output","execution":"server",` + tools + `}`
+	const reordered = `{"type":"tool_search_output",` + tools + `,"execution":"server","status":null}`
+	for _, tc := range []struct {
+		name    string
+		items   []string
+		order   []int
+		wantUse bool
+	}{
+		{"duplicate", []string{call, result}, []int{0, 1, 1}, false},
+		{"result first", []string{call, result}, []int{1, 0}, false},
+		{"repeated success", []string{success, usable, call, result}, []int{0, 1, 0, 1, 2, 3}, true},
+		{"repeated failure", []string{call, result, success, usable}, []int{0, 1, 0, 1, 2, 3}, true},
+		{"missing call ID", []string{call, linked, result}, []int{0, 1, 2}, false},
+		{"no IDs", []string{call, anonymous, reordered}, []int{0, 1, 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events, want []string
+			for _, i := range tc.order {
+				events = append(events, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"sequence_number":%d,"item":%s}`, i, i+1, tc.items[i]))
+				want = append(want, tc.items[i])
+			}
+			events = append(events, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+strings.Join(tc.items, ",")+`]}}`)
+			got := collectStream(t, events...)
+			require.Len(t, got, 1)
+			require.Nil(t, got[0].Error)
+			msg := got[0].Choices[0].Message
+			require.JSONEq(t, "["+strings.Join(want, ",")+"]", string(msg.ProviderData.Payload))
+			history := scanToolSearchHistory([]model.Message{msg})
+			require.False(t, history.loaded[wireFunction{name: "partial"}])
+			require.Equal(t, tc.wantUse, history.loaded[wireFunction{name: "usable"}])
+		})
+	}
 }

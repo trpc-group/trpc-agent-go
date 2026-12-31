@@ -249,7 +249,13 @@ every definition up front. It is opt-in and requires a model that supports
 
 - `WithHostedToolSearch()` declares deferred tools with `defer_loading: true`
   and adds `{"type":"tool_search"}`. The API searches and loads tools inside
-  the same response, which stays `Done`.
+  the same response, which stays `Done`. A server `tool_search_call` or
+  `tool_search_output` can report a failure or an intermediate status in a
+  successful response. Both records replay unchanged. A non-empty status
+  other than `completed` on either record prevents the result from loading
+  tools or replacing a client binding. A null or empty status has the same
+  effect as omitting it. Client searches and local function calls still
+  reject non-empty statuses other than `completed`.
 - `WithClientToolSearch(handler)` leaves deferred tools out of the request and
   adds a client `tool_search` tool whose arguments have a `query` string. When
   the model searches, `handler` returns tool entries to load and execute. It
@@ -527,11 +533,29 @@ To let the model continue without the tools, return an empty result instead
 of an error. Canceling the run context stops the search without an output or a
 search error. The handler may be called concurrently for different requests.
 
-When switching from client search to hosted search on a different configured model, a hosted result that explicitly
-lists the same function (namespace and name) supersedes its earlier client
+When switching from client search to hosted search on a different configured
+model, a [usable hosted result](#tool-search) that explicitly lists the
+same function (namespace and name) supersedes its earlier client
 selection. Later calls in that response and subsequent turns use the current
 registered tool. An empty result or a result for another function preserves
 the previous binding.
+
+If a response includes an unfinished server search, the adapter first
+pairs calls and results by `call_id`. Copies of the same item (same type
+and `id`) share that decision even if only one copy includes `call_id`.
+An unfinished status on any copy blocks the result. Each distinct call
+and result participates in matching once.
+
+For the remaining results, the adapter uses the earliest compatible
+preceding call. An early result leaves later calls available for matching.
+If a compatible unfinished call follows, the adapter ignores the early
+result's definitions. A result without either ID needs a preceding
+successful call. If the call or result lacks both IDs and a compatible
+failed call is pending, order alone cannot establish success.
+After a blocked anonymous result, another anonymous or unmatched result
+cannot change the binding until a new unmatched call arrives. Changes in
+JSON field order or optional metadata do not identify a new search.
+Replay keeps every record in arrival order.
 
 #### Semantic search handler
 
@@ -780,6 +804,13 @@ reject newer history. Consider session retention and the receiving endpoint
 when records contain sensitive data or large results.
 
 ## Native history and ownership
+
+In a successful response, `message` and `reasoning` items can omit `id`.
+Replay leaves missing IDs absent. An assistant message can also omit
+`status`. Non-streaming replay preserves the omission, while a streamed
+done message records `completed`. An explicit message status must be
+`completed`. Reasoning status is provider metadata and does not block
+the answer or the reasoning summary.
 
 For streaming replay, the provider must send encrypted reasoning in
 `response.output_item.done`. The adapter preserves each reasoning item
@@ -1109,8 +1140,9 @@ that validate arguments before running tool callbacks. Older workers may
 run callbacks or execute tools with malformed arguments. Before a full
 rollback, let compatible workers finish processing these calls.
 
-This adapter requires a root module version containing `Message.ProviderData` and
-`Info.ProviderDataProtocol`. Tool search additionally requires a root version
+This adapter requires a root module version containing `Message.ProviderData`,
+`Info.ProviderDataProtocol` and the shared history reader's
+`responseshistory.FilterHostedSearchTools`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
 and `tool.ToolSetDescriber`. The keyword handler uses the shared lexical scoring
 package `internal/toolsearch/lexical` from the root module. The examples above also

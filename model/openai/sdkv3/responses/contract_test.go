@@ -531,12 +531,9 @@ func TestInvalidHistoryFailsBeforeHTTP(t *testing.T) {
 		{name: "replay scalar item", messages: func(t *testing.T) []model.Message {
 			return []model.Message{native(t, "gpt-5", `[1]`)}
 		}, want: "item 0: decode:"},
-		{name: "replay item without id", messages: func(t *testing.T) []model.Message {
-			return []model.Message{native(t, "gpt-5", `[{"type":"reasoning","summary":[]}]`)}
-		}, want: "reasoning item has an empty id"},
-		{name: "replay item in progress", messages: func(t *testing.T) []model.Message {
-			return []model.Message{native(t, "gpt-5", `[{"type":"reasoning","id":"rs","status":"in_progress","summary":[]}]`)}
-		}, want: `items at message 0: item 0: reasoning item "rs" has status "in_progress", want completed`},
+		{name: "replay unfinished client search output", messages: func(t *testing.T) []model.Message {
+			return []model.Message{native(t, "gpt-5", `[{"type":"tool_search_output","execution":"client","call_id":"s","status":"in_progress","tools":[]}]`)}
+		}, want: `tool_search_output item "" has status "in_progress", want completed`},
 		{name: "replay message of another role", messages: func(t *testing.T) []model.Message {
 			return []model.Message{native(t, "gpt-5",
 				`[{"type":"message","id":"m","status":"completed","role":"user","content":[]}]`)}

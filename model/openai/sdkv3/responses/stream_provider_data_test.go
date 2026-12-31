@@ -90,7 +90,8 @@ func TestStreamReplaysReasoningInDoneOrder(t *testing.T) {
 	}{
 		{"no ciphertext fallback", []string{done(0, first)}, snapshot, first},
 		{"repeated ID and reversed indices", []string{done(2, first), done(0, second)}, snapshot, first + "," + second},
-		{"invalid terminal reasoning", []string{done(0, first)}, pending, first},
+		{"different terminal status", []string{done(0, first)}, pending, first},
+		{"provider reasoning status", []string{done(0, pending), done(1, first)}, snapshot, pending + "," + first},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := collectStream(t, append(tc.items, done(3, message), completed(tc.terminal))...)
@@ -103,6 +104,4 @@ func TestStreamReplaysReasoningInDoneOrder(t *testing.T) {
 			require.JSONEq(t, "["+tc.want+","+message+"]", string(msg.ProviderData.Payload))
 		})
 	}
-	got := collectStream(t, done(0, pending), completed(snapshot))
-	require.Contains(t, requireTerminalError(t, got).Message, "in_progress")
 }

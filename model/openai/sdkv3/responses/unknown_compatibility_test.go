@@ -274,6 +274,21 @@ func TestInvalidOutputAndUnknownContentFailForStreamingAndNonStreaming(t *testin
 			want: "ambiguous output item type",
 		},
 		{
+			name: "explicitly unfinished message",
+			item: `{"type":"message","role":"assistant","status":"incomplete","content":[]}`,
+			want: "want completed",
+		},
+		{
+			name: "unfinished function",
+			item: `{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}","status":"in_progress"}`,
+			want: "want completed",
+		},
+		{
+			name: "unfinished client search",
+			item: `{"type":"tool_search_call","execution":"client","call_id":"s","status":"failed","arguments":{}}`,
+			want: "want completed",
+		},
+		{
 			name: "nested content part",
 			item: `{"type":"message","id":"msg_future","status":"completed","role":"assistant","content":[{"type":"future_part","opaque":{"value":1}}]}`,
 			want: `message item "msg_future" has unsupported content type "future_part"`,

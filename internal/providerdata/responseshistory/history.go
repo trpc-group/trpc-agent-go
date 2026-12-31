@@ -35,6 +35,8 @@ const (
 
 // Item exposes the fields used to interpret an output item. Raw retains the
 // original JSON, including fields that are only meaningful to the producer.
+// Tools excludes definitions from unfinished server search results. Array
+// readers also check the status of the corresponding server search call.
 type Item struct {
 	Raw       json.RawMessage   `json:"-"`
 	Type      string            `json:"type"`
@@ -96,6 +98,7 @@ func readCompleted(payload json.RawMessage, toolSearch bool) ([]Item, error) {
 		}
 		items[i] = item
 	}
+	FilterHostedSearchTools(items)
 	return items, nil
 }
 
@@ -106,33 +109,43 @@ func ReadCompletedItem(encoded json.RawMessage) (Item, error) {
 	if err := json.Unmarshal(encoded, &item); err != nil {
 		return Item{}, fmt.Errorf("decode: %w", err)
 	}
+	item.Raw = encoded
 	if err := item.validate(); err != nil {
 		return Item{}, err
 	}
-	item.Raw = encoded
 	return item, nil
+}
+
+// completedOrOmitted distinguishes an omitted status from an explicit null
+// or empty string, which also decode to the zero value of Status.
+func (item *Item) completedOrOmitted() bool {
+	if item.Status != "" {
+		return item.Status == "completed"
+	}
+	var fields struct {
+		Status json.RawMessage `json:"status"`
+	}
+	return json.Unmarshal(item.Raw, &fields) == nil && fields.Status == nil
+}
+
+// Tools historically accept omitted, null and empty statuses.
+func (item *Item) hasUnfinishedStatus() bool {
+	return item.Status != "" && item.Status != "completed"
+}
+
+func (item *Item) statusError() error {
+	return fmt.Errorf("%s item %q has status %q, want completed", item.Type, item.ID, item.Status)
 }
 
 func (item *Item) validate() error {
 	switch item.Type {
-	case WebSearchCall:
-		// The provider owns the search lifecycle. Its status does not
-		// determine whether the response is complete.
+	case WebSearchCall, Reasoning:
+		// Provider-owned item status does not determine response completion.
 		return nil
-	case Message, Reasoning, FunctionCall, ToolSearchCall, ToolSearchOutput:
-	default:
-		return fmt.Errorf("unsupported native item type %q", item.Type)
-	}
-	// Only reasoning and message items require a native item ID.
-	if (item.Type == Message || item.Type == Reasoning) && strings.TrimSpace(item.ID) == "" {
-		return fmt.Errorf("%s item has an empty id", item.Type)
-	}
-	// Reasoning and function calls may omit status. Messages must be completed.
-	if item.Status != "completed" && (item.Type == Message || item.Status != "") {
-		return fmt.Errorf("%s item %q has status %q, want completed", item.Type, item.ID, item.Status)
-	}
-	switch item.Type {
 	case Message:
+		if !item.completedOrOmitted() {
+			return item.statusError()
+		}
 		if item.Role != "assistant" {
 			return fmt.Errorf("message item %q has role %q, want assistant", item.ID, item.Role)
 		}
@@ -142,6 +155,9 @@ func (item *Item) validate() error {
 			}
 		}
 	case FunctionCall:
+		if item.hasUnfinishedStatus() {
+			return item.statusError()
+		}
 		if strings.TrimSpace(item.CallID) == "" {
 			return fmt.Errorf("function_call item %q has an empty call_id", item.ID)
 		}
@@ -155,6 +171,8 @@ func (item *Item) validate() error {
 		}
 	case ToolSearchCall, ToolSearchOutput:
 		return item.validateToolSearch()
+	default:
+		return fmt.Errorf("unsupported native item type %q", item.Type)
 	}
 	return nil
 }
@@ -162,7 +180,15 @@ func (item *Item) validate() error {
 func (item *Item) validateToolSearch() error {
 	switch item.Execution {
 	case "server":
+		// Replay the original record, but do not load partial definitions
+		// or let them supersede an existing client tool binding.
+		if item.Type == ToolSearchOutput && item.hasUnfinishedStatus() {
+			item.Tools = nil
+		}
 	case "client":
+		if item.hasUnfinishedStatus() {
+			return item.statusError()
+		}
 		if strings.TrimSpace(item.CallID) == "" {
 			return fmt.Errorf("client %s item %q has an empty call_id", item.Type, item.ID)
 		}

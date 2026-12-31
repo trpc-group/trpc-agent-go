@@ -2586,8 +2586,11 @@ billing := staticToolSet{
 ### 说明
 
 - 每次请求都发送客户端维护的完整对话。默认 `store=false`。`WithStore(true)` 只改变提供方侧的存储。在普通的 `LLMAgent` 和 `Runner` 用法中，业务代码不需要读取或修改 `Message.ProviderData`。请把该记录视为敏感的对话状态。注册了 Responses 模型但从未选中它，不会改写已有的旧会话。
-- 下游模块需要包含 `Message.ProviderData` 和 `Info.ProviderDataProtocol` 的根模块版本；使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
+- 下游模块需要包含 `Message.ProviderData`、`Info.ProviderDataProtocol` 和 `responseshistory.FilterHostedSearchTools` 的根模块版本。使用工具搜索还需要 `model.ProviderActionCompleter`、`model.ProviderDataRequestProjector` 和 `tool.ToolSetDescriber`，以上示例还使用了 `tool/deferred`。所需的根模块版本要先于适配器版本发布。仓库内的相对 `replace` 只用于本地开发，不会传递给下游。`model.Message` 和 `model.Info` 增加了字段，用位置复合字面量构造这两个结构的代码必须改为具名字段，即使应用从不选择 Responses 也是如此。
 - 消息 JSON 使用 `provider_data` 保存 `Message.ProviderData`，其中包含 `provider`、`model` 和 `payload`。框架将 `payload` 视为不透明数据。`Info` 的 JSON key 是 `ProviderDataProtocol`，为空时省略。框架校验记录格式以及接收适配器对该协议的支持。恢复挂起的原生操作时，还需匹配原生产者。较旧的框架在重写会话时可能丢弃不认识的 `provider_data` 字段，因此不要让较旧 writer 重写含有原生 ProviderData 的会话。
+- 整轮响应成功时，`message` 和 `reasoning` 可以省略 `id`，回放时不会补造 ID。省略 `message.status` 时，非流式记录保留原样，流式完成事件中的消息会补上 `completed`。显式提供的消息状态必须是 `completed`。
+- 推理和服务端工具搜索的状态不影响整轮成功判定，适配器会原样回放这些记录。服务端 `tool_search_output` 或对应的 `tool_search_call` 只要有一方状态非空且不是 `completed`，该结果就不能加载工具或替换已有的客户端绑定。工具搜索的状态为 `null` 或空字符串时，按省略状态处理。
+- 单次响应内，服务端搜索按 `call_id` 关联调用和结果。同类型、同 `id` 的记录共享判定，即使部分副本省略了 `call_id`。出现失败搜索时，重复或先到的失败结果不能替换客户端选定的工具。两个 ID 都缺失的结果必须能对应到前面的成功调用，且没有其他可能匹配的失败调用。回放保留重复记录和到达顺序。
 - 如果服务端在回答前返回了一条框架不认识的记录，适配器会将它和回答按原顺序保存在 `Message.ProviderData`，下一轮 Responses 请求会一并回传。业务无需额外配置。
 - 适配器不会根据未识别的记录调用本地工具或代替业务审批。如果服务端返回的 `computer_call_output` 已包含 `acknowledged_safety_checks`，适配器会原样回传其中的检查 ID。接收端可能据此认为业务已确认这些安全检查。
 - 自动回放的前提是业务信任记录来源和接收端。如果业务需要自行处理审批或其他客户端操作，可以在 `AfterModel` 回调中检查 `Message.ProviderData.Payload`。
