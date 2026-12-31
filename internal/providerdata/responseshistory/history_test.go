@@ -123,8 +123,8 @@ func TestHostedSearchCallsLimitOnlyTheirOwnResults(t *testing.T) {
 		{"type":"tool_search_call","execution":"server","call_id":null,"status":"failed"},
 		{"type":"tool_search_call","execution":"client","call_id":"bad","arguments":{}},
 		{"type":"tool_search_call","execution":"server","status":""},
-		{"type":"tool_search_output","execution":"server",` + definitions + `},
-		{"type":"tool_search_output","execution":"server","call_id":null,` + definitions + `},
+		{"type":"tool_search_output","execution":"server","id":"first",` + definitions + `},
+		{"type":"tool_search_output","execution":"server","id":"second","call_id":null,` + definitions + `},
 		{"type":"tool_search_output","execution":"client","call_id":"bad",` + definitions + `}
 	]`
 	items, err := ReadCompletedWithToolSearch(json.RawMessage(payload))
@@ -146,7 +146,8 @@ func TestHostedSearchReservesExactMatchesBeforeUsingOrder(t *testing.T) {
 		{"type":"tool_search_output","execution":"server","call_id":"result","tools":[{"name":"partial"}]},
 		{"type":"tool_search_output","execution":"server","tools":[{"name":"usable"}]},
 		{"type":"tool_search_output","execution":"server","call_id":"exact","tools":[{"name":"failed"}]},
-		{"type":"tool_search_output","execution":"server","tools":[{"name":"standalone"}]}
+		{"type":"tool_search_output","execution":"server","id":"independent","tools":[{"name":"standalone"}]},
+		{"type":"tool_search_output","execution":"server","tools":[{"name":"ambiguous"}]}
 	]`
 	items, err := ReadCompletedWithToolSearch(json.RawMessage(payload))
 	require.NoError(t, err)
@@ -154,22 +155,58 @@ func TestHostedSearchReservesExactMatchesBeforeUsingOrder(t *testing.T) {
 	require.Len(t, items[4].Tools, 1)
 	require.Empty(t, items[5].Tools)
 	require.Len(t, items[6].Tools, 1)
+	require.Empty(t, items[7].Tools)
 }
 
-func TestHostedSearchRepeatedAndEarlyResults(t *testing.T) {
+func TestHostedSearchPairing(t *testing.T) {
 	const failed = `{"type":"tool_search_call","execution":"server","status":"failed"}`
 	const named = `{"type":"tool_search_call","execution":"server","status":"in_progress","call_id":"a"}`
 	const success = `{"type":"tool_search_call","execution":"server","status":"completed"}`
+	const bad = `{"type":"tool_search_call","execution":"server","id":"bad","status":"failed"}`
+	const ok = `{"type":"tool_search_call","execution":"server","id":"ok","status":"completed"}`
+	const linked = `{"type":"tool_search_call","execution":"server","id":"bad","call_id":"a"}`
 	const result = `{"type":"tool_search_output","execution":"server","tools":[{"name":"partial"}]}`
+	const reordered = `{"tools":[{"name":"partial"}],"type":"tool_search_output","execution":"server"}`
+	const null = `{"type":"tool_search_output","execution":"server","call_id":null,"status":null,"tools":[{"name":"partial"}]}`
 	const identified = `{"type":"tool_search_output","execution":"server","id":"out","tools":[{"name":"partial"}]}`
 	const repeated = `{"type":"tool_search_output","execution":"server","id":"out","status":"completed","tools":[{"name":"partial"}]}`
+	const exact = `{"type":"tool_search_output","execution":"server","id":"out","call_id":"a","tools":[{"name":"partial"}]}`
+	const unfinished = `{"type":"tool_search_output","execution":"server","id":"out","status":"incomplete","tools":[{"name":"partial"}]}`
+	const fresh = `{"type":"tool_search_output","execution":"server","id":"new","tools":[{"name":"other"}]}`
 	const other = `{"type":"tool_search_output","execution":"server","call_id":"b","tools":[{"name":"other"}]}`
+	const conflict = `{"type":"tool_search_output","execution":"server","id":"out","call_id":"b","tools":[{"name":"other"}]}`
+	const sameID = `{"type":"tool_search_output","execution":"server","id":"bad","call_id":"b","tools":[{"name":"other"}]}`
 	for _, tc := range []struct {
 		name  string
 		items []string
 		want  []int
 	}{
 		{"no IDs", []string{failed, result, result}, []int{0, 0}},
+		{"anonymous key order", []string{failed, result, reordered}, []int{0, 0}},
+		{"anonymous null metadata", []string{failed, success, result, null, fresh}, []int{0, 0, 1}},
+		{"anonymous new search", []string{bad, result, null, ok, reordered}, []int{0, 0, 1}},
+		{"standalone without failure", []string{result}, []int{1}},
+		{"result loses both IDs", []string{named, exact, result}, []int{0, 0}},
+		{"result gains both IDs", []string{named, result, exact}, []int{0, 0}},
+		{"result gains item ID", []string{bad, result, identified}, []int{0, 0}},
+		{"independent result after failure", []string{bad, identified, fresh}, []int{0, 1}},
+		{"unidentified call before failure", []string{success, fresh, success, fresh, bad, identified}, []int{1, 1, 0}},
+		{"unidentified call with pending failure", []string{success, success, fresh, bad, result}, []int{1, 0}},
+		{"distinct calls in order", []string{ok, bad, fresh, identified}, []int{1, 0}},
+		{"repeated success call", []string{ok, ok, fresh, bad, identified}, []int{1, 0}},
+		{"repeated failed call", []string{bad, bad, identified, ok, fresh}, []int{0, 1}},
+		{"repeated successful pair", []string{ok, fresh, ok, fresh, bad, identified}, []int{1, 1, 0}},
+		{"repeated failed pair", []string{bad, identified, bad, identified, ok, fresh}, []int{0, 0, 1}},
+		{"call gains call ID", []string{bad, linked, exact, ok, fresh}, []int{0, 1}},
+		{"call loses call ID", []string{linked, exact, bad, ok, fresh}, []int{0, 1}},
+		{"output gains call ID", []string{named, identified, exact}, []int{0, 0}},
+		{"output loses call ID", []string{named, exact, identified}, []int{0, 0}},
+		{"only output has call ID", []string{bad, exact, identified, ok, fresh}, []int{0, 0, 1}},
+		{"both gain call ID", []string{bad, identified, ok, fresh, linked, exact}, []int{0, 1, 0}},
+		{"conflicting call IDs", []string{named, exact, conflict, other}, []int{0, 0, 0}},
+		{"separate call and output IDs", []string{bad, linked, exact, sameID}, []int{0, 1}},
+		{"unfinished copy last", []string{ok, exact, unfinished}, []int{0, 0}},
+		{"unfinished copy first", []string{ok, unfinished, exact}, []int{0, 0}},
 		{"anonymous duplicate while another call is pending", []string{failed, success, result, result, other}, []int{0, 0, 1}},
 		{"fresh call with identical payload", []string{failed, result, success, result}, []int{0, 1}},
 		{"early result must not steal a failure", []string{other, failed, result}, []int{0, 0}},

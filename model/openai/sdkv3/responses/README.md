@@ -540,15 +540,22 @@ selection. Later calls in that response and subsequent turns use the current
 registered tool. An empty result or a result for another function preserves
 the previous binding.
 
-Within one response, the adapter pairs matching `call_id` values first.
-If either side lacks one, it uses the earliest compatible preceding call.
-A result with no such call keeps its own status unless a compatible
-unfinished call arrives later. A repeated result cannot consume a second
-call or revive a failed search. The adapter recognizes repeats by
-`call_id`, then by the output item's `id`. With neither ID, identical
-records count as repeats until another unmatched server search begins.
-These checks only affect local tool loading and binding. Replay includes
-all records in their original order.
+If a response includes an unfinished server search, the adapter first
+pairs calls and results by `call_id`. Copies of the same item (same type
+and `id`) share that decision even if only one copy includes `call_id`.
+An unfinished status on any copy blocks the result. Each distinct call
+and result participates in matching once.
+
+For the remaining results, the adapter uses the earliest compatible
+preceding call. An early result leaves later calls available for matching.
+If a compatible unfinished call follows, the adapter ignores the early
+result's definitions. A result without either ID needs a preceding
+successful call. If the call or result lacks both IDs and a compatible
+failed call is pending, order alone cannot establish success.
+After a blocked anonymous result, another anonymous or unmatched result
+cannot change the binding until a new unmatched call arrives. Changes in
+JSON field order or optional metadata do not identify a new search.
+Replay keeps every record in arrival order.
 
 #### Semantic search handler
 

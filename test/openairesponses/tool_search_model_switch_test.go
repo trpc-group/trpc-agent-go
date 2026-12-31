@@ -455,6 +455,11 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 	ok := search(completed) + ","
 	bad := search(failed)
 	hit := result(`"id":"out","call_id":null,`, matched)
+	miss := search(`"id":"ts_ok",`+completed) + "," + result(`"id":"miss",`, "[]")
+	partial := search(`"id":"ts_failed",`+failed) + "," + hit
+	fresh := search(`"id":"ts_new",`+completed) + "," + result(`"id":"new",`, matched)
+	linked := result(`"id":"out",`+id, matched)
+	anonymous := bad + "," + result("", matched)
 	for _, tc := range []struct {
 		name, hosted   string
 		nextTurn       bool
@@ -475,6 +480,19 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 		{"empty status next turn", ok + result(`"status":"",`, matched), true, 1},
 		{"duplicate result", bad + "," + hit + "," + hit, false, 0},
 		{"duplicate result next turn", bad + "," + hit + "," + hit, true, 0},
+		{"repeated miss before failure", miss + "," + miss + "," + partial, false, 0},
+		{"repeated miss before failure next turn", miss + "," + miss + "," + partial, true, 0},
+		{"repeated failure before hit", partial + "," + partial + "," + fresh, false, 1},
+		{"repeated failure before hit next turn", partial + "," + partial + "," + fresh, true, 1},
+		{"result loses call ID", search(id+failed) + "," + linked + "," + hit, false, 0},
+		{"result gains call ID next turn", search(id+failed) + "," + hit + "," + linked, true, 0},
+		{"only result has call ID", bad + "," + linked + "," + hit, false, 0},
+		{"only result has call ID next turn", bad + "," + hit + "," + linked, true, 0},
+		{"anonymous result with null status", anonymous + "," + result(`"status":null,`, matched), false, 0},
+		{"anonymous result reordered next turn", anonymous + `,{"type":"tool_search_output","tools":` + matched + `,"execution":"server"}`, true, 0},
+		{"result loses both IDs", search(id+failed) + "," + linked + "," + result("", matched), false, 0},
+		{"result gains ID next turn", anonymous + "," + hit, true, 0},
+		{"repeated anonymous call", ok + ok + result(`"id":"miss",`, "[]") + "," + partial, false, 0},
 		{"result first", hit + "," + bad, false, 0},
 		{"result first next turn", hit + "," + bad, true, 0},
 		{"standalone result", hit, false, 1},
@@ -515,7 +533,7 @@ func TestRunnerHostedSearchAfterClientReplacement(t *testing.T) {
 			require.Equal(t, tc.wantRegistered, registered.Load())
 			requests := f.snapshot()
 			last := string(requests[len(requests)-1].body["input"])
-			require.Contains(t, last, tc.hosted, "replay keeps both native records even if the search failed")
+			require.Contains(t, last, tc.hosted, "replay keeps all native records in arrival order")
 			if tc.wantRegistered == 0 {
 				require.Contains(t, last, "search for it again")
 			} else {
