@@ -420,6 +420,12 @@ func (p *FunctionCallResponseProcessor) ProcessResponse(
 		return
 	}
 
+	// Retain the attached Runner appender before tools run so detached deadline
+	// fallback (when EmitEvent fails after deadline or parallel siblings drain)
+	// still routes through Runner's appender even after Runner clears the
+	// invocation.
+	ctx = appender.Retain(ctx, invocation)
+
 	functioncallResponseEvent, err := p.handleFunctionCallsAndSendEventWithRequest(ctx, invocation, req, rsp, ch)
 	// Tool-limit finalization needs this invocation to continue to another LLM
 	// call. A deferred tool preserves the caller-executed lifecycle and ends the
@@ -633,6 +639,15 @@ func emitFunctionResponseEventAndWait(
 		return nil, nil
 	}
 	functionResponseEvent.RequiresCompletion = true
+	// Populate routing fields and snapshot the attached Runner appender and
+	// pre-emit event ID before exposing functionResponseEvent across eventChan
+	// so detached deadline fallback (only when EmitEvent fails with
+	// DeadlineExceeded) survives appender.Clear and the completion key never
+	// races with consumer mutations.
+	agent.InjectIntoEvent(invocation, functionResponseEvent)
+	persistCtx := appender.Retain(ctx, invocation)
+	originalID := functionResponseEvent.ID
+
 	emitErr := agent.EmitEvent(
 		ctx,
 		invocation,
@@ -641,7 +656,7 @@ func emitFunctionResponseEventAndWait(
 	)
 	if errors.Is(emitErr, context.DeadlineExceeded) {
 		if persistErr := persistFunctionResponseAfterDeadline(
-			ctx,
+			persistCtx,
 			invocation,
 			functionResponseEvent,
 		); persistErr != nil {
@@ -662,8 +677,8 @@ func emitFunctionResponseEventAndWait(
 	}
 
 	completionID :=
-		agent.GetAppendEventNoticeKey(functionResponseEvent.ID)
-	timeout := funcRespWaitTimeout(ctx)
+		agent.GetAppendEventNoticeKey(originalID)
+	timeout := legacyNoticeWaitTimeout(ctx)
 	err := invocation.AddNoticeChannelAndWait(ctx, completionID, timeout)
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
@@ -677,6 +692,16 @@ func emitFunctionResponseEventAndWait(
 		)
 	}
 	return functionResponseEvent, nil
+}
+
+func legacyNoticeWaitTimeout(ctx context.Context) time.Duration {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		// Rely solely on ctx.Done() when ctx already carries a deadline so an
+		// independent time.After(time.Until(deadline)) timer inside
+		// AddNoticeChannelAndWait cannot fire microseconds before ctx.Done().
+		return agent.WaitNoticeWithoutTimeout
+	}
+	return funcRespCompletionTimeout
 }
 
 func (p *FunctionCallResponseProcessor) shouldEmitToolResultEventPerToolCall(
@@ -789,20 +814,51 @@ func (p *FunctionCallResponseProcessor) handleFunctionCallsAndSendPerCallResultE
 	return nil, err
 }
 
+func isPersistableToolResultEvent(evt *event.Event) bool {
+	if evt == nil || evt.Response == nil || evt.Response.IsPartial {
+		return false
+	}
+	if evt.IsToolResultResponse() {
+		return true
+	}
+	if evt.Object != model.ObjectTypeToolResponse {
+		return false
+	}
+	for _, choice := range evt.Choices {
+		if choice.Message.Role == model.RoleTool {
+			return true
+		}
+	}
+	return false
+}
+
 func persistFunctionResponseAfterDeadline(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	functionResponseEvent *event.Event,
-) error {
+) (err error) {
 	if functionResponseEvent == nil {
 		return nil
 	}
+	defer func() {
+		if rr := recover(); rr != nil {
+			log.ErrorfContext(
+				ctx,
+				log.PanicPrefix+" panic persisting tool response after deadline: %v\n%s",
+				rr,
+				string(debug.Stack()),
+			)
+			err = fmt.Errorf("persist tool response after deadline panicked: %v", rr)
+		}
+	}()
 	persistCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(ctx),
 		funcRespDeadlinePersistenceTimeout,
 	)
 	defer cancel()
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
+	originalID := functionResponseEvent.ID
+	isToolResult := isPersistableToolResultEvent(functionResponseEvent)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
 	toolResultRoundIncomplete :=
@@ -826,8 +882,20 @@ func persistFunctionResponseAfterDeadline(
 		)
 	}
 
+	// Allocate a fresh bounded WithoutCancel budget for the actual storage write
+	// after OnEvent completes so a slow plugin exhausting the plugin budget
+	// cannot cause AppendEvent to fail with an expired context.
+	appendCtx, cancelAppend := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		funcRespDeadlinePersistenceTimeout,
+	)
+	defer cancelAppend()
+	if isToolResult {
+		appendCtx = appender.WithDedupeKey(appendCtx, invocation, originalID)
+	}
+
 	attached, err := appender.Invoke(
-		persistCtx,
+		appendCtx,
 		invocation,
 		functionResponseEvent,
 	)
@@ -851,7 +919,7 @@ func persistFunctionResponseAfterDeadline(
 		return errors.New("session unavailable after deadline")
 	}
 	return invocation.SessionService.AppendEvent(
-		persistCtx,
+		appendCtx,
 		persistSession,
 		functionResponseEvent,
 	)
@@ -1216,6 +1284,19 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 			if result.event != nil {
 				stateResults[result.index] =
 					cloneToolResultForStateFinalization(result)
+				if shouldPersistParallelPerCallResultAfterDeadline(
+					ctx,
+					processingErr,
+					result,
+				) {
+					p.persistParallelPerCallResultAfterDeadline(
+						ctx,
+						invocation,
+						req,
+						llmResponse,
+						result,
+					)
+				}
 			}
 			continue
 		}
@@ -1291,6 +1372,74 @@ func (p *FunctionCallResponseProcessor) executeToolCallsInParallelAndEmitPerCall
 		nil,
 	)
 	return lastEvent, nil
+}
+
+func shouldPersistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	processingErr error,
+	result toolResult,
+) bool {
+	if result.unstarted || result.event == nil {
+		return false
+	}
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		errors.Is(processingErr, context.DeadlineExceeded)
+}
+
+func (p *FunctionCallResponseProcessor) persistParallelPerCallResultAfterDeadline(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	req *model.Request,
+	llmResponse *model.Response,
+	result toolResult,
+) {
+	defer func() {
+		if rr := recover(); rr != nil {
+			log.ErrorfContext(
+				ctx,
+				log.PanicPrefix+" panic persisting parallel tool response after deadline: %v\n%s",
+				rr,
+				string(debug.Stack()),
+			)
+		}
+	}()
+	toolEvent := result.event
+	toolEvent.StateDelta = nil
+	clearSkipSummarization(toolEvent)
+	hookCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		funcRespDeadlinePersistenceTimeout,
+	)
+	defer cancel()
+	if err := p.applyAfterToolMessagesHooks(
+		hookCtx,
+		invocation,
+		req,
+		llmResponse,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"AfterToolMessages failed during parallel deadline fallback: %v",
+			err,
+		)
+		return
+	}
+	toolresultround.Mark(toolEvent, true)
+	toolEvent.RequiresCompletion = true
+	agent.InjectIntoEvent(invocation, toolEvent)
+	persistCtx := appender.Retain(ctx, invocation)
+	if err := persistFunctionResponseAfterDeadline(
+		persistCtx,
+		invocation,
+		toolEvent,
+	); err != nil {
+		log.WarnfContext(
+			ctx,
+			"Persist parallel tool response after deadline failed: %v",
+			err,
+		)
+	}
 }
 
 func cloneToolResultForStateFinalization(result toolResult) toolResult {

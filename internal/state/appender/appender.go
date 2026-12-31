@@ -78,22 +78,141 @@ func Attach(inv *agent.Invocation, fn Appender) {
 	inv.SetState(StateKeyAppendEvent, &appenderHolder{fn: fn})
 }
 
-// Invoke executes the appender stored on the invocation state if present.
-// The boolean return value indicates whether an appender was attached.
+type retainedAppenderKey struct{}
+
+type dedupeKeyCtxKey struct{}
+
+type dedupeKeyBinding struct {
+	holder *appenderHolder
+	key    string
+}
+
+type retainedAppender struct {
+	inv    *agent.Invocation
+	holder *appenderHolder
+	fn     Appender
+}
+
+// WithDedupeKey attaches a pre-plugin logical event ID to ctx, scoped to the
+// Run's appenderHolder, so Runner's appender can deduplicate consistently with
+// Runner's event loop even when plugins rewrite evt.ID or return a replacement
+// event, without leaking to unrelated nested Runs.
+func WithDedupeKey(
+	ctx context.Context,
+	inv *agent.Invocation,
+	key string,
+) context.Context {
+	if ctx == nil || key == "" {
+		return ctx
+	}
+	holder := resolveHolder(ctx, inv)
+	if holder == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dedupeKeyCtxKey{}, dedupeKeyBinding{
+		holder: holder,
+		key:    key,
+	})
+}
+
+// WithoutDedupeKey masks any logical deduplication key carried in ctx before
+// handing ctx to storage services or user hooks.
+func WithoutDedupeKey(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if _, ok := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, dedupeKeyCtxKey{}, dedupeKeyBinding{})
+}
+
+// DedupeKey returns the logical deduplication key attached via WithDedupeKey.
+func DedupeKey(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	binding, _ := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding)
+	return binding.key
+}
+
+// Retain snapshots the invocation's currently attached appender into ctx so
+// detached deadline fallback persistence (when EmitEvent fails after deadline)
+// can still invoke Runner's appender even after Runner exits and calls
+// Clear(inv).
+func Retain(ctx context.Context, inv *agent.Invocation) context.Context {
+	if ctx == nil || inv == nil {
+		return ctx
+	}
+	holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	)
+	if !ok || holder == nil {
+		return ctx
+	}
+	fn := holder.get()
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, retainedAppenderKey{}, retainedAppender{
+		inv:    inv,
+		holder: holder,
+		fn:     fn,
+	})
+}
+
+func resolveHolder(ctx context.Context, inv *agent.Invocation) *appenderHolder {
+	if holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	); ok && holder != nil {
+		return holder
+	}
+	if ctx != nil && inv != nil {
+		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
+			retained.inv == inv && retained.holder != nil {
+			return retained.holder
+		}
+	}
+	return nil
+}
+
+func resolveAppenderAndHolder(
+	ctx context.Context,
+	inv *agent.Invocation,
+) (*appenderHolder, Appender) {
+	if holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	); ok && holder != nil {
+		if fn := holder.get(); fn != nil {
+			return holder, fn
+		}
+	}
+	if ctx != nil && inv != nil {
+		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
+			retained.inv == inv && retained.fn != nil {
+			return retained.holder, retained.fn
+		}
+	}
+	return nil, nil
+}
+
+// Invoke executes the appender stored on the invocation state (or retained in
+// ctx by Retain) if present. The boolean return value indicates whether an
+// appender was available.
 func Invoke(
 	ctx context.Context,
 	inv *agent.Invocation,
 	evt *event.Event,
 ) (bool, error) {
-	holder, ok := agent.GetStateValue[*appenderHolder](
-		inv, StateKeyAppendEvent,
-	)
-	if !ok || holder == nil {
-		return false, nil
-	}
-	fn := holder.get()
+	holder, fn := resolveAppenderAndHolder(ctx, inv)
 	if fn == nil {
 		return false, nil
+	}
+	if ctx != nil {
+		if binding, ok := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding); ok &&
+			binding.key != "" && binding.holder != holder {
+			ctx = WithoutDedupeKey(ctx)
+		}
 	}
 	return true, fn(ctx, evt)
 }
