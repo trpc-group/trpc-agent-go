@@ -2262,3 +2262,65 @@ func TestRunner_AgentToolChildDeadlinePersistsCompletedToolResult(t *testing.T) 
 		})
 	}
 }
+
+type extPostCommitSummaryPanicService struct {
+	session.Service
+	panicked atomic.Bool
+}
+
+func (s *extPostCommitSummaryPanicService) EnqueueSummaryJob(
+	_ context.Context,
+	sess *session.Session,
+	_ string,
+	_ bool,
+) error {
+	for _, e := range sess.GetEvents() {
+		if e.ID == "retry" && s.panicked.CompareAndSwap(false, true) {
+			panic("summary enqueue after successful append")
+		}
+	}
+	return nil
+}
+
+// TestRunner_DrainPostCommitSummaryPanicDoesNotDuplicate verifies that once
+// AppendEvent returns nil inside handleEventPersistenceOnceWithKey, a panic in
+// subsequent EnqueueSummaryJob does not clear the deduper record, so a
+// redelivered duplicate tool result in deadline drain is not persisted twice.
+func TestRunner_DrainPostCommitSummaryPanicDoesNotDuplicate(t *testing.T) {
+	var retrySuccesses atomic.Int32
+	svc := &extPostCommitSummaryPanicService{
+		Service: inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			err := next()
+			if c.Event.ID == "retry" && err == nil {
+				retrySuccesses.Add(1)
+			}
+			return err
+		})),
+	}
+	defer svc.Close()
+
+	plug := &extPersistPlugin{
+		name: "gate",
+		fn: func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+			if e.ID == "gate" {
+				<-ctx.Done()
+			}
+			return e, nil
+		},
+	}
+
+	results := runDirectBufferedSourceAtDeadline(
+		t,
+		[]string{"gate", "retry", "retry", "tail"},
+		svc,
+		plug,
+		false,
+	)
+	var ids []string
+	for _, e := range results {
+		ids = append(ids, e.ID)
+	}
+	require.True(t, svc.panicked.Load())
+	require.Equal(t, []string{"gate", "retry", "tail"}, ids)
+	require.EqualValues(t, 1, retrySuccesses.Load())
+}

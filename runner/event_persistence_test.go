@@ -12,6 +12,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/dynamicworkflow"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
@@ -1440,5 +1442,131 @@ func TestRunner_DirectAppenderDeadlineFallbackAndBoundaries(t *testing.T) {
 		require.True(t, attached)
 		require.NoError(t, err)
 		require.Equal(t, 1, appends)
+	})
+}
+
+type directAppenderWorkflowRuntime struct{}
+
+func (directAppenderWorkflowRuntime) ExecuteWorkflow(
+	ctx context.Context,
+	_ dynamicworkflow.Request,
+	h dynamicworkflow.CallHandler,
+) (dynamicworkflow.Result, error) {
+	v, err := h.HandleWorkflowCall(ctx, dynamicworkflow.Call{
+		ID:   "child-1",
+		Kind: dynamicworkflow.CallKindAgent,
+		Args: json.RawMessage(`{"input":"test"}`),
+	})
+	return dynamicworkflow.Result{Value: v}, err
+}
+
+type directAppenderStreamModel int
+
+func (directAppenderStreamModel) Info() model.Info { return model.Info{Name: "r13-stream"} }
+
+func (m directAppenderStreamModel) GenerateContent(
+	context.Context,
+	*model.Request,
+) (<-chan *model.Response, error) {
+	c := make(chan *model.Response, int(m)+1)
+	for i := 0; i < int(m); i++ {
+		c <- &model.Response{
+			ID:        "response",
+			Object:    model.ObjectTypeChatCompletionChunk,
+			IsPartial: true,
+			Choices:   []model.Choice{{Delta: model.NewAssistantMessage("abc")}},
+		}
+	}
+	c <- &model.Response{
+		ID:      "response",
+		Object:  model.ObjectTypeChatCompletion,
+		Done:    true,
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}},
+	}
+	close(c)
+	return c, nil
+}
+
+// TestRunner_DirectAppenderDynamicWorkflowPartialsDoNotLeakDeduper verifies
+// that streaming partial chunks forwarded through attachSessionAppenderWithDeduper
+// (such as dynamicworkflow.Call) retain zero deduper entries while preserving
+// AppendEvent/hook invocation semantics and still deduplicating partial events
+// carrying non-empty StateDelta.
+func TestRunner_DirectAppenderDynamicWorkflowPartialsDoNotLeakDeduper(t *testing.T) {
+	t.Run("dynamicworkflow_partials_not_tracked_in_deduper", func(t *testing.T) {
+		const count = 10000
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var partialIDs []string
+		svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			if e := c.Event; e.Response != nil && e.IsPartial && len(e.StateDelta) == 0 {
+				partialIDs = append(partialIDs, e.ID)
+			}
+			return next()
+		}))
+		defer svc.Close()
+
+		key := session.Key{AppName: "app-r13-dw", UserID: "u", SessionID: "s"}
+		sess, err := svc.CreateSession(ctx, key, nil)
+		require.NoError(t, err)
+
+		root := llmagent.New("root", llmagent.WithModel(directAppenderStreamModel(0)))
+		child := llmagent.New("child", llmagent.WithModel(directAppenderStreamModel(count)))
+		workflow, err := dynamicworkflow.NewTool(directAppenderWorkflowRuntime{}, []agent.Agent{child})
+		require.NoError(t, err)
+
+		inv := agent.NewInvocation(agent.WithInvocationAgent(root), agent.WithInvocationSession(sess))
+		inv.SessionService = svc
+		d := &eventPersistenceDeduper{}
+		r := &runner{sessionService: svc}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		_, err = workflow.Call(agent.NewInvocationContext(ctx, inv), []byte(`{"code":"return None"}`))
+		require.NoError(t, err)
+
+		stored, err := svc.GetSession(ctx, key)
+		require.NoError(t, err)
+		require.Len(t, stored.GetEvents(), 2)
+		require.Len(t, partialIDs, count)
+		for _, id := range partialIDs {
+			require.False(t, d.isPersisted(id))
+			require.False(t, d.isToolResultPersisted(id))
+		}
+		require.Equal(t, 2, len(d.records)+len(d.toolResultRecords))
+	})
+
+	t.Run("partial_with_state_delta_still_deduplicated", func(t *testing.T) {
+		var appends int
+		svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+			appends++
+			return next()
+		}))
+		defer svc.Close()
+
+		key := session.Key{AppName: "app-r13-delta", UserID: "u", SessionID: "s"}
+		sess, err := svc.CreateSession(context.Background(), key, nil)
+		require.NoError(t, err)
+		inv := agent.NewInvocation(agent.WithInvocationSession(sess))
+		d := &eventPersistenceDeduper{}
+		r := &runner{sessionService: svc}
+		r.attachSessionAppenderWithDeduper(inv, sess, d)
+
+		deltaEvt := event.NewResponseEvent(inv.InvocationID, "child", &model.Response{
+			Object:    model.ObjectTypeChatCompletionChunk,
+			IsPartial: true,
+			Choices:   []model.Choice{{Delta: model.NewAssistantMessage("chunk")}},
+		})
+		deltaEvt.ID = "partial-delta-1"
+		deltaEvt.StateDelta = map[string][]byte{"k": []byte("v")}
+
+		attached, err := appender.Invoke(context.Background(), inv, deltaEvt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		attached, err = appender.Invoke(context.Background(), inv, deltaEvt)
+		require.True(t, attached)
+		require.NoError(t, err)
+		require.Equal(t, 1, appends)
+		require.True(t, d.isPersisted("partial-delta-1"))
 	})
 }

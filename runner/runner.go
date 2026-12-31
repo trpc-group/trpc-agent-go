@@ -2917,12 +2917,13 @@ func (r *runner) handleEventPersistenceOnceWithKey(
 			deduper.finishInNamespace(isToolResult, eventID, record, persisted)
 		}()
 	}
-	if r.handleEventPersistence(
+	if r.handleEventPersistenceWithOnAppend(
 		ctx,
 		invocation,
 		sess,
 		persistSession,
 		agentEvent,
+		func() { persisted = true },
 	) {
 		persisted = true
 		return persistenceOutcomePersisted
@@ -2938,6 +2939,24 @@ func (r *runner) handleEventPersistence(
 	sess *session.Session,
 	persistSession *session.Session,
 	agentEvent *event.Event,
+) bool {
+	return r.handleEventPersistenceWithOnAppend(
+		ctx,
+		invocation,
+		sess,
+		persistSession,
+		agentEvent,
+		nil,
+	)
+}
+
+func (r *runner) handleEventPersistenceWithOnAppend(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	sess *session.Session,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	onAppend func(),
 ) bool {
 	// Ensure error events have content so they are valid for persistence.
 	agentEvent = errorEventWithContent(agentEvent)
@@ -2976,6 +2995,11 @@ func (r *runner) handleEventPersistence(
 		finishRunnerLatencySpan(appendSpan, appendStarted, err)
 		log.Errorf("Failed to append event to session: %v", err)
 		return false
+	}
+	// Latch persistence immediately once AppendEvent commits so any panic in
+	// post-commit span/summary work never clears the deduper record.
+	if onAppend != nil {
+		onAppend()
 	}
 	finishRunnerLatencySpan(appendSpan, appendStarted, nil)
 	if shouldAppendSummaryForkResponse(agentEvent) {

@@ -130,23 +130,34 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		// Strip the internal dedupe key before passing ctx to storage services
 		// or user AppendEventHooks so nested Runs never inherit outer keys.
 		ctx = appender.WithoutDedupeKey(ctx)
-		ctx, cancel, record, status := startAppenderPersistence(
-			ctx, deduper, isToolResult, dedupeKey, eventID,
-		)
-		if cancel != nil {
-			defer cancel()
-		}
-		switch status {
-		case persistenceStartAlreadyPersisted:
-			return nil
-		case persistenceStartContextDone:
-			return ctx.Err()
-		}
 		persisted := false
-		if record != nil {
-			defer func() {
-				deduper.finishInNamespace(isToolResult, eventID, record, persisted)
-			}()
+		// Only allocate deduper entries for persistable events (or explicit
+		// Flow fallback dedupe keys) so streaming partial chunks passed through
+		// direct appenders (such as dynamicworkflow.Call) retain zero deduper
+		// state while still invoking AppendEvent and its hooks unchanged.
+		if dedupeKey != "" || r.shouldPersistEvent(e) {
+			var (
+				cancel context.CancelFunc
+				record *eventPersistenceRecord
+				status persistenceStartStatus
+			)
+			ctx, cancel, record, status = startAppenderPersistence(
+				ctx, deduper, isToolResult, dedupeKey, eventID,
+			)
+			if cancel != nil {
+				defer cancel()
+			}
+			switch status {
+			case persistenceStartAlreadyPersisted:
+				return nil
+			case persistenceStartContextDone:
+				return ctx.Err()
+			}
+			if record != nil {
+				defer func() {
+					deduper.finishInNamespace(isToolResult, eventID, record, persisted)
+				}()
+			}
 		}
 		persistSession, ok := sessionroute.RouteEvent(invocation, e)
 		if !ok || persistSession == nil {
@@ -159,8 +170,8 @@ func (r *runner) attachSessionAppenderWithDeduper(
 			runnerEventAttrs(e)...,
 		)
 		err := r.sessionService.AppendEvent(appendCtx, persistSession, e)
-		finishRunnerLatencySpan(appendSpan, appendStarted, err)
 		persisted = err == nil
+		finishRunnerLatencySpan(appendSpan, appendStarted, err)
 		return err
 	})
 }
