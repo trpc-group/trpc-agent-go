@@ -21,6 +21,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/extension"
+	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -194,11 +195,11 @@ func (m *mockTool) Call(_ context.Context, _ []byte) (any, error) {
 // ctxWithAugmented creates a context that simulates BeforeModel having
 // augmented the given tool names. Used by BeforeTool tests.
 func ctxWithAugmented(names ...string) context.Context {
-	set := make(map[string]bool, len(names))
+	set := make(map[string]toolMode, len(names))
 	for _, n := range names {
-		set[n] = true
+		set[n] = filterEnabled
 	}
-	return context.WithValue(context.Background(), augmentedSetCtxKey{}, set)
+	return context.WithValue(context.Background(), toolModesCtxKey{}, set)
 }
 
 func TestToolPipe_ShouldWrap(t *testing.T) {
@@ -252,6 +253,201 @@ func TestToolPipe_BeforeModel_AugmentsSchema(t *testing.T) {
 	assert.Equal(t, "string", decl.InputSchema.Properties["result_filter"].Type)
 	// Original field preserved.
 	assert.NotNil(t, decl.InputSchema.Properties["query"])
+}
+
+func TestToolPipePreservesStrictDeclarations(t *testing.T) {
+	on, off := true, false
+	strict := &mockTool{decl: &tool.Declaration{Name: "strict", Strict: &on, InputSchema: &tool.Schema{Type: "object"}}}
+	loose := &mockTool{decl: &tool.Declaration{Name: "loose", Strict: &off, InputSchema: &tool.Schema{Type: "object"}}}
+	req := &model.Request{Tools: map[string]tool.Tool{"strict": strict, "loose": loose}}
+	tp := New(WithToolNames("strict", "loose"))
+	_, err := tp.beforeModel(context.Background(), &model.BeforeModelArgs{Request: req})
+	require.NoError(t, err)
+	require.Same(t, strict, req.Tools["strict"])
+	require.Nil(t, strict.decl.InputSchema.Properties)
+	augmented := req.Tools["loose"].Declaration()
+	require.Contains(t, augmented.InputSchema.Properties, "result_filter")
+	require.Equal(t, &off, augmented.Strict)
+	require.Len(t, req.Messages, 1)
+	require.Contains(t, req.Messages[0].Content, "loose")
+	require.NotContains(t, req.Messages[0].Content, "strict")
+}
+
+type pipeMetadataTool struct{ mockTool }
+
+func (*pipeMetadataTool) ToolMetadata() tool.ToolMetadata {
+	return tool.ToolMetadata{Destructive: true, ConcurrencySafe: true}
+}
+
+type pipePolicyTool struct{ pipeMetadataTool }
+
+func (*pipePolicyTool) IsConcurrencySafe() bool { return false }
+
+func (*pipePolicyTool) CheckPermission(
+	_ context.Context, req *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	return tool.DenyPermission(req.ToolCallID), nil
+}
+
+func TestToolPipePreservesToolPolicy(t *testing.T) {
+	ctx := context.Background()
+	tp := New(WithToolNames("lookup"))
+	for _, strict := range []bool{true, false} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			original := &pipePolicyTool{pipeMetadataTool{pipeTestTool("lookup")}}
+			original.decl.Strict = &strict
+			original.decl.OutputSchema = &tool.Schema{Type: "string"}
+			// A profile can replace the description before ToolPipe runs.
+			patch := *original.decl
+			patch.Description = "edited"
+			patch.Strict = nil
+			member := itool.ApplyDeclarations([]tool.Tool{original}, []tool.Declaration{patch})[0]
+			req := &model.Request{Tools: map[string]tool.Tool{"lookup": member}}
+			_, err := tp.beforeModel(ctx, &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			wrapped := req.Tools["lookup"]
+			require.NotSame(t, member, wrapped)
+			require.Equal(t, &strict, wrapped.Declaration().Strict)
+			_, filtered := wrapped.Declaration().InputSchema.Properties["result_filter"]
+			require.Equal(t, !strict, filtered)
+
+			target := itool.ResolveSemantic(wrapped)
+			require.Equal(t, original.ToolMetadata(), tool.MetadataOf(target))
+			aware, ok := target.(tool.ConcurrencyAware)
+			require.True(t, ok)
+			require.False(t, aware.IsConcurrencySafe(), "the explicit decision takes precedence over metadata")
+			checker, ok := target.(tool.PermissionChecker)
+			require.True(t, ok)
+			decision, err := checker.CheckPermission(ctx, &tool.PermissionRequest{Tool: wrapped, ToolCallID: "call_1"})
+			require.NoError(t, err)
+			require.Equal(t, tool.DenyPermission("call_1"), decision)
+		})
+	}
+}
+
+func TestToolPipeSkipsProfiledFrameworkTools(t *testing.T) {
+	on, off := true, false
+	external := &mockNamedToolLike{
+		original: &mockStateDeltaTool{pipeTestTool("task")},
+		decl:     pipeTestTool("task").decl,
+	}
+	for _, tc := range []struct {
+		name     string
+		original tool.Tool
+		strict   *bool
+	}{
+		{"state delta", &mockStateDeltaTool{pipeTestTool("task")}, &on},
+		{"invocation state delta", &mockStateDeltaForInvocationTool{pipeTestTool("task")}, nil},
+		{"long running", &mockLongRunningTool{pipeTestTool("task")}, &off},
+		{"agent streaming", &mockFrameworkTool{pipeTestTool("task")}, &on},
+		{"external wrapper", external, &on},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decl := tc.original.Declaration()
+			decl.Strict = tc.strict
+			decl.OutputSchema = &tool.Schema{Type: "string"}
+			patch := *decl
+			patch.Strict = nil
+			patch.Description = "profile override"
+			member := itool.ApplyDeclarations([]tool.Tool{tc.original}, []tool.Declaration{patch})[0]
+			req := &model.Request{Tools: map[string]tool.Tool{"task": member}}
+			tp := New(WithToolNames("task"), WithMaxOutputBytes(1024))
+			ctx := context.Background()
+			bm, err := tp.beforeModel(ctx, &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			got := req.Tools["task"].Declaration()
+			require.Equal(t, patch.Description, got.Description)
+			require.Equal(t, tc.strict, got.Strict)
+			require.Equal(t, patch.OutputSchema, got.OutputSchema)
+			require.NotContains(t, got.InputSchema.Properties, "result_filter")
+
+			if bm != nil && bm.Context != nil {
+				ctx = bm.Context
+			}
+			result, err := tp.afterTool(ctx, &tool.AfterToolArgs{
+				ToolName: "task", Result: strings.Repeat("x", 2048),
+			})
+			require.NoError(t, err)
+			require.Nil(t, result, "framework results must bypass output limits")
+		})
+	}
+}
+
+func TestToolPipeMetadataOnlyTool(t *testing.T) {
+	original := &pipeMetadataTool{pipeTestTool("lookup")}
+	wrapped := newDeclaredCallableTool(original, original.decl)
+	aware, ok := wrapped.(tool.ConcurrencyAware)
+	require.True(t, ok)
+	require.True(t, aware.IsConcurrencySafe())
+	checker, ok := wrapped.(tool.PermissionChecker)
+	require.True(t, ok)
+	decision, err := checker.CheckPermission(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, tool.AllowPermission(), decision)
+}
+
+func TestToolPipeStrictOutputLimit(t *testing.T) {
+	const limit = 1024
+	on := true
+	for _, tc := range []struct {
+		name  string
+		mixed bool
+	}{
+		{name: "strict only"},
+		{name: "mixed", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := New(WithToolNames("lookup", "other"), WithMaxOutputBytes(limit))
+			lookup := &mockTool{decl: &tool.Declaration{
+				Name: "lookup", Strict: &on,
+				InputSchema: &tool.Schema{Type: "object"},
+			}}
+			req := &model.Request{Tools: map[string]tool.Tool{
+				"lookup": lookup,
+			}}
+			if tc.mixed {
+				lookup.decl.OutputSchema = &tool.Schema{Type: "string"}
+				req.Tools["other"] = &mockTool{decl: &tool.Declaration{Name: "other"}}
+			}
+			bm, err := tp.beforeModel(context.Background(), &model.BeforeModelArgs{Request: req})
+			require.NoError(t, err)
+			require.NotNil(t, bm)
+			require.NotNil(t, bm.Context)
+			ctx := bm.Context
+			decl := req.Tools["lookup"].Declaration()
+			require.Equal(t, &on, decl.Strict)
+			require.Equal(t, &tool.Schema{Type: "object"}, decl.InputSchema)
+			require.Nil(t, decl.OutputSchema)
+			if tc.mixed {
+				require.Equal(t, &tool.Schema{Type: "string"}, lookup.decl.OutputSchema)
+			} else {
+				require.Empty(t, req.Messages)
+			}
+			bt, err := tp.beforeTool(ctx, &tool.BeforeToolArgs{
+				ToolName:  "lookup",
+				Arguments: []byte(`{"result_filter":"head -1"}`),
+			})
+			require.NoError(t, err)
+			require.Nil(t, bt)
+
+			args := &tool.AfterToolArgs{ToolName: "lookup", Result: "small"}
+			small, err := tp.afterTool(ctx, args)
+			require.NoError(t, err)
+			require.Nil(t, small)
+
+			large := strings.Repeat("x", 2*limit)
+			args.Result = large
+			result, err := tp.afterTool(ctx, args)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			window, ok := result.CustomResult.(*ToolResult)
+			require.True(t, ok)
+			require.True(t, window.Truncated)
+			require.Equal(t, len(large), window.TotalBytes)
+			require.LessOrEqual(t, len(window.Content), limit)
+			require.Contains(t, window.Content, "bytes omitted")
+		})
+	}
 }
 
 func TestToolPipe_BeforeModel_SkipsNotAllowed(t *testing.T) {
@@ -1893,21 +2089,19 @@ func TestTruncateForPreview_Long(t *testing.T) {
 // --- canAugmentSchema ---
 
 func TestCanAugmentSchema_NilDeclaration(t *testing.T) {
-	inner := &mockTool{decl: nil}
-	assert.False(t, canAugmentSchema(inner))
+	assert.False(t, canAugmentSchema(nil))
 }
 
 func TestCanAugmentSchema_NilSchema(t *testing.T) {
-	inner := &mockTool{decl: &tool.Declaration{Name: "t"}}
-	assert.True(t, canAugmentSchema(inner))
+	assert.True(t, canAugmentSchema(&tool.Declaration{Name: "t"}))
 }
 
 func TestCanAugmentSchema_StringType(t *testing.T) {
-	inner := &mockTool{decl: &tool.Declaration{
+	decl := &tool.Declaration{
 		Name:        "t",
 		InputSchema: &tool.Schema{Type: "string"},
-	}}
-	assert.False(t, canAugmentSchema(inner))
+	}
+	assert.False(t, canAugmentSchema(decl))
 }
 
 // --- copySchema edge cases ---

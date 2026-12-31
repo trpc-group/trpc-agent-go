@@ -56,6 +56,9 @@ ToolPipe 使用三个 callback（BeforeModel + BeforeTool + AfterTool）实现�
    - 无 filter 但结果超过 maxOutput → 自动 head+tail 窗口化，标记 `truncated: true` + `total_bytes`
    - 无 filter 且结果不大 → 原样返回
 
+符合处理条件的工具开启 `Strict` 后，ToolPipe 会保留原有输入 Schema 和调用参数，结果过大时仍会按相同的上限截断。
+截断后返回的数据结构会变化，因此 ToolPipe 会在发给模型的请求中省略 `OutputSchema`，保留工具本身的原始声明。
+
 ### 窗口化策略（无 filter 时）
 
 采用 head+tail 截断策略：保留输出的开头和结尾，中间标记省略字节数。这让模型获得整体轮廓，能直接工作或写出精准的 filter，**不会诱导多轮探测拼全文**。

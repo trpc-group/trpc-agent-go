@@ -335,13 +335,9 @@ func newRenamedTool(original tool.Tool, server string) tool.Tool {
 
 // Declaration returns the original metadata with the renamed name.
 func (t *renamedTool) Declaration() *tool.Declaration {
-	decl := t.original.Declaration()
-	return &tool.Declaration{
-		Name:         t.name,
-		Description:  decl.Description,
-		InputSchema:  decl.InputSchema,
-		OutputSchema: decl.OutputSchema,
-	}
+	decl := *t.original.Declaration()
+	decl.Name = t.name
+	return &decl
 }
 
 // Original returns the wrapped tool so framework unwrapping can reach it.

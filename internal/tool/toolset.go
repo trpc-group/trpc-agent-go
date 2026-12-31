@@ -129,6 +129,7 @@ type declarationWrapper interface {
 }
 
 // ApplyDeclarations overlays model-facing declarations onto matching tools.
+// An overlay that omits Strict inherits the tool's existing setting.
 func ApplyDeclarations(base []tool.Tool, declarations []tool.Declaration) []tool.Tool {
 	if len(base) == 0 || len(declarations) == 0 {
 		return base
@@ -146,13 +147,23 @@ func ApplyDeclarations(base []tool.Tool, declarations []tool.Declaration) []tool
 	out := make([]tool.Tool, len(base))
 	for i, candidate := range base {
 		out[i] = candidate
-		name := toolName(candidate)
-		if name == "" {
+		if candidate == nil {
 			continue
 		}
-		declaration, ok := declarationByName[name]
+		original := candidate.Declaration()
+		if original == nil {
+			continue
+		}
+		declaration, ok := declarationByName[original.Name]
 		if !ok {
 			continue
+		}
+		if declaration.Strict == nil {
+			declaration.Strict = original.Strict
+		}
+		if declaration.Strict != nil {
+			strict := *declaration.Strict
+			declaration.Strict = &strict
 		}
 		out[i] = wrapDeclarationTool(candidate, declaration)
 	}
@@ -291,17 +302,6 @@ func isReallyStreamable(t tool.Tool) bool {
 	return ok
 }
 
-func toolName(tl tool.Tool) string {
-	if tl == nil {
-		return ""
-	}
-	decl := tl.Declaration()
-	if decl == nil {
-		return ""
-	}
-	return decl.Name
-}
-
 // Declaration returns the tool declaration with the configured model-facing
 // name. It returns nil when the original tool has no declaration.
 func (t *NamedTool) Declaration() *tool.Declaration {
@@ -314,12 +314,9 @@ func (t *NamedTool) Declaration() *tool.Declaration {
 		name = t.name + "_" + name
 	}
 
-	return &tool.Declaration{
-		Name:         name,
-		Description:  decl.Description,
-		InputSchema:  decl.InputSchema,
-		OutputSchema: decl.OutputSchema,
-	}
+	named := *decl
+	named.Name = name
+	return &named
 }
 
 // Original returns the underlying Tool instance wrapped by the NamedTool.
@@ -332,9 +329,18 @@ func (t *NamedTool) ToolMetadata() tool.ToolMetadata {
 	return tool.MetadataOf(t.original)
 }
 
+// MetadataOf prefers the full metadata record. A direct concurrency query
+// should preserve the original method's answer when both are available.
+func isConcurrencySafe(t tool.Tool) bool {
+	if aware, ok := t.(tool.ConcurrencyAware); ok {
+		return aware.IsConcurrencySafe()
+	}
+	return tool.MetadataOf(t).ConcurrencySafe
+}
+
 // IsConcurrencySafe delegates to the original tool.
 func (t *NamedTool) IsConcurrencySafe() bool {
-	return tool.MetadataOf(t.original).ConcurrencySafe
+	return isConcurrencySafe(t.original)
 }
 
 // ShouldDefer delegates to the original tool.

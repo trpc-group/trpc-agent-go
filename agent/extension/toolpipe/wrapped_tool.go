@@ -18,15 +18,13 @@ import (
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// declaredCallableTool is a request-local tool wrapper that returns
-// an augmented Declaration while delegating Call and optional interfaces
-// (SkipSummarization) to the original.
-// It is NOT a persistent wrapper — it only lives within one
-// BeforeModel callback's Request.Tools replacement. The original
-// tool object is never mutated.
+// declaredCallableTool changes the model-facing declaration for one request.
+// Policy checks follow the same framework wrappers as the execution path,
+// including any description override applied before ToolPipe.
 //
 // IMPORTANT: This wrapper does NOT implement StreamableTool. If the
 // inner tool is streamable, use declaredStreamableCallableTool instead.
@@ -76,9 +74,10 @@ func newDeclaredCallableTool(inner tool.CallableTool, decl *tool.Declaration) to
 	return &base
 }
 
-// unwrapOriginal recursively unwraps tool wrappers that implement
-// Original() tool.Tool (e.g. NamedTool) to find the true underlying tool.
+// unwrapOriginal resolves framework wrappers, including profile declaration
+// overrides, and follows Original on third-party wrappers in the same chain.
 func unwrapOriginal(t tool.Tool) tool.Tool {
+	t = itool.ResolveSemantic(t)
 	type originator interface{ Original() tool.Tool }
 	if o, ok := t.(originator); ok {
 		return unwrapOriginal(o.Original())
@@ -106,6 +105,30 @@ func (t *declaredCallableTool) Declaration() *tool.Declaration {
 // Original preserves tool identity through this declaration wrapper.
 func (t *declaredCallableTool) Original() tool.Tool {
 	return t.inner
+}
+
+// ToolMetadata preserves the original tool's execution properties.
+func (t *declaredCallableTool) ToolMetadata() tool.ToolMetadata {
+	return tool.MetadataOf(itool.ResolveSemantic(t.inner))
+}
+
+// IsConcurrencySafe prefers an explicit concurrency decision over metadata.
+func (t *declaredCallableTool) IsConcurrencySafe() bool {
+	original := itool.ResolveSemantic(t.inner)
+	if aware, ok := original.(tool.ConcurrencyAware); ok {
+		return aware.IsConcurrencySafe()
+	}
+	return tool.MetadataOf(original).ConcurrencySafe
+}
+
+// CheckPermission delegates tool-owned checks with the model-facing request.
+func (t *declaredCallableTool) CheckPermission(
+	ctx context.Context, req *tool.PermissionRequest,
+) (tool.PermissionDecision, error) {
+	if checker, ok := itool.ResolveSemantic(t.inner).(tool.PermissionChecker); ok {
+		return checker.CheckPermission(ctx, req)
+	}
+	return tool.AllowPermission(), nil
 }
 
 // ShouldDefer preserves the immediate tool's loading policy, including an
@@ -149,7 +172,7 @@ func (t *declaredStreamableCallableTool) StreamableCall(ctx context.Context, jso
 // This is a CONSERVATIVE heuristic: matching tools are skipped even if
 // explicitly in the allowlist.
 //
-// This check uses the REAL underlying tool (unwrapped from NamedTool).
+// Check the underlying tool even when a profile overrides its declaration.
 func isFrameworkTool(t tool.Tool) bool {
 	real := unwrapOriginal(t)
 
@@ -281,13 +304,9 @@ func augmentDeclaration(orig *tool.Declaration, filterField string, allowedOps m
 	if orig == nil {
 		return nil
 	}
-	augmented := &tool.Declaration{
-		Name:        orig.Name,
-		Description: orig.Description,
-		// OutputSchema intentionally NOT copied: once toolpipe is active,
-		// the output may be the original result OR a ToolResult envelope.
-		// Keeping the original OutputSchema would mislead the model.
-	}
+	augmented := *orig
+	// The result may now be the original output or a ToolResult envelope.
+	augmented.OutputSchema = nil
 
 	if orig.InputSchema == nil {
 		augmented.InputSchema = &tool.Schema{
@@ -306,7 +325,7 @@ func augmentDeclaration(orig *tool.Declaration, filterField string, allowedOps m
 			augmented.InputSchema.Properties[filterField] = filterFieldSchema(allowedOps)
 		}
 	}
-	return augmented
+	return &augmented
 }
 
 // filterFieldSchema returns the schema for the filter field.
@@ -344,10 +363,8 @@ func filterFieldSchema(allowedOps map[OpType]bool) *tool.Schema {
 	}
 }
 
-// canAugmentSchema checks whether a tool's input schema can safely have
-// a property added. Only nil or object-type schemas are safe.
-func canAugmentSchema(t tool.Tool) bool {
-	decl := t.Declaration()
+// canAugmentSchema checks the schema shape. Strictness is handled separately.
+func canAugmentSchema(decl *tool.Declaration) bool {
 	if decl == nil {
 		return false
 	}

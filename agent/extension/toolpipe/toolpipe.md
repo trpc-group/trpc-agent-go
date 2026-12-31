@@ -56,6 +56,9 @@ ToolPipe uses three callbacks (BeforeModel + BeforeTool + AfterTool) with no cor
    - No filter but result exceeds maxOutput → automatic head+tail windowing with `truncated: true` + `total_bytes`
    - No filter and result is small → pass through unchanged
 
+For otherwise eligible tools with `Strict: true`, ToolPipe leaves the input schema and arguments unchanged. The same output window applies to oversized results.
+Because a truncated result has a different shape, ToolPipe omits `OutputSchema` from the model request and keeps the original tool declaration intact.
+
 ### Windowing Strategy (No Filter)
 
 Uses head+tail truncation: preserves the beginning and end of output, marks omitted bytes in the middle. This gives the model structural overview so it can either work directly or write a precise filter — **without encouraging multi-round full-text reconstruction**.

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
+	"trpc.group/trpc-go/trpc-agent-go/tool/declaration"
 	"trpc.group/trpc-go/trpc-agent-go/tool/deferred"
 )
 
@@ -58,18 +59,28 @@ func TestDeferredToolPermissionIsEnforcedByToolsNode(t *testing.T) {
 		name      string
 		toolName  string
 		inToolSet bool
+		edit      bool
 	}{
 		{name: "standalone", toolName: "delete_file"},
 		{name: "named tool set", toolName: "files_delete_file", inToolSet: true},
+		{name: "edited tool", toolName: "delete_file", edit: true},
+		{name: "edited member", toolName: "files_delete_file", inToolSet: true, edit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := &deferredPermissionTestTool{}
+			var member tool.Tool = original
+			if tc.edit {
+				member = declaration.Tool(member, func(d *tool.Declaration) {
+					strict := true
+					d.Strict = &strict
+				})
+			}
 			var node NodeFunc
 			if tc.inToolSet {
-				set := deferred.ToolSet(&deferredPermissionTestToolSet{member: original})
+				set := deferred.ToolSet(&deferredPermissionTestToolSet{member: member})
 				node = NewToolsNodeFunc(nil, WithToolSets([]tool.ToolSet{set}))
 			} else {
-				node = NewToolsNodeFunc(map[string]tool.Tool{tc.toolName: deferred.Tool(original)})
+				node = NewToolsNodeFunc(map[string]tool.Tool{tc.toolName: deferred.Tool(member)})
 			}
 
 			const callID = "call-delete"
@@ -92,6 +103,9 @@ func TestDeferredToolPermissionIsEnforcedByToolsNode(t *testing.T) {
 			req := original.requests[0]
 			require.Equal(t, tc.toolName, req.ToolName)
 			require.Equal(t, tc.toolName, req.Declaration.Name)
+			if tc.edit {
+				require.Equal(t, &tc.edit, req.Declaration.Strict)
+			}
 			require.Equal(t, callID, req.ToolCallID)
 			require.JSONEq(t, arguments, string(req.Arguments))
 

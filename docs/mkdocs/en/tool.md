@@ -234,6 +234,59 @@ For Function Tools, the input `req` is automatically converted into a JSON Schem
 - **Compatibility**: `description:"..."` is also supported for legacy code. If both `jsonschema:"description=..."` and `description:"..."` are present, the `jsonschema` description wins.
 - **More flexible schema**: if you need full control over the input schema (e.g. complex JSON Schema constraints), use `function.WithInputSchema(customInputSchema)` to bypass auto-generation.
 
+### Strict function arguments
+
+Use `tool/declaration` to edit an existing tool or selected ToolSet members.
+For example, if `lookup_invoice` accepts just one required string argument,
+you can supply its schema when registering the tool.
+
+```go
+import (
+    "trpc.group/trpc-go/trpc-agent-go/tool"
+    "trpc.group/trpc-go/trpc-agent-go/tool/declaration"
+)
+
+func strictInvoice(d *tool.Declaration) {
+    if d.Name != "lookup_invoice" {
+        return
+    }
+    strict := true
+    d.Strict = &strict
+    d.InputSchema = &tool.Schema{
+        Type: "object",
+        Properties: map[string]*tool.Schema{
+            "invoice_id": {Type: "string"},
+        },
+        Required: []string{"invoice_id"},
+        AdditionalProperties: false,
+    }
+}
+
+func configure(original tool.Tool, billingTools tool.ToolSet) (tool.Tool, tool.ToolSet) {
+    lookup := declaration.Tool(original, strictInvoice)
+    billing := declaration.ToolSet(billingTools, strictInvoice)
+    return lookup, billing
+}
+```
+
+You can also set `Strict` on the declaration returned by a custom tool.
+The OpenAI Chat Completions, OpenAI Responses and Anthropic adapters send
+explicit `true` and `false` values. A nil pointer keeps the adapter default.
+Responses sends `false`, including for tools loaded by Tool Search. The other
+two adapters omit the field. Endpoint support varies.
+Changing a tool's description through a profile preserves its `Strict` setting.
+
+The application owns the schema and the arguments accepted by the tool.
+The framework does not convert optional fields or enforce the schema locally.
+For eligible tools with `Strict: true`, ToolPipe leaves the input schema
+unchanged and omits the optional `result_filter` argument. It still truncates
+oversized results according to `WithMaxOutputBytes`. ToolPipe preserves the
+tool's permission checks, metadata and concurrency settings.
+
+The edit runs on a copy whenever a declaration is read. Keep it deterministic
+and safe for concurrent calls. Changes to `Name` are ignored. ToolSet edits
+apply to refreshed members before agent name qualification.
+
 ### Output Schema
 
 `FunctionTool` and `StreamableFunctionTool` automatically derive `Declaration.OutputSchema` from the output type by default. Model adapters with native tool output-schema support can use it directly, while adapters without a native field may append the serialized schema to the tool description. For agents with many tools or large repeated output structures, this can add significant input tokens to every model request that includes those tools.

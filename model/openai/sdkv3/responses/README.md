@@ -61,7 +61,10 @@ recovery contract.
   Responses items are replayed separately, and text-only tool results remain strings.
 - Text, reasoning summaries, refusals, and ordered local function calls.
 - Input text, images, and files; JSON schema output and supported generation
-  parameters. Tool declarations are sent as non-strict function schemas.
+  parameters. Functions default to `strict: false`. Set `tool.Declaration.Strict`
+  per function, including namespace members and client tool search results.
+  The application supplies a matching input schema. See the
+  [per-tool example](../../../../docs/mkdocs/en/tool.md#strict-function-arguments).
 - Local function outputs containing text and images through explicit
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
 - Streaming text, refusal, and reasoning deltas are previews. The adapter
