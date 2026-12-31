@@ -28,6 +28,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/privatestate"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -69,6 +70,12 @@ type Service struct {
 	session.Service
 	artifactService artifact.Service
 	cfg             Config
+}
+
+// ConditionalStateWriter forwards the backend capability without claiming
+// atomic updates when the wrapped service does not support them.
+func (s *Service) ConditionalStateWriter() privatestate.ConditionalWriter {
+	return privatestate.ConditionalWriterFor(s.Service)
 }
 
 // The following wrapper types intentionally enumerate optional session service

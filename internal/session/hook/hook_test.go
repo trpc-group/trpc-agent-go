@@ -16,8 +16,46 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
+
+func TestTrackAcceptedAppends(t *testing.T) {
+	ctx := TrackAcceptedAppends(context.Background())
+	accepted := func(id string) bool {
+		return HasAcceptedAppend(ctx, func(got string) bool { return got == id })
+	}
+	newReply := func() *session.AppendEventContext {
+		return &session.AppendEventContext{Context: ctx, Event: event.NewResponseEvent("inv", "user", &model.Response{
+			Choices: []model.Choice{{Message: model.NewUserMessage("reply")}},
+		})}
+	}
+	store := func(*session.AppendEventContext, func() error) error { return nil }
+	failure := errors.New("append failed")
+	c := newReply()
+	original := c.Event.ID
+	clone := func(c *session.AppendEventContext, next func() error) error {
+		c.Event = c.Event.Clone()
+		assert.NoError(t, next())
+		return failure
+	}
+	assert.ErrorIs(t, RunAppendEventHooks([]session.AppendEventHook{clone}, c, store), failure)
+	assert.NotEqual(t, original, c.Event.ID)
+	assert.True(t, accepted(original))
+	assert.True(t, accepted(c.Event.ID))
+	assert.False(t, HasAcceptedAppend(context.Background(), func(string) bool { return true }))
+
+	c = newReply()
+	assert.NoError(t, RunAppendEventHooks([]session.AppendEventHook{store}, c, store)) // skipped next
+	assert.False(t, accepted(c.Event.ID))
+	assert.ErrorIs(t, RunAppendEventHooks(nil, c, func(*session.AppendEventContext, func() error) error {
+		return failure
+	}), failure)
+	assert.False(t, accepted(c.Event.ID))
+	c.Event.IsPartial = true
+	assert.NoError(t, RunAppendEventHooks(nil, c, store))
+	assert.False(t, accepted(c.Event.ID))
+}
 
 func TestRunAppendEventHooks(t *testing.T) {
 	t.Run("empty hooks calls final", func(t *testing.T) {

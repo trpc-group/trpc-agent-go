@@ -652,6 +652,26 @@ func TestUpdateSessionState(t *testing.T) {
 	})
 }
 
+func TestUpdateSessionStateIfEmpty(t *testing.T) {
+	service := NewSessionService()
+	defer service.Close()
+	ctx := context.Background()
+	key := session.Key{AppName: "app", UserID: "user", SessionID: "session"}
+	_, err := service.CreateSession(ctx, key, session.StateMap{"cleared": nil})
+	require.NoError(t, err)
+	require.NoError(t, service.UpdateSessionStateIfEmpty(ctx, key, session.StateMap{
+		"cleared": []byte("first"), "missing": []byte("added"),
+	}))
+	require.NoError(t, service.UpdateSessionStateIfEmpty(ctx, key, session.StateMap{
+		"cleared": []byte("second"), "other": []byte("skipped"),
+	}))
+	sess, err := service.GetSession(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, []byte("first"), sess.State["cleared"])
+	require.Equal(t, []byte("added"), sess.State["missing"])
+	require.NotContains(t, sess.State, "other")
+}
+
 func TestDeleteSession(t *testing.T) {
 	// setup function to create test data for each test case
 	setup := func(t *testing.T, service *SessionService) session.Key {
