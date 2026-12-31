@@ -1753,3 +1753,245 @@ func TestRunner_DistinctToolCrossSwapCompletionNoticeDoesNotCloseEarly(t *testin
 		})
 	}
 }
+
+type extInterruptedStreamAgent struct {
+	agent.Agent
+	chunkID string
+}
+
+func (a *extInterruptedStreamAgent) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	ch := make(chan *event.Event, 2)
+	for _, resp := range []*model.Response{
+		{
+			ID:        a.chunkID,
+			Object:    model.ObjectTypeChatCompletionChunk,
+			IsPartial: true,
+			Choices:   []model.Choice{{Delta: model.NewAssistantMessage("answer")}},
+		},
+		{
+			ID:      "provider",
+			Object:  model.ObjectTypeChatCompletion,
+			Done:    true,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("answer")}},
+		},
+	} {
+		e := event.NewResponseEvent(inv.InvocationID, inv.AgentName, resp)
+		agent.InjectIntoEvent(inv, e)
+		ch <- e
+	}
+	go func() { <-ctx.Done(); close(ch) }()
+	return ch, nil
+}
+
+type extCanonicalInterruptedPlugin struct{}
+
+func (*extCanonicalInterruptedPlugin) Name() string { return "r10-canonical-interrupted" }
+
+func (*extCanonicalInterruptedPlugin) Register(reg *plugin.Registry) {
+	reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if e.Response != nil && !e.IsPartial && len(e.Choices) > 0 && e.Choices[0].Message.Role == model.RoleAssistant {
+			e.ID = "assistant-" + e.InvocationID + "-" + e.Choices[0].Message.Content
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_InterruptedAssistantSharesRunnerDeduper verifies that
+// persistInterruptedAssistant uses loop.persistenceDeduper() so a canonicalized
+// completed assistant response is not appended a second time as an interrupted
+// assistant on deadline expiry when streaming chunks had no Response ID.
+func TestRunner_InterruptedAssistantSharesRunnerDeduper(t *testing.T) {
+	for _, chunkID := range []string{"provider", ""} {
+		t.Run("chunkID="+chunkID, func(t *testing.T) {
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+			r := runner.NewRunner(
+				"app-r10-interrupted",
+				&extInterruptedStreamAgent{Agent: llmagent.New("worker"), chunkID: chunkID},
+				runner.WithSessionService(svc),
+				runner.WithPlugins(&extCanonicalInterruptedPlugin{}),
+				runner.WithPersistInterruptedAssistant(true),
+			)
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+			defer cancel()
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			var clientID string
+			for e := range ch {
+				if e.Response != nil && e.Response.ID == "provider" && !e.IsPartial {
+					clientID = e.ID
+				}
+			}
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			require.NotEmpty(t, clientID)
+
+			sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r10-interrupted", UserID: "u", SessionID: "s"})
+			require.NoError(t, err)
+			var ids []string
+			for _, e := range sess.Events {
+				if e.ID == clientID {
+					ids = append(ids, e.ID)
+				}
+			}
+			require.Len(t, ids, 1)
+		})
+	}
+}
+
+type extConcurrentOverlapAgent struct {
+	agent.Agent
+	firstWrite    chan struct{}
+	retryAtPlugin chan struct{}
+	seen          atomic.Int32
+	finished      chan struct{}
+}
+
+func (s *extConcurrentOverlapAgent) Run(ctx context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	out := make(chan *event.Event, 4)
+	invoke := func(c context.Context, view *agent.Invocation, late bool) {
+		work := function.NewFunctionTool(func(c context.Context, _ struct{}) (string, error) {
+			if late {
+				<-c.Done()
+			}
+			return "original", nil
+		}, function.WithName("work"), function.WithDescription("Run work"))
+		req := &model.Request{Tools: map[string]tool.Tool{"work": work}}
+		msg := model.NewAssistantMessage("")
+		msg.ToolCalls = []model.ToolCall{{
+			ID:       "call-1",
+			Type:     "function",
+			Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+		}}
+		rsp := &model.Response{Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}}
+		processor.NewFunctionCallResponseProcessor(false, nil).ProcessResponse(c, view, req, rsp, out)
+	}
+	first, second := inv.View(), inv.View()
+	go func() {
+		defer close(s.finished)
+		defer close(out)
+		sub, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); invoke(sub, first, true) }()
+		select {
+		case <-s.firstWrite:
+			invoke(ctx, second, false)
+		case <-ctx.Done():
+		}
+		<-done
+	}()
+	return out, nil
+}
+
+type extConcurrentOverlapPlugin struct{ s *extConcurrentOverlapAgent }
+
+func (*extConcurrentOverlapPlugin) Name() string { return "r10-stable-id" }
+
+func (p *extConcurrentOverlapPlugin) Register(reg *plugin.Registry) {
+	reg.AfterToolMessages(func(_ context.Context, a *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		a.ToolResultEvent.ID = "logical-1"
+		return nil, nil
+	})
+	reg.OnEvent(func(_ context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if e.IsToolResultResponse() && p.s.seen.Add(1) == 2 {
+			close(p.s.retryAtPlugin)
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_ConcurrentRedeliveryInFlightOverlap verifies both in-flight
+// deduplication outcomes when a redelivered logical tool result overlaps with
+// an in-flight Flow fallback write:
+//   - "success": once the first hooked write succeeds, Runner suppresses
+//     forwarding the un-hooked duplicate to clients;
+//   - "retry": when the first write fails before deadline, Runner retries and
+//     forwards the hooked result;
+//   - "retry-across-deadline": when Run deadline fires while Runner is waiting
+//     on the first write and that write subsequently fails, Runner finishes
+//     waiting with a bounded WithoutCancel context and persists the retry once.
+func TestRunner_ConcurrentRedeliveryInFlightOverlap(t *testing.T) {
+	for _, mode := range []string{"retry", "success", "retry-across-deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			budget := 2 * time.Second
+			if mode == "retry-across-deadline" {
+				budget = 200 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			defer cancel()
+
+			s := &extConcurrentOverlapAgent{
+				Agent:         llmagent.New("worker"),
+				firstWrite:    make(chan struct{}),
+				retryAtPlugin: make(chan struct{}),
+				finished:      make(chan struct{}),
+			}
+			var writes atomic.Int32
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if !c.Event.IsToolResultResponse() {
+					return next()
+				}
+				if writes.Add(1) == 1 {
+					close(s.firstWrite)
+					select {
+					case <-s.retryAtPlugin:
+					case <-time.After(300 * time.Millisecond):
+					}
+					if mode == "retry-across-deadline" {
+						<-ctx.Done()
+						time.Sleep(30 * time.Millisecond)
+						return errors.New("transient")
+					}
+					if mode == "retry" {
+						return errors.New("transient")
+					}
+				}
+				c.Event.Choices[0].Message.Content = "masked"
+				return next()
+			}))
+			defer svc.Close()
+
+			r := runner.NewRunner("app-r10-overlap", s, runner.WithSessionService(svc), runner.WithPlugins(&extConcurrentOverlapPlugin{s: s}))
+			defer r.Close()
+
+			ch, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			var client, stored []string
+			for e := range ch {
+				if e.IsToolResultResponse() {
+					client = append(client, e.Choices[0].Message.Content)
+				}
+			}
+			if mode == "retry-across-deadline" {
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			} else {
+				require.NoError(t, ctx.Err())
+			}
+			select {
+			case <-s.finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("flow did not return")
+			}
+
+			sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r10-overlap", UserID: "u", SessionID: "s"})
+			require.NoError(t, err)
+			for _, e := range sess.Events {
+				if e.IsToolResultResponse() {
+					stored = append(stored, e.Choices[0].Message.Content)
+				}
+			}
+			for _, body := range client {
+				require.Equal(t, "masked", body)
+			}
+			require.Equal(t, []string{"masked"}, stored)
+			if mode == "success" {
+				require.EqualValues(t, 1, writes.Load())
+			}
+			if mode == "retry" {
+				require.Equal(t, []string{"masked"}, client)
+			}
+		})
+	}
+}

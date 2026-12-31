@@ -132,11 +132,11 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		ctx = appender.WithoutDedupeKey(ctx)
 		persisted := false
 		if deduper != nil && eventID != "" {
-			record, proceed := deduper.startInNamespace(ctx, isToolResult, eventID)
-			if !proceed {
-				if deduper.isPersistedInNamespace(isToolResult, eventID) {
-					return nil
-				}
+			record, status := deduper.startInNamespace(ctx, isToolResult, eventID)
+			switch status {
+			case persistenceStartAlreadyPersisted:
+				return nil
+			case persistenceStartContextDone:
 				return ctx.Err()
 			}
 			if record != nil {
@@ -188,6 +188,59 @@ func notifyEventCompletion(
 	}
 }
 
+// applyLoopEventPlugins runs pre-plugin tool-result fast paths, executes
+// OnEvent plugins, restores the tool-result round marker, and handles an
+// in-flight DeadlineExceeded on a tool result. When done is true, the caller
+// returns err immediately.
+func (r *runner) applyLoopEventPlugins(
+	ctx context.Context,
+	loop *eventLoopContext,
+	persistSession *session.Session,
+	agentEvent *event.Event,
+	originalID string,
+	origRequiresCompletion bool,
+	origIsToolResult bool,
+	meta fallbackEventMetadata,
+	traceDetails bool,
+) (*event.Event, bool, error) {
+	if handled, preErr := r.handlePrePluginToolResultState(
+		ctx,
+		loop,
+		agentEvent,
+		originalID,
+		origRequiresCompletion,
+		origIsToolResult,
+	); handled {
+		return nil, true, preErr
+	}
+	agentEvent = r.applyEventPluginsWithLatencySpan(
+		ctx,
+		loop.invocation,
+		agentEvent,
+		traceDetails,
+	)
+	if agentEvent == nil {
+		return nil, true, nil
+	}
+	restoreToolResultRoundMarker(
+		agentEvent,
+		meta.hasToolResultRoundMarker,
+		meta.toolResultRoundIncomplete,
+	)
+	if r.persistInFlightToolResultIfDeadline(
+		ctx,
+		loop,
+		persistSession,
+		originalID,
+		origIsToolResult,
+		agentEvent,
+		meta,
+	) {
+		return nil, true, ctx.Err()
+	}
+	return agentEvent, false, nil
+}
+
 // handlePrePluginToolResultState handles two pre-plugin fast paths for a
 // persistable tool result entering processSingleAgentEvent:
 //  1. Duplicate redelivery of a logical event already persisted in this Run
@@ -222,6 +275,78 @@ func (r *runner) handlePrePluginToolResultState(
 		return true, ctx.Err()
 	}
 	return false, nil
+}
+
+// persistLoopEvent handles session persistence for a single Runner event loop
+// item. For persistable tool results:
+//   - If ctx hit DeadlineExceeded before persistence starts or while waiting
+//     for an in-flight duplicate write, it delegates to
+//     persistToolResultAfterDeadline (bounded WithoutCancel context) and stops
+//     the loop with ctx.Err().
+//   - If waiting reveals that another path already persisted the logical event,
+//     it notifies completion and suppresses duplicate client forwarding so
+//     clients never receive un-hooked copies.
+func (r *runner) persistLoopEvent(
+	ctx context.Context,
+	loop *eventLoopContext,
+	persistSession *session.Session,
+	originalID string,
+	origRequiresCompletion bool,
+	origIsToolResult bool,
+	agentEvent *event.Event,
+	meta fallbackEventMetadata,
+) (persisted bool, done bool, err error) {
+	if r.persistInFlightToolResultIfDeadline(
+		ctx,
+		loop,
+		persistSession,
+		originalID,
+		origIsToolResult,
+		agentEvent,
+		meta,
+	) {
+		return false, true, ctx.Err()
+	}
+	outcome := r.handleEventPersistenceOnceWithKey(
+		ctx,
+		loop.invocation,
+		loop.sess,
+		persistSession,
+		origIsToolResult,
+		toolResultDedupeKey(originalID, origIsToolResult),
+		agentEvent,
+		loop.persistenceDeduper(),
+	)
+	if !origIsToolResult {
+		return outcome == persistenceOutcomePersisted, false, nil
+	}
+	switch outcome {
+	case persistenceOutcomeAlreadyPersisted:
+		notifyEventCompletion(
+			ctx,
+			loop.invocation,
+			originalID,
+			origRequiresCompletion,
+			true,
+			agentEvent,
+		)
+		return false, true, nil
+	case persistenceOutcomeWaitCanceled:
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			r.persistToolResultAfterDeadline(
+				ctx,
+				loop,
+				persistSession,
+				originalID,
+				agentEvent,
+				meta,
+			)
+			return false, true, ctx.Err()
+		}
+		return false, false, nil
+	default:
+		return outcome == persistenceOutcomePersisted, false, nil
+	}
 }
 
 // persistInFlightToolResultIfDeadline finishes persisting a tool result whose

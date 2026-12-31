@@ -999,6 +999,47 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	require.ErrorIs(t, preErr, context.DeadlineExceeded)
 	require.True(t, drainLoop.persistenceDeduper().isToolResultPersisted("pre-expired-evt"))
 
+	// Exercise persistLoopEvent pre-persistence deadline guard and explicit cancel
+	// (non-deadline) wait interruption.
+	prePersistEvt := toolEvt.Clone()
+	prePersistEvt.ID = "pre-persist-dl"
+	_, doneDL, errDL := rDrain.persistLoopEvent(
+		dlCtx,
+		drainLoop,
+		sess,
+		prePersistEvt.ID,
+		true,
+		true,
+		prePersistEvt,
+		snapshotFallbackEventMetadata(prePersistEvt),
+	)
+	require.True(t, doneDL)
+	require.ErrorIs(t, errDL, context.DeadlineExceeded)
+	require.True(t, drainLoop.persistenceDeduper().isToolResultPersisted("pre-persist-dl"))
+
+	inFlightToolRec, status := drainLoop.persistenceDeduper().startInNamespace(
+		context.Background(),
+		true,
+		"inflight-cancel-tool",
+	)
+	require.Equal(t, persistenceStartAcquired, status)
+	cancelWaitEvt := toolEvt.Clone()
+	cancelWaitEvt.ID = "inflight-cancel-tool"
+	persistedCancel, doneCancel, errCancel := rDrain.persistLoopEvent(
+		canceledCtx,
+		drainLoop,
+		sess,
+		cancelWaitEvt.ID,
+		true,
+		true,
+		cancelWaitEvt,
+		snapshotFallbackEventMetadata(cancelWaitEvt),
+	)
+	require.False(t, persistedCancel)
+	require.False(t, doneCancel)
+	require.NoError(t, errCancel)
+	drainLoop.persistenceDeduper().finishInNamespace(true, "inflight-cancel-tool", inFlightToolRec, false)
+
 	// Exercise open-channel default exit and panic recovery inside safeDrain.
 	openCh := make(chan *event.Event, 1)
 	rDrain.safeDrainToolResultsAfterDeadline(dlCtx, &eventLoopContext{
