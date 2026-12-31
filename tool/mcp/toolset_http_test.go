@@ -39,7 +39,9 @@ func TestToolSet_HTTPTypeUnionSchema(t *testing.T) {
 			Method string         `json:"method"`
 			Params map[string]any `json:"params"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		decoder := json.NewDecoder(r.Body)
+		decoder.UseNumber()
+		if err := decoder.Decode(&request); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -93,18 +95,26 @@ func TestToolSet_HTTPTypeUnionSchema(t *testing.T) {
 	require.True(t, ok)
 	for _, tc := range []struct {
 		args string
-		want any
+		want map[string]any
 	}{
-		{`{"limit":100}`, float64(100)},
-		{`{"limit":null}`, nil},
-		{`{"limit":"100"}`, "100"},
+		{`{"limit":100}`, map[string]any{"limit": json.Number("100")}},
+		{`{"limit":null}`, map[string]any{"limit": nil}},
+		{`{"limit":"100"}`, map[string]any{"limit": "100"}},
+		{
+			`{"limit":9007199254740993,"filters":{"ids":[-9007199254740993,0.1234567890123456789]}}` + " \t\r\n",
+			map[string]any{
+				"limit": json.Number("9007199254740993"),
+				"filters": map[string]any{
+					"ids": []any{json.Number("-9007199254740993"), json.Number("0.1234567890123456789")},
+				},
+			},
+		},
 	} {
 		_, err := callable.Call(ctx, []byte(tc.args))
 		require.NoError(t, err)
 		select {
 		case received := <-arguments:
-			require.Contains(t, received, "limit")
-			require.Equal(t, tc.want, received["limit"], "the client must not coerce argument types")
+			require.Equal(t, tc.want, received, "the client must preserve argument types and numeric values")
 		case <-ctx.Done():
 			t.Fatal("tools/call was not received")
 		}

@@ -10,6 +10,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -114,8 +115,13 @@ func (t *mcpTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	// Parse raw arguments.
 	var rawArguments map[string]any
 	if len(jsonArgs) > 0 {
-		if err := json.Unmarshal(jsonArgs, &rawArguments); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(jsonArgs))
+		decoder.UseNumber()
+		if err := decoder.Decode(&rawArguments); err != nil {
 			return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
+		}
+		if len(bytes.Trim(jsonArgs[decoder.InputOffset():], " \t\r\n")) > 0 {
+			return nil, fmt.Errorf("failed to parse tool arguments: unexpected data after JSON value")
 		}
 	} else {
 		rawArguments = make(map[string]any)

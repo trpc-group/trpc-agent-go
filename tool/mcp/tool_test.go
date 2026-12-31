@@ -12,6 +12,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -187,11 +188,13 @@ func TestMCPTool_Call_InvalidJSON(t *testing.T) {
 	sessionManager := &mcpSessionManager{}
 	mcpTool := newMCPTool(mcpToolData, sessionManager)
 
-	// Test with invalid JSON
-	invalidJSON := []byte(`{invalid json}`)
-	_, err := mcpTool.Call(context.Background(), invalidJSON)
-	if err == nil {
-		t.Error("expected error for invalid JSON, got nil")
+	for _, arguments := range []string{`{invalid json}`, `{} {}`, `{} junk`, `[]`, "{}\u00a0"} {
+		t.Run(arguments, func(t *testing.T) {
+			_, err := mcpTool.Call(context.Background(), []byte(arguments))
+			if err == nil || !strings.HasPrefix(err.Error(), "failed to parse tool arguments:") {
+				t.Fatalf("expected argument parsing error for %q, got %v", arguments, err)
+			}
+		})
 	}
 }
 

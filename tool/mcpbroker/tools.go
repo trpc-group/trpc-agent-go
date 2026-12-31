@@ -10,6 +10,7 @@
 package mcpbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -72,11 +73,20 @@ type inspectedTool struct {
 	OutputSchema    map[string]any `json:"output_schema,omitempty"`
 }
 
+type callToolArguments map[string]any
+
+// UnmarshalJSON preserves the JSON numbers sent to the remote tool.
+func (a *callToolArguments) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode((*map[string]any)(a))
+}
+
 type callToolInput struct {
 	Selector  string            `json:"selector"`
 	Transport string            `json:"transport,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
-	Arguments map[string]any    `json:"arguments,omitempty"`
+	Arguments callToolArguments `json:"arguments,omitempty"`
 }
 
 type callToolOutput struct {

@@ -41,6 +41,7 @@ type brokerHTTPServer struct {
 	server       *httptest.Server
 	mu           sync.Mutex
 	methodCount  map[string]int
+	lastCallBody []byte
 	lastXTest    string
 	lastAuth     string
 	requiredAuth string
@@ -159,6 +160,9 @@ func startBrokerHTTPServerWithOptions(t *testing.T, opts brokerHTTPServerOptions
 			if err := json.Unmarshal(body, &request); err == nil && request.Method != "" {
 				result.mu.Lock()
 				result.methodCount[request.Method]++
+				if request.Method == "tools/call" {
+					result.lastCallBody = body
+				}
 				result.mu.Unlock()
 			}
 		}
@@ -189,6 +193,12 @@ func (s *brokerHTTPServer) MethodCount(method string) int {
 	return s.methodCount[method]
 }
 
+func (s *brokerHTTPServer) LastCallBody() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastCallBody
+}
+
 func (s *brokerHTTPServer) LastXTest() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,6 +226,36 @@ func stdioServerDir(t *testing.T) string {
 func envStdioServerDir(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(packageDir(t), "testdata", "env_server")
+}
+
+func TestBrokerCallPreservesNumericArguments(t *testing.T) {
+	server := startBrokerHTTPServer(t)
+	t.Cleanup(server.Close)
+	broker := New(WithServers(map[string]legacymcp.ConnectionConfig{
+		"calculator": {ServerURL: server.URL, Transport: "streamable_http"},
+	}))
+	var call agenttool.CallableTool
+	for _, candidate := range broker.Tools() {
+		if candidate.Declaration().Name == callToolToolName {
+			call, _ = candidate.(agenttool.CallableTool)
+			break
+		}
+	}
+	require.NotNil(t, call)
+
+	_, err := call.Call(context.Background(), []byte(`{
+		"selector":"calculator.add",
+		"arguments":{"a":9007199254740993,"b":0.1234567890123456789}
+	}`))
+	require.NoError(t, err)
+	var request struct {
+		Params struct {
+			Arguments map[string]json.RawMessage `json:"arguments"`
+		} `json:"params"`
+	}
+	require.NoError(t, json.Unmarshal(server.LastCallBody(), &request))
+	require.Equal(t, "9007199254740993", string(request.Params.Arguments["a"]))
+	require.Equal(t, "0.1234567890123456789", string(request.Params.Arguments["b"]))
 }
 
 func TestListServers_ReturnsConfiguredServers(t *testing.T) {
