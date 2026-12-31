@@ -3683,6 +3683,30 @@ func TestTool_StreamableCall_FlushesParentSession(t *testing.T) {
 	}
 }
 
+func TestTool_StreamableCall_UsesStartupSessionSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	parent := agent.NewInvocation(
+		agent.WithInvocationSession(session.NewSession("app", "user", "session")),
+	)
+	flush.Reserve(parent)
+	defer flush.Clear(parent)
+
+	at := NewTool(&streamingMockAgent{name: "stream-agent"}, WithStreamInner(true))
+	toolCtx := WithStartupSessionSnapshot(agent.NewInvocationContext(ctx, parent))
+	reader, err := at.StreamableCall(toolCtx, []byte(`{"request":"hi"}`))
+	require.NoError(t, err)
+	defer reader.Close()
+
+	for i := 0; i < 3; i++ {
+		_, err := reader.Recv()
+		require.NoError(t, err)
+	}
+	_, err = reader.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestTool_StreamableCall_AppliesMemberMountFromContext(t *testing.T) {
 	sa := &streamingMockAgent{name: "stream-agent"}
 	at := NewTool(sa, WithStreamInner(true))

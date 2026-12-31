@@ -772,9 +772,11 @@ func (r *runner) Run(
 	execCtx = agent.NewInvocationContext(execCtx, invocation)
 	execCtx = graph.WithGraphCompletionCapture(execCtx)
 
-	// Create flush channel and attach flusher before agent.Run to ensure cloned invocations inherit it.
+	// Reserve the flush lifecycle before agent.Run so cloned invocations know the
+	// runner owns session persistence without waiting on an event loop that has
+	// not started yet.
 	flushChan := make(chan *flush.FlushRequest)
-	flush.Attach(execCtx, invocation, flushChan)
+	flush.Reserve(invocation)
 	r.attachSessionAppender(invocation, sess)
 	// Expose the live session pointer so that downstream components (such
 	// as AgentTool sub-agents) can restore it after the function-call
@@ -792,6 +794,7 @@ func (r *runner) Run(
 	agentEventCh, err := agent.RunWithPlugins(startCtx, invocation, ag)
 	finishRunnerLatencySpan(startSpan, startStarted, err)
 	if err != nil {
+		flush.Clear(invocation)
 		r.persistAgentRunError(execCtx, currentTurnSession, invocation, ag, err)
 		steer.Clear(invocation)
 		r.unregisterRun(ro.RequestID)
@@ -799,6 +802,7 @@ func (r *runner) Run(
 		invocation.CleanupNotice(execCtx)
 		return nil, err
 	}
+	flush.Activate(execCtx, invocation, flushChan)
 	executionTraceInput = resolveExecutionTraceInvocationInputSnapshot(invocation, executionTraceInput)
 
 	// Process the agent events and emit them to the output channel.

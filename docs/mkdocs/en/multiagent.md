@@ -547,6 +547,23 @@ mainAgent := llmagent.New(
 )
 ```
 
+#### Synchronous startup calls
+
+If an application calls `AgentTool.Call` synchronously from inside a parent's
+`Agent.Run`, the parent runner has not started consuming the returned event
+channel yet. Wrap that call context with
+`agenttool.WithStartupSessionSnapshot` so the child uses the persisted session
+snapshot and does not wait for the event loop:
+
+```go
+ctx := agenttool.WithStartupSessionSnapshot(agent.NewInvocationContext(ctx, inv))
+result, err := agentTool.Call(ctx, args)
+```
+
+Use this only when the call must finish before `Run` returns. Events buffered
+only in the parent's returned event channel become visible after normal runner
+activation, so asynchronous calls should use the ordinary invocation context.
+
 #### Agent Tool Architecture
 
 ```
