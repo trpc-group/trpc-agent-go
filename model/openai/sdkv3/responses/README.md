@@ -154,10 +154,13 @@ can supply it for the same `output_index`. If the added event omits
 on a fragment or completion cannot identify subsequent fragments on its own.
 The adapter skips unmatched fragments and conflicting IDs. A completion with
 a conflicting item type or `call_id` leaves the preview open.
-Previews never supply arguments for execution or history.
-Use the completed `Message.ToolCalls` for the final arguments.
-For live AG-UI `TOOL_CALL_ARGS` events, also enable
+
+Local tool execution and Responses history use the completed
+`Message.ToolCalls`. For live display in AG-UI, also enable
 `agui.WithToolCallDeltaStreamingEnabled(true)` on the server.
+If a client executes external tools from AG-UI events, leave this server
+option off (the default). Streamed arguments cannot be replaced, and
+`TOOL_CALL_END` can close a preview missing from the final message.
 
 ## Web search
 
