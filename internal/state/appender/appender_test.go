@@ -129,12 +129,58 @@ func TestAppender_RetainSurvivesClearAndScopesToInvocation(t *testing.T) {
 func TestAppender_WithDedupeKey(t *testing.T) {
 	var nilCtx context.Context
 	require.Equal(t, "", DedupeKey(nilCtx))
-	require.Nil(t, WithDedupeKey(nilCtx, "k1"))
+	require.Nil(t, WithoutDedupeKey(nilCtx))
+	require.Nil(t, WithDedupeKey(nilCtx, nil, "k1"))
 
 	base := context.Background()
 	require.Equal(t, "", DedupeKey(base))
-	require.Equal(t, base, WithDedupeKey(base, ""))
+	require.Equal(t, base, WithoutDedupeKey(base))
 
-	withKey := WithDedupeKey(base, "logical-id-1")
+	// Unattached invocation or empty key returns ctx unchanged.
+	unattached := agent.NewInvocation()
+	require.Equal(t, base, WithDedupeKey(base, unattached, "k1"))
+	require.Equal(t, base, WithDedupeKey(base, unattached, ""))
+
+	// Bound key propagates to matching holder (root, clone, and retained after Clear)
+	// and is masked when invoked against an unrelated nested Run's holder.
+	inv1 := agent.NewInvocation()
+	var seen1 string
+	Attach(inv1, func(ctx context.Context, _ *event.Event) error {
+		seen1 = DedupeKey(ctx)
+		return nil
+	})
+	inv2 := agent.NewInvocation()
+	var seen2 string
+	Attach(inv2, func(ctx context.Context, _ *event.Event) error {
+		seen2 = DedupeKey(ctx)
+		return nil
+	})
+
+	withKey := WithDedupeKey(base, inv1, "logical-id-1")
 	require.Equal(t, "logical-id-1", DedupeKey(withKey))
+	require.Equal(t, "", DedupeKey(WithoutDedupeKey(withKey)))
+
+	// Matching root and cloned child invocation receive the bound key.
+	child1 := inv1.Clone()
+	ok, err := Invoke(withKey, child1, event.New("inv", "a"))
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, "logical-id-1", seen1)
+
+	// Unrelated Run's invocation gets the outer key masked automatically.
+	ok, err = Invoke(withKey, inv2, event.New("inv2", "a"))
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, "", seen2)
+
+	// Retained appender after Clear still resolves holder for WithDedupeKey & Invoke.
+	retained := Retain(base, inv1)
+	Clear(inv1)
+	seen1 = ""
+	retainedWithKey := WithDedupeKey(retained, inv1, "late-logical-id")
+	require.Equal(t, "late-logical-id", DedupeKey(retainedWithKey))
+	ok, err = Invoke(retainedWithKey, inv1, event.New("inv", "a"))
+	require.True(t, ok)
+	require.NoError(t, err)
+	require.Equal(t, "late-logical-id", seen1)
 }

@@ -539,6 +539,7 @@ func TestRunner_PartialStreamingAndToolChunksDoNotRetainDeduperState(t *testing.
 	}
 	require.Empty(t, service.appendEventCalls)
 	require.Empty(t, d.records)
+	require.Empty(t, d.toolResultRecords)
 }
 
 func TestRunner_DirectAppenderUsesImmutableEventIDAcrossHookMutation(t *testing.T) {
@@ -570,7 +571,8 @@ func TestRunner_DirectAppenderUsesImmutableEventIDAcrossHookMutation(t *testing.
 	attached, err := appender.Invoke(ctx, inv, makeEvent())
 	require.True(t, attached)
 	require.NoError(t, err)
-	require.True(t, d.isPersisted("original"))
+	require.True(t, d.isToolResultPersisted("original"))
+	require.False(t, d.isPersisted("original"))
 
 	retryCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
@@ -907,20 +909,36 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	d.finish("ev-inflight", inFlightRec, false)
 
-	// notifyEventCompletion notifies both originalID and rewritten evt.ID.
+	// notifyEventCompletion for tool results notifies only originalID (never the
+	// rewritten evt.ID alias), while non-tool events keep baseline evt.ID semantics.
 	chOrig := inv.AddNoticeChannel(context.Background(), agent.GetAppendEventNoticeKey("orig-1"))
 	chNew := inv.AddNoticeChannel(context.Background(), agent.GetAppendEventNoticeKey("new-1"))
 	rewritten := event.New(inv.InvocationID, "a")
 	rewritten.ID = "new-1"
-	notifyEventCompletion(context.Background(), inv, "orig-1", false, rewritten)
+	notifyEventCompletion(context.Background(), inv, "orig-1", false, true, rewritten)
 	select {
 	case <-chOrig:
 		t.Fatal("should not notify when requiresCompletion is false")
 	default:
 	}
-	notifyEventCompletion(context.Background(), inv, "orig-1", true, rewritten)
+	notifyEventCompletion(context.Background(), inv, "orig-1", true, true, rewritten)
 	<-chOrig
+	select {
+	case <-chNew:
+		t.Fatal("rewritten tool-result ID alias must not be notified")
+	default:
+	}
+	// Empty originalID falls back to evt.ID for tool results.
+	notifyEventCompletion(context.Background(), inv, "", true, true, rewritten)
 	<-chNew
+
+	// Non-tool events notify on evt.ID when RequiresCompletion is true.
+	chNonTool := inv.AddNoticeChannel(context.Background(), agent.GetAppendEventNoticeKey("non-tool-1"))
+	nonToolEvt := event.New(inv.InvocationID, "a")
+	nonToolEvt.ID = "non-tool-1"
+	nonToolEvt.RequiresCompletion = true
+	notifyEventCompletion(context.Background(), inv, "orig-non-tool", false, false, nonToolEvt)
+	<-chNonTool
 
 	// handleEventPersistenceOnce nil guard.
 	require.False(t, r.handleEventPersistenceOnce(context.Background(), inv, sess, sess, nil, &d))
@@ -962,7 +980,8 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 		sharedPersistedEvents: drainDeduper,
 	}
 	rDrain.safeDrainToolResultsAfterDeadline(dlCtx, drainLoop)
-	require.True(t, drainLoop.persistenceDeduper().isPersisted("keep-me"))
+	require.True(t, drainLoop.persistenceDeduper().isToolResultPersisted("keep-me"))
+	require.False(t, drainLoop.persistenceDeduper().isPersisted("keep-me"))
 	require.False(t, drainLoop.persistenceDeduper().isPersisted(plain.ID))
 
 	// Exercise handlePrePluginToolResultState already-expired direct path.
@@ -978,7 +997,7 @@ func TestEventPersistenceUnitEdgeCases(t *testing.T) {
 	)
 	require.True(t, handled)
 	require.ErrorIs(t, preErr, context.DeadlineExceeded)
-	require.True(t, drainLoop.persistenceDeduper().isPersisted("pre-expired-evt"))
+	require.True(t, drainLoop.persistenceDeduper().isToolResultPersisted("pre-expired-evt"))
 
 	// Exercise open-channel default exit and panic recovery inside safeDrain.
 	openCh := make(chan *event.Event, 1)
@@ -1076,9 +1095,9 @@ func TestRunner_RetainedAppenderPanicDoesNotMarkPersisted(t *testing.T) {
 			} else {
 				require.Error(t, appendOnce())
 			}
-			require.False(t, d.isPersisted("same"), "failed/panicked attempt must not mark persisted")
+			require.False(t, d.isToolResultPersisted("same"), "failed/panicked attempt must not mark persisted")
 			require.NoError(t, appendOnce())
-			require.True(t, d.isPersisted("same"))
+			require.True(t, d.isToolResultPersisted("same"))
 			require.Equal(t, 1, stored)
 			require.Equal(t, 2, attempts)
 		})

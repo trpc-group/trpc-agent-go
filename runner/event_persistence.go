@@ -85,15 +85,27 @@ func toolResultDedupeKey(originalID string, isToolResult bool) string {
 }
 
 func (d *eventPersistenceDeduper) isPersisted(eventID string) bool {
+	return d.isPersistedInNamespace(false, eventID)
+}
+
+func (d *eventPersistenceDeduper) isToolResultPersisted(eventID string) bool {
+	return d.isPersistedInNamespace(true, eventID)
+}
+
+func (d *eventPersistenceDeduper) isPersistedInNamespace(
+	isToolResult bool,
+	eventID string,
+) bool {
 	if d == nil || eventID == "" {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.records == nil {
+	records := d.recordsForLocked(isToolResult, false)
+	if records == nil {
 		return false
 	}
-	rec, ok := d.records[eventID]
+	rec, ok := records[eventID]
 	return ok && rec == nil
 }
 
@@ -109,22 +121,27 @@ func (r *runner) attachSessionAppenderWithDeduper(
 		// Prefer the pre-plugin logical dedupe key when propagated by Flow
 		// deadline fallback; otherwise capture e.ID before AppendEvent hooks
 		// can mutate it in place so deduper.finish settles the started key.
-		eventID := appender.DedupeKey(ctx)
+		dedupeKey := appender.DedupeKey(ctx)
+		isToolResult := dedupeKey != "" || isPersistableToolResultEvent(e)
+		eventID := dedupeKey
 		if eventID == "" {
 			eventID = e.ID
 		}
+		// Strip the internal dedupe key before passing ctx to storage services
+		// or user AppendEventHooks so nested Runs never inherit outer keys.
+		ctx = appender.WithoutDedupeKey(ctx)
 		persisted := false
 		if deduper != nil && eventID != "" {
-			record, proceed := deduper.start(ctx, eventID)
+			record, proceed := deduper.startInNamespace(ctx, isToolResult, eventID)
 			if !proceed {
-				if deduper.isPersisted(eventID) {
+				if deduper.isPersistedInNamespace(isToolResult, eventID) {
 					return nil
 				}
 				return ctx.Err()
 			}
 			if record != nil {
 				defer func() {
-					deduper.finish(eventID, record, persisted)
+					deduper.finishInNamespace(isToolResult, eventID, record, persisted)
 				}()
 			}
 		}
@@ -150,16 +167,23 @@ func notifyEventCompletion(
 	invocation *agent.Invocation,
 	originalID string,
 	origRequiresCompletion bool,
+	origIsToolResult bool,
 	evt *event.Event,
 ) {
-	requiresCompletion := origRequiresCompletion || (evt != nil && evt.RequiresCompletion)
-	if !requiresCompletion {
+	if origIsToolResult {
+		if !origRequiresCompletion && (evt == nil || !evt.RequiresCompletion) {
+			return
+		}
+		noticeID := originalID
+		if noticeID == "" && evt != nil {
+			noticeID = evt.ID
+		}
+		if noticeID != "" {
+			invocation.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(noticeID))
+		}
 		return
 	}
-	if originalID != "" {
-		invocation.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(originalID))
-	}
-	if evt != nil && evt.ID != "" && evt.ID != originalID {
+	if evt != nil && evt.RequiresCompletion && evt.ID != "" {
 		invocation.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(evt.ID))
 	}
 }
@@ -182,12 +206,13 @@ func (r *runner) handlePrePluginToolResultState(
 	if !origIsToolResult {
 		return false, nil
 	}
-	if loop.persistenceDeduper().isPersisted(originalID) {
+	if loop.persistenceDeduper().isToolResultPersisted(originalID) {
 		notifyEventCompletion(
 			ctx,
 			loop.invocation,
 			originalID,
 			origRequiresCompletion,
+			true,
 			agentEvent,
 		)
 		return true, nil
@@ -250,6 +275,7 @@ func (r *runner) persistToolResultAfterDeadline(
 		loop.invocation,
 		loop.sess,
 		persistSession,
+		true,
 		dedupeKey,
 		agentEvent,
 		loop.persistenceDeduper(),
@@ -328,7 +354,7 @@ func (r *runner) persistDrainedToolResultAfterDeadline(
 	agentEvent *event.Event,
 ) {
 	originalID := agentEvent.ID
-	if loop.persistenceDeduper().isPersisted(originalID) {
+	if loop.persistenceDeduper().isToolResultPersisted(originalID) {
 		return
 	}
 	meta := snapshotFallbackEventMetadata(agentEvent)

@@ -1362,9 +1362,13 @@ type eventLoopContext struct {
 // failed append releases the ID so another delivery can retry it.
 type eventPersistenceDeduper struct {
 	mu sync.Mutex
-	// records tracks in-flight and completed persistence by event ID. A nil
-	// record marks an event that was persisted successfully.
+	// records tracks in-flight and completed persistence for non-tool events
+	// by public event ID. A nil record marks an event persisted successfully.
 	records map[string]*eventPersistenceRecord
+	// toolResultRecords tracks persistable tool-result events in a separate
+	// namespace keyed by pre-plugin logical event ID so tool-result logical
+	// IDs never collide with plugin-canonicalized public IDs of other events.
+	toolResultRecords map[string]*eventPersistenceRecord
 }
 
 type eventPersistenceRecord struct {
@@ -1381,8 +1385,32 @@ func (l *eventLoopContext) persistenceDeduper() *eventPersistenceDeduper {
 	return &l.persistedEvents
 }
 
+func (d *eventPersistenceDeduper) recordsForLocked(
+	isToolResult bool,
+	create bool,
+) map[string]*eventPersistenceRecord {
+	if isToolResult {
+		if d.toolResultRecords == nil && create {
+			d.toolResultRecords = make(map[string]*eventPersistenceRecord)
+		}
+		return d.toolResultRecords
+	}
+	if d.records == nil && create {
+		d.records = make(map[string]*eventPersistenceRecord)
+	}
+	return d.records
+}
+
 func (d *eventPersistenceDeduper) start(
 	ctx context.Context,
+	eventID string,
+) (record *eventPersistenceRecord, proceed bool) {
+	return d.startInNamespace(ctx, false, eventID)
+}
+
+func (d *eventPersistenceDeduper) startInNamespace(
+	ctx context.Context,
+	isToolResult bool,
 	eventID string,
 ) (record *eventPersistenceRecord, proceed bool) {
 	if d == nil || eventID == "" {
@@ -1393,13 +1421,11 @@ func (d *eventPersistenceDeduper) start(
 	}
 	for {
 		d.mu.Lock()
-		if d.records == nil {
-			d.records = make(map[string]*eventPersistenceRecord)
-		}
-		record, ok := d.records[eventID]
+		records := d.recordsForLocked(isToolResult, true)
+		record, ok := records[eventID]
 		if !ok {
 			record = &eventPersistenceRecord{}
-			d.records[eventID] = record
+			records[eventID] = record
 			d.mu.Unlock()
 			return record, true
 		}
@@ -1426,15 +1452,25 @@ func (d *eventPersistenceDeduper) finish(
 	record *eventPersistenceRecord,
 	persisted bool,
 ) {
+	d.finishInNamespace(false, eventID, record, persisted)
+}
+
+func (d *eventPersistenceDeduper) finishInNamespace(
+	isToolResult bool,
+	eventID string,
+	record *eventPersistenceRecord,
+	persisted bool,
+) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.records[eventID] != record {
+	records := d.recordsForLocked(isToolResult, false)
+	if records[eventID] != record {
 		return
 	}
 	if persisted {
-		d.records[eventID] = nil
+		records[eventID] = nil
 	} else {
-		delete(d.records, eventID)
+		delete(records, eventID)
 	}
 	if record.done != nil {
 		close(record.done)
@@ -1717,7 +1753,14 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
-		notifyEventCompletion(ctx, loop.invocation, originalID, origRequiresCompletion, agentEvent)
+		notifyEventCompletion(
+			ctx,
+			loop.invocation,
+			originalID,
+			origRequiresCompletion,
+			origIsToolResult,
+			agentEvent,
+		)
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
@@ -1729,6 +1772,7 @@ func (r *runner) processSingleAgentEvent(
 		loop.invocation,
 		loop.sess,
 		persistSession,
+		origIsToolResult,
 		toolResultDedupeKey(originalID, origIsToolResult),
 		agentEvent,
 		loop.persistenceDeduper(),
@@ -1748,7 +1792,14 @@ func (r *runner) processSingleAgentEvent(
 	)
 
 	// Notify completion if required.
-	notifyEventCompletion(ctx, loop.invocation, originalID, origRequiresCompletion, agentEvent)
+	notifyEventCompletion(
+		ctx,
+		loop.invocation,
+		originalID,
+		origRequiresCompletion,
+		origIsToolResult,
+		agentEvent,
+	)
 
 	r.recordRunEvent(loop)
 	if !shouldForwardEvent {
@@ -2816,19 +2867,22 @@ func (r *runner) handleEventPersistenceOnce(
 		invocation,
 		sess,
 		persistSession,
+		false,
 		"",
 		agentEvent,
 		deduper,
 	)
 }
 
-// handleEventPersistenceOnceWithKey coordinates persistence by dedupeKey (when
-// non-empty, typically the pre-plugin logical event ID) or agentEvent.ID.
+// handleEventPersistenceOnceWithKey coordinates persistence in the appropriate
+// namespace (tool-result logical IDs vs non-tool public IDs) using dedupeKey
+// when non-empty or agentEvent.ID.
 func (r *runner) handleEventPersistenceOnceWithKey(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	sess *session.Session,
 	persistSession *session.Session,
+	isToolResult bool,
 	dedupeKey string,
 	agentEvent *event.Event,
 	deduper *eventPersistenceDeduper,
@@ -2846,13 +2900,13 @@ func (r *runner) handleEventPersistenceOnceWithKey(
 	if eventID == "" {
 		eventID = agentEvent.ID
 	}
-	record, proceed := deduper.start(ctx, eventID)
+	record, proceed := deduper.startInNamespace(ctx, isToolResult, eventID)
 	if !proceed {
 		return false
 	}
 	if record != nil {
 		defer func() {
-			deduper.finish(eventID, record, persisted)
+			deduper.finishInNamespace(isToolResult, eventID, record, persisted)
 		}()
 	}
 	return r.handleEventPersistence(

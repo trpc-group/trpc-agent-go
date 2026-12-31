@@ -82,19 +82,49 @@ type retainedAppenderKey struct{}
 
 type dedupeKeyCtxKey struct{}
 
-type retainedAppender struct {
-	inv *agent.Invocation
-	fn  Appender
+type dedupeKeyBinding struct {
+	holder *appenderHolder
+	key    string
 }
 
-// WithDedupeKey attaches a pre-plugin logical event ID to ctx so a Runner
-// appender can deduplicate consistently with Runner's event loop even when
-// plugins rewrite evt.ID or return a replacement event.
-func WithDedupeKey(ctx context.Context, key string) context.Context {
+type retainedAppender struct {
+	inv    *agent.Invocation
+	holder *appenderHolder
+	fn     Appender
+}
+
+// WithDedupeKey attaches a pre-plugin logical event ID to ctx, scoped to the
+// Run's appenderHolder, so Runner's appender can deduplicate consistently with
+// Runner's event loop even when plugins rewrite evt.ID or return a replacement
+// event, without leaking to unrelated nested Runs.
+func WithDedupeKey(
+	ctx context.Context,
+	inv *agent.Invocation,
+	key string,
+) context.Context {
 	if ctx == nil || key == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, dedupeKeyCtxKey{}, key)
+	holder := resolveHolder(ctx, inv)
+	if holder == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dedupeKeyCtxKey{}, dedupeKeyBinding{
+		holder: holder,
+		key:    key,
+	})
+}
+
+// WithoutDedupeKey masks any logical deduplication key carried in ctx before
+// handing ctx to storage services or user hooks.
+func WithoutDedupeKey(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if _, ok := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, dedupeKeyCtxKey{}, dedupeKeyBinding{})
 }
 
 // DedupeKey returns the logical deduplication key attached via WithDedupeKey.
@@ -102,8 +132,8 @@ func DedupeKey(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	key, _ := ctx.Value(dedupeKeyCtxKey{}).(string)
-	return key
+	binding, _ := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding)
+	return binding.key
 }
 
 // Retain snapshots the invocation's currently attached appender into ctx so
@@ -125,26 +155,45 @@ func Retain(ctx context.Context, inv *agent.Invocation) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, retainedAppenderKey{}, retainedAppender{
-		inv: inv,
-		fn:  fn,
+		inv:    inv,
+		holder: holder,
+		fn:     fn,
 	})
 }
 
-func resolveAppender(ctx context.Context, inv *agent.Invocation) Appender {
+func resolveHolder(ctx context.Context, inv *agent.Invocation) *appenderHolder {
+	if holder, ok := agent.GetStateValue[*appenderHolder](
+		inv, StateKeyAppendEvent,
+	); ok && holder != nil {
+		return holder
+	}
+	if ctx != nil && inv != nil {
+		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
+			retained.inv == inv && retained.holder != nil {
+			return retained.holder
+		}
+	}
+	return nil
+}
+
+func resolveAppenderAndHolder(
+	ctx context.Context,
+	inv *agent.Invocation,
+) (*appenderHolder, Appender) {
 	if holder, ok := agent.GetStateValue[*appenderHolder](
 		inv, StateKeyAppendEvent,
 	); ok && holder != nil {
 		if fn := holder.get(); fn != nil {
-			return fn
+			return holder, fn
 		}
 	}
 	if ctx != nil && inv != nil {
 		if retained, ok := ctx.Value(retainedAppenderKey{}).(retainedAppender); ok &&
 			retained.inv == inv && retained.fn != nil {
-			return retained.fn
+			return retained.holder, retained.fn
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // Invoke executes the appender stored on the invocation state (or retained in
@@ -155,9 +204,15 @@ func Invoke(
 	inv *agent.Invocation,
 	evt *event.Event,
 ) (bool, error) {
-	fn := resolveAppender(ctx, inv)
+	holder, fn := resolveAppenderAndHolder(ctx, inv)
 	if fn == nil {
 		return false, nil
+	}
+	if ctx != nil {
+		if binding, ok := ctx.Value(dedupeKeyCtxKey{}).(dedupeKeyBinding); ok &&
+			binding.key != "" && binding.holder != holder {
+			ctx = WithoutDedupeKey(ctx)
+		}
 	}
 	return true, fn(ctx, evt)
 }

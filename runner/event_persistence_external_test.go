@@ -1487,3 +1487,269 @@ func TestRunner_NonToolCanonicalEventIDPreservesBaselineDedupe(t *testing.T) {
 	}
 	require.Len(t, stored, 1)
 }
+
+type extMixedEventKeysSource struct {
+	agent.Agent
+	stall bool
+}
+
+func (a *extMixedEventKeysSource) Run(_ context.Context, inv *agent.Invocation) (<-chan *event.Event, error) {
+	ch := make(chan *event.Event, 3)
+	send := func(id string, resp *model.Response) {
+		e := event.NewResponseEvent(inv.InvocationID, "worker", resp)
+		e.ID = id
+		e.RequiresCompletion = e.IsToolResultResponse()
+		agent.InjectIntoEvent(inv, e)
+		ch <- e
+	}
+	msg := model.NewAssistantMessage("")
+	msg.ToolCalls = []model.ToolCall{{
+		ID:       "call-1",
+		Type:     "function",
+		Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+	}}
+	send("request-1", &model.Response{
+		Object:  model.ObjectTypeChatCompletion,
+		Done:    true,
+		Choices: []model.Choice{{Message: msg}},
+	})
+	if a.stall {
+		send("gate", &model.Response{
+			Object:  model.ObjectTypeToolResponse,
+			Done:    true,
+			Choices: []model.Choice{{Message: model.NewToolMessage("gate", "work", "gate")}},
+		})
+	}
+	send("call-1", &model.Response{
+		Object:  model.ObjectTypeToolResponse,
+		Done:    true,
+		Choices: []model.Choice{{Message: model.NewToolMessage("call-1", "work", "answer")}},
+	})
+	close(ch)
+	return ch, nil
+}
+
+type extMixedCanonicalPlugin struct{ overlap bool }
+
+func (*extMixedCanonicalPlugin) Name() string { return "r9-mixed-keys" }
+
+func (p *extMixedCanonicalPlugin) Register(reg *plugin.Registry) {
+	reg.OnEvent(func(ctx context.Context, _ *agent.Invocation, e *event.Event) (*event.Event, error) {
+		switch e.ID {
+		case "request-1":
+			if p.overlap {
+				e.ID = e.Choices[0].Message.ToolCalls[0].ID
+			}
+		case "gate":
+			<-ctx.Done()
+		case "call-1":
+			e.ID = "result-" + e.ID
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_MixedEventTypeKeysDoNotCollide verifies that tool-result logical
+// dedupe keys are isolated from non-tool public event IDs so a tool-call
+// request canonicalized to "call-1" never suppresses a subsequent tool result
+// whose pre-plugin ID is "call-1".
+func TestRunner_MixedEventTypeKeysDoNotCollide(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		for _, overlap := range []bool{false, true} {
+			t.Run(fmt.Sprintf("drain=%t/overlap=%t", drain, overlap), func(t *testing.T) {
+				svc := inmemory.NewSessionService()
+				defer svc.Close()
+				src := &extMixedEventKeysSource{Agent: llmagent.New("worker"), stall: drain}
+				r := runner.NewRunner(
+					"app-r9-mixed",
+					src,
+					runner.WithSessionService(svc),
+					runner.WithPlugins(&extMixedCanonicalPlugin{overlap: overlap}),
+				)
+				defer r.Close()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+				defer cancel()
+				stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+				require.NoError(t, err)
+				var client []string
+				for e := range stream {
+					if e.IsToolResultResponse() {
+						client = append(client, e.ID)
+					}
+				}
+				if drain {
+					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				} else {
+					require.NoError(t, ctx.Err())
+				}
+
+				sess, err := svc.GetSession(context.Background(), session.Key{AppName: "app-r9-mixed", UserID: "u", SessionID: "s"})
+				require.NoError(t, err)
+				var stored []string
+				for _, e := range sess.Events {
+					if e.IsToolResultResponse() || e.IsToolCallResponse() {
+						stored = append(stored, e.ID)
+					}
+				}
+				require.Contains(t, stored, "result-call-1")
+				if !drain {
+					require.Contains(t, client, "result-call-1")
+				}
+			})
+		}
+	}
+}
+
+// TestRunner_NestedRunInAppendHookDoesNotInheritOuterDedupeKey verifies that
+// launching an independent nested Runner (including AgentTool) from inside an
+// AppendEventHook using c.Context never inherits an outer Flow fallback's
+// logical dedupe key.
+func TestRunner_NestedRunInAppendHookDoesNotInheritOuterDedupeKey(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			nestedSvc := inmemory.NewSessionService()
+			defer nestedSvc.Close()
+			nested := runner.NewRunner("nested", extAgentToolRoot(false), runner.WithSessionService(nestedSvc))
+			defer nested.Close()
+
+			done := make(chan error, 1)
+			svc := inmemory.NewSessionService(inmemory.WithAppendEventHook(func(c *session.AppendEventContext, next func() error) error {
+				if err := next(); err != nil {
+					return err
+				}
+				if !c.Event.IsToolResultResponse() {
+					return nil
+				}
+				events, err := nested.Run(c.Context, "u", "inner", model.NewUserMessage("evaluate"))
+				if err == nil {
+					for range events {
+					}
+					err = c.Context.Err()
+				}
+				done <- err
+				return err
+			}))
+			defer svc.Close()
+
+			timeout, delay := 2*time.Second, time.Duration(0)
+			if late {
+				timeout = 140 * time.Millisecond
+				delay = 20 * time.Millisecond
+			}
+			outer := runner.NewRunner("outer", extSingleToolAgent(t, 0, delay), runner.WithSessionService(svc))
+			defer outer.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			stream, err := outer.Run(ctx, "u", "outer", model.NewUserMessage("work"))
+			require.NoError(t, err)
+			for range stream {
+			}
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("hook did not return")
+			}
+
+			children := extToolHistory(t, nestedSvc, "nested", "u", "inner", "child-id")
+			roots := extToolHistory(t, nestedSvc, "nested", "u", "inner", "root-id")
+			require.Len(t, roots, 1)
+			require.Len(t, children, 1)
+		})
+	}
+}
+
+type extCrossSwapNoticePlugin struct {
+	swap  bool
+	early atomic.Bool
+}
+
+func (*extCrossSwapNoticePlugin) Name() string { return "r9-cross-swap-notice" }
+
+func (p *extCrossSwapNoticePlugin) Register(reg *plugin.Registry) {
+	reg.AfterToolMessages(func(_ context.Context, a *plugin.AfterToolMessagesArgs) (*plugin.AfterToolMessagesResult, error) {
+		a.ToolResultEvent.ID = a.ToolResultEvent.Choices[0].Message.ToolID
+		return nil, nil
+	})
+	reg.OnEvent(func(ctx context.Context, inv *agent.Invocation, e *event.Event) (*event.Event, error) {
+		if !e.IsToolResultResponse() {
+			return e, nil
+		}
+		id := e.ID
+		if p.swap {
+			if id == "call-1" {
+				e.ID = "call-2"
+			} else {
+				e.ID = "call-1"
+			}
+		}
+		if id == "call-2" {
+			ch := inv.AddNoticeChannel(ctx, agent.GetAppendEventNoticeKey(id))
+			select {
+			case <-ch:
+				p.early.Store(true)
+			default:
+			}
+			time.Sleep(60 * time.Millisecond)
+			e.Actions = &event.EventActions{SkipSummarization: true}
+		}
+		return e, nil
+	})
+}
+
+// TestRunner_DistinctToolCrossSwapCompletionNoticeDoesNotCloseEarly verifies
+// that when OnEvent swaps public IDs across two distinct tool results
+// (call-1 -> call-2, call-2 -> call-1), notifying completion of the first tool
+// result does not prematurely close the second tool result's completion notice.
+func TestRunner_DistinctToolCrossSwapCompletionNoticeDoesNotCloseEarly(t *testing.T) {
+	for _, swap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("swap=%t", swap), func(t *testing.T) {
+			p := &extCrossSwapNoticePlugin{swap: swap}
+			mdl := &extPersistModel{
+				name: "two-calls-r9",
+				generate: func(_ context.Context, n int, _ *model.Request) (<-chan *model.Response, error) {
+					ch := make(chan *model.Response, 1)
+					msg := model.NewAssistantMessage("done")
+					if n < 3 {
+						msg = model.NewAssistantMessage("")
+						msg.ToolCalls = []model.ToolCall{{
+							ID:       fmt.Sprintf("call-%d", n),
+							Type:     "function",
+							Function: model.FunctionDefinitionParam{Name: "work", Arguments: []byte("{}")},
+						}}
+					}
+					ch <- &model.Response{Object: model.ObjectTypeChatCompletion, Done: true, Choices: []model.Choice{{Message: msg}}}
+					close(ch)
+					return ch, nil
+				},
+			}
+			work := function.NewFunctionTool(
+				func(context.Context, struct{}) (string, error) { return "result", nil },
+				function.WithName("work"),
+				function.WithDescription("Run work"),
+			)
+			ag := llmagent.New("worker", llmagent.WithModel(mdl), llmagent.WithTools([]tool.Tool{work}))
+			svc := inmemory.NewSessionService()
+			defer svc.Close()
+
+			r := runner.NewRunner("app-r9-notice", ag, runner.WithSessionService(svc), runner.WithPlugins(p))
+			defer r.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			stream, err := r.Run(ctx, "u", "s", model.NewUserMessage("go"))
+			require.NoError(t, err)
+			for range stream {
+			}
+
+			require.NoError(t, ctx.Err())
+			require.Len(t, extToolHistory(t, svc, "app-r9-notice", "u", "s", "call-1"), 1)
+			require.Len(t, extToolHistory(t, svc, "app-r9-notice", "u", "s", "call-2"), 1)
+			require.EqualValues(t, 2, mdl.calls.Load())
+			require.False(t, p.early.Load())
+		})
+	}
+}

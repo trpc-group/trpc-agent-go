@@ -829,6 +829,8 @@ func persistFunctionResponseAfterDeadline(
 	defer cancel()
 	routeEvent := sessionroute.SnapshotEventIdentity(functionResponseEvent)
 	originalID := functionResponseEvent.ID
+	isToolResult := functionResponseEvent.IsToolResultResponse() &&
+		(functionResponseEvent.Response == nil || !functionResponseEvent.Response.IsPartial)
 	hasToolResultRoundMarker :=
 		toolresultround.HasMarker(functionResponseEvent)
 	toolResultRoundIncomplete :=
@@ -860,7 +862,9 @@ func persistFunctionResponseAfterDeadline(
 		funcRespDeadlinePersistenceTimeout,
 	)
 	defer cancelAppend()
-	appendCtx = appender.WithDedupeKey(appendCtx, originalID)
+	if isToolResult {
+		appendCtx = appender.WithDedupeKey(appendCtx, invocation, originalID)
+	}
 
 	attached, err := appender.Invoke(
 		appendCtx,
