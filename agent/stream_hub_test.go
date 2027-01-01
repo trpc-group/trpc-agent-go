@@ -372,3 +372,67 @@ func TestStreamHub_WriterCloseWithErrorStopsWrites(t *testing.T) {
 	_, err = r.Read(buf)
 	require.ErrorIs(t, err, wantErr)
 }
+
+func TestStreamHub_ConcurrentWriteAndCloseDoesNotDropData(t *testing.T) {
+	const (
+		iterations = 500
+		want       = "tail-chunk"
+	)
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+
+	for i := 0; i < iterations; i++ {
+		hub := newStreamHub()
+		w, err := hub.OpenWriter(context.Background(), "s")
+		require.NoError(t, err)
+		r, err := hub.OpenReader(context.Background(), "s")
+		require.NoError(t, err)
+
+		resCh := make(chan readResult, 1)
+		go func() {
+			b, readErr := io.ReadAll(r)
+			resCh <- readResult{data: b, err: readErr}
+		}()
+
+		_, err = w.WriteString(want)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		res := <-resCh
+		require.NoError(t, res.err, "iteration %d", i)
+		require.Equal(t, want, string(res.data), "iteration %d dropped buffered tail data", i)
+	}
+}
+
+func TestStreamHub_DrainOnDone(t *testing.T) {
+	t.Run("normal close drains buffered chunk", func(t *testing.T) {
+		s := newStream("s", 1)
+		s.ch <- []byte("tail")
+		s.closeWithError(nil)
+
+		r := &StreamReader{ctx: context.Background(), s: s}
+		buf := make([]byte, 8)
+		n, err := r.drainOnDone(buf)
+		require.NoError(t, err)
+		require.Equal(t, "tail", string(buf[:n]))
+
+		n, err = r.drainOnDone(buf)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, 0, n)
+	})
+
+	t.Run("error close returns error without draining", func(t *testing.T) {
+		s := newStream("s", 1)
+		s.ch <- []byte("tail")
+		s.closeWithError(context.Canceled)
+
+		r := &StreamReader{ctx: context.Background(), s: s}
+		buf := make([]byte, 8)
+		n, err := r.drainOnDone(buf)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 0, n)
+	})
+}
