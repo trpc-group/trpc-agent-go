@@ -741,7 +741,7 @@ session service supports it, and falls back to the session snapshot otherwise.
 
 ## Semantic Recall (PGVector Only)
 
-The `session/pgvector` backend also implements `session.SearchableService`, so you can search a user's historical messages across one or more sessions by semantic similarity. Only persisted user/assistant text events are indexed; tool calls, tool results, partial events, and empty content are skipped.
+The `session/pgvector` backend also implements `session.SearchableService`, so you can search a user's historical messages across one or more sessions by semantic similarity. The index includes user and assistant text and readable tool results. Parallel tool results share one search entry per event.
 
 ```go
 searchSvc, ok := sessionService.(session.SearchableService)

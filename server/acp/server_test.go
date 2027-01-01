@@ -155,7 +155,7 @@ func TestServerPromptOverACP(t *testing.T) {
 	require.NotNil(t, initializeResponse.AgentInfo)
 	assert.Equal(t, "test-agent", initializeResponse.AgentInfo.Name)
 	require.NotNil(t, initializeResponse.AgentCapabilities.SessionCapabilities.Close)
-	assert.False(t, initializeResponse.AgentCapabilities.McpCapabilities.Http)
+	assert.True(t, initializeResponse.AgentCapabilities.McpCapabilities.Http)
 	assert.False(t, initializeResponse.AgentCapabilities.McpCapabilities.Sse)
 
 	session, err := clientConnection.NewSession(ctx, acpsdk.NewSessionRequest{
@@ -1321,7 +1321,7 @@ func TestProtocolAgentSessionValidation(t *testing.T) {
 		Cwd:        workspace,
 		McpServers: []acpsdk.McpServer{{}},
 	})
-	assert.ErrorContains(t, err, "only stdio MCP servers are supported")
+	assert.ErrorContains(t, err, "exactly one MCP transport must be specified")
 	_, err = protocolAgent.NewSession(ctx, acpsdk.NewSessionRequest{
 		Cwd:                   workspace,
 		AdditionalDirectories: []string{"/other"},

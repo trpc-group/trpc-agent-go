@@ -159,6 +159,26 @@ func TestRunner_DoesNotMutateStreamingErrorEventWhenAddingContent(t *testing.T) 
 	require.NotEmpty(t, sess.Events[1].Response.Choices)
 }
 
+func TestCloneTerminalErrorForPluginsPreservesContentPartData(t *testing.T) {
+	msg := model.NewAssistantMessage("partial response")
+	for _, data := range [][]byte{nil, {}} {
+		msg.AddImageData(data, "auto", "png")
+		msg.AddAudioData(data, "wav")
+		msg.AddVideoData(data, "mp4")
+		msg.AddFileData("empty.txt", data, "text/plain")
+	}
+	evt := event.NewErrorEvent("inv", "agent", model.ErrorTypeStreamError, "stream failed")
+	evt.Choices = []model.Choice{{Message: msg}}
+	want, err := json.Marshal(evt)
+	require.NoError(t, err)
+
+	inv := &agent.Invocation{Plugins: &chainTestPluginManager{}}
+	cloned := cloneTerminalErrorForPlugins(inv, evt)
+	got, err := json.Marshal(cloned)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got))
+}
+
 func TestEnsureErrorEventContentPreservesRealFallbackText(t *testing.T) {
 	reason := "stop"
 	evt := event.NewErrorEvent("inv", "agent", "flow_error", "boom")

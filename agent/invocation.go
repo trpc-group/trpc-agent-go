@@ -27,6 +27,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageoriginkey"
 	"trpc.group/trpc-go/trpc-agent-go/internal/structuredoutput"
 	itool "trpc.group/trpc-go/trpc-agent-go/internal/tool"
@@ -202,6 +203,9 @@ type Invocation struct {
 	// Can be used by callbacks, middleware, or any invocation-scoped logic.
 	state   map[string]any
 	stateMu sync.RWMutex
+
+	// Identify the selected replacement without locking state for every streamed event.
+	afterAgentResponse atomic.Pointer[model.Response]
 
 	// Views share the workspace cache for this invocation.
 	workspaceRegistries atomic.Pointer[invocationWorkspaceRegistries]
@@ -499,6 +503,8 @@ func WithUserMessageRewriter(rewriter UserMessageRewriter) RunOption {
 // When enabled, flows like llmflow may inspect the existing Session history
 // and resume unfinished work (for example, executing pending tool calls)
 // before issuing a new model call.
+// AgentTool child runs do not inherit this option. Each child starts a new
+// task with its own input.
 func WithResume(enabled bool) RunOption {
 	return func(opts *RunOptions) {
 		opts.Resume = enabled
@@ -1196,7 +1202,7 @@ type RunOptions struct {
 	// session context before making a new model call. When true, flows may
 	// inspect the latest session events (for example, assistant messages with
 	// pending tool calls) and complete unfinished work prior to issuing a new
-	// LLM request.
+	// LLM request. AgentTool clears this field for its child invocations.
 	Resume bool
 
 	// PersistInterruptedAssistant controls whether Runner persists already
@@ -2102,7 +2108,17 @@ func EmitEvent(ctx context.Context, inv *Invocation, ch chan<- *event.Event,
 		e.Branch,
 		agentName,
 	)
-	return event.EmitEvent(ctx, ch, e)
+	// The receiver may rewrite the event or select a new reply after the send.
+	selected := inv != nil && e.Response != nil && inv.afterAgentResponse.Load() == e.Response
+	err := event.EmitEvent(ctx, ch, e)
+	if selected {
+		if err != nil {
+			inv.SetState(afteragent.DeliveryFailed, true)
+		} else {
+			inv.DeleteState(afteragent.DeliveryFailed)
+		}
+	}
+	return err
 }
 
 // GetAppendEventNoticeKey get append event notice key.

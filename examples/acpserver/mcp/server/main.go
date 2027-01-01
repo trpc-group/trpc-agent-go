@@ -7,7 +7,7 @@
 //
 //
 
-// Package main exposes an ACP server used by the stdio MCP example.
+// Package main exposes an ACP server used by the stdio and HTTP MCP examples.
 package main
 
 import (
@@ -46,7 +46,7 @@ func run() error {
 		llmagent.WithModel(openai.New(*modelName)),
 		llmagent.WithDescription("An ACP assistant using session-scoped MCP tools"),
 		llmagent.WithInstruction(
-			"You are an ACP stdio MCP example. When the user names an MCP tool, "+
+			"You are an ACP MCP example. When the user names an MCP tool, "+
 				"call that tool and answer using its actual result. MCP tool names "+
 				"include the server prefix shown in their declarations.",
 		),

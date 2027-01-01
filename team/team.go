@@ -20,6 +20,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	istructure "trpc.group/trpc-go/trpc-agent-go/internal/structure"
 	"trpc.group/trpc-go/trpc-agent-go/internal/teamtrace"
+	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 
 	agenttool "trpc.group/trpc-go/trpc-agent-go/tool/agent"
@@ -339,11 +340,11 @@ func (t *Team) runSwarm(
 		teamtrace.ClearMemberTraceRootForInvocation(invocation)
 		return nil, err
 	}
-	return wrapSwarmInvocationState(invocation, memberEventCh), nil
+	return wrapSwarmInvocationState(invocation, child, memberEventCh), nil
 }
 
 func wrapSwarmInvocationState(
-	invocation *agent.Invocation,
+	invocation, member *agent.Invocation,
 	src <-chan *event.Event,
 ) <-chan *event.Event {
 	if invocation == nil {
@@ -360,6 +361,7 @@ func wrapSwarmInvocationState(
 		for evt := range src {
 			out <- evt
 		}
+		itransfer.PropagateSwarmHandoff(invocation, member)
 	}()
 	return out
 }

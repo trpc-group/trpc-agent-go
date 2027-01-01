@@ -351,7 +351,7 @@ func (t *webFetchTool) fetchOne(ctx context.Context, urlStr string) resultItem {
 	contentType := resp.Header.Get("Content-Type")
 	// Parse media type (ignore parameters like charset)
 	item.ContentType = strings.Split(contentType, ";")[0]
-	item.ContentType = strings.TrimSpace(item.ContentType)
+	item.ContentType = strings.ToLower(strings.TrimSpace(item.ContentType))
 	item.StatusCode = resp.StatusCode
 
 	if item.StatusCode < 200 || item.StatusCode >= 300 {
@@ -427,7 +427,7 @@ func httpErrorBodySnippet(resp *http.Response) string {
 	}
 	text := string(data)
 	contentType := strings.Split(resp.Header.Get("Content-Type"), ";")[0]
-	if strings.TrimSpace(contentType) == "text/html" {
+	if strings.EqualFold(strings.TrimSpace(contentType), "text/html") {
 		if converted, err := convertHTMLToMarkdownWithOptions(
 			bytes.NewReader(data),
 			true,

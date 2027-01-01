@@ -11,10 +11,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime/debug"
 	"sort"
@@ -34,7 +36,9 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/runoutcome"
+	"trpc.group/trpc-go/trpc-agent-go/internal/session/hook"
 	"trpc.group/trpc-go/trpc-agent-go/internal/session/summaryrestore"
+	"trpc.group/trpc-go/trpc-agent-go/internal/state/afteragent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/barrier"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/flush"
@@ -46,6 +50,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryview"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
 	"trpc.group/trpc-go/trpc-agent-go/internal/summarytrigger"
+	itransfer "trpc.group/trpc-go/trpc-agent-go/internal/transfer"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -618,6 +623,7 @@ func (r *runner) Run(
 		sessionCtx,
 		sessionRestoreFilterKey(effectiveAppName, ro),
 	)
+	sessionCtx, loadedHistory := hook.WithLoadedHistoryCapture(sessionCtx, sessionKey)
 	sess, err := r.getOrCreateSession(sessionCtx, ro, sessionKey)
 	if sessionStarted && sess != nil {
 		sessionSpan.SetAttributes(runnerSessionAttrs(sessionKey, sess)...)
@@ -696,6 +702,7 @@ func (r *runner) Run(
 		awaitUserReplyRootName,
 		awaitUserReplyLookupPath,
 	)
+	summaryview.AttachLoadedHistory(invocation, loadedHistory.History())
 	globalAfterRun.attach(invocation)
 	currentTurnSession, err := sessionroute.ResolveCurrentTurnSession(
 		execCtx,
@@ -1349,6 +1356,8 @@ type eventLoopContext struct {
 	visibleCompletionResponseIDs       map[string]struct{}
 	visibleCompletionChoiceSignatures  map[string]struct{}
 	persistedEvents                    eventPersistenceDeduper
+	transferReplies                    map[string]itransfer.Reply
+	transferFailed                     bool
 	sawTerminalError                   bool
 	streamFilter                       graph.StreamModeFilter
 	interruptedAssistants              map[string]*interruptedAssistantAccumulator
@@ -1620,6 +1629,7 @@ func (r *runner) processSingleAgentEvent(
 	}
 	dynamicWorkflowChild := isDynamicWorkflowChildEvent(agentEvent)
 	routeEvent := sessionroute.SnapshotEventIdentity(agentEvent)
+	transfer := loop.beginTransferReply(agentEvent, dynamicWorkflowChild)
 	persistSession, routedEvent := sessionroute.RouteEvent(
 		loop.invocation,
 		routeEvent,
@@ -1627,6 +1637,7 @@ func (r *runner) processSingleAgentEvent(
 	if shouldPersistInterruptedAssistant(loop) {
 		r.recordInterruptedAssistantDelta(loop, agentEvent, persistSession)
 	}
+	agentEvent = cloneTerminalErrorForPlugins(loop.invocation, agentEvent)
 	agentEvent = r.applyEventPluginsWithLatencySpan(
 		ctx,
 		loop.invocation,
@@ -1656,6 +1667,7 @@ func (r *runner) processSingleAgentEvent(
 	}
 	r.markCompletionSnapshotOnly(loop, agentEvent)
 	if shouldSuppressGraphCompletionEvent(loop, agentEvent) {
+		loop.recordTransferReply(transfer, agentEvent, false)
 		return nil
 	}
 	if shouldSuppressGraphExecutorBarrierEvent(loop, agentEvent) {
@@ -1666,6 +1678,7 @@ func (r *runner) processSingleAgentEvent(
 		return nil
 	}
 	shouldForwardEvent := loop.streamFilter.Allows(agentEvent)
+	loop.recordTransferReply(transfer, agentEvent, shouldForwardEvent)
 
 	// Append qualifying events to session and trigger summarization.
 	persisted := r.handleEventPersistenceOnce(
@@ -1909,6 +1922,24 @@ func (r *runner) recordRunEvent(loop *eventLoopContext) {
 	defer handle.mu.Unlock()
 	handle.status.LastEventAt = time.Now()
 	handle.status.EventCount++
+}
+
+// OnEvent may rewrite a terminal error in place while the flow, agent
+// callbacks, and telemetry still read the original response.
+func cloneTerminalErrorForPlugins(invocation *agent.Invocation, e *event.Event) *event.Event {
+	if invocation == nil || invocation.Plugins == nil || !e.IsTerminalError() {
+		return e
+	}
+	out := *e
+	out.Response = e.Response.Clone()
+	if e.Choices == nil {
+		out.Choices = nil // Preserve null choices on the wire.
+	} else if len(out.Choices) > 0 {
+		// Keep the cloned provider data and isolate nested fields such as FinishReason.
+		out.Choices = cloneChoices(out.Choices)
+	}
+	out.Error = cloneResponseError(e.Error)
+	return &out
 }
 
 func (r *runner) applyEventPlugins(
@@ -2844,6 +2875,12 @@ func (r *runner) handleEventPersistence(
 		return true
 	}
 
+	r.enqueueAsyncAfterAppend(ctx, invocation, persistSession, agentEvent)
+	// Full-session cascade and automatic memory extraction remain separate.
+	return true
+}
+
+func (r *runner) enqueueAsyncAfterAppend(ctx context.Context, invocation *agent.Invocation, persistSession *session.Session, agentEvent *event.Event) {
 	// Use EnqueueSummaryJob for true asynchronous processing.
 	// Prefer filter-specific summarization to avoid scanning all filters.
 	summaryCtx, summarySpan, summaryStarted := startRunnerLatencySpan(
@@ -2858,9 +2895,7 @@ func (r *runner) handleEventPersistence(
 			parentRequest,
 		)
 	}
-	if view, ok := summaryview.Snapshot(invocation); ok {
-		summaryCtx = summaryview.ContextWithView(summaryCtx, view)
-	}
+	summaryCtx = summaryview.ContextForAsyncSummary(summaryCtx, invocation)
 	if err := r.sessionService.EnqueueSummaryJob(
 		summaryCtx, persistSession, agentEvent.FilterKey, false,
 	); err != nil {
@@ -2869,12 +2904,6 @@ func (r *runner) handleEventPersistence(
 	} else {
 		finishRunnerLatencySpan(summarySpan, summaryStarted, nil)
 	}
-	// Do not enqueue full-session summary here. The worker will cascade
-	// a full-session summarization after a branch update when appropriate.
-
-	// Note: Auto memory extraction is triggered once at runner completion,
-	// not here, to avoid redundant extraction calls.
-	return true
 }
 
 func shouldAppendSummaryForkResponse(agentEvent *event.Event) bool {
@@ -3101,6 +3130,110 @@ func shouldPropagateFallbackState(err *model.ResponseError) bool {
 	return err.Type != agent.ErrorTypeStopAgentError
 }
 
+type transferInput struct {
+	invocationID string
+	parentID     string
+	original     *model.Response
+	excluded     bool
+}
+
+// Capture control flow before OnEvent can rewrite the notification or mask an error.
+func (loop *eventLoopContext) beginTransferReply(evt *event.Event, dynamicWorkflowChild bool) transferInput {
+	if dynamicWorkflowChild {
+		return transferInput{excluded: true}
+	}
+	if evt.IsTerminalError() {
+		loop.transferFailed = true
+	}
+	if evt.Response != nil && evt.Object == model.ObjectTypeTransfer && evt.InvocationID != "" {
+		if loop.transferReplies == nil {
+			loop.transferReplies = make(map[string]itransfer.Reply)
+		}
+		// The notice itself carries an assistant message, but is never a reply.
+		delete(loop.transferReplies, evt.InvocationID)
+		return transferInput{}
+	}
+	if loop.transferReplies == nil || evt.InvocationID == "" {
+		return transferInput{}
+	}
+	input := transferInput{invocationID: evt.InvocationID, parentID: evt.ParentInvocationID}
+	if afteragent.IsTransferReply(evt.Response) {
+		// Invalidate the earlier reply even if OnEvent clears this one.
+		loop.transferReplies[evt.InvocationID] = itransfer.Reply{}
+	} else {
+		input.original = evt.Response
+	}
+	return input
+}
+
+// A transfer target may deliver its reply from an isolated session. Use the
+// original invocation for ownership and the post-plugin event ID for delivery.
+func (loop *eventLoopContext) recordTransferReply(input transferInput, evt *event.Event, visible bool) {
+	if input.excluded {
+		return
+	}
+	if evt.IsError() {
+		loop.transferFailed = true
+		return
+	}
+	if input.invocationID == "" || !afteragent.IsTransferReply(evt.Response) {
+		return
+	}
+	msg := evt.Choices[0].Message
+	reply := itransfer.Reply{Original: input.original}
+	if evt.IsFinalResponse() && msg.Role == model.RoleAssistant &&
+		(strings.TrimSpace(msg.Content) != "" || len(msg.ContentParts) > 0) {
+		if visible {
+			reply.EventID = evt.ID
+			reply.ParentID = input.parentID
+			reply.ResponseID = evt.Response.ID
+			if reply.ResponseID == "" && agent.IsGraphCompletionEventDisabled(loop.invocation) {
+				reply.ChoiceSignature = assistantChoiceSignature(evt.Choices)
+			}
+		} else if isGraphCompletionEvent(evt) {
+			reply.EventID = loop.graphNodeReplyID(input.invocationID, evt)
+		}
+	}
+	loop.transferReplies[input.invocationID] = reply
+}
+
+// A graph node and its graph have different invocation IDs. Only use a
+// delivered node event that uniquely matches the hidden completion snapshot.
+func (loop *eventLoopContext) graphNodeReplyID(graphID string, snapshot *event.Event) string {
+	responseID := finalResponseIDFromStateDelta(snapshot.StateDelta)
+	var signature, id string
+	if responseID == "" {
+		signature = assistantChoiceSignature(snapshot.Choices)
+	}
+	for _, node := range loop.transferReplies {
+		if node.ParentID != graphID || node.EventID == "" || node.ResponseID != responseID {
+			continue
+		}
+		if responseID == "" && (signature == "" || node.ChoiceSignature != signature) {
+			continue
+		}
+		if id != "" {
+			return ""
+		}
+		id = node.EventID
+	}
+	return id
+}
+
+func (loop *eventLoopContext) transferReplyID(ctx context.Context, completion *event.Event) string {
+	if loop.transferReplies == nil || loop.transferFailed || loop.finalError != nil || ctx.Err() != nil {
+		return ""
+	}
+	if completion.RunOutcome != nil || completion.IsError() || completion.IsFinalResponse() ||
+		(completion.ExecutionTrace != nil && completion.ExecutionTrace.Status != trace.TraceStatusCompleted) {
+		return ""
+	}
+	if _, replaced := loop.transferReplies[loop.invocation.InvocationID]; replaced {
+		return ""
+	}
+	return itransfer.FinalResponseEventID(loop.invocation, loop.transferReplies)
+}
+
 // emitRunnerCompletion creates and emits the final runner completion event,
 // optionally propagating graph-level completion data.
 func (r *runner) emitRunnerCompletion(ctx context.Context, loop *eventLoopContext) {
@@ -3240,6 +3373,15 @@ func (r *runner) emitRunnerCompletion(ctx context.Context, loop *eventLoopContex
 			log.Errorf("Failed to append runner completion event to session: %v", err)
 		}
 	}()
+
+	// Only the outgoing completion references the reply. Keep the persisted
+	// event and its extensions unchanged.
+	if id := loop.transferReplyID(ctx, runnerCompletionEvent); id != "" {
+		out := *runnerCompletionEvent
+		out.Extensions = maps.Clone(out.Extensions)
+		_ = event.SetExtension(&out, "trpc_agent.final_response_event_id", id)
+		runnerCompletionEvent = &out
+	}
 
 	// Use a context to deliver runner-completion after cancellation without blocking cleanup indefinitely.
 	func() {
@@ -3643,22 +3785,22 @@ func cloneContentParts(parts []model.ContentPart) []model.ContentPart {
 		}
 		if part.Image != nil {
 			image := *part.Image
-			image.Data = append([]byte(nil), part.Image.Data...)
+			image.Data = bytes.Clone(part.Image.Data)
 			cloned[i].Image = &image
 		}
 		if part.Audio != nil {
 			audio := *part.Audio
-			audio.Data = append([]byte(nil), part.Audio.Data...)
+			audio.Data = bytes.Clone(part.Audio.Data)
 			cloned[i].Audio = &audio
 		}
 		if part.Video != nil {
 			video := *part.Video
-			video.Data = append([]byte(nil), part.Video.Data...)
+			video.Data = bytes.Clone(part.Video.Data)
 			cloned[i].Video = &video
 		}
 		if part.File != nil {
 			file := *part.File
-			file.Data = append([]byte(nil), part.File.Data...)
+			file.Data = bytes.Clone(part.File.Data)
 			cloned[i].File = &file
 		}
 		if part.ContentRef != nil {

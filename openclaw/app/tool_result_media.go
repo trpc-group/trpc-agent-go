@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/debugrecorder"
+	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/octool"
 	"trpc.group/trpc-go/trpc-agent-go/openclaw/internal/uploads"
 )
 
@@ -54,6 +57,29 @@ type toolResultImage struct {
 	Name   string
 	Data   []byte
 	Format string
+}
+
+func toolResultMessagesForExecutor(
+	cfg codeExecutorOptions,
+) tool.ToolResultMessagesFunc {
+	if !isSandboxCodeExecutor(cfg) {
+		return openClawToolResultMessages
+	}
+	return func(
+		ctx context.Context, in *tool.ToolResultMessagesInput,
+	) (any, error) {
+		// An after-tool callback may replace the result. Without the
+		// executor's workspace, keep the receipt and skip file lookups.
+		if in == nil {
+			return nil, nil
+		}
+		isExec := in.ToolName == configKeyExecCommand ||
+			(in.Declaration != nil && in.Declaration.Name == configKeyExecCommand)
+		if _, ok := octool.SandboxExecRoot(in.Result); isExec && !ok {
+			return nil, nil
+		}
+		return openClawToolResultMessages(ctx, in)
+	}
 }
 
 func openClawToolResultMessages(
@@ -109,79 +135,160 @@ func toolResultImageMessages(
 	return []model.Message{defaultMsg, userMsg}, nil
 }
 
-func loadToolResultImages(result any) []toolResultImage {
-	paths := collectToolResultImagePaths(result)
-	if len(paths) == 0 {
-		return nil
-	}
-
-	images := make([]toolResultImage, 0, len(paths))
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if info.Size() > maxToolResultImageBytes {
-			continue
-		}
-
-		format, ok := toolResultImageFormat(path)
-		if !ok {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		images = append(images, toolResultImage{
-			Name: uploads.PreferredName(
-				filepath.Base(path),
-				"",
-			),
-			Data:   data,
-			Format: format,
-		})
-		if len(images) >= maxToolResultImages {
-			break
-		}
-	}
-
-	if len(images) == 0 {
-		return nil
-	}
-	return images
+type toolResultImageLoader struct {
+	root          *os.Root
+	canonicalRoot string
+	seen          map[string]os.FileInfo
+	images        []toolResultImage
 }
 
-func collectToolResultImagePaths(result any) []string {
+func loadToolResultImages(result any) []toolResultImage {
 	payload, ok := parseToolResultMediaPayload(result)
 	if !ok {
 		return nil
 	}
+	loader := toolResultImageLoader{seen: make(map[string]os.FileInfo)}
+	if dir, sandbox := octool.SandboxExecRoot(result); sandbox {
+		if dir == "" {
+			return nil
+		}
+		dir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return nil
+		}
+		defer root.Close()
+		loader.root = root
+		// Only resolve the executor's workspace on the host. Both names
+		// map to the same open root for all command-provided paths.
+		loader.canonicalRoot, _ = filepath.EvalSymlinks(dir)
+	}
 
-	out := make([]string, 0, maxToolResultImages)
-	seen := make(map[string]struct{})
-	for _, raw := range payload.MediaFiles {
-		out = appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
+	for _, paths := range [][]string{
+		payload.MediaFiles,
+		payload.MediaDirs,
+		toolResultOutputPaths(payload.Output),
+	} {
+		for _, raw := range paths {
+			path, ok := resolveToolResultPath(raw)
+			if !ok {
+				continue
+			}
+			if loader.root != nil {
+				path = loader.workspacePath(path)
+				if path == "" {
+					continue
+				}
+			} else {
+				path = filepath.Clean(path)
+			}
+			loader.addPath(path, true)
+			if len(loader.seen) >= maxToolResultImages {
+				return loader.images
+			}
 		}
 	}
-	for _, raw := range payload.MediaDirs {
-		out = appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
+	return loader.images
+}
+
+// Remove redundant separators and "." inside a path. Keep the leading root
+// and any final directory requirement. Only os.Root may resolve "..".
+func compactSandboxMediaPath(path string) string {
+	const sep = string(filepath.Separator)
+	if !strings.Contains(path, sep+sep) && !strings.Contains(path, sep+"."+sep) {
+		return path
+	}
+	parts := strings.Split(path, sep)
+	kept := parts[:0]
+	for i, part := range parts {
+		if i > 0 && i < len(parts)-1 && (part == "" || part == ".") {
+			continue
 		}
+		kept = append(kept, part)
 	}
-	for _, raw := range toolResultOutputPaths(payload.Output) {
-		out = appendToolResultImagePath(out, seen, raw)
-		if len(out) >= maxToolResultImages {
-			return out
+	return strings.Join(kept, sep)
+}
+
+func (l *toolResultImageLoader) workspacePath(path string) string {
+	const sep = string(filepath.Separator)
+	path = compactSandboxMediaPath(path)
+	for _, dir := range []string{l.root.Name(), l.canonicalRoot} {
+		if dir == "" {
+			continue
 		}
+		if path == dir {
+			return "."
+		}
+		rel, ok := strings.CutPrefix(path, strings.TrimSuffix(dir, sep)+sep)
+		if !ok {
+			continue
+		}
+		if rel == "" || strings.HasSuffix(rel, sep) {
+			rel += "."
+		}
+		return rel
 	}
-	if len(out) == 0 {
-		return nil
+	return ""
+}
+
+func (l *toolResultImageLoader) stat(path string) (string, os.FileInfo) {
+	if l.root == nil {
+		info, _ := os.Stat(path)
+		return path, info
 	}
-	return out
+	info, err := l.root.Stat(path)
+	if err == nil {
+		return path, info
+	}
+
+	// Root.Stat rejects absolute links. Translate an in-workspace target
+	// back to a relative name, then let the same root check it again.
+	// A trailing slash is represented as "/.". Look up the link itself,
+	// but still require its target to be a directory.
+	name, dirOnly := strings.CutSuffix(path, string(filepath.Separator)+".")
+	link := sandboxMediaLink(l.root, name)
+	if !filepath.IsAbs(link) {
+		return "", nil
+	}
+	target := l.workspacePath(link)
+	if target == "" {
+		return "", nil
+	}
+	info, _ = l.root.Stat(target)
+	if dirOnly && (info == nil || !info.IsDir()) {
+		return "", nil
+	}
+	return target, info
+}
+
+func (l *toolResultImageLoader) readImage(
+	path string, info os.FileInfo,
+) ([]byte, bool) {
+	if info == nil || info.IsDir() || info.Size() > maxToolResultImageBytes {
+		return nil, false
+	}
+	if l.root == nil {
+		data, err := os.ReadFile(path)
+		return data, err == nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false
+	}
+	file, err := l.root.OpenFile(path, sandboxMediaOpenFlags, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	// A command can replace the entry between Stat and OpenFile.
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxToolResultImageBytes+1))
+	return data, err == nil && int64(len(data)) <= maxToolResultImageBytes
 }
 
 func parseToolResultMediaPayload(
@@ -203,67 +310,93 @@ func parseToolResultMediaPayload(
 	return payload, true
 }
 
-func appendToolResultImagePath(
-	out []string,
-	seen map[string]struct{},
-	raw string,
-) []string {
-	path, ok := resolveToolResultPath(raw)
-	if !ok {
-		return out
+// Equivalent paths may include ".." after a symlink. Compare file identity
+// after rooted lookup while keeping explicitly different attachment names.
+func (l *toolResultImageLoader) alreadyAttached(
+	path string, info os.FileInfo,
+) bool {
+	if l.root == nil || info == nil {
+		return false
 	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return out
-	}
-	if !info.IsDir() {
-		if _, ok := toolResultImageFormat(path); !ok {
-			return out
+	for prev, file := range l.seen {
+		if os.SameFile(info, file) && filepath.Base(path) == filepath.Base(prev) {
+			return true
 		}
-		return appendUniqueToolResultPath(out, seen, path)
 	}
-
-	return appendToolResultDirImages(out, seen, path)
+	return false
 }
 
-func appendToolResultDirImages(
-	out []string,
-	seen map[string]struct{},
-	root string,
-) []string {
-	entries, err := os.ReadDir(root)
+func (l *toolResultImageLoader) addPath(path string, allowDir bool) {
+	if _, ok := l.seen[path]; ok {
+		return
+	}
+	format, image := toolResultImageFormat(path)
+	if !image && !allowDir {
+		return
+	}
+	target, info := l.stat(path)
+	if allowDir {
+		if info == nil {
+			return
+		}
+		if info.IsDir() {
+			l.addDir(target)
+			return
+		}
+	}
+	if !image || l.alreadyAttached(path, info) {
+		return
+	}
+
+	data, ok := l.readImage(target, info)
+	// Host tools keep their existing candidate limit. Rejected sandbox
+	// entries must not displace readable images later in the directory.
+	if ok || l.root == nil {
+		l.seen[path] = info
+	}
+	if ok {
+		l.images = append(l.images, toolResultImage{
+			Name:   uploads.PreferredName(filepath.Base(path), ""),
+			Data:   data,
+			Format: format,
+		})
+	}
+}
+
+func (l *toolResultImageLoader) readDir(dir string) ([]os.DirEntry, error) {
+	if l.root == nil {
+		return os.ReadDir(dir)
+	}
+	if name := filepath.ToSlash(dir); fs.ValidPath(name) {
+		return fs.ReadDir(l.root.FS(), name)
+	}
+	// fs.FS rejects "..". Let the workspace resolve the directory first.
+	sub, err := l.root.OpenRoot(dir)
 	if err != nil {
-		return out
+		return nil, err
+	}
+	defer sub.Close()
+	return fs.ReadDir(sub.FS(), ".")
+}
+
+func (l *toolResultImageLoader) addDir(dir string) {
+	entries, err := l.readDir(dir)
+	if err != nil {
+		return
+	}
+	// filepath.Join would collapse parent components before the next lookup.
+	const sep = string(filepath.Separator)
+	prefix := strings.TrimSuffix(dir, sep) + sep
+	if dir == "." {
+		prefix = ""
 	}
 	for _, entry := range entries {
-		if len(out) >= maxToolResultImages {
-			return out
+		if len(l.seen) >= maxToolResultImages {
+			return
 		}
-		path := filepath.Join(root, entry.Name())
-		if entry.IsDir() {
-			out = appendToolResultDirImages(out, seen, path)
-			continue
-		}
-		if _, ok := toolResultImageFormat(path); !ok {
-			continue
-		}
-		out = appendUniqueToolResultPath(out, seen, path)
+		// Do not descend into symlinked directories during a recursive walk.
+		l.addPath(prefix+entry.Name(), entry.IsDir())
 	}
-	return out
-}
-
-func appendUniqueToolResultPath(
-	out []string,
-	seen map[string]struct{},
-	path string,
-) []string {
-	clean := filepath.Clean(path)
-	if _, ok := seen[clean]; ok {
-		return out
-	}
-	seen[clean] = struct{}{}
-	return append(out, clean)
 }
 
 func toolResultOutputPaths(output string) []string {
@@ -310,16 +443,7 @@ func toolResultPathFromLine(line string) (string, bool) {
 func resolveToolResultPath(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.Trim(trimmed, "`\"'")
-	if trimmed == "" {
-		return "", false
-	}
-	if path, ok := uploads.PathFromHostRef(trimmed); ok {
-		return filepath.Clean(path), true
-	}
-	if filepath.IsAbs(trimmed) {
-		return filepath.Clean(trimmed), true
-	}
-	return "", false
+	return uploads.PathFromHostRef(trimmed)
 }
 
 func toolResultImageFormat(path string) (string, bool) {

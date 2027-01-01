@@ -227,6 +227,8 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			)
 		}
 
+		summaryview.StartPreTailoringRun(invocation)
+
 		// Optionally resume from pending tool calls before starting a new
 		// LLM cycle. This covers scenarios where the previous run stopped
 		// after an assistant tool_call response but before tools executed.
@@ -240,6 +242,9 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 		}
 
 		firstIteration := true
+		// awaitingFollowUp is set when a final response left a follow-up
+		// queued: this iteration exists only to consume it.
+		awaitingFollowUp := false
 		for {
 			// emit start event and wait for completion notice.
 			if err := f.emitStartEventAndWait(ctx, invocation, eventChan); err != nil {
@@ -253,13 +258,27 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			}
 			firstIteration = false
 
-			if err := f.maybeConsumeQueuedUserMessages(
+			drained, err := f.maybeConsumeQueuedUserMessages(
 				ctx,
 				invocation,
 				eventChan,
-			); err != nil {
+			)
+			if err != nil {
 				runErr = err
 				return
+			}
+			if awaitingFollowUp {
+				if drained == 0 {
+					// The follow-up was withdrawn before this drain, so there
+					// is nothing new for the model. Stop if the queue is
+					// still empty; otherwise a new one raced in, so loop to
+					// drain it.
+					if steer.CloseIfEmpty(invocation) {
+						break
+					}
+					continue
+				}
+				awaitingFollowUp = false
 			}
 
 			// Run one step (one LLM call cycle).
@@ -316,9 +335,20 @@ func (f *Flow) Run(ctx context.Context, invocation *agent.Invocation) (<-chan *e
 			// Exit conditions.
 			// If no events were produced in this step, treat as terminal to avoid busy loop.
 			// Also break when EndInvocation is set or a final response is observed.
-			if lastEvent == nil || invocation.EndInvocation || lastEvent.IsFinalResponse() {
+			// A terminal model error also counts as a final response, but the
+			// run must stop there even if a follow-up is queued.
+			if lastEvent == nil || invocation.EndInvocation || lastEvent.IsTerminalError() {
 				steer.Close(invocation)
 				break
+			}
+			if lastEvent.IsFinalResponse() {
+				// A follow-up accepted while the last model call was running is
+				// still queued. Close only if the queue is empty; otherwise loop
+				// so it is consumed at the top of the next iteration.
+				if steer.CloseIfEmpty(invocation) {
+					break
+				}
+				awaitingFollowUp = true
 			}
 		}
 	}(runCtx)
@@ -397,13 +427,12 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 	ctx context.Context,
 	invocation *agent.Invocation,
 	eventChan chan<- *event.Event,
-) (err error) {
+) (drained int, err error) {
 	ctx, span, started := startLatencySpan(
 		ctx,
 		invocation,
 		latencySpanQueuedMessages,
 	)
-	var drained int
 	defer func() {
 		if started {
 			span.SetAttributes(attribute.Int("llmflow.queued_messages", drained))
@@ -411,13 +440,13 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		finishLatencySpan(span, started, err)
 	}()
 	if !steer.IsAttached(invocation) {
-		return nil
+		return drained, nil
 	}
 
 	messages := steer.Drain(invocation)
 	drained = len(messages)
 	if len(messages) == 0 {
-		return nil
+		return drained, nil
 	}
 
 	for _, message := range messages {
@@ -448,7 +477,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 			eventChan,
 			evt,
 		); err != nil {
-			return err
+			return drained, err
 		}
 
 		completionID := agent.GetAppendEventNoticeKey(evt.ID)
@@ -459,7 +488,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		)
 		if errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return drained, err
 		}
 		if err != nil {
 			log.WarnfContext(
@@ -470,7 +499,7 @@ func (f *Flow) maybeConsumeQueuedUserMessages(
 		}
 	}
 
-	return nil
+	return drained, nil
 }
 
 func flowEventWaitTimeout(ctx context.Context) time.Duration {
@@ -2899,34 +2928,7 @@ func (f *Flow) callLLM(
 			finalizationMessage,
 		),
 	)
-	ctx, tailoringObserver := imodelrequest.ObserveTokenTailoring(
-		ctx,
-		func(record imodelrequest.TokenTailoringRecord) {
-			summaryview.InvalidateBinding(invocation)
-			summaryfork.Invalidate(invocation)
-			if tokenTailoringCollapsedHistory(record) {
-				log.WarnfContext(
-					ctx,
-					"Model request token tailoring collapsed history: "+
-						"provider=%s, max_input_tokens=%d, messages=%d->%d",
-					record.Provider,
-					record.MaxInputTokens,
-					record.BeforeMessages,
-					record.AfterMessages,
-				)
-				return
-			}
-			log.DebugfContext(
-				ctx,
-				"Model request token tailoring applied: provider=%s, "+
-					"max_input_tokens=%d, messages=%d->%d",
-				record.Provider,
-				record.MaxInputTokens,
-				record.BeforeMessages,
-				record.AfterMessages,
-			)
-		},
-	)
+	ctx, tailoringObserver := f.observeSummaryTokenTailoring(ctx, invocation)
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
@@ -2962,6 +2964,77 @@ func tokenTailoringCollapsedHistory(
 	record imodelrequest.TokenTailoringRecord,
 ) bool {
 	return record.BeforeMessages > 2 && record.AfterMessages <= 2
+}
+
+func (f *Flow) observeSummaryTokenTailoring(ctx context.Context, invocation *agent.Invocation) (context.Context, *imodelrequest.TokenTailoringObserver) {
+	recoverPreTailoring := summaryview.CanRetainPreTailoring(invocation)
+	mismatchedPreTailoring := summaryview.HasPreTailoringBindingMismatch(invocation)
+	if recoverPreTailoring {
+		ctx = imodelrequest.WithPreTailoringSummary(ctx, func(req *model.Request) bool {
+			return summaryview.MatchesPreTailoringRequest(invocation, req)
+		})
+	}
+	return imodelrequest.ObserveTokenTailoring(
+		ctx,
+		func(record imodelrequest.TokenTailoringRecord) {
+			if summaryview.PreTailoringRejected(invocation) {
+				return
+			}
+			var reason string
+			var rejected *summarydiag.InputProofItem
+			if record.OverBudgetInputTokens > 0 {
+				switch {
+				case mismatchedPreTailoring:
+					reason = imodelrequest.PreTailoringMessagesMismatch
+				case recoverPreTailoring && record.PreTailoringRejection != "":
+					reason = record.PreTailoringRejection
+				case recoverPreTailoring:
+					reason, rejected = summaryview.RetainForAsyncRecovery(invocation)
+				}
+			}
+			if !record.Unchanged {
+				if recoverPreTailoring && record.NormalizedOnly {
+					summaryview.RetainAfterNormalization(invocation)
+				} else {
+					summaryview.InvalidateBinding(invocation)
+				}
+				summaryfork.Invalidate(invocation)
+			}
+			if reason != "" {
+				summaryview.MarkPreTailoringRejected(invocation)
+				reason, detail, _ := strings.Cut(reason, ":")
+				summarydiag.PreTailoringResult{
+					Stage: "input_proof", Outcome: "skipped", Reason: reason, Detail: detail, RemainingEvents: -1,
+					MainInputTokens: record.OverBudgetInputTokens, MainInputBudget: record.MaxInputTokens,
+					RejectedItem: rejected,
+				}.Report(ctx)
+			}
+			if record.Unchanged {
+				return
+			}
+			if tokenTailoringCollapsedHistory(record) {
+				log.WarnfContext(
+					ctx,
+					"Model request token tailoring collapsed history: "+
+						"provider=%s, max_input_tokens=%d, messages=%d->%d",
+					record.Provider,
+					record.MaxInputTokens,
+					record.BeforeMessages,
+					record.AfterMessages,
+				)
+				return
+			}
+			log.DebugfContext(
+				ctx,
+				"Model request token tailoring applied: provider=%s, "+
+					"max_input_tokens=%d, messages=%d->%d",
+				record.Provider,
+				record.MaxInputTokens,
+				record.BeforeMessages,
+				record.AfterMessages,
+			)
+		},
+	)
 }
 
 func withResponseSeqFinalizer(

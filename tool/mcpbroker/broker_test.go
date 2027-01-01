@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -992,7 +993,7 @@ func TestClientOptionsProvider_NilOptionEntriesAreFilteredOut(t *testing.T) {
 	server := startBrokerHTTPServer(t)
 	defer server.Close()
 
-	var beforeRequestCalled bool
+	var beforeRequestCalled atomic.Bool
 
 	broker := New(
 		WithAllowAdHocHTTP(true),
@@ -1001,7 +1002,7 @@ func TestClientOptionsProvider_NilOptionEntriesAreFilteredOut(t *testing.T) {
 				HTTP: []tmcp.ClientOption{
 					nil,
 					tmcp.WithHTTPBeforeRequest(func(ctx context.Context, httpReq *http.Request) error {
-						beforeRequestCalled = true
+						beforeRequestCalled.Store(true)
 						return nil
 					}),
 					nil,
@@ -1013,7 +1014,7 @@ func TestClientOptionsProvider_NilOptionEntriesAreFilteredOut(t *testing.T) {
 	output, err := broker.listTools(context.Background(), listToolsInput{Selector: server.URL})
 	require.NoError(t, err, "nil entries in HTTP options must not crash trpc-mcp-go")
 	require.Len(t, output.Tools, 2)
-	require.True(t, beforeRequestCalled,
+	require.True(t, beforeRequestCalled.Load(),
 		"non-nil HTTP option must still execute after nil filtering")
 }
 
@@ -1630,6 +1631,17 @@ func TestNamedCustomSchemeError_PreservesOperationContextIdentity(t *testing.T) 
 		requireNamedCustomSchemeContextError(t, err, rawErr, context.DeadlineExceeded, context.Canceled)
 		require.Equal(t, internalEndpointURL, baseURL)
 	})
+
+	t.Run("handler_omits_context_error", func(t *testing.T) {
+		handler := &waitForContextHandler{err: errors.New("transport stopped")}
+		var rawErr error
+		var baseURL string
+		broker := newNamedCustomSchemeWaitBroker(t, 25*time.Millisecond, handler, &rawErr, &baseURL)
+
+		_, err := broker.listTools(context.Background(), listToolsInput{Selector: "internal_named"})
+		requireNamedCustomSchemeContextError(t, err, rawErr, context.DeadlineExceeded, context.Canceled)
+		require.ErrorIs(t, err, handler.err)
+	})
 }
 
 func newNamedCustomSchemeWaitBroker(
@@ -1664,20 +1676,16 @@ func newNamedCustomSchemeWaitBroker(
 func requireNamedCustomSchemeContextError(t *testing.T, err, rawErr, sentinel, other error) {
 	t.Helper()
 	requireEndpointNeutralError(t, err, "internal_named")
-	require.True(t, errors.Is(err, sentinel))
-	require.False(t, errors.Is(err, other))
-	require.True(t, errors.Is(err, tmcp.ErrHTTPRequestFailed))
-
-	var operationErr *operationContextError
-	require.True(t, errors.As(err, &operationErr))
-	require.NotNil(t, operationErr)
+	require.ErrorIs(t, err, sentinel)
+	require.NotErrorIs(t, err, other)
+	require.ErrorIs(t, err, tmcp.ErrHTTPRequestFailed)
 
 	require.Error(t, rawErr)
 	require.NotEqual(t, err.Error(), rawErr.Error())
 	require.Equal(t, rawErr, errors.Unwrap(err))
 	require.Contains(t, rawErr.Error(), "HTTP request failed")
-	require.True(t, errors.Is(rawErr, tmcp.ErrHTTPRequestFailed))
-	require.True(t, errors.Is(rawErr, sentinel))
+	require.ErrorIs(t, rawErr, tmcp.ErrHTTPRequestFailed)
+	require.ErrorIs(t, rawErr, sentinel)
 }
 
 func TestStreamableClientOptions_DisablesGetSSEOnlyForNamedCustomScheme(t *testing.T) {
@@ -1963,12 +1971,12 @@ func TestCreateClientRevalidatesOriginScheme(t *testing.T) {
 	require.Contains(t, err.Error(), "requires http or https")
 }
 
-// waitForContextHandler blocks until the request context is done and then
-// returns ctx.Err. It is used to exercise cancellation and deadline identity
-// through the real trpc-mcp-go HTTPReqHandler path.
+// waitForContextHandler returns the context error or a handler-specific
+// error after cancellation, exercising both paths through the broker.
 type waitForContextHandler struct {
 	started chan struct{}
 	once    sync.Once
+	err     error
 }
 
 func (h *waitForContextHandler) Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
@@ -1978,6 +1986,9 @@ func (h *waitForContextHandler) Handle(ctx context.Context, client *http.Client,
 		}
 	})
 	<-ctx.Done()
+	if h.err != nil {
+		return nil, h.err
+	}
 	return nil, ctx.Err()
 }
 

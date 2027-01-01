@@ -90,7 +90,7 @@ func TestPrepareChatMessagesRejectsIncompleteOrLossyHistory(t *testing.T) {
 		{"image result", []model.Message{call, imageResult}, `content type "image"`},
 		{"unfinished native item", []model.Message{responsesHistory(`[{"type":"function_call","status":"in_progress","call_id":"call_1","name":"lookup","arguments":"{}"}]`)}, "in_progress"},
 		{"invalid arguments", []model.Message{responsesHistory(`[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"[]"}]`)}, "invalid JSON"},
-		{"unsupported item", []model.Message{responsesHistory(`[{"type":"web_search_call","id":"ws_1"}]`)}, `unsupported native item type "web_search_call"`},
+		{"unsupported item", []model.Message{responsesHistory(`[{"type":"file_search_call","id":"fs_1"}]`)}, `unsupported native item type "file_search_call"`},
 		{"annotations", []model.Message{responsesHistory(`[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[{"type":"url_citation"}]}]}]`)}, "annotations"},
 	}
 	for _, tt := range tests {

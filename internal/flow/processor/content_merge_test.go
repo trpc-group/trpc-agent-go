@@ -298,6 +298,60 @@ func Test_rearrangeLatestFuncResp_NoMatchingCall_ReturnsOriginal(t *testing.T) {
 	assert.Equal(t, "x", out[1].GetToolResultIDs()[0])
 }
 
+func TestToolResultUserMessagesKeepTheirReceipt(t *testing.T) {
+	processor := NewContentRequestProcessor()
+	assistant := event.Event{Response: &model.Response{Choices: []model.Choice{{
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{{ID: "first"}, {ID: "second"}},
+		},
+	}}}}
+	first := model.Message{Role: model.RoleTool, ToolID: "first", Content: "first result"}
+	second := model.Message{Role: model.RoleTool, ToolID: "second", Content: "second result"}
+	unmatched := model.Message{Role: model.RoleUser, ToolID: "second"}
+	unmatched.AddImageURL("https://example.test/unmatched.png", "")
+	attached := model.Message{Role: model.RoleUser}
+	attached.AddImageURL("https://example.test/second.png", "")
+
+	events := []event.Event{
+		assistant,
+		{Response: &model.Response{Choices: []model.Choice{{Message: first}, {Message: unmatched}}}},
+		{Response: &model.Response{Choices: []model.Choice{{Message: second}, {Message: attached}}}},
+	}
+	projected := processor.rearrangeAsyncFuncRespHist(processor.rearrangeLatestFuncResp(events))
+	require.Len(t, projected, 2)
+	require.Equal(t, []model.Choice{{Message: first}, {Message: second}, {Message: attached}}, projected[1].Choices)
+	require.Equal(t, []model.Choice{{Message: first}, {Message: unmatched}}, events[1].Choices)
+}
+
+func TestToolResultAttachmentsPreserveSourceEvents(t *testing.T) {
+	p := NewContentRequestProcessor()
+	call := event.Event{Response: &model.Response{Choices: []model.Choice{{
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{{ID: "a"}, {ID: "b"}},
+		},
+	}}}}
+	result := func(index int, id string) event.Event {
+		image := model.Message{Role: model.RoleUser}
+		image.AddImageURL("https://example.test/"+id+".png", "")
+		return event.Event{ID: "result-" + id, Response: &model.Response{Choices: []model.Choice{
+			{Index: index, Message: model.Message{Role: model.RoleTool, ToolID: id, Content: id}},
+			{Index: index, Message: image},
+		}}}
+	}
+	a, b := result(0, "a"), result(1, "b")
+	toolresultround.Mark(&b, true)
+	toolresultround.Mark(&a, false)
+
+	sources := make(choiceSourceEventIDs)
+	events := p.rearrangeLatestFuncRespWithSources([]event.Event{call, b, a}, sources)
+	projected := p.rearrangeAsyncFuncRespHistWithSources(events, sources)
+	require.Len(t, projected, 2)
+	require.Equal(t, []model.Choice{a.Choices[0], b.Choices[0], a.Choices[1], b.Choices[1]}, projected[1].Choices)
+	require.Equal(t, []string{a.ID, b.ID, a.ID, b.ID}, sources[projected[1].Response])
+}
+
 func Test_rearrangeLatestFuncResp_LatestNotToolResult_ReturnsOriginal(t *testing.T) {
 	p := NewContentRequestProcessor()
 

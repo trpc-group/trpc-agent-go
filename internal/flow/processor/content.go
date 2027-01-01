@@ -843,6 +843,7 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		messages,
 		messageStart,
 		summaryText,
+		summaryCutoff,
 		p.SessionSummaryInjectionMode == SessionSummaryInjectionUser,
 	)
 	return len(messages) == 0, view
@@ -854,6 +855,7 @@ func modelVisibleHistoryView(
 	appended []model.Message,
 	messageStart int,
 	previousSummary string,
+	cutoff summaryHistoryCutoff,
 	previousSummaryInItems bool,
 ) *summaryview.View {
 	if invocation == nil || invocation.Session == nil || len(history.items) == 0 {
@@ -888,6 +890,7 @@ func modelVisibleHistoryView(
 		Items:                  items,
 		PreviousSummary:        previousSummary,
 		PreviousSummaryInItems: summaryMergedIntoItems,
+		PreviousBoundary:       summaryview.Boundary{EventID: cutoff.lastEventID, Timestamp: cutoff.at},
 	}
 }
 
@@ -1635,11 +1638,7 @@ func (p *ContentRequestProcessor) getIncrementHistoryAfterCutoff(
 
 	// Apply MaxHistoryRuns limit when AddSessionSummary is false.
 	if !p.AddSessionSummary && p.MaxHistoryRuns > 0 {
-		startIdx := maxHistoryRunsStartIndex(
-			history.messages,
-			p.MaxHistoryRuns,
-		)
-		startIdx = pendingNativeToolRoundStart(history.messages, startIdx)
+		startIdx := projectedHistoryStartIndex(history, inv, p.MaxHistoryRuns)
 		if len(history.items) == len(history.messages) {
 			history.items = history.items[startIdx:]
 		}
@@ -1944,11 +1943,17 @@ func (p *ContentRequestProcessor) projectHistoryAcrossSummaryCutoff(
 			}
 			if userEvt, ok := coveredUsers[key]; ok &&
 				(role == model.RoleAssistant || role == model.RoleTool) {
+				before := len(history.items)
 				appendEvent(
 					userEvt,
 					summaryview.Boundary{},
 					mergeNextUser,
 				)
+				// Only a standalone restored user is disposable for summary
+				// recovery. A merge may also carry unsummarized content.
+				if len(history.items) == before+1 && history.items[before].Message.Role == model.RoleUser {
+					history.items[before].CoveredUserAnchor = true
+				}
 				mergeNextUser = false
 			}
 		}
@@ -2028,6 +2033,7 @@ func mergeLastProjectedUser(
 	}
 	last.ContentParts = append(last.ContentParts, next.ContentParts...)
 	item := &history.items[lastIndex]
+	item.CoveredUserAnchor = false
 	item.Message = *last
 	item.EffectiveEvent = effectiveEventForMessage(
 		item.EffectiveEvent,
@@ -2087,8 +2093,10 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 	for i := range history.items {
 		item := history.items[i]
 		msg := item.Message
+		// A tool attachment can share the context prefix with an agent reply.
 		if msg.Role != model.RoleUser ||
-			!strings.HasPrefix(msg.Content, contextPrefix) {
+			!strings.HasPrefix(msg.Content, contextPrefix) ||
+			toolResultUserStart(history, i) >= 0 {
 			appendCurrent()
 			merged.messages = append(merged.messages, msg)
 			merged.items = append(merged.items, item)
@@ -2099,6 +2107,7 @@ func (p *ContentRequestProcessor) mergeProjectedUserMessages(
 			current = &cloned
 			continue
 		}
+		current.CoveredUserAnchor = false
 		if msg.Content != "" {
 			if current.Message.Content == "" {
 				current.Message.Content = msg.Content
@@ -2697,17 +2706,37 @@ func fileNameFromArtifactRef(fileID string) string {
 	return base
 }
 
-// maxHistoryRunsStartIndex returns the first retained message when trimming to
-// at most maxRuns entries from the tail.
-// If the trim boundary falls on a tool-result message whose corresponding
-// tool_use was truncated, the boundary is advanced past any such orphaned
-// results to prevent API 400 "unexpected tool_use_id" errors.
-func maxHistoryRunsStartIndex(messages []model.Message, maxRuns int) int {
-	if len(messages) <= maxRuns {
-		return 0
+// historyWindow counts each current-request tool receipt together with its
+// attachments, even if another tool round follows. The end excludes trailing
+// attachments so the pending round checks see the receipts at the tail.
+func historyWindow(history projectedHistory, inv *agent.Invocation, maxRuns int) (start, end int) {
+	end = len(history.messages)
+	start = end - maxRuns
+	for i := end - 1; start > 0 && i >= start; i-- {
+		if history.messages[i].Role != model.RoleUser {
+			continue
+		}
+		if len(history.items) != len(history.messages) ||
+			isPreviousToolTranscriptEvent(history.items[i].EffectiveEvent, inv) {
+			break
+		}
+		first := toolResultUserStart(history, i)
+		if first < 0 {
+			// Another agent's reply can be user context within the same request.
+			continue
+		}
+		if i == len(history.messages)-1 {
+			end = first
+		}
+		start -= i - first + 1
+		i = first
 	}
-	startIdx := len(messages) - maxRuns
+	return max(0, start), end
+}
 
+// skipOrphanedToolResults advances the window past receipts whose calls were
+// truncated, preventing API 400 "unexpected tool_use_id" errors.
+func skipOrphanedToolResults(messages []model.Message, startIdx int) int {
 	// Only scan the truncated prefix when the boundary actually falls on a
 	// tool-result message; otherwise there's nothing to skip.
 	if messages[startIdx].Role != model.RoleTool || messages[startIdx].ToolID == "" {
@@ -2739,6 +2768,57 @@ func maxHistoryRunsStartIndex(messages []model.Message, maxRuns int) int {
 	}
 
 	return startIdx
+}
+
+func projectedHistoryStartIndex(history projectedHistory, inv *agent.Invocation, maxRuns int) int {
+	startIdx, end := historyWindow(history, inv, maxRuns)
+	if startIdx == 0 {
+		return 0
+	}
+	messages := history.messages[:end]
+	startIdx = skipOrphanedToolResults(messages, startIdx)
+	if end < len(history.messages) && startIdx == end {
+		// Even a window smaller than the round must retain the call with its
+		// receipts. The next model request still needs to consume the result.
+		i := len(messages) - 1
+		for i >= 0 && messages[i].Role == model.RoleTool {
+			i--
+		}
+		if i >= 0 && messages[i].Role == model.RoleAssistant && len(messages[i].ToolCalls) > 0 {
+			return i
+		}
+	}
+	if toolResultUserStart(history, startIdx) >= 0 {
+		resultEventID := history.items[startIdx].EffectiveEvent.ID
+		for startIdx < len(messages) && messages[startIdx].Role == model.RoleUser &&
+			history.items[startIdx].EffectiveEvent.ID == resultEventID {
+			startIdx++
+		}
+	}
+	return pendingNativeToolRoundStart(messages, startIdx)
+}
+
+// toolResultUserStart returns the start of the user attachments following
+// receipts from the same projected event, or -1 for an ordinary message.
+func toolResultUserStart(history projectedHistory, index int) int {
+	if index < 1 || index >= len(history.messages) ||
+		len(history.items) != len(history.messages) || history.messages[index].Role != model.RoleUser {
+		return -1
+	}
+	resultEventID := history.items[index].EffectiveEvent.ID
+	if resultEventID == "" {
+		return -1
+	}
+	for first := index; first > 0 && history.items[first-1].EffectiveEvent.ID == resultEventID; first-- {
+		switch history.messages[first-1].Role {
+		case model.RoleTool:
+			return first
+		case model.RoleUser:
+		default:
+			return -1
+		}
+	}
+	return -1
 }
 
 // pendingNativeToolRoundStart moves a history limit back to the latest native
@@ -3978,7 +4058,8 @@ func hasNonToolPayload(msg model.Message) bool {
 	return msg.Content != "" || len(msg.ContentParts) > 0
 }
 
-// rearrangeEventsForLatestFunctionResponse rearranges the events for the latest function_response.
+// rearrangeLatestFuncResp moves the latest tool results next to their call.
+// Rounds with attachments keep their result event boundaries until matching.
 func (p *ContentRequestProcessor) rearrangeLatestFuncResp(
 	events []event.Event,
 ) []event.Event {
@@ -3999,7 +4080,7 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 		return events
 	}
 
-	functionResponseIDs := lastEvent.GetToolResultIDs()
+	functionResponseIDs := toolReceiptIDs(lastEvent.Choices)
 	if len(functionResponseIDs) == 0 {
 		return events
 	}
@@ -4039,7 +4120,7 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	for i := functionCallEventIdx + 1; i < len(events); i++ {
 		evt := &events[i]
 		if evt.IsToolResultResponse() {
-			responseIDs := toMap(evt.GetToolResultIDs())
+			responseIDs := toMap(toolReceiptIDs(evt.Choices))
 			for _, callID := range functionCallIDs {
 				if responseIDs[callID] {
 					functionResponseEvents = append(functionResponseEvents, *evt)
@@ -4053,11 +4134,13 @@ func (p *ContentRequestProcessor) rearrangeLatestFuncRespWithSources(
 	resultEvents := make([]event.Event, functionCallEventIdx+1)
 	copy(resultEvents, events[:functionCallEventIdx+1])
 
+	if hasToolResultUserChoices(functionResponseEvents) {
+		return append(resultEvents, functionResponseEvents...)
+	}
 	if len(functionResponseEvents) > 0 {
 		mergedEvent := p.mergeFunctionResponseEventsWithSources(functionResponseEvents, sources)
 		resultEvents = append(resultEvents, mergedEvent)
 	}
-
 	return resultEvents
 }
 
@@ -4116,32 +4199,23 @@ func (p *ContentRequestProcessor) rearrangeAsyncFuncRespHistWithSources(
 
 			if len(responseMatches) == 0 {
 				continue
-			} else if len(responseMatches) == 1 {
-				responseEvent := filterToolResponseEvent(events, responseMatches[0], sources)
-				if perToolCallResultRound {
-					responseEvent = orderToolResultChoicesByCallOrder(
-						responseEvent,
-						callIDs,
-						sources,
-					)
-				}
-				resultEvents = append(resultEvents, responseEvent)
+			}
+			var responseEvent event.Event
+			if len(responseMatches) == 1 {
+				responseEvent = filterToolResponseEvent(events, responseMatches[0], sources)
 			} else {
 				// Merge multiple async function responses.
 				var responseEvents []event.Event
 				for _, match := range responseMatches {
 					responseEvents = append(responseEvents, filterToolResponseEvent(events, match, sources))
 				}
-				mergedEvent := p.mergeFunctionResponseEventsWithSources(responseEvents, sources)
-				if perToolCallResultRound {
-					mergedEvent = orderToolResultChoicesByCallOrder(
-						mergedEvent,
-						callIDs,
-						sources,
-					)
-				}
-				resultEvents = append(resultEvents, mergedEvent)
+				responseEvent = p.mergeFunctionResponseEventsWithSources(responseEvents, sources)
 			}
+			var order []string
+			if perToolCallResultRound {
+				order = callIDs
+			}
+			resultEvents = append(resultEvents, orderToolResultChoices(responseEvent, order, sources))
 		} else {
 			resultEvents = append(resultEvents, evt)
 		}
@@ -4177,6 +4251,11 @@ func nativeToolResponseEvents(
 		var keep []int
 		for j, choice := range evt.Response.Choices {
 			native, matched := nativeChoices[i][j]
+			// Native calls carry images on the receipts themselves. A callback's
+			// user attachment would split the sequence of native tool results.
+			if native && choice.Message.Role == model.RoleUser {
+				continue
+			}
 			if native || (!matched && (choice.Message.ProviderData != nil || choice.Delta.ProviderData != nil)) {
 				keep = append(keep, j)
 			}
@@ -4237,24 +4316,27 @@ func sameToolResultRound(callEvent, candidate event.Event) bool {
 		callEvent.RequestID == candidate.RequestID
 }
 
-// orderToolResultChoicesByCallOrder projects tool-result choices in the order
-// declared by the assistant, independently of the order in which tools
-// finished. Choices outside the round, if any, remain at the end in their
-// original order.
-func orderToolResultChoicesByCallOrder(
+// orderToolResultChoices keeps all tool receipts contiguous before user
+// attachments. Per-call result events also need to be ordered by the call list.
+func orderToolResultChoices(
 	evt event.Event,
 	callIDs []string,
 	sources choiceSourceEventIDs,
 ) event.Event {
-	if evt.Response == nil || len(evt.Response.Choices) < 2 || len(callIDs) < 2 {
+	if evt.Response == nil || len(evt.Response.Choices) < 2 {
 		return evt
 	}
 
-	orderByID := make(map[string]int, len(callIDs))
-	for i, callID := range callIDs {
-		if _, exists := orderByID[callID]; !exists {
-			orderByID[callID] = i
+	var orderByID map[string]int
+	if len(callIDs) > 1 {
+		orderByID = make(map[string]int, len(callIDs))
+		for index, callID := range callIDs {
+			if _, exists := orderByID[callID]; !exists {
+				orderByID[callID] = index
+			}
 		}
+	} else if !hasInterleavedToolResultUsers(evt.Response.Choices) {
+		return evt
 	}
 
 	origResp := evt.Response
@@ -4295,6 +4377,13 @@ func compareToolResultChoiceOrder(
 	left, right model.Choice,
 	orderByID map[string]int,
 ) bool {
+	leftUser, rightUser := left.Message.Role == model.RoleUser, right.Message.Role == model.RoleUser
+	if leftUser != rightUser {
+		return !leftUser
+	}
+	if leftUser {
+		return orderByID != nil && left.Index < right.Index
+	}
 	leftOrder, leftKnown := orderByID[toolResponseIDFromChoice(left)]
 	rightOrder, rightKnown := orderByID[toolResponseIDFromChoice(right)]
 	if leftKnown != rightKnown {
@@ -4304,6 +4393,18 @@ func compareToolResultChoiceOrder(
 		return false
 	}
 	return leftOrder < rightOrder
+}
+
+func hasInterleavedToolResultUsers(choices []model.Choice) bool {
+	seenUser := false
+	for index := range choices {
+		if choices[index].Message.Role == model.RoleUser {
+			seenUser = true
+		} else if seenUser {
+			return true
+		}
+	}
+	return false
 }
 
 type pendingToolCallRound struct {
@@ -4351,6 +4452,7 @@ func toolResponseMatchesByCallEventFiltered(
 		if !evt.IsToolResultResponse() {
 			continue
 		}
+		userChoices := toolResultUserChoicesByReceipt(evt.Response.Choices)
 		for choiceIndex, choice := range evt.Response.Choices {
 			responseID := toolResponseIDFromChoice(choice)
 			if responseID == "" {
@@ -4363,6 +4465,7 @@ func toolResponseMatchesByCallEventFiltered(
 			if callIndex >= 0 {
 				responseMatchesByCallEvent[callIndex] = appendToolResponseChoice(
 					responseMatchesByCallEvent[callIndex], i, choiceIndex,
+					userChoices[choiceIndex],
 				)
 			}
 		}
@@ -4419,30 +4522,115 @@ func takePendingToolCallRound(rounds []pendingToolCallRound, responseID string) 
 	return -1
 }
 
+// toolResultUserChoicesByReceipt associates callback messages in the same
+// event. Callback choices for one invocation of a tool share a choice index.
+// An attachment may omit its tool ID when that index identifies one receipt.
+func toolResultUserChoicesByReceipt(choices []model.Choice) map[int][]int {
+	if len(choices) < 2 {
+		return nil
+	}
+	var users []int
+	for index := range choices {
+		msg := &choices[index].Message
+		if msg.Role == model.RoleUser && hasNonToolPayload(*msg) {
+			users = append(users, index)
+		}
+	}
+	if len(users) == 0 {
+		return nil
+	}
+	type receiptKey struct {
+		index  int
+		toolID string
+	}
+	receipts := make(map[receiptKey]int)
+	for index := range choices {
+		msg := &choices[index].Message
+		if msg.Role != model.RoleTool || msg.ToolID == "" {
+			continue
+		}
+		for _, id := range [...]string{msg.ToolID, ""} {
+			key := receiptKey{index: choices[index].Index, toolID: id}
+			if _, exists := receipts[key]; exists {
+				receipts[key] = -1
+			} else {
+				receipts[key] = index
+			}
+		}
+	}
+	var attached map[int][]int
+	for _, index := range users {
+		key := receiptKey{index: choices[index].Index, toolID: choices[index].Message.ToolID}
+		if receipt, ok := receipts[key]; ok && receipt >= 0 {
+			if attached == nil {
+				attached = make(map[int][]int)
+			}
+			attached[receipt] = append(attached[receipt], index)
+		}
+	}
+	return attached
+}
+
 func toolResponseIDFromChoice(choice model.Choice) string {
+	if choice.Message.Role == model.RoleUser {
+		return ""
+	}
 	if choice.Message.ToolID != "" {
 		return choice.Message.ToolID
+	}
+	if choice.Delta.Role == model.RoleUser {
+		return ""
 	}
 	return choice.Delta.ToolID
 }
 
-// appendToolResponseChoice records one matching choice while coalescing choices
-// from the same response event into one match.
+func toolReceiptIDs(choices []model.Choice) []string {
+	ids := make([]string, 0, len(choices))
+	for index := range choices {
+		choice := &choices[index]
+		if choice.Message.Role != model.RoleUser && choice.Message.ToolID != "" {
+			ids = append(ids, choice.Message.ToolID)
+		}
+		if choice.Delta.Role != model.RoleUser && choice.Delta.ToolID != "" {
+			ids = append(ids, choice.Delta.ToolID)
+		}
+	}
+	return ids
+}
+
+func hasToolResultUserChoices(events []event.Event) bool {
+	for i := range events {
+		if events[i].Response == nil {
+			continue
+		}
+		for j := range events[i].Choices {
+			if events[i].Choices[j].Message.Role == model.RoleUser {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// appendToolResponseChoice records a matched receipt and its attachments while
+// coalescing choices from the same response event.
 func appendToolResponseChoice(
 	matches []matchedToolResponseEvent,
 	eventIndex int,
 	choiceIndex int,
+	userChoices []int,
 ) []matchedToolResponseEvent {
 	for i := range matches {
 		if matches[i].eventIndex != eventIndex {
 			continue
 		}
 		matches[i].choiceIndices = append(matches[i].choiceIndices, choiceIndex)
+		matches[i].choiceIndices = append(matches[i].choiceIndices, userChoices...)
 		return matches
 	}
 	return append(matches, matchedToolResponseEvent{
 		eventIndex:    eventIndex,
-		choiceIndices: []int{choiceIndex},
+		choiceIndices: append([]int{choiceIndex}, userChoices...),
 	})
 }
 
@@ -4482,7 +4670,7 @@ func filterToolResponseEvent(
 	return evt
 }
 
-// mergeFunctionResponseEvents merges a list of function_response events into one event.
+// mergeFunctionResponseEvents merges the result events of one tool round.
 func (p *ContentRequestProcessor) mergeFunctionResponseEvents(
 	functionResponseEvents []event.Event,
 ) event.Event {
@@ -4500,10 +4688,12 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
 	// Start with the first event as base.
 	mergedEvent := functionResponseEvents[0]
 
-	// Collect all tool response messages, preserving each individual ToolID.
 	var allChoices []model.Choice
 	var choiceSources []string
 	var baseResponse *model.Response
+	// A round with matched attachments must keep every receipt, including
+	// empty ones delivered in separate per-call events.
+	hasAttachments := hasToolResultUserChoices(functionResponseEvents)
 	for _, evt := range functionResponseEvents {
 		if evt.Response == nil {
 			continue
@@ -4516,7 +4706,9 @@ func (p *ContentRequestProcessor) mergeFunctionResponseEventsWithSources(
 			if message.ToolID == "" {
 				message = choice.Delta
 			}
-			if message.ToolID != "" && model.HasPayload(message) {
+			keepReceipt := hasAttachments && message.Role == model.RoleTool
+			if choice.Message.Role == model.RoleUser ||
+				(message.ToolID != "" && (keepReceipt || model.HasPayload(message))) {
 				allChoices = append(allChoices, choice)
 				if sources != nil {
 					choiceSources = append(choiceSources, sources.eventID(evt, choiceIndex))

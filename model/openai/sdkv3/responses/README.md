@@ -64,54 +64,181 @@ recovery contract.
   parameters. Tool declarations are sent as non-strict function schemas.
 - Local function outputs containing text and images through explicit
   `RoleTool.ContentParts`; text-only tool outputs keep their string format.
-- Streaming text, refusal, and reasoning previews, followed by one
-  authoritative completed response. Tool calls are exposed only in that
-  response. After a successful terminal with non-empty output, the adapter
-  prefers the ordered `response.output_item.done` sequence if it contains a
-  function call, passes validation, and accounts for all terminal items other
-  than `function_call` in order. Otherwise it uses valid terminal output.
-  Each selected call must be complete, but not every preview needs a done
-  event. If A has a done event, B has only an argument delta, and the terminal
-  lists both, only A runs, with its done arguments. If the done calls are
-  `[A, B]` and the terminal lists `[B, C]`, the adapter selects `[A, B]`. It
-  never merges the lists or takes arguments from the other batch.
-  An unregistered function or namespace does not trigger a switch to the
-  terminal. The executor reports the missing tool under the original
-  `call_id`. A namespace that collides with an existing literal execution
-  key is ambiguous.
-  For streamed function calls, debug logs distinguish a terminal selection
-  due to ambiguous positions from a done selection that skips observed
-  indexed slots without a done event.
-  If output is omitted or empty, the adapter can use complete
-  `response.output_item.done` items **after** successful completion. For this
-  empty-output fallback, indexed items must cover every observed slot
-  contiguously from zero, with no duplicate done slot. When all done items
-  omit their index, wire order is used. An unindexed preview must identify
-  its item; an unmatched preview, a missing done, or mixed indexed/unindexed
-  ordering prevents this fallback. Previews are never stitched into executable
-  calls or final text. An empty completion with no observed output remains valid.
-  A `response.completed` event with a nonblank string response ID can omit
-  the response's status. This does not affect output selection or the
-  validation of an empty output. An explicit status other than `completed`
-  (including `null`) or non-null error or incomplete details prevents
-  completion. If supplied, `output` must be an array. For a complete assistant
-  message selected from the done sequence, an omitted item status is filled
-  as `completed` for native replay. This applies to empty-output recovery and
-  to otherwise identical message copies when choosing a staged call batch.
-  In that comparison, the terminal copy may also omit item status. Explicit
-  values are not rewritten, and messages taken from terminal output still
-  require a completed item status.
+- Streaming text, refusal, and reasoning deltas are previews. The adapter
+  collects output items, including unknown types, from
+  `response.output_item.done` events in arrival order. A valid
+  `response.completed` releases the result. Only then can Runner execute tools.
+- A missing item does not block a completed call. If A has a done event and
+  B has only an argument delta, only A runs, even when the terminal output
+  lists both, is empty, or is omitted. Output indices can have gaps.
+  The adapter skips done items when `type`, `id`, `call_id`, and `name`
+  are all empty or absent. It also skips a streamed `function_call` if
+  its `call_id` is missing, `null`, or a non-string value.
+  Each retained item must pass validation.
+  A blank or duplicate call ID still fails the whole turn.
+  An unregistered tool gets a missing-tool result under its original
+  `call_id`. A namespace that collides with a literal tool name is ambiguous.
+- The adapter ignores the `output` field of `response.completed`, including
+  `null` and unsupported items. Without done events, a successful stream
+  can yield an empty answer and no calls even after visible text previews.
+  Non-streaming requests still use the response output.
+- A `response.completed` event with a nonblank string ID can omit the
+  response status. An explicit status other than `completed` (including
+  `null`), an error, or incomplete details prevent completion. An otherwise
+  complete assistant message from a done event may omit its status. The
+  adapter records that status as `completed` for native replay.
 - API errors and incomplete/failed/cancelled responses produce error responses.
-  Malformed streams and EOF without a terminal response are errors. Cancelling
+  Read failures and EOF before a terminal event are errors. Cancelling
   the request context closes the stream without committing partial calls.
 
-Only `message`, `reasoning`, `function_call`, `tool_search_call`, and
-`tool_search_output` output item types are supported; the tool search items
-are described in [Tool search](#tool-search). Unknown output types fail
-explicitly, including hosted-tool calls. Audio/video input, other hosted tools,
-background execution, approval interactions, `conversation`,
-`previous_response_id`, and provider compaction are outside this initial
-contract. Unsupported Chat-specific parameters fail validation.
+The adapter handles `message`, `reasoning`, `function_call`, [web search](#web-search)
+and [tool search](#tool-search). It also [retains unknown output items](#replaying-provider-records)
+for native replay. Audio/video input, other hosted tool integrations, background execution,
+approval interactions, `conversation`, `previous_response_id`, and provider compaction
+are outside this contract. Unsupported Chat-specific parameters fail validation.
+
+### Invalid function arguments
+
+A completed native `function_call` must have a name, a call ID and a string
+`arguments` field. If that string does not contain a JSON object, the adapter
+still returns the complete response, including its text and sibling calls.
+
+LLMAgent and the graph tools node validate arguments only for calls admitted
+for local execution. If validation fails, they skip the tool and its callbacks
+and return a tool result under the original call ID explaining why the tool
+did not run. Other calls can proceed, and the model can send a corrected call
+in a later step.
+
+If an LLMAgent execution filter (`agent.WithToolExecutionFilter`) defers a
+call, the caller supplies the result. The graph tools node rejects unregistered
+tools before checking their arguments. Neither path produces a tool result
+for invalid arguments.
+Direct model consumers must validate arguments before execution.
+
+Native Responses history replays the **original string** with its tool result.
+It is not replaced with `{}` or heuristically repaired. A compatible endpoint
+may still reject that history. Conversion to Chat Completions or Gemini
+remains strict and reports the offending call instead of inventing arguments.
+Manually imported non-native history keeps its existing validation.
+
+## Web search
+
+Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
+provider search the web. The zero value declares only `{"type":"web_search"}`.
+The provider executes the search. It requires no local tool registration,
+callback, or `function_call_output`. [Tool search](#tool-search) discovers
+local tools and can be enabled independently on the same model.
+
+```go
+llm := responses.New("gpt-5.4",
+    responses.WithHostedTools(responses.WebSearch{
+        Filters: &responses.WebSearchFilters{AllowedDomains: []string{"go.dev"}},
+        SearchContextSize: "low",
+    }),
+)
+```
+
+- `Filters` accepts `AllowedDomains` and `BlockedDomains`. Omit the URL scheme.
+  `UserLocation` supplies an approximate location. Leave `ExternalWebAccess`
+  nil for the provider default, or pass a pointer to false for cache-only search.
+- `WebSearch.ExtraFields` supplies additional JSON keys on the tool itself.
+  `WithExtraFields` sets request fields. For example, use
+  `"tool_choice": map[string]any{"type": "web_search"}` in request extra fields
+  to require a web search for that request. A model-level choice applies to
+  each ordinary step. The provider validates values such as `SearchContextSize`.
+- A cache-safe summary fork keeps the parent's tool declarations for prefix
+  caching and sets `tool_choice` to `"none"` to override forced searches.
+  If the summarizer drops tools to fit its input budget, the adapter also
+  omits hosted tools. Standalone summaries, including retries after context
+  overflow, and tool-free finalization omit top-level `tools`. If replayed
+  history still declares tools, the adapter sends `tool_choice: "none"`.
+- Disabling calls still leaves the retained declarations in the model input.
+  The summarizer estimates request tools before the adapter adds hosted tools.
+  Their token cost varies by model and endpoint. If needed, lower
+  `summary.WithRequestInputTokenBudget` to leave room for that cost.
+- The provider may use search queries derived from the conversation. Local
+  function permissions and callbacks do not intercept hosted searches.
+  Select a model without web search for runs that must not offer it.
+
+Streaming and non-streaming completions retain the ordered `web_search_call`
+items and `url_citation` annotations in `Message.ProviderData.Payload`.
+The adapter preserves the provider's search status, including `searching`
+or `in_progress` in a completed response. It replays the search items and
+citations with the original reasoning and answer even when a later
+request no longer offers web search. Use a root framework version whose
+Responses history reader recognizes `web_search_call` before deploying the adapter.
+
+The [chat example](../../../../examples/openairesponses/chat/main.go) decodes
+the payload as the SDK's output item array. Display citations as prominent,
+clickable links in the corresponding text. Their offsets refer to the original
+text, so avoid applying them to a rewritten answer. To also request the sources
+consulted during a search, set
+`responses.WithExtraFields(map[string]any{"include": []string{"web_search_call.action.sources"}})`.
+These sources can include pages the answer did not cite.
+See the [OpenAI web search guide](https://developers.openai.com/api/docs/guides/tools-web-search).
+
+## Choosing a subset of tools
+
+If an agent has both `lookup_invoice` and `submit_expense`, a read-only step
+can limit the model to `lookup_invoice` while sending both definitions.
+Keeping the definitions stable can help with
+[prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
+
+```go
+choice := map[string]any{
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": []map[string]any{
+        {"type": "function", "name": "lookup_invoice"},
+    },
+}
+events, err := r.Run(ctx, userID, sessionID, message,
+    agent.WithModelRequestExtraFields(map[string]any{"tool_choice": choice}),
+)
+```
+
+`responses.WithExtraFields` sets a model default. The run option above uses
+the `trpc.group/trpc-go/trpc-agent-go/agent` package and applies to each model
+call in the run. To change one call, replace the entire `tool_choice` value
+in a `BeforeModel` callback. Editing a nested map can affect other calls.
+
+For example, register these callbacks with `llmagent.WithModelCallbacks(callbacks)`.
+The application supplies `readyToAnswer` to decide when to stop calling tools.
+
+```go
+callbacks := model.NewCallbacks().RegisterBeforeModel(
+    func(ctx context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+        if readyToAnswer(ctx) {
+            if args.Request.ExtraFields == nil {
+                args.Request.ExtraFields = make(map[string]any)
+            }
+            args.Request.ExtraFields["tool_choice"] = "none"
+        }
+        return nil, nil
+    },
+)
+```
+
+- `"auto"` inside `allowed_tools` lets the model answer directly or call a
+  listed tool. `"required"` requires at least one call from the list on
+  **each** request that carries it. Set `"tool_choice": "none"` to turn off
+  tool use for one request while retaining the declarations.
+- Supply a nonempty `[]map[string]any` or JSON-decoded `[]any` of objects.
+  Each reference needs a nonempty `type`, and functions need a nonempty
+  `name`. The adapter preserves other reference fields. The endpoint decides
+  which references are callable. A reference does not register a tool, add
+  hosted-tool support, hide definitions, or check execution permissions.
+  Use a tool permission policy to enforce local authorization.
+- An exact request `tool_choice` replaces the model choice, including legacy
+  dotted paths. Dotted paths alone still work. Changing `tool_choice.type`
+  starts a new choice without fields from the previous type. Combining the
+  exact key and subpaths at the same level fails before HTTP. Model defaults
+  must be valid even when a request overrides them.
+- During call-limit finalization, the adapter removes top-level tools and
+  overrides any forced choice. It keeps the original history. If
+  `additional_tools`, `tool_search_output`, or a `configuration_update`
+  with `tools.add` or `tools.replace` supplies tools, the adapter sets
+  `tool_choice` to `"none"` for this request. Otherwise it omits that field.
 
 ## Tool search
 
@@ -235,7 +362,8 @@ top-level function name fails the request. After an `AfterModel` payload edit,
 the flow uses `ProjectProviderDataWithRequest` to resolve namespaced calls
 against the request's tool bindings, including original-name ToolSets. An edit
 to function arguments preserves the executor selected for that call ID,
-namespace, and function name. If a callback introduces a call such as
+namespace, and function name. See [Editing native output](#editing-native-output)
+for argument validation after callbacks. If a callback introduces a call such as
 `weather.weather` that could select two executors, reprojection reports
 ambiguity before execution. To explicitly select a top-level function, use
 its name with an empty namespace. Direct
@@ -595,28 +723,70 @@ These three cases have different contracts:
   are sent unchanged with that native item on the next request. Treat them as
   opaque provider state; this adapter does not interpret them.
 - Keepalives and unknown SSE event extensions are ignored by model projection
-  and cannot commit content, tool calls, or ProviderData. Only
-  a successful `response.completed` event with fully
-  validated supported output commits a response. EOF after unknown events is an
-  error.
-- An unknown output-item type or nested message content-part type is a schema
-  addition, not an unknown field. The adapter rejects the completion
-  explicitly rather than dropping the item or treating it as executable
-  output. Add adapter support before relying on a new item or content type.
+  and cannot commit content, tool calls, or ProviderData. The adapter uses
+  the JSON `type` in `data:`, not the SSE `event:` name. If decoding fails
+  (even for plain text under `event: error`), it logs a debug diagnostic
+  without the payload and skips the frame. A damaged frame can therefore
+  lose text or a tool call. Other complete calls can still run. An empty
+  success does not trigger failover.
+  Decoded failures such as `error` and `response.failed` stop the stream,
+  as do decoded events missing `type` and stream read errors. EOF before
+  a terminal event is an error.
+- Unrecognized top-level output items are preserved automatically. The
+  adapter still validates message content, reasoning, function calls and
+  tool search items. Unknown content parts inside a message still fail.
+
+### Replaying provider records
+
+If a provider returns a `vendor_lookup_call` followed by an answer, the
+adapter keeps both items in order in `Message.ProviderData`. The next
+Responses request includes both items in `input`. No option or local tool
+registration is needed. Only the answer contributes to visible text.
+
+This applies even if the SDK has no type for the record. The adapter preserves
+its JSON without interpreting its status, arguments or execution fields.
+A response containing only such items can finish with no visible text.
+
+The adapter does not run local tools or grant approval based on an unknown
+item. If a provider returns a `computer_call_output` with
+`acknowledged_safety_checks`, the adapter replays the check IDs without
+verifying who acknowledged them. The receiving endpoint may treat those
+IDs as confirmation from your application.
+
+Automatic replay assumes you trust both the provider that supplied the record
+and the receiving endpoint. If your application handles approvals or other
+client actions, you can inspect `Message.ProviderData.Payload` in an
+[`AfterModel` callback](#native-history-and-ownership) before the framework
+saves the response.
+
+In a stream, each record needs its own `response.output_item.done` event.
+If only the answer has a done event and `vendor_lookup_call` appears only in
+the `output` of `response.completed`, the next request replays just the answer.
+For gateways that send records only in the final response, use non-streaming
+mode so the adapter reads the full `output` array.
+
+The adapter also replays an `item_reference` such as
+`{"type":"item_reference","id":"msg_saved"}` in its original position.
+The adapter leaves resolution to the receiving endpoint.
+
+Each retained item needs one lowercase `type` key with a nonblank string
+value. Duplicate keys or case variants of that top-level field are rejected
+so projection and replay agree on the item type. The adapter rejects
+`function_call_output` and `mcp_approval_response` in model output because
+the application supplies local function results and approval decisions.
+If the next endpoint rejects a replayed record, its error is returned to the
+caller. Other protocols keep their own conversion checks. Older readers may
+reject newer history. Consider session retention and the receiving endpoint
+when records contain sensitive data or large results.
 
 ## Native history and ownership
 
-For streaming reasoning, a valid `response.output_item.done` item may contain
-the encrypted state needed for replay. When its ID identifies one encrypted
-done item and one completed reasoning item, the adapter uses the whole done
-item in that position for both the reasoning summary and native history.
-For repeated IDs, every encrypted done item must have a distinct, nonnegative
-output index, and those positions must exactly match the completed positions
-for that ID. If they do not, the adapter keeps all completed items for that ID.
-When the positions align, each done item is used only if its other fields match
-the completed item at that position, excluding `encrypted_content`.
+For streaming replay, the provider must send encrypted reasoning in
+`response.output_item.done`. The adapter preserves each reasoning item
+as received, even if IDs repeat. It never adds or replaces encrypted
+content from the terminal `output`.
 
-Each completed response stores its entire ordered output array, including
+Each completed response stores the selected output items in order, including
 opaque encrypted reasoning, annotations, item IDs, and message phase, in
 `Message.ProviderData`. The adapter never synthesizes reasoning IDs, native items,
 or tool calls from streamed deltas or a reasoning summary. It explicitly
@@ -704,9 +874,18 @@ After the completed `AfterModel` callback chain finishes, an edited native
 record is projected again before the response is emitted, persisted, or used
 for local tool execution. The new payload updates `Content`, `ContentParts`,
 reasoning fields, `ToolCalls`, and the choice finish reason. If a callback edits
-both the payload and its projections, the payload takes precedence. Unchanged
-native records keep callbacks' projection-only edits. Ordinary Chat Completions
-responses retain their existing callback behavior.
+both the payload and its projections, the payload takes precedence.
+
+- An `AfterModel` edit to `Message.ProviderData.Payload` that introduces
+  malformed arguments in a new or changed call fails before persistence or
+  execution. Unrelated edits may preserve a malformed string from the model.
+- Editing only `Message.ToolCalls[i].Function.Arguments` changes local execution.
+  If an admitted local call has [invalid arguments](#invalid-function-arguments),
+  the executor skips it and returns a tool result explaining why.
+  The next Responses request pairs that result with the original native
+  arguments using the same call ID.
+
+Ordinary Chat Completions responses retain their existing callback behavior.
 
 The framework stores the record under `provider_data` with `provider`, `model`,
 and `payload` keys. The configured model identifies the producer. Models implement the optional
@@ -918,6 +1097,18 @@ access the same sessions to versions that understand `provider_data`. An older
 binary may strip ProviderData, so resuming that history through the old binary
 cannot be promised.
 
+Upgrade the root module and `model/openai/sdkv3` together for
+[invalid function arguments](#invalid-function-arguments). Older readers that
+require every argument string to contain a JSON object can reject the entire
+history even after the model sends a corrected call. During a rolling upgrade
+or rollback, route affected sessions to compatible readers while the original
+call remains in the replayed history.
+
+Resume Graph checkpoints with pending Responses tool calls only on workers
+that validate arguments before running tool callbacks. Older workers may
+run callbacks or execute tools with malformed arguments. Before a full
+rollback, let compatible workers finish processing these calls.
+
 This adapter requires a root module version containing `Message.ProviderData` and
 `Info.ProviderDataProtocol`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
@@ -952,11 +1143,35 @@ events, the parameter name in `Response.Error.Code` and `Response.Error.Param`.
 Missing values remain nil; an error without a message uses a fallback message.
 For an HTTP API error without a nonblank provider message, the fallback
 reports the HTTP status without exposing the raw response body.
+HTTP errors and nested stream errors preserve the provider's error type
+except for `stop_agent_error` and `agent_callback_error`. The framework reserves
+these for intentional stops and agent callback failures. The adapter maps both
+to `api_error` and keeps the other diagnostics.
+
+Both `{"error":{...}}` and `{"type":"error","error":{...}}` stop the stream.
+For `type: "error"`, a nonblank string `response.status` takes precedence.
+The adapter then uses `response.error.message` and `response.error.code`,
+falling back to a status-specific message when needed. Without a usable status,
+any usable top-level `message`, `code`, or `param` takes precedence over the
+entire nested error. Otherwise the adapter reads `message`, `type`, `code`, and
+`param` from `error`, as it does for an untyped frame.
+
+These fields are case-sensitive. Whitespace-only strings count as missing.
+Nonblank strings keep their original whitespace. A numeric `code` retains its
+exact text, so `1.20e+3` becomes `"1.20e+3"`. Other values are ignored independently.
+
+Nested error handling is limited to frames up to 16 KiB. For larger frames or
+when the nested object has no usable `message`, `type`, or `code`, the adapter
+keeps the original missing-type or generic stream error.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.
 Colon prefixes and backslash escapes are rejected. Managed model, input, tool,
 storage, and continuation fields stay protected.
+
+For example, setting `"tool_choice": "none"` for one request overrides a
+model default of `"tool_choice.type": "web_search"` without changing the
+declared tools. See [tool choice precedence](#choosing-a-subset-of-tools).
 
 The exact field `include` is additive, unlike other extra fields where a
 request value replaces a model value. A missing value, nil, or an empty list

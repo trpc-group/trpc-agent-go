@@ -50,6 +50,29 @@ func TestAdd(t *testing.T) {
 	require.Same(t, got, Add(got, &model.Usage{TimingInfo: &model.TimingInfo{}}))
 }
 
+func TestAddWhileTelemetryUpdatesTiming(t *testing.T) {
+	timing := &model.TimingInfo{}
+	src := &model.Usage{
+		TotalTokens:           5,
+		PromptCacheAccounting: model.PromptCacheAccountingInclusive,
+		TimingInfo:            timing,
+	}
+	// A later model call can update the same timing while evaluation
+	// aggregates the first response. Run with -race to catch any read.
+	done := make(chan struct{})
+	go func() {
+		timing.ReasoningDuration = 1
+		close(done)
+	}()
+	got := Add(nil, src)
+	<-done
+
+	require.Equal(t, 5, got.TotalTokens)
+	require.Equal(t, src.PromptCacheAccounting, got.PromptCacheAccounting)
+	require.Nil(t, got.TimingInfo)
+	require.Same(t, timing, src.TimingInfo)
+}
+
 func TestClone(t *testing.T) {
 	original := &model.Usage{TimingInfo: &model.TimingInfo{FirstTokenDuration: 1}}
 	cloned := Clone(original)

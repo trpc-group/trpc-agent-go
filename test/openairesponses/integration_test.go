@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/failover"
@@ -176,7 +177,8 @@ func (m *legacyIntegrationModel) GenerateContent(context.Context, *model.Request
 	return nil, fmt.Errorf("legacy model must not receive native history")
 }
 
-func TestRunnerExecutesAndReplaysCompletedStreamArguments(t *testing.T) {
+func TestRunnerReplaysOnlyDoneReasoningAndArguments(t *testing.T) {
+	const reasoning = `{"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"opaque-done-state"}`
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var requests, toolCalls atomic.Int32
@@ -188,7 +190,8 @@ func TestRunnerExecutesAndReplaysCompletedStreamArguments(t *testing.T) {
 		switch requests.Add(1) {
 		case 1:
 			writeSSE(w,
-				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}}`,
+				`{"type":"response.output_item.done","output_index":0,"item":`+reasoning+`}`,
+				`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}}`,
 				`{"type":"response.completed","response":{"id":"r","status":"completed","output":`+output.String()+`}}`,
 			)
 		case 2:
@@ -211,7 +214,13 @@ func TestRunnerExecutesAndReplaysCompletedStreamArguments(t *testing.T) {
 	}
 	require.EqualValues(t, 1, toolCalls.Load())
 	require.EqualValues(t, 2, requests.Load())
-	assertToolProviderDataInput(t, <-nextInput)
+	raw := <-nextInput
+	require.Equal(t, []string{"message:user", "reasoning", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
+	var items []json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &items))
+	require.JSONEq(t, reasoning, string(items[len(items)-3]))
+	require.JSONEq(t, `{"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"calculator","arguments":"{\"a\":99}"}`, string(items[len(items)-2]))
+	require.JSONEq(t, `{"type":"function_call_output","call_id":"call_tool","output":"100"}`, string(items[len(items)-1]))
 }
 
 func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
@@ -227,9 +236,9 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 	}{
 		{name: "unknown top-level function", done: unknown, wantName: "not_in_request"},
 		{name: "unknown namespace with a registered bare name", done: namespaced, wantName: literalName},
-		{name: "unknown namespace collides with a literal execution key", done: namespaced, wantName: "calculator", literalCollision: true},
+		{name: "unknown namespace collides with a literal execution key", done: namespaced, literalCollision: true},
 		{name: "terminal repeats the same ambiguous call", done: namespaced, literalCollision: true, repeatAmbiguousCall: true},
-		{name: "terminal-only function", wantName: "calculator"},
+		{name: "terminal-only function"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var requests, executions, literalCalls atomic.Int32
@@ -252,7 +261,7 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 					writeSSE(w, frames...)
 				case 2:
 					nextInput <- body["input"]
-					writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)
+					writeCompletedStream(w, `{"id":"next","status":"completed","output":[`+answer+`]}`)
 				default:
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
@@ -275,15 +284,11 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			wantCall, wantID, wantExecutions := terminal, "terminal", 1
-			if tt.done != "" && !tt.literalCollision {
-				wantCall, wantID, wantExecutions = tt.done, "done", 0
-			}
 			events := runIntegration(t, r, ctx, "calculate")
 			require.Equal(t, tt.literalCollision, sentLiteral.Load())
 			require.Zero(t, literalCalls.Load(), "an unresolved namespace must not dispatch to a literal tool")
-			if tt.repeatAmbiguousCall {
-				require.Zero(t, executions.Load())
+			require.Zero(t, executions.Load())
+			if tt.literalCollision {
 				require.EqualValues(t, 1, requests.Load())
 				var failures []string
 				for _, evt := range events {
@@ -295,7 +300,17 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 				require.Contains(t, failures[0], "ambiguous")
 				return
 			}
-			require.EqualValues(t, wantExecutions, executions.Load())
+			if tt.done == "" {
+				require.EqualValues(t, 1, requests.Load())
+				for _, evt := range events {
+					require.Nil(t, evt.Error)
+					for _, choice := range evt.Choices {
+						require.Empty(t, choice.Message.ToolCalls)
+						require.Nil(t, choice.Message.ProviderData)
+					}
+				}
+				return
+			}
 			require.EqualValues(t, 2, requests.Load())
 			require.Equal(t, "done", finalText(events))
 			var committed []model.ToolCall
@@ -306,7 +321,7 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 				}
 			}
 			require.Len(t, committed, 1)
-			require.Equal(t, wantID, committed[0].ID)
+			require.Equal(t, "done", committed[0].ID)
 			require.Equal(t, tt.wantName, committed[0].Function.Name)
 
 			var input []json.RawMessage
@@ -320,18 +335,14 @@ func TestRunnerKeepsUnavailableDoneFunctionCalls(t *testing.T) {
 				}
 			}
 			require.Len(t, round, 2)
-			require.JSONEq(t, wantCall, string(round[0]))
+			require.JSONEq(t, tt.done, string(round[0]))
 			var result struct {
 				CallID string `json:"call_id"`
 				Output string
 			}
 			require.NoError(t, json.Unmarshal(round[1], &result))
-			require.Equal(t, wantID, result.CallID)
-			if wantID == "done" {
-				require.Contains(t, result.Output, "tool not found")
-			} else {
-				require.Equal(t, "3", result.Output)
-			}
+			require.Equal(t, "done", result.CallID)
+			require.Contains(t, result.Output, "tool not found")
 		})
 	}
 }
@@ -351,7 +362,7 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 				`{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+right+`]}}`)
 		case 2:
 			nextInput <- body["input"]
-			writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)
+			writeCompletedStream(w, `{"id":"next","status":"completed","output":[`+answer+`]}`)
 		default:
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 		}
@@ -388,13 +399,31 @@ func TestRunnerReplaysBothCallsWhenCompletionRepeatsOnlyOne(t *testing.T) {
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
-func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
+func TestRunnerExecutesOnlyCompletedStreamCalls(t *testing.T) {
 	const a = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":1}"}`
-	const changed = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":99}"}`
 	const b = `{"type":"function_call","id":"fc_b","call_id":"call_b","name":"calculator","arguments":"{\"a\":2}"}`
-	for _, tc := range []struct{ name, terminalA string }{
-		{"same arguments", a},
-		{"changed arguments", changed},
+	const changed = `{"type":"function_call","id":"fc_a","call_id":"call_a","name":"calculator","arguments":"{\"a\":99}"}`
+	const named = "event: response.output_item.done\ndata: "
+	const doneA = named + `{"type":"response.output_item.done","output_index":0,"item":` + a + `}`
+	const doneB = named + `{"type":"response.output_item.done","output_index":1,"item":` + b + `}`
+	const partialB = `data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{\"a\":"}`
+	const message = `{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"checking"}]}`
+	const brokenMessage = named + `{"type":"response.output_item.done","output_index":1,"item":` + message
+	const empty = `,"output":[]`
+	const full = `,"output":[` + changed + `,` + b + `]`
+	for _, tc := range []struct {
+		name, first, second, output string
+		call, result                string
+	}{
+		{"damaged first done", doneA[:len(doneA)-1], doneB, empty, b, "3"},
+		{"damaged last done", doneA, doneB[:len(doneB)-1], empty, a, "2"},
+		{"damaged done without output", doneA, doneB[:len(doneB)-1], "", a, "2"},
+		{"damaged done with full output", doneA, doneB[:len(doneB)-1], full, a, "2"},
+		{"missing call ID with full output", doneA, strings.Replace(doneB, `"call_id":"call_b",`, "", 1), full, a, "2"},
+		{"partial sibling with empty output", doneA, partialB, empty, a, "2"},
+		{"partial sibling without output", doneA, partialB, "", a, "2"},
+		{"partial sibling with full output", doneA, partialB, full, a, "2"},
+		{"damaged message cannot change arguments", doneA, brokenMessage, `,"output":[` + message + "," + changed + `]`, a, "2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests, calls atomic.Int32
@@ -403,13 +432,12 @@ func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
 				body := mustReadJSONBody(t, r)
 				switch requests.Add(1) {
 				case 1:
-					writeSSE(w,
-						`{"type":"response.output_item.done","output_index":0,"item":`+a+`}`,
-						`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_b","delta":"{\"a\":"}`,
-						`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+tc.terminalA+","+b+`]}}`)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, tc.first+"\n\n"+tc.second+"\n\n")
+					writeSSE(w, `{"type":"response.completed","response":{"id":"r1","status":"completed"`+tc.output+`}}`)
 				case 2:
 					nextInput <- body["input"]
-					writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}}`)
+					writeCompletedStream(w, `{"id":"r2","status":"completed","output":`+messageOutput("answer", "done")+`}`)
 				default:
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
@@ -427,11 +455,13 @@ func TestRunnerSkipsDeltaOnlyCallRepeatedInTerminal(t *testing.T) {
 			require.EqualValues(t, 1, calls.Load())
 
 			raw := <-nextInput
-			require.Equal(t, []string{"message:user", "function_call", "function_call_output"}, inputTypes(inputItems(t, raw)))
+			history := conversationItems(t, raw)
+			require.Equal(t, []string{"message:user", "function_call", "function_call_output"}, inputTypes(history))
 			var items []json.RawMessage
 			require.NoError(t, json.Unmarshal(raw, &items))
-			require.JSONEq(t, a, string(items[len(items)-2]))
-			require.JSONEq(t, `{"type":"function_call_output","call_id":"call_a","output":"2"}`, string(items[len(items)-1]))
+			require.JSONEq(t, tc.call, string(items[len(items)-2]))
+			require.Equal(t, history[1].CallID, history[2].CallID)
+			require.JSONEq(t, `"`+tc.result+`"`, string(history[2].Output))
 		})
 	}
 }
@@ -466,7 +496,7 @@ func testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T, st
 				`{"type":"response.completed","response":{"id":"r"`+statusField+`,"output":[`+changed+","+message+","+third+`]}}`)
 		case 2:
 			nextInput <- body["input"]
-			writeSSE(w, `{"type":"response.completed","response":{"id":"next","status":"completed","output":[`+answer+`]}}`)
+			writeCompletedStream(w, `{"id":"next","status":"completed","output":[`+answer+`]}`)
 		default:
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 		}
@@ -502,7 +532,7 @@ func testRunnerReplaysOnlyAuthoritativeDoneCallsWithMixedOutput(t *testing.T, st
 			results = append(results, item.CallID+":"+item.Output)
 		}
 	}
-	require.JSONEq(t, "["+left+","+message+","+right+"]", "["+strings.Join(history, ",")+"]")
+	require.JSONEq(t, "["+right+","+left+","+message+"]", "["+strings.Join(history, ",")+"]")
 	require.ElementsMatch(t, []string{"left:2", "right:3"}, results)
 }
 
@@ -522,7 +552,7 @@ func TestRunnerReplaysRepeatedDoneMessageWithoutStatus(t *testing.T) {
 				`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+changed+","+message+`]}}`)
 		case 2:
 			nextInput <- body["input"]
-			writeSSE(w, `{"type":"response.completed","response":{"id":"r2","status":"completed","output":`+messageOutput("answer", "2")+`}}`)
+			writeCompletedStream(w, `{"id":"r2","status":"completed","output":`+messageOutput("answer", "2")+`}`)
 		default:
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 		}
@@ -555,9 +585,9 @@ func TestRunnerReplaysRepeatedDoneMessageWithoutStatus(t *testing.T) {
 		}
 	}
 	require.Len(t, replayed, 3)
-	require.JSONEq(t, `{"status":"completed",`+message[1:], string(replayed[0]))
-	require.Contains(t, string(replayed[0]), "9007199254740993")
-	require.JSONEq(t, call, string(replayed[1]))
+	require.JSONEq(t, call, string(replayed[0]))
+	require.JSONEq(t, `{"status":"completed",`+message[1:], string(replayed[1]))
+	require.Contains(t, string(replayed[1]), "9007199254740993")
 	require.JSONEq(t, `{"type":"function_call_output","call_id":"calc","output":"2"}`, string(replayed[2]))
 }
 
@@ -642,8 +672,33 @@ func TestRunnerCompletesDoneOnlyStreamAndReplaysCall(t *testing.T) {
 }
 
 func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
-	for _, terminal := range []string{"eof", "disconnect", "failed", "incomplete", "cancelled", "partial_sibling"} {
-		t.Run(terminal, func(t *testing.T) {
+	const detail = `{"message":"bad input","type":"invalid_request_error","param":"input","code":503}`
+	const typed = `{"type":"error","error":` + detail + `}`
+	for _, tc := range []struct {
+		name       string
+		errorFrame string
+		wantType   string
+	}{
+		{name: "eof"},
+		{name: "disconnect"},
+		{name: "failed"},
+		{name: "incomplete"},
+		{name: "cancelled"},
+		{name: "untyped_error", errorFrame: `{"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{name: "typed_error", errorFrame: typed, wantType: "invalid_request_error"},
+		{name: "blank_message", errorFrame: `{"type":"error","message":" \t ","code":false,"param":[],"error":` + detail + `}`, wantType: "invalid_request_error"},
+		{
+			name:       "reserved_stop_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeStopAgentError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
+		{
+			name:       "reserved_callback_type",
+			errorFrame: strings.Replace(typed, "invalid_request_error", agent.ErrorTypeAgentCallbackError, 1),
+			wantType:   model.ErrorTypeAPIError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var toolCalls atomic.Int32
@@ -652,16 +707,15 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					`{"type":"response.created","response":{"id":"uncommitted","status":"in_progress"}}`,
 					`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_uncommitted","call_id":"uncommitted","status":"completed","name":"calculator","arguments":"{\"a\":1}"}}`,
 				)
-				switch terminal {
-				case "eof":
-				case "disconnect":
+				switch {
+				case tc.errorFrame != "":
+					writeSSE(w, "PING", tc.errorFrame,
+						`{"type":"response.completed","response":{"id":"uncommitted","status":"completed","output":[]}}`)
+				case tc.name == "disconnect":
 					// net/http closes the real chunked stream without its terminating chunk.
 					panic(http.ErrAbortHandler)
-				case "partial_sibling":
-					writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"other","delta":"{"}`,
-						`{"type":"response.completed","response":{"id":"uncommitted"}}`)
-				default:
-					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, terminal, terminal))
+				case tc.name != "eof":
+					writeSSE(w, fmt.Sprintf(`{"type":"response.%s","response":{"id":"uncommitted","status":"%s"}}`, tc.name, tc.name))
 				}
 			}))
 			defer srv.Close()
@@ -672,13 +726,27 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 				llmagent.WithGenerationConfig(model.GenerationConfig{Stream: true}),
 				llmagent.WithTools([]tool.Tool{integrationCalculator(&toolCalls)}),
 			)
-			r := runner.NewRunner("native", a, runner.WithSessionService(svc))
+			r := runner.NewRunner("native", a, runner.WithSessionService(svc), runner.WithExecutionTraceEnabled(true))
 			defer r.Close()
-			var sawError bool
+			var got *model.ResponseError
+			var status trace.TraceStatus
 			for _, evt := range runIntegration(t, r, ctx, "calculate") {
-				sawError = sawError || evt.Error != nil
+				if evt.IsRunnerCompletion() && evt.ExecutionTrace != nil {
+					status = evt.ExecutionTrace.Status
+				}
+				if evt.Error != nil {
+					require.Nil(t, got, "expected only one error")
+					got = evt.Error
+				}
 			}
-			require.True(t, sawError)
+			require.NotNil(t, got)
+			if tc.errorFrame != "" {
+				require.Equal(t, trace.TraceStatusFailed, status)
+				code, param := "503", "input"
+				require.Equal(t, &model.ResponseError{
+					Message: "bad input", Type: tc.wantType, Code: &code, Param: &param,
+				}, got)
+			}
 			require.Zero(t, toolCalls.Load())
 			sess, err := svc.GetSession(ctx, session.Key{AppName: "native", UserID: "user", SessionID: "session"})
 			require.NoError(t, err)
@@ -687,13 +755,14 @@ func TestRunnerDoesNotExecuteOrPersistUncommittedStreamCalls(t *testing.T) {
 					require.Empty(t, choice.Message.ToolCalls)
 					require.Empty(t, choice.Delta.ToolCalls)
 					require.Nil(t, choice.Message.ProviderData)
+					require.Nil(t, choice.Delta.ProviderData)
 				}
 			}
 		})
 	}
 }
 
-func TestRunnerRejectsInconsistentEmptyCompletionWithoutToolSideEffects(t *testing.T) {
+func TestRunnerDoesNotCommitPreviewsWithoutDoneItems(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var toolCalls atomic.Int32
@@ -717,13 +786,11 @@ func TestRunnerRejectsInconsistentEmptyCompletionWithoutToolSideEffects(t *testi
 	)
 	r := runner.NewRunner("native", a, runner.WithSessionService(svc))
 	defer r.Close()
-	var sawInconsistent bool
-	for _, evt := range runIntegration(t, r, ctx, "calculate") {
-		if evt.Error != nil && strings.Contains(evt.Error.Message, "empty after streamed output") {
-			sawInconsistent = true
-		}
+	events := runIntegration(t, r, ctx, "calculate")
+	for _, evt := range events {
+		require.Nil(t, evt.Error)
 	}
-	require.True(t, sawInconsistent)
+	require.Empty(t, finalText(events))
 	require.Zero(t, toolCalls.Load())
 	sess, err := svc.GetSession(ctx, session.Key{AppName: "native", UserID: "user", SessionID: "session"})
 	require.NoError(t, err)

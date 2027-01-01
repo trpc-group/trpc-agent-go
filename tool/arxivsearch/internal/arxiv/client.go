@@ -11,13 +11,16 @@
 package arxiv
 
 import (
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,7 +34,10 @@ type Client struct {
 	BaseURL     string
 	config      ClientConfig
 	httpClient  *http.Client
+	mu          sync.Mutex
+	rateGate    chan struct{}
 	lastRequest *time.Time
+	nextRequest time.Time
 }
 
 // NewClient create a new arXiv API client
@@ -79,8 +85,12 @@ func resolveHTTPClient(cfg ClientConfig) *http.Client {
 	return httpClient
 }
 
-// Search arXiv for papers matching the given search criteria
-func (c *Client) Search(search Search) ([]Result, error) {
+// Search arXiv for papers matching the given search criteria.
+func (c *Client) Search(ctx context.Context, search Search) ([]Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	var results []Result
 	var pageSize int
 	if search.MaxResults != nil {
@@ -94,46 +104,53 @@ func (c *Client) Search(search Search) ([]Result, error) {
 		return nil, fmt.Errorf("failed to build query URL: %w", err)
 	}
 
-	feed, err := c.fetchPage(queryURL, true)
+	feed, err := c.fetchPage(ctx, queryURL, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch page: %w", err)
 	}
 
-	for _, entry := range feed.Entries {
+	results = appendParsedEntries(results, feed.Entries, 0)
+
+	if search.MaxResults != nil && len(results) < *search.MaxResults {
+		totalResults, _ := strconv.Atoi(feed.TotalResults)
+		for start := len(feed.Entries); start < totalResults && len(results) < *search.MaxResults; {
+			remaining := *search.MaxResults - len(results)
+			pageURL, err := c.buildQueryURL(search, start, remaining)
+			if err != nil {
+				break
+			}
+
+			pageFeed, err := c.fetchPage(ctx, pageURL, false)
+			if err != nil {
+				if ctxErr := contextCauseError(ctx, err); ctxErr != nil {
+					return nil, fmt.Errorf("failed to fetch page: %w", ctxErr)
+				}
+				break
+			}
+			if len(pageFeed.Entries) == 0 {
+				break
+			}
+			// A short page only consumes the entries actually returned.
+			start += len(pageFeed.Entries)
+			results = appendParsedEntries(results, pageFeed.Entries, *search.MaxResults)
+		}
+	}
+
+	return results, nil
+}
+
+func appendParsedEntries(results []Result, entries []AtomEntry, limit int) []Result {
+	for _, entry := range entries {
+		if limit > 0 && len(results) >= limit {
+			break
+		}
 		result, err := parseEntry(entry)
 		if err != nil {
 			continue
 		}
 		results = append(results, result)
 	}
-
-	if search.MaxResults != nil && len(results) < *search.MaxResults {
-		totalResults, _ := strconv.Atoi(feed.TotalResults)
-		for start := len(results); start < totalResults && start < *search.MaxResults; start += pageSize {
-			pageURL, err := c.buildQueryURL(search, start, pageSize)
-			if err != nil {
-				break
-			}
-
-			pageFeed, err := c.fetchPage(pageURL, false)
-			if err != nil {
-				break
-			}
-
-			for _, entry := range pageFeed.Entries {
-				if len(results) >= *search.MaxResults {
-					break
-				}
-				result, err := parseEntry(entry)
-				if err != nil {
-					continue
-				}
-				results = append(results, result)
-			}
-		}
-	}
-
-	return results, nil
+	return results
 }
 
 // buildQueryURL builds the query URL for the search
@@ -259,57 +276,160 @@ func normalizeArxivDateBound(raw string, upper bool) (string, error) {
 	)
 }
 
-// fetchPage fetches a page of results
-func (c *Client) fetchPage(url string, firstPage bool) (*AtomFeed, error) {
-	if c.lastRequest != nil {
-		sinceLast := time.Since(*c.lastRequest)
-		if sinceLast < c.config.DelaySeconds {
-			time.Sleep(c.config.DelaySeconds - sinceLast)
-		}
+// fetchPage fetches a page of results.
+func (c *Client) fetchPage(ctx context.Context, pageURL string, firstPage bool) (*AtomFeed, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	var lastErr error
 	for i := 0; i < c.config.NumRetries; i++ {
-		resp, err := c.httpClient.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 		if err != nil {
-			lastErr = err
-			time.Sleep(time.Second * time.Duration(i+1))
-			continue
+			return nil, err
 		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("HTTP error: %d", resp.StatusCode)
-			time.Sleep(time.Second * time.Duration(i+1))
-			continue
+		if err := c.waitRateLimit(ctx); err != nil {
+			return nil, err
 		}
 
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			lastErr = err
-			time.Sleep(time.Second * time.Duration(i+1))
-			continue
+		feed, err := c.fetchOnce(req, firstPage)
+		if err == nil {
+			c.recordLastRequest()
+			return feed, nil
+		}
+		if ctxErr := contextCauseError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
 		}
 
-		var feed AtomFeed
-		if err := xml.Unmarshal(body, &feed); err != nil {
-			lastErr = err
-			time.Sleep(time.Second * time.Duration(i+1))
-			continue
+		lastErr = err
+		if i+1 < c.config.NumRetries {
+			backoff := time.Second * time.Duration(i+1)
+			if err := sleepContext(ctx, backoff); err != nil {
+				return nil, err
+			}
 		}
-
-		if !firstPage && len(feed.Entries) == 0 {
-			lastErr = fmt.Errorf("no results found")
-			time.Sleep(time.Second * time.Duration(i+1))
-			continue
-		}
-
-		now := time.Now()
-		c.lastRequest = &now
-		return &feed, nil
 	}
 
 	return nil, fmt.Errorf("failed to get feed after %d retries: %w", c.config.NumRetries, lastErr)
+}
+
+func (c *Client) fetchOnce(req *http.Request, firstPage bool) (*AtomFeed, error) {
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP error: %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var feed AtomFeed
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return nil, err
+	}
+
+	if !firstPage && len(feed.Entries) == 0 {
+		return nil, fmt.Errorf("no results found")
+	}
+
+	return &feed, nil
+}
+
+func contextCauseError(ctx context.Context, err error) error {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return nil
+	}
+	if err == nil {
+		return ctxErr
+	}
+	if errors.Is(err, ctxErr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ctxErr, err)
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.config.DelaySeconds <= 0 {
+		return nil
+	}
+
+	c.mu.Lock()
+	if c.rateGate == nil {
+		c.rateGate = make(chan struct{}, 1)
+	}
+	gate := c.rateGate
+	c.mu.Unlock()
+
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-gate }()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		now := time.Now()
+		target := c.nextRequest
+		if c.lastRequest != nil {
+			if fromLast := c.lastRequest.Add(c.config.DelaySeconds); fromLast.After(target) {
+				target = fromLast
+			}
+		}
+		if !target.After(now) {
+			c.nextRequest = now.Add(c.config.DelaySeconds)
+			c.mu.Unlock()
+			return nil
+		}
+		wait := target.Sub(now)
+		c.mu.Unlock()
+
+		if err := sleepContext(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *Client) recordLastRequest() {
+	now := time.Now()
+	c.mu.Lock()
+	c.lastRequest = &now
+	if c.config.DelaySeconds > 0 {
+		if next := now.Add(c.config.DelaySeconds); next.After(c.nextRequest) {
+			c.nextRequest = next
+		}
+	}
+	c.mu.Unlock()
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // AtomFeed atom feed structure

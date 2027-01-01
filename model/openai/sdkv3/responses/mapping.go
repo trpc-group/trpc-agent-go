@@ -26,6 +26,7 @@ import (
 	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
+	"trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -51,7 +52,8 @@ const (
 
 	// extraFieldInclude is the only extra-field key consumed as an additive
 	// include list. Nested and indexed paths keep the managed-field rejection.
-	extraFieldInclude = "include"
+	extraFieldInclude    = "include"
+	extraFieldToolChoice = "tool_choice"
 )
 
 var officialReasoningEfforts = map[string]shared.ReasoningEffort{
@@ -99,6 +101,9 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if strings.TrimSpace(m.name) == "" {
 		return responses.ResponseNewParams{}, nil, fmt.Errorf("openai/responses: model name cannot be empty")
 	}
+	if m.hostedTools.err != nil {
+		return responses.ResponseNewParams{}, nil, m.hostedTools.err
+	}
 	if err := validateExtraFields(m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -110,7 +115,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
-	params, err := m.buildRequestParams(request, items, plan)
+	params, err := m.buildRequestParams(ctx, request, items, plan)
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -118,6 +123,7 @@ func (m *Model) buildParams(ctx context.Context, request *model.Request) (respon
 }
 
 func (m *Model) buildRequestParams(
+	ctx context.Context,
 	request *model.Request,
 	items responses.ResponseInputParam,
 	plan *toolPlan,
@@ -146,15 +152,20 @@ func (m *Model) buildRequestParams(
 	if request.ReasoningEffort != nil && strings.TrimSpace(*request.ReasoningEffort) != "" {
 		params.Reasoning.Effort = officialReasoningEfforts[*request.ReasoningEffort]
 	}
-	if len(plan.params) > 0 {
-		params.Tools = plan.params
-	}
 	if request.StructuredOutput != nil {
 		format, ok := convertStructuredOutput(request.StructuredOutput)
 		if !ok {
 			return responses.ResponseNewParams{}, fmt.Errorf("openai/responses: unsupported structured output type %q", request.StructuredOutput.Type)
 		}
 		params.Text.Format = format
+	}
+	// A tool-free finalization must also suppress model-level declarations
+	// and forced choices, which are absent from request.Tools.
+	if modelrequest.ToolsDisabled(ctx) {
+		return params, nil
+	}
+	if len(plan.params) > 0 || len(m.hostedTools.params) > 0 {
+		params.Tools = append(plan.params, m.hostedTools.params...)
 	}
 	if err := applyToolChoice(&params, m.extraFields); err != nil {
 		return responses.ResponseNewParams{}, err
@@ -185,6 +196,10 @@ func validateExtraFields(fields map[string]any) error {
 			root = root[:i]
 		}
 		switch root {
+		case extraFieldToolChoice:
+			if _, ok := fields[extraFieldToolChoice]; ok && key != extraFieldToolChoice {
+				return fmt.Errorf("openai/responses: cannot combine tool_choice with %q in the same extra fields", key)
+			}
 		case "model", "input", "stream", "store", "include", "tools",
 			"previous_response_id", "conversation", "background":
 			return fmt.Errorf("openai/responses: extra field %q cannot override managed request state", key)
@@ -268,7 +283,7 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 	if params == nil || fields == nil {
 		return nil
 	}
-	raw, ok := fields["tool_choice"]
+	raw, ok := fields[extraFieldToolChoice]
 	if !ok {
 		return nil
 	}
@@ -283,8 +298,22 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		}
 	case map[string]any:
 		typ, _ := value["type"].(string)
+		if typ == "web_search" && len(value) == 1 {
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfHostedTool: &responses.ToolChoiceTypesParam{Type: "web_search"},
+			}
+			return nil
+		}
+		if typ == "allowed_tools" {
+			allowed, err := allowedToolsParam(value)
+			if err != nil {
+				return err
+			}
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfAllowedTools: allowed}
+			return nil
+		}
 		name, _ := value["name"].(string)
-		if (typ == "" || typ == "function") && strings.TrimSpace(name) != "" {
+		if (typ == "" || typ == functionToolType) && strings.TrimSpace(name) != "" {
 			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 				OfFunctionTool: &responses.ToolChoiceFunctionParam{Name: name},
 			}
@@ -295,6 +324,45 @@ func applyToolChoice(params *responses.ResponseNewParams, fields map[string]any)
 		return fmt.Errorf("openai/responses: unsupported tool_choice value %T", raw)
 	}
 	return nil
+}
+
+// allowedToolsParam accepts both Go object slices and the []any form produced
+// by JSON request clones. References select tools without changing declarations.
+func allowedToolsParam(choice map[string]any) (*responses.ToolChoiceAllowedParam, error) {
+	rawMode, _ := choice["mode"].(string)
+	mode := responses.ToolChoiceAllowedMode(rawMode)
+	if mode != responses.ToolChoiceAllowedModeAuto && mode != responses.ToolChoiceAllowedModeRequired {
+		return nil, fmt.Errorf("openai/responses: tool_choice.mode must be auto or required for allowed_tools")
+	}
+	var refs []map[string]any
+	switch tools := choice["tools"].(type) {
+	case []map[string]any:
+		refs = tools
+	case []any:
+		refs = make([]map[string]any, len(tools))
+		for i, item := range tools {
+			refs[i], _ = item.(map[string]any)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("openai/responses: tool_choice.tools must be a nonempty array of objects")
+	}
+	for i, ref := range refs {
+		if ref == nil {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d] must be an object", i)
+		}
+		typ, _ := ref["type"].(string)
+		if strings.TrimSpace(typ) == "" {
+			return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].type must be a nonempty string", i)
+		}
+		if typ == functionToolType {
+			name, _ := ref["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("openai/responses: tool_choice.tools[%d].name must be a nonempty string for function tools", i)
+			}
+		}
+	}
+	return &responses.ToolChoiceAllowedParam{Mode: mode, Tools: refs}, nil
 }
 
 func (m *Model) convertMessages(messages []model.Message) (responses.ResponseInputParam, error) {
@@ -376,7 +444,7 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 	if err := providerdata.ValidateMessage(msg, info); err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data at message %d: %w", messageIndex, err)
 	}
-	native, err := responseshistory.ReadCompletedWithToolSearch(msg.ProviderData.Payload)
+	native, err := readOutputItems(msg.ProviderData.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("openai/responses: invalid provider data items at message %d: %w", messageIndex, err)
 	}
@@ -401,11 +469,9 @@ func (m *Model) convertProviderDataMessage(msg model.Message, messageIndex int, 
 				return nil, fmt.Errorf("openai/responses: encode reasoning item: %w", err)
 			}
 		}
-		var input responses.ResponseInputItemUnion
-		if err := json.Unmarshal(rawItem, &input); err != nil {
-			return nil, fmt.Errorf("openai/responses: decode provider data item: %w", err)
-		}
-		items = append(items, input.ToParam())
+		// Preserve provider fields and numeric precision without requiring the
+		// input union in this SDK version to recognize the output type.
+		items = append(items, param.Override[responses.ResponseInputItemUnionParam](rawItem))
 	}
 	return items, nil
 }
@@ -920,7 +986,7 @@ func projectOutput(output []responses.ResponseOutputItemUnion, tools *toolPlan) 
 			raw = string(encoded)
 		}
 		encoded := json.RawMessage(raw)
-		native, err := responseshistory.ReadCompletedItem(encoded)
+		native, err := readOutputItem(encoded)
 		if err != nil {
 			return out, nil, fmt.Errorf("openai/responses: output item %d: %w", index, err)
 		}
