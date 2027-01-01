@@ -321,6 +321,9 @@ func TestGetEventWindow_ParallelToolAnchor(t *testing.T) {
 		want    []byte
 	}{
 		{"indexed result", roles, rows(result), nil, nil, result},
+		{"empty first, tool only", []model.Role{model.RoleTool}, rows(result), nil, nil, result},
+		{"empty first, tool only by ID", []model.Role{model.RoleTool}, rows(), nil, rows(result), result},
+		{"non-tool filter skips fallback", []model.Role{model.RoleUser}, rows(), nil, nil, nil},
 		{"legacy user role", []model.Role{model.RoleUser}, rows(mixed), nil, nil, mixed},
 		{"legacy tool by ID", []model.Role{model.RoleTool}, rows(), nil, rows(mixed), mixed},
 		{"indexed system without role filter", nil, rows(system), nil, nil, system},
