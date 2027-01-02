@@ -1000,11 +1000,7 @@ func TestToolSet_SessionTerminationReuseRetryLimit(t *testing.T) {
 				require.Equal(t, int32(maxAttempts+2), s.initCount.Load())
 				require.Len(t, s.deleted(), maxAttempts+1)
 				_, err = callable.Call(ctx, []byte(`{}`))
-				if operation == "list" {
-					require.ErrorContains(t, err, "no current complete catalog metadata")
-				} else {
-					require.NoError(t, err, "the newer replacement remains usable")
-				}
+				require.NoError(t, err, "the last complete catalog remains usable after a failed refresh")
 				require.NoError(t, ts.Close())
 				require.Len(t, s.deleted(), maxAttempts+2)
 				sessions, err := s.server.GetActiveSessions()

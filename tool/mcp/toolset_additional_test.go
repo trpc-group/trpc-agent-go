@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1032,6 +1033,108 @@ func TestToolSet_Tools(t *testing.T) {
 		// Tools should be filtered
 		_ = tools
 	})
+}
+
+func TestToolSet_ToolsKeepsCachedCallAfterRefreshFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelCtx    bool
+		connectError bool
+	}{
+		{name: "listing error"},
+		{name: "cancelled refresh", cancelCtx: true},
+		{name: "connection error", connectError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fail atomic.Bool
+			var calls atomic.Int32
+			client := &stubConnector{
+				listToolsFn: func(context.Context, *mcp.ListToolsRequest) (*mcp.ListToolsResult, error) {
+					if fail.Load() {
+						return nil, errors.New("catalog unavailable")
+					}
+					return &mcp.ListToolsResult{Tools: []mcp.Tool{{Name: "cached"}}}, nil
+				},
+				callToolFn: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					calls.Add(1)
+					return &mcp.CallToolResult{}, nil
+				},
+			}
+			set := NewMCPToolSet(ConnectionConfig{Transport: "stdio", Command: "echo"})
+			defer set.Close()
+			set.sessionManager.client = client
+			set.sessionManager.connected = true
+			set.sessionManager.initialized = true
+			ctx := context.Background()
+			require.NoError(t, set.Init(ctx))
+
+			if tc.connectError {
+				set.config.connectionConfig.Transport = "invalid"
+				set.sessionManager.mu.Lock()
+				set.sessionManager.connected = false
+				set.sessionManager.mu.Unlock()
+			} else {
+				fail.Store(true)
+			}
+			refreshCtx := ctx
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				refreshCtx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			cached := set.Tools(refreshCtx)
+			require.Len(t, cached, 1)
+			_, err := cached[0].(tool.CallableTool).Call(ctx, []byte(`{}`))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+func TestToolSet_ToolsOlderRefreshCannotOverwriteNewerRefresh(t *testing.T) {
+	var listCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	client := &stubConnector{listToolsFn: func(context.Context, *mcp.ListToolsRequest) (*mcp.ListToolsResult, error) {
+		if listCalls.Add(1) == 1 {
+			return &mcp.ListToolsResult{Tools: []mcp.Tool{{Name: "older"}}}, nil
+		}
+		return &mcp.ListToolsResult{Tools: []mcp.Tool{{Name: "newer"}}}, nil
+	}}
+	set := NewMCPToolSet(ConnectionConfig{Transport: "stdio", Command: "echo"}, WithToolFilterFunc(func(_ context.Context, candidate tool.Tool) bool {
+		if candidate.Declaration().Name == "older" {
+			close(started)
+			<-release
+		}
+		return true
+	}))
+	defer set.Close()
+	set.sessionManager.client = client
+	set.sessionManager.connected = true
+	set.sessionManager.initialized = true
+
+	olderDone := make(chan []tool.Tool, 1)
+	go func() { olderDone <- set.Tools(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("older refresh did not reach its filter")
+	}
+	newer := set.Tools(context.Background())
+	require.Len(t, newer, 1)
+	require.Equal(t, "newer", newer[0].Declaration().Name)
+	close(release)
+	select {
+	case older := <-olderDone:
+		require.Len(t, older, 1)
+		require.Equal(t, "newer", older[0].Declaration().Name)
+	case <-time.After(time.Second):
+		t.Fatal("older refresh did not finish")
+	}
+	set.mu.RLock()
+	defer set.mu.RUnlock()
+	require.Len(t, set.tools, 1)
+	require.Equal(t, "newer", set.tools[0].Declaration().Name)
 }
 
 // TestToolSet_ListTools tests the listTools method with various scenarios

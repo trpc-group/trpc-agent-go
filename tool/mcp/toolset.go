@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -41,11 +42,13 @@ func isBenignMCPClientCloseError(err error) bool {
 
 // ToolSet implements the ToolSet interface for MCP tools.
 type ToolSet struct {
-	config         toolSetConfig
-	sessionManager *mcpSessionManager
-	tools          []tool.Tool
-	mu             sync.RWMutex
-	name           string
+	config           toolSetConfig
+	sessionManager   *mcpSessionManager
+	tools            []tool.Tool
+	mu               sync.RWMutex
+	refreshSequence  atomic.Uint64
+	committedRefresh uint64
+	name             string
 }
 
 // NewMCPToolSet creates a new MCP tool set with the given configuration.
@@ -148,12 +151,12 @@ func (ts *ToolSet) Description() string {
 
 // listTools connects to the MCP server and refreshes the tool list.
 func (ts *ToolSet) listTools(ctx context.Context) error {
+	refreshID := ts.refreshSequence.Add(1)
 	log.DebugContext(ctx, "Refreshing MCP tools")
 
 	// Ensure connection.
 	if !ts.sessionManager.isConnected() {
 		if err := ts.sessionManager.connect(ctx); err != nil {
-			ts.sessionManager.invalidateCatalog()
 			return fmt.Errorf("failed to connect to MCP server: %w", err)
 		}
 	}
@@ -161,10 +164,8 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 	// List tools from MCP server.
 	mcpTools, err := ts.sessionManager.listTools(ctx)
 	if err != nil {
-		ts.sessionManager.invalidateCatalog()
 		return fmt.Errorf("failed to list tools from MCP server: %w", err)
 	}
-	ts.sessionManager.publishCatalog(mcpTools)
 
 	log.DebugContext(ctx, "Retrieved tools from MCP server", "count", len(mcpTools))
 
@@ -182,7 +183,12 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 
 	// Update tools atomically.
 	ts.mu.Lock()
-	ts.tools = tools
+	if refreshID > ts.committedRefresh {
+		ts.sessionManager.publishCatalog(mcpTools, func() {
+			ts.tools = tools
+			ts.committedRefresh = refreshID
+		})
+	}
 	ts.mu.Unlock()
 
 	log.DebugContext(ctx, "Successfully refreshed MCP tools", "count", len(tools))
@@ -206,26 +212,18 @@ type mcpSessionManager struct {
 	reconnectDo  func(string, func() (any, error)) (any, error, bool)
 	catalogMu    sync.RWMutex
 	catalogKnown bool
-	catalogValid bool
 	catalogTools map[string]tool.ToolMetadata
 }
 
-func (m *mcpSessionManager) invalidateCatalog() {
-	m.catalogMu.Lock()
-	m.catalogKnown = true
-	m.catalogValid = false
-	m.catalogMu.Unlock()
-}
-
-func (m *mcpSessionManager) publishCatalog(tools []mcp.Tool) {
+func (m *mcpSessionManager) publishCatalog(tools []mcp.Tool, commit func()) {
 	metadata := make(map[string]tool.ToolMetadata, len(tools))
 	for _, catalogTool := range tools {
 		metadata[catalogTool.Name] = mcpToolMetadata(catalogTool)
 	}
 	m.catalogMu.Lock()
 	m.catalogKnown = true
-	m.catalogValid = true
 	m.catalogTools = metadata
+	commit()
 	m.catalogMu.Unlock()
 }
 
@@ -236,7 +234,7 @@ func (m *mcpSessionManager) validateToolMetadata(name string, metadata tool.Tool
 		return nil
 	}
 	current, ok := m.catalogTools[name]
-	if !m.catalogValid || !ok || current != metadata {
+	if !ok || current != metadata {
 		return fmt.Errorf("MCP tool %q has no current complete catalog metadata; refresh the tool set before calling it", name)
 	}
 	return nil
