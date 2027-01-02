@@ -1069,7 +1069,7 @@ func TestToolSet_ToolsKeepsCachedCallAfterRefreshFailure(t *testing.T) {
 			require.NoError(t, set.Init(ctx))
 
 			if tc.connectError {
-				set.config.connectionConfig.Transport = "invalid"
+				set.sessionManager.config.Transport = "invalid"
 				set.sessionManager.mu.Lock()
 				set.sessionManager.connected = false
 				set.sessionManager.mu.Unlock()
