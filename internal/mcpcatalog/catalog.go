@@ -17,6 +17,8 @@ import (
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
 )
 
+const maxCatalogPages = 1000
+
 type toolLister interface {
 	ListTools(context.Context, *mcp.ListToolsRequest) (*mcp.ListToolsResult, error)
 }
@@ -54,10 +56,15 @@ func Find(ctx context.Context, client toolLister, name string) (*mcp.Tool, error
 func walk(ctx context.Context, client toolLister, visit func([]mcp.Tool) bool) error {
 	var request mcp.ListToolsRequest
 	seen := make(map[mcp.Cursor]struct{})
+	pages := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if pages >= maxCatalogPages {
+			return errors.New("MCP tool catalog exceeded the maximum page count")
+		}
+		pages++
 		page, err := client.ListTools(ctx, &request)
 		if err != nil {
 			return err

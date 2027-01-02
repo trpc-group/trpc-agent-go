@@ -153,6 +153,7 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 	// Ensure connection.
 	if !ts.sessionManager.isConnected() {
 		if err := ts.sessionManager.connect(ctx); err != nil {
+			ts.sessionManager.invalidateCatalog()
 			return fmt.Errorf("failed to connect to MCP server: %w", err)
 		}
 	}
@@ -160,8 +161,10 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 	// List tools from MCP server.
 	mcpTools, err := ts.sessionManager.listTools(ctx)
 	if err != nil {
+		ts.sessionManager.invalidateCatalog()
 		return fmt.Errorf("failed to list tools from MCP server: %w", err)
 	}
+	ts.sessionManager.publishCatalog(mcpTools)
 
 	log.DebugContext(ctx, "Retrieved tools from MCP server", "count", len(mcpTools))
 
@@ -200,7 +203,43 @@ type mcpSessionManager struct {
 	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
 	// Tests may set this before concurrent use to observe shared-flight registration.
 	// A nil override preserves singleflight's synchronous execution and ownership.
-	reconnectDo func(string, func() (any, error)) (any, error, bool)
+	reconnectDo  func(string, func() (any, error)) (any, error, bool)
+	catalogMu    sync.RWMutex
+	catalogKnown bool
+	catalogValid bool
+	catalogTools map[string]tool.ToolMetadata
+}
+
+func (m *mcpSessionManager) invalidateCatalog() {
+	m.catalogMu.Lock()
+	m.catalogKnown = true
+	m.catalogValid = false
+	m.catalogMu.Unlock()
+}
+
+func (m *mcpSessionManager) publishCatalog(tools []mcp.Tool) {
+	metadata := make(map[string]tool.ToolMetadata, len(tools))
+	for _, catalogTool := range tools {
+		metadata[catalogTool.Name] = mcpToolMetadata(catalogTool)
+	}
+	m.catalogMu.Lock()
+	m.catalogKnown = true
+	m.catalogValid = true
+	m.catalogTools = metadata
+	m.catalogMu.Unlock()
+}
+
+func (m *mcpSessionManager) validateToolMetadata(name string, metadata tool.ToolMetadata) error {
+	m.catalogMu.RLock()
+	defer m.catalogMu.RUnlock()
+	if !m.catalogKnown {
+		return nil
+	}
+	current, ok := m.catalogTools[name]
+	if !m.catalogValid || !ok || current != metadata {
+		return fmt.Errorf("MCP tool %q has no current complete catalog metadata; refresh the tool set before calling it", name)
+	}
+	return nil
 }
 
 // newMCPSessionManager creates a new MCP session manager.
