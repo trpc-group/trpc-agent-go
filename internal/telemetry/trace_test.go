@@ -1330,6 +1330,74 @@ func TestBuildResponseAttributes_JSONMarshalPaths(t *testing.T) {
 	require.True(t, foundOTelMessages)
 }
 
+func TestBuildResponseAttributes_EmitsCostDetails(t *testing.T) {
+	rsp := &model.Response{
+		ID:    "resp-cost",
+		Model: "gpt-5.6-terra",
+		Usage: &model.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 20,
+			TotalTokens:      120,
+			CostDetails: &model.CostDetails{
+				Input:  0.0002,
+				Output: 0.00024,
+				Total:  0.00044,
+			},
+		},
+	}
+	attrs := buildResponseAttributes(rsp, semconvtrace.ValueDefaultErrorType, nil)
+
+	var costJSON string
+	for _, attr := range attrs {
+		if string(attr.Key) == "langfuse.observation.cost_details" {
+			costJSON = attr.Value.AsString()
+			break
+		}
+	}
+	require.NotEmpty(t, costJSON)
+	var got map[string]float64
+	require.NoError(t, json.Unmarshal([]byte(costJSON), &got))
+	require.InDelta(t, 0.00044, got["total"], 1e-12)
+
+	emptyUsageRsp := &model.Response{
+		ID:      "resp-empty-usage",
+		Model:   "gpt-5.6-terra",
+		Usage:   &model.Usage{},
+		Choices: []model.Choice{{Message: model.NewAssistantMessage("ok")}},
+	}
+	emptyAttrs := buildResponseAttributes(emptyUsageRsp, semconvtrace.ValueDefaultErrorType, nil)
+	for _, attr := range emptyAttrs {
+		require.NotEqual(t, "langfuse.observation.cost_details", string(attr.Key))
+		if attr.Key == semconvtrace.KeyLLMResponse {
+			require.NotContains(t, attr.Value.AsString(), "cost_details")
+		}
+	}
+
+	var state ChatTraceState
+	_ = buildResponseAttributes(rsp, semconvtrace.ValueDefaultErrorType, &state)
+	require.True(t, state.costDetailsWritten)
+	timingOnlyAttrs := buildResponseAttributes(&model.Response{
+		Usage: &model.Usage{TimingInfo: &model.TimingInfo{FirstTokenDuration: time.Millisecond}},
+	}, semconvtrace.ValueDefaultErrorType, &state)
+	for _, attr := range timingOnlyAttrs {
+		require.NotEqual(t, "langfuse.observation.cost_details", string(attr.Key))
+	}
+	require.True(t, state.costDetailsWritten)
+
+	replacedAttrs := buildResponseAttributes(&model.Response{
+		Usage: &model.Usage{PromptTokens: 100, CompletionTokens: 20},
+	}, semconvtrace.ValueDefaultErrorType, &state)
+	var cleared bool
+	for _, attr := range replacedAttrs {
+		if string(attr.Key) == "langfuse.observation.cost_details" {
+			require.Empty(t, attr.Value.AsString())
+			cleared = true
+		}
+	}
+	require.True(t, cleared)
+	require.False(t, state.costDetailsWritten)
+}
+
 func TestTrace_AdditionalBranches(t *testing.T) {
 	// TraceToolCall with nil rspEvent and rspEvent without Response
 	s := newRecordingSpan()

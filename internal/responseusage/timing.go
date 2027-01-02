@@ -103,6 +103,9 @@ func usageOnlyHasTimingInfo(usage *model.Usage) bool {
 	}
 	withoutTiming := *usage
 	withoutTiming.TimingInfo = nil
+	if withoutTiming.CostDetails != nil && *withoutTiming.CostDetails == (model.CostDetails{}) {
+		withoutTiming.CostDetails = nil
+	}
 	return withoutTiming == model.Usage{}
 }
 

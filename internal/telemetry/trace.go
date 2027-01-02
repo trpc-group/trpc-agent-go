@@ -164,6 +164,7 @@ type ChatTraceState struct {
 	cachedPolicy       *SpanAttributePolicy
 	totalTokensWritten bool
 	usageWritten       bool
+	costDetailsWritten bool
 	promptCacheTokens  model.PromptTokensDetails
 }
 
@@ -741,6 +742,34 @@ func appendUsageAttributes(attrs []attribute.KeyValue, usage *model.Usage, state
 	return attrs
 }
 
+// appendCostDetailsAttributes writes host-supplied USD cost details and clears
+// a prior cost snapshot when a later token-bearing usage replaces it without cost.
+func appendCostDetailsAttributes(
+	attrs []attribute.KeyValue,
+	usage *model.Usage,
+	state *ChatTraceState,
+) []attribute.KeyValue {
+	if usage == nil {
+		return attrs
+	}
+	if usage.CostDetails != nil && *usage.CostDetails != (model.CostDetails{}) {
+		if costJSON, err := json.Marshal(usage.CostDetails); err == nil {
+			attrs = append(attrs, attribute.String(
+				"langfuse.observation.cost_details", string(costJSON),
+			))
+			if state != nil {
+				state.costDetailsWritten = true
+			}
+		}
+		return attrs
+	}
+	if state != nil && state.costDetailsWritten && hasUsageTokenCounts(usage) {
+		attrs = append(attrs, attribute.String("langfuse.observation.cost_details", ""))
+		state.costDetailsWritten = false
+	}
+	return attrs
+}
+
 func hasUsageTokenCounts(usage *model.Usage) bool {
 	return usage.PromptTokens != 0 || usage.CompletionTokens != 0 || usage.TotalTokens != 0 ||
 		usage.PromptTokensDetails != (model.PromptTokensDetails{}) ||
@@ -764,6 +793,7 @@ func buildResponseAttributes(rsp *model.Response, errorTypeFallback string, stat
 	}
 
 	attrs = appendUsageAttributes(attrs, rsp.Usage, state)
+	attrs = appendCostDetailsAttributes(attrs, rsp.Usage, state)
 
 	// Add choices attributes
 	if len(rsp.Choices) > 0 {
