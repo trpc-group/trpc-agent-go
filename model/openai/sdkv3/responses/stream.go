@@ -80,8 +80,11 @@ func (m *Model) handleStreaming(
 			log.DebugfContext(ctx, "openai/responses: skipped stream event reason=json_decode_failed payload_bytes=%d", len(data))
 			continue
 		}
-		if event.Type == "" {
-			emit(apiErrorResponse(errors.New("openai/responses: stream event has no type")))
+		if event.Type == eventError {
+			normalizeStreamError(&event)
+		}
+		if event.Type == "" || needsNestedStreamError(&event) {
+			emit(streamEnvelopeError(data, event.Type))
 			return
 		}
 		if !handleStreamEvent(m.name, acc, &event, emit) {
@@ -98,7 +101,93 @@ func (m *Model) handleStreaming(
 	emit(apiErrorResponse(errors.New("openai/responses: stream ended before a terminal response event")))
 }
 
-var errNilStreamBody = errors.New("openai/responses: empty stream body")
+const streamErrorFallback = "responses stream did not complete"
+
+func normalizeStreamError(event *responses.ResponseStreamEventUnion) {
+	resp := &event.Response
+	resp.Status = errorString(resp.JSON.Status, resp.Status)
+	if resp.Status != "" {
+		detail := &resp.Error
+		detail.Message = errorString(detail.JSON.Message, detail.Message)
+		detail.Code = errorCode(detail.JSON.Code, detail.Code)
+		return
+	}
+	event.Message = errorString(event.JSON.Message, event.Message)
+	event.Code = errorCode(event.JSON.Code, event.Code)
+	event.Param = errorString(event.JSON.Param, event.Param)
+}
+
+// The SDK coerces non-string values into strings, including raw objects.
+func errorString[T ~string](field respjson.Field, value T) T {
+	if !strings.HasPrefix(field.Raw(), `"`) || strings.TrimSpace(string(value)) == "" {
+		return ""
+	}
+	return value
+}
+
+func errorCode[T ~string](field respjson.Field, value T) T {
+	raw := field.Raw()
+	if len(raw) > 0 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') {
+		return T(raw)
+	}
+	return errorString(field, value)
+}
+
+// Never mix a gateway's normalized diagnostics with its raw details.
+func needsNestedStreamError(event *responses.ResponseStreamEventUnion) bool {
+	return event.Type == eventError && event.Response.Status == "" &&
+		event.Message == "" && event.Code == "" && event.Param == ""
+}
+
+// Some endpoints send HTTP error envelopes with or without type "error".
+// The SDK has already decoded the full event. The 16 KiB limit only bounds
+// the second decode and the nested error details exposed to callers.
+func streamEnvelopeError(data []byte, eventType string) *model.Response {
+	const maxEnvelopeBytes = 16 << 10
+	fallback := errMissingStreamEventType
+	if eventType == eventError {
+		fallback = errors.New(streamErrorFallback)
+	}
+	var envelope map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber() // Preserve the exact text of numeric error codes.
+	if len(data) > maxEnvelopeBytes || decoder.Decode(&envelope) != nil {
+		return apiErrorResponse(fallback)
+	}
+	// Only an absent discriminator or an exact type "error" is supported.
+	for k := range envelope {
+		if strings.EqualFold(k, "type") && (eventType == "" || k != "type" || envelope[k] != eventError) {
+			return apiErrorResponse(fallback)
+		}
+	}
+	// Read exact field names independently so a malformed field cannot hide the others.
+	detail, _ := envelope["error"].(map[string]any)
+	text := func(key string) string {
+		s, _ := detail[key].(string)
+		if strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return s
+	}
+	message, kind := text("message"), text("type")
+	code := text("code")
+	if n, ok := detail["code"].(json.Number); ok {
+		code = n.String()
+	}
+	if message == "" && kind == "" && code == "" {
+		return apiErrorResponse(fallback)
+	}
+	result := apiErrorResponse(errors.New(firstNonEmpty(message, streamErrorFallback)))
+	result.Error.Type = providerErrorType(kind)
+	result.Error.Code = strPtr(code)
+	result.Error.Param = strPtr(text("param"))
+	return result
+}
+
+var (
+	errNilStreamBody          = errors.New("openai/responses: empty stream body")
+	errMissingStreamEventType = errors.New("openai/responses: stream event has no type")
+)
 
 type streamAccumulator struct {
 	id      string
@@ -140,7 +229,7 @@ func handleStreamEvent(
 		}
 		message := event.Message
 		if message == "" {
-			message = "responses stream did not complete"
+			message = streamErrorFallback
 		}
 		result := apiErrorResponse(errors.New(message))
 		result.Error.Code = strPtr(event.Code)

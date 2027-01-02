@@ -1299,6 +1299,12 @@ func TestContentRequestProcessor_MaxHistoryRuns_SkipsOrphanedToolResults(t *test
 		}
 	}
 
+	resultWithAttachment := createToolResultEvent("tc1", "result", baseTime.Add(-2*time.Hour))
+	resultWithAttachment.ID = "result-with-attachment"
+	attachment := model.Message{Role: model.RoleUser}
+	attachment.AddImageURL("https://example.test/image.png", "")
+	resultWithAttachment.Choices = append(resultWithAttachment.Choices, model.Choice{Message: attachment})
+
 	tests := []struct {
 		name            string
 		maxHistoryRuns  int
@@ -1375,6 +1381,18 @@ func TestContentRequestProcessor_MaxHistoryRuns_SkipsOrphanedToolResults(t *test
 			description:     "Tool result with its call within the window should be preserved",
 		},
 		{
+			name:           "attachment at the cutpoint does not outlive its tool round",
+			maxHistoryRuns: 2,
+			events: []event.Event{
+				createToolCallEvent("calling", baseTime.Add(-3*time.Hour), "tc1"),
+				resultWithAttachment,
+				createTestEvent("user", "msg", baseTime.Add(-1*time.Hour)),
+			},
+			expectedCount:   1,
+			expectedContent: []string{"msg"},
+			description:     "A user attachment without its tool receipt should be skipped",
+		},
+		{
 			name:           "tool result not orphaned when call is in window",
 			maxHistoryRuns: 3,
 			// Messages: [user("old"), assistant(tc1), tool(tc1), user("msg")]
@@ -1414,6 +1432,101 @@ func TestContentRequestProcessor_MaxHistoryRuns_SkipsOrphanedToolResults(t *test
 			}
 		})
 	}
+}
+
+func TestMaxHistoryRunsKeepsAttachmentsWithCurrentRequestReceipts(t *testing.T) {
+	prompt := model.NewUserMessage("compare the images")
+	callA, callB := toolTranscriptTestCall("a", ""), toolTranscriptTestCall("b", "")
+	receiptA := model.NewToolMessage("a", "lookup", "first")
+	receiptB := model.NewToolMessage("b", "lookup", "second")
+	imageA := model.Message{Role: model.RoleUser, ToolID: "a"}
+	imageA.AddImageURL("https://example.test/a.png", "")
+	imageB := model.Message{Role: model.RoleUser}
+	imageB.AddImageURL("https://example.test/b.png", "")
+	caption := model.NewUserMessage("first image")
+
+	for _, tc := range []struct {
+		name       string
+		withImageB bool
+	}{
+		{name: "two image rounds", withImageB: true},
+		{name: "text-only final round"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := toolTranscriptTestEvent("req", "inv", receiptA, model.ObjectTypeToolResponse)
+			first.Choices = append(first.Choices, model.Choice{Message: caption}, model.Choice{Message: imageA})
+			second := toolTranscriptTestEvent("req", "inv", receiptB, model.ObjectTypeToolResponse)
+			lastRound := []model.Message{callB, receiptB}
+			if tc.withImageB {
+				second.Choices = append(second.Choices, model.Choice{Message: imageB})
+				lastRound = append(lastRound, imageB)
+			}
+			events := timedTestEvents(time.Now(),
+				toolTranscriptTestEvent("old", "old", model.NewUserMessage("old"), ""),
+				toolTranscriptTestEvent("req", "inv", prompt, ""),
+				toolTranscriptTestEvent("req", "inv", callA, ""), first,
+				toolTranscriptTestEvent("req", "inv", callB, ""), second,
+			)
+			inv := testInvocation(events, "inv", "req", model.Message{})
+			// Five slots cover the prompt and two call/receipt pairs.
+			p := NewContentRequestProcessor(WithMaxHistoryRuns(5))
+			want := append([]model.Message{prompt, callA, receiptA, caption, imageA}, lastRound...)
+			require.Equal(t, want, p.getIncrementMessages(inv, time.Time{}))
+
+			// With four slots, only the prompt falls outside the window.
+			pairs := NewContentRequestProcessor(WithMaxHistoryRuns(4))
+			require.Equal(t, want[1:], pairs.getIncrementMessages(inv, time.Time{}))
+
+			// With only three slots, the first receipt loses its call and
+			// must take both attachments with it.
+			small := NewContentRequestProcessor(WithMaxHistoryRuns(3))
+			require.Equal(t, lastRound, small.getIncrementMessages(inv, time.Time{}))
+
+			answer := model.NewAssistantMessage("done")
+			events = append(events, toolTranscriptTestEvent("req", "inv", answer, ""))
+			// A new request counts historical attachments even when the
+			// invocation does not add a user message.
+			resumed := testInvocation(events, "next", "next", model.Message{})
+			require.Equal(t, append(lastRound, answer), p.getIncrementMessages(resumed, time.Time{}))
+			next := model.NewUserMessage("next")
+			replay := testInvocation(events, "next", "next", next)
+			require.Equal(t, append(lastRound, answer, next), p.getIncrementMessages(replay, time.Time{}))
+		})
+	}
+}
+
+func TestMaxHistoryRunsCountsAttachmentsAcrossAgentReplies(t *testing.T) {
+	callA, callB := toolTranscriptTestCall("a", ""), toolTranscriptTestCall("b", "")
+	receiptA := model.NewToolMessage("a", "lookup", "first")
+	receiptB := model.NewToolMessage("b", "lookup", "second")
+	image := model.NewUserMessage("For context: camera view")
+	image.AddImageURL("https://example.test/a.png", "")
+	first := toolTranscriptTestEvent("req", "inv", receiptA, model.ObjectTypeToolResponse)
+	first.Choices = append(first.Choices, model.Choice{Message: image})
+	reply := toolTranscriptTestEvent("req", "child", model.NewAssistantMessage("child reply"), "")
+	reply.Author = "child-agent"
+	events := timedTestEvents(time.Now(),
+		toolTranscriptTestEvent("req", "inv", model.NewUserMessage("prompt"), ""),
+		toolTranscriptTestEvent("req", "inv", callA, ""), first,
+		reply,
+		toolTranscriptTestEvent("req", "inv", callB, ""),
+		toolTranscriptTestEvent("req", "inv", receiptB, model.ObjectTypeToolResponse),
+	)
+
+	// Both call/receipt pairs and the child reply fit in five slots.
+	p := NewContentRequestProcessor(WithMaxHistoryRuns(5))
+	inv := testInvocation(events, "inv", "req", model.Message{})
+	got := p.getIncrementMessages(inv, time.Time{})
+	require.Len(t, got, 6)
+	require.Equal(t, []model.Message{callA, receiptA, image}, got[:3])
+	require.Equal(t, model.RoleUser, got[3].Role)
+	require.Contains(t, got[3].Content, "child reply")
+	require.Equal(t, []model.Message{callB, receiptB}, got[4:])
+
+	// The caption shares the agent context prefix. Dropping its receipt
+	// and image must still leave the child reply and the second round.
+	small := NewContentRequestProcessor(WithMaxHistoryRuns(3))
+	require.Equal(t, got[3:], small.getIncrementMessages(inv, time.Time{}))
 }
 
 func TestContentRequestProcessor_ProcessRequest_WithMaxHistoryRuns(t *testing.T) {

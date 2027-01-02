@@ -97,6 +97,30 @@ for native replay. Audio/video input, other hosted tool integrations, background
 approval interactions, `conversation`, `previous_response_id`, and provider compaction
 are outside this contract. Unsupported Chat-specific parameters fail validation.
 
+### Invalid function arguments
+
+A completed native `function_call` must have a name, a call ID and a string
+`arguments` field. If that string does not contain a JSON object, the adapter
+still returns the complete response, including its text and sibling calls.
+
+LLMAgent and the graph tools node validate arguments only for calls admitted
+for local execution. If validation fails, they skip the tool and its callbacks
+and return a tool result under the original call ID explaining why the tool
+did not run. Other calls can proceed, and the model can send a corrected call
+in a later step.
+
+If an LLMAgent execution filter (`agent.WithToolExecutionFilter`) defers a
+call, the caller supplies the result. The graph tools node rejects unregistered
+tools before checking their arguments. Neither path produces a tool result
+for invalid arguments.
+Direct model consumers must validate arguments before execution.
+
+Native Responses history replays the **original string** with its tool result.
+It is not replaced with `{}` or heuristically repaired. A compatible endpoint
+may still reject that history. Conversion to Chat Completions or Gemini
+remains strict and reports the offending call instead of inventing arguments.
+Manually imported non-native history keeps its existing validation.
+
 ## Web search
 
 Use `responses.WithHostedTools(responses.WebSearch{})` to let a supporting
@@ -338,7 +362,8 @@ top-level function name fails the request. After an `AfterModel` payload edit,
 the flow uses `ProjectProviderDataWithRequest` to resolve namespaced calls
 against the request's tool bindings, including original-name ToolSets. An edit
 to function arguments preserves the executor selected for that call ID,
-namespace, and function name. If a callback introduces a call such as
+namespace, and function name. See [Editing native output](#editing-native-output)
+for argument validation after callbacks. If a callback introduces a call such as
 `weather.weather` that could select two executors, reprojection reports
 ambiguity before execution. To explicitly select a top-level function, use
 its name with an empty namespace. Direct
@@ -849,9 +874,18 @@ After the completed `AfterModel` callback chain finishes, an edited native
 record is projected again before the response is emitted, persisted, or used
 for local tool execution. The new payload updates `Content`, `ContentParts`,
 reasoning fields, `ToolCalls`, and the choice finish reason. If a callback edits
-both the payload and its projections, the payload takes precedence. Unchanged
-native records keep callbacks' projection-only edits. Ordinary Chat Completions
-responses retain their existing callback behavior.
+both the payload and its projections, the payload takes precedence.
+
+- An `AfterModel` edit to `Message.ProviderData.Payload` that introduces
+  malformed arguments in a new or changed call fails before persistence or
+  execution. Unrelated edits may preserve a malformed string from the model.
+- Editing only `Message.ToolCalls[i].Function.Arguments` changes local execution.
+  If an admitted local call has [invalid arguments](#invalid-function-arguments),
+  the executor skips it and returns a tool result explaining why.
+  The next Responses request pairs that result with the original native
+  arguments using the same call ID.
+
+Ordinary Chat Completions responses retain their existing callback behavior.
 
 The framework stores the record under `provider_data` with `provider`, `model`,
 and `payload` keys. The configured model identifies the producer. Models implement the optional
@@ -1063,6 +1097,18 @@ access the same sessions to versions that understand `provider_data`. An older
 binary may strip ProviderData, so resuming that history through the old binary
 cannot be promised.
 
+Upgrade the root module and `model/openai/sdkv3` together for
+[invalid function arguments](#invalid-function-arguments). Older readers that
+require every argument string to contain a JSON object can reject the entire
+history even after the model sends a corrected call. During a rolling upgrade
+or rollback, route affected sessions to compatible readers while the original
+call remains in the replayed history.
+
+Resume Graph checkpoints with pending Responses tool calls only on workers
+that validate arguments before running tool callbacks. Older workers may
+run callbacks or execute tools with malformed arguments. Before a full
+rollback, let compatible workers finish processing these calls.
+
 This adapter requires a root module version containing `Message.ProviderData` and
 `Info.ProviderDataProtocol`. Tool search additionally requires a root version
 containing `model.ProviderActionCompleter`, `model.ProviderDataRequestProjector`,
@@ -1097,6 +1143,26 @@ events, the parameter name in `Response.Error.Code` and `Response.Error.Param`.
 Missing values remain nil; an error without a message uses a fallback message.
 For an HTTP API error without a nonblank provider message, the fallback
 reports the HTTP status without exposing the raw response body.
+HTTP errors and nested stream errors preserve the provider's error type
+except for `stop_agent_error` and `agent_callback_error`. The framework reserves
+these for intentional stops and agent callback failures. The adapter maps both
+to `api_error` and keeps the other diagnostics.
+
+Both `{"error":{...}}` and `{"type":"error","error":{...}}` stop the stream.
+For `type: "error"`, a nonblank string `response.status` takes precedence.
+The adapter then uses `response.error.message` and `response.error.code`,
+falling back to a status-specific message when needed. Without a usable status,
+any usable top-level `message`, `code`, or `param` takes precedence over the
+entire nested error. Otherwise the adapter reads `message`, `type`, `code`, and
+`param` from `error`, as it does for an untyped frame.
+
+These fields are case-sensitive. Whitespace-only strings count as missing.
+Nonblank strings keep their original whitespace. A numeric `code` retains its
+exact text, so `1.20e+3` becomes `"1.20e+3"`. Other values are ignored independently.
+
+Nested error handling is limited to frames up to 16 KiB. For larger frames or
+when the nested object has no usable `message`, `type`, or `code`, the adapter
+keeps the original missing-type or generic stream error.
 
 `WithExtraFields` and `Request.ExtraFields` accept ordinary dot-separated JSON
 paths for additional parameters such as `reasoning.summary` and `tool_choice`.

@@ -31,6 +31,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonutils"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
+	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata/responseshistory"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/appender"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/sessionroute"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/toolresultround"
@@ -255,7 +256,9 @@ type toolCallExecution struct {
 	// side effects has therefore already run, so a later failure while
 	// rendering that result is a presentation failure and the session-state
 	// effects behind it must still be recorded.
-	resultProduced    bool
+	resultProduced bool
+	// A malformed call never started, but its siblings may still run.
+	argumentsRejected bool
 	shouldIgnoreError bool
 	skipSummarization bool
 }
@@ -1760,7 +1763,7 @@ func (p *FunctionCallResponseProcessor) executeSingleToolCallSequentialResult(
 		defer span.End()
 	}
 	startTime := time.Now()
-	ctx = withNativeProviderDataToolCallArgs(ctx, llmResponseHasNativeProviderData(llmResponse))
+	ctx = withNativeProviderDataToolCallArgs(ctx, responseToolCallProviderData(llmResponse))
 	execution, err := p.executeToolCall(
 		ctx,
 		invocation,
@@ -1773,7 +1776,7 @@ func (p *FunctionCallResponseProcessor) executeSingleToolCallSequentialResult(
 	choices := execution.choices
 	modifiedArgs := execution.modifiedArgs
 	traceError := toolTraceError(err)
-	unstarted := isToolAdmissionError(err)
+	unstarted := execution.argumentsRejected || isToolAdmissionError(err)
 	var returnErr error
 	if err != nil {
 		choice := p.createErrorChoice(index, toolCall.ID, err.Error())
@@ -2148,7 +2151,7 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 		defer span.End()
 	}
 	startTime := time.Now()
-	ctx = withNativeProviderDataToolCallArgs(ctx, llmResponseHasNativeProviderData(llmResponse))
+	ctx = withNativeProviderDataToolCallArgs(ctx, responseToolCallProviderData(llmResponse))
 	// Execute the tool (streamable or callable) with callbacks.
 	execution, err := p.executeToolCall(
 		ctx,
@@ -2218,7 +2221,7 @@ func (p *FunctionCallResponseProcessor) runParallelToolCall(
 			toolArgs:   modifiedArgs,
 			toolName:   tc.Function.Name,
 			traceError: toolTraceError(err),
-			unstarted:  isToolAdmissionError(err),
+			unstarted:  execution.argumentsRejected || isToolAdmissionError(err),
 		})
 		// Return the critical error so the errgroup cancels siblings.
 		// Ignorable errors return nil here and travel only via toolResult.err.
@@ -2992,12 +2995,23 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	if err := ctx.Err(); err != nil {
 		return execution, admissionError(err)
 	}
+	originalName := toolCall.Function.Name
 	toolCall, tl, shouldIgnoreError, err := p.resolveToolCallTarget(ctx, invocation, toolCall, tools)
-	execution.modifiedArgs = toolCall.Function.Arguments
 	execution.shouldIgnoreError = shouldIgnoreError
 	if err != nil || tl == nil {
+		execution.modifiedArgs = toolCall.Function.Arguments
 		return execution, admissionErrorForContext(ctx, err)
 	}
+	// Check the original, not compatibility-remapped arguments. Reject only
+	// this locally-owned call; do not enter a tool, callback, or tool retry.
+	if argErr := responseshistory.CheckLocalCallArguments(toolCallArgsOriginFromContext(ctx).protocol,
+		originalName, execution.modifiedArgs); argErr != nil {
+		execution.argumentsRejected = true
+		execution.shouldIgnoreError = true
+		execution.ctx = withSkippedToolSkipSummarization(ctx)
+		return execution, argErr
+	}
+	execution.modifiedArgs = toolCall.Function.Arguments
 	release, err := acquireToolCapacity(ctx, toolCall.Function.Name)
 	if err != nil {
 		return execution, admissionError(err)
@@ -3027,16 +3041,8 @@ func (p *FunctionCallResponseProcessor) executeToolCall(
 	// Admission failures stop the batch; errors from attempted tools retain
 	// their existing result-message behavior.
 	if err != nil {
-		var rejected *toolAdmissionError
-		if errors.As(err, &rejected) {
-			execution.shouldIgnoreError = false
-			return execution, err
-		}
-		if _, ok := agent.AsStopError(err); ok {
-			execution.shouldIgnoreError = false
-			return execution, err
-		}
-		execution.shouldIgnoreError = true
+		_, stopped := agent.AsStopError(err)
+		execution.shouldIgnoreError = !stopped && !isToolAdmissionError(err)
 		return execution, err
 	}
 	execution.shouldIgnoreError = true
@@ -3825,7 +3831,7 @@ func (p *FunctionCallResponseProcessor) executeToolWithCallbacks(
 	// Inject tool call ID into context for callbacks to use.
 	ctx = context.WithValue(ctx, tool.ContextKeyToolCallID{}, toolCall.ID)
 	// Repair tool call arguments in place when needed.
-	if !hasNativeProviderDataToolCallArgs(ctx) &&
+	if !toolCallArgsOriginFromContext(ctx).native &&
 		jsonrepair.IsToolCallArgumentsJSONRepairEnabled(invocation) {
 		jsonrepair.RepairToolCallArgumentsInPlace(ctx, &toolCall)
 	}
@@ -3953,32 +3959,39 @@ func (p *FunctionCallResponseProcessor) executeToolWithCallbacks(
 		suppressDefaultToolMessage, skipSummarization, toolErr
 }
 
-func llmResponseHasNativeProviderData(response *model.Response) bool {
-	return response != nil && len(response.Choices) > 0 &&
-		response.Choices[0].Message.ProviderData != nil
+func responseToolCallProviderData(response *model.Response) *model.ProviderData {
+	if response == nil || len(response.Choices) == 0 {
+		return nil
+	}
+	return response.Choices[0].Message.ProviderData
 }
 
 type nativeProviderDataToolCallArgsContextKey struct{}
 
-func withNativeProviderDataToolCallArgs(ctx context.Context, native bool) context.Context {
-	if ctx == nil {
-		return ctx
-	}
-	if native {
-		return context.WithValue(ctx, nativeProviderDataToolCallArgsContextKey{}, true)
-	}
-	if hasNativeProviderDataToolCallArgs(ctx) {
-		return context.WithValue(ctx, nativeProviderDataToolCallArgsContextKey{}, false)
-	}
-	return ctx
+type toolCallArgsOrigin struct {
+	native   bool
+	protocol string
 }
 
-func hasNativeProviderDataToolCallArgs(ctx context.Context) bool {
-	if ctx == nil {
-		return false
+func withNativeProviderDataToolCallArgs(ctx context.Context, data *model.ProviderData) context.Context {
+	var origin toolCallArgsOrigin
+	if data != nil {
+		origin = toolCallArgsOrigin{native: true, protocol: data.Protocol}
 	}
-	native, _ := ctx.Value(nativeProviderDataToolCallArgsContextKey{}).(bool)
-	return native
+	if ctx == nil || toolCallArgsOriginFromContext(ctx) == origin {
+		return ctx
+	}
+	// A legacy child clears the outer policy. Callbacks only need the origin,
+	// not a reference to the potentially large native response payload.
+	return context.WithValue(ctx, nativeProviderDataToolCallArgsContextKey{}, origin)
+}
+
+func toolCallArgsOriginFromContext(ctx context.Context) toolCallArgsOrigin {
+	if ctx == nil {
+		return toolCallArgsOrigin{}
+	}
+	origin, _ := ctx.Value(nativeProviderDataToolCallArgsContextKey{}).(toolCallArgsOrigin)
+	return origin
 }
 
 func (p *FunctionCallResponseProcessor) checkToolPermission(

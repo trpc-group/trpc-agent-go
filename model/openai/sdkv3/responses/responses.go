@@ -295,23 +295,25 @@ func apiErrorResponse(err error) *model.Response {
 			// Use the SDK's status summary, not the raw response body.
 			respErr.Message = apiErr.Error()
 		}
-		if apiErr.Type != "" {
-			respErr.Type = apiErr.Type
-		}
-		if apiErr.Code != "" {
-			code := apiErr.Code
-			respErr.Code = &code
-		}
-		if apiErr.Param != "" {
-			param := apiErr.Param
-			respErr.Param = &param
-		}
+		respErr.Type = providerErrorType(apiErr.Type)
+		respErr.Code = strPtr(apiErr.Code)
+		respErr.Param = strPtr(apiErr.Param)
 	}
 	return &model.Response{
 		Object:    model.ObjectTypeError,
 		Error:     respErr,
 		Timestamp: time.Now(),
 		Done:      true,
+	}
+}
+
+// Keep provider errors distinct from intentional agent stops and callback failures.
+func providerErrorType(kind string) string {
+	switch kind {
+	case "", "stop_agent_error", "agent_callback_error":
+		return model.ErrorTypeAPIError
+	default:
+		return kind
 	}
 }
 

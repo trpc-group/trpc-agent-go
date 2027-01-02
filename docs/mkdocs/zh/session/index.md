@@ -748,7 +748,7 @@ session service 支持时内部使用持久化 Track 历史，否则回退到 se
 
 ## 语义召回（仅 PGVector）
 
-`session/pgvector` 后端额外实现了 `session.SearchableService`，可以按语义相似度在某个用户的一个或多个会话里检索历史消息。只有已持久化的用户/助手文本事件会被建立索引；工具调用、工具结果、partial 事件和空内容不会进入检索索引。
+`session/pgvector` 后端额外实现了 `session.SearchableService`，可以按语义相似度在某个用户的一个或多个会话里检索历史消息。索引包含用户和助手的文本以及可读取的工具结果。同一事件的多个并行工具结果共用一条索引记录。
 
 ```go
 searchSvc, ok := sessionService.(session.SearchableService)

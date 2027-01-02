@@ -82,11 +82,32 @@ func TestAddEvent_SessionNotFound(t *testing.T) {
 		))
 	mock.ExpectRollback()
 
-	err := s.addEvent(
-		context.Background(), key, &event.Event{},
+	_, err := s.addEvent(
+		context.Background(), &sessionEventPair{key: key, event: &event.Event{}},
 	)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "session not found")
+}
+
+func TestAddEvent_QueuedBeforeSessionRecreation(t *testing.T) {
+	s, mock, db := newTestService(t, nil)
+	defer db.Close()
+
+	old := time.Now().In(time.FixedZone("UTC+8", 8*60*60))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT state, expires_at FROM .* AND \(\$4::timestamp IS NULL OR created_at <= \$4\) FOR UPDATE`).
+		WithArgs("app", "user", "sess", exactUTCTimeArg{want: old}).
+		WillReturnRows(sqlmock.NewRows([]string{"state", "expires_at"}))
+	mock.ExpectRollback()
+
+	id, err := s.addEvent(context.Background(), &sessionEventPair{
+		key:              session.Key{AppName: "app", UserID: "user", SessionID: "sess"},
+		event:            &event.Event{},
+		sessionCreatedAt: old,
+	})
+	require.ErrorContains(t, err, "session not found")
+	require.Zero(t, id)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAddEvent_TransactionError(t *testing.T) {
@@ -123,7 +144,7 @@ func TestAddEvent_TransactionError(t *testing.T) {
 		},
 	}
 
-	err := s.addEvent(context.Background(), key, evt)
+	_, err := s.addEvent(context.Background(), &sessionEventPair{key: key, event: evt})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "store event failed")
 }
@@ -139,8 +160,9 @@ func TestAddEvent_StoresEventCreatedAtAsTimestampUTC(
 	}
 
 	sessState := SessionState{
-		ID:    "sess",
-		State: session.StateMap{},
+		ID:        "sess",
+		State:     session.StateMap{},
+		CreatedAt: time.Date(2026, 6, 1, 0, 0, 0, 123456789, time.UTC),
 	}
 	stateBytes, err := json.Marshal(sessState)
 	require.NoError(t, err)
@@ -157,14 +179,14 @@ func TestAddEvent_StoresEventCreatedAtAsTimestampUTC(
 		2026, 5, 31, 20, 25, 0, 123456000,
 		time.FixedZone("UTC+8", 8*60*60),
 	)
-	mock.ExpectExec("INSERT INTO session_events").
+	mock.ExpectQuery(insertEventPattern).
 		WithArgs(
 			"app", "user", "sess",
 			sqlmock.AnyArg(),
 			exactUTCTimeArg{want: eventTime},
 			utcTimeArg{}, sqlmock.AnyArg(),
 		).
-		WillReturnResult(sqlmock.NewResult(1, 1))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
 
 	evt := &event.Event{
@@ -179,8 +201,12 @@ func TestAddEvent_StoresEventCreatedAtAsTimestampUTC(
 		},
 	}
 
-	err = s.addEvent(context.Background(), key, evt)
+	// Older rows may have different offsets in JSON and the SQL timestamp.
+	rowID, err := s.addEvent(context.Background(), &sessionEventPair{
+		key: key, event: evt, sessionCreatedAt: sessState.CreatedAt.Add(-5 * time.Hour),
+	})
 	require.NoError(t, err)
+	require.Equal(t, testEventRowID, rowID)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -229,8 +255,8 @@ func TestAddEvent_QueryStateError(t *testing.T) {
 		WillReturnError(fmt.Errorf("query error"))
 	mock.ExpectRollback()
 
-	err := s.addEvent(
-		context.Background(), key, &event.Event{},
+	_, err := s.addEvent(
+		context.Background(), &sessionEventPair{key: key, event: &event.Event{}},
 	)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(),
@@ -763,8 +789,9 @@ func TestAddEvent_PartialEvent_NoInsert(t *testing.T) {
 		},
 	}
 
-	err := s.addEvent(context.Background(), key, evt)
+	rowID, err := s.addEvent(context.Background(), &sessionEventPair{key: key, event: evt})
 	require.NoError(t, err)
+	require.Zero(t, rowID)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -792,8 +819,8 @@ func TestAddEvent_WithTTL(t *testing.T) {
 		).AddRow(stateBytes, nil))
 	mock.ExpectExec("UPDATE .* SET state").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO session_events").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(insertEventPattern).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testEventRowID))
 	mock.ExpectCommit()
 
 	evt := &event.Event{
@@ -807,7 +834,7 @@ func TestAddEvent_WithTTL(t *testing.T) {
 		},
 	}
 
-	err := s.addEvent(context.Background(), key, evt)
+	_, err := s.addEvent(context.Background(), &sessionEventPair{key: key, event: evt})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -1404,3 +1404,30 @@ func TestWithTimeout_OrderIndependent(t *testing.T) {
 	assert.Equal(t, 60*time.Second, client2.Timeout)
 	assert.Equal(t, 5*time.Second, custom.Timeout, "original must not be mutated regardless of order")
 }
+
+func TestWebFetchMixedCaseHTML(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "Text/HTML; charset=UTF-8")
+		if r.URL.Path == "/missing" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		fmt.Fprint(w, "<html><body><p>Page text</p></body></html>")
+	}))
+	defer ts.Close()
+
+	for _, path := range []string{"/", "/missing"} {
+		args := fmt.Sprintf(`{"urls":[%q]}`, ts.URL+path)
+		res, err := NewTool().Call(context.Background(), []byte(args))
+		require.NoError(t, err)
+		items := res.(fetchResponse).Results
+		require.Len(t, items, 1)
+		if path == "/" {
+			require.Empty(t, items[0].Error)
+			require.Contains(t, items[0].Content, "Page text")
+			require.NotContains(t, items[0].Content, "<p>")
+		} else {
+			require.Contains(t, items[0].Error, "Page text")
+			require.NotContains(t, items[0].Error, "<p>")
+		}
+	}
+}

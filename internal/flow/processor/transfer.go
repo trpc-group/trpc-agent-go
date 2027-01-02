@@ -234,6 +234,8 @@ func (p *TransferResponseProcessor) ProcessResponse(
 		return
 	}
 
+	// A deferred tool may already have ended the source pending approval.
+	handoff := p.endInvocationAfterTransfer && !invocation.EndInvocation
 	if !forwardTransferTargetEvents(
 		ctx,
 		invocation,
@@ -255,6 +257,9 @@ func (p *TransferResponseProcessor) ProcessResponse(
 			"ending original invocation",
 		targetAgent.Info().Name,
 	)
+	if handoff && runCtx.Err() == nil {
+		itransfer.RecordHandoff(invocation, targetInvocation)
+	}
 	invocation.TransferInfo = nil
 	invocation.EndInvocation = p.endInvocationAfterTransfer
 }
