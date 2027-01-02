@@ -20,8 +20,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+	"trpc.group/trpc-go/trpc-agent-go/internal/mcpcatalog"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -39,11 +42,13 @@ func isBenignMCPClientCloseError(err error) bool {
 
 // ToolSet implements the ToolSet interface for MCP tools.
 type ToolSet struct {
-	config         toolSetConfig
-	sessionManager *mcpSessionManager
-	tools          []tool.Tool
-	mu             sync.RWMutex
-	name           string
+	config           toolSetConfig
+	sessionManager   *mcpSessionManager
+	tools            []tool.Tool
+	mu               sync.RWMutex
+	refreshSequence  atomic.Uint64
+	committedRefresh uint64
+	name             string
 }
 
 // NewMCPToolSet creates a new MCP tool set with the given configuration.
@@ -86,9 +91,8 @@ func NewMCPToolSet(config ConnectionConfig, opts ...ToolSetOption) *ToolSet {
 	return toolSet
 }
 
-// Init establishes the MCP session and preloads tools by calling
-// Initialize and ListTools once. It returns any initialization error so
-// callers can fail fast during startup.
+// Init establishes the MCP session and loads the complete tool catalog.
+// It returns any initialization error so callers can fail fast during startup.
 func (ts *ToolSet) Init(ctx context.Context) error {
 	if err := ts.listTools(ctx); err != nil {
 		return fmt.Errorf("failed to initialize MCP tool set %q: %w", ts.name, err)
@@ -147,6 +151,7 @@ func (ts *ToolSet) Description() string {
 
 // listTools connects to the MCP server and refreshes the tool list.
 func (ts *ToolSet) listTools(ctx context.Context) error {
+	refreshID := ts.refreshSequence.Add(1)
 	log.DebugContext(ctx, "Refreshing MCP tools")
 
 	// Ensure connection.
@@ -178,7 +183,12 @@ func (ts *ToolSet) listTools(ctx context.Context) error {
 
 	// Update tools atomically.
 	ts.mu.Lock()
-	ts.tools = tools
+	if refreshID > ts.committedRefresh {
+		ts.sessionManager.publishCatalog(mcpTools, func() {
+			ts.tools = tools
+			ts.committedRefresh = refreshID
+		})
+	}
 	ts.mu.Unlock()
 
 	log.DebugContext(ctx, "Successfully refreshed MCP tools", "count", len(tools))
@@ -196,12 +206,44 @@ type mcpSessionManager struct {
 	mu                        sync.RWMutex
 	connected                 bool
 	initialized               bool
+	reconnectGroup            singleflight.Group // Ensures only one reconnection happens at a time
+	// Tests may set this before concurrent use to observe shared-flight registration.
+	// A nil override preserves singleflight's synchronous execution and ownership.
+	reconnectDo  func(string, func() (any, error)) (any, error, bool)
+	catalogMu    sync.RWMutex
+	catalogKnown bool
+	catalogTools map[string]tool.ToolMetadata
 	// validationMu protects bookkeeping only and is never held across RPCs.
 	// When both locks are needed, mu is acquired before validationMu.
 	validationMu                sync.Mutex
 	sessionValidationGeneration uint64
 	sessionNeedsValidation      bool
 	sessionValidationEpoch      uint64 // Invalidates earlier results under validationMu.
+}
+
+func (m *mcpSessionManager) publishCatalog(tools []mcp.Tool, commit func()) {
+	metadata := make(map[string]tool.ToolMetadata, len(tools))
+	for _, catalogTool := range tools {
+		metadata[catalogTool.Name] = mcpToolMetadata(catalogTool)
+	}
+	m.catalogMu.Lock()
+	m.catalogKnown = true
+	m.catalogTools = metadata
+	commit()
+	m.catalogMu.Unlock()
+}
+
+func (m *mcpSessionManager) validateToolMetadata(name string, metadata tool.ToolMetadata) error {
+	m.catalogMu.RLock()
+	defer m.catalogMu.RUnlock()
+	if !m.catalogKnown {
+		return nil
+	}
+	current, ok := m.catalogTools[name]
+	if !ok || current != metadata {
+		return fmt.Errorf("MCP tool %q has no current complete catalog metadata; refresh the tool set before calling it", name)
+	}
+	return nil
 }
 
 // newMCPSessionManager creates a new MCP session manager.
@@ -384,20 +426,33 @@ func (m *mcpSessionManager) listTools(ctx context.Context) ([]mcp.Tool, error) {
 
 		listCtx, cancel := m.createTimeoutContext(ctx, "listTools")
 		defer cancel()
-		listReq := &mcp.ListToolsRequest{}
-		listCtx, evidence := m.traceSessionRequest(listCtx)
-		listResp, listErr := m.client.ListTools(listCtx, listReq)
+		tools, listErr := mcpcatalog.List(listCtx, sessionToolLister{manager: m, allowMultipleWrites: needsValidation})
 		if listErr != nil {
-			return generation, fmt.Errorf("failed to list tools: %w", m.sessionRequestError(listCtx, evidence, listErr, "list tools request failed: ", needsValidation))
+			return generation, fmt.Errorf("failed to list tools: %w", listErr)
 		}
 
-		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(listResp.Tools))
-		result = listResp.Tools
+		log.DebugContext(ctx, "Listed tools from MCP server", "count", len(tools))
+		result = tools
 		validated = needsValidation
 		return generation, nil
 	})
 
 	return result, operationErr
+}
+
+type sessionToolLister struct {
+	manager             *mcpSessionManager
+	allowMultipleWrites bool
+}
+
+// ListTools traces one page at a time while the session read lock is held.
+func (l sessionToolLister) ListTools(ctx context.Context, req *mcp.ListToolsRequest) (*mcp.ListToolsResult, error) {
+	ctx, evidence := l.manager.traceSessionRequest(ctx)
+	result, err := l.manager.client.ListTools(ctx, req)
+	if err != nil {
+		return nil, l.manager.sessionRequestError(ctx, evidence, err, "list tools request failed: ", l.allowMultipleWrites)
+	}
+	return result, nil
 }
 
 // callTool executes a tool call on the MCP server.

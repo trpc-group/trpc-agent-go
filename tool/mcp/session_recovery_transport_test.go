@@ -68,12 +68,17 @@ func TestSessionRecovery_ConcurrentRecoveryReusesNonStreamableClient(t *testing.
 
 			manager := newMCPSessionManager(config, nil,
 				&SessionReconnectConfig{EnableAutoReconnect: true, MaxReconnectAttempts: 1})
-			t.Cleanup(func() { require.NoError(t, manager.close()) })
+			// This test intentionally closes the client before manager cleanup;
+			// stdio transports may report already-closed pipes on the second close.
+			t.Cleanup(func() { _ = manager.close() })
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			require.NoError(t, manager.connect(ctx))
 			failedGeneration := manager.clientGeneration
-			require.NoError(t, manager.client.Close())
+			// Closing a stdio client can report pipe cleanup errors after it has
+			// already transitioned to disconnected. This test needs that state to
+			// exercise recovery, so assert the state rather than the close result.
+			_ = manager.client.Close()
 			require.Equal(t, tmcp.StateDisconnected, manager.client.GetState())
 
 			// Keep both initial failures under the read lock until each caller has

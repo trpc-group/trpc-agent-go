@@ -84,11 +84,17 @@ func newMCPTool(mcpToolData mcp.Tool, sessionManager *mcpSessionManager) *mcpToo
 
 // ToolMetadata converts explicit MCP tool annotations into framework metadata.
 func (t *mcpTool) ToolMetadata() tool.ToolMetadata {
-	if t == nil || t.mcpToolRef == nil || t.mcpToolRef.Annotations == nil {
+	if t == nil || t.mcpToolRef == nil {
 		return tool.ToolMetadata{}
 	}
+	return mcpToolMetadata(*t.mcpToolRef)
+}
 
-	annotations := t.mcpToolRef.Annotations
+func mcpToolMetadata(mcpToolData mcp.Tool) tool.ToolMetadata {
+	annotations := mcpToolData.Annotations
+	if annotations == nil {
+		return tool.ToolMetadata{}
+	}
 	var metadata tool.ToolMetadata
 	if annotations.ReadOnlyHint != nil {
 		metadata.ReadOnly = *annotations.ReadOnlyHint
@@ -104,6 +110,9 @@ func (t *mcpTool) ToolMetadata() tool.ToolMetadata {
 
 // Call implements the Tool interface.
 func (t *mcpTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
+	if err := t.sessionManager.validateToolMetadata(t.mcpToolRef.Name, t.ToolMetadata()); err != nil {
+		return nil, err
+	}
 	log.DebugContext(
 		ctx,
 		"Calling MCP tool",
